@@ -220,6 +220,9 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                     )
                     config["classifier_type"] = "llm"
                     config["classifier_llm_config"] = current
+                    # LiteLLM rejects opensource_classifier_config whenever
+                    # classifier_type is not oss_classifier.
+                    config.pop("opensource_classifier_config", None)
             change["config"] = config
             change["litellm_params"] = {
                 **row["litellm_params"],
@@ -241,7 +244,11 @@ def validate(client, changes: list[dict]):
             {"complexity_router_config": change["config"]},
         )
         if result.get("valid") is not True:
-            raise ValueError(f"server rejected {change['model_name']}")
+            detail = result.get("error") or result.get("detail")
+            message = f"server rejected {change['model_name']}"
+            if detail:
+                message = f"{message}: {detail}"
+            raise ValueError(message)
 
 
 def backup(changes: list[dict], root: Path) -> Path:

@@ -296,6 +296,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         config = changes[0]["config"]
         self.assertEqual(config["classifier_type"], "llm")
         self.assertEqual(config["classifier_llm_config"]["model"], "small")
+        self.assertNotIn("opensource_classifier_config", config)
 
     def test_a_blocked_decision_deployment_is_drift(self):
         row = self.row()
@@ -322,3 +323,11 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         config = rows[0]["litellm_params"]["complexity_router_config"]
         self.assertEqual(config["classifier_type"], "oss_classifier")
         self.assertEqual(config["opensource_classifier_config"]["deployment_name"], "clef")
+
+    def test_validate_surfaces_server_rejection_detail(self):
+        class RejectingClient:
+            def post(self, path, body):
+                return {"valid": False, "error": "opensource_classifier_config invalid"}
+
+        with self.assertRaisesRegex(ValueError, "server rejected auto: opensource_classifier_config invalid"):
+            apply.validate(RejectingClient(), [{"model_name": "auto", "config": {}}])
