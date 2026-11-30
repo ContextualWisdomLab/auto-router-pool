@@ -218,6 +218,25 @@ class LMStudioTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LMSTUDIO_CREDENTIAL": "lmstudio, macbook , lmstudio"}):
             self.assertEqual(extra.lmstudio_credentials(), ("lmstudio", "macbook"))
 
+    def test_context_limit_caps_the_advertised_window(self):
+        with mock.patch.dict(os.environ, {"LMSTUDIO_CONTEXT_LIMITS": "macbook=16384"}):
+            planned = extra.plan_lmstudio(
+                [{"id": "google/gemma-4-e4b", "type": "llm", "max_context_length": 131072}],
+                [], "http://10.6.0.3:1234/v1", credential="macbook",
+            )
+        self.assertEqual(planned[0][1]["model_info"]["max_input_tokens"], 16384)
+        self.assertLessEqual(planned[0][1]["model_info"]["max_output_tokens"], 16384)
+
+    def test_offline_endpoint_does_not_hide_the_other_catalogue(self):
+        with mock.patch.dict(os.environ, {"LMSTUDIO_CREDENTIAL": "local, laptop"}), \
+                mock.patch.object(extra, "_sync_lmstudio", side_effect=[
+                    {"created": 2}, RuntimeError("timed out"),
+                ]):
+            report = extra.sync_lmstudio(FakeClient(), Path("."), [])
+        self.assertEqual(report["created"], 2)
+        self.assertEqual(report["credentials"]["local"], {"created": 2})
+        self.assertIn("timed out", report["credentials"]["laptop"]["error"])
+
     def test_plans_chat_vlm_and_embedding_models_with_zero_cost(self):
         planned = extra.plan_lmstudio(
             self.MODELS, [], "http://172.21.0.1:12340/v1"

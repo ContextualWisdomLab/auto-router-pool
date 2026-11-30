@@ -305,7 +305,15 @@ LMSTUDIO_CREDENTIAL=lmstudio,lmstudio-macbook auto-router-pool --sync-catalogs -
 ```
 
 A GPU-backed server and a remote Apple-silicon server can therefore coexist;
-models are registered under their serving mode and synced independently.
+models are registered under their serving mode and synced independently. An
+endpoint whose memory guard cannot prefill its advertised window can be capped
+without touching the other one:
+
+```bash
+LMSTUDIO_CREDENTIAL=lmstudio,lmstudio-macbook \
+LMSTUDIO_CONTEXT_LIMITS=lmstudio-macbook=16384 \
+  auto-router-pool --sync-catalogs --apply
+```
 
 ### Live fallbacks
 

@@ -1006,6 +1006,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         raise ValueError("LM Studio api_base is required")
     api_base = api_base.rstrip("/")
     prices = prices or {}
+    context_limit = lmstudio_context_limits().get(credential)
 
     valid_models: list[dict] = []
     seen_ids: set[str] = set()
@@ -1119,6 +1120,10 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             "lmstudio_model_id": upstream_id,
         })
         ctx = model.get("max_context_length")
+        if context_limit:
+            ctx = min(ctx, context_limit) if (
+                isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0
+            ) else context_limit
         if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
             info["max_input_tokens"] = ctx
             if not is_embedding:
@@ -1165,6 +1170,23 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
     return planned
 
 
+def lmstudio_context_limits() -> dict[str, int]:
+    """Per-credential input caps for endpoints that cannot serve their advertised window.
+
+    A local MLX server may advertise a 128k window while its memory guard can
+    only prefill a fraction of it. ``LMSTUDIO_CONTEXT_LIMITS=macbook=16384``
+    registers the smaller window instead of promising one that will fail.
+    """
+    limits: dict[str, int] = {}
+    for part in (os.environ.get("LMSTUDIO_CONTEXT_LIMITS") or "").split(","):
+        name, separator, value = part.partition("=")
+        if separator and name.strip() and value.strip().isdigit():
+            cap = int(value.strip())
+            if cap > 0:
+                limits[name.strip()] = cap
+    return limits
+
+
 def lmstudio_credentials() -> tuple[str, ...]:
     """Every LM Studio endpoint to sync, one LiteLLM credential each.
 
@@ -1181,9 +1203,16 @@ def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = No
     """Sync every configured LM Studio credential (one endpoint per credential)."""
     if credential:
         return _sync_lmstudio(client, home, rows, prices, apply, credential)
+    names = lmstudio_credentials()
     reports: dict[str, dict] = {}
-    for name in lmstudio_credentials():
-        reports[name] = _sync_lmstudio(client, home, rows, prices, apply, name)
+    for name in names:
+        try:
+            reports[name] = _sync_lmstudio(client, home, rows, prices, apply, name)
+        except (OSError, RuntimeError, ValueError) as error:
+            if len(names) == 1:
+                raise
+            # One laptop being asleep must not hide the GPU server's catalogue.
+            reports[name] = {"error": f"{type(error).__name__}: {error}"}
         if apply:
             # The next endpoint must see the deployments the previous one added.
             response = client.get("/model/info")
@@ -1192,10 +1221,11 @@ def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = No
                 rows = current
     if len(reports) == 1:
         return next(iter(reports.values()))
+    healthy = [report for report in reports.values() if "error" not in report]
     return {
         "credentials": reports,
-        "created": sum(int(r.get("created") or 0) for r in reports.values()),
-        "updated": sum(int(r.get("updated") or 0) for r in reports.values()),
+        "created": sum(int(r.get("created") or 0) for r in healthy),
+        "updated": sum(int(r.get("updated") or 0) for r in healthy),
         "no_models_removed": True,
     }
 
