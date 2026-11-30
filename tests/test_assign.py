@@ -73,6 +73,31 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual(placed["entries"], [])
 
 
+class EquateTest(unittest.TestCase):
+    def test_different_benchmarks_are_linked_by_roster_percentile(self):
+        ladders = {
+            "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
+            "b": {"max": {"index": 1.0, "tasks": {"code": 0.5, "tau": 0.8}}},
+            "c": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+            "unscored": {"max": {"index": 1.0}},
+        }
+        converted = assign.equated(ladders, ("code", "tau"))
+        self.assertNotIn("unscored", converted)
+        # b is strong on both tasks, a only on code, c on neither.
+        self.assertGreater(converted["b"]["max"]["index"], converted["a"]["max"]["index"])
+        self.assertGreater(converted["a"]["max"]["index"], converted["c"]["max"]["index"])
+
+    def test_a_missing_task_does_not_count_as_zero(self):
+        ladders = {
+            "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
+            "c": {"max": {"index": 1.0, "tasks": {"code": 0.5}}},
+            "d": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+        }
+        converted = assign.equated(ladders, ("code", "tau"))
+        # c's code score is exactly mid-roster; the absent tau is not zero.
+        self.assertEqual(converted["c"]["max"]["index"], 50.0)
+
+
 class FrontierTest(unittest.TestCase):
     def test_frontier_is_placed_for_equal_score(self):
         routers = tiers.routers(
