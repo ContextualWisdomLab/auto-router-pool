@@ -143,6 +143,15 @@ unreachable catalogue or a failed discovery is reported in the JSON summary and
 skipped, so one provider never hides the others. None of these modes changes a
 block flag: `--quarantine` owns those.
 
+`--sync-catalogs` also registers every model of any LiteLLM credential no
+dedicated syncer owns. The target list is derived from the registry on each run
+-- a credential is skipped only when its own deployments carry another syncer's
+`*_sync` ownership marker -- so a credential added later needs no code change.
+A route configured by hand on that credential is left exactly as it is, and only
+the models nobody has registered yet are added. A refused catalogue keeps the
+provider's own reason in the report (for example `http_422: ... Budget has been
+exceeded`), so an exhausted key is distinguishable from a wrong one.
+
 `--quarantine` also checks one deployment per static credential through
 `/health`. When the answer is LiteLLM's `Budget has been exceeded` error, every
 deployment sharing that credential is blocked and marked

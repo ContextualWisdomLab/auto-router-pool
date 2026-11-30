@@ -611,13 +611,15 @@ class UnusedCredentialsTest(unittest.TestCase):
             saved = json.loads((home / "unused-credentials-sync-state.json").read_text())
             self.assertEqual(saved["failed_models"]["new::a"]["reason"], "unhealthy")
 
-    def test_unused_credential_selection_skips_dedicated_manual_and_cursor(self):
+    def test_unused_credential_selection_derives_targets_from_the_registry(self):
         creds = [
             {"credential_name": "Nvidia Nim SUB", "credential_values": {"custom_llm_provider": "NVIDIA_NIM"}},
             {"credential_name": "lmstudio", "credential_values": {"custom_llm_provider": "lm_studio"}},
             {"credential_name": "cursor-api", "credential_values": {"custom_llm_provider": "cursor"}},
             {"credential_name": "OpenAI-API-blocked", "credential_values": {"custom_llm_provider": "OpenAI"}},
             {"credential_name": "new-owned", "credential_values": {"custom_llm_provider": "OpenAI"}},
+            {"credential_name": "covered-by-a-dedicated-syncer", "credential_values": {"custom_llm_provider": "OpenAI"}},
+            {"credential_name": "fresh-without-any-deployment", "credential_values": {"custom_llm_provider": "OpenAI"}},
         ]
         rows = [
             {
@@ -630,11 +632,43 @@ class UnusedCredentialsTest(unittest.TestCase):
                 "litellm_params": {"litellm_credential_name": "new-owned"},
                 "model_info": {"credential_auto_sync": extra.CREDENTIAL_OWNER},
             },
+            {
+                "model_name": "gpt-dedicated",
+                "litellm_params": {"litellm_credential_name": "covered-by-a-dedicated-syncer"},
+                "model_info": {"some_dedicated_sync": "some-sync-v1"},
+            },
         ]
+        # A manually configured route no longer disqualifies its credential:
+        # the planner preserves that route and registers the rest.
         self.assertEqual(
             extra.unused_credential_names(creds, rows),
-            ["Nvidia Nim SUB", "new-owned"],
+            [
+                "Nvidia Nim SUB",
+                "OpenAI-API-blocked",
+                "fresh-without-any-deployment",
+                "new-owned",
+            ],
         )
+
+    def test_manual_route_on_the_same_credential_is_never_duplicated(self):
+        existing = [{
+            "model_name": "my-luna-alias",
+            "litellm_params": {
+                "model": "openai/gpt-5.6-luna",
+                "litellm_credential_name": "dev-gateway",
+            },
+            "model_info": {"id": "manual-1"},
+        }]
+        planned = extra.plan_credential_models(
+            "dev-gateway", "OpenAI", "https://gateway.example",
+            [
+                {"id": "gpt-5.6-luna", "mode": "chat"},
+                {"id": "gpt-5.6-sol", "mode": "chat"},
+            ],
+            existing,
+        )
+        self.assertEqual([body["model_name"] for _, body in planned], ["gpt-5.6-sol"])
+        self.assertEqual(planned[0][0], "create")
 
     def test_nvidia_nim_planning_uses_hosted_vllm_filters_noise_and_handles_null_order(self):
         models = [
