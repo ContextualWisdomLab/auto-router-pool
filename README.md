@@ -163,6 +163,14 @@ Intelligence Index (2026-11), three variants of the same roster:
 The budget variant at `low` scores a third of what it does at `max`, so the light
 tiers run it at `medium`/`high`.
 
+Run cost also depends on how much output each rung produces. Those multipliers
+are calibrated on every refresh through LiteLLM's `/spend/logs/v2`: per model,
+the median completion tokens at a rung divided by that model's median at
+`medium`, then the median ratio across models. Rungs backed by fewer than two
+models, and the whole ladder when no request carries a routing decision, keep
+the policy values. The applied numbers and sample counts are reported as
+`effort_calibration` in the run summary.
+
 A tier's entries are fallbacks for the same request, so the frontier tier is
 placed for **equal score** instead of at each model's own peak. The placement is
 a small integer program (`assign.place`): maximise the chain's assumed score `T`
@@ -283,6 +291,28 @@ identifies a decision model is the endpoint it exposes, not what it is called.
  "litellm_params": {"model": "openai/some-alias", "api_base": "https://…/v1",
                     "litellm_credential_name": "shared"},
  "model_info": {"mode": "decision"}}
+```
+
+### LM Studio endpoints
+
+Each LM Studio server is a normal LiteLLM credential whose `api_base` points at
+its OpenAI-compatible endpoint (`http://host:1234/v1`). Name the credentials in
+`LMSTUDIO_CREDENTIAL`, comma separated, and the sync discovers every model each
+server advertises:
+
+```bash
+LMSTUDIO_CREDENTIAL=lmstudio,lmstudio-macbook auto-router-pool --sync-catalogs --apply
+```
+
+A GPU-backed server and a remote Apple-silicon server can therefore coexist;
+models are registered under their serving mode and synced independently. An
+endpoint whose memory guard cannot prefill its advertised window can be capped
+without touching the other one:
+
+```bash
+LMSTUDIO_CREDENTIAL=lmstudio,lmstudio-macbook \
+LMSTUDIO_CONTEXT_LIMITS=lmstudio-macbook=16384 \
+  auto-router-pool --sync-catalogs --apply
 ```
 
 ### Live fallbacks

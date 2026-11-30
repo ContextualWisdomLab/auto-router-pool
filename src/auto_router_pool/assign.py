@@ -31,10 +31,31 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 
-# Index points a chain may differ by and still be treated as one score. Chosen
-# just above the gap between neighbouring rungs (xhigh -> high is ~1.5 on the
-# roster this was measured on) so a fallback cannot silently drop a rung.
-SPREAD = 3.0
+# Reasoning rungs from cheapest to dearest in tokens produced. Used only to
+# break price ties: a higher rung reasons longer, so at the same per-token price
+# it costs more per request.
+EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+
+
+def resolution(ladders: dict) -> float:
+    """Quality difference the roster's measurements can actually resolve.
+
+    A tier is a set of fallbacks, so its members are interchangeable only down
+    to the smallest step the benchmark expresses. That step is the finest
+    adjacent-rung gap in the measured ladders, so no bandwidth is written down
+    as a constant and two models are never called equal merely because a loose
+    band covers them. A roster with a single rung per model has no resolution
+    data and therefore no admissible padding.
+    """
+    gaps = []
+    for variants in (ladders or {}).values():
+        indexes = sorted(
+            entry["index"]
+            for entry in (variants or {}).values()
+            if entry.get("index") is not None
+        )
+        gaps.extend(b - a for a, b in zip(indexes, indexes[1:]) if b > a)
+    return min(gaps) if gaps else 0.0
 
 # Token mix of one run, in thousands: how much context goes in and how much text
 # comes back. Prices are quoted per million tokens, so a run costs
@@ -50,6 +71,19 @@ PROFILES = {
     "media": {"in": 1.0, "out": 0.0},
 }
 DEFAULT_PROFILE = "code"
+
+# Reasoning tokens are billed as output tokens, so a rung that thinks longer
+# costs more even when the per-token price is identical. Multipliers are relative
+# to ``medium`` and apply to the output side of a run; they make the LP prefer
+# the cheapest qualifying effort instead of the highest index at the same list
+# price. They are a policy parameter, not an AA measurement.
+REASONING_MULTIPLIER = {
+    "low": 0.5,
+    "medium": 1.0,
+    "high": 2.0,
+    "xhigh": 3.0,
+    "max": 4.0,
+}
 
 # Role floors in measured index points, not dollars. A role picks the cheapest
 # run that still reaches its floor, so prices are an output of the roster.
@@ -72,13 +106,49 @@ ROLE_PROFILE = {
 ROLE_TOL = {"premium": PREMIUM_TOL, "primary": PRIMARY_TOL, "runner_up": RUNNER_TOL}
 
 
+def set_reasoning_multipliers(values) -> None:
+    """Replace the effort multipliers with calibrated ones.
+
+    Missing or non-positive entries keep the current value, and ``medium`` is
+    always the unit the ratios were measured against.
+    """
+    global REASONING_MULTIPLIER
+    updated = dict(REASONING_MULTIPLIER)
+    for effort in EFFORT_ORDER:
+        value = (values or {}).get(effort)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            updated[effort] = float(value)
+    updated["medium"] = 1.0
+    REASONING_MULTIPLIER = updated
+
+
 def cost(rung: dict, profile=DEFAULT_PROFILE) -> float:
-    """Price of one run of this workload mix, from the two prices separately."""
+    """Price of one run of this workload mix, in and out priced separately.
+
+    Output tokens carry the effort multiplier: reasoning is billed as output,
+    so ``max`` can be several times the run cost of ``medium`` at the same
+    advertised per-token price.
+    """
     mix = PROFILES[profile] if isinstance(profile, str) else profile
+    multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
     return (
         (rung.get("in") or 0) * mix["in"] / 1000
-        + (rung.get("out") or 0) * mix["out"] / 1000
+        + (rung.get("out") or 0) * mix["out"] * multiplier / 1000
     )
+
+
+def efficiency(entry: dict) -> tuple[float, float]:
+    """``(input price / index, output price / index)`` for one rung.
+
+    Buying quality with a cheaper token mix is a different question from buying
+    it with a cheaper run, so these two ratios are separate constraints: a model
+    that is cheap per token but weak per dollar is not a value just because its
+    blended run is cheap. A zero index has no meaningful ratio and is capped.
+    """
+    index = entry.get("index") or 0
+    if index <= 0:
+        return (float("inf"), float("inf"))
+    return ((entry.get("in") or 0) / index, (entry.get("out") or 0) / index)
 
 
 def _rungs(variants: dict) -> list[dict]:
@@ -113,12 +183,25 @@ def _free_first(entries: list[tuple], free_models=()) -> list[tuple]:
     return sorted(entries, key=lambda entry: 0 if entry[0] in free_models else 1)
 
 
+def _effort_rank(effort: str) -> int:
+    """Position on the reasoning ladder; unknown labels rank last."""
+    return EFFORT_ORDER.index(effort) if effort in EFFORT_ORDER else len(EFFORT_ORDER)
+
+
 def _cheapest(rungs: list[dict], target: float, band: float, profile=DEFAULT_PROFILE):
-    """Cheapest rung inside ``[target, target + band]``; ties go lower."""
+    """Cheapest rung inside ``[target, target + band]``.
+
+    Effort is priced through its reasoning tokens, so a higher rung is only
+    chosen when its extra quality is actually needed. A remaining cost tie goes
+    to the highest measured index, then to the cheaper rung.
+    """
     inside = [rung for rung in rungs if target <= rung["index"] <= target + band]
     if not inside:
         return None
-    return min(inside, key=lambda rung: (cost(rung, profile), rung["index"]))
+    return min(
+        inside,
+        key=lambda rung: (cost(rung, profile), -rung["index"], _effort_rank(rung["effort"])),
+    )
 
 
 def ceiling(variants: dict) -> float | None:
@@ -244,7 +327,49 @@ def equated(ladders: dict, tasks) -> dict:
             out[name] = converted
     return out
 
-def place(models, ladders: dict, band: float = SPREAD, profile=DEFAULT_PROFILE,
+
+def members(ladders: dict, floor: float, profile=DEFAULT_PROFILE, allow=None,
+            free_models=(), caps=None) -> list[tuple]:
+    """Every model that can reach ``floor``, at its cheapest qualifying rung.
+
+    A tier is defined by a measured quality floor taken from an LP role, not by
+    a list of model names written into a template. Any deployment the roster
+    scores at or above the floor competes, so membership follows the catalogue
+    instead of a hand-maintained tuple. ``caps`` are the anchor's two
+    price-per-index ceilings; a rung above either is not a value even when its
+    run is cheap. Ties go to the higher index, then the cheaper rung; free
+    groups lead.
+    """
+    picked = []
+    for name, variants in (ladders or {}).items():
+        if allow and not allow(name):
+            continue
+        rungs = _rungs(variants or {})
+        here = [rung for rung in rungs if rung["index"] >= floor]
+        if caps:
+            here = [
+                rung for rung in here
+                if efficiency(rung)[0] <= caps[0] and efficiency(rung)[1] <= caps[1]
+            ]
+        if not here:
+            continue
+        rung = min(
+            here,
+            key=lambda item: (cost(item, profile), -item["index"], _effort_rank(item["effort"])),
+        )
+        picked.append((name, rung))
+    picked.sort(
+        key=lambda item: (
+            0 if item[0] in free_models else 1,
+            cost(item[1], profile),
+            -item[1]["index"],
+            item[0],
+        )
+    )
+    return [(name, rung["effort"]) for name, rung in picked]
+
+
+def place(models, ladders: dict, band: float | None = None, profile=DEFAULT_PROFILE,
           free_models=()) -> dict:
     """Equal-score placement of ``models`` given their measured ladders.
 
@@ -253,6 +378,7 @@ def place(models, ladders: dict, band: float = SPREAD, profile=DEFAULT_PROFILE,
     ``spread``, the models ``skipped`` because no rung stayed inside the band,
     and ``unrated`` models that have no measured ladder at all.
     """
+    band = resolution(ladders) if band is None else band
     rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
     rated = [model for model in models if rungs[model]]
     unrated = [model for model in models if not rungs[model]]
@@ -303,7 +429,7 @@ def grow(
     tier_map: dict,
     ladders: dict,
     limit: int | None = None,
-    band: float = SPREAD,
+    band: float | None = None,
     windows: dict | None = None,
     profiles: dict | None = None,
     allow=None,
@@ -322,6 +448,7 @@ def grow(
     optimum is every model that satisfies the constraints -- the roster decides
     how wide a tier gets. ``limit`` exists only for callers that want less.
     """
+    band = resolution(ladders) if band is None else band
     rungs = {
         name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
     }
@@ -368,7 +495,7 @@ def grow(
     return grown
 
 
-def schedule(models, ladders: dict, band: float = SPREAD, profile=DEFAULT_PROFILE):
+def schedule(models, ladders: dict, band: float | None = None, profile=DEFAULT_PROFILE):
     """Fewest score-equal tiers covering every measured quality level.
 
     Each tier is ``{target, covered, entries}``: the score it assumes, the
@@ -376,6 +503,7 @@ def schedule(models, ladders: dict, band: float = SPREAD, profile=DEFAULT_PROFIL
     Tiers repeat nothing, so the length of the result is the tier count the data
     supports for this band.
     """
+    band = resolution(ladders) if band is None else band
     rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
     levels = sorted({rung["index"] for model in models for rung in rungs[model]})
     tiers: list[dict] = []

@@ -1,0 +1,247 @@
+"""Calibrate reasoning-effort multipliers from LiteLLM's spend-log API.
+
+The cost model needs to know how much more output a higher effort rung actually
+produces. That is measurable from the gateway itself: every routed request is
+logged with ``routing_decision.tier_litellm_params.reasoning_effort`` and its
+``completion_tokens``. Reading it back through ``/spend/logs/v2`` keeps the
+calibration inside the product instead of pinning a guessed constant.
+
+The unit of comparison is the model, not the whole log: a cheap model at ``max``
+and an expensive one at ``medium`` would otherwise be compared as if they were
+the same ladder. Each model's rung is divided by that model's own ``medium``
+median, and the roster median of those ratios is the multiplier.
+"""
+from __future__ import annotations
+
+import json
+import statistics
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlencode
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_MULTIPLIERS = {
+    "low": 0.5,
+    "medium": 1.0,
+    "high": 2.0,
+    "xhigh": 3.0,
+    "max": 4.0,
+}
+MIN_SAMPLES = 30
+PAGE_SIZE = 500
+MAX_PAGES = 20
+
+
+def effort_of(entry: dict) -> str | None:
+    """The effort recorded for a routed request, if any."""
+    metadata = entry.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return None
+    if not isinstance(metadata, dict):
+        return None
+    decision = metadata.get("routing_decision") or {}
+    if not isinstance(decision, dict):
+        return None
+    params = decision.get("tier_litellm_params") or {}
+    if not isinstance(params, dict):
+        return None
+    effort = params.get("reasoning_effort")
+    return effort if effort in EFFORTS else None
+
+
+def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
+    """``{"multipliers", "samples", "models"}`` from spend-log entries.
+
+    Every model contributes at most one ratio per rung, so a chatty model cannot
+    outvote the rest of the roster. A rung with too few samples keeps the
+    documented default instead of a noisy number. The result is made
+    non-decreasing because a higher rung cannot be cheaper than a lower one in
+    the cost model; a dip is sampling noise, not a licence to prefer ``max``
+    over ``xhigh``.
+    """
+    samples: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    for entry in entries or []:
+        effort = effort_of(entry)
+        tokens = entry.get("completion_tokens")
+        if effort is None or not isinstance(tokens, (int, float)) or isinstance(tokens, bool):
+            continue
+        if tokens <= 0:
+            continue
+        samples[str(entry.get("model") or "")][effort].append(float(tokens))
+
+    ratios: dict[str, list[float]] = defaultdict(list)
+    for by_effort in samples.values():
+        medians = {
+            effort: statistics.median(values)
+            for effort, values in by_effort.items()
+            if len(values) >= min_samples
+        }
+        base = medians.get("medium")
+        if not base:
+            continue
+        for effort, median in medians.items():
+            if effort != "medium":
+                ratios[effort].append(median / base)
+
+    measured = {
+        effort: (round(statistics.median(values), 3) if (values := ratios.get(effort)) else None)
+        for effort in EFFORTS
+    }
+    # A rung backed by a single model is that model's task mix, not the effort
+    # ladder; it inherits the rung below until more models agree.
+    backed = {effort: len(values) >= 2 for effort, values in ratios.items()}
+    chosen = dict(DEFAULT_MULTIPLIERS)
+    chosen["medium"] = 1.0
+    if backed.get("low"):
+        # Low effort cannot cost more than medium in expectation. Higher
+        # readings are task mix, and letting one through would raise every
+        # rung above it.
+        chosen["low"] = round(min(measured["low"], 1.0), 3)
+    # An unmeasured rung keeps its policy value, but must not leap over a
+    # higher rung that was actually measured.
+    for index, effort in enumerate(EFFORTS):
+        if backed.get(effort):
+            continue
+        later = [
+            measured[later_effort]
+            for later_effort in EFFORTS[index + 1:]
+            if backed.get(later_effort)
+        ]
+        if later:
+            chosen[effort] = min(chosen[effort], min(later))
+
+    running = 1.0
+    for effort in ("high", "xhigh", "max"):
+        if backed.get(effort):
+            chosen[effort] = measured[effort]
+        running = max(running, chosen[effort])
+        chosen[effort] = round(running, 3)
+    medium_models = sum(
+        1 for by_effort in samples.values()
+        if len(by_effort.get("medium", [])) >= min_samples
+    )
+    return {
+        "multipliers": chosen,
+        "samples": {
+            "medium": medium_models,
+            **{effort: len(ratios.get(effort, [])) for effort in EFFORTS if effort != "medium"},
+        },
+        "models": len(samples),
+    }
+
+
+def _page(client, days: int, page_size: int, page: int, model: str | None):
+    end = datetime.now(timezone.utc).date()
+    start = end - timedelta(days=days)
+    params = {
+        "start_date": start.isoformat(),
+        "end_date": end.isoformat(),
+        "page": page,
+        "page_size": page_size,
+        "exclude_internal_health_checks": "true",
+    }
+    if model is not None:
+        params["model"] = model
+    payload = client.get("/spend/logs/v2?" + urlencode(params))
+    if not isinstance(payload, dict) or payload.get("error_status") is not None:
+        return None, str((payload or {}).get("error_status") or "bad_payload")
+    return payload, None
+
+
+def _pages(client, days: int, page_size: int, max_pages: int, model: str | None = None,
+           spread: bool = False):
+    payload, error = _page(client, days, page_size, 1, model)
+    if error:
+        return [], error
+    entries = list(payload.get("data") or [])
+    if len(entries) < page_size:
+        return entries, None
+    pages = list(range(2, max_pages + 1))
+    if spread:
+        # Newest-first pages would sample one moment of the week; spacing the
+        # requests across the range keeps every effort rung in the same task mix.
+        total = int(payload.get("total_pages") or 1)
+        step = max(1, (total - 1) // max(1, max_pages - 1))
+        pages = sorted({min(total, 1 + index * step) for index in range(1, max_pages)} - {1})
+    for page in pages:
+        if page < 2:
+            continue
+        payload, error = _page(client, days, page_size, page, model)
+        if error:
+            return entries, error
+        data = payload.get("data") or []
+        entries.extend(data)
+        if len(data) < page_size:
+            break
+    return entries, None
+
+
+def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
+               max_pages: int = MAX_PAGES, models=None, spread: bool = False):
+    """``(entries, error)`` from ``/spend/logs/v2`` over the last ``days``.
+
+    The route caps a single query at 10,000 rows, which on a busy gateway covers
+    hours rather than days. Scoping by upstream model keeps each query under the
+    cap and gives every model a fair sample instead of letting the busiest one
+    fill the window. Results are deduplicated because the discovery page and the
+    per-model pages overlap.
+    """
+    if not models:
+        return _pages(client, days, page_size, max_pages, spread=spread)
+    entries = []
+    seen = set()
+    for model in models:
+        rows, error = _pages(client, days, page_size, max_pages, model=model, spread=spread)
+        for row in rows:
+            request_id = row.get("request_id")
+            if request_id and request_id in seen:
+                continue
+            if request_id:
+                seen.add(request_id)
+            entries.append(row)
+        if error:
+            return entries, error
+    return entries, None
+
+
+def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
+              max_pages_per_model: int = 4, max_models: int = 40,
+              models=None) -> dict:
+    """Calibrated multipliers, with the policy defaults as an explicit fallback.
+
+    ``models`` is the roster to measure. The caller knows the candidates it can
+    actually route to; without it, the recent spend page is the only source and
+    the 10,000-row cap hides everything that ran earlier in the week.
+    """
+    chosen = []
+    if models:
+        chosen = sorted({str(model) for model in models if model})[:max_models]
+        entries, error = fetch_logs(
+            client, days=days, max_pages=max_pages_per_model, models=chosen,
+            spread=True,
+        )
+    else:
+        # One page is one moment; spreading the discovery pages finds the
+        # models that ran earlier in the week too, not only the current burst.
+        discovery, error = fetch_logs(client, days=days, max_pages=8, spread=True)
+        entries = list(discovery)
+        if not error:
+            chosen = sorted({
+                str(entry.get("model")) for entry in discovery if effort_of(entry)
+            })[:max_models]
+            if chosen:
+                scoped, error = fetch_logs(
+                    client, days=days, max_pages=max_pages_per_model, models=chosen,
+                    spread=True,
+                )
+                entries.extend(scoped)
+    result = multipliers(entries, min_samples=min_samples)
+    result["source"] = "spend_logs"
+    result["entries"] = len(entries)
+    result["models_queried"] = len(chosen)
+    if error:
+        result["error"] = error
+    return result

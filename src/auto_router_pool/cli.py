@@ -18,7 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
-from .assign import SPREAD, place, roles, schedule
+from .assign import (
+    efficiency, equated, place, resolution, roles, schedule, set_reasoning_multipliers,
+)
+from .calibrate import calibrate as calibrate_effort
 from .apply import apply as apply_changes
 from .apply import (
     backup,
@@ -83,7 +86,7 @@ from .quarantine import (
 )
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
-from .tiers import FRONTIER, ROUTERS, policies, routers, top_effort
+from .tiers import FRONTIER, ROUTERS, TIER_TASKS, policies, routers, top_effort
 
 
 def default_home() -> Path:
@@ -482,8 +485,11 @@ def run(args) -> int:
     # upstream catalogue is the only place a new one exists. Registration is
     # separate from the block sweep: only a probe can prove a deployment dead,
     # while an account's credit cannot be proven from one deployment.
+    # Discovery is part of an applied refresh, not an opt-in extra: a model the
+    # upstream catalogue carries but the gateway does not is invisible to every
+    # later stage. A preview stays read-only unless the flag asks for the plan.
     catalog_sync = None
-    if args.sync_catalog:
+    if args.sync_catalog or args.apply:
         catalog_sync = sync_catalog(
             litellm, rows, settings.home, prices=catalog, apply=args.apply
         )
@@ -725,6 +731,19 @@ def run(args) -> int:
     updates = changed_scores(hashes, previous_scores)
     cache_path.write_text(json.dumps(cache))
 
+    # Effort cost is measured, not guessed: the gateway's own spend log records
+    # the rung each routed request ran at and the output tokens it produced.
+    # Scope the query to the models this run can route to; the route's row cap
+    # otherwise hides everything that ran earlier in the week.
+    upstream = sorted({
+        str(model)
+        for row in rows
+        if row.get("model_name") in candidates
+        and (model := (row.get("litellm_params") or {}).get("model"))
+    })
+    effort_calibration = calibrate_effort(litellm, models=upstream)
+    set_reasoning_multipliers(effort_calibration["multipliers"])
+
     # Roles are solved, not capped: the cheapest model that reaches each role's
     # measured floor wins, so no price is written into the policy.
     assigned = roles(candidates)
@@ -774,12 +793,46 @@ def run(args) -> int:
     media_specialized = {
         kind: specialized.get(kind, []) for kind in ("image", "video")
     }
+    # A task-specific scale is usable only when every candidate reports at
+    # least one AA task eval: otherwise the unscored majority would vanish from
+    # every tier. When it is complete, each tier floor is the equated score of
+    # the LP-selected role, not its aggregate index.
+    task_ladders, task_floors, task_caps = {}, {}, {}
+    for router_name, tasks in TIER_TASKS.items():
+        scaled = equated(candidates, tasks)
+        if set(scaled) != set(candidates):
+            continue
+        anchors, caps = {}, {}
+        for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
+            rung = chosen[3] if chosen else None
+            entry = scaled.get(chosen[0], {}).get(rung.get("effort")) if rung else None
+            if not entry:
+                break
+            anchors[role] = entry["index"]
+            caps[role] = efficiency(entry)
+        else:
+            task_ladders[router_name] = scaled
+            task_floors[router_name] = anchors
+            task_caps[router_name] = caps
+    # The aggregate path is the default when task coverage is incomplete. Its
+    # floors and caps are still LP-derived: the role's serving index and its two
+    # price-per-index ratios, never a template effort.
+    anchor_floors, anchor_caps = {}, {}
+    for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
+        if chosen and chosen[3]:
+            anchor_floors[role] = chosen[2]
+            anchor_caps[role] = efficiency(chosen[3])
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro, top,
         ladders=candidates,
         windows={name: input_window(rows, name) for name in candidates},
         specialized=media_specialized,
         free_models=free,
+        floors=anchor_floors,
+        caps=anchor_caps,
+        task_ladders=task_ladders,
+        task_floors=task_floors,
+        task_caps=task_caps,
     )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
@@ -904,7 +957,11 @@ def run(args) -> int:
         "decision_catalog": decision_catalog(catalog),
         "tier_plan": {
             "tiers": len(tier_plan),
-            "band": SPREAD,
+            "band": round(resolution(candidates), 2),
+            "task_scale": {
+                name: len(task_ladders.get(name, {})) for name in TIER_TASKS
+            },
+            "candidates": len(candidates),
             "assignments": [
                 {
                     "score": round(tier["target"], 2),
@@ -916,6 +973,7 @@ def run(args) -> int:
                 for tier in tier_plan
             ],
         },
+        "effort_calibration": effort_calibration,
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "status": status,

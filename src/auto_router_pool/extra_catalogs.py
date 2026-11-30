@@ -1006,6 +1006,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         raise ValueError("LM Studio api_base is required")
     api_base = api_base.rstrip("/")
     prices = prices or {}
+    context_limit = lmstudio_context_limits().get(credential)
 
     valid_models: list[dict] = []
     seen_ids: set[str] = set()
@@ -1119,6 +1120,10 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             "lmstudio_model_id": upstream_id,
         })
         ctx = model.get("max_context_length")
+        if context_limit:
+            ctx = min(ctx, context_limit) if (
+                isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0
+            ) else context_limit
         if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
             info["max_input_tokens"] = ctx
             if not is_embedding:
@@ -1165,10 +1170,69 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
     return planned
 
 
+def lmstudio_context_limits() -> dict[str, int]:
+    """Per-credential input caps for endpoints that cannot serve their advertised window.
+
+    A local MLX server may advertise a 128k window while its memory guard can
+    only prefill a fraction of it. ``LMSTUDIO_CONTEXT_LIMITS=macbook=16384``
+    registers the smaller window instead of promising one that will fail.
+    """
+    limits: dict[str, int] = {}
+    for part in (os.environ.get("LMSTUDIO_CONTEXT_LIMITS") or "").split(","):
+        name, separator, value = part.partition("=")
+        if separator and name.strip() and value.strip().isdigit():
+            cap = int(value.strip())
+            if cap > 0:
+                limits[name.strip()] = cap
+    return limits
+
+
+def lmstudio_credentials() -> tuple[str, ...]:
+    """Every LM Studio endpoint to sync, one LiteLLM credential each.
+
+    ``LMSTUDIO_CREDENTIAL`` accepts a comma-separated list, so a local
+    GPU-backed server and a remote Mac can both be discovered without a second
+    Syncer. Each credential stores its own api_base inside LiteLLM.
+    """
+    raw = os.environ.get("LMSTUDIO_CREDENTIAL") or LMSTUDIO_CREDENTIAL
+    return tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
+
+
 def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = None,
-                  apply: bool = False,
-                  credential: str = LMSTUDIO_CREDENTIAL) -> dict:
-    """Discover models on LM Studio and register missing deployments in LiteLLM."""
+                  apply: bool = False, credential: str | None = None) -> dict:
+    """Sync every configured LM Studio credential (one endpoint per credential)."""
+    if credential:
+        return _sync_lmstudio(client, home, rows, prices, apply, credential)
+    names = lmstudio_credentials()
+    reports: dict[str, dict] = {}
+    for name in names:
+        try:
+            reports[name] = _sync_lmstudio(client, home, rows, prices, apply, name)
+        except (OSError, RuntimeError, ValueError) as error:
+            if len(names) == 1:
+                raise
+            # One laptop being asleep must not hide the GPU server's catalogue.
+            reports[name] = {"error": f"{type(error).__name__}: {error}"}
+        if apply:
+            # The next endpoint must see the deployments the previous one added.
+            response = client.get("/model/info")
+            current = response.get("data")
+            if response.get("error_status") is None and isinstance(current, list):
+                rows = current
+    if len(reports) == 1:
+        return next(iter(reports.values()))
+    healthy = [report for report in reports.values() if "error" not in report]
+    return {
+        "credentials": reports,
+        "created": sum(int(r.get("created") or 0) for r in healthy),
+        "updated": sum(int(r.get("updated") or 0) for r in healthy),
+        "no_models_removed": True,
+    }
+
+
+def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
+                   apply: bool, credential: str) -> dict:
+    """Discover models on one LM Studio endpoint and register missing ones."""
     api_base, models = lmstudio_catalog(credential=credential)
     planned = plan_lmstudio(models, rows, api_base, prices=prices, credential=credential)
     report = {
@@ -1724,10 +1788,18 @@ def _lookup_credential_price(
             return None, {"input_cost_per_token": inp, "output_cost_per_token": out}, {}
 
     tail = upstream_id.rsplit("/", 1)[-1].split(":", 1)[0]
-    price_provider = "gemini" if p_low == "google_ai_studio" else p_low
+    # A credential names its vendor (``MistralAI``), while the public price map
+    # keys the transport (``mistral``). Without the alias every model on that
+    # credential was registered unpriced, so the pool could never score it.
+    aliases = {
+        "mistralai": "mistral", "google_ai_studio": "gemini",
+        "google": "gemini", "zhipu": "zai", "x-ai": "xai",
+        "moonshotai": "moonshot",
+    }
+    price_provider = aliases.get(p_low, p_low)
     for candidate in (
         f"{prefix}/{upstream_id}",
-        f"{p_low}/{upstream_id}" if p_low else "",
+        f"{price_provider}/{upstream_id}" if price_provider else "",
         upstream_id,
         public,
         tail,
@@ -1753,6 +1825,47 @@ def _lookup_credential_price(
         if costs:
             return candidate, costs, limits
     return None, {}, {}
+
+
+INHERIT_INFO_FIELDS = (
+    "aa_base_model", "base_model", "benchmark_base", "is_free",
+    "reasoning_effort_levels", "default_reasoning_effort",
+    "max_input_tokens", "max_output_tokens", "max_tokens",
+    "supported_endpoints", "supports_vision", "supports_function_calling",
+    "supports_reasoning", "thinking_always_on",
+)
+INHERIT_PARAM_FIELDS = ("temperature", "top_p", "extra_body", "max_tokens")
+
+
+def sibling_attributes(existing: list[dict], credential: str, uid: str):
+    """Attributes another credential already established for the same model.
+
+    A vendor can expose one model through two accounts. The manual deployment
+    carries the AA base, free-tier marker and effort ladder that make the model
+    scoreable; a fresh auto registration from the second account would otherwise
+    be a bare upstream route the router cannot evaluate.
+    """
+    wanted = uid.casefold()
+    best = None
+    for row in existing:
+        params = row.get("litellm_params") or {}
+        if params.get("litellm_credential_name") == credential:
+            continue
+        route = str(params.get("model") or "").casefold()
+        tail = route.split("/", 1)[-1] if "/" in route else route
+        if route != wanted and tail != wanted and not route.endswith("/" + wanted):
+            continue
+        info = row.get("model_info") or {}
+        score = 1 if info.get("aa_base_model") else 0
+        if best is None or score > best[0]:
+            best = (score, info, params)
+    if best is None:
+        return {}, {}
+    _, info, params = best
+    return (
+        {key: info[key] for key in INHERIT_INFO_FIELDS if info.get(key) is not None},
+        {key: params[key] for key in INHERIT_PARAM_FIELDS if params.get(key) is not None},
+    )
 
 
 def plan_credential_models(
@@ -1892,7 +2005,10 @@ def plan_credential_models(
         base_model, costs, price_limits = _lookup_credential_price(
             uid, public, prefix, provider, model.get("pricing"), prices,
         )
+        inherited_info, inherited_params = sibling_attributes(existing, credential, uid)
         info = dict(previous["model_info"]) if previous else {}
+        for key, value in inherited_info.items():
+            info.setdefault(key, value)
         info.update({
             "mode": mode,
             "credential_auto_sync": CREDENTIAL_OWNER,
@@ -1916,6 +2032,7 @@ def plan_credential_models(
             "custom_llm_provider": custom_provider,
             "litellm_credential_name": credential,
             "order": order,
+            **inherited_params,
             **costs,
         }
         if effective_base and custom_provider not in ("openrouter", "gemini"):
@@ -2019,8 +2136,10 @@ def sync_unused_credentials(
             if finish_cleanup(deployment):
                 total_reverted += 1
 
-    active_targets = [c for c in targets if c not in failed_creds]
-    discovered = (discover or discover_credentials)(active_targets) if active_targets else []
+    # A cooldown describes a probe, not the model's right to exist: a credential
+    # that failed a health check yesterday may still have a catalogue full of
+    # models this gateway has never registered.
+    discovered = (discover or discover_credentials)(targets) if targets else []
     retired = retired_names(home)
 
     all_preview: list[dict] = []
@@ -2034,19 +2153,15 @@ def sync_unused_credentials(
             per_credential[cred_name] = {"provider": provider, "error": item["error"]}
             continue
         models = item.get("models") or []
-        skip_ids = {
+        cooldown_models = {
             k.split("::", 1)[1]
             for k in failed_models
             if k.startswith(cred_name + "::")
         }
-        skip_ids.update(
-            entry["id"] for entry in pending_cleanup.values()
-            if entry["credential"] == cred_name
-        )
         try:
             planned = plan_credential_models(
                 cred_name, provider, api_base, models, working_rows,
-                prices=prices, retired=retired, skip_ids=skip_ids,
+                prices=prices, retired=retired, skip_ids=set(),
             )
         except ValueError as exc:
             per_credential[cred_name] = {"provider": provider, "error": str(exc)}
@@ -2060,7 +2175,7 @@ def sync_unused_credentials(
             "provider": provider,
             "api_base": api_base,
             "catalog_models": len(models),
-            "skipped_cooldown": len(skip_ids),
+            "cooldown_models": len(cooldown_models),
             "planned": {
                 action: sum(a == action for a, _ in planned)
                 for action in ("create", "update", "unchanged")
@@ -2072,6 +2187,7 @@ def sync_unused_credentials(
             created = updated = reverted = 0
             kept_models: list[str] = []
             reverted_models: list[dict] = []
+            unhealthy_models: list[dict] = []
             create_failures: list[dict] = []
             for action, body in planned:
                 uid = body["model_info"]["credential_auto_sync_model_id"]
@@ -2091,24 +2207,29 @@ def sync_unused_credentials(
                         "model_info": {**body["model_info"], "id": model_id},
                     })
                     if mode == "chat" and model_id:
-                        health = _probe_new_deployment(client, model_id, probe_fn=probe)
-                        if health not in ("ok", "rate_limited"):
-                            cooldown = {"ts": now_ts, "reason": health}
-                            if health == "budget_exceeded":
-                                failed_creds[cred_name] = cooldown
-                            else:
-                                failed_models[f"{cred_name}::{uid}"] = cooldown
-                            original = {
-                                "model": body["model_name"], "id": uid, "reason": health,
-                            }
-                            pending_cleanup[model_id] = {**original, "credential": cred_name}
-                            save_sync_state()
-                            if finish_cleanup(model_id):
-                                reverted += 1
-                                reverted_models.append(original)
-                            if health == "budget_exceeded":
-                                break
-                            continue
+                        # Probe for reporting and cooldown only. Registration is
+                        # not conditional on the first token: a provider can be
+                        # briefly unhealthy or rate-limited and still must be
+                        # discoverable once it recovers.
+                        key = f"{cred_name}::{uid}"
+                        reason = (
+                            (failed_models.get(key) or {}).get("reason")
+                            or (failed_creds.get(cred_name) or {}).get("reason")
+                        )
+                        if not reason:
+                            health = _probe_new_deployment(client, model_id, probe_fn=probe)
+                            if health not in ("ok", "rate_limited"):
+                                reason = health
+                                cooldown = {"ts": now_ts, "reason": health}
+                                if health == "budget_exceeded":
+                                    failed_creds[cred_name] = cooldown
+                                else:
+                                    failed_models[key] = cooldown
+                                save_sync_state()
+                        if reason:
+                            unhealthy_models.append({
+                                "model": body["model_name"], "id": uid, "reason": reason,
+                            })
                     created += 1
                     kept_models.append(body["model_name"])
                 elif action == "update":
@@ -2128,6 +2249,7 @@ def sync_unused_credentials(
                 "reverted": reverted,
                 "kept_models": kept_models,
                 "reverted_models": reverted_models,
+                "unhealthy_models": unhealthy_models,
                 "create_failures": create_failures,
             })
             total_created += created

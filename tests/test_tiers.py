@@ -3,6 +3,10 @@ import unittest
 from auto_router_pool import tiers
 
 
+def ladder(**pairs):
+    return {effort: {"index": index, "in": 1, "out": 1} for effort, index in pairs.items()}
+
+
 class RoutersTest(unittest.TestCase):
     def setUp(self):
         self.routers = tiers.routers(
@@ -99,11 +103,11 @@ class RoutersTest(unittest.TestCase):
             "free": {"high": {"index": 52.0, "in": 3, "out": 15}},
         }
         plain = tiers.routers(
-            "primary", "premium", "budget", "runner", ("micro",), ladders=ladders
+            "primary", "premium", "budget", "runner", ("micro",), ladders=ladders, band=3.0
         )
         boosted = tiers.routers(
             "primary", "premium", "budget", "runner", ("micro",),
-            ladders=ladders, free_models={"free"},
+            ladders=ladders, band=3.0, free_models={"free"},
         )
         self.assertEqual(plain["auto-classify"], boosted["auto-classify"])
         self.assertTrue(
@@ -122,6 +126,45 @@ class RoutersTest(unittest.TestCase):
     def test_monitoring_starts_on_the_budget_model(self):
         self.assertEqual(self.routers["auto-advisor"]["SIMPLE"][0], ("budget", "medium"))
         self.assertEqual(self.routers["auto-advisor"]["COMPLEX"][0], ("primary", "medium"))
+
+    def test_tier_membership_comes_from_the_roster_not_a_template(self):
+        ladders = {
+            "p": ladder(max=55.0),
+            "m": ladder(max=60.0),
+            "b": ladder(max=45.0),
+            "r": ladder(max=50.0),
+            "extra": ladder(max=52.0),
+            "weak": ladder(max=40.0),
+        }
+        routers = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders, band=3.0,
+            floors={"budget": 40.0, "primary": 50.0, "premium": 57.0},
+        )
+        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
+        self.assertIn("extra", code)
+        self.assertIn("p", code)
+        self.assertNotIn("weak", code)
+
+    def test_a_complete_task_scale_sets_tier_membership(self):
+        # Aggregate index says the opposite: hero is weak overall but strongest
+        # on the task, weak is strong overall but fails the task floor.
+        aggregate = {
+            "p": ladder(max=60.0), "m": ladder(max=65.0), "b": ladder(max=30.0),
+            "r": ladder(max=55.0), "hero": ladder(max=40.0), "weak": ladder(max=70.0),
+        }
+        task = {
+            "p": ladder(max=60.0), "m": ladder(max=65.0), "b": ladder(max=30.0),
+            "r": ladder(max=55.0), "hero": ladder(max=90.0), "weak": ladder(max=10.0),
+        }
+        routers = tiers.routers(
+            "p", "m", "b", "r", (), ladders=aggregate, band=3.0,
+            floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
+            task_ladders={"auto": task},
+            task_floors={"auto": {"budget": 30.0, "primary": 60.0, "premium": 65.0}},
+        )
+        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
+        self.assertIn("hero", code)
+        self.assertNotIn("weak", code)
 
     def test_top_tier_uses_each_models_peak_effort(self):
         routers = tiers.routers(

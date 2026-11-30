@@ -38,7 +38,7 @@ def changed_scores(hashes: dict[str, str], previous: dict[str, str]) -> list[str
 
 # Operators only route long-context traffic, so a group below this window is not
 # a candidate: it would either be filtered out per request or truncate silently.
-MIN_INPUT_TOKENS = 200_000
+MIN_INPUT_TOKENS = 128_000
 
 
 def input_window(rows: list[dict], name: str, *, include_blocked: bool = False) -> int:
