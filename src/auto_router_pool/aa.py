@@ -21,6 +21,21 @@ DEFAULT_TTL = 7 * 24 * 3600
 # transient miss or a new release is picked up without refetching every run.
 NEGATIVE_TTL = 24 * 3600
 MARKERS = ('"initialModels":[', '"models":[')
+
+# Per-task evals AA publishes alongside the aggregate index. They are the raw
+# material for a task-specific tier floor: the same eval is already on one scale
+# across models, so linking several evals is a percentile/equating problem, not
+# a comparison of unlike percentages.
+TASK_FIELDS = (
+    "aime25", "gpqa", "hle", "hleDiamond", "livecodebench", "scicode",
+    "tau2", "tauBanking", "terminalBench21", "terminalBench40",
+    "terminalBench41", "terminalBenchScience", "terminalbenchHard",
+    "gdpval", "ifbench", "mmmuPro", "critpt", "critptAgenticHard",
+    "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
+    "lcr", "omniscience", "frontierCode", "frontierCode20",
+    "frontierphysics", "apexAgents", "analystAgent", "vials",
+    "mkaClimbWsr",
+)
 STRUCTURAL = ("missing_array", "fetch_error")
 
 
@@ -29,7 +44,7 @@ class LayoutError(ValueError):
 
 
 def parse_variants(html: str, slug: str) -> dict[str, dict]:
-    """Extract ``{effort: {index, in, out}}`` for one model slug."""
+    """Extract ``{effort: {index, in, out, tasks}}`` for one model slug."""
     text = html.replace("\\", "")
     for marker in MARKERS:
         pos = text.find(marker)
@@ -52,11 +67,19 @@ def parse_variants(html: str, slug: str) -> dict[str, dict]:
         effort = (model.get("effort") or {}).get("slug") or (
             "max" if name == slug else name[len(slug) + 1 :]
         )
+        tasks = {
+            field: model[field]
+            for field in TASK_FIELDS
+            if isinstance(model.get(field), (int, float))
+            and not isinstance(model.get(field), bool)
+        }
         variants[effort] = {
             "index": index,
             "in": model.get("price1mInputTokens"),
             "out": model.get("price1mOutputTokens"),
         }
+        if tasks:
+            variants[effort]["tasks"] = tasks
     return variants
 
 

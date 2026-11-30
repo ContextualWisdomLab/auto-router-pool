@@ -29,6 +29,8 @@ interval-cover problem, which ``schedule`` solves by the greedy sweep.
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+
 # Index points a chain may differ by and still be treated as one score. Chosen
 # just above the gap between neighbouring rungs (xhigh -> high is ~1.5 on the
 # roster this was measured on) so a fallback cannot silently drop a rung.
@@ -201,6 +203,46 @@ def roles(ladders: dict) -> dict[str, tuple | None]:
     )
     return chosen
 
+
+def equated(ladders: dict, tasks) -> dict:
+    """Ladders whose index is an equipercentile composite of task scores.
+
+    Raw scores on different benchmarks are not comparable percentages, so each
+    task is linked to a common scale by its roster percentile (equipercentile
+    equating, Kolen & Brennan 2014), then averaged over the tasks the rung
+    actually reports. The result is on the same 0-100 scale as ``index``, so a
+    task-specific floor can be compared with aggregate scores. Rungs with no
+    task score are dropped rather than scored as zero.
+    """
+    tasks = tuple(tasks)
+    values: dict[str, list[float]] = {task: [] for task in tasks}
+    for variants in (ladders or {}).values():
+        for entry in (variants or {}).values():
+            for task in tasks:
+                score = (entry.get("tasks") or {}).get(task)
+                if isinstance(score, (int, float)) and not isinstance(score, bool):
+                    values[task].append(score)
+    values = {task: sorted(scores) for task, scores in values.items() if scores}
+
+    def percentile(task: str, score: float) -> float:
+        scores = values[task]
+        low = bisect_left(scores, score)
+        high = bisect_right(scores, score)
+        # Midrank on a 0-1 scale: the worst score maps to 0, the best to 1.
+        return (low + (high - 1)) / 2 / max(len(scores) - 1, 1)
+
+    out = {}
+    for name, variants in (ladders or {}).items():
+        converted = {}
+        for effort, entry in (variants or {}).items():
+            reported = entry.get("tasks") or {}
+            scored = [percentile(task, reported[task]) for task in tasks if task in reported]
+            if not scored:
+                continue
+            converted[effort] = {**entry, "index": 100 * sum(scored) / len(scored)}
+        if converted:
+            out[name] = converted
+    return out
 
 def place(models, ladders: dict, band: float = SPREAD, profile=DEFAULT_PROFILE,
           free_models=()) -> dict:

@@ -12,7 +12,8 @@ def page(models):
 
 MODELS = [
     {"slug": "brand-2-sol", "effort": {"slug": "max"},
-     "intelligenceIndex": 57.3, "price1mInputTokens": 2, "price1mOutputTokens": 10},
+     "intelligenceIndex": 57.3, "price1mInputTokens": 2, "price1mOutputTokens": 10,
+     "livecodebench": 0.81, "tau2": 0.72, "name": "ignored text"},
     {"slug": "brand-2-sol-high", "effort": {"slug": "high"},
      "intelligenceIndex": 54.9, "price1mInputTokens": 2, "price1mOutputTokens": 10},
     {"slug": "brand-2-sol-low", "effort": {"slug": "low"},
@@ -28,6 +29,11 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(sorted(variants), ["high", "low", "max"])
         self.assertEqual(variants["max"]["index"], 57.3)
         self.assertEqual(variants["high"]["in"], 2)
+
+    def test_task_scores_travel_with_each_rung(self):
+        variants = aa.parse_variants(page(MODELS), "brand-2-sol")
+        self.assertEqual(variants["max"]["tasks"], {"livecodebench": 0.81, "tau2": 0.72})
+        self.assertNotIn("tasks", variants["high"])
 
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
