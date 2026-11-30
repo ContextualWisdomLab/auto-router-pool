@@ -37,7 +37,7 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from .assign import SPREAD, grow, place
+from .assign import DEFAULT_PROFILE, EFFORT_ORDER, grow, members, place
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
@@ -232,6 +232,71 @@ def _frontier(premium, primary, runner_up, top, ladders, band, free_models=()):
     )
 
 
+# Which LP role's measured index sets each tier's quality floor. A tier is then
+# every model that reaches that floor, never a hand-written model list.
+TIER_FLOORS = {
+    "auto": {
+        T_SIMPLE: "budget", T_CHAT: "budget", T_CODE: "primary",
+        T_OPS: "premium", T_VISION: "primary",
+    },
+    "auto-classify": {
+        "SIMPLE": "budget", "MEDIUM": "budget",
+        "COMPLEX": "primary", "REASONING": "premium",
+    },
+    "auto-strix": {
+        "SIMPLE": "budget", "MEDIUM": "primary",
+        "COMPLEX": "premium", "REASONING": "premium",
+    },
+    "auto-advisor": {
+        "SIMPLE": "budget", "MEDIUM": "budget",
+        "COMPLEX": "primary", "REASONING": "premium",
+    },
+}
+
+
+# AA task evals that define each router's quality scale. They are only used
+# when every candidate reports at least one of them: a partial scale would drop
+# unscored models from every tier, so the caller falls back to the aggregate
+# index instead.
+TIER_TASKS = {
+    "auto": (
+        "scicode", "frontierCode", "frontierCode20", "terminalBench40",
+        "terminalBench41", "gdpval", "lcr", "healthbench",
+    ),
+    "auto-classify": ("scicode", "frontierCode", "gdpval", "hle", "hleDiamond"),
+    "auto-strix": (
+        "scicode", "frontierCode", "terminalBench40", "terminalBench41",
+        "terminalBenchScience",
+    ),
+    "auto-advisor": ("gdpval", "hle", "scicode", "lcr"),
+}
+
+
+def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
+                  profiles: dict, allow, micro=(), free_models=(), caps=None) -> dict:
+    """Replace a template's model list with the roster's qualifying models."""
+    plan = TIER_FLOORS.get(name, {})
+    out = {}
+    for tier, entries in tier_map.items():
+        role = plan.get(tier)
+        if tier in MEDIA_TIERS or tier == FRONTIER or role not in (floors or {}):
+            out[tier] = entries
+            continue
+        out[tier] = members(
+            ladders, floors[role], profiles.get(tier, DEFAULT_PROFILE),
+            allow=lambda model, tier=tier: allow(tier, model),
+            free_models=free_models,
+            caps=(caps or {}).get(role),
+        ) or entries
+    # ``--micro`` is an operator override, not a template: keep the named light
+    # models in front even when the roster has not measured them yet.
+    light = T_SIMPLE if name == "auto" else "SIMPLE"
+    if micro and light in out:
+        chosen = [model for model in micro if model not in dict(out[light])]
+        out[light] = [(model, "low") for model in chosen] + out[light]
+    return out
+
+
 def auto_tiers(
     primary: str,
     premium: str,
@@ -240,7 +305,7 @@ def auto_tiers(
     micro=(),
     top=None,
     ladders=None,
-    band: float = SPREAD,
+    band: float | None = None,
     specialized=None,
     free_models=(),
 ):
@@ -355,11 +420,16 @@ def routers(
     micro=(),
     top=None,
     ladders=None,
-    band: float = SPREAD,
+    band: float | None = None,
     per_tier: int | None = None,
     windows=None,
     specialized=None,
     free_models=(),
+    floors=None,
+    task_ladders=None,
+    task_floors=None,
+    task_caps=None,
+    caps=None,
 ):
     """Map router name -> tier spec.
 
@@ -391,10 +461,29 @@ def routers(
         "auto-strix": STRIX_PROFILE,
         "auto-advisor": ADVISOR_PROFILE,
     }
+    task_ladders = task_ladders or {}
+    task_floors = task_floors or {}
+    task_caps = task_caps or {}
+
+    def score_map(name):
+        # A task scale is only usable when it covers every candidate and has a
+        # floor for every role; otherwise the aggregate index stays in charge.
+        return task_ladders.get(name) if name in task_floors else ladders
+
+    if ladders and (floors or task_floors):
+        maps = {
+            name: derived_tiers(
+                name, tier_map, score_map(name), task_floors.get(name, floors),
+                profiles[name], allow, micro,
+                () if name == "auto-classify" else free_models,
+                caps=task_caps.get(name) or caps,
+            )
+            for name, tier_map in maps.items()
+        }
     if ladders:
         maps = {
             name: grow(
-                tier_map, ladders, per_tier, band, windows, profiles[name], allow,
+                tier_map, score_map(name), per_tier, band, windows, profiles[name], allow,
                 # The classification group keeps its order: a free model is a
                 # cost win for routed work, but the classifier needs stable,
                 # predictable labels, not the cheapest model that answers.
@@ -404,8 +493,6 @@ def routers(
         }
     return maps
 
-
-EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 
 
 def clamp_effort(effort: str | None, allowed) -> str | None:

@@ -163,6 +163,14 @@ Intelligence Index (2026-11), three variants of the same roster:
 The budget variant at `low` scores a third of what it does at `max`, so the light
 tiers run it at `medium`/`high`.
 
+Run cost also depends on how much output each rung produces. Those multipliers
+are calibrated on every refresh through LiteLLM's `/spend/logs/v2`: per model,
+the median completion tokens at a rung divided by that model's median at
+`medium`, then the median ratio across models. Rungs backed by fewer than two
+models, and the whole ladder when no request carries a routing decision, keep
+the policy values. The applied numbers and sample counts are reported as
+`effort_calibration` in the run summary.
+
 A tier's entries are fallbacks for the same request, so the frontier tier is
 placed for **equal score** instead of at each model's own peak. The placement is
 a small integer program (`assign.place`): maximise the chain's assumed score `T`

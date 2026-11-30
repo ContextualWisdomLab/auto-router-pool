@@ -17,8 +17,10 @@ class PlaceTest(unittest.TestCase):
         self.ladders = {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}
 
     def test_target_is_the_weakest_ceiling(self):
-        placed = assign.place(["astra", "sol", "old"], self.ladders)
+        placed = assign.place(["astra", "sol", "old"], self.ladders, band=3.0)
         self.assertEqual(placed["target"], 54.66)
+        # Reasoning tokens make a higher rung dearer, so the cheapest qualifying
+        # rung wins and the fallbacks stay near the tier floor.
         self.assertEqual(
             placed["entries"],
             [("astra", "medium", 57.05), ("sol", "high", 54.84), ("old", "max", 54.66)],
@@ -44,7 +46,9 @@ class PlaceTest(unittest.TestCase):
         )
         self.assertEqual(placed["entries"][0], ("pricey", "medium", 55.0))
 
-    def test_equal_price_takes_the_lower_rung(self):
+    def test_reasoning_cost_breaks_the_price_tie(self):
+        # Same list price, but max emits more reasoning tokens, so the LP must
+        # not buy max for a two-point gain.
         flat = {
             "max": {"index": 60.0, "in": 1, "out": 1},
             "high": {"index": 56.0, "in": 1, "out": 1},
@@ -53,6 +57,18 @@ class PlaceTest(unittest.TestCase):
             ["flat", "anchor"], {"flat": flat, "anchor": ladder(max=55.0)}, band=8.0
         )
         self.assertEqual(placed["entries"][0], ("flat", "high", 56.0))
+
+    def test_equal_price_does_not_throttle_a_model_to_fit(self):
+        # Fable 5.1 peaks at xhigh (50.04); max measures 49.28. Fitting it to
+        # opus-5-5 medium (48.26) must not cost the model its better rung.
+        flat = {
+            "max": {"index": 49.28, "in": 10, "out": 50},
+            "xhigh": {"index": 50.04, "in": 10, "out": 50},
+        }
+        placed = assign.place(
+            ["flat", "anchor"], {"flat": flat, "anchor": ladder(max=48.26)}, band=2.0
+        )
+        self.assertEqual(placed["entries"][0], ("flat", "xhigh", 50.04))
 
     def test_frontier_chain_prefers_the_free_model(self):
         ladders = {
@@ -73,11 +89,82 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual(placed["entries"], [])
 
 
+class ResolutionTest(unittest.TestCase):
+    def test_band_is_the_median_gap_between_adjacent_rungs(self):
+        ladders = {
+            "a": ladder(low=50.0, medium=51.0, high=53.0),
+            "b": ladder(low=60.0, high=62.0),
+        }
+        # The finest measurable step, not the typical one.
+        self.assertEqual(assign.resolution(ladders), 1.0)
+
+    def test_no_ladder_means_no_admissible_padding(self):
+        self.assertEqual(assign.resolution({"a": ladder(max=50.0)}), 0.0)
+        self.assertEqual(assign.resolution({}), 0.0)
+
+    def test_place_uses_the_measured_resolution_not_a_constant(self):
+        # The roster resolves one index point, so a model 1.5 points away is
+        # not the same score even though a hardcoded ±3 band would say it is.
+        ladders = {
+            "a": ladder(low=50.0, medium=51.0),
+            "b": ladder(max=53.5),
+            "c": ladder(max=52.0),
+        }
+        placed = assign.place(["a", "b", "c"], ladders)
+        self.assertEqual(placed["target"], 51.0)
+        self.assertEqual([model for model, _, _ in placed["entries"]], ["a", "c"])
+        self.assertEqual(placed["skipped"], ["b"])
+
+
+class EfficiencyTest(unittest.TestCase):
+    def test_price_per_index_is_read_separately(self):
+        self.assertEqual(
+            assign.efficiency({"index": 50, "in": 5, "out": 10}), (0.1, 0.2)
+        )
+        self.assertEqual(
+            assign.efficiency({"index": 0, "in": 1, "out": 2}),
+            (float("inf"), float("inf")),
+        )
+
+    def test_caps_exclude_a_dear_model_that_meets_the_floor(self):
+        ladders = {
+            "cheap": {"max": {"index": 60.0, "in": 1, "out": 2}},
+            "dear": {"max": {"index": 60.0, "in": 9, "out": 18}},
+        }
+        drawn = assign.members(ladders, 50.0, caps=(0.05, 0.1))
+        self.assertEqual([name for name, _ in drawn], ["cheap"])
+
+
+class EquateTest(unittest.TestCase):
+    def test_different_benchmarks_are_linked_by_roster_percentile(self):
+        ladders = {
+            "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
+            "b": {"max": {"index": 1.0, "tasks": {"code": 0.5, "tau": 0.8}}},
+            "c": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+            "unscored": {"max": {"index": 1.0}},
+        }
+        converted = assign.equated(ladders, ("code", "tau"))
+        self.assertNotIn("unscored", converted)
+        # b is strong on both tasks, a only on code, c on neither.
+        self.assertGreater(converted["b"]["max"]["index"], converted["a"]["max"]["index"])
+        self.assertGreater(converted["a"]["max"]["index"], converted["c"]["max"]["index"])
+
+    def test_a_missing_task_does_not_count_as_zero(self):
+        ladders = {
+            "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
+            "c": {"max": {"index": 1.0, "tasks": {"code": 0.5}}},
+            "d": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+        }
+        converted = assign.equated(ladders, ("code", "tau"))
+        # c's code score is exactly mid-roster; the absent tau is not zero.
+        self.assertEqual(converted["c"]["max"]["index"], 50.0)
+
+
 class FrontierTest(unittest.TestCase):
     def test_frontier_is_placed_for_equal_score(self):
         routers = tiers.routers(
             "sol", "astra", "budget", "old", (), {},
-            ladders={"astra": ASTRA, "sol": SOL, "old": OLD_SOL},
+            ladders={"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, band=3.0,
         )
         frontier = routers["auto"]["최고난도 추론·심층 연구·복잡한 장기 작업"]
         self.assertEqual(frontier, [("astra", "medium"), ("sol", "high"), ("old", "max")])
@@ -93,8 +180,9 @@ class FrontierTest(unittest.TestCase):
                 self.assertLessEqual(len(entries), 4, tier)
                 names = [model for model, _ in entries]
                 self.assertEqual(len(names), len(set(names)), tier)
+        # The roster resolves ~0.4 index points, so only a genuine match pads.
         vision = routers["auto"][tiers.T_VISION]
-        self.assertEqual(len(vision), 3)
+        self.assertEqual(len(vision), 2)
 
     def test_frontier_keeps_peak_efforts_without_ladders(self):
         routers = tiers.routers("sol", "astra", "budget", "old", (), {"astra": "max"})
@@ -163,7 +251,7 @@ class CostTest(unittest.TestCase):
     def test_profile_decides_the_cheapest_rung(self):
         # Same two rungs, opposite winners depending on the token mix.
         rungs = assign._rungs({
-            "max": {"index": 60.0, "in": 0.1, "out": 40.0},
+            "max": {"index": 60.0, "in": 0.1, "out": 10.0},
             "high": {"index": 58.0, "in": 6.0, "out": 0.2},
         })
         self.assertEqual(assign._cheapest(rungs, 58.0, 3.0, "extract")["effort"], "max")
@@ -174,7 +262,7 @@ class GrowTest(unittest.TestCase):
     def test_pads_a_tier_with_same_score_fallbacks(self):
         tier_map = {"frontier": [("old", "max")]}
         grown = assign.grow(
-            tier_map, {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, limit=4
+            tier_map, {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, limit=4, band=3.0
         )
         # Equal price, so the higher measured index comes first.
         self.assertEqual(
@@ -186,10 +274,10 @@ class GrowTest(unittest.TestCase):
         # Every model whose ladder reaches the tier score inside the band joins,
         # so the size is a result of the constraints rather than a parameter.
         ladders = {"astra": ASTRA, "sol": SOL, "old": OLD_SOL, "anchor": ladder(max=55.0)}
-        grown = assign.grow({"frontier": [("old", "max")]}, ladders)
+        grown = assign.grow({"frontier": [("old", "max")]}, ladders, band=3.0)
         self.assertEqual(
             [model for model, _ in grown["frontier"]],
-            ["old", "astra", "anchor", "sol"],
+            ["old", "astra", "sol", "anchor"],
         )
 
     def test_models_below_the_tier_score_are_not_added(self):
@@ -199,10 +287,23 @@ class GrowTest(unittest.TestCase):
         )
         self.assertEqual(grown["frontier"], [("astra", "max")])
 
+    def test_padding_keeps_the_tier_in_equilibrium(self):
+        # The base measures 48.26. Fable 5.1 joins at max (49.28), the rung
+        # closest to the floor, not at xhigh (50.04).
+        ladders = {
+            "base": ladder(medium=48.26),
+            "fable": {
+                "max": {"index": 49.28, "in": 10, "out": 50},
+                "xhigh": {"index": 50.04, "in": 10, "out": 50},
+            },
+        }
+        grown = assign.grow({"tier": [("base", "medium")]}, ladders, band=3.0)
+        self.assertIn(("fable", "xhigh"), grown["tier"])
+
     def test_limit_is_never_exceeded(self):
         tier_map = {"tier": [("old", "max")]}
         grown = assign.grow(
-            tier_map, {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, limit=2
+            tier_map, {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, limit=2, band=3.0
         )
         self.assertEqual(grown["tier"], [("old", "max"), ("astra", "medium")])
 
@@ -236,6 +337,7 @@ class GrowTest(unittest.TestCase):
             tier_map,
             {"astra": ASTRA, "sol": SOL, "old": OLD_SOL},
             limit=4,
+            band=3.0,
             windows={"old": 400000, "sol": 272000, "astra": 1000000},
         )
         self.assertEqual([model for model, _ in grown["tier"]], ["old", "astra"])
@@ -261,7 +363,7 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(tiers[0]["covered"], 62.0)
 
     def test_unrated_models_add_no_tiers(self):
-        tiers = assign.schedule(["astra", "ghost"], {"astra": ASTRA})
+        tiers = assign.schedule(["astra", "ghost"], {"astra": ASTRA}, band=3.0)
         self.assertEqual([tier["target"] for tier in tiers], [45.65, 57.05, 60.29])
         for tier in tiers:
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])

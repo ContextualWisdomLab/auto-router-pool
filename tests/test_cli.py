@@ -247,6 +247,8 @@ class DeploymentClient:
         self.calls = {}
 
     def get(self, path, timeout=None):
+        if "spend/logs" in path:
+            return {"data": []}
         model_id = path.split("model_id=", 1)[1]
         index = self.calls.get(model_id, 0)
         self.calls[model_id] = index + 1
@@ -391,6 +393,8 @@ class RefreshTest(unittest.TestCase):
         return {"max": entry}, None
 
     def get(self, path):
+        if path.startswith("/spend/logs/v2"):
+            return {"data": []}
         if path == self.fallback_error_at:
             return {"error_status": 503}
         if path == "/model/info":

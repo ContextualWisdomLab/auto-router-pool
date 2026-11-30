@@ -18,7 +18,14 @@ Applied consistently:
 
 - `assign.roles` picks each role by cheapest model above a roster-derived floor.
 - `assign.place` / `assign.schedule` keep a tier's fallbacks score-equal and
-  minimise its run cost.
+  minimise its run cost. The admissible spread is `assign.resolution`, the
+  finest gap between measured adjacent rungs, never a written-down band.
+- Within a tier, equal cost is broken by the highest measured index. A model is
+  never throttled to a rung with a lower index just to fit a cheaper tier:
+  `fable-5-1` belongs at xhigh (50.04), not max (49.28).
+- Tier members are not named in a template. Each tier's floor is the measured
+  index of the LP role for that level (`TIER_FLOORS`), and every model that can
+  reach the floor is a member (`assign.members`).
 - `pool.pick_default` picks the cheapest model whose serving rung still meets the
   budget-tier floor. The frontier is never the default merely because it scores
   highest.
@@ -32,7 +39,8 @@ Rules that follow:
    Derive every floor and tolerance from the measured roster.
 2. When a new assignment is added, write its program in the docstring and a test
    that proves a cheaper qualifying option beats an expensive higher-scoring one.
-3. A tie may use quality or the caller's preference order, but cost is decided
-   first.
+3. A tie is settled by performance, then effort: cost first, then the highest
+   measured index inside the tier's resolution, then the cheaper rung. Never
+   pick a lower-index rung to make a model fit a lower tier.
 4. If the floor is unreachable, relax the floor explicitly and report it; do not
    silently fall back to the most expensive candidate.

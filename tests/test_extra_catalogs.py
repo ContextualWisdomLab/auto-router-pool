@@ -214,6 +214,10 @@ class LMStudioTest(unittest.TestCase):
         },
     ]
 
+    def test_multiple_endpoints_are_parsed_from_one_credential_setting(self):
+        with mock.patch.dict(os.environ, {"LMSTUDIO_CREDENTIAL": "lmstudio, macbook , lmstudio"}):
+            self.assertEqual(extra.lmstudio_credentials(), ("lmstudio", "macbook"))
+
     def test_plans_chat_vlm_and_embedding_models_with_zero_cost(self):
         planned = extra.plan_lmstudio(
             self.MODELS, [], "http://172.21.0.1:12340/v1"
@@ -534,39 +538,52 @@ class UnusedCredentialsTest(unittest.TestCase):
                              "registry ceiling would be exceeded")
             self.assertEqual(summary["created"], 0)
 
-    def test_failed_deletes_are_retried_and_cooldown_survives_later_errors(self):
+    def test_unhealthy_registration_is_kept_and_cooled_down(self):
         for health in ("unhealthy", "budget_exceeded"):
             with self.subTest(health=health), tempfile.TemporaryDirectory() as home_str:
                 home = Path(home_str)
                 client = FakeClient()
                 client.get = mock.Mock(return_value={"credentials": [{"credential_name": "new"}]})
-                client.post = mock.Mock(side_effect=[{"model_id": "dep"}, {"error_status": 503}, {}])
+                client.post = mock.Mock(return_value={"model_id": "dep"})
                 discover = lambda _: [{"credential": "new", "provider": "openai",
                                       "models": [{"id": "bad"}]}]
                 first = extra.sync_unused_credentials(
                     client, home, [], apply=True, discover=discover,
                     probe=lambda *_: health, now=1000,
                 )
+                self.assertEqual(first["created"], 1)
                 self.assertEqual(first["reverted"], 0)
-                self.assertEqual(first["pending_cleanup"]["dep"]["error_status"], 503)
-                state_path = home / "unused-credentials-sync-state.json"
-                snapshot = state_path.read_text()
-                extra.sync_unused_credentials(client, home, [], discover=discover, now=1001)
-                self.assertEqual(state_path.read_text(), snapshot)
-
-                second = extra.sync_unused_credentials(
-                    client, home, [], apply=True, discover=discover, now=1002,
+                self.assertEqual(first["pending_cleanup"], {})
+                self.assertEqual(
+                    first["credentials"]["new"]["unhealthy_models"][0]["reason"], health
                 )
-                self.assertEqual(second["reverted"], 1)
-                self.assertEqual(second["pending_cleanup"], {})
-                self.assertEqual(client.post.call_args_list[-2:],
-                                 [mock.call("/model/delete", {"id": "dep"})] * 2)
+                self.assertNotIn("/model/delete", [c[1] for c in client.calls])
+                saved = json.loads(
+                    (home / "unused-credentials-sync-state.json").read_text()
+                )
+                if health == "budget_exceeded":
+                    self.assertEqual(saved["failed_credentials"]["new"]["reason"], health)
+                else:
+                    self.assertEqual(saved["failed_models"]["new::bad"]["reason"], health)
+
+                # The next run sees the kept deployment and does not duplicate it.
+                existing = [{
+                    "model_name": "bad",
+                    "litellm_params": {"litellm_credential_name": "new"},
+                    "model_info": {"id": "dep"},
+                }]
+                second = extra.sync_unused_credentials(
+                    client, home, existing, apply=True, discover=discover,
+                    probe=lambda *_: "ok", now=1002,
+                )
+                self.assertEqual(second["created"], 0)
+                self.assertNotIn("/model/delete", [c[1] for c in client.calls])
 
         with tempfile.TemporaryDirectory() as home_str:
             home = Path(home_str)
             client = FakeClient()
             client.get = mock.Mock(return_value={"credentials": [{"credential_name": "new"}]})
-            client.post = mock.Mock(side_effect=[{"model_id": "bad"}, {}, OSError("later create")])
+            client.post = mock.Mock(side_effect=[{"model_id": "bad"}, OSError("later create")])
             with self.assertRaisesRegex(OSError, "later create"):
                 extra.sync_unused_credentials(
                     client, home, [], apply=True, probe=lambda *_: "unhealthy",
@@ -638,6 +655,34 @@ class UnusedCredentialsTest(unittest.TestCase):
         )
         self.assertEqual(replan[0][0], "unchanged")
 
+    def test_second_account_inherits_the_manual_deployments_attributes(self):
+        existing = [{
+            "model_name": "k-exaone_v2.5",
+            "litellm_params": {
+                "model": "openai/k-exaone_v2.5",
+                "litellm_credential_name": "exaone2",
+                "temperature": 1.0,
+                "top_p": 0.95,
+            },
+            "model_info": {
+                "id": "manual-1",
+                "aa_base_model": "glm-5-3",
+                "is_free": True,
+                "reasoning_effort_levels": ["low", "high", "max"],
+                "max_input_tokens": 524288,
+            },
+        }]
+        planned = extra.plan_credential_models(
+            "exaone1", "openai", "https://api.exaone.ai/v1",
+            [{"id": "k-exaone_v2.5", "mode": "chat"}], existing,
+        )
+        action, body = planned[0]
+        self.assertEqual(action, "create")
+        self.assertEqual(body["model_info"]["aa_base_model"], "glm-5-3")
+        self.assertTrue(body["model_info"]["is_free"])
+        self.assertEqual(body["model_info"]["max_input_tokens"], 524288)
+        self.assertEqual(body["litellm_params"]["top_p"], 0.95)
+
     def test_dated_snapshots_are_skipped_when_base_alias_exists(self):
         models = [
             {"id": "gpt-5.4", "mode": "chat"},
@@ -647,7 +692,7 @@ class UnusedCredentialsTest(unittest.TestCase):
         planned = extra.plan_credential_models("openai-new", "OpenAI", "", models, [])
         self.assertEqual([b["model_name"] for _, b in planned], ["gpt-5.4"])
 
-    def test_sync_probes_and_reverts_unhealthy_with_cooldown_and_short_circuits_budget(self):
+    def test_sync_keeps_unhealthy_and_budget_cooldown_models(self):
         class CredClient(FakeClient):
             def __init__(self):
                 super().__init__()
@@ -706,14 +751,18 @@ class UnusedCredentialsTest(unittest.TestCase):
                 discover=lambda targets: [d for d in discovered if d["credential"] in targets],
                 now=1000.0,
             )
-            self.assertEqual(report["created"], 1)
-            self.assertEqual(report["reverted"], 2)
-            # dep-1 (bad-model) and dep-3 (gpt-a, budget_exceeded) deleted; gpt-b skipped via short-circuit
+            self.assertEqual(report["created"], 4)
+            self.assertEqual(report["reverted"], 0)
             deletes = [c[2]["id"] for c in client.calls if c[0] == "POST" and c[1] == "/model/delete"]
-            self.assertEqual(deletes, ["dep-1", "dep-3"])
-            self.assertEqual(report["credentials"]["sub-ok"]["kept_models"], ["good-model"])
+            self.assertEqual(deletes, [])
+            self.assertEqual(report["credentials"]["sub-ok"]["kept_models"],
+                             ["bad-model", "good-model"])
+            self.assertEqual(
+                [item["model"] for item in report["credentials"]["sub-ok"]["unhealthy_models"]],
+                ["bad-model"],
+            )
 
-            # Second run within 24h skips cooled-down bad-model and sub-broke credential
+            # A cooldown no longer hides a model from the next plan.
             client2 = CredClient()
             report2 = extra.sync_unused_credentials(
                 client2, home, [], apply=False,
@@ -722,7 +771,12 @@ class UnusedCredentialsTest(unittest.TestCase):
                 now=1100.0,
             )
             self.assertEqual(report2["cooldown_credentials"], ["sub-broke"])
-            self.assertEqual(report2["credentials"]["sub-ok"]["models"], ["good-model"])
+            self.assertEqual(report2["credentials"]["sub-ok"]["models"], [
+                "bad-model", "good-model",
+            ])
+            self.assertEqual(report2["credentials"]["sub-broke"]["models"], [
+                "gpt-a", "gpt-b",
+            ])
 
     def test_skips_model_already_blocked_on_same_host_without_live_sibling(self):
         models = [
