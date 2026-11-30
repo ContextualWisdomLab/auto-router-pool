@@ -14,6 +14,7 @@ model id and posts the native ``state``/``questions`` body.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -32,17 +33,130 @@ LEGACY_OWNER = "experientiallabs-sync-v1"
 MAX_DEPLOYMENTS = 1024
 
 DECISION_WORDS = ("decision model", "systemone")
+SEARCH_ENDPOINT = "/v1/search"
+ROUTING_SUFFIXES = ("-openrouter", "-nim")
 COMPATIBLE = {"openai", "xai", "moonshot", "deepseek", "zai", "cognition"}
 PUBLISHERS = {
     "openai": ("OpenAI", "openai"), "anthropic": ("Anthropic", "anthropic"),
     "google": ("Google", "gemini"), "gemini": ("Google", "gemini"),
+    "vertex": ("Google", "gemini"), "vertex ai": ("Google", "gemini"),
     "xai": ("xAI", "xai"), "x.ai": ("xAI", "xai"), "x-ai": ("xAI", "xai"),
     "moonshot": ("Moonshot AI", "moonshot"), "moonshot ai": ("Moonshot AI", "moonshot"),
     "moonshotai": ("Moonshot AI", "moonshot"),
     "deepseek": ("DeepSeek", "deepseek"),
     "z.ai": ("Z.ai", "zai"), "z-ai": ("Z.ai", "zai"), "zai": ("Z.ai", "zai"),
     "cognition": ("Cognition", "cognition"),
+    "perplexity": ("Perplexity", None), "perplexity ai": ("Perplexity", None),
+    "mistral": ("Mistral AI", None), "mistralai": ("Mistral AI", None),
+    "mistral ai": ("Mistral AI", None),
+    "meta": ("Meta", None), "meta-llama": ("Meta", None),
+    "llama": ("Meta", None),
+    "qwen": ("Alibaba Qwen", None), "alibaba": ("Alibaba Qwen", None),
+    "alibaba cloud": ("Alibaba Qwen", None),
+    "cohere": ("Cohere", None), "nvidia": ("NVIDIA", None),
+    "bytedance": ("ByteDance", None), "bytedance-seed": ("ByteDance", None),
+    "inclusionai": ("InclusionAI", None), "inclusion ai": ("InclusionAI", None),
+    "greenference": ("Greenference", None), "cloudflare": ("Cloudflare", None),
+    "relace": ("Relace", None), "elevenlabs": ("ElevenLabs", None),
+    "morph": ("Morph", None), "tencent": ("Tencent", None),
 }
+# A router such as OpenRouter is not the original supplier; its model id
+# prefix (``perplexity/sonar-pro``) is. These names are only used when the
+# catalogue's maker field is absent.
+PROVIDER_PUBLISHERS = {
+    "openai": "OpenAI", "anthropic": "Anthropic", "google": "Google",
+    "gemini": "Google", "vertex": "Google", "vertex_ai": "Google",
+    "xai": "xAI", "x.ai": "xAI", "moonshot": "Moonshot AI",
+    "deepseek": "DeepSeek", "zai": "Z.ai", "z.ai": "Z.ai",
+    "perplexity": "Perplexity", "mistral": "Mistral AI", "mistralai": "Mistral AI",
+    "meta": "Meta", "meta-llama": "Meta", "qwen": "Alibaba Qwen",
+    "alibaba": "Alibaba Qwen", "cohere": "Cohere", "nvidia": "NVIDIA",
+    "bytedance": "ByteDance", "inclusionai": "InclusionAI",
+    "greenference": "Greenference", "cloudflare": "Cloudflare",
+    "relace": "Relace", "elevenlabs": "ElevenLabs", "morph": "Morph",
+    "tencent": "Tencent",
+}
+# Model families whose names survive the catalogue's missing maker field.
+FAMILY_PUBLISHERS = (
+    ("gpt", "OpenAI"), ("whisper", "OpenAI"), ("o1", "OpenAI"),
+    ("o3", "OpenAI"), ("o4", "OpenAI"), ("claude", "Anthropic"),
+    ("gemini", "Google"), ("gemma", "Google"), ("grok", "xAI"),
+    ("glm", "Z.ai"), ("kimi", "Moonshot AI"), ("qwen", "Alibaba Qwen"),
+    ("mistral", "Mistral AI"), ("codestral", "Mistral AI"),
+    ("ministral", "Mistral AI"), ("llama", "Meta"), ("muse-spark", "Meta"),
+    ("sonar", "Perplexity"), ("perplexity", "Perplexity"),
+    ("deepseek", "DeepSeek"), ("nemotron", "NVIDIA"), ("command-r", "Cohere"),
+    ("relace", "Relace"), ("scribe", "ElevenLabs"), ("morph", "Morph"),
+    ("tencent", "Tencent"),
+)
+
+
+def strip_routing_suffix(name: str) -> str:
+    """Remove a provider-routing suffix from a public model group name.
+
+    ``gpt-4o-openrouter`` and ``llama-nim`` are the same models as their bare
+    names. Keeping the suffix creates a second group that Artificial Analysis
+    cannot score, so discovery always publishes the canonical name.
+    """
+    value = str(name or "")
+    changed = True
+    while changed:
+        changed = False
+        low = value.lower()
+        for suffix in ROUTING_SUFFIXES:
+            if low.endswith(suffix) and len(value) > len(suffix):
+                value = value[: -len(suffix)]
+                changed = True
+                break
+    return value
+
+
+def _maker_key(maker) -> str:
+    value = maker.strip() if isinstance(maker, str) else ""
+    if value.casefold() in {"", "null", "none", "unknown"}:
+        return ""
+    return value.casefold()
+
+
+def _publisher(value: str) -> str | None:
+    key = _maker_key(value)
+    if not key:
+        return None
+    entry = PUBLISHERS.get(key)
+    if entry:
+        return entry[0]
+    return PROVIDER_PUBLISHERS.get(key.replace(" ", "_")) or PROVIDER_PUBLISHERS.get(key)
+
+
+def _family_publisher(*names: str) -> str | None:
+    for name in names:
+        low = str(name or "").casefold().rsplit("/", 1)[-1]
+        if not low:
+            continue
+        for prefix, publisher in FAMILY_PUBLISHERS:
+            if low == prefix or low.startswith(prefix + "-") or low.startswith(prefix + "."):
+                return publisher
+    return None
+
+
+def search_endpoint(entry: dict) -> str | None:
+    """The search route for a catalogue entry, when it is search-only.
+
+    A search model answers ``/v1/search`` rather than a conversation. It must
+    not be registered as chat: the router would send a chat turn it cannot
+    answer, and the group would sit in a tier looking healthy.
+    """
+    model = entry.get("model") or {}
+    endpoints = [str(item).lower() for item in (model.get("supported_endpoints") or [])]
+    if any("/search" in item for item in endpoints):
+        return SEARCH_ENDPOINT
+    mode = str(model.get("mode") or model.get("type") or "").lower()
+    if mode in {"search", "search_api", "search-api"}:
+        return SEARCH_ENDPOINT
+    slug = str(model.get("slug") or "").lower()
+    if slug.endswith("-search") or slug.endswith("-search-api"):
+        return SEARCH_ENDPOINT
+    return None
 
 # Gemini, Anthropic, Z.ai and xAI refuse a request that carries
 # prompt_cache_key; OpenAI still accepts it.
@@ -85,25 +199,40 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
     """
     auth = _get_json(api + "/v1/models", key, timeout)
     ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
-    public: dict[str, dict] = {}
-    offset = 0
-    while True:
+
+    def page_at(offset: int) -> dict:
         page = _get_json(
             api + "/api/models?" + urllib.parse.urlencode({"limit": 500, "offset": offset}),
             timeout=timeout,
         )
-        models = page.get("models")
-        if not isinstance(models, list):
+        if not isinstance(page.get("models"), list):
             raise ValueError("invalid public catalogue page")
-        for item in models:
+        return page
+
+    first = page_at(0)
+    total = first.get("total", 0)
+    if not isinstance(total, int) or total < 0:
+        raise ValueError("invalid public catalogue total")
+    if total > 20_000:
+        raise ValueError("public catalogue did not terminate")
+    page_size = len(first["models"])
+    if total > page_size and page_size <= 0:
+        raise ValueError("public catalogue page is empty before its total")
+    offsets = list(range(page_size, total, page_size)) if page_size else []
+    pages = [first]
+    if offsets:
+        # The catalogue is thousands of rows and each page is independent; a
+        # serial walk takes minutes. Bounded concurrency keeps the public host
+        # from seeing a burst while still finishing well inside the sync window.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(offsets))) as pool:
+            pages.extend(pool.map(page_at, offsets))
+
+    public: dict[str, dict] = {}
+    for page in pages:
+        for item in page["models"]:
             slug = ((item or {}).get("model") or {}).get("slug")
             if slug:
                 public[slug] = item
-        offset += len(models)
-        if offset >= page.get("total", 0) or not models:
-            break
-        if offset > 20_000:
-            raise ValueError("public catalogue did not terminate")
     if not ids or not public:
         raise ValueError("catalogue is empty")
     return ids, public
@@ -214,21 +343,33 @@ def prompt_cache_drop(params: dict) -> dict:
 def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict | None):
     """``(publisher, transport)`` from catalogue metadata.
 
-    Only transports verified against the upstream API are named; anything else
-    goes through the OpenAI-compatible surface, which the Experiential host
-    exposes for every chat model in its catalogue.
+    The upstream transport is often the OpenAI-compatible Experiential surface,
+    so ``openai/sonar-pro`` must not make the original supplier disappear. The
+    maker field is preferred, then the provider route, then the model-id prefix
+    and finally the model family. Only transports verified against the upstream
+    API are named; anything else goes through the OpenAI-compatible surface.
     """
     maker = model.get("maker")
-    maker = maker.strip() if isinstance(maker, str) else ""
-    if maker.casefold() in {"", "null", "none", "unknown"}:
-        maker = ""
-    publisher, native = PUBLISHERS.get(maker.casefold(), (maker, None))
+    publisher = _publisher(maker) if isinstance(maker, str) else None
+    publisher = publisher or _publisher(str(provider_route.get("provider") or ""))
+
     provider_id = provider_route.get("provider_model_id")
     provider_id = provider_id.lstrip("~") if isinstance(provider_id, str) else ""
     prefix, separator, tail = provider_id.partition("/")
-    if not maker and separator:
-        publisher, native = PUBLISHERS.get(prefix.casefold(), (prefix, None))
-    if not publisher and not native and isinstance(prices, dict):
+    if not publisher and separator:
+        publisher = _publisher(prefix)
+
+    if not publisher:
+        publisher = _family_publisher(slug, provider_id, tail)
+
+    native = None
+    for value in (maker, provider_route.get("provider"), prefix if separator else ""):
+        if isinstance(value, str) and value.strip():
+            native = PUBLISHERS.get(value.strip().casefold(), (None, None))[1]
+            if native:
+                break
+
+    if not publisher and isinstance(prices, dict):
         canonical = next(
             (
                 key for key in (slug, provider_id, tail)
@@ -238,7 +379,8 @@ def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict
         )
         if canonical:
             native = (prices.get(canonical) or {}).get("litellm_provider")
-            publisher, native = PUBLISHERS.get(str(native).casefold(), ("", None))
+            publisher = _publisher(str(native or ""))
+
     transport = native if native in COMPATIBLE or native == "anthropic" else "openai"
     return publisher or "Unknown", transport
 
@@ -268,10 +410,12 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     """
     retired = set(retired)
     planned: list[tuple[str, dict]] = []
+    planned_names: set[str] = set()
     creates = 0
     for slug in sorted(auth_ids):
         if slug in retired:
             continue
+        public_slug = strip_routing_suffix(slug)
         entry = public.get(slug)
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
@@ -291,7 +435,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if "text" not in (model.get("output_modalities") or []):
             continue
 
-        same = [row for row in rows if row.get("model_name") == slug]
+        same = [row for row in rows if row.get("model_name") == public_slug]
         owned = [
             row for row in same
             if (row.get("model_info") or {}).get(OWNER) == OWNER
@@ -320,6 +464,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
 
         publisher, transport = resolve_publisher(slug, model, provider_route, prices)
         endpoint = decisions_endpoint(entry)
+        search = None if endpoint else search_endpoint(entry)
         if batch:
             # A batch variant is often named after the group (``gpt-5.4-batch``)
             # while the provider route carries the model the batch actually
@@ -346,9 +491,9 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
                 "model": "hosted_vllm/" + slug,
                 "custom_llm_provider": "hosted_vllm",
             }
-        elif endpoint == "/v1/decisions":
-            # OpenAI's decisions shape is served by the OpenAI transport; only
-            # the native SystemOne shape needs the generic transport.
+        elif endpoint == "/v1/decisions" or search:
+            # OpenAI's decisions and search shapes are served by the OpenAI
+            # transport; only the native SystemOne shape needs the generic one.
             params = {
                 "model": "openai/" + slug,
                 "custom_llm_provider": "openai",
@@ -358,7 +503,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
                 "model": transport + "/" + slug,
                 "custom_llm_provider": transport,
             }
-        endpoints = [batch] if batch else ([endpoint] if endpoint else None)
+        endpoints = (
+            [batch] if batch
+            else ([endpoint] if endpoint else ([search] if search else None))
+        )
         params.update({
             "api_base": API if transport == "anthropic" else API + "/v1",
             "litellm_credential_name": CREDENTIAL,
@@ -375,7 +523,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         params = prompt_cache_drop(params)
 
         info = {
-            "mode": "batch" if batch else ("decisions" if endpoint else "chat"),
+            "mode": (
+                "batch" if batch
+                else ("decisions" if endpoint else ("search" if search else "chat"))
+            ),
             **(({"is_free": True}) if free else {}),
             OWNER: OWNER,
             "catalog_slug": slug,
@@ -403,7 +554,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
                 info[field] = value
         if previous:
             info["id"] = previous.get("model_info", {}).get("id")
-        body = {"model_name": slug, "litellm_params": params, "model_info": info}
+        if public_slug in planned_names:
+            continue
+        planned_names.add(public_slug)
+        body = {"model_name": public_slug, "litellm_params": params, "model_info": info}
         if previous and info.get("id"):
             action = "unchanged" if _same(previous, body) else "update"
         else:

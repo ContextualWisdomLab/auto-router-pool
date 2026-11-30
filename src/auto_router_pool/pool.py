@@ -632,31 +632,100 @@ def effort_floor(variants: dict) -> float | None:
     return min(indexes) if indexes else None
 
 
-def pick_default(rows: list[dict], candidates: dict[str, dict], preferred) -> tuple:
-    """Fallback model for a request the classifier cannot place in a tier.
+def serving_rung(rows: list[dict], name: str, variants: dict) -> tuple:
+    """``(rung, effort, basis)`` for the rung the default path actually runs at.
 
     The default path carries no ``tier_model_configs`` entry, so it runs at the
-    model's own default effort instead of the rung its best score was measured
-    at. A declared deployment default is scored at that rung; without one the
-    model is scored at its measured floor, which is what the router can promise
-    there. Ties keep the caller's preference order.
+    model's own default effort. A declared deployment default is scored at that
+    rung; without one the model is scored at its measured floor. The price comes
+    from the same rung, so a cheap-looking higher rung cannot disguise the cost
+    of the one that will really serve the request.
     """
+    effort = declared_effort(rows, name)
+    entry = variants.get(effort) if effort else None
+    if entry and entry.get("index") is not None:
+        return entry, effort, "declared"
+    rungs = [
+        (key, value) for key, value in (variants or {}).items()
+        if value.get("index") is not None
+    ]
+    if not rungs:
+        return None, None, "unmeasured"
+    _, entry = min(rungs, key=lambda item: item[1]["index"])
+    return entry, None, "floor"
+
+
+def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
+                 floor: float | None = None) -> tuple:
+    """Cheapest model that still meets the roster's quality floor.
+
+    The programme is the same one ``roles`` solves::
+
+        minimise   run cost of the default path
+        s.t.       index[serving rung] >= floor
+
+    ``floor`` is the budget role's measured index -- the quality the pool
+    already promises on its cheapest tier -- so no price or model name is
+    written into the policy. Choosing by index instead turns every request the
+    classifier cannot place into the most expensive call in the pool; the
+    default must be good enough, not the frontier. Ties break towards the higher
+    index, then towards the caller's preference order. When nothing reaches the
+    floor, the floor is relaxed rather than failing the router.
+    """
+    order = {name: position for position, name in enumerate(preferred)}
     ranked = []
-    for order, name in enumerate(preferred):
-        variants = candidates.get(name) or {}
-        effort = declared_effort(rows, name)
-        entry = variants.get(effort) if effort else None
-        if entry and entry.get("index"):
-            index, basis = entry["index"], "declared"
-        else:
-            index, basis, effort = effort_floor(variants), "floor", None
-        ranked.append((index or 0, -order, name, basis, effort))
-    best = max(ranked)
-    return best[2], {
-        "basis": best[3],
-        "effort": best[4],
-        "index": round(best[0], 1) if best[0] else None,
+    for name, variants in (candidates or {}).items():
+        rung, effort, basis = serving_rung(rows, name, variants)
+        if rung is None:
+            continue
+        index = rung.get("index") or 0
+        if floor is not None and index < floor:
+            continue
+        ranked.append((
+            cost(rung, "chat"), -index, order.get(name, len(order)),
+            name, basis, effort, index,
+        ))
+    if not ranked and floor is not None:
+        return pick_default(rows, candidates, preferred, None)
+    if not ranked:
+        name = preferred[0] if preferred else ""
+        return name, {"basis": "unmeasured", "effort": None, "index": None}
+    best = min(ranked)
+    return best[3], {
+        "basis": best[4],
+        "effort": best[5],
+        "index": round(best[6], 1),
     }
+
+
+def pick_classifier(rows: list[dict], candidates: dict[str, dict],
+                    floor: float | None = None) -> str | None:
+    """Cheapest model that can still read the classifier rubric.
+
+    Classification runs on every request, so the same programme as the default
+    applies with one extra constraint: the model must reach ``floor``. Vision is
+    a tie-break, not a requirement -- an image request the cheap model cannot
+    read still routes through the tier fallback. Returns ``None`` when nothing
+    reaches the floor, so the caller can fall back to its strongest candidate.
+    """
+    vision = {
+        row["model_name"] for row in rows or []
+        if (row.get("model_info") or {}).get("supports_vision")
+    }
+    options = []
+    for name, variants in (candidates or {}).items():
+        rung, _, _ = serving_rung(rows, name, variants)
+        if rung is None:
+            continue
+        index = rung.get("index") or 0
+        if floor is not None and index < floor:
+            continue
+        options.append((
+            cost(rung, "extract"), 0 if name in vision else 1, -index, name
+        ))
+    if not options:
+        return None
+    return min(options)[3]
 
 
 def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: str = "low"):

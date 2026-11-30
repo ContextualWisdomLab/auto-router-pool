@@ -990,9 +990,9 @@ def lmstudio_catalog(credential: str = LMSTUDIO_CREDENTIAL) -> tuple[str, list[d
 
 def lmstudio_public_name(upstream_id: str, colliding_tails: set[str]) -> str:
     """Slashless public model name; disambiguate only when two models share a tail."""
-    tail = upstream_id.rsplit("/", 1)[-1]
+    tail = catalog.strip_routing_suffix(upstream_id.rsplit("/", 1)[-1])
     if tail in colliding_tails:
-        return upstream_id.replace("/", "-")
+        return catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
     return tail
 
 
@@ -1020,7 +1020,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         if identifier in seen_ids:
             continue
         seen_ids.add(identifier)
-        tail = identifier.rsplit("/", 1)[-1]
+        tail = catalog.strip_routing_suffix(identifier.rsplit("/", 1)[-1])
         tail_counts[tail] = tail_counts.get(tail, 0) + 1
         valid_models.append({**model, "id": identifier})
 
@@ -1091,7 +1091,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             public = preferred
             # The plain tail may deliberately join another provider's group.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
-                public = upstream_id.replace("/", "-")
+                public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
                 stem, suffix = public, 2
                 while public in by_name or public in allocated:
                     public = f"{stem}-{suffix}"
@@ -1284,6 +1284,41 @@ from urllib.parse import urlsplit, urlunsplit
 import psycopg, nacl.secret
 """ + CATALOG_NO_REDIRECT + r"""
 
+# Kept in sync with the module-level ``bytez_models_base``: this script runs in
+# the LiteLLM container, so it cannot import the helper.
+def bytez_models_base(api_base=""):
+    base = (api_base or "").strip().rstrip("/")
+    if not base:
+        return "https://api.bytez.com/models/v2"
+    for suffix in ("/openai/v1", "/openai", "/v1", "/list/models"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    if base.endswith("/models/v2"):
+        return base
+    return base + "/models/v2"
+
+DEFAULT_BASES = {
+    "mistralai": "https://api.mistral.ai/v1", "mistral": "https://api.mistral.ai/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "together": "https://api.together.xyz/v1",
+    "together_ai": "https://api.together.xyz/v1",
+    "fireworks": "https://api.fireworks.ai/inference/v1",
+    "fireworks_ai": "https://api.fireworks.ai/inference/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "xai": "https://api.x.ai/v1",
+    "perplexity": "https://api.perplexity.ai",
+    "cohere": "https://api.cohere.com/v1",
+    "cerebras": "https://api.cerebras.ai/v1",
+    "sambanova": "https://api.sambanova.ai/v1",
+    "hyperbolic": "https://api.hyperbolic.xyz/v1",
+    "novita": "https://api.novita.ai/v3/openai",
+}
+
+def default_base(provider):
+    key = (provider or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return DEFAULT_BASES.get(key)
+
 targets = json.loads(os.environ.get("TARGET_CREDENTIALS_JSON", "[]"))
 if not targets:
     print("[]")
@@ -1323,7 +1358,9 @@ for name, raw_vals, info in rows:
     info = info or {}
     provider = str(vals.get("custom_llm_provider") or info.get("custom_llm_provider") or "").strip()
     p_low = provider.lower()
-    api_base = str(vals.get("api_base") or "").strip().rstrip("/")
+    api_base = str(
+        vals.get("api_base") or info.get("api_base") or info.get("base_url") or ""
+    ).strip().rstrip("/")
     api_key = str(vals.get("api_key") or "").strip()
     headers = {"Accept": "application/json", "User-Agent": "auto-router-pool/1.0"}
     record = {"credential": name, "provider": provider, "api_base": api_base, "models": []}
@@ -1380,15 +1417,50 @@ for name, raw_vals, info in rows:
                     entry["max_output_tokens"] = item["max_tokens"]
                 models.append(entry)
             record["models"] = models
-        elif p_low in ("nvidia_nim", "openrouter", "openai", "lm_studio", "ollama", "hosted_vllm", "vllm"):
-            if p_low == "nvidia_nim":
-                base = api_base or "https://integrate.api.nvidia.com/v1"
-            elif p_low == "openrouter":
-                base = api_base or "https://openrouter.ai/api/v1"
-            elif p_low == "openai":
-                base = api_base or "https://api.openai.com/v1"
-            else:
-                base = api_base
+        elif p_low == "bytez":
+            base = bytez_models_base(api_base)
+            record["api_base"] = base
+            headers["Authorization"] = "Key " + api_key
+            req = urllib.request.Request(base + "/list/models", headers=headers)
+            with opener.open(req, timeout=20) as resp:
+                body = json.load(resp)
+            models = []
+            for item in body.get("output") or []:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("modelId") or "").strip()
+                if not mid:
+                    continue
+                task = str(item.get("task") or "").strip().lower()
+                if "embed" in task:
+                    mode = "embedding"
+                elif task == "chat" or "text-to-text" in task or "text-generation" in task:
+                    mode = "chat"
+                else:
+                    mode = "other"
+                entry = {"id": mid, "mode": mode}
+                ctx = item.get("context_length") or item.get("max_context_length")
+                if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+                    entry["max_input_tokens"] = ctx
+                models.append(entry)
+            record["models"] = models
+            if not models:
+                # Bytez answers an empty catalogue while its list endpoint is
+                # degraded. Reporting zero models as success would hide that
+                # behind an idempotent no-op sync.
+                record["error"] = "empty_catalog"
+        else:
+            # Any credential that exposes a model list is discoverable, not only
+            # the providers named in a hard-coded allowlist. A provider default
+            # is used when the credential stores no api_base; unknown providers
+            # without either still fail closed.
+            base = api_base or default_base(provider)
+            if p_low == "nvidia_nim" and not base:
+                base = "https://integrate.api.nvidia.com/v1"
+            elif p_low == "openrouter" and not base:
+                base = "https://openrouter.ai/api/v1"
+            elif p_low == "openai" and not base:
+                base = "https://api.openai.com/v1"
             if not base:
                 record["error"] = "missing_api_base"
                 results.append(record)
@@ -1410,7 +1482,7 @@ for name, raw_vals, info in rows:
                     req = urllib.request.Request(url, headers=headers)
                     with opener.open(req, timeout=20) as resp:
                         page = json.load(resp)
-                    items = page.get("data") if isinstance(page, dict) else None
+                    items = (page.get("data") or page.get("models")) if isinstance(page, dict) else None
                     if isinstance(items, list):
                         data = items
                         break
@@ -1424,11 +1496,19 @@ for name, raw_vals, info in rows:
             else:
                 models = []
                 for item in data:
-                    if not isinstance(item, dict) or not item.get("id"):
+                    if not isinstance(item, dict):
                         continue
-                    mid = str(item["id"]).strip()
+                    mid = str(item.get("id") or item.get("name") or "").strip()
+                    if not mid:
+                        continue
                     raw_type = str(item.get("type") or "").strip().lower()
-                    if raw_type in ("embeddings", "embedding") or (not raw_type and "embed" in mid.lower()):
+                    capabilities = item.get("capabilities") if isinstance(item.get("capabilities"), list) else []
+                    caps = " ".join(str(cap) for cap in capabilities).lower()
+                    if raw_type in ("search", "search_api", "search-api") or (
+                        "search" in caps and "chat" not in caps
+                    ):
+                        mode = "search"
+                    elif raw_type in ("embeddings", "embedding") or (not raw_type and "embed" in mid.lower()):
                         mode = "embedding"
                     else:
                         mode = "chat"
@@ -1442,8 +1522,6 @@ for name, raw_vals, info in rows:
                         entry["capabilities"] = item["capabilities"]
                     models.append(entry)
                 record["models"] = models
-        else:
-            record["error"] = f"unsupported_provider:{provider}"
     except urllib.error.HTTPError as exc:
         record["error"] = f"http_{exc.code}: {provider}"
         exc.close()
@@ -1526,6 +1604,28 @@ def discover_credentials(target_names: list[str]) -> list[dict]:
     return payload
 
 
+def bytez_models_base(api_base: str = "") -> str:
+    """Where Bytez lists its catalogue.
+
+    Mirrored inside ``CREDENTIAL_DISCOVERY``, which runs in another container.
+
+    A credential may store the OpenAI-compatible base (``.../models/v2/openai/v1``),
+    but the model list lives at the API root. Appending ``/list/models`` to the
+    stored base produced a 404 for every Bytez credential, so the transport path
+    is stripped before the catalogue path is added.
+    """
+    base = (api_base or "").strip().rstrip("/")
+    if not base:
+        return "https://api.bytez.com/models/v2"
+    for suffix in ("/openai/v1", "/openai", "/v1", "/list/models"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    if base.endswith("/models/v2"):
+        return base
+    return base + "/models/v2"
+
+
 def credential_transport(provider: str, api_base: str = "") -> tuple[str, str, str | None]:
     """Return ``(model_prefix, custom_llm_provider, effective_api_base)``."""
     p_low = (provider or "").strip().lower()
@@ -1539,6 +1639,10 @@ def credential_transport(provider: str, api_base: str = "") -> tuple[str, str, s
         return "openrouter", "openrouter", None
     if p_low == "anthropic":
         return "anthropic", "anthropic", base or ANTHROPIC_API
+    if p_low == "bytez":
+        # LiteLLM has a native Bytez provider: it knows the API base and sends
+        # the required `Authorization: Key ...` header itself.
+        return "bytez", "bytez", None
     if p_low == "lm_studio":
         return "lm_studio", "lm_studio", base or None
     if p_low == "ollama":
@@ -1566,7 +1670,15 @@ def credential_model_eligible(
         return False
     if provider.strip().lower() == "openrouter" and not low.endswith(":free"):
         return False
-    if mode not in ("chat", "embedding"):
+    if provider.strip().lower() == "bytez" and any(
+        low.startswith(prefix + "/")
+        for prefix in ("openai", "anthropic", "google", "mistral", "cohere")
+    ):
+        # Closed-source Bytez routes need a separate provider key; the Bytez
+        # credential alone cannot call them, so registering them would only
+        # create a permanently failing group.
+        return False
+    if mode not in ("chat", "embedding", "search"):
         return False
     # Skip dated snapshots when the undated alias is advertised alongside them.
     match = DATED_SNAPSHOT_RE.search(low)
@@ -1599,6 +1711,9 @@ def _lookup_credential_price(
 ) -> tuple[str | None, dict[str, float], dict]:
     """Return ``(base_model, cost_fields, extra_limits)`` for a discovered model."""
     p_low = (provider or "").strip().lower()
+    if p_low == "bytez":
+        # Bytez prices compute by the second, which has no token-cost mapping.
+        return None, {}, {}
     if p_low in LOCAL_ZERO_COST_PROVIDERS or upstream_id.lower().endswith(":free"):
         return None, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, {}
 
@@ -1678,7 +1793,7 @@ def plan_credential_models(
         if not credential_model_eligible(uid, mode, retired, all_ids, provider=provider):
             continue
         seen_ids.add(uid)
-        tail = uid.rsplit("/", 1)[-1].split(":", 1)[0]
+        tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
         tail_counts[tail] = tail_counts.get(tail, 0) + 1
         candidates.append({**model, "id": uid, "mode": mode})
 
@@ -1733,8 +1848,8 @@ def plan_credential_models(
     for model in candidates:
         uid = model["id"]
         mode = model["mode"]
-        tail = uid.rsplit("/", 1)[-1].split(":", 1)[0]
-        stem = uid.split(":", 1)[0].replace("/", "-")
+        tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
+        stem = catalog.strip_routing_suffix(uid.split(":", 1)[0].replace("/", "-"))
         public = stem if tail in colliding_tails else tail
 
         owned = owned_by_id.get(uid, [])
@@ -1784,6 +1899,8 @@ def plan_credential_models(
             "credential_auto_sync_source": credential,
             "credential_auto_sync_model_id": uid,
         })
+        if mode == "search":
+            info["supported_endpoints"] = [catalog.SEARCH_ENDPOINT]
         if base_model and not info.get("base_model"):
             info["base_model"] = base_model
         for field in ("max_input_tokens", "max_output_tokens"):

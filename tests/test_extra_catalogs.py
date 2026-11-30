@@ -416,6 +416,71 @@ class UnusedCredentialsTest(unittest.TestCase):
         self.assertEqual(result[0][0], "create")
         self.assertNotIn(result[0][1]["model_name"], names)
 
+    def test_routing_suffixes_are_stripped_from_discovered_names(self):
+        models = [
+            {"id": "openai/gpt-4o-openrouter", "mode": "chat"},
+            {"id": "nvidia/llama-nim", "mode": "chat"},
+        ]
+        planned = extra.plan_credential_models(
+            "cred", "openai", "https://example.test/v1", models, []
+        )
+        self.assertEqual(
+            sorted(body["model_name"] for _, body in planned), ["gpt-4o", "llama"]
+        )
+
+    def test_a_generic_openai_compatible_credential_is_planned(self):
+        planned = extra.plan_credential_models(
+            "Mistral", "MistralAI", "https://api.mistral.ai/v1",
+            [{"id": "codestral-2508", "mode": "chat"}], [],
+        )
+        _, body = planned[0]
+        self.assertEqual(body["model_name"], "codestral-2508")
+        self.assertEqual(body["litellm_params"]["model"], "openai/codestral-2508")
+        self.assertEqual(body["litellm_params"]["custom_llm_provider"], "openai")
+        self.assertEqual(body["litellm_params"]["api_base"], "https://api.mistral.ai/v1")
+
+    def test_bytez_catalog_base_strips_the_openai_transport_path(self):
+        self.assertEqual(
+            extra.bytez_models_base("https://api.bytez.com/models/v2/openai/v1"),
+            "https://api.bytez.com/models/v2",
+        )
+        self.assertEqual(
+            extra.bytez_models_base(""), "https://api.bytez.com/models/v2"
+        )
+
+    def test_bytez_models_use_the_native_provider_without_api_base(self):
+        planned = extra.plan_credential_models(
+            "bytez", "bytez", "",
+            [{"id": "Qwen/Qwen3-4B", "mode": "chat"}], [],
+        )
+        _, body = planned[0]
+        self.assertEqual(body["model_name"], "Qwen3-4B")
+        self.assertEqual(body["litellm_params"]["model"], "bytez/Qwen/Qwen3-4B")
+        self.assertEqual(body["litellm_params"]["custom_llm_provider"], "bytez")
+        self.assertNotIn("api_base", body["litellm_params"])
+        self.assertNotIn("input_cost_per_token", body["litellm_params"])
+
+    def test_bytez_closed_source_routes_need_a_provider_key(self):
+        self.assertFalse(
+            extra.credential_model_eligible(
+                "openai/gpt-4o", "chat", set(), set(), provider="bytez"
+            )
+        )
+        self.assertTrue(
+            extra.credential_model_eligible(
+                "Qwen/Qwen3-4B", "chat", set(), set(), provider="bytez"
+            )
+        )
+
+    def test_a_search_model_keeps_its_search_mode(self):
+        planned = extra.plan_credential_models(
+            "cred", "openai", "https://example.test/v1",
+            [{"id": "search-1", "mode": "search"}], [],
+        )
+        _, body = planned[0]
+        self.assertEqual(body["model_info"]["mode"], "search")
+        self.assertEqual(body["model_info"]["supported_endpoints"], ["/v1/search"])
+
     def test_openrouter_free_filter_and_provider_price_matching(self):
         plan = extra.plan_credential_models
         rows = plan("cred", "openrouter", "", [{"id": "org/model:free"},

@@ -16,6 +16,26 @@ DECISION_CLASSIFIER = "oss_classifier"
 DECISION_CLASSIFIER_TIMEOUT_MS = 30_000
 
 
+def effort_supports(rows: list[dict]) -> dict[str, set[str]]:
+    """Effort rungs each model group declares across its deployments.
+
+    A model that only accepts low/high/max must not be sent the tier's medium or
+    xhigh effort. Deployments without the metadata are left unconstrained, so a
+    catalogue that does not declare a ladder keeps its previous behaviour.
+    """
+    found: dict[str, set[str]] = {}
+    for row in rows:
+        levels = (row.get("model_info") or {}).get("reasoning_effort_levels")
+        if not isinstance(levels, list) or not levels:
+            continue
+        values = {str(level) for level in levels if isinstance(level, str) and level}
+        if not values:
+            continue
+        name = row["model_name"]
+        found[name] = found[name] & values if name in found else values
+    return found
+
+
 def classifier_shape(config: dict) -> tuple[str, str]:
     """``(kind, model)`` for whichever classifier form the config uses.
 
@@ -146,14 +166,20 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
     writing one without the other is rejected at load time.
     """
     classifier = _classifier_spec(classifier)
+    supports = effort_supports(rows)
     by_name = {row["model_name"]: row for row in rows}
     changes = []
     for name, tier_map in routers.items():
         row = by_name.get(name)
         if not row:
             continue
-        tiers, configs = build(tier_map)
+        tiers, configs = build(tier_map, supports)
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
+        # LiteLLM picks a capable tier model for context compaction when no
+        # model is pinned. A pin survives tier changes and can keep pointing at
+        # a retired or blocked group, so let the engine choose automatically.
+        if isinstance(config.get("context_compaction"), dict):
+            config["context_compaction"].pop("model", None)
         contract = (extras or {}).get(name) or {}
         if contract.get("tier_definitions"):
             # The engine refuses custom tiers together with the built-in severity
@@ -162,10 +188,14 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
             config["session_affinity"] = False
             config.pop("classifier_fallback", None)
         contract_changed = any(config.get(key) != value for key, value in contract.items())
+        previous_compaction = (row["litellm_params"]["complexity_router_config"]).get(
+            "context_compaction"
+        )
         params_changed = (
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs
             or contract_changed
+            or config.get("context_compaction") != previous_compaction
         )
         classifier_changed = False
         if classifier:
