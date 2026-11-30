@@ -293,6 +293,20 @@ identifies a decision model is the endpoint it exposes, not what it is called.
  "model_info": {"mode": "decision"}}
 ```
 
+### LM Studio endpoints
+
+Each LM Studio server is a normal LiteLLM credential whose `api_base` points at
+its OpenAI-compatible endpoint (`http://host:1234/v1`). Name the credentials in
+`LMSTUDIO_CREDENTIAL`, comma separated, and the sync discovers every model each
+server advertises:
+
+```bash
+LMSTUDIO_CREDENTIAL=lmstudio,lmstudio-macbook auto-router-pool --sync-catalogs --apply
+```
+
+A GPU-backed server and a remote Apple-silicon server can therefore coexist;
+models are registered under their serving mode and synced independently.
+
 ### Live fallbacks
 
 `--live-fallbacks --apply` runs the fallback sanitizer in this package
