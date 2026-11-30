@@ -1281,22 +1281,16 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
 
 
 # --------------------------------------------------------------------------
-# Generic unused LiteLLM credentials: discover and register usable models for
-# any credential that has no manual deployments and no dedicated syncer.
+# Generic LiteLLM credentials: discover and register usable models for every
+# credential no dedicated syncer already covers.
 
 CREDENTIAL_OWNER = "credential-auto-sync-v1"
 CREDENTIAL_MAX = 1024
 CREDENTIAL_PER_CAP = 32
 CREDENTIAL_RETRY_TTL_SECONDS = 86400
-DEDICATED_CREDENTIALS = frozenset({
-    "experientiallabs-shared",
-    "cliproxyapi-shared",
-    "cursor-chat-bridge",
-    "cursor-api",
-    "anthropic-api",
-    "lmstudio",
-    LMSTUDIO_CREDENTIAL,
-})
+# Local inference is owned by the LM Studio syncer, which reads the same
+# credentials and enforces its own context limits.
+DEDICATED_SYNC_PROVIDERS = frozenset({"lm_studio"})
 NON_CHAT_CREDENTIAL_PROVIDERS = frozenset({"cursor", "cursor-chat-bridge"})
 CHAT_ONLY_HOSTS = frozenset({"integrate.api.nvidia.com"})
 LOCAL_ZERO_COST_PROVIDERS = frozenset({"lm_studio", "ollama"})
@@ -1343,7 +1337,7 @@ DATED_SNAPSHOT_RE = re.compile(
 )
 
 CREDENTIAL_DISCOVERY = r"""
-import base64, hashlib, json, os, urllib.error, urllib.request
+import base64, hashlib, json, os, re, urllib.error, urllib.request
 from urllib.parse import urlsplit, urlunsplit
 import psycopg, nacl.secret
 """ + CATALOG_NO_REDIRECT + r"""
@@ -1415,6 +1409,39 @@ def dec(s):
         return box.decrypt(base64.urlsafe_b64decode(s)).decode()
     except Exception:
         return s
+
+SECRET_TOKEN = re.compile(r"sk-[A-Za-z0-9_\-*]+")
+
+# The provider's own reason, so a refused sync says why it was refused. A bare
+# status hides the difference between a bad key, a missing route and an
+# exhausted budget. The message is collapsed to one line, stripped of any
+# token-shaped text and bounded, because it ends up in the cron report.
+def describe_http_error(exc):
+    # A redirect is refused without following or consuming it; there is no
+    # provider answer to quote.
+    if 300 <= int(getattr(exc, "code", 0) or 0) < 400:
+        return ""
+    try:
+        raw = exc.read(400)
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        if not isinstance(raw, str):
+            return ""
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+        message = raw
+        if isinstance(parsed, dict):
+            error = parsed.get("error")
+            if isinstance(error, dict):
+                message = error.get("message") or error.get("type") or raw
+            else:
+                message = parsed.get("detail") or parsed.get("message") or raw
+        message = " ".join(str(message).split())
+        return SECRET_TOKEN.sub("sk-***", message)[:120]
+    except Exception:
+        return ""
 
 results = []
 for name, raw_vals, info in rows:
@@ -1551,7 +1578,8 @@ for name, raw_vals, info in rows:
                         data = items
                         break
                 except urllib.error.HTTPError as exc:
-                    last_err = f"http_{exc.code}: {provider}"
+                    detail = describe_http_error(exc)
+                    last_err = f"http_{exc.code}: {provider}" + (f": {detail}" if detail else "")
                     exc.close()
                 except Exception as exc:
                     last_err = f"{type(exc).__name__}: {str(exc)[:160]}"
@@ -1587,7 +1615,8 @@ for name, raw_vals, info in rows:
                     models.append(entry)
                 record["models"] = models
     except urllib.error.HTTPError as exc:
-        record["error"] = f"http_{exc.code}: {provider}"
+        detail = describe_http_error(exc)
+        record["error"] = f"http_{exc.code}: {provider}" + (f": {detail}" if detail else "")
         exc.close()
     except Exception as exc:
         record["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
@@ -1600,39 +1629,46 @@ print(json.dumps(results))
 def unused_credential_names(
     credentials: list[dict],
     rows: list[dict],
-    skip: set[str] | frozenset[str] = DEDICATED_CREDENTIALS,
+    skip: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Return credentials with no manual deployments and no dedicated syncer.
+    """Return credentials the generic syncer may address.
 
-    A credential whose only deployments are already owned by ``CREDENTIAL_OWNER``
-    stays eligible so subsequent hourly syncs remain idempotent and pick up new
-    models. Credentials with any non-owned deployment (including manually
-    blocked routes) are never touched, so operator blocks are always respected.
+    Targets are derived from the registry instead of a hand-written list: a
+    credential is skipped only when its own rows already carry another syncer's
+    ownership marker (``*_sync``), so a credential added later is picked up on
+    the next run without editing code. A manual deployment no longer
+    disqualifies a credential: the planner leaves that route untouched and only
+    adds the models nobody has registered yet.
     """
-    manual_creds: set[str] = set()
+    dedicated: set[str] = set()
     for row in rows:
         params = row.get("litellm_params") or {}
         info = row.get("model_info") or {}
         cname = params.get("litellm_credential_name")
         if not isinstance(cname, str) or not cname:
             continue
-        if info.get("credential_auto_sync") == CREDENTIAL_OWNER:
-            continue
-        manual_creds.add(cname)
+        if any(
+            str(key).endswith("_sync")
+            and isinstance(value, str)
+            and value
+            and value != CREDENTIAL_OWNER
+            for key, value in info.items()
+        ):
+            dedicated.add(cname)
 
     eligible: list[str] = []
     for cred in credentials:
         if not isinstance(cred, dict):
             continue
         name = str(cred.get("credential_name") or "").strip()
-        if not name or name in skip or name in manual_creds:
+        if not name or name in skip or name in dedicated:
             continue
         vals = cred.get("credential_values") or {}
         info = cred.get("credential_info") or {}
         provider = str(
             vals.get("custom_llm_provider") or info.get("custom_llm_provider") or ""
         ).strip().lower()
-        if provider in NON_CHAT_CREDENTIAL_PROVIDERS:
+        if provider in NON_CHAT_CREDENTIAL_PROVIDERS or provider in DEDICATED_SYNC_PROVIDERS:
             continue
         eligible.append(name)
     return sorted(set(eligible))
@@ -1893,6 +1929,22 @@ def plan_credential_models(
         if isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("id").strip()
     }
 
+    # Routes an operator wrote by hand already serve those upstream models on
+    # this credential. Registering a second one would leave two ways to spend
+    # the same key on the same model, so the id is left alone even when its
+    # public name differs from the derived one.
+    manual_ids: set[str] = set()
+    for row in existing:
+        params = row.get("litellm_params") or {}
+        info = row.get("model_info") or {}
+        if params.get("litellm_credential_name") != credential:
+            continue
+        if info.get("credential_auto_sync") == CREDENTIAL_OWNER:
+            continue
+        route = str(params.get("model") or "").strip()
+        if route:
+            manual_ids.add(route.split("/", 1)[1] if "/" in route else route)
+
     candidates: list[dict] = []
     seen_ids: set[str] = set()
     tail_counts: dict[str, int] = {}
@@ -1904,6 +1956,8 @@ def plan_credential_models(
             continue
         mode = str(model.get("mode") or "chat").lower()
         if not credential_model_eligible(uid, mode, retired, all_ids, provider=provider):
+            continue
+        if uid in manual_ids:
             continue
         seen_ids.add(uid)
         tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
