@@ -51,6 +51,29 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(sorted(public), ["a", "b"])
 
 
+class FetchParallelTest(unittest.TestCase):
+    def test_every_public_page_is_read_in_one_pass(self):
+        pages = {
+            0: {"models": [{"model": {"slug": "a"}}], "total": 3},
+            1: {"models": [{"model": {"slug": "b"}}], "total": 3},
+            2: {"models": [{"model": {"slug": "c"}}], "total": 3},
+        }
+        seen = []
+
+        def fake(url, key=None, timeout=60):
+            if url.endswith("/v1/models"):
+                return {"data": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}
+            offset = int(url.rsplit("offset=", 1)[1])
+            seen.append(offset)
+            return pages[offset]
+
+        with mock.patch.object(catalog, "_get_json", side_effect=fake):
+            ids, public = catalog.fetch()
+        self.assertEqual(ids, {"a", "b", "c"})
+        self.assertEqual(sorted(public), ["a", "b", "c"])
+        self.assertEqual(sorted(seen), [0, 1, 2])
+
+
 class PlanTest(unittest.TestCase):
     def test_a_model_on_another_provider_is_still_registered(self):
         # gemini-4-neon is routed by gemini/vertex, not experiential_cloud; the
@@ -105,6 +128,42 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(body["litellm_params"]["model"], "openai/gemini-decision-1")
         self.assertEqual(body["model_info"]["mode"], "decisions")
         self.assertEqual(body["model_info"]["supported_endpoints"], ["/v1/decisions"])
+
+    def test_publisher_comes_from_the_provider_model_prefix(self):
+        sonar = entry("sonar-pro", maker=None, description="chat model")
+        sonar["providers"][0].update(
+            provider="openrouter", provider_model_id="perplexity/sonar-pro"
+        )
+        _, body = by_name(
+            catalog.plan({"sonar-pro"}, {"sonar-pro": sonar}, []), "sonar-pro"
+        )
+        self.assertEqual(body["model_info"]["original_maker"], "Perplexity")
+        self.assertIn("Publisher: Perplexity", body["model_info"]["description"])
+
+    def test_publisher_falls_back_to_the_model_family(self):
+        glm = entry("glm-5.3", maker=None, routes=(("azure_openai", True),))
+        _, body = by_name(catalog.plan({"glm-5.3"}, {"glm-5.3": glm}, []), "glm-5.3")
+        self.assertEqual(body["model_info"]["original_maker"], "Z.ai")
+
+    def test_a_search_only_model_is_registered_as_search(self):
+        search = entry("sonar-pro-search", maker=None, description="web search model")
+        _, body = by_name(
+            catalog.plan({"sonar-pro-search"}, {"sonar-pro-search": search}, []),
+            "sonar-pro-search",
+        )
+        self.assertEqual(body["model_info"]["mode"], "search")
+        self.assertEqual(body["model_info"]["supported_endpoints"], ["/v1/search"])
+
+    def test_a_routing_suffix_is_not_part_of_the_public_name(self):
+        routed = entry("gpt-4o-openrouter", maker="OpenAI")
+        _, body = by_name(
+            catalog.plan({"gpt-4o-openrouter"}, {"gpt-4o-openrouter": routed}, []),
+            "gpt-4o",
+        )
+        self.assertEqual(body["model_name"], "gpt-4o")
+        self.assertEqual(
+            body["litellm_params"]["model"], "openai/gpt-4o-openrouter"
+        )
 
     def test_a_decision_model_uses_the_native_systemone_transport(self):
         clef = entry(

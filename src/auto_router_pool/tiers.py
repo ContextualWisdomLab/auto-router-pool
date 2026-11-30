@@ -405,15 +405,47 @@ def routers(
     return maps
 
 
-def build(tier_map: dict) -> tuple[dict, dict]:
-    """``(tiers, tier_model_configs)`` exactly as LiteLLM stores them."""
+EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+
+
+def clamp_effort(effort: str | None, allowed) -> str | None:
+    """The closest effort a model actually accepts.
+
+    Tiers assign a fixed effort per role, but not every model exposes the same
+    ladder: a model may only accept low/high/max. Sending medium or xhigh to it
+    is a 400 at request time, so an unsupported rung is moved to the nearest
+    declared one, preferring the higher rung on a tie.
+    """
+    if not effort or not allowed or effort in allowed:
+        return effort
+    try:
+        position = EFFORT_ORDER.index(effort)
+    except ValueError:
+        return effort
+    known = [name for name in allowed if name in EFFORT_ORDER]
+    if not known:
+        return effort
+    return min(
+        known,
+        key=lambda name: (abs(EFFORT_ORDER.index(name) - position), -EFFORT_ORDER.index(name)),
+    )
+
+
+def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
+    """``(tiers, tier_model_configs)`` exactly as LiteLLM stores them.
+
+    ``supports`` maps a model to the efforts it declares; an entry with no
+    declaration keeps the tier's effort unchanged.
+    """
+    supports = supports or {}
     tiers = {name: [model for model, _ in entries] for name, entries in tier_map.items()}
     configs = {
         name: [
             {
                 "model_name": model,
                 "litellm_params": (
-                    {"reasoning_effort": effort} if effort else {}
+                    {"reasoning_effort": clamp_effort(effort, supports.get(model))}
+                    if effort else {}
                 ),
             }
             for model, effort in entries

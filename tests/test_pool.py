@@ -335,6 +335,48 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"a": {}, "b": self.STRONG_ANYWHERE}, ["a", "b"])
         self.assertEqual(picked, "b")
 
+    def test_a_cheaper_model_above_the_floor_beats_the_frontier(self):
+        cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
+        premium = {"low": {"index": 60.0, "in": 10.0, "out": 30.0}}
+        picked, note = pool.pick_default(
+            [], {"premium": premium, "cheap": cheap}, ["premium", "cheap"], floor=30.0
+        )
+        self.assertEqual(picked, "cheap")
+        self.assertEqual(note["index"], 40.0)
+
+    def test_a_model_below_the_floor_is_never_the_default(self):
+        tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
+        solid = {"low": {"index": 35.0, "in": 1.0, "out": 1.0}}
+        picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
+        self.assertEqual(picked, "solid")
+
+    def test_an_unreachable_floor_is_relaxed_rather_than_failing(self):
+        tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
+        picked, _ = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
+        self.assertEqual(picked, "tiny")
+
+
+class ClassifierPickTest(unittest.TestCase):
+    def test_the_cheapest_model_above_the_floor_classifies(self):
+        cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
+        premium = {"low": {"index": 60.0, "in": 10.0, "out": 30.0}}
+        self.assertEqual(
+            pool.pick_classifier([], {"premium": premium, "cheap": cheap}, 30.0),
+            "cheap",
+        )
+
+    def test_nothing_above_the_floor_returns_none(self):
+        low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
+        self.assertIsNone(pool.pick_classifier([], {"low": low}, 30.0))
+
+    def test_vision_breaks_a_cost_tie(self):
+        same = {"low": {"index": 40.0, "in": 1.0, "out": 1.0}}
+        rows = [{"model_name": "text", "model_info": {}},
+                {"model_name": "eyes", "model_info": {"supports_vision": True}}]
+        self.assertEqual(
+            pool.pick_classifier(rows, {"text": same, "eyes": same}), "eyes"
+        )
+
 
 class DecisionClassifierTest(unittest.TestCase):
     def rows(self, blocked):

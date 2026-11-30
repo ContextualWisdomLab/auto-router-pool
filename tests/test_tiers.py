@@ -194,6 +194,19 @@ class BuildTest(unittest.TestCase):
             {"model_name": "b", "litellm_params": {"reasoning_effort": "medium"}},
         )
 
+    def test_effort_is_clamped_to_a_model_declared_ladder(self):
+        tier_map = {"SIMPLE": [("k-exaone", "medium"), ("other", "medium")]}
+        _, configs = tiers.build(tier_map, {"k-exaone": {"low", "high", "max"}})
+        self.assertEqual(
+            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
+        )
+        self.assertEqual(
+            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "medium"}
+        )
+
+    def test_unsupported_xhigh_moves_to_max(self):
+        self.assertEqual(tiers.clamp_effort("xhigh", {"low", "high", "max"}), "max")
+
     def test_single_micro_model_still_builds(self):
         routers = tiers.routers("p", "m", "b", "r", ("only-one",))
         for entries in routers["auto"].values():

@@ -89,6 +89,27 @@ class PlanTest(unittest.TestCase):
         rows = [router("auto", 131072, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
         self.assertEqual(apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small"), [])
 
+    def test_context_compaction_model_is_unpinned(self):
+        row = router("auto", 131072, {"SIMPLE": [("small", "low")]})
+        row["litellm_params"]["complexity_router_config"]["context_compaction"] = {
+            "model": "retired-model",
+            "max_tokens": 4096,
+            "trigger_ratio": 0.8,
+        }
+        rows = [row, model("small", 131072)]
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
+        self.assertEqual(len(changes), 1)
+        compaction = changes[0]["config"]["context_compaction"]
+        self.assertNotIn("model", compaction)
+        self.assertEqual(compaction["max_tokens"], 4096)
+
+    def test_disabled_context_compaction_stays_disabled(self):
+        row = router("auto", 131072, {"SIMPLE": [("small", "low")]})
+        row["litellm_params"]["complexity_router_config"]["context_compaction"] = False
+        rows = [row, model("small", 131072)]
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
+        self.assertEqual(len(changes), 0)
+
 
 class ClassifierTest(unittest.TestCase):
     def row_with_classifier(self, model_name, timeout, tiers=None):

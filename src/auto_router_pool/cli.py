@@ -60,6 +60,7 @@ from .pool import (
     flaky_deployments,
     group_state,
     input_window,
+    pick_classifier,
     pick_default,
     pick_micro,
     score_hashes,
@@ -784,8 +785,12 @@ def run(args) -> int:
     # that does not cover every defined tier, so both are written in one patch.
     # The default path has no tier config, so it answers at the model's own
     # default effort; rank by what each candidate can promise there.
+    # Cheapest model that still meets the budget tier's measured index. The
+    # default path must be good enough, not the frontier: ranking by index here
+    # made every classifier miss a premium call.
     default, default_note = pick_default(
-        rows, candidates, [primary[0], premium[0], runner_up]
+        rows, candidates, [primary[0], premium[0], runner_up, budget[0]],
+        floor=budget[2],
     )
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the
@@ -825,10 +830,16 @@ def run(args) -> int:
             decision = candidate
             break
         status[candidate] = f"classifier_{reason}"
-    classifier = (
-        {"type": DECISION_CLASSIFIER, "model": decision} if decision
-        else {"type": "llm", "model": runner_up}
-    )
+    if decision:
+        classifier = {"type": DECISION_CLASSIFIER, "model": decision}
+    else:
+        # Classification runs on every request. The cheapest model above the
+        # same floor beats the runner-up: an Opus judge on each turn costs more
+        # than the tiering it saves.
+        classifier = {
+            "type": "llm",
+            "model": pick_classifier(rows, candidates, budget[2]) or runner_up,
+        }
     changes = plan(
         rows, router_map, default, classifier,
         extras=policies(router_map),
