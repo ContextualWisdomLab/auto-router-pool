@@ -18,17 +18,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
+from . import retirements
 from .assign import (
     efficiency, equated, place, resolution, roles, schedule, set_reasoning_multipliers,
 )
+from . import tuning
 from .calibrate import calibrate as calibrate_effort
 from .apply import apply as apply_changes
 from .apply import (
     backup,
     classifier_drift,
     context_drift,
+    clear_auto_fallback,
     plan,
-    set_auto_fallback,
     smoke,
     validate,
 )
@@ -191,17 +193,18 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def save_state(path: Path, fingerprint_value: str, hashes: dict[str, str]):
-    path.write_text(
-        json.dumps(
-            {
-                "fingerprint": fingerprint_value,
-                "scores": hashes,
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        + "\n"
-    )
+def save_state(
+    path: Path, fingerprint_value: str, hashes: dict[str, str],
+    pool: dict | None = None,
+):
+    state = {
+        "fingerprint": fingerprint_value,
+        "scores": hashes,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if pool:
+        state["pool"] = pool
+    path.write_text(json.dumps(state) + "\n")
 
 
 def csv(value) -> tuple[str, ...]:
@@ -346,6 +349,14 @@ def parse_args(argv=None):
         help="write a bounded health report for every deployment and exit",
     )
     parser.add_argument(
+        "--retirements", action="store_true",
+        help="report dated model retirements and remove expired auto-registered deployments",
+    )
+    parser.add_argument(
+        "--tune", action="store_true",
+        help="tune retries, cooldowns, timeouts and routing from recent spend logs",
+    )
+    parser.add_argument(
         "--prices", type=Path, default=None,
         help="pinned LiteLLM price map for --live-fallbacks",
     )
@@ -407,7 +418,8 @@ def run(args) -> int:
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
-            or args.repair_cooldowns or args.health_report):
+            or args.repair_cooldowns or args.health_report or args.retirements
+            or args.tune):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -465,10 +477,34 @@ def run(args) -> int:
             output["health"] = health_report(
                 litellm, rows, settings.home, redact=settings.key
             )
+        if args.retirements:
+            try:
+                output["retirements"] = retirements.sync(
+                    litellm, rows, settings.home, apply=args.apply
+                )
+            except (OSError, ValueError) as error:
+                print(json.dumps({
+                    "retirements": {"error": str(error)[:200]},
+                }))
+                return 1
+        if args.tune:
+            output["tuning"] = tuning.tune(litellm, apply=args.apply)
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
     rows = models(litellm)
+
+    # A retirement notice is a date, not a probe: a model past its date must not
+    # be re-planned or routed, while one still before its date keeps serving.
+    try:
+        retired_models = retirements.retired_now(settings.home)
+        retirement_report = retirements.report(settings.home)
+    except (OSError, ValueError) as error:
+        # Reading the ledger failed, which is not the same as "nothing is
+        # retired": the undated legacy list may name models that must stay
+        # unroutable. Stop instead of re-admitting them for one run.
+        print(json.dumps({"error": "retirements_unreadable", "detail": str(error)[:200]}))
+        return 1
 
     # Registration metadata is a claim; the external price catalogue is the
     # reference for which upstream models can actually answer a decision request.
@@ -594,6 +630,13 @@ def run(args) -> int:
     else:
         names = catalogue(rows, args.prefix, csv(args.suffixes))
         source = "litellm"
+    if retired_models:
+        kept = [name for name in names if name not in retired_models]
+        if len(kept) != len(names):
+            retirement_report["excluded_from_pool"] = sorted(
+                set(names) - set(kept)
+            )
+        names = kept
     if not names:
         print(json.dumps({"error": "no models discovered"}))
         return 1
@@ -605,12 +648,14 @@ def run(args) -> int:
     pending_path = settings.home / "auto-pool-fallback-pending"
     fallback_pending = pending_path.exists()
     state = load_json(state_path)
+    retirement_drift = bool(retired_models & set(selected_models(rows)))
     if (
         args.watch
         and not fallback_pending
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, ROUTERS)
         and not classifier_drift(rows, ROUTERS, catalog)
+        and not retirement_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
@@ -634,6 +679,10 @@ def run(args) -> int:
 
     cache = load_json(cache_path)
     previous_scores = state.get("scores", {})
+    # Keeping an admissible incumbent in its role stops a benchmark refresh that
+    # moves the top by less than the roster can resolve from re-shuffling the
+    # pool (and concentrating traffic on the model that won the last tie).
+    previous_pool = state.get("pool") or {}
 
     status: dict[str, str] = {}
     probe_failures: dict[str, str] = {}
@@ -746,7 +795,10 @@ def run(args) -> int:
 
     # Roles are solved, not capped: the cheapest model that reaches each role's
     # measured floor wins, so no price is written into the policy.
-    assigned = roles(candidates)
+    assigned = roles(candidates, previous=previous_pool)
+    pool = {
+        role: (value[0] if value else None) for role, value in assigned.items()
+    }
     premium = assigned["premium"]
     primary = assigned["primary"]
     budget = assigned["budget"]
@@ -941,6 +993,7 @@ def run(args) -> int:
         "batch_models": batch_models(rows),
         "guests": guest_results,
         "catalog_sync": catalog_sync,
+        "retirements": retirement_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
         "quarantine": quarantine,
@@ -988,7 +1041,7 @@ def run(args) -> int:
 
     if not changes and not (args.apply and fallback_pending):
         if not fallback_pending:
-            save_state(state_path, current_fp, hashes)
+            save_state(state_path, current_fp, hashes, pool=pool)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
         return 0
 
@@ -1005,12 +1058,12 @@ def run(args) -> int:
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
             apply_changes(litellm, changes)
-        set_auto_fallback(litellm, [premium[0], primary[0], runner_up, budget[0]])
+        clear_auto_fallback(litellm)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
         return 1
 
-    save_state(state_path, current_fp, hashes)
+    save_state(state_path, current_fp, hashes, pool=pool)
     pending_path.unlink()
     if args.smoke:
         output["smoke"] = smoke(litellm)

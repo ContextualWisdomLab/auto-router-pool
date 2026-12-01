@@ -137,6 +137,8 @@ a host schedules one entry point instead of a directory of scripts:
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
+| `--retirements` | report dated model retirements and remove expired auto-registered deployments |
+| `--tune` | propose (or `--apply`) retry, cooldown and routing settings from the spend log |
 
 Each mode honours `--apply`; without it they preview. A missing credential, an
 unreachable catalogue or a failed discovery is reported in the JSON summary and
@@ -153,10 +155,88 @@ provider's own reason in the report (for example `http_422: ... Budget has been
 exceeded`), so an exhausted key is distinguishable from a wrong one.
 
 `--quarantine` also checks one deployment per static credential through
-`/health`. When the answer is LiteLLM's `Budget has been exceeded` error, every
-deployment sharing that credential is blocked and marked
-`auto_pool_budget_blocked`; a later healthy answer lifts only that marker. Budget
-is enforced per key, so a sibling deployment on another key cannot hide it.
+`/health`. When the answer is LiteLLM's `Budget has been exceeded` error -- in a
+health report or in a plain 400/402/422 body, which is what a gateway returns
+once the key itself is over budget -- every deployment sharing that credential is
+blocked and marked `auto_pool_budget_blocked`; a later healthy answer lifts only
+that marker. Budget is enforced per key, so a sibling deployment on another key
+cannot hide it. A 422 that is only a shape error stays `unknown`: a malformed
+probe does not prove the model dead.
+
+### Model retirement
+
+A provider does not remove a model id without notice: it publishes a shutdown
+date while the id keeps answering, then the route is gone one day. So a
+retirement is recorded as a **dated notice**, not as a name:
+
+- `deprecation.inference` and `lifecycleStatus` from an Azure/Foundry model list
+  (`Deprecating` in the API is what the portal calls deprecated; the date field,
+  not the lifecycle word, is what the run acts on),
+- `lifecycle` and `deprecated_at` from Anthropic's official model list,
+- `shutdown_date`, `retirement_date`, `expiration_date`, `expires_at` or
+  `end_of_life` from any OpenAI-compatible catalogue that adds one,
+- `replacement`/`replaced_by` when the provider names a successor.
+
+Every `--sync-catalogs` run collects those fields into
+`<home>/model-retirements.json`, keeping the first sighting and the source, so a
+moved date replaces the old one without losing when it was first announced.
+For a provider that publishes only a web page (OpenAI's deprecation page, a
+Gemini version note), declare the notice instead of scraping it:
+
+```json
+{"models": [
+  {"model": "gpt-4o", "retires_at": "2027-01-14",
+   "replacement": "gpt-5.1",
+   "source": "https://learn.microsoft.com/azure/ai-foundry/openai/concepts/model-retirements"},
+  {"model": "already-gone", "retired": true}
+]}
+```
+
+That file is `<home>/auto-pool-retirements.json`. A malformed entry fails the
+report instead of being skipped, because an operator who wrote a date should
+learn that it was not understood.
+
+Until its date, a noticed model keeps serving and keeps a place in the pool. On
+the date it stops being a candidate and cannot be registered again, so a sync
+cannot resurrect it. `--retirements --apply` then deletes only the deployments
+this package created: the ownership marker has to match one of its own
+key/value pairs, so another tool's `inventory_sync` is never permission to
+delete. A manually written route is reported as `manual_retained` and left
+alone -- an announcement is not permission to remove an operator's work. A group
+a router tier still names is kept and reported under `retained` with
+`router_tier_reference`, because deleting it first would leave the router
+pointing at nothing; the tier refresh drops it and the next applied run removes
+it. An unreadable ledger fails the run instead of meaning "nothing is retired",
+so the undated legacy list cannot be bypassed for one run. Without `--apply` the
+mode lists `would_delete` and writes `<home>/model-retirement-report.json`.
+
+A client that pins the retired name would still get a 400 once its deployments
+are gone, so the same run writes a LiteLLM `model_group_alias` from the retired
+name to a live successor: the provider's replacement when it is registered,
+otherwise the local suggestion, following a chain of retired successors. A
+surviving manual route wins, so no alias is written for it, and an alias is
+cleared once its source serves again or its target is no longer live. Only
+aliases whose source is a retired name are judged; unrelated operator aliases
+are never touched, and an unreadable `/router/settings` skips the write instead
+of replacing the whole map.
+
+The report buckets notices by what has to happen: `expired` (act now, the date
+has passed), `notice_due` (within 30 days) and `scheduled` (a date exists),
+with `deprecated` for models that lost new-customer access but still work. Every
+routing run also prints this under `retirements`, so a date is visible without a
+separate job. Each notice carries the provider's `replacement` and whether that
+successor is registered here (`replacement_registered`); when the provider names
+none, the report adds `suggested_replacement` picked from a registered model of
+the same mode that shares the retired model's credential and name family, and is
+already in a router's tiers when possible. A retired model is never suggested as
+its own successor. The older undated `retired-commercial-models.json` keeps its
+meaning -- a name in it is retired immediately -- and every sync, the batch
+registrar and the CLIProxy recovery sweep now read the dated ledger through the
+same function.
+
+```cron
+20 5 * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --retirements --apply
+```
 
 ## Effort ladder matters
 
@@ -353,6 +433,72 @@ every sample: in those cases the outage is the model, not one bad route, and
 disabling the last deployment would remove the model entirely. Preview runs
 report `would_block` in the status instead of writing, and applied runs list the
 blocked ids under `quarantined`.
+
+## Reliability and routing from the spend log
+
+LiteLLM's Reliability & Retries and Routing Strategy settings are tuned from the
+gateway's own `/spend/logs/v2` rows, not from a price list or a guess. The last
+three days of successful and failed requests give a failure rate, a latency
+percentile per deployment and the spread between the fastest and slowest
+deployments; `--tune` turns those into the smallest change that covers the
+measured behaviour:
+
+- `num_retries` and `allowed_fails` are the smallest numbers that leave a
+  `(1 - p) ** (retries + 1)` chance of surviving a failed call above 99%.
+- `timeout` is the p99 of successful runs with a floor, and `cooldown_time`
+  follows the same percentile, so a slow model is not cooled down for a
+  timeout it never hit.
+- `routing_strategy` moves to `latency-based-routing` only when the p95 spread
+  between deployments makes latency the thing worth balancing; otherwise the
+  current strategy stays.
+- `enable_weighted_failover` is enabled when failures are concentrated in a
+  minority of deployments.
+
+Deployments the registry has blocked and deployments that never succeeded in
+the window (a revoked or over-budget key) are counted under
+`excluded_blocked`/`excluded_dead` instead of as flakiness: retries cannot fix
+them. The spend log does not carry a status code, so a per-request 422 from a
+key that still answers some calls is indistinguishable from a transient
+failure; review the preview before applying while a key is over budget.
+
+Fewer than 30 rows, or fewer than 20 per deployment, changes nothing and the
+report says `insufficient_samples`. The run only touches keys whose proposed
+value differs from the current one, reads the settings back after writing, and
+reports `update_failed` instead of raising. It never edits the model list,
+fallbacks, or budgets; a preview (`--tune` without `--apply`) prints the same
+proposal and is the safe way to review a change first.
+
+## Role stability
+
+Role assignment is re-solved from the benchmark on every run, so a refresh that
+moves the top of the roster by less than the roster can resolve used to swap
+`premium`/`primary` and concentrate traffic on whichever model won that tie.
+The previous role table is stored in `auto-pool-state.json`, and an incumbent
+that is still within its role's tolerance of the current best index keeps the
+role. A model that drops below the floor is replaced as before; only an
+admissible incumbent is stable. This is hysteresis, not a price cap: the floor
+still decides, and the tie-break remains cost.
+
+## LiteLLM Lens
+
+`scripts/lens-bootstrap.sh` installs Lens next to the gateway and writes the
+four connection variables (`lens-gateway.env`) plus a compose overlay. The
+overlay joins the gateway to `lens_default`, because Lens publishes port 4318 on
+`127.0.0.1` only and a container cannot reach that:
+
+```bash
+GATEWAY_HOME=~/.config/agent-gateway ./scripts/lens-bootstrap.sh
+cd ~/.config/agent-gateway
+ls lens-gateway.env  # chmod 600, never committed
+docker compose -f docker-compose.yml -f docker-compose.lens.yml up -d --no-deps litellm
+curl -H "Authorization: Bearer $LITELLM_MASTER_KEY" http://127.0.0.1:4000/lens/service
+```
+
+A ready connection reports `connected: true` with `storage_ready` and
+`credentials_ready`. On a CPU without AVX2 the ClickHouse build Lens pins dies
+with `Illegal instruction`; the script detects that and pins the last ClickHouse
+line that runs on SSE4.2-only hosts. Lens data lives in its own volumes and the
+admin token stays in `~/.config/lens/.env`.
 
 ## Cadence
 

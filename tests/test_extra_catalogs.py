@@ -177,6 +177,24 @@ class AnthropicTest(unittest.TestCase):
         ]
         self.assertEqual(extra.plan_anthropic(models, [], {}, {"claude-x"}), [])
 
+    def test_the_official_lifecycle_is_recorded_when_a_model_is_not_added(self):
+        models = [
+            {**self.MODELS[0]},
+            {"id": "claude-old", "lifecycle": "deprecated",
+             "deprecated_at": "2026-11-01T00:00:00Z"},
+        ]
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "anthropic_catalog", return_value=models
+        ):
+            report = extra.sync_anthropic(FakeClient(), Path(home), [], {})
+            self.assertEqual(report["planned"]["create"], 1)
+            self.assertEqual(report["retirement_notices"]["recorded"], 1)
+            ledger = json.loads(
+                (Path(home) / "model-retirements.json").read_text()
+            )
+        self.assertEqual(ledger["models"]["claude-old"]["stage"], "deprecated")
+        self.assertEqual(ledger["models"]["claude-old"]["source"], "anthropic")
+
     def test_a_manual_route_is_preserved(self):
         rows = [{"model_name": "claude-x",
                  "litellm_params": {"litellm_credential_name": extra.ANTHROPIC_CREDENTIAL},
@@ -226,6 +244,53 @@ class LMStudioTest(unittest.TestCase):
             )
         self.assertEqual(planned[0][1]["model_info"]["max_input_tokens"], 16384)
         self.assertLessEqual(planned[0][1]["model_info"]["max_output_tokens"], 16384)
+
+    @staticmethod
+    def owned(upstream, deployment, public=None):
+        return {
+            "model_name": public or upstream,
+            "litellm_params": {
+                "model": "lm_studio/" + upstream,
+                "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL,
+                "order": 1,
+            },
+            "model_info": {
+                "id": deployment, "lmstudio_sync": extra.LMSTUDIO_OWNER,
+                "lmstudio_model_id": upstream, "mode": "chat",
+            },
+        }
+
+    def test_a_model_missing_from_the_catalogue_is_deleted(self):
+        planned = extra.plan_lmstudio(
+            [{"id": "kept", "type": "llm"}],
+            [self.owned("gone", "d1")], "http://example.test/v1",
+        )
+        deletes = [body for action, body in planned if action == "delete"]
+        self.assertEqual(deletes, [{"model_name": "gone", "deployment": "d1",
+                                     "reason": "not_listed"}])
+
+    def test_an_invalid_model_is_deleted_and_never_registered(self):
+        planned = extra.plan_lmstudio(
+            [{"id": "stale", "type": "llm", "probe": "invalid"}],
+            [self.owned("stale", "d1")], "http://example.test/v1",
+        )
+        self.assertEqual([(a, b.get("reason")) for a, b in planned],
+                         [("delete", "invalid_model")])
+
+    def test_an_empty_catalogue_deletes_nothing(self):
+        planned = extra.plan_lmstudio(
+            [], [self.owned("gone", "d1")], "http://example.test/v1",
+        )
+        self.assertEqual(planned, [])
+
+    def test_an_unowned_route_is_never_deleted(self):
+        manual = self.owned("gone", "manual-1")
+        manual["model_info"] = {"id": "manual-1", "mode": "chat"}
+        planned = extra.plan_lmstudio(
+            [{"id": "kept", "type": "llm"}],
+            [manual], "http://example.test/v1",
+        )
+        self.assertFalse(any(action == "delete" for action, _ in planned))
 
     def test_offline_endpoint_does_not_hide_the_other_catalogue(self):
         with mock.patch.dict(os.environ, {"LMSTUDIO_CREDENTIAL": "local, laptop"}), \
@@ -352,6 +417,51 @@ class LMStudioTest(unittest.TestCase):
         replan = extra.plan_lmstudio([self.MODELS[0]], existing, "http://172.21.0.1:12340/v1")
         self.assertEqual(replan[0][0], "unchanged")
 
+    def test_deletions_stay_with_the_credential_being_synced(self):
+        api_base = "http://example.test/v1"
+        models = [{"id": "org/keep", "type": "llm"}]
+        _, created = extra.plan_lmstudio(
+            models, [], api_base, credential="local"
+        )[0]
+        row = {
+            "model_name": created["model_name"],
+            "litellm_params": {
+                **created["litellm_params"], "litellm_credential_name": "laptop",
+            },
+            "model_info": {**created["model_info"], "id": "laptop-dep"},
+        }
+        planned = extra.plan_lmstudio(models, [row], api_base, credential="local")
+        self.assertFalse([body for action, body in planned if action == "delete"])
+        planned = extra.plan_lmstudio(
+            [{"id": "org/other", "type": "llm"}], [row], api_base, credential="laptop"
+        )
+        self.assertEqual([a for a, _ in planned if a == "delete"], ["delete"])
+
+    def test_a_refused_delete_does_not_block_the_other_models(self):
+        class Refusing(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append(("POST", path))
+                if path == "/model/delete":
+                    return {"error_status": 500}
+                return {"ok": True}
+
+        planned = [
+            ("delete", {"model_name": "stale", "deployment": "dep-1"}),
+            ("create", {
+                "model_name": "fresh",
+                "litellm_params": {}, "model_info": {"mode": "chat"},
+            }),
+        ]
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "lmstudio_catalog", return_value=("http://example.test/v1", [])
+        ), mock.patch.object(extra, "plan_lmstudio", return_value=planned):
+            report = extra._sync_lmstudio(
+                Refusing(), Path(home), [], None, True, "local"
+            )
+        self.assertEqual(report["created"], 1)
+        self.assertEqual(report["deleted_count"], 0)
+        self.assertEqual(report["failed"][0]["model"], "stale")
+
     def test_joins_existing_other_provider_group_with_next_order(self):
         existing = [{
             "model_name": "gemma-4-e4b",
@@ -389,7 +499,9 @@ class ContainerDiscoveryTest(unittest.TestCase):
                 def open_request(req, **kwargs):
                     if req.full_url.endswith("/v1/models"):
                         return io.StringIO(json.dumps({"data": [
-                            {"id": "embed-chat", "type": "llm"},
+                            {"id": "embed-chat", "type": "llm",
+                             "shutdown_date": "2026-04-15",
+                             "replacement": "embed-chat-2"},
                             {"id": "vec", "type": "embeddings"},
                             {"id": "embed-auto"},
                         ]}))
@@ -415,6 +527,12 @@ class ContainerDiscoveryTest(unittest.TestCase):
                 else:
                     self.assertEqual([item["mode"] for item in result[0]["models"]],
                                      ["chat", "embedding", "embedding"])
+                    # A lifecycle field in the provider's own list is returned
+                    # as a notice, whatever the provider is called.
+                    self.assertEqual(result[0]["notices"], [{
+                        "model": "embed-chat", "retires_at": "2026-04-15",
+                        "replacement": "embed-chat-2",
+                    }])
                     self.assertEqual(result[1]["error"], "http_302: gemini")
 
 

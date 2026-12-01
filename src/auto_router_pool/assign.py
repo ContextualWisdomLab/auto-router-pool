@@ -235,7 +235,7 @@ def _cheapest_above(options: list[tuple], tolerance: float, profile="code"):
     return min(here, key=lambda item: (cost(item[1], profile), -item[1]["index"]))
 
 
-def roles(ladders: dict) -> dict[str, tuple | None]:
+def roles(ladders: dict, previous: dict | None = None) -> dict[str, tuple | None]:
     """Role assignment as a linear program over the measured ladders.
 
     ::
@@ -250,16 +250,27 @@ def roles(ladders: dict) -> dict[str, tuple | None]:
     it maximises index per run cost, the same statement with price on the other
     side. A catalogue too thin to keep the roles apart reuses the previous role
     instead of failing the run.
+
+    ``previous`` is the role table from the last applied run. An incumbent that
+    is still admissible (within the role's tolerance of the current best index)
+    keeps the role so a benchmark refresh that moves the top by less than the
+    measurement can resolve cannot churn premium/primary every 15 minutes and
+    concentrate traffic on whichever model won the last tie.
     """
     rungs = {name: _rungs(variants or {}) for name, variants in (ladders or {}).items()}
     chosen: dict[str, tuple | None] = {}
+    held_roles = previous or {}
 
     def solve(role: str, exclude=()):
-        return _cheapest_above(
-            _options(rungs, ROLE_EFFORT[role], set(exclude)),
-            ROLE_TOL[role],
-            ROLE_PROFILE[role],
-        )
+        options = _options(rungs, ROLE_EFFORT[role], set(exclude))
+        best = _cheapest_above(options, ROLE_TOL[role], ROLE_PROFILE[role])
+        incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
+        if best is not None and isinstance(incumbent, str):
+            held = next(((name, rung) for name, rung in options if name == incumbent), None)
+            top = max(rung["index"] for _, rung in options)
+            if held is not None and held[1]["index"] >= top - ROLE_TOL[role]:
+                return held
+        return best
 
     def keep(role: str, best):
         chosen[role] = (

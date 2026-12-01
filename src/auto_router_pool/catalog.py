@@ -22,6 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import retirements
+
 API = "https://api.experientiallabs.ai"
 CREDENTIAL = "experientiallabs-shared"
 OWNER = "auto_pool_catalog"
@@ -671,10 +673,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         return {"source": "experientiallabs", "skipped": "no_credential"}
     try:
         auth_ids, public = fetch(api, key)
-        retired_path = Path(home) / "retired-commercial-models.json"
-        retired = json.loads(retired_path.read_text()) if retired_path.exists() else []
-        if not isinstance(retired, list):
-            raise ValueError("retired model list is invalid")
+        retired = sorted(retirements.retired_now(Path(home)))
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }

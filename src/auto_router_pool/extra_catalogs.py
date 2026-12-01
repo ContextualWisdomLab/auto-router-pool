@@ -24,6 +24,7 @@ import urllib.request
 
 from . import catalog
 from . import client as client_mod
+from . import retirements
 
 PRICE_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
@@ -159,13 +160,13 @@ def rows_from(catalog_payload) -> list[dict]:
 
 
 def retired_names(home: Path) -> set[str]:
-    path = home / "retired-commercial-models.json"
-    if not path.exists():
-        return set()
-    data = json.loads(path.read_text())
-    if not isinstance(data, list) or any(not isinstance(item, str) or not item for item in data):
-        raise ValueError("retired commercial model list is invalid")
-    return set(data)
+    """Names no sync may register: the legacy list plus every passed date.
+
+    A dated notice only counts once its date has passed, so an announcement
+    does not remove a model the provider still serves. The legacy undated list
+    keeps its meaning -- retired now.
+    """
+    return retirements.retired_now(home)
 
 
 def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = None):
@@ -655,6 +656,21 @@ def plan_anthropic(models, existing, prices, retired):
 
 def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False) -> dict:
     models = anthropic_catalog()
+    # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
+    # is recorded here even though a non-active model is never registered.
+    notices = {"recorded": 0}
+    try:
+        notices = retirements.absorb(home, [{
+            "credential": ANTHROPIC_CREDENTIAL,
+            "provider": "anthropic",
+            "notices": [
+                {"model": str(item["id"]).strip(), **retirements.notice_from_item(item)}
+                for item in models
+                if isinstance(item, dict) and item.get("id")
+            ],
+        }])
+    except (OSError, ValueError) as error:
+        notices = {"error": str(error)[:160]}
     planned = plan_anthropic(models, rows, prices, retired_names(home))
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -667,6 +683,7 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
             model["id"] for model in models
             if model.get("id") not in {body["model_name"] for _, body in planned}
         ),
+        "retirement_notices": notices,
         "no_models_removed": True,
     }
     atomic(home / "anthropic-api-sync-preview.json", [{"action": action, **body} for action, body in planned])
@@ -957,6 +974,48 @@ for url in (root + "/api/v0/models", base + "/models"):
         last_err = type(exc).__name__
 if data is None:
     raise SystemExit("lmstudio discovery failed: " + str(last_err))
+
+# A listing is not proof the id loads: a stale alias appears in /v1/models and
+# still answers "invalid model identifier", and an embedding id probed on the
+# chat route answers "not an LLM". Probe each id on its own route so discovery
+# can delete the dead entries instead of reading them every 15 minutes.
+def probe(item):
+    mid = str(item.get("id") or "").strip()
+    if not mid:
+        return "invalid"
+    kind = str(item.get("type") or "").strip().lower()
+    embed = kind in ("embedding", "embeddings") or (
+        not kind and "embed" in mid.lower())
+    path = "/embeddings" if embed else "/chat/completions"
+    body = {"model": mid, "input": "ping"} if embed else {
+        "model": mid, "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}]}
+    request = urllib.request.Request(
+        base + path, data=json.dumps(body).encode(), method="POST",
+        headers={**headers, "Content-Type": "application/json"})
+    try:
+        with opener.open(request, timeout=20):
+            return "ok"
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            exc.close()
+            return "unknown"
+        raw = exc.read()
+        exc.close()
+        detail = (raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray))
+                  else str(raw)).lower()
+        dead = ("invalid model identifier", "invalid model", "model not found",
+                "does not exist", "not an llm", "unknown model")
+        return "invalid" if any(word in detail for word in dead) else "unknown"
+    except (OSError, ValueError):
+        return "unknown"
+
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=8) as pool:
+    verdicts = list(pool.map(probe, data))
+for item, verdict in zip(data, verdicts):
+    if isinstance(item, dict):
+        item["probe"] = verdict
 print(json.dumps({"api_base": base, "models": data}))
 """
 
@@ -970,7 +1029,7 @@ def lmstudio_catalog(credential: str = LMSTUDIO_CREDENTIAL) -> tuple[str, list[d
                 "-e", f"LMSTUDIO_CREDENTIAL={credential}",
                 litellm_container(), "python", "-",
             ],
-            input=LMSTUDIO_DISCOVERY, text=True, capture_output=True, timeout=60,
+            input=LMSTUDIO_DISCOVERY, text=True, capture_output=True, timeout=150,
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("LM Studio catalog discovery timed out") from error
@@ -1032,10 +1091,17 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
     for row in existing:
         by_name.setdefault(row["model_name"], []).append(row)
         info = row.get("model_info") or {}
-        upstream_id = info.get("lmstudio_model_id")
-        if info.get("lmstudio_sync") == LMSTUDIO_OWNER and isinstance(upstream_id, str):
-            owned_by_id.setdefault(upstream_id, []).append(row)
         params = row.get("litellm_params") or {}
+        upstream_id = info.get("lmstudio_model_id")
+        # A listing only proves what this one endpoint serves. Deletions stay
+        # with the credential being synced; another endpoint's deployment is
+        # simply not in this listing, not gone.
+        if (
+            info.get("lmstudio_sync") == LMSTUDIO_OWNER
+            and isinstance(upstream_id, str)
+            and params.get("litellm_credential_name") == credential
+        ):
+            owned_by_id.setdefault(upstream_id, []).append(row)
         route = params.get("model")
         if (
             info.get("lmstudio_sync") != LMSTUDIO_OWNER
@@ -1044,10 +1110,41 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         ):
             manual_routes.add(route)
 
-    planned, creates = [], 0
+    # A listing is not a guarantee: the id may be stale or the wrong route.
+    # Deletions are limited to owned routes and need a non-empty catalogue, so
+    # an unmounted endpoint cannot wipe the registry.
+    invalid_ids = {
+        str(model["id"]) for model in valid_models if model.get("probe") == "invalid"
+    }
+    present_ids = {str(model["id"]) for model in valid_models}
+    deletions: list[tuple[str, dict]] = []
+    if present_ids:
+        for upstream_id, group in sorted(owned_by_id.items()):
+            reason = "invalid_model" if upstream_id in invalid_ids else (
+                "not_listed" if upstream_id not in present_ids else None)
+            if reason is None:
+                continue
+            for row in group:
+                identifier = (row.get("model_info") or {}).get("id")
+                if not identifier:
+                    continue
+                deletions.append(("delete", {
+                    "model_name": row["model_name"],
+                    "deployment": identifier,
+                    "reason": reason,
+                }))
+    if len(deletions) > 32:
+        raise ValueError(
+            "LM Studio catalogue would delete " + str(len(deletions))
+            + " routes; refusing a mass removal"
+        )
+
+    planned, creates = list(deletions), 0
     allocated: set[str] = set()
     for model in valid_models:
         upstream_id = model["id"]
+        if model.get("probe") == "invalid":
+            continue
         owned = owned_by_id.get(upstream_id, [])
         if len(owned) > 1:
             # Keep the registry intact; an operator must resolve ambiguous ownership.
@@ -1226,7 +1323,7 @@ def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = No
         "credentials": reports,
         "created": sum(int(r.get("created") or 0) for r in healthy),
         "updated": sum(int(r.get("updated") or 0) for r in healthy),
-        "no_models_removed": True,
+        "deleted": sum(int(r.get("deleted_count") or 0) for r in healthy),
     }
 
 
@@ -1242,38 +1339,52 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         "catalog_models": len(models),
         "planned": {
             action: sum(item == action for item, _ in planned)
-            for action in ("create", "update", "unchanged")
+            for action in ("create", "update", "unchanged", "delete")
         },
         "models": [body["model_name"] for _, body in planned],
-        "no_models_removed": True,
+        "deleted": [body for action, body in planned if action == "delete"],
     }
     atomic(home / "lmstudio-sync-preview.json", [{"action": action, **body} for action, body in planned])
     if apply:
-        created = updated = 0
+        created = updated = deleted = 0
+        # One refused route must not keep the endpoint's other models out of the
+        # registry: collect the failures and carry on with the independent ones.
+        failures: list[dict] = []
         for action, body in planned:
-            if action == "create":
+            if action == "delete":
+                result = client.post("/model/delete", {"id": body["deployment"]})
+                status = result.get("error_status")
+                if status is not None:
+                    failures.append({
+                        "action": "delete", "model": body["model_name"],
+                        "detail": "error_" + str(status),
+                    })
+                    continue
+                deleted += 1
+            elif action == "create":
                 result = client.post("/model/new", body)
                 if result.get("error_status") is not None:
-                    raise RuntimeError(
-                        "gateway refused LM Studio registration for "
-                        + body["model_name"]
-                        + ": status "
-                        + str(result["error_status"])
-                    )
+                    failures.append({
+                        "action": "create", "model": body["model_name"],
+                        "detail": "error_" + str(result["error_status"]),
+                    })
+                    continue
                 created += 1
             elif action == "update":
                 identifier = body["model_info"]["id"]
                 result = client.patch(f"/model/{urllib.parse.quote(identifier, safe='')}/update", body)
                 if result.get("error_status") is not None:
-                    raise RuntimeError(
-                        "gateway refused LM Studio update for "
-                        + body["model_name"]
-                        + ": status "
-                        + str(result["error_status"])
-                    )
+                    failures.append({
+                        "action": "update", "model": body["model_name"],
+                        "detail": "error_" + str(result["error_status"]),
+                    })
+                    continue
                 updated += 1
         report["created"] = created
         report["updated"] = updated
+        report["deleted_count"] = deleted
+        if failures:
+            report["failed"] = failures
     atomic(home / "lmstudio-sync-report.json", report)
     return report
 
@@ -1443,6 +1554,74 @@ def describe_http_error(exc):
     except Exception:
         return ""
 
+RETIREMENT_DATE_KEYS = (
+    "retirement_date", "retirementDate", "retire_at", "retireAt",
+    "shutdown_date", "shutdownDate", "expiration_date", "expirationDate",
+    "expires_at", "expiresAt", "end_of_life", "endOfLife", "eol_date",
+)
+DEPRECATION_DATE_KEYS = (
+    "deprecation_date", "deprecationDate", "deprecated_at", "deprecatedAt",
+)
+LIFECYCLE_KEYS = (
+    "lifecycle", "lifecycleStatus", "lifecycle_status", "status", "state",
+)
+REPLACEMENT_KEYS = (
+    "replacement", "replacement_model", "replaced_by", "replacedBy",
+    "successor", "retirement_replacement",
+)
+RETIREMENT_STAGES = (
+    "retired", "deprecated", "deprecating", "legacy", "shutdown", "eol",
+    "decommissioned", "sunset",
+)
+
+
+def first_value(item, keys):
+    for key in keys:
+        value = item.get(key)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
+def notice_fields(item):
+    # Whatever the provider publishes about this model's lifecycle. Azure
+    # Foundry names its inference shutdown deprecation.inference and keeps the
+    # stage in lifecycleStatus; a compatible catalogue may add shutdown_date.
+    # Nothing here is guessed from the model name.
+    notice = {}
+    retires = None
+    deprecation = item.get("deprecation")
+    if isinstance(deprecation, dict):
+        retires = deprecation.get("inference")
+    if not isinstance(retires, str) or not retires.strip():
+        retires = first_value(item, RETIREMENT_DATE_KEYS)
+    if isinstance(retires, str) and retires.strip():
+        notice["retires_at"] = retires.strip()
+    deprecated = first_value(item, DEPRECATION_DATE_KEYS)
+    if isinstance(deprecated, str) and deprecated.strip():
+        notice["deprecated_at"] = deprecated.strip()
+    stage = first_value(item, LIFECYCLE_KEYS)
+    if isinstance(stage, str) and stage.strip():
+        notice["stage"] = stage.strip()
+    replacement = first_value(item, REPLACEMENT_KEYS)
+    if isinstance(replacement, str) and replacement.strip():
+        notice["replacement"] = replacement.strip()
+    return notice
+
+
+def record_notice(record, model, item):
+    # Keep a notice only when it says something is going away.
+    notice = {key: value for key, value in notice_fields(item).items() if value}
+    if not notice:
+        return
+    if not (
+        notice.get("retires_at")
+        or notice.get("deprecated_at")
+        or str(notice.get("stage", "")).strip().lower() in RETIREMENT_STAGES
+    ):
+        return
+    record.setdefault("notices", []).append({"model": model, **notice})
+
 results = []
 for name, raw_vals, info in rows:
     vals = {k: dec(v) for k, v in (raw_vals or {}).items()}
@@ -1480,6 +1659,7 @@ for name, raw_vals, info in rows:
                 else:
                     continue
                 entry = {"id": mid, "mode": mode}
+                record_notice(record, mid, item)
                 if isinstance(item.get("inputTokenLimit"), int) and item["inputTokenLimit"] > 0:
                     entry["max_input_tokens"] = item["inputTokenLimit"]
                 if isinstance(item.get("outputTokenLimit"), int) and item["outputTokenLimit"] > 0:
@@ -1499,6 +1679,9 @@ for name, raw_vals, info in rows:
             for item in body.get("data") or []:
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
+                # A deprecated model stays callable for existing access, so it
+                # is not a new deployment -- but its notice is still recorded.
+                record_notice(record, str(item["id"]).strip(), item)
                 if item.get("lifecycle") and item.get("lifecycle") != "active":
                     continue
                 entry = {"id": str(item["id"]).strip(), "mode": "chat"}
@@ -1530,6 +1713,7 @@ for name, raw_vals, info in rows:
                 else:
                     mode = "other"
                 entry = {"id": mid, "mode": mode}
+                record_notice(record, mid, item)
                 ctx = item.get("context_length") or item.get("max_context_length")
                 if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
                     entry["max_input_tokens"] = ctx
@@ -1605,6 +1789,7 @@ for name, raw_vals, info in rows:
                     else:
                         mode = "chat"
                     entry = {"id": mid, "mode": mode}
+                    record_notice(record, mid, item)
                     ctx = item.get("max_context_length") or item.get("context_length")
                     if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
                         entry["max_input_tokens"] = ctx
@@ -2194,6 +2379,13 @@ def sync_unused_credentials(
     # that failed a health check yesterday may still have a catalogue full of
     # models this gateway has never registered.
     discovered = (discover or discover_credentials)(targets) if targets else []
+    # Every provider payload that carries a lifecycle field is a notice. It is
+    # recorded now and acted on by its own date, not by this run.
+    notices = {"recorded": 0}
+    try:
+        notices = retirements.absorb(home, discovered)
+    except (OSError, ValueError) as error:
+        notices = {"error": str(error)[:160]}
     retired = retired_names(home)
 
     all_preview: list[dict] = []
@@ -2317,6 +2509,7 @@ def sync_unused_credentials(
         "eligible_credentials": targets,
         "cooldown_credentials": sorted(c for c in targets if c in failed_creds),
         "credentials": per_credential,
+        "retirement_notices": notices,
         "no_models_removed": True,
     }
     if apply:
