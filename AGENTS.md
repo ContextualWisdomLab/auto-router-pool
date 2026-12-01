@@ -50,6 +50,20 @@ Rules that follow:
    or concentrate traffic on the model that won the last tie. Incumbency is not
    a price cap: a model below the floor is still replaced.
 
+Provider guidance agrees on the shape of the policy: OpenAI's model-selection
+guide starts most work on the mid model (Sol at medium effort) and reserves
+Astra for demanding engineering, Anthropic calls its approach
+"efficiency-first" (upgrade only for a measured capability gap, compare cost per
+completed task), and the AWS Agentic AI Lens recommends mapping each task class
+to the smallest model that meets its quality bar with a cascade on failure,
+validated on the workload's own distribution. Azure's model router uses a 1-2%
+quality band in its balanced mode, wider for cost mode. Long work is not a
+reason to start on the frontier model; it is a reason to measure cost per
+completed task. The hosted evidence for today's skew is the spend log: the
+primary role flipped between two models every few refreshes while the scores
+moved less than the roster resolution, which is what `assign.roles(previous=)`
+now prevents.
+
 ## Reliability settings come from the spend log
 
 `tuning.tune` derives retries, cooldowns, timeout and routing strategy from the
