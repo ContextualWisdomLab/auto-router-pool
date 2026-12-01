@@ -229,6 +229,25 @@ class RolesTest(unittest.TestCase):
         # Both reach the premium floor; the cheaper one takes the role.
         self.assertEqual(chosen["premium"][0], "cheap")
 
+    def test_an_admissible_incumbent_keeps_its_role(self):
+        cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
+        dear = {"max": {"index": 57.0, "in": 9, "out": 36}}
+        roster = {"cheap": cheap, "dear": dear, "other": ladder(max=50.0)}
+        self.assertEqual(assign.roles(roster)["premium"][0], "cheap")
+        # Equal measurement, so the previous holder is not churned away.
+        self.assertEqual(
+            assign.roles(roster, previous={"premium": "dear"})["premium"][0], "dear"
+        )
+
+    def test_an_incumbent_below_the_floor_is_replaced(self):
+        cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
+        stale = {"max": {"index": 40.0, "in": 1, "out": 2}}
+        chosen = assign.roles(
+            {"cheap": cheap, "stale": stale, "other": ladder(max=50.0)},
+            previous={"premium": "stale"},
+        )
+        self.assertEqual(chosen["premium"][0], "cheap")
+
     def test_single_effort_ladder_still_competes(self):
         chosen = assign.roles({"only": ladder(low=9.0)})
         self.assertEqual(chosen["premium"][0], "only")

@@ -245,6 +245,53 @@ class LMStudioTest(unittest.TestCase):
         self.assertEqual(planned[0][1]["model_info"]["max_input_tokens"], 16384)
         self.assertLessEqual(planned[0][1]["model_info"]["max_output_tokens"], 16384)
 
+    @staticmethod
+    def owned(upstream, deployment, public=None):
+        return {
+            "model_name": public or upstream,
+            "litellm_params": {
+                "model": "lm_studio/" + upstream,
+                "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL,
+                "order": 1,
+            },
+            "model_info": {
+                "id": deployment, "lmstudio_sync": extra.LMSTUDIO_OWNER,
+                "lmstudio_model_id": upstream, "mode": "chat",
+            },
+        }
+
+    def test_a_model_missing_from_the_catalogue_is_deleted(self):
+        planned = extra.plan_lmstudio(
+            [{"id": "kept", "type": "llm"}],
+            [self.owned("gone", "d1")], "http://example.test/v1",
+        )
+        deletes = [body for action, body in planned if action == "delete"]
+        self.assertEqual(deletes, [{"model_name": "gone", "deployment": "d1",
+                                     "reason": "not_listed"}])
+
+    def test_an_invalid_model_is_deleted_and_never_registered(self):
+        planned = extra.plan_lmstudio(
+            [{"id": "stale", "type": "llm", "probe": "invalid"}],
+            [self.owned("stale", "d1")], "http://example.test/v1",
+        )
+        self.assertEqual([(a, b.get("reason")) for a, b in planned],
+                         [("delete", "invalid_model")])
+
+    def test_an_empty_catalogue_deletes_nothing(self):
+        planned = extra.plan_lmstudio(
+            [], [self.owned("gone", "d1")], "http://example.test/v1",
+        )
+        self.assertEqual(planned, [])
+
+    def test_an_unowned_route_is_never_deleted(self):
+        manual = self.owned("gone", "manual-1")
+        manual["model_info"] = {"id": "manual-1", "mode": "chat"}
+        planned = extra.plan_lmstudio(
+            [{"id": "kept", "type": "llm"}],
+            [manual], "http://example.test/v1",
+        )
+        self.assertFalse(any(action == "delete" for action, _ in planned))
+
     def test_offline_endpoint_does_not_hide_the_other_catalogue(self):
         with mock.patch.dict(os.environ, {"LMSTUDIO_CREDENTIAL": "local, laptop"}), \
                 mock.patch.object(extra, "_sync_lmstudio", side_effect=[

@@ -22,14 +22,15 @@ from . import retirements
 from .assign import (
     efficiency, equated, place, resolution, roles, schedule, set_reasoning_multipliers,
 )
+from . import tuning
 from .calibrate import calibrate as calibrate_effort
 from .apply import apply as apply_changes
 from .apply import (
     backup,
     classifier_drift,
     context_drift,
+    clear_auto_fallback,
     plan,
-    set_auto_fallback,
     smoke,
     validate,
 )
@@ -192,17 +193,18 @@ def load_json(path: Path) -> dict:
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def save_state(path: Path, fingerprint_value: str, hashes: dict[str, str]):
-    path.write_text(
-        json.dumps(
-            {
-                "fingerprint": fingerprint_value,
-                "scores": hashes,
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        + "\n"
-    )
+def save_state(
+    path: Path, fingerprint_value: str, hashes: dict[str, str],
+    pool: dict | None = None,
+):
+    state = {
+        "fingerprint": fingerprint_value,
+        "scores": hashes,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if pool:
+        state["pool"] = pool
+    path.write_text(json.dumps(state) + "\n")
 
 
 def csv(value) -> tuple[str, ...]:
@@ -351,6 +353,10 @@ def parse_args(argv=None):
         help="report dated model retirements and remove expired auto-registered deployments",
     )
     parser.add_argument(
+        "--tune", action="store_true",
+        help="tune retries, cooldowns, timeouts and routing from recent spend logs",
+    )
+    parser.add_argument(
         "--prices", type=Path, default=None,
         help="pinned LiteLLM price map for --live-fallbacks",
     )
@@ -412,7 +418,8 @@ def run(args) -> int:
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
-            or args.repair_cooldowns or args.health_report or args.retirements):
+            or args.repair_cooldowns or args.health_report or args.retirements
+            or args.tune):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -477,6 +484,8 @@ def run(args) -> int:
                 )
             except (OSError, ValueError) as error:
                 output["retirements"] = {"error": str(error)[:200]}
+        if args.tune:
+            output["tuning"] = tuning.tune(litellm, apply=args.apply)
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
@@ -664,6 +673,10 @@ def run(args) -> int:
 
     cache = load_json(cache_path)
     previous_scores = state.get("scores", {})
+    # Keeping an admissible incumbent in its role stops a benchmark refresh that
+    # moves the top by less than the roster can resolve from re-shuffling the
+    # pool (and concentrating traffic on the model that won the last tie).
+    previous_pool = state.get("pool") or {}
 
     status: dict[str, str] = {}
     probe_failures: dict[str, str] = {}
@@ -776,7 +789,10 @@ def run(args) -> int:
 
     # Roles are solved, not capped: the cheapest model that reaches each role's
     # measured floor wins, so no price is written into the policy.
-    assigned = roles(candidates)
+    assigned = roles(candidates, previous=previous_pool)
+    pool = {
+        role: (value[0] if value else None) for role, value in assigned.items()
+    }
     premium = assigned["premium"]
     primary = assigned["primary"]
     budget = assigned["budget"]
@@ -1019,7 +1035,7 @@ def run(args) -> int:
 
     if not changes and not (args.apply and fallback_pending):
         if not fallback_pending:
-            save_state(state_path, current_fp, hashes)
+            save_state(state_path, current_fp, hashes, pool=pool)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
         return 0
 
@@ -1036,12 +1052,12 @@ def run(args) -> int:
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
             apply_changes(litellm, changes)
-        set_auto_fallback(litellm, [premium[0], primary[0], runner_up, budget[0]])
+        clear_auto_fallback(litellm)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
         return 1
 
-    save_state(state_path, current_fp, hashes)
+    save_state(state_path, current_fp, hashes, pool=pool)
     pending_path.unlink()
     if args.smoke:
         output["smoke"] = smoke(litellm)

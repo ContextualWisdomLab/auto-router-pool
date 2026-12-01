@@ -974,6 +974,48 @@ for url in (root + "/api/v0/models", base + "/models"):
         last_err = type(exc).__name__
 if data is None:
     raise SystemExit("lmstudio discovery failed: " + str(last_err))
+
+# A listing is not proof the id loads: a stale alias appears in /v1/models and
+# still answers "invalid model identifier", and an embedding id probed on the
+# chat route answers "not an LLM". Probe each id on its own route so discovery
+# can delete the dead entries instead of reading them every 15 minutes.
+def probe(item):
+    mid = str(item.get("id") or "").strip()
+    if not mid:
+        return "invalid"
+    kind = str(item.get("type") or "").strip().lower()
+    embed = kind in ("embedding", "embeddings") or (
+        not kind and "embed" in mid.lower())
+    path = "/embeddings" if embed else "/chat/completions"
+    body = {"model": mid, "input": "ping"} if embed else {
+        "model": mid, "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}]}
+    request = urllib.request.Request(
+        base + path, data=json.dumps(body).encode(), method="POST",
+        headers={**headers, "Content-Type": "application/json"})
+    try:
+        with opener.open(request, timeout=20):
+            return "ok"
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308):
+            exc.close()
+            return "unknown"
+        raw = exc.read()
+        exc.close()
+        detail = (raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray))
+                  else str(raw)).lower()
+        dead = ("invalid model identifier", "invalid model", "model not found",
+                "does not exist", "not an llm", "unknown model")
+        return "invalid" if any(word in detail for word in dead) else "unknown"
+    except (OSError, ValueError):
+        return "unknown"
+
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=8) as pool:
+    verdicts = list(pool.map(probe, data))
+for item, verdict in zip(data, verdicts):
+    if isinstance(item, dict):
+        item["probe"] = verdict
 print(json.dumps({"api_base": base, "models": data}))
 """
 
@@ -987,7 +1029,7 @@ def lmstudio_catalog(credential: str = LMSTUDIO_CREDENTIAL) -> tuple[str, list[d
                 "-e", f"LMSTUDIO_CREDENTIAL={credential}",
                 litellm_container(), "python", "-",
             ],
-            input=LMSTUDIO_DISCOVERY, text=True, capture_output=True, timeout=60,
+            input=LMSTUDIO_DISCOVERY, text=True, capture_output=True, timeout=150,
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("LM Studio catalog discovery timed out") from error
@@ -1061,10 +1103,41 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         ):
             manual_routes.add(route)
 
-    planned, creates = [], 0
+    # A listing is not a guarantee: the id may be stale or the wrong route.
+    # Deletions are limited to owned routes and need a non-empty catalogue, so
+    # an unmounted endpoint cannot wipe the registry.
+    invalid_ids = {
+        str(model["id"]) for model in valid_models if model.get("probe") == "invalid"
+    }
+    present_ids = {str(model["id"]) for model in valid_models}
+    deletions: list[tuple[str, dict]] = []
+    if present_ids:
+        for upstream_id, group in sorted(owned_by_id.items()):
+            reason = "invalid_model" if upstream_id in invalid_ids else (
+                "not_listed" if upstream_id not in present_ids else None)
+            if reason is None:
+                continue
+            for row in group:
+                identifier = (row.get("model_info") or {}).get("id")
+                if not identifier:
+                    continue
+                deletions.append(("delete", {
+                    "model_name": row["model_name"],
+                    "deployment": identifier,
+                    "reason": reason,
+                }))
+    if len(deletions) > 32:
+        raise ValueError(
+            "LM Studio catalogue would delete " + str(len(deletions))
+            + " routes; refusing a mass removal"
+        )
+
+    planned, creates = list(deletions), 0
     allocated: set[str] = set()
     for model in valid_models:
         upstream_id = model["id"]
+        if model.get("probe") == "invalid":
+            continue
         owned = owned_by_id.get(upstream_id, [])
         if len(owned) > 1:
             # Keep the registry intact; an operator must resolve ambiguous ownership.
@@ -1243,7 +1316,7 @@ def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = No
         "credentials": reports,
         "created": sum(int(r.get("created") or 0) for r in healthy),
         "updated": sum(int(r.get("updated") or 0) for r in healthy),
-        "no_models_removed": True,
+        "deleted": sum(int(r.get("deleted_count") or 0) for r in healthy),
     }
 
 
@@ -1259,16 +1332,25 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         "catalog_models": len(models),
         "planned": {
             action: sum(item == action for item, _ in planned)
-            for action in ("create", "update", "unchanged")
+            for action in ("create", "update", "unchanged", "delete")
         },
         "models": [body["model_name"] for _, body in planned],
-        "no_models_removed": True,
+        "deleted": [body for action, body in planned if action == "delete"],
     }
     atomic(home / "lmstudio-sync-preview.json", [{"action": action, **body} for action, body in planned])
     if apply:
-        created = updated = 0
+        created = updated = deleted = 0
         for action, body in planned:
-            if action == "create":
+            if action == "delete":
+                result = client.post("/model/delete", {"id": body["deployment"]})
+                status = result.get("error_status")
+                if status is not None:
+                    raise RuntimeError(
+                        "gateway refused LM Studio deletion for "
+                        + body["model_name"] + ": status " + str(status)
+                    )
+                deleted += 1
+            elif action == "create":
                 result = client.post("/model/new", body)
                 if result.get("error_status") is not None:
                     raise RuntimeError(
@@ -1291,6 +1373,7 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
                 updated += 1
         report["created"] = created
         report["updated"] = updated
+        report["deleted_count"] = deleted
     atomic(home / "lmstudio-sync-report.json", report)
     return report
 

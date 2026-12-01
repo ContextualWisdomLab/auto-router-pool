@@ -1,0 +1,114 @@
+import unittest
+from unittest import mock
+
+from auto_router_pool import tuning
+
+
+def entry(ok=True, ms=1000, model_id="d1", group="auto"):
+    return {
+        "status": "success" if ok else "failure",
+        "request_duration_ms": ms,
+        "model_id": model_id,
+        "model_group": group,
+    }
+
+
+class SummaryTest(unittest.TestCase):
+    def test_status_and_latency_are_split_per_deployment_and_group(self):
+        summary = tuning.summarise([
+            entry(), entry(ms=3000), entry(ok=False), entry(model_id="d2", group="other"),
+        ])
+        self.assertEqual((summary["total"], summary["failures"]), (4, 1))
+        self.assertEqual(summary["deployments"]["d1"]["ok"], 2)
+        self.assertEqual(summary["deployments"]["d1"]["bad"], 1)
+        self.assertEqual(summary["p50_ms"], 1000)
+        self.assertEqual(summary["p95_ms"], 3000)
+
+
+class ProposeTest(unittest.TestCase):
+    def summary(self, total=100, failures=5, latencies=None):
+        rows = [entry(ms=ms) for ms in (latencies or [1000])]
+        rows += [entry(ok=False, ms=1000)] * failures
+        rows += [entry(ms=1000)] * max(0, total - len(rows))
+        return tuning.summarise(rows)
+
+    def test_low_failure_rate_buys_one_retry_and_a_short_cooldown(self):
+        result = tuning.propose(self.summary(), {"routing_strategy": "simple-shuffle"})
+        settings = result["settings"]
+        self.assertEqual(settings["num_retries"], 1)
+        self.assertEqual(settings["allowed_fails"], 1)
+        self.assertEqual(settings["timeout"], 30)
+        self.assertEqual(settings["cooldown_time"], 15)
+
+    def test_high_failure_rate_buys_more_retries_and_tolerance(self):
+        result = tuning.propose(self.summary(failures=30), {})
+        self.assertEqual(result["settings"]["num_retries"], 3)
+        self.assertEqual(result["settings"]["allowed_fails"], 5)
+
+    def test_thin_sample_changes_nothing(self):
+        result = tuning.propose(self.summary(total=10), {})
+        self.assertEqual(result["settings"], {})
+        self.assertEqual(result["skipped"], "insufficient_samples")
+
+    def test_latency_spread_justifies_latency_routing(self):
+        rows = [entry(model_id="slow", ms=4000), entry(model_id="fast", ms=500)]
+        rows += [entry(model_id="slow", ms=4000) for _ in range(20)]
+        rows += [entry(model_id="fast", ms=500) for _ in range(20)]
+        result = tuning.propose(tuning.summarise(rows), {})
+        self.assertEqual(result["settings"]["routing_strategy"], "latency-based-routing")
+
+    def test_equal_latency_keeps_the_current_strategy(self):
+        rows = [entry(model_id="a"), entry(model_id="b")] * 20
+        result = tuning.propose(tuning.summarise(rows), {"routing_strategy": "simple-shuffle"})
+        self.assertEqual(result["settings"]["routing_strategy"], "simple-shuffle")
+
+
+class ApplyTest(unittest.TestCase):
+    class Client:
+        def __init__(self, values, fail=False):
+            self.values = dict(values)
+            self.posts = []
+            self.fail = fail
+
+        def get(self, path, timeout=None):
+            if path.startswith("/spend/logs/v2"):
+                raise AssertionError("logs are injected")
+            return {"current_values": dict(self.values)}
+
+        def post(self, path, body, timeout=None):
+            self.posts.append((path, body))
+            if self.fail:
+                return {"error_status": 500}
+            self.values.update(body["router_settings"])
+            return {"ok": True}
+
+    def run_tune(self, client):
+        entries = [entry() for _ in range(40)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            return tuning.tune(client, apply=True)
+
+    def test_only_changed_keys_are_written_and_verified(self):
+        client = self.Client({
+            "num_retries": 2, "allowed_fails": 1, "timeout": 30,
+            "cooldown_time": 15, "retry_after": 1,
+            "routing_strategy": "simple-shuffle", "enable_weighted_failover": False,
+        })
+        report = self.run_tune(client)
+        self.assertTrue(report["applied"])
+        self.assertEqual(report["changes"], {"num_retries": 0})
+        self.assertEqual(client.posts[0][0], "/config/update")
+
+    def test_a_failed_write_is_reported_not_raised(self):
+        client = self.Client({"num_retries": 2}, fail=True)
+        report = self.run_tune(client)
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["error"], "update_failed")
+
+    def test_log_read_error_is_returned(self):
+        with mock.patch.object(tuning, "fetch_logs", return_value=([], "http_500")):
+            report = tuning.tune(self.Client({}), apply=True)
+        self.assertEqual(report, {"error": "http_500"})
+
+
+if __name__ == "__main__":
+    unittest.main()

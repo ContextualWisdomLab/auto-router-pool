@@ -500,10 +500,7 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh("--apply", "--watch")
         self.assertEqual((code, output["result"], output["changed"]), (0, "applied", 0))
         self.assertEqual(self.patch_count, 1)
-        self.assertEqual(self.fallbacks, [
-            {"auto": ["pool-primary", "pool-budget"]},
-            {"other": ["keep"]},
-        ])
+        self.assertEqual(self.fallbacks, [{"other": ["keep"]}])
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
 
     def test_micro_reuses_candidate_failure_and_keeps_recovered_and_standalone_models(self):

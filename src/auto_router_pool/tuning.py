@@ -1,0 +1,202 @@
+"""Tune LiteLLM's reliability and routing settings from its own spend logs.
+
+The knobs (``allowed_fails``, ``cooldown_time``, ``num_retries``, ``timeout``,
+``retry_after``, ``routing_strategy``) are a small optimisation, not taste:
+
+    minimise  expected attempts per successful request
+    s.t.      P(success after the retry budget) >= RETRY_TARGET
+              timeout >= observed p99 (or the setting would manufacture failures)
+              cooldown >= observed p95 (or a healthy deployment stays in
+              cooldown after one transient error)
+
+Expected attempts for a deployment with failure probability ``p`` and ``k``
+retries is ``(1 - p**(k+1)) / (1 - p)``; the smallest ``k`` that reaches
+``RETRY_TARGET`` is chosen, so a reliable gateway is not charged for retries it
+does not need. Latency and failure spread across deployments decide whether
+weighted failover or latency routing is justified; otherwise the current value
+is kept, because a setting the logs cannot prove is not tuned on a hunch.
+"""
+from __future__ import annotations
+
+import math
+
+from .calibrate import fetch_logs
+
+MIN_SAMPLES = 30
+MIN_DEPLOYMENT_SAMPLES = 20
+RETRY_TARGET = 0.99
+LOOKBACK_DAYS = 3
+MAX_PAGES = 6
+
+TUNED_KEYS = (
+    "allowed_fails",
+    "cooldown_time",
+    "num_retries",
+    "timeout",
+    "retry_after",
+    "routing_strategy",
+    "enable_weighted_failover",
+)
+
+
+def _percentile(values: list[float], fraction: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
+    return ordered[index]
+
+
+def _duration_ms(entry: dict) -> float | None:
+    value = entry.get("request_duration_ms")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+        return float(value)
+    return None
+
+
+def summarise(entries: list[dict]) -> dict:
+    """Counts and latency quantiles per deployment and for the whole window."""
+    deployments: dict[str, dict] = {}
+    groups: dict[str, dict] = {}
+    latencies: list[float] = []
+    failures = 0
+    for entry in entries:
+        status = str(entry.get("status") or "").lower()
+        bad = status not in ("success", "successful")
+        if bad:
+            failures += 1
+        identifier = str(entry.get("model_id") or "")
+        group = str(entry.get("model_group") or "")
+        for bucket, key in ((deployments, identifier), (groups, group)):
+            if not key:
+                continue
+            fact = bucket.setdefault(key, {"ok": 0, "bad": 0, "latencies": []})
+            fact["bad" if bad else "ok"] += 1
+        duration = _duration_ms(entry)
+        if duration is not None and not bad:
+            latencies.append(duration)
+            if identifier:
+                deployments[identifier]["latencies"].append(duration)
+    for fact in list(deployments.values()) + list(groups.values()):
+        values = fact.pop("latencies")
+        fact["p50_ms"] = _percentile(values, 0.50)
+        fact["p95_ms"] = _percentile(values, 0.95)
+        fact["samples"] = fact["ok"] + fact["bad"]
+    return {
+        "total": len(entries),
+        "failures": failures,
+        "p50_ms": _percentile(latencies, 0.50),
+        "p95_ms": _percentile(latencies, 0.95),
+        "p99_ms": _percentile(latencies, 0.99),
+        "deployments": deployments,
+        "groups": groups,
+    }
+
+
+def _retries(p: float) -> int:
+    if p <= 0:
+        return 0
+    for retries in range(0, 4):
+        if 1 - p ** (retries + 1) >= RETRY_TARGET:
+            return retries
+    return 3
+
+
+def _clamp(value: float, low: float, high: float) -> int:
+    return int(min(high, max(low, round(value))))
+
+
+def propose(summary: dict, current: dict) -> dict:
+    """Return ``{"settings": ..., "evidence": ..., "skipped": ...}``.
+
+    ``current`` is the live router-settings map; a key with too little evidence
+    is absent from ``settings`` so the caller leaves it untouched.
+    """
+    total = int(summary.get("total") or 0)
+    evidence = {
+        "samples": total,
+        "failures": int(summary.get("failures") or 0),
+        "p50_ms": summary.get("p50_ms"),
+        "p95_ms": summary.get("p95_ms"),
+        "p99_ms": summary.get("p99_ms"),
+        "deployments": len(summary.get("deployments") or {}),
+    }
+    if total < MIN_SAMPLES:
+        return {"settings": {}, "evidence": evidence,
+                "skipped": "insufficient_samples"}
+
+    p = evidence["failures"] / total
+    settings: dict = {}
+    settings["num_retries"] = _retries(p)
+    settings["allowed_fails"] = _clamp(p * 20, 1, 5)
+
+    p50, p95, p99 = summary.get("p50_ms"), summary.get("p95_ms"), summary.get("p99_ms")
+    if p99 is not None:
+        settings["timeout"] = _clamp(p99 * 1.5 / 1000, 30, 600)
+    if p95 is not None:
+        settings["cooldown_time"] = _clamp(p95 * 2 / 1000, 15, 300)
+    if p50 is not None:
+        settings["retry_after"] = _clamp(p50 / 1000, 1, 30)
+
+    measured = [
+        fact for fact in (summary.get("deployments") or {}).values()
+        if fact.get("samples", 0) >= MIN_DEPLOYMENT_SAMPLES
+    ]
+    p50s = [fact["p50_ms"] for fact in measured if fact.get("p50_ms")]
+    if len(p50s) >= 2 and min(p50s) > 0:
+        settings["routing_strategy"] = (
+            "latency-based-routing" if max(p50s) / min(p50s) >= 2
+            else current.get("routing_strategy") or "simple-shuffle"
+        )
+    rates = [fact["bad"] / fact["samples"] for fact in measured if fact.get("samples")]
+    if len(rates) >= 2:
+        settings["enable_weighted_failover"] = max(rates) >= 2 * min(rates) + 0.01
+    return {"settings": settings, "evidence": evidence, "skipped": None}
+
+
+def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
+         apply: bool = False) -> dict:
+    """Read logs, propose knobs, and optionally write the changed ones."""
+    entries, error = fetch_logs(client, days=days, max_pages=max_pages)
+    if error:
+        return {"error": error}
+    summary = summarise(entries)
+    state = client.get("/router/settings")
+    if state.get("error_status") is not None:
+        return {"error": "router_settings_unavailable",
+                "status": state.get("error_status")}
+    current = state.get("current_values") or state
+    if not isinstance(current, dict):
+        return {"error": "router_settings_unreadable"}
+    proposal = propose(summary, current)
+    changes = {
+        key: value for key, value in proposal["settings"].items()
+        if current.get(key) != value
+    }
+    report = {
+        "days": days,
+        "evidence": proposal["evidence"],
+        "skipped": proposal["skipped"],
+        "current": {key: current.get(key) for key in TUNED_KEYS},
+        "proposed": proposal["settings"],
+        "changes": changes,
+    }
+    if not apply or not changes or proposal["skipped"]:
+        report["applied"] = False
+        return report
+    written = client.post("/config/update", {"router_settings": changes})
+    if written.get("error_status") is not None:
+        report.update(applied=False, error="update_failed",
+                      status=written["error_status"])
+        return report
+    after = client.get("/router/settings")
+    if after.get("error_status") is not None:
+        report.update(applied=False, error="readback_failed")
+        return report
+    values = after.get("current_values") or after
+    actual = {key: values.get(key) for key in changes}
+    if actual != changes:
+        report.update(applied=False, error="readback_mismatch", readback=actual)
+        return report
+    report["applied"] = True
+    return report

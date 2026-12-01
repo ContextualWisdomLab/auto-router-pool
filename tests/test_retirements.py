@@ -8,11 +8,17 @@ from auto_router_pool import extra_catalogs, retirements
 
 
 class FakeClient:
-    def __init__(self):
+    def __init__(self, aliases=None):
         self.calls = []
+        self.aliases = dict(aliases or {})
+
+    def get(self, path, timeout=None):
+        return {"current_values": {"model_group_alias": dict(self.aliases)}}
 
     def post(self, path, body=None, timeout=None):
         self.calls.append((path, body))
+        if path == "/config/update":
+            self.aliases = body["router_settings"]["model_group_alias"]
         return {"ok": True}
 
 
@@ -166,15 +172,15 @@ class ReplacementSuggestionTest(unittest.TestCase):
             "model_info": {},
         },
         {"model_name": "gpt-5", "litellm_params": {"litellm_credential_name": "openai"},
-         "model_info": {"mode": "chat"}},
+         "model_info": {"id": "g5", "mode": "chat"}},
         {"model_name": "gpt-6.1-sol", "litellm_params": {"litellm_credential_name": "openai"},
-         "model_info": {"mode": "chat"}},
+         "model_info": {"id": "g61", "mode": "chat"}},
         {"model_name": "gpt-5.1", "litellm_params": {"litellm_credential_name": "openai"},
-         "model_info": {"mode": "chat"}},
+         "model_info": {"id": "g51", "mode": "chat"}},
         {"model_name": "claude-haiku-5-5", "litellm_params": {"litellm_credential_name": "anthropic"},
-         "model_info": {"mode": "chat"}},
+         "model_info": {"id": "ch55", "mode": "chat"}},
         {"model_name": "gpt-image-2", "litellm_params": {"litellm_credential_name": "openai"},
-         "model_info": {"mode": "image_generation"}},
+         "model_info": {"id": "img2", "mode": "image_generation"}},
     ]
 
     def test_a_registered_provider_successor_is_marked(self):
@@ -200,11 +206,133 @@ class ReplacementSuggestionTest(unittest.TestCase):
     def test_an_unmatched_mode_yields_no_suggestion(self):
         rows = self.ROWS + [{
             "model_name": "text-embedding-3-large",
-            "litellm_params": {}, "model_info": {"mode": "embedding"},
+            "litellm_params": {}, "model_info": {"id": "emb3", "mode": "embedding"},
         }]
         report = {"scheduled": [{"model": "text-embedding-3-large"}], "expired": []}
         retirements.attach_replacements(report, rows, {"text-embedding-3-large"})
         self.assertNotIn("suggested_replacement", report["scheduled"][0])
+
+
+class RedirectTest(unittest.TestCase):
+    @staticmethod
+    def row(name, identifier, mode="chat"):
+        return {"model_name": name, "litellm_params": {"model": f"openai/{name}"},
+                "model_info": {"id": identifier, "mode": mode}}
+
+    def expired(self, model, replacement=None, suggestion=None):
+        record = {"model": model}
+        if replacement:
+            record.update(replacement=replacement, replacement_registered=True)
+        if suggestion:
+            record["suggested_replacement"] = {"model": suggestion,
+                                               "reason": "same_credential"}
+        return record
+
+    def test_an_expired_group_is_aliased_to_its_successor(self):
+        rows = [self.row("gpt-4", "1"), self.row("gpt-5.6-sol", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": [self.expired("gpt-4", "gpt-5.6-sol")]},
+            rows, {"gpt-4"}, removed_ids={"1"}, existing={},
+        )
+        self.assertEqual(plan["aliases"], {"gpt-4": "gpt-5.6-sol"})
+        self.assertEqual(plan["actions"][0]["action"], "would_alias")
+
+    def test_a_surviving_manual_route_wins_over_the_alias(self):
+        rows = [self.row("gpt-4", "1"), self.row("gpt-5.6-sol", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": [self.expired("gpt-4", "gpt-5.6-sol")]},
+            rows, {"gpt-4"}, removed_ids=set(), existing={},
+        )
+        self.assertEqual(plan["aliases"], {})
+
+    def test_an_already_deleted_group_is_aliased_by_its_provider_successor(self):
+        rows = [self.row("gpt-5.6-sol", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": [self.expired("gpt-4", "gpt-5.6-sol")]},
+            rows, {"gpt-4"}, removed_ids=set(), existing={},
+        )
+        self.assertEqual(plan["aliases"], {"gpt-4": "gpt-5.6-sol"})
+
+    def test_a_never_registered_name_is_not_aliased_on_a_guess(self):
+        rows = [self.row("gpt-6-luna", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": [self.expired("openai/gpt-5-image", suggestion="gpt-6-luna")]},
+            rows, {"openai/gpt-5-image"}, removed_ids=set(), existing={},
+        )
+        self.assertEqual(plan["aliases"], {})
+
+    def test_the_local_suggestion_is_used_when_the_provider_target_is_absent(self):
+        rows = [self.row("o3", "1"), self.row("gpt-6-luna", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": [self.expired("o3", suggestion="gpt-6-luna")]},
+            rows, {"o3"}, removed_ids={"1"}, existing={},
+        )
+        self.assertEqual(plan["aliases"], {"o3": "gpt-6-luna"})
+
+    def test_a_chain_of_retired_successors_resolves_to_a_live_group(self):
+        rows = [self.row("a", "1"), self.row("b", "2"), self.row("c", "3")]
+        report = {"expired": [self.expired("a", "b"), self.expired("b", "c")]}
+        plan = retirements.redirect_plan(
+            report, rows, {"a", "b"}, removed_ids={"1", "2"}, existing={},
+        )
+        self.assertEqual(plan["aliases"], {"a": "c", "b": "c"})
+
+    def test_alias_expansion_does_not_count_as_a_surviving_group(self):
+        rows = [self.row("gpt-4", "sol-1"), self.row("gpt-5.6-sol", "sol-1")]
+        plan = retirements.redirect_plan(
+            {"expired": [self.expired("gpt-4", "gpt-5.6-sol")]},
+            rows, {"gpt-4"}, removed_ids=set(), existing={"gpt-4": "gpt-5.6-sol"},
+        )
+        self.assertEqual(plan["aliases"], {"gpt-4": "gpt-5.6-sol"})
+        self.assertEqual(plan["actions"], [])
+
+    def test_an_alias_row_never_deletes_the_successors_deployment(self):
+        rows = [
+            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "sol-1", "auto_pool_catalog": True}},
+            {"model_name": "gpt-5.6-sol", "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "sol-1", "auto_pool_catalog": True}},
+        ]
+        client = FakeClient()
+        result = retirements.retire_expired(
+            client, rows, {"gpt-4"}, apply=True, aliases={"gpt-4"}
+        )
+        self.assertEqual(result["retired"], [])
+        self.assertEqual(client.calls, [])
+
+    def test_a_stale_alias_is_cleared(self):
+        rows = [self.row("gpt-6-luna", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"gpt-4"}, removed_ids=set(),
+            existing={"gpt-4": "removed-model"},
+        )
+        self.assertEqual(plan["aliases"], {})
+        self.assertEqual(plan["actions"][0]["action"], "would_clear")
+
+    def test_an_unreadable_alias_map_blocks_the_write(self):
+        class Unreadable:
+            def get(self, path, timeout=None):
+                return {"error_status": 503}
+        self.assertIsNone(retirements.current_aliases(Unreadable()))
+
+    def test_apply_writes_the_map_and_confirms_the_readback(self):
+        class Proxy:
+            def __init__(self):
+                self.aliases = {}
+                self.posts = []
+            def get(self, path, timeout=None):
+                return {"current_values": {"model_group_alias": dict(self.aliases)}}
+            def post(self, path, body, timeout=None):
+                self.posts.append((path, body))
+                self.aliases = body["router_settings"]["model_group_alias"]
+                return {"ok": True}
+        proxy = Proxy()
+        actions = [{"from": "gpt-4", "to": "gpt-5.6-sol", "action": "would_alias"}]
+        retirements.apply_redirects(
+            proxy, {"gpt-4": "gpt-5.6-sol"}, actions, apply=True
+        )
+        self.assertEqual(proxy.posts[0][0], "/config/update")
+        self.assertEqual(actions[0]["action"], "aliased")
 
 
 class EnforcementTest(unittest.TestCase):

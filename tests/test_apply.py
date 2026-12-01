@@ -195,30 +195,26 @@ class FallbackClient:
 
 
 class AutoFallbackTest(unittest.TestCase):
-    def test_replaces_only_the_auto_edge(self):
+    def test_removes_only_the_auto_edge(self):
         client = FallbackClient({"current_values": {"fallbacks": [
             {"auto": ["old"]}, {"other": ["keep"]}
         ]}})
-        apply.set_auto_fallback(client, ["premium", "primary"])
+        self.assertTrue(apply.clear_auto_fallback(client))
         self.assertEqual(client.posts, [("/config/update", {
-            "router_settings": {"fallbacks": [
-                {"auto": ["premium", "primary"]}, {"other": ["keep"]}
-            ]}
+            "router_settings": {"fallbacks": [{"other": ["keep"]}]}
         })])
 
-    def test_repeated_roles_collapse_to_first_mention(self):
-        client = FallbackClient({"current_values": {"fallbacks": []}})
-        apply.set_auto_fallback(
-            client, ["luna", "luna", "lightning", "luna", None]
-        )
-        self.assertEqual(client.posts, [("/config/update", {
-            "router_settings": {"fallbacks": [{"auto": ["luna", "lightning"]}]}
-        })])
+    def test_an_absent_auto_edge_is_not_rewritten(self):
+        client = FallbackClient({"current_values": {"fallbacks": [
+            {"other": ["keep"]}
+        ]}})
+        self.assertFalse(apply.clear_auto_fallback(client))
+        self.assertEqual(client.posts, [])
 
     def test_settings_error_leaves_fallbacks_untouched(self):
         client = FallbackClient({"error_status": "unreachable"})
         with self.assertRaises(RuntimeError):
-            apply.set_auto_fallback(client, ["premium"])
+            apply.clear_auto_fallback(client)
         self.assertEqual(client.posts, [])
 
 

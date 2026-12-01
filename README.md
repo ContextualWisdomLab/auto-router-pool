@@ -138,6 +138,7 @@ a host schedules one entry point instead of a directory of scripts:
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
 | `--retirements` | report dated model retirements and remove expired auto-registered deployments |
+| `--tune` | propose (or `--apply`) retry, cooldown and routing settings from the spend log |
 
 Each mode honours `--apply`; without it they preview. A missing credential, an
 unreachable catalogue or a failed discovery is reported in the JSON summary and
@@ -202,6 +203,16 @@ package created (any `*_sync` ownership marker) and reports a manually written
 route as `manual_retained` without touching it -- an announcement is not
 permission to remove an operator's work. Without `--apply` the mode lists
 `would_delete` and writes `<home>/model-retirement-report.json`.
+
+A client that pins the retired name would still get a 400 once its deployments
+are gone, so the same run writes a LiteLLM `model_group_alias` from the retired
+name to a live successor: the provider's replacement when it is registered,
+otherwise the local suggestion, following a chain of retired successors. A
+surviving manual route wins, so no alias is written for it, and an alias is
+cleared once its source serves again or its target is no longer live. Only
+aliases whose source is a retired name are judged; unrelated operator aliases
+are never touched, and an unreadable `/router/settings` skips the write instead
+of replacing the whole map.
 
 The report buckets notices by what has to happen: `expired` (act now, the date
 has passed), `notice_due` (within 30 days) and `scheduled` (a date exists),
@@ -416,6 +427,65 @@ every sample: in those cases the outage is the model, not one bad route, and
 disabling the last deployment would remove the model entirely. Preview runs
 report `would_block` in the status instead of writing, and applied runs list the
 blocked ids under `quarantined`.
+
+## Reliability and routing from the spend log
+
+LiteLLM's Reliability & Retries and Routing Strategy settings are tuned from the
+gateway's own `/spend/logs/v2` rows, not from a price list or a guess. The last
+three days of successful and failed requests give a failure rate, a latency
+percentile per deployment and the spread between the fastest and slowest
+deployments; `--tune` turns those into the smallest change that covers the
+measured behaviour:
+
+- `num_retries` and `allowed_fails` are the smallest numbers that leave a
+  `(1 - p) ** (retries + 1)` chance of surviving a failed call above 99%.
+- `timeout` is the p99 of successful runs with a floor, and `cooldown_time`
+  follows the same percentile, so a slow model is not cooled down for a
+  timeout it never hit.
+- `routing_strategy` moves to `latency-based-routing` only when the p95 spread
+  between deployments makes latency the thing worth balancing; otherwise the
+  current strategy stays.
+- `enable_weighted_failover` is enabled when failures are concentrated in a
+  minority of deployments.
+
+Fewer than 30 rows, or fewer than 20 per deployment, changes nothing and the
+report says `insufficient_samples`. The run only touches keys whose proposed
+value differs from the current one, reads the settings back after writing, and
+reports `update_failed` instead of raising. It never edits the model list,
+fallbacks, or budgets; a preview (`--tune` without `--apply`) prints the same
+proposal and is the safe way to review a change first.
+
+## Role stability
+
+Role assignment is re-solved from the benchmark on every run, so a refresh that
+moves the top of the roster by less than the roster can resolve used to swap
+`premium`/`primary` and concentrate traffic on whichever model won that tie.
+The previous role table is stored in `auto-pool-state.json`, and an incumbent
+that is still within its role's tolerance of the current best index keeps the
+role. A model that drops below the floor is replaced as before; only an
+admissible incumbent is stable. This is hysteresis, not a price cap: the floor
+still decides, and the tie-break remains cost.
+
+## LiteLLM Lens
+
+`scripts/lens-bootstrap.sh` installs Lens next to the gateway and writes the
+four connection variables (`lens-gateway.env`) plus a compose overlay. The
+overlay joins the gateway to `lens_default`, because Lens publishes port 4318 on
+`127.0.0.1` only and a container cannot reach that:
+
+```bash
+GATEWAY_HOME=~/.config/agent-gateway ./scripts/lens-bootstrap.sh
+cd ~/.config/agent-gateway
+ls lens-gateway.env  # chmod 600, never committed
+docker compose -f docker-compose.yml -f docker-compose.lens.yml up -d --no-deps litellm
+curl -H "Authorization: Bearer $LITELLM_MASTER_KEY" http://127.0.0.1:4000/lens/service
+```
+
+A ready connection reports `connected: true` with `storage_ready` and
+`credentials_ready`. On a CPU without AVX2 the ClickHouse build Lens pins dies
+with `Illegal instruction`; the script detects that and pins the last ClickHouse
+line that runs on SSE4.2-only hosts. Lens data lives in its own volumes and the
+admin token stays in `~/.config/lens/.env`.
 
 ## Cadence
 

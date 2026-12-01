@@ -350,8 +350,16 @@ def apply(client, changes: list[dict]):
                 raise RuntimeError("verification failed; rolled back")
 
 
-def set_auto_fallback(client, chain: list[str]):
-    """Replace only the ``auto`` edge, preserving every other fallback."""
+def clear_auto_fallback(client) -> bool:
+    """Remove the ``auto`` edge, preserving every other fallback.
+
+    An ``auto`` group-level fallback is a second router outside the LP: it
+    ignores the tier the complexity router chose, so a SIMPLE request whose
+    tier momentarily fails is redirected to a premium model. The tiers already
+    carry their own score-equal fallbacks (``tier_model_configs``), and a
+    static chain also goes stale as roles move. Returns whether an edge was
+    removed.
+    """
     result = client.get("/router/settings")
     if result.get("error_status") is not None:
         # A failed read must not look like an empty fallback list: the following
@@ -364,13 +372,14 @@ def set_auto_fallback(client, chain: list[str]):
     for entry in settings.get("fallbacks") or []:
         source, targets = next(iter(entry.items()))
         edges[source] = list(targets)
-    # One model can win several roles at once (premium, primary, budget). A
-    # repeated hop only retries the same deployment, so keep the first mention.
-    edges["auto"] = list(dict.fromkeys(name for name in chain if name))
+    if "auto" not in edges:
+        return False
+    del edges["auto"]
     fallbacks = [{src: targets} for src, targets in sorted(edges.items()) if targets]
     result = client.post("/config/update", {"router_settings": {"fallbacks": fallbacks}})
     if result.get("error_status") is not None:
         raise RuntimeError(f"fallback update failed ({result['error_status']})")
+    return True
 
 
 def smoke(client) -> dict:

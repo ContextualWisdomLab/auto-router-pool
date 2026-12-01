@@ -44,3 +44,44 @@ Rules that follow:
    pick a lower-index rung to make a model fit a lower tier.
 4. If the floor is unreachable, relax the floor explicitly and report it; do not
    silently fall back to the most expensive candidate.
+5. An admissible incumbent keeps its role: the previous role table is passed to
+   `assign.roles`, and a model still within its role's tolerance is not swapped
+   for a tie. A refresh smaller than `assign.resolution` must not churn the pool
+   or concentrate traffic on the model that won the last tie. Incumbency is not
+   a price cap: a model below the floor is still replaced.
+
+## Reliability settings come from the spend log
+
+`tuning.tune` derives retries, cooldowns, timeout and routing strategy from the
+gateway's `/spend/logs/v2` rows. The thresholds (minimum sample size, 99% retry
+survival, percentile-based timeout) live in `tuning.py` as policy parameters and
+are applied only when the measured evidence changes the value. A preview is the
+default; `--apply` writes through `/config/update` and reads the settings back.
+
+Rules:
+
+- Never change reliability or routing settings by hand-editing a number without
+  a log excerpt that justifies it; the point of the mode is that the log is the
+  evidence.
+- Tuning never edits the model list, fallbacks, aliases, or budgets.
+- A changed routing strategy must be reversible from the report: keep the
+  previous value in the proposal and verify the readback.
+
+## The auto router carries no group-level fallback
+
+LiteLLM's `fallbacks` is a static map from one model group to another. An edge
+from `auto` (or `auto-*`) is a second router outside the LP: it ignores the tier
+the request was classified into, so a failed SIMPLE request is retried on a
+premium model, and the edge is frozen at replan time while roles move. The live
+registry showed the failure mode: the `auto` edge still pointed at models the
+roster had already retired.
+
+Rules:
+
+- A complexity router's fallback is its own tiers and `tier_model_configs`,
+  which are built score-equal within `assign.resolution`, so a retry stays in the
+  same quality class. Never add `auto`/`auto-*` to `router_settings.fallbacks`.
+- `apply.clear_auto_fallback` removes such an edge and preserves every other
+  edge; the refresh calls it so an existing registry heals.
+- Leaf groups keep their own fallbacks (`live.py`'s terminal resort). A group an
+  operator pinned to one model is a separate contract and is not rewritten.
