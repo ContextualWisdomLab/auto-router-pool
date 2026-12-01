@@ -198,11 +198,17 @@ learn that it was not understood.
 
 Until its date, a noticed model keeps serving and keeps a place in the pool. On
 the date it stops being a candidate and cannot be registered again, so a sync
-cannot resurrect it. `--retirements --apply` then deletes the deployments this
-package created (any `*_sync` ownership marker) and reports a manually written
-route as `manual_retained` without touching it -- an announcement is not
-permission to remove an operator's work. Without `--apply` the mode lists
-`would_delete` and writes `<home>/model-retirement-report.json`.
+cannot resurrect it. `--retirements --apply` then deletes only the deployments
+this package created: the ownership marker has to match one of its own
+key/value pairs, so another tool's `inventory_sync` is never permission to
+delete. A manually written route is reported as `manual_retained` and left
+alone -- an announcement is not permission to remove an operator's work. A group
+a router tier still names is kept and reported under `retained` with
+`router_tier_reference`, because deleting it first would leave the router
+pointing at nothing; the tier refresh drops it and the next applied run removes
+it. An unreadable ledger fails the run instead of meaning "nothing is retired",
+so the undated legacy list cannot be bypassed for one run. Without `--apply` the
+mode lists `would_delete` and writes `<home>/model-retirement-report.json`.
 
 A client that pins the retired name would still get a 400 once its deployments
 are gone, so the same run writes a LiteLLM `model_group_alias` from the retired

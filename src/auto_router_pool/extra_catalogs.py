@@ -1091,10 +1091,17 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
     for row in existing:
         by_name.setdefault(row["model_name"], []).append(row)
         info = row.get("model_info") or {}
-        upstream_id = info.get("lmstudio_model_id")
-        if info.get("lmstudio_sync") == LMSTUDIO_OWNER and isinstance(upstream_id, str):
-            owned_by_id.setdefault(upstream_id, []).append(row)
         params = row.get("litellm_params") or {}
+        upstream_id = info.get("lmstudio_model_id")
+        # A listing only proves what this one endpoint serves. Deletions stay
+        # with the credential being synced; another endpoint's deployment is
+        # simply not in this listing, not gone.
+        if (
+            info.get("lmstudio_sync") == LMSTUDIO_OWNER
+            and isinstance(upstream_id, str)
+            and params.get("litellm_credential_name") == credential
+        ):
+            owned_by_id.setdefault(upstream_id, []).append(row)
         route = params.get("model")
         if (
             info.get("lmstudio_sync") != LMSTUDIO_OWNER
@@ -1340,40 +1347,44 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
     atomic(home / "lmstudio-sync-preview.json", [{"action": action, **body} for action, body in planned])
     if apply:
         created = updated = deleted = 0
+        # One refused route must not keep the endpoint's other models out of the
+        # registry: collect the failures and carry on with the independent ones.
+        failures: list[dict] = []
         for action, body in planned:
             if action == "delete":
                 result = client.post("/model/delete", {"id": body["deployment"]})
                 status = result.get("error_status")
                 if status is not None:
-                    raise RuntimeError(
-                        "gateway refused LM Studio deletion for "
-                        + body["model_name"] + ": status " + str(status)
-                    )
+                    failures.append({
+                        "action": "delete", "model": body["model_name"],
+                        "detail": "error_" + str(status),
+                    })
+                    continue
                 deleted += 1
             elif action == "create":
                 result = client.post("/model/new", body)
                 if result.get("error_status") is not None:
-                    raise RuntimeError(
-                        "gateway refused LM Studio registration for "
-                        + body["model_name"]
-                        + ": status "
-                        + str(result["error_status"])
-                    )
+                    failures.append({
+                        "action": "create", "model": body["model_name"],
+                        "detail": "error_" + str(result["error_status"]),
+                    })
+                    continue
                 created += 1
             elif action == "update":
                 identifier = body["model_info"]["id"]
                 result = client.patch(f"/model/{urllib.parse.quote(identifier, safe='')}/update", body)
                 if result.get("error_status") is not None:
-                    raise RuntimeError(
-                        "gateway refused LM Studio update for "
-                        + body["model_name"]
-                        + ": status "
-                        + str(result["error_status"])
-                    )
+                    failures.append({
+                        "action": "update", "model": body["model_name"],
+                        "detail": "error_" + str(result["error_status"]),
+                    })
+                    continue
                 updated += 1
         report["created"] = created
         report["updated"] = updated
         report["deleted_count"] = deleted
+        if failures:
+            report["failed"] = failures
     atomic(home / "lmstudio-sync-report.json", report)
     return report
 

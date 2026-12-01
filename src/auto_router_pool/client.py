@@ -118,7 +118,14 @@ def deployment_health_detail(
     # report at all (``{"error": {"message": "Budget has been exceeded"}}``).
     # The credential is still unusable, so read the body before falling back.
     if result.get("error_status") is not None:
-        text = json.dumps(body, ensure_ascii=False).lower()
+        # Judge the message, not the whole body: a ``model`` or ``param`` field
+        # that happens to contain both words is not a spent budget, and this
+        # verdict blocks every deployment sharing the credential.
+        error = body.get("error") if isinstance(body, dict) else None
+        message = error.get("message") if isinstance(error, dict) else error
+        if not message and isinstance(body, dict):
+            message = body.get("message") or body.get("detail")
+        text = str(message or "").lower()
         if budget_exceeded(text):
             return "budget_exceeded", text[:400]
         if result.get("error_status") == 429:

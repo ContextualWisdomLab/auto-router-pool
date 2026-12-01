@@ -417,6 +417,51 @@ class LMStudioTest(unittest.TestCase):
         replan = extra.plan_lmstudio([self.MODELS[0]], existing, "http://172.21.0.1:12340/v1")
         self.assertEqual(replan[0][0], "unchanged")
 
+    def test_deletions_stay_with_the_credential_being_synced(self):
+        api_base = "http://example.test/v1"
+        models = [{"id": "org/keep", "type": "llm"}]
+        _, created = extra.plan_lmstudio(
+            models, [], api_base, credential="local"
+        )[0]
+        row = {
+            "model_name": created["model_name"],
+            "litellm_params": {
+                **created["litellm_params"], "litellm_credential_name": "laptop",
+            },
+            "model_info": {**created["model_info"], "id": "laptop-dep"},
+        }
+        planned = extra.plan_lmstudio(models, [row], api_base, credential="local")
+        self.assertFalse([body for action, body in planned if action == "delete"])
+        planned = extra.plan_lmstudio(
+            [{"id": "org/other", "type": "llm"}], [row], api_base, credential="laptop"
+        )
+        self.assertEqual([a for a, _ in planned if a == "delete"], ["delete"])
+
+    def test_a_refused_delete_does_not_block_the_other_models(self):
+        class Refusing(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append(("POST", path))
+                if path == "/model/delete":
+                    return {"error_status": 500}
+                return {"ok": True}
+
+        planned = [
+            ("delete", {"model_name": "stale", "deployment": "dep-1"}),
+            ("create", {
+                "model_name": "fresh",
+                "litellm_params": {}, "model_info": {"mode": "chat"},
+            }),
+        ]
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "lmstudio_catalog", return_value=("http://example.test/v1", [])
+        ), mock.patch.object(extra, "plan_lmstudio", return_value=planned):
+            report = extra._sync_lmstudio(
+                Refusing(), Path(home), [], None, True, "local"
+            )
+        self.assertEqual(report["created"], 1)
+        self.assertEqual(report["deleted_count"], 0)
+        self.assertEqual(report["failed"][0]["model"], "stale")
+
     def test_joins_existing_other_provider_group_with_next_order(self):
         existing = [{
             "model_name": "gemma-4-e4b",

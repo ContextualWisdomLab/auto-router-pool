@@ -49,9 +49,11 @@ fi
 $COMPOSE up -d --wait
 curl --fail --silent "http://127.0.0.1:$LENS_PORT/health/ready" >/dev/null
 
-# Reuse the connection secrets if the gateway already has them; generate and
-# store a pair only on first install, in both services.
+# Reuse the connection secrets if the gateway already has them; generate a pair
+# only on first install. Both services must carry the same two values, so the
+# Lens .env is synchronised even when the gateway file already had them.
 gateway_env="$GATEWAY_HOME/lens-gateway.env"
+lens_env="$LENS_HOME/.env"
 if [ -f "$gateway_env" ]; then
   service_token=$(sed -n 's/^LITELLM_LENS_SERVICE_TOKEN=//p' "$gateway_env")
   gateway_secret=$(sed -n 's/^LENS_GATEWAY_SECRET=//p' "$gateway_env")
@@ -59,14 +61,29 @@ fi
 if [ -z "${service_token:-}" ] || [ -z "${gateway_secret:-}" ]; then
   service_token=$(openssl rand -hex 32)
   gateway_secret=$(openssl rand -hex 32)
-  # The Lens container reads both from its .env (env_file in compose.yaml).
-  cat >> "$LENS_HOME/.env" <<EOF
-LITELLM_LENS_SERVICE_TOKEN=$service_token
-LENS_GATEWAY_SECRET=$gateway_secret
-LENS_GATEWAY_PUBLIC_URL=http://localhost:4000
-EOF
+fi
+
+set_env() {
+  key=$1 value=$2 file=$3
+  if grep -q "^$key=" "$file"; then
+    sed -i "s|^$key=.*|$key=$value|" "$file"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$file"
+  fi
+}
+
+# The Lens container reads both from its .env (env_file in compose.yaml).
+touch "$lens_env"
+chmod 600 "$lens_env"
+lens_before=$(cat "$lens_env")
+set_env LITELLM_LENS_SERVICE_TOKEN "$service_token" "$lens_env"
+set_env LENS_GATEWAY_SECRET "$gateway_secret" "$lens_env"
+grep -q '^LENS_GATEWAY_PUBLIC_URL=' "$lens_env" \
+  || printf '%s\n' 'LENS_GATEWAY_PUBLIC_URL=http://localhost:4000' >> "$lens_env"
+if [ "$lens_before" != "$(cat "$lens_env")" ]; then
   $COMPOSE up -d lens
 fi
+
 umask 077
 cat > "$gateway_env" <<EOF
 LITELLM_LENS_URL=http://lens:4318
@@ -74,6 +91,8 @@ LITELLM_LENS_PUBLIC_URL=http://127.0.0.1:$LENS_PORT
 LITELLM_LENS_SERVICE_TOKEN=$service_token
 LENS_GATEWAY_SECRET=$gateway_secret
 EOF
+# umask does not change a file that already existed; the secrets are the point.
+chmod 600 "$gateway_env"
 
 cat > "$GATEWAY_HOME/docker-compose.lens.yml" <<'EOF'
 # Overlay that connects the gateway to Lens. Merge it with -f, or copy these

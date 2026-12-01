@@ -362,6 +362,56 @@ class EnforcementTest(unittest.TestCase):
         self.assertEqual([(path, body) for path, body in client.calls],
                          [("/model/delete", {"id": "owned-1"})])
 
+    def test_another_tools_sync_marker_is_not_ownership(self):
+        rows = [{
+            "model_name": "old-model",
+            "litellm_params": {"model": "openai/old-model"},
+            "model_info": {"id": "other-1", "inventory_sync": "v1"},
+        }]
+        client = FakeClient()
+        result = retirements.retire_expired(client, rows, {"old-model"}, apply=True)
+        self.assertEqual(result["retired"], [])
+        self.assertEqual([i["deployment"] for i in result["manual_retained"]], ["other-1"])
+        self.assertEqual(client.calls, [])
+
+    def test_an_alias_row_does_not_hide_the_successors_own_deployment(self):
+        rows = [
+            {"model_name": "gpt-4", "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "sol-1", "auto_pool_catalog": "auto_pool_catalog"}},
+            {"model_name": "gpt-5.6-sol", "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "sol-1", "auto_pool_catalog": "auto_pool_catalog"}},
+        ]
+        client = FakeClient()
+        result = retirements.retire_expired(
+            client, rows, {"gpt-5.6-sol"}, apply=True, aliases={"gpt-4"}
+        )
+        self.assertEqual([i["deployment"] for i in result["retired"]], ["sol-1"])
+        self.assertEqual(client.calls, [("/model/delete", {"id": "sol-1"})])
+
+    def test_a_group_a_router_tier_still_names_is_kept(self):
+        rows = [
+            {
+                "model_name": "old-model",
+                "litellm_params": {"model": "openai/old-model"},
+                "model_info": {
+                    "id": "owned-1",
+                    "credential_auto_sync": "credential-auto-sync-v1",
+                },
+            },
+            {
+                "model_name": "auto",
+                "litellm_params": {"complexity_router_config": {
+                    "tiers": {"medium": ["old-model"]},
+                }},
+                "model_info": {},
+            },
+        ]
+        client = FakeClient()
+        result = retirements.retire_expired(client, rows, {"old-model"}, apply=True)
+        self.assertEqual(result["retired"], [])
+        self.assertEqual(result["retained"][0]["detail"], "router_tier_reference")
+        self.assertEqual(client.calls, [])
+
     def test_a_preview_writes_nothing(self):
         client = FakeClient()
         result = retirements.retire_expired(client, self.ROWS, {"old-model"})

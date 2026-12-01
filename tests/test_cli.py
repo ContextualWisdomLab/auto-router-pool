@@ -172,6 +172,21 @@ class RetirementModeTest(unittest.TestCase):
             )
             client.post.assert_called_once_with("/model/delete", {"id": "dep-1"})
 
+    def test_an_unreadable_ledger_stops_the_run(self):
+        with TemporaryDirectory() as home:
+            home = Path(home)
+            (home / "model-retirements.json").write_text("{not json")
+            client = mock.Mock()
+            client.get.return_value = {"data": []}
+            settings = cli.Settings(home=home, key="test")
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=client), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.run(cli.parse_args(["--apply"])), 1)
+            self.assertEqual(
+                json.loads(out.getvalue())["error"], "retirements_unreadable"
+            )
+
 
 class SelectedModelsTest(unittest.TestCase):
     def test_collects_models_from_every_managed_router(self):
@@ -347,6 +362,14 @@ class DeploymentHealthTest(unittest.TestCase):
                     "Budget has been exceeded! Current cost: 500.009, "
                     "Max budget: 500.0")}}}
         self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
+    def test_a_model_name_holding_budget_words_is_not_a_budget(self):
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"error": {
+                    "message": "Rate limit exceeded", "model": "budget-chat",
+                }}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
 
     def test_plain_422_shape_error_is_not_a_dead_endpoint(self):
         class Plain:

@@ -58,7 +58,18 @@ REPLACEMENT_KEYS = (
     "replacement", "replacement_model", "replaced_by", "replacedBy",
     "successor", "retirement_replacement",
 )
-OWNER_KEYS = ("auto_pool_catalog",)
+# Deployments this package created. Only the exact key/value pair grants
+# permission to delete: another tool's ``inventory_sync`` is not this package's
+# work, and a retirement announcement is not permission to remove it.
+OWNER_MARKERS = (
+    ("auto_pool_catalog", "auto_pool_catalog"),
+    ("experientiallabs_sync", "experientiallabs-sync-v1"),
+    ("cursor_chat_sync", "cursor-chat-base-sync-v1"),
+    ("anthropic_api_sync", "anthropic-api-sync-v1"),
+    ("lmstudio_sync", "lmstudio-sync-v1"),
+    ("cliproxy_argon_sync", "cliproxy-argon-sync-v1"),
+    ("credential_auto_sync", "credential-auto-sync-v1"),
+)
 
 _RETIRED_STAGES = frozenset({
     "retired", "shutdown", "shut", "decommissioned", "removed", "eol",
@@ -613,13 +624,17 @@ def apply_redirects(client, aliases: dict, actions: list[dict], apply: bool) -> 
 
 def _owned(info: dict) -> bool:
     """Whether this package created the deployment (so it may remove it)."""
-    for key in OWNER_KEYS:
-        if info.get(key):
-            return True
-    return any(
-        str(key).endswith("_sync") and isinstance(value, str) and value
-        for key, value in info.items()
-    )
+    return any(info.get(key) == marker for key, marker in OWNER_MARKERS)
+
+
+def _router_groups(rows: list[dict]) -> set[str]:
+    """Model groups a built-in router still offers as a tier entry."""
+    groups: set[str] = set()
+    for row in rows:
+        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+        for entries in (config.get("tiers") or {}).values():
+            groups.update(str(entry) for entry in entries or ())
+    return groups
 
 
 def retire_expired(client, rows: list[dict], names: set[str],
@@ -633,11 +648,18 @@ def retire_expired(client, rows: list[dict], names: set[str],
     removed: list[dict] = []
     manual: list[dict] = []
     failed: list[dict] = []
+    retained: list[dict] = []
+    routed = _router_groups(rows)
     id_names: dict[str, set[str]] = {}
     for row in rows:
+        name = str(row.get("model_name") or "")
+        # An alias row repeats its target's id under the retired name, so it
+        # cannot be what makes an id look duplicated.
+        if aliases and name in aliases:
+            continue
         identifier = (row.get("model_info") or {}).get("id")
         if identifier:
-            id_names.setdefault(identifier, set()).add(str(row.get("model_name") or ""))
+            id_names.setdefault(identifier, set()).add(name)
     for row in rows:
         name = str(row.get("model_name") or "")
         params = row.get("litellm_params") or {}
@@ -656,6 +678,15 @@ def retire_expired(client, rows: list[dict], names: set[str],
         if not _owned(info):
             manual.append({"model": name, "deployment": identifier})
             continue
+        # Deleting a group a router tier still names leaves the router pointing
+        # at a deployment that no longer exists; the tier refresh has to drop it
+        # first, so keep the deployment and say why.
+        if name in routed or tail in routed:
+            retained.append({
+                "model": name, "deployment": identifier,
+                "detail": "router_tier_reference",
+            })
+            continue
         if apply:
             result = client.post("/model/delete", {"id": identifier})
             status = result.get("error_status")
@@ -669,7 +700,10 @@ def retire_expired(client, rows: list[dict], names: set[str],
             "model": name, "deployment": identifier,
             "action": "deleted" if apply else "would_delete",
         })
-    return {"retired": removed, "manual_retained": manual, "failed": failed}
+    return {
+        "retired": removed, "manual_retained": manual,
+        "retained": retained, "failed": failed,
+    }
 
 
 def sync(client, rows: list[dict], home: Path, apply: bool = False,

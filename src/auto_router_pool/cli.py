@@ -483,7 +483,10 @@ def run(args) -> int:
                     litellm, rows, settings.home, apply=args.apply
                 )
             except (OSError, ValueError) as error:
-                output["retirements"] = {"error": str(error)[:200]}
+                print(json.dumps({
+                    "retirements": {"error": str(error)[:200]},
+                }))
+                return 1
         if args.tune:
             output["tuning"] = tuning.tune(litellm, apply=args.apply)
         print(json.dumps(output, ensure_ascii=False))
@@ -497,8 +500,11 @@ def run(args) -> int:
         retired_models = retirements.retired_now(settings.home)
         retirement_report = retirements.report(settings.home)
     except (OSError, ValueError) as error:
-        retired_models = set()
-        retirement_report = {"error": str(error)[:200]}
+        # Reading the ledger failed, which is not the same as "nothing is
+        # retired": the undated legacy list may name models that must stay
+        # unroutable. Stop instead of re-admitting them for one run.
+        print(json.dumps({"error": "retirements_unreadable", "detail": str(error)[:200]}))
+        return 1
 
     # Registration metadata is a claim; the external price catalogue is the
     # reference for which upstream models can actually answer a decision request.
