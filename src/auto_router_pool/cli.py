@@ -163,29 +163,36 @@ def discover(client: Client, prefix: str = "", suffixes=()) -> list[str]:
     return filtered([item["id"] for item in payload.get("data", [])], prefix, suffixes)
 
 
-def catalogue(rows: list[dict], prefix: str = "", suffixes=()) -> list[str]:
+def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
+              aliases=None) -> list[str]:
     """Candidate ids from LiteLLM's own catalogue, used when no proxy is set.
 
     A row carrying a complexity router config is a router rather than a model,
-    so it is never a candidate however it is named.
+    so it is never a candidate however it is named. A name in
+    ``model_group_alias`` is a redirect, not a deployment: LiteLLM serves it
+    from the target group, so probing it would only measure the target a second
+    time and could put a retired name back into a router tier.
     """
+    redirected = set(aliases or ())
     names = [
         row["model_name"]
         for row in rows
         if "complexity_router_config" not in (row.get("litellm_params") or {})
+        and row["model_name"] not in redirected
     ]
     return filtered(names, prefix, suffixes)
 
 
-def selected_models(rows: list[dict]) -> list[str]:
+def selected_models(rows: list[dict], aliases=None) -> list[str]:
     """Models the managed routers currently hand requests to."""
+    redirected = set(aliases or ())
     names: set[str] = set()
     for row in rows:
         if row["model_name"] not in ROUTERS:
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         for tier_names in (config.get("tiers") or {}).values():
-            names.update(tier_names)
+            names.update(name for name in tier_names if name not in redirected)
     return sorted(names)
 
 
@@ -494,6 +501,10 @@ def run(args) -> int:
 
     rows = models(litellm)
 
+    # An alias is a redirect that LiteLLM serves from its target, so it is not a
+    # second model: read the map once here and keep it out of probes and tiers.
+    group_aliases = retirements.current_aliases(litellm) or {}
+
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
     try:
@@ -605,6 +616,9 @@ def run(args) -> int:
                 for row in rows
             )
         }
+        # An alias is served by its target, so probing it would judge the target
+        # twice; the redirect belongs in the alias map, not in the probe set.
+        managed -= set(retirements.current_aliases(litellm) or {})
         quarantine = quarantine_sweep(
             litellm, rows, managed,
             lambda name: probe(litellm, name), apply=args.apply,
@@ -628,7 +642,7 @@ def run(args) -> int:
         names = discover(cliproxy, args.prefix, csv(args.suffixes))
         source = "cliproxy"
     else:
-        names = catalogue(rows, args.prefix, csv(args.suffixes))
+        names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         source = "litellm"
     if retired_models:
         kept = [name for name in names if name not in retired_models]
@@ -649,6 +663,9 @@ def run(args) -> int:
     fallback_pending = pending_path.exists()
     state = load_json(state_path)
     retirement_drift = bool(retired_models & set(selected_models(rows)))
+    # A tier still naming a redirect has to be rebuilt from real groups, even
+    # when nothing about the catalogue changed.
+    alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
     if (
         args.watch
         and not fallback_pending
@@ -656,12 +673,14 @@ def run(args) -> int:
         and not context_drift(rows, ROUTERS)
         and not classifier_drift(rows, ROUTERS, catalog)
         and not retirement_drift
+        and not alias_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
         # when a selected model is actually unavailable.
         unavailable = [
-            name for name in selected_models(rows) if not probe(litellm, name)[0]
+            name for name in selected_models(rows, group_aliases)
+            if not probe(litellm, name)[0]
         ]
         if unavailable and args.apply:
             for name in unavailable:
@@ -670,7 +689,7 @@ def run(args) -> int:
             if quarantined:
                 current_fp = fingerprint(rows, names)
                 unavailable = [
-                    name for name in selected_models(rows)
+                    name for name in selected_models(rows, group_aliases)
                     if not probe(litellm, name)[0]
                 ]
         if not unavailable and not quarantined:

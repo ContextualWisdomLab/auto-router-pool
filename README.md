@@ -18,7 +18,12 @@ the same model at `max`.
    neither flag the whole catalogue is considered. Candidates come from
    LiteLLM's own `/model/info` by default, so no extra service is required; a
    separate catalogue proxy (CLIProxyAPI) is used only when `CPAPI_API_KEY` is
-   set, which keeps `/v1/models` authoritative for setups that prefer it.
+   set, which keeps `/v1/models` authoritative for setups that prefer it. A name
+   in `router_settings.model_group_alias` is a redirect LiteLLM serves from its
+   target, so it is never a candidate: probing it would score the target twice,
+   and a retired name kept as an alias must not find its way back into a tier.
+   The same names are skipped by the availability probe and by the quarantine
+   sweep, which would otherwise judge one deployment under two names.
    With `--sync-catalog` the upstream Experiential Labs catalogue is read first
    and every active text model the account can call is registered if it is
    missing. A model routed by any provider is eligible, not only ones served by
@@ -499,6 +504,33 @@ A ready connection reports `connected: true` with `storage_ready` and
 with `Illegal instruction`; the script detects that and pins the last ClickHouse
 line that runs on SSE4.2-only hosts. Lens data lives in its own volumes and the
 admin token stays in `~/.config/lens/.env`.
+
+### Agent traces
+
+Traces are uploaded by the agent, not by the gateway: this build answers `410`
+on `/v1/traces` and tells the caller to send to the Lens endpoint, so an agent
+uses the Lens address and a dedicated tracing key. Issue one with the admin key
+and keep it out of Git:
+
+```bash
+curl -s -X POST "$LITELLM_BASE/lens/admin/tracing/keys" \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{}'
+```
+
+For Claude Code, whose model calls already go through the gateway, install the
+Lens plugin against the Lens address and that key. The plugin stays silent while
+Claude Code's own export is on, so leave `CLAUDE_CODE_ENABLE_TELEMETRY` and
+`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA` unset rather than recording a turn twice:
+
+```bash
+claude plugin marketplace add BerriAI/litellm-lens-plugins
+claude plugin install litellm-lens@berriai-lens \
+  --config lens_url=http://127.0.0.1:4318 --config lens_key="$LITELLM_TRACING_KEY"
+```
+
+A success is a row in Lens `Traces` (service `claude-code`); a failure is
+written to `~/.claude/plugins/data/litellm-lens-berriai-lens/last_error.txt`,
+and the plugin retries from its last accepted position.
 
 ## Cadence
 

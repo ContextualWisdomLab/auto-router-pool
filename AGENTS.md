@@ -81,6 +81,24 @@ Rules:
 - A changed routing strategy must be reversible from the report: keep the
   previous value in the proposal and verify the readback.
 
+## A group alias is a redirect, not a model
+
+`/model/info` lists every `model_group_alias` source as a row that repeats its
+target's deployment, so a name filter that only looks at rows treats one
+deployment as two models. The live registry showed the cost: the retired
+`claude-opus-4-5` alias was still a tier member on all four routers and was
+probed on every run.
+
+Rules:
+
+- Read `router_settings.model_group_alias` once per run and keep its sources out
+  of the candidate list, the availability probe, the quarantine sweep and router
+  tiers. Probes judge a deployment, and an alias has none of its own.
+- A tier that still names an alias is drift: replan it from real groups instead
+  of probing the redirect.
+- Aliases stay the retirement redirect mechanism; deleting the deployment behind
+  one is still governed by ownership markers.
+
 ## The auto router carries no group-level fallback
 
 LiteLLM's `fallbacks` is a static map from one model group to another. An edge

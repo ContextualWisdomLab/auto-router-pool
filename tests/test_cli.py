@@ -76,6 +76,13 @@ class CatalogueTest(unittest.TestCase):
                    "litellm_params": {"complexity_router_config": {"tiers": {}}}}
         self.assertEqual(cli.catalogue([advisor, info_row("model-a")]), ["model-a"])
 
+    def test_a_model_group_alias_is_a_redirect_not_a_candidate(self):
+        rows = self.ROWS + [info_row("gpt-4")]
+        self.assertEqual(
+            cli.catalogue(rows, aliases={"gpt-4": "brand-2-sol"}),
+            ["brand-2-astra", "brand-2-sol"],
+        )
+
     def test_filters_apply_to_both_sources(self):
         self.assertEqual(cli.catalogue(self.ROWS, "brand-2", ("astra",)),
                          ["brand-2-astra"])
@@ -200,6 +207,15 @@ class SelectedModelsTest(unittest.TestCase):
             info_row("plain-model"),
         ]
         self.assertEqual(cli.selected_models(rows), ["budget", "premium", "primary"])
+
+    def test_aliases_are_not_probe_targets(self):
+        rows = [
+            {"model_name": "auto", "model_info": {},
+             "litellm_params": {"complexity_router_config": {
+                 "tiers": {"COMPLEX": ["primary", "gpt-4"]}}}},
+        ]
+        self.assertEqual(cli.selected_models(rows), ["gpt-4", "primary"])
+        self.assertEqual(cli.selected_models(rows, {"gpt-4": "primary"}), ["primary"])
 
 
 class StubClient:
