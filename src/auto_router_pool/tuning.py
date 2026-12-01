@@ -154,12 +154,60 @@ def propose(summary: dict, current: dict) -> dict:
     return {"settings": settings, "evidence": evidence, "skipped": None}
 
 
+def _blocked_deployments(client) -> set[str]:
+    """Deployment ids the registry has blocked.
+
+    A blocked deployment fails every call for a reason retries cannot fix (a
+    dead credential, an exhausted key), so its failures must not set the retry
+    budget for the deployments that still serve traffic.
+    """
+    info = client.get("/model/info")
+    if info.get("error_status") is not None:
+        return set()
+    blocked: set[str] = set()
+    for row in info.get("data") or []:
+        meta = row.get("model_info") or {}
+        identifier = meta.get("id")
+        if meta.get("blocked") and identifier:
+            blocked.add(str(identifier))
+    return blocked
+
+
+def _dead_deployments(entries: list[dict]) -> set[str]:
+    """Deployments that never succeeded in the window.
+
+    A key that is over budget or revoked fails every call; counting those calls
+    as flakiness would buy retries that can never succeed. They are reported
+    separately and left for the quarantine path.
+    """
+    facts: dict[str, list[int]] = {}
+    for entry in entries:
+        identifier = str(entry.get("model_id") or "")
+        if not identifier:
+            continue
+        ok = str(entry.get("status") or "").lower() in ("success", "successful")
+        fact = facts.setdefault(identifier, [0, 0])
+        fact[0 if ok else 1] += 1
+    return {
+        identifier for identifier, (ok, bad) in facts.items()
+        if ok == 0 and bad >= MIN_DEPLOYMENT_SAMPLES
+    }
+
+
 def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
          apply: bool = False) -> dict:
     """Read logs, propose knobs, and optionally write the changed ones."""
     entries, error = fetch_logs(client, days=days, max_pages=max_pages)
     if error:
         return {"error": error}
+    blocked = _blocked_deployments(client)
+    dead = _dead_deployments(entries)
+    excluded = blocked | dead
+    if excluded:
+        entries = [
+            entry for entry in entries
+            if str(entry.get("model_id") or "") not in excluded
+        ]
     summary = summarise(entries)
     state = client.get("/router/settings")
     if state.get("error_status") is not None:
@@ -175,6 +223,8 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
     }
     report = {
         "days": days,
+        "excluded_blocked": len(blocked),
+        "excluded_dead": len(dead),
         "evidence": proposal["evidence"],
         "skipped": proposal["skipped"],
         "current": {key: current.get(key) for key in TUNED_KEYS},

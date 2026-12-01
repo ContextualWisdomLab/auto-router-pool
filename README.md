@@ -448,6 +448,13 @@ measured behaviour:
 - `enable_weighted_failover` is enabled when failures are concentrated in a
   minority of deployments.
 
+Deployments the registry has blocked and deployments that never succeeded in
+the window (a revoked or over-budget key) are counted under
+`excluded_blocked`/`excluded_dead` instead of as flakiness: retries cannot fix
+them. The spend log does not carry a status code, so a per-request 422 from a
+key that still answers some calls is indistinguishable from a transient
+failure; review the preview before applying while a key is over budget.
+
 Fewer than 30 rows, or fewer than 20 per deployment, changes nothing and the
 report says `insufficient_samples`. The run only touches keys whose proposed
 value differs from the current one, reads the settings back after writing, and

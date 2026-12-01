@@ -104,6 +104,31 @@ class ApplyTest(unittest.TestCase):
         self.assertFalse(report["applied"])
         self.assertEqual(report["error"], "update_failed")
 
+    def test_failures_of_a_blocked_deployment_do_not_drive_retries(self):
+        outer = self
+
+        class Client(outer.Client):
+            def get(self, path, timeout=None):
+                if path == "/model/info":
+                    return {"data": [{"model_info": {"id": "dead", "blocked": True}}]}
+                return super().get(path, timeout)
+
+        entries = [entry() for _ in range(40)]
+        entries += [entry(ok=False, model_id="dead") for _ in range(40)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(Client({"num_retries": 0}), apply=False)
+        self.assertEqual(report["excluded_blocked"], 1)
+        self.assertEqual(report["evidence"]["failures"], 0)
+        self.assertEqual(report["changes"].get("num_retries", 0), 0)
+
+    def test_a_deployment_that_never_succeeds_is_not_counted_as_flaky(self):
+        entries = [entry() for _ in range(40)]
+        entries += [entry(ok=False, model_id="dead") for _ in range(25)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(self.Client({"num_retries": 1}), apply=False)
+        self.assertEqual(report["excluded_dead"], 1)
+        self.assertEqual(report["evidence"]["failures"], 0)
+
     def test_log_read_error_is_returned(self):
         with mock.patch.object(tuning, "fetch_logs", return_value=([], "http_500")):
             report = tuning.tune(self.Client({}), apply=True)
