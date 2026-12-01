@@ -114,8 +114,15 @@ def deployment_health_detail(
         ):
             return "rate_limited", error
         return "unhealthy", error
-    if result.get("error_status") == 429:
-        return "rate_limited", ""
+    # A gateway over its key budget can answer with 400/402/422 and no health
+    # report at all (``{"error": {"message": "Budget has been exceeded"}}``).
+    # The credential is still unusable, so read the body before falling back.
+    if result.get("error_status") is not None:
+        text = json.dumps(body, ensure_ascii=False).lower()
+        if budget_exceeded(text):
+            return "budget_exceeded", text[:400]
+        if result.get("error_status") == 429:
+            return "rate_limited", ""
     return "unknown", ""
 
 

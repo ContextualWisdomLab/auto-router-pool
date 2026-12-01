@@ -137,6 +137,7 @@ a host schedules one entry point instead of a directory of scripts:
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
+| `--retirements` | report dated model retirements and remove expired auto-registered deployments |
 
 Each mode honours `--apply`; without it they preview. A missing credential, an
 unreachable catalogue or a failed discovery is reported in the JSON summary and
@@ -153,10 +154,72 @@ provider's own reason in the report (for example `http_422: ... Budget has been
 exceeded`), so an exhausted key is distinguishable from a wrong one.
 
 `--quarantine` also checks one deployment per static credential through
-`/health`. When the answer is LiteLLM's `Budget has been exceeded` error, every
-deployment sharing that credential is blocked and marked
-`auto_pool_budget_blocked`; a later healthy answer lifts only that marker. Budget
-is enforced per key, so a sibling deployment on another key cannot hide it.
+`/health`. When the answer is LiteLLM's `Budget has been exceeded` error -- in a
+health report or in a plain 400/402/422 body, which is what a gateway returns
+once the key itself is over budget -- every deployment sharing that credential is
+blocked and marked `auto_pool_budget_blocked`; a later healthy answer lifts only
+that marker. Budget is enforced per key, so a sibling deployment on another key
+cannot hide it. A 422 that is only a shape error stays `unknown`: a malformed
+probe does not prove the model dead.
+
+### Model retirement
+
+A provider does not remove a model id without notice: it publishes a shutdown
+date while the id keeps answering, then the route is gone one day. So a
+retirement is recorded as a **dated notice**, not as a name:
+
+- `deprecation.inference` and `lifecycleStatus` from an Azure/Foundry model list
+  (`Deprecating` in the API is what the portal calls deprecated; the date field,
+  not the lifecycle word, is what the run acts on),
+- `lifecycle` and `deprecated_at` from Anthropic's official model list,
+- `shutdown_date`, `retirement_date`, `expiration_date`, `expires_at` or
+  `end_of_life` from any OpenAI-compatible catalogue that adds one,
+- `replacement`/`replaced_by` when the provider names a successor.
+
+Every `--sync-catalogs` run collects those fields into
+`<home>/model-retirements.json`, keeping the first sighting and the source, so a
+moved date replaces the old one without losing when it was first announced.
+For a provider that publishes only a web page (OpenAI's deprecation page, a
+Gemini version note), declare the notice instead of scraping it:
+
+```json
+{"models": [
+  {"model": "gpt-4o", "retires_at": "2027-01-14",
+   "replacement": "gpt-5.1",
+   "source": "https://learn.microsoft.com/azure/ai-foundry/openai/concepts/model-retirements"},
+  {"model": "already-gone", "retired": true}
+]}
+```
+
+That file is `<home>/auto-pool-retirements.json`. A malformed entry fails the
+report instead of being skipped, because an operator who wrote a date should
+learn that it was not understood.
+
+Until its date, a noticed model keeps serving and keeps a place in the pool. On
+the date it stops being a candidate and cannot be registered again, so a sync
+cannot resurrect it. `--retirements --apply` then deletes the deployments this
+package created (any `*_sync` ownership marker) and reports a manually written
+route as `manual_retained` without touching it -- an announcement is not
+permission to remove an operator's work. Without `--apply` the mode lists
+`would_delete` and writes `<home>/model-retirement-report.json`.
+
+The report buckets notices by what has to happen: `expired` (act now, the date
+has passed), `notice_due` (within 30 days) and `scheduled` (a date exists),
+with `deprecated` for models that lost new-customer access but still work. Every
+routing run also prints this under `retirements`, so a date is visible without a
+separate job. Each notice carries the provider's `replacement` and whether that
+successor is registered here (`replacement_registered`); when the provider names
+none, the report adds `suggested_replacement` picked from a registered model of
+the same mode that shares the retired model's credential and name family, and is
+already in a router's tiers when possible. A retired model is never suggested as
+its own successor. The older undated `retired-commercial-models.json` keeps its
+meaning -- a name in it is retired immediately -- and every sync, the batch
+registrar and the CLIProxy recovery sweep now read the dated ledger through the
+same function.
+
+```cron
+20 5 * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --retirements --apply
+```
 
 ## Effort ladder matters
 

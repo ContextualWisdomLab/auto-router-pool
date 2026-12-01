@@ -136,6 +136,43 @@ class MaintenanceTest(unittest.TestCase):
                     self.assertEqual(client.get.call_count, 2)
 
 
+class RetirementModeTest(unittest.TestCase):
+    def test_the_mode_deletes_only_auto_registered_rows_past_their_date(self):
+        with TemporaryDirectory() as home:
+            home = Path(home)
+            (home / "model-retirements.json").write_text(json.dumps({"models": {
+                "old-model": {"model": "old-model", "retires_at": "2020-01-01"},
+            }}))
+            client = mock.Mock()
+            client.get.return_value = {"data": [
+                {
+                    "model_name": "old-model",
+                    "litellm_params": {"model": "openai/old-model"},
+                    "model_info": {
+                        "id": "dep-1",
+                        "credential_auto_sync": "credential-auto-sync-v1",
+                    },
+                },
+                {
+                    "model_name": "old-model",
+                    "litellm_params": {"model": "openai/old-model"},
+                    "model_info": {"id": "manual-1"},
+                },
+            ]}
+            client.post.return_value = {}
+            settings = cli.Settings(home=home, key="test")
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=client), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.run(cli.parse_args(["--retirements", "--apply"])), 0)
+            result = json.loads(out.getvalue())["retirements"]
+            self.assertEqual([item["deployment"] for item in result["retired"]], ["dep-1"])
+            self.assertEqual(
+                [item["deployment"] for item in result["manual_retained"]], ["manual-1"]
+            )
+            client.post.assert_called_once_with("/model/delete", {"id": "dep-1"})
+
+
 class SelectedModelsTest(unittest.TestCase):
     def test_collects_models_from_every_managed_router(self):
         rows = [
@@ -302,6 +339,21 @@ class DeploymentHealthTest(unittest.TestCase):
     def test_budget_error_is_its_own_state(self):
         client_ = DeploymentClient({"m": ["budget"]})
         self.assertEqual(client.deployment_health(client_, "m"), "budget_exceeded")
+
+    def test_plain_422_budget_body_is_budget_exceeded(self):
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 422, "error_body": {"error": {"message": (
+                    "Budget has been exceeded! Current cost: 500.009, "
+                    "Max budget: 500.0")}}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
+    def test_plain_422_shape_error_is_not_a_dead_endpoint(self):
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 422,
+                        "error_body": {"error": {"message": "missing required field"}}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "unknown")
 
 
 class BudgetSignalTest(unittest.TestCase):

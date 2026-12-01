@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
+from . import retirements
 from .assign import (
     efficiency, equated, place, resolution, roles, schedule, set_reasoning_multipliers,
 )
@@ -346,6 +347,10 @@ def parse_args(argv=None):
         help="write a bounded health report for every deployment and exit",
     )
     parser.add_argument(
+        "--retirements", action="store_true",
+        help="report dated model retirements and remove expired auto-registered deployments",
+    )
+    parser.add_argument(
         "--prices", type=Path, default=None,
         help="pinned LiteLLM price map for --live-fallbacks",
     )
@@ -407,7 +412,7 @@ def run(args) -> int:
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
-            or args.repair_cooldowns or args.health_report):
+            or args.repair_cooldowns or args.health_report or args.retirements):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -465,10 +470,26 @@ def run(args) -> int:
             output["health"] = health_report(
                 litellm, rows, settings.home, redact=settings.key
             )
+        if args.retirements:
+            try:
+                output["retirements"] = retirements.sync(
+                    litellm, rows, settings.home, apply=args.apply
+                )
+            except (OSError, ValueError) as error:
+                output["retirements"] = {"error": str(error)[:200]}
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
     rows = models(litellm)
+
+    # A retirement notice is a date, not a probe: a model past its date must not
+    # be re-planned or routed, while one still before its date keeps serving.
+    try:
+        retired_models = retirements.retired_now(settings.home)
+        retirement_report = retirements.report(settings.home)
+    except (OSError, ValueError) as error:
+        retired_models = set()
+        retirement_report = {"error": str(error)[:200]}
 
     # Registration metadata is a claim; the external price catalogue is the
     # reference for which upstream models can actually answer a decision request.
@@ -594,6 +615,13 @@ def run(args) -> int:
     else:
         names = catalogue(rows, args.prefix, csv(args.suffixes))
         source = "litellm"
+    if retired_models:
+        kept = [name for name in names if name not in retired_models]
+        if len(kept) != len(names):
+            retirement_report["excluded_from_pool"] = sorted(
+                set(names) - set(kept)
+            )
+        names = kept
     if not names:
         print(json.dumps({"error": "no models discovered"}))
         return 1
@@ -605,12 +633,14 @@ def run(args) -> int:
     pending_path = settings.home / "auto-pool-fallback-pending"
     fallback_pending = pending_path.exists()
     state = load_json(state_path)
+    retirement_drift = bool(retired_models & set(selected_models(rows)))
     if (
         args.watch
         and not fallback_pending
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, ROUTERS)
         and not classifier_drift(rows, ROUTERS, catalog)
+        and not retirement_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
@@ -941,6 +971,7 @@ def run(args) -> int:
         "batch_models": batch_models(rows),
         "guests": guest_results,
         "catalog_sync": catalog_sync,
+        "retirements": retirement_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
         "quarantine": quarantine,

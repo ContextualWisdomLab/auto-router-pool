@@ -24,6 +24,7 @@ import urllib.request
 
 from . import catalog
 from . import client as client_mod
+from . import retirements
 
 PRICE_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
@@ -159,13 +160,13 @@ def rows_from(catalog_payload) -> list[dict]:
 
 
 def retired_names(home: Path) -> set[str]:
-    path = home / "retired-commercial-models.json"
-    if not path.exists():
-        return set()
-    data = json.loads(path.read_text())
-    if not isinstance(data, list) or any(not isinstance(item, str) or not item for item in data):
-        raise ValueError("retired commercial model list is invalid")
-    return set(data)
+    """Names no sync may register: the legacy list plus every passed date.
+
+    A dated notice only counts once its date has passed, so an announcement
+    does not remove a model the provider still serves. The legacy undated list
+    keeps its meaning -- retired now.
+    """
+    return retirements.retired_now(home)
 
 
 def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = None):
@@ -655,6 +656,21 @@ def plan_anthropic(models, existing, prices, retired):
 
 def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False) -> dict:
     models = anthropic_catalog()
+    # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
+    # is recorded here even though a non-active model is never registered.
+    notices = {"recorded": 0}
+    try:
+        notices = retirements.absorb(home, [{
+            "credential": ANTHROPIC_CREDENTIAL,
+            "provider": "anthropic",
+            "notices": [
+                {"model": str(item["id"]).strip(), **retirements.notice_from_item(item)}
+                for item in models
+                if isinstance(item, dict) and item.get("id")
+            ],
+        }])
+    except (OSError, ValueError) as error:
+        notices = {"error": str(error)[:160]}
     planned = plan_anthropic(models, rows, prices, retired_names(home))
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -667,6 +683,7 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
             model["id"] for model in models
             if model.get("id") not in {body["model_name"] for _, body in planned}
         ),
+        "retirement_notices": notices,
         "no_models_removed": True,
     }
     atomic(home / "anthropic-api-sync-preview.json", [{"action": action, **body} for action, body in planned])
@@ -1443,6 +1460,74 @@ def describe_http_error(exc):
     except Exception:
         return ""
 
+RETIREMENT_DATE_KEYS = (
+    "retirement_date", "retirementDate", "retire_at", "retireAt",
+    "shutdown_date", "shutdownDate", "expiration_date", "expirationDate",
+    "expires_at", "expiresAt", "end_of_life", "endOfLife", "eol_date",
+)
+DEPRECATION_DATE_KEYS = (
+    "deprecation_date", "deprecationDate", "deprecated_at", "deprecatedAt",
+)
+LIFECYCLE_KEYS = (
+    "lifecycle", "lifecycleStatus", "lifecycle_status", "status", "state",
+)
+REPLACEMENT_KEYS = (
+    "replacement", "replacement_model", "replaced_by", "replacedBy",
+    "successor", "retirement_replacement",
+)
+RETIREMENT_STAGES = (
+    "retired", "deprecated", "deprecating", "legacy", "shutdown", "eol",
+    "decommissioned", "sunset",
+)
+
+
+def first_value(item, keys):
+    for key in keys:
+        value = item.get(key)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
+def notice_fields(item):
+    # Whatever the provider publishes about this model's lifecycle. Azure
+    # Foundry names its inference shutdown deprecation.inference and keeps the
+    # stage in lifecycleStatus; a compatible catalogue may add shutdown_date.
+    # Nothing here is guessed from the model name.
+    notice = {}
+    retires = None
+    deprecation = item.get("deprecation")
+    if isinstance(deprecation, dict):
+        retires = deprecation.get("inference")
+    if not isinstance(retires, str) or not retires.strip():
+        retires = first_value(item, RETIREMENT_DATE_KEYS)
+    if isinstance(retires, str) and retires.strip():
+        notice["retires_at"] = retires.strip()
+    deprecated = first_value(item, DEPRECATION_DATE_KEYS)
+    if isinstance(deprecated, str) and deprecated.strip():
+        notice["deprecated_at"] = deprecated.strip()
+    stage = first_value(item, LIFECYCLE_KEYS)
+    if isinstance(stage, str) and stage.strip():
+        notice["stage"] = stage.strip()
+    replacement = first_value(item, REPLACEMENT_KEYS)
+    if isinstance(replacement, str) and replacement.strip():
+        notice["replacement"] = replacement.strip()
+    return notice
+
+
+def record_notice(record, model, item):
+    # Keep a notice only when it says something is going away.
+    notice = {key: value for key, value in notice_fields(item).items() if value}
+    if not notice:
+        return
+    if not (
+        notice.get("retires_at")
+        or notice.get("deprecated_at")
+        or str(notice.get("stage", "")).strip().lower() in RETIREMENT_STAGES
+    ):
+        return
+    record.setdefault("notices", []).append({"model": model, **notice})
+
 results = []
 for name, raw_vals, info in rows:
     vals = {k: dec(v) for k, v in (raw_vals or {}).items()}
@@ -1480,6 +1565,7 @@ for name, raw_vals, info in rows:
                 else:
                     continue
                 entry = {"id": mid, "mode": mode}
+                record_notice(record, mid, item)
                 if isinstance(item.get("inputTokenLimit"), int) and item["inputTokenLimit"] > 0:
                     entry["max_input_tokens"] = item["inputTokenLimit"]
                 if isinstance(item.get("outputTokenLimit"), int) and item["outputTokenLimit"] > 0:
@@ -1499,6 +1585,9 @@ for name, raw_vals, info in rows:
             for item in body.get("data") or []:
                 if not isinstance(item, dict) or not item.get("id"):
                     continue
+                # A deprecated model stays callable for existing access, so it
+                # is not a new deployment -- but its notice is still recorded.
+                record_notice(record, str(item["id"]).strip(), item)
                 if item.get("lifecycle") and item.get("lifecycle") != "active":
                     continue
                 entry = {"id": str(item["id"]).strip(), "mode": "chat"}
@@ -1530,6 +1619,7 @@ for name, raw_vals, info in rows:
                 else:
                     mode = "other"
                 entry = {"id": mid, "mode": mode}
+                record_notice(record, mid, item)
                 ctx = item.get("context_length") or item.get("max_context_length")
                 if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
                     entry["max_input_tokens"] = ctx
@@ -1605,6 +1695,7 @@ for name, raw_vals, info in rows:
                     else:
                         mode = "chat"
                     entry = {"id": mid, "mode": mode}
+                    record_notice(record, mid, item)
                     ctx = item.get("max_context_length") or item.get("context_length")
                     if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
                         entry["max_input_tokens"] = ctx
@@ -2194,6 +2285,13 @@ def sync_unused_credentials(
     # that failed a health check yesterday may still have a catalogue full of
     # models this gateway has never registered.
     discovered = (discover or discover_credentials)(targets) if targets else []
+    # Every provider payload that carries a lifecycle field is a notice. It is
+    # recorded now and acted on by its own date, not by this run.
+    notices = {"recorded": 0}
+    try:
+        notices = retirements.absorb(home, discovered)
+    except (OSError, ValueError) as error:
+        notices = {"error": str(error)[:160]}
     retired = retired_names(home)
 
     all_preview: list[dict] = []
@@ -2317,6 +2415,7 @@ def sync_unused_credentials(
         "eligible_credentials": targets,
         "cooldown_credentials": sorted(c for c in targets if c in failed_creds),
         "credentials": per_credential,
+        "retirement_notices": notices,
         "no_models_removed": True,
     }
     if apply:

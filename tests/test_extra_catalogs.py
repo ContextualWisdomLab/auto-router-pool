@@ -177,6 +177,24 @@ class AnthropicTest(unittest.TestCase):
         ]
         self.assertEqual(extra.plan_anthropic(models, [], {}, {"claude-x"}), [])
 
+    def test_the_official_lifecycle_is_recorded_when_a_model_is_not_added(self):
+        models = [
+            {**self.MODELS[0]},
+            {"id": "claude-old", "lifecycle": "deprecated",
+             "deprecated_at": "2026-11-01T00:00:00Z"},
+        ]
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "anthropic_catalog", return_value=models
+        ):
+            report = extra.sync_anthropic(FakeClient(), Path(home), [], {})
+            self.assertEqual(report["planned"]["create"], 1)
+            self.assertEqual(report["retirement_notices"]["recorded"], 1)
+            ledger = json.loads(
+                (Path(home) / "model-retirements.json").read_text()
+            )
+        self.assertEqual(ledger["models"]["claude-old"]["stage"], "deprecated")
+        self.assertEqual(ledger["models"]["claude-old"]["source"], "anthropic")
+
     def test_a_manual_route_is_preserved(self):
         rows = [{"model_name": "claude-x",
                  "litellm_params": {"litellm_credential_name": extra.ANTHROPIC_CREDENTIAL},
@@ -389,7 +407,9 @@ class ContainerDiscoveryTest(unittest.TestCase):
                 def open_request(req, **kwargs):
                     if req.full_url.endswith("/v1/models"):
                         return io.StringIO(json.dumps({"data": [
-                            {"id": "embed-chat", "type": "llm"},
+                            {"id": "embed-chat", "type": "llm",
+                             "shutdown_date": "2026-04-15",
+                             "replacement": "embed-chat-2"},
                             {"id": "vec", "type": "embeddings"},
                             {"id": "embed-auto"},
                         ]}))
@@ -415,6 +435,12 @@ class ContainerDiscoveryTest(unittest.TestCase):
                 else:
                     self.assertEqual([item["mode"] for item in result[0]["models"]],
                                      ["chat", "embedding", "embedding"])
+                    # A lifecycle field in the provider's own list is returned
+                    # as a notice, whatever the provider is called.
+                    self.assertEqual(result[0]["notices"], [{
+                        "model": "embed-chat", "retires_at": "2026-04-15",
+                        "replacement": "embed-chat-2",
+                    }])
                     self.assertEqual(result[1]["error"], "http_302: gemini")
 
 
