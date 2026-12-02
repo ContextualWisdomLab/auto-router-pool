@@ -290,15 +290,53 @@ class CrossFamilyTest(unittest.TestCase):
     def test_an_image_chain_never_ends_on_a_chat_model(self):
         result = live.sanitize(self.rows(), {"fallbacks": [{"img-a": ["gpt-6.2-sol"]}]}, PRICES)
         graph = live.edges_from(result["fallbacks"])
-        self.assertEqual(result["terminals"]["image"], "img-a")
-        self.assertNotIn("img-a", graph)
-        self.assertEqual(graph.get("img-b"), ["img-a"])
+        # The terminal is the last member, so the tier handoff still points at
+        # it instead of the two writers disagreeing about the direction.
+        self.assertEqual(result["terminals"]["image"], "img-b")
+        self.assertEqual(graph.get("img-a"), ["img-b"])
+        self.assertNotIn("img-b", graph)
 
     def test_a_chat_chain_does_not_point_at_a_media_group(self):
         result = live.sanitize(self.rows(), {"fallbacks": [{"gpt-6.2-sol": ["img-a"]}]}, PRICES)
         chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
         self.assertNotIn("img-a", chain)
         self.assertEqual(chain, ["gemini-3.8-flash"])
+
+    def test_an_alias_is_neither_a_fallback_source_nor_a_target(self):
+        # ``old-eol`` is a retired name the router redirects before dispatch, so
+        # an edge through it only hides which deployment answered.
+        rows = [router(["a"]), row("a"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+        settings = {
+            "fallbacks": [{"old-eol": ["gemini-3.8-flash"]},
+                          {"a": ["old-eol", "claude-sonnet-5-5"]}],
+            "model_group_alias": {"old-eol": "gemini-3.8-flash"},
+        }
+        result = live.sanitize(rows, settings, PRICES)
+        graph = live.edges_from(result["fallbacks"])
+        self.assertNotIn("old-eol", graph)
+        for targets in graph.values():
+            self.assertNotIn("old-eol", targets)
+        self.assertIn("alias_redirect", {c.get("reason") for c in result["changes"]})
+
+    def test_an_alias_is_never_the_terminal(self):
+        rows = [row("gemini-3.8-flash"), row("claude-sonnet-5-5"), row("alias-model")]
+        settings = {"fallbacks": [],
+                    "model_group_alias": {"alias-model": "gemini-3.8-flash"}}
+        result = live.sanitize(rows, settings, PRICES)
+        self.assertNotEqual(result["terminal"], "alias-model")
+        self.assertNotIn("alias-model", result["terminals"].values())
+
+    def test_clearing_a_terminals_chain_is_recorded(self):
+        rows = [router(["a", "b"]), row("a"), row("b"), row("gemini-3.8-flash")]
+        settings = {"fallbacks": [{"gemini-3.8-flash": ["claude-sonnet-5-5"]}]}
+        result = live.sanitize(rows, settings, PRICES)
+        self.assertEqual(result["terminal"], "gemini-3.8-flash")
+        self.assertIn(
+            {"source": "gemini-3.8-flash", "before": ["claude-sonnet-5-5"],
+             "after": [], "reason": "terminal_chain_cleared"},
+            result["changes"],
+        )
 
     def test_a_media_group_does_not_need_the_chat_context_floor(self):
         rows = [row("img-a", window=0, mode="image_generation")]

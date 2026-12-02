@@ -591,6 +591,17 @@ class TierFallbackTest(unittest.TestCase):
         result = apply.ensure_tier_fallbacks(client, self.rows(["only"]), apply=True)
         self.assertEqual(result["added"], [])
 
+    def test_an_alias_gets_no_handoff_and_loses_its_edge(self):
+        # A retired name redirected by ``model_group_alias`` is not a deployment.
+        client = TierFallbackClient([{"old-eol": ["cheap"]}])
+        client.settings["current_values"]["model_group_alias"] = {"old-eol": "cheap"}
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["old-eol", "cheap"]), apply=True
+        )
+        self.assertIn({"source": "old-eol", "target": "cheap"}, result["pruned"])
+        self.assertEqual(result["added"], [])
+        self.assertTrue(result["written"])
+
     def test_a_failed_readback_is_not_reported_as_written(self):
         class ReadbackFailing(TierFallbackClient):
             reads = 0

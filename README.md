@@ -474,7 +474,14 @@ live model, with `--prices` and `--seed-file` as its inputs. A chain never
 changes model family: an image request retries an image model, a video request a
 video model, and only chat groups end on the chat resort. The 128k context floor
 is a chat rule; a media group is judged by its registered mode instead, so it
-stops receiving chat models as its last resort. It is a separate
+stops receiving chat models as its last resort.
+
+A group that exists only as a `model_group_alias` -- a retired, EOL model moved
+to a successor -- is not a deployment: it is never written as a fallback
+source or target, and the planner already keeps it out of the tiers. LiteLLM
+rewrites the name before dispatch, so an edge through the alias would only hide
+which deployment answered, and the next model change would have to keep two
+redirects in sync. It is a separate
 run from tier planning because the two write different things (router settings
 vs. router tiers), and keeping them apart means one failing never half-applies
 the other.

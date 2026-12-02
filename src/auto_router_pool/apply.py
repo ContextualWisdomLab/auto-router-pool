@@ -416,11 +416,25 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
         return {"error": f"router_settings_{state['error_status']}"}
     settings = state.get("current_values") or state
     edges = _fallback_edges(settings)
-    handoffs = tier_fallback_targets(rows)
+    # An alias is a redirect for a retired name, not a deployment: it may not be
+    # a fallback source or a target, or the graph points at a name that only
+    # forwards elsewhere.
+    aliases = {str(name) for name in (settings.get("model_group_alias") or {})}
+    handoffs = [
+        (source, target) for source, target in tier_fallback_targets(rows)
+        if source not in aliases and target not in aliases
+    ]
     owned = set(handoffs)
     pruned = []
     for source, targets in list(edges.items()):
-        keep = [target for target in targets if (target, source) not in owned]
+        if source in aliases:
+            pruned.extend({"source": source, "target": target} for target in targets)
+            del edges[source]
+            continue
+        keep = [
+            target for target in targets
+            if (target, source) not in owned and target not in aliases
+        ]
         if len(keep) == len(targets):
             continue
         pruned.extend(

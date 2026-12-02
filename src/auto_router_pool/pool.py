@@ -398,12 +398,27 @@ def row_kind(row: dict, catalog: dict | None = None) -> str:
     if kind:
         return kind
     info = row.get("model_info") or {}
-    mode = str(info.get("mode") or "").strip().lower()
+    registry = str(info.get("mode") or "").strip().lower()
+    # Registration is a claim; a catalogue row that names a different family is
+    # the reference, the same way ``chat_capable`` treats it. Without one, the
+    # registration decides.
+    entry = catalog_entry(
+        str((row.get("litellm_params") or {}).get("model") or ""), catalog
+    )
+    reference = str((entry or {}).get("mode") or "").strip().lower()
+    if registry in ("", "chat") and reference not in ("", "chat"):
+        mode = reference
+    else:
+        mode = registry
     if mode == "batch" or is_batch(row):
         return "batch"
     if mode in DECISION_MODES or is_decision(row):
         return "decision"
     endpoints = [str(endpoint).lower() for endpoint in info.get("supported_endpoints") or []]
+    endpoints += [
+        str(endpoint).lower()
+        for endpoint in (entry or {}).get("supported_endpoints") or []
+    ]
     if any("/search" in endpoint for endpoint in endpoints):
         return "search"
     if mode.startswith("embedding"):

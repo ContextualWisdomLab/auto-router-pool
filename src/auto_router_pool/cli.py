@@ -1457,6 +1457,10 @@ def run(args) -> int:
                 litellm, rows, measured_limits,
                 apply=True, deployments=deployment_limits,
             )
+            if output["limits"].get("failed"):
+                # A refused PATCH is not an applied tick: keep the pending marker
+                # so the next run retries the deployments that still lack a rate.
+                output["result"] = "limits_failed"
         clear_auto_fallback(litellm)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
@@ -1464,7 +1468,10 @@ def run(args) -> int:
 
     clock.mark("routing")
     save_state(state_path, current_fp, hashes, pool=pool)
-    pending_path.unlink(missing_ok=True)
+    if output.get("result") == "limits_failed":
+        pending_path.touch()
+    else:
+        pending_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))

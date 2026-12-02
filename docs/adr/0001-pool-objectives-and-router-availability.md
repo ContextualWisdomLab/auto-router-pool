@@ -167,6 +167,19 @@ small or absent window, and applying the chat floor to them is what made chat
 models their terminal. On the live gateway this removed 12 cross-family edges
 (every image and video chain ended on `claude-opus-5-5` and three chat models).
 
+A `model_group_alias` is a redirect for a retired name, not a deployment. Both
+writers exclude it: `ensure_tier_fallbacks` drops a handoff onto or from one and
+prunes an existing edge, and `live.sanitize` removes it as a source and as a
+target, never chooses it as a terminal or a hop, and filters it out of the tier
+handoff map. On the live gateway that removed 74 edges pointing at the EOL
+`gemini-3.1-flash-lite-preview` alias and one alias-sourced chain; the tier
+summaries carry no alias member.
+
+Media terminals are chosen from the *last* tier member rather than the first, so
+`ensure_tier_fallbacks` and the sanitizer agree on the handoff direction; and
+clearing a terminal's own chain is reported like any other change instead of
+being emptied before the diff is taken.
+
 ## Consequences
 
 - A tie in every goal is resolved by the candidate order, which is the roster
