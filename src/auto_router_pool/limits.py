@@ -94,12 +94,30 @@ def observed_limits(entries, window_seconds: int = WINDOW_SECONDS,
     return limits
 
 
+def _is_router(row: dict) -> bool:
+    """Whether this row is a complexity router rather than a deployment.
+
+    A router group logs every request it dispatches, so its "rate" is the sum of
+    its members and writing it back as a provider limit would cap the router at
+    its own busiest minute for reasons the provider never stated.
+    """
+    from .tiers import ROUTERS
+
+    params = row.get("litellm_params") or {}
+    return (
+        row.get("model_name") in ROUTERS
+        or isinstance(params.get("complexity_router_config"), dict)
+    )
+
+
 def unknown(rows) -> dict[str, list[dict]]:
     """Deployments whose limits the registry does not state, by model group."""
     missing: dict[str, list[dict]] = {}
     for row in rows or ():
         info = row.get("model_info") or {}
         if info.get("tpm") is not None and info.get("rpm") is not None:
+            continue
+        if _is_router(row):
             continue
         name = row.get("model_name")
         if name and info.get("id"):
