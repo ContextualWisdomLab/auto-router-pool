@@ -1,0 +1,85 @@
+import unittest
+
+from auto_router_pool import capabilities
+
+
+class EndpointTest(unittest.TestCase):
+    def test_a_stated_endpoint_is_kept_when_the_router_uses_it(self):
+        found = capabilities.from_catalogues({
+            "model": {"supported_endpoints": ["/v1/chat/completions", "/v1/batches"]}
+        })
+        self.assertEqual(found["supported_endpoints"], ["/v1/chat/completions"])
+
+    def test_a_mode_names_the_endpoint_when_none_is_stated(self):
+        found = capabilities.from_catalogues({"model": {"mode": "embedding"}})
+        self.assertEqual(found["supported_endpoints"], ["/v1/embeddings"])
+
+    def test_output_modality_names_the_generator_endpoint(self):
+        found = capabilities.from_catalogues({
+            "model": {"supported_output_modalities": ["image"]}
+        })
+        self.assertEqual(found["supported_endpoints"], ["/v1/images/generations"])
+
+    def test_the_price_map_can_supply_what_the_experiment_omits(self):
+        found = capabilities.from_catalogues(
+            {"model": {"mode": "chat"}},
+            {"supported_endpoints": ["/v1/chat/completions"], "mode": "chat"},
+        )
+        self.assertEqual(found["supported_endpoints"], ["/v1/chat/completions"])
+
+    def test_nothing_stated_returns_no_key(self):
+        self.assertEqual(capabilities.from_catalogues({"model": {}}), {})
+
+
+class EffortTest(unittest.TestCase):
+    def test_a_stated_ladder_is_normalised_to_the_router_order(self):
+        found = capabilities.from_catalogues({
+            "model": {"reasoning_effort_levels": ["max", "low", "high"]}
+        })
+        self.assertEqual(
+            found["reasoning_effort_levels"], ["low", "high", "max"]
+        )
+
+    def test_capability_flags_build_the_ladder_when_only_they_are_known(self):
+        found = capabilities.from_catalogues({}, {
+            "supports_reasoning": True,
+            "supports_xhigh_reasoning_effort": True,
+            "supports_max_reasoning_effort": True,
+        })
+        self.assertEqual(
+            found["reasoning_effort_levels"], ["medium", "high", "xhigh", "max"]
+        )
+
+    def test_a_model_without_reasoning_gets_no_ladder(self):
+        found = capabilities.from_catalogues({}, {"mode": "chat"})
+        self.assertNotIn("reasoning_effort_levels", found)
+
+    def test_a_stated_default_is_only_kept_when_it_is_a_supported_rung(self):
+        found = capabilities.from_catalogues({
+            "model": {
+                "reasoning_effort_levels": ["low", "high"],
+                "default_reasoning_effort": "max",
+            }
+        })
+        self.assertNotIn("default_reasoning_effort", found)
+
+
+class MissingTest(unittest.TestCase):
+    def test_both_keys_are_reported_when_absent(self):
+        self.assertEqual(
+            capabilities.missing({}),
+            ["reasoning_effort_levels", "supported_endpoints"],
+        )
+
+    def test_an_answered_key_is_not_reported(self):
+        self.assertEqual(
+            capabilities.missing({
+                "reasoning_effort_levels": ["low"],
+                "supported_endpoints": ["/v1/chat/completions"],
+            }),
+            [],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

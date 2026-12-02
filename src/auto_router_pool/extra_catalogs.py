@@ -978,7 +978,7 @@ if data is None:
 # A listing is not proof the id loads: a stale alias appears in /v1/models and
 # still answers "invalid model identifier", and an embedding id probed on the
 # chat route answers "not an LLM". Probe each id on its own route so discovery
-# can delete the dead entries instead of reading them every 15 minutes.
+# can delete the dead entries instead of reading them on every scheduled run.
 def probe(item):
     mid = str(item.get("id") or "").strip()
     if not mid:

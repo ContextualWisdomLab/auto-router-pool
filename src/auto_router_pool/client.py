@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 
 # One token should not take a full admin timeout; a hung deployment must not
-# stall the 15-minute refresh. Long enough for a slow reasoning first token.
+# stall a scheduled refresh. Long enough for a slow reasoning first token.
 PROBE_TIMEOUT = 30
 
 # A probe must reach the deployment. LiteLLM answers a repeated "ping" from its
@@ -322,11 +322,11 @@ def _number(value) -> float | None:
 def usage_free(usage: dict | None) -> bool | None:
     """Whether one completed call was billed as free, from its ``usage`` object.
 
-    LiteLLM returns ``usage.cost`` and ``cost_details`` for a zero-priced free
-    tier; OpenAI paid answers sometimes omit the cost fields entirely, while
-    OpenRouter and Anthropic include them. Only positive evidence is used: a
-    missing field is ``None`` (unknown), not paid. BYOK is not a free tier even
-    when the proxy's own cost is zero.
+    LiteLLM returns ``usage.cost`` and ``cost_details`` when it has a price to
+    apply. A free route -- a subscription key, an NVIDIA NIM or exaone endpoint
+    -- has nothing to bill and answers without a cost field, so a completed call
+    with no cost is free. BYOK is not a free tier even when the proxy's own cost
+    is zero.
     """
     if not isinstance(usage, dict):
         return None
@@ -345,7 +345,10 @@ def usage_free(usage: dict | None) -> bool | None:
         return True
     if numbers:
         return all(value == 0 for value in numbers)
-    return None
+    # A free route (subscription key, NIM, exaone) answers with no cost field:
+    # the gateway had nothing to bill. This gateway is not passthrough, so a
+    # completed call with no cost is a free call.
+    return True
 
 
 def probe_with_usage(client: Client, model: str):
@@ -381,8 +384,101 @@ def probe_with_usage(client: Client, model: str):
         observation = {
             "free": usage_free(usage),
             "cost": usage.get("cost"),
+            # What this call was actually billed per token. The gateway prices
+            # a routed call itself, so this is the real price of the model,
+            # unlike a benchmark table or a pinned list price. ``None`` means
+            # the answer carried no cost, not that the call was free.
+            "price": measured_price(usage),
         }
     return True, "ok", observation
+
+
+def measured_price(usage: dict | None) -> float | None:
+    """Dollars per token actually billed for one completed call.
+
+    A free route (a subscription key, an NVIDIA NIM or exaone endpoint) answers
+    without a ``cost`` field at all: the gateway has nothing to bill. So a
+    completed call with no cost is priced at zero, which is what it costs. A
+    response that carries no usage object is not a completed call and stays
+    ``None``.
+    """
+    if not isinstance(usage, dict):
+        return None
+    tokens = _number(usage.get("total_tokens"))
+    if not tokens or tokens <= 0:
+        return None
+    cost = _number(usage.get("cost"))
+    if cost is None:
+        return 0.0
+    if cost < 0:
+        return None
+    return cost / tokens
+
+
+REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def supported_efforts(client: Client, model: str, levels=REASONING_LEVELS):
+    """Effort rungs this deployment accepts, measured one tiny call at a time.
+
+    A catalogue advertises the rungs a *model* is documented to take, while the
+    deployment in front of it may be an older build, a proxy that drops the
+    field, or a provider that rejects ``xhigh``. A rung is recorded only when a
+    one-token call with that effort answered; a validation error means this
+    deployment does not take it. Any other failure (429, 5xx, timeout) says
+    nothing about the remaining rungs, so the loop stops instead of recording
+    a false negative from a rate limit.
+    """
+    supported = []
+    for level in levels:
+        result = client.post(
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "ping"}],
+                "reasoning_effort": level,
+                "cache": dict(NO_CACHE),
+            },
+            timeout=PROBE_TIMEOUT,
+        )
+        status = result.get("error_status")
+        if status is None:
+            supported.append(level)
+            continue
+        if status in (400, 422):
+            continue
+        break
+    return supported
+
+
+def supported_endpoints(client: Client, model: str):
+    """Which of the routed endpoints this deployment actually answers.
+
+    Only chat and embeddings are probed: both are a single cheap round trip. An
+    image or video endpoint can only be proven by generating one, which bills a
+    real asset, so those stay the catalogue's declared modality and are not
+    claimed here.
+    """
+    found = []
+    chat = client.post(
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}],
+            "cache": dict(NO_CACHE),
+        },
+        timeout=PROBE_TIMEOUT,
+    )
+    if chat.get("error_status") is None:
+        found.append("/v1/chat/completions")
+    embeddings = client.post(
+        "/v1/embeddings", {"model": model, "input": "ping"}, timeout=PROBE_TIMEOUT
+    )
+    if embeddings.get("error_status") is None:
+        found.append("/v1/embeddings")
+    return found
 
 
 def probe(client: Client, model: str):

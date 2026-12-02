@@ -15,6 +15,7 @@ model id and posts the native ``state``/``questions`` body.
 from __future__ import annotations
 
 import concurrent.futures
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import capabilities
 from . import retirements
 
 API = "https://api.experientiallabs.ai"
@@ -407,15 +409,86 @@ def _same(previous: dict | None, body: dict) -> bool:
     )
 
 
+def utc_now() -> str:
+    """ISO-8601 UTC stamp, the format the removal ledger is written in."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _price_entry(prices, *keys) -> dict | None:
+    """The LiteLLM price-map record for a catalogue model, by any of its names."""
+    if not isinstance(prices, dict):
+        return None
+    for key in keys:
+        name = str(key or "").lstrip("~")
+        if not name:
+            continue
+        entry = prices.get(name) or prices.get(name.removesuffix(":free"))
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+REMOVED_FILE = "auto-pool-removed.json"
+# How long a model the upstream answered 404 for is kept out of discovery. A
+# provider that stops serving a model usually restores it (or never does); one
+# day is long enough to stop the add/remove loop a discovery tick would run
+# every fifteen minutes, and short enough to pick the model up again.
+REMOVED_TTL_HOURS = 24
+
+
+def load_removed(home: Path) -> dict:
+    """Names discovery must not re-add yet: ``{name: {"at": ..., "reason": ...}}``."""
+    path = Path(home) / REMOVED_FILE
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def record_removed(home: Path, names, reason: str) -> dict:
+    """Add names to the removal ledger, keeping the previous entries."""
+    path = Path(home) / REMOVED_FILE
+    ledger = load_removed(home)
+    stamp = utc_now()
+    for name in names:
+        if name:
+            ledger[str(name)] = {"at": stamp, "reason": reason}
+    try:
+        path.write_text(json.dumps(ledger, indent=1, sort_keys=True))
+    except OSError:
+        return ledger
+    return ledger
+
+
+def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
+    """Ledger names still inside the cooling window."""
+    moment = now or datetime.now(timezone.utc)
+    alive = set()
+    for name, entry in (ledger or {}).items():
+        stamp = entry.get("at") if isinstance(entry, dict) else None
+        try:
+            when = datetime.fromisoformat(str(stamp))
+        except (TypeError, ValueError):
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        if (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600:
+            alive.add(name)
+    return alive
+
+
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=()) -> list[tuple[str, dict]]:
+         retired=(), removed=()) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones
     are reported but never written. Existing deployments owned by the retired
-    sync are adopted so their transport can be corrected in place.
+    sync are adopted so their transport can be corrected in place. ``removed``
+    names are ones the upstream answered 404 for: re-adding them on the next
+    tick is what turned one dead provider into an add/remove loop.
     """
-    retired = set(retired)
+    retired = set(retired) | set(removed)
     planned: list[tuple[str, dict]] = []
     planned_names: set[str] = set()
     creates = 0
@@ -577,6 +650,15 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             info["original_output_cost_per_token"] = out_nano / 1e15
         if endpoints:
             info["supported_endpoints"] = endpoints
+        # The catalogue and the price map describe the model even when the
+        # experiment itself does not: fill in the effort ladder and the
+        # endpoints from what they already know, so the deployment starts with
+        # an answer instead of waiting for a probe. A row that already carries
+        # one of these keys is left alone -- it was measured, not inherited.
+        for key, value in capabilities.from_catalogues(
+            entry, _price_entry(prices, slug, public_slug, provider_route)
+        ).items():
+            info.setdefault(key, value)
         for field in ("max_input_tokens", "max_output_tokens"):
             value = model.get(field)
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -602,11 +684,14 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
 def apply_plan(client, planned) -> list[dict]:
     """Write created and updated deployments; report every attempted action."""
     results = []
+    created: list[str] = []
     for action, body in planned:
         name = body["model_name"]
         if action == "create":
             result = client.post("/model/new", body)
             status = result.get("error_status")
+            if status is None:
+                created.append(name)
             record = {"model": name, "action": "created" if status is None else "failed"}
         elif action == "update":
             identifier = body["model_info"]["id"]
@@ -617,8 +702,131 @@ def apply_plan(client, planned) -> list[dict]:
             continue
         if status is not None:
             record["detail"] = f"error_{status}"
+            # An update that answers 404 names a deployment the gateway no
+            # longer has. Nothing to delete, but re-planning it every tick is
+            # the loop this ledger exists to break.
+            if status == 404:
+                record["removed"] = name
+        results.append(record)
+    results.extend(probe_new_deployments(client, created))
+    return results
+
+
+def remove_deployment(client, row: dict, reason: str) -> dict:
+    """Delete one deployment the upstream no longer serves.
+
+    Returns the action record. A delete that fails is reported, not raised: the
+    next run can try again, and one dead row must not abort the rest of the
+    registration.
+    """
+    identifier = (row.get("model_info") or {}).get("id")
+    name = row.get("model_name")
+    if not identifier:
+        return {"model": name, "action": "removed", "detail": "no_id"}
+    result = client.post("/model/delete", {"id": identifier})
+    status = result.get("error_status") if isinstance(result, dict) else None
+    record = {
+        "model": name,
+        "action": "removed" if status in (None, 404) else "remove_failed",
+        "reason": reason,
+    }
+    if status not in (None, 404):
+        record["detail"] = f"error_{status}"
+    return record
+
+
+def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
+    """Measure a new deployment's effort rungs and endpoints, then store them.
+
+    Discovery registers what the catalogue claims. The claims are often true of
+    the model rather than of this deployment, and a tier that assigns ``xhigh``
+    to a provider that rejects it answers 400 for every request placed there.
+    So a model this run created -- and only one it created -- is asked directly,
+    and the measured answers replace the inherited list.
+
+    A deployment the upstream answers 404 for is *gone*, not broken: on
+    OpenRouter a provider withdrawing a model leaves the catalogue row behind.
+    The deployment is deleted and named in the removal ledger, so the next tick
+    does not register it again only to delete it again.
+    """
+    from .client import probe_with_usage, supported_endpoints, supported_efforts
+
+    info = client.get("/model/info")
+    rows = info.get("data") if isinstance(info, dict) else None
+    if not isinstance(rows, list):
+        return []
+    wanted = list(dict.fromkeys(names or ()))
+    if limit is not None:
+        wanted = wanted[:limit]
+    by_name = {}
+    for row in rows:
+        name = row.get("model_name")
+        if name in wanted and name not in by_name:
+            by_name[name] = row
+    results = []
+    for name in wanted:
+        row = by_name.get(name)
+        if row is None:
+            continue
+        model_info = row.get("model_info") or {}
+        identifier = model_info.get("id")
+        if not identifier or model_info.get("mode") != "chat":
+            # Embeddings, batch and media rows have no effort ladder, and an
+            # endpoint probe cannot prove a generator without producing one.
+            continue
+        ok, reason, _ = probe_with_usage(client, name)
+        if not ok and reason == "unavailable_404":
+            results.append(remove_deployment(client, row, "discovery_404"))
+            continue
+        if not ok:
+            # A rate limit or an outage says nothing about the capabilities; the
+            # next run asks again.
+            results.append({"model": name, "action": "capabilities",
+                            "detail": f"deferred_{reason}"})
+            continue
+        levels = supported_efforts(client, name)
+        endpoints = supported_endpoints(client, name)
+        patch = {"model_info": {"id": identifier}}
+        if levels:
+            patch["model_info"]["reasoning_effort_levels"] = levels
+        if endpoints:
+            patch["model_info"]["supported_endpoints"] = endpoints
+        record = {"model": name, "action": "capabilities",
+                  "effort_levels": levels, "endpoints": endpoints}
+        if len(patch["model_info"]) == 1:
+            record["detail"] = "no_evidence"
+            results.append(record)
+            continue
+        written = client.patch(
+            f"/model/{urllib.parse.quote(identifier, safe='')}/update", patch
+        )
+        status = written.get("error_status") if isinstance(written, dict) else None
+        if status is not None:
+            record["detail"] = f"error_{status}"
         results.append(record)
     return results
+
+
+def probe_missing_capabilities(client, rows: list[dict], limit: int = 10) -> list[dict]:
+    """Probe registered chat models that still have no capability answer.
+
+    Catalogue enrichment fills most of these before the first write. What is
+    left is a model neither catalogue describes, so the only remaining source
+    is the deployment itself; it is asked when it can answer, and a run that
+    finds it unreachable leaves the keys absent for the next run instead of
+    writing a guess. ``limit`` keeps one tick from probing the whole registry.
+    """
+    pending = []
+    for row in rows:
+        model_info = row.get("model_info") or {}
+        if model_info.get("mode") != "chat" or model_info.get("blocked"):
+            continue
+        if not capabilities.missing(model_info):
+            continue
+        name = row.get("model_name")
+        if name:
+            pending.append(name)
+    return probe_new_deployments(client, pending, limit=limit)
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
@@ -704,7 +912,8 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired)
+        removed = active_removed(load_removed(Path(home)))
+        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed)
     except (OSError, ValueError, urllib.error.URLError) as error:
         return {"source": "experientiallabs", "error": str(error)[:200]}
 
@@ -717,9 +926,22 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "create": sum(action == "create" for action, _ in planned),
         "update": sum(action == "update" for action, _ in planned),
         "unchanged": sum(action == "unchanged" for action, _ in planned),
+        # Kept out of discovery because the upstream answered 404 for them.
+        "removed_recently": sorted(removed),
     }
     if apply:
-        summary["actions"] = apply_plan(client, changes)
+        actions = apply_plan(client, changes)
+        # Registered rows no catalogue could describe are asked directly, a
+        # bounded number per run so one tick cannot probe the whole registry.
+        actions.extend(probe_missing_capabilities(client, rows))
+        gone = sorted(
+            {item["model"] for item in actions
+             if item.get("action") == "removed" and item.get("model")}
+        )
+        if gone:
+            record_removed(Path(home), gone, "discovery_404")
+        summary["removed"] = gone
+        summary["actions"] = actions
     else:
         summary["actions"] = [
             {"model": body["model_name"], "action": action}

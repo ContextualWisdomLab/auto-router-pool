@@ -1,0 +1,125 @@
+"""What a deployment can do: declared by a catalogue, measured by a probe.
+
+Three sources describe the same two fields, in decreasing order of authority:
+
+* the deployment itself, asked one tiny call at a time (``client.supported_*``);
+* the public catalogues this package already reads (Experiential Labs rows and
+  the LiteLLM price map), which describe the model;
+* a sibling deployment's inherited metadata, which describes neither.
+
+This module owns the catalogue half so the registration code does not have to
+know how a price entry spells "this model takes xhigh".
+"""
+
+from __future__ import annotations
+
+CHAT = "/v1/chat/completions"
+EMBEDDINGS = "/v1/embeddings"
+IMAGES = "/v1/images/generations"
+VIDEOS = "/v1/videos/generations"
+
+# Effort rungs in the order the router spells them, and the per-rung capability
+# flag LiteLLM's price map uses. ``medium`` and ``high`` are the rungs every
+# reasoning model accepts when it accepts any, so they have no flag of their own.
+EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+EFFORT_FLAGS = {
+    "minimal": "supports_minimal_reasoning_effort",
+    "low": "supports_low_reasoning_effort",
+    "xhigh": "supports_xhigh_reasoning_effort",
+    "max": "supports_max_reasoning_effort",
+}
+
+MODE_ENDPOINTS = {
+    "chat": (CHAT,),
+    "embedding": (EMBEDDINGS,),
+    "embeddings": (EMBEDDINGS,),
+    "image_generation": (IMAGES,),
+    "image": (IMAGES,),
+    "video_generation": (VIDEOS,),
+    "video": (VIDEOS,),
+}
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value if item]
+    return []
+
+
+def _endpoints(source: dict) -> list[str]:
+    """Endpoints a catalogue row names, keeping only the ones this router uses."""
+    stated = [item for item in _strings(source.get("supported_endpoints"))]
+    known = (CHAT, EMBEDDINGS, IMAGES, VIDEOS)
+    found = [item for item in stated if item in known]
+    if found:
+        return found
+    mode = str(source.get("mode") or "").lower()
+    if mode in MODE_ENDPOINTS:
+        return list(MODE_ENDPOINTS[mode])
+    modalities = {
+        str(item).lower()
+        for item in _strings(source.get("supported_output_modalities"))
+        + _strings(source.get("output_modalities"))
+    }
+    if "image" in modalities:
+        return [IMAGES]
+    if "video" in modalities:
+        return [VIDEOS]
+    if "embedding" in modalities:
+        return [EMBEDDINGS]
+    return []
+
+
+def _efforts(source: dict) -> list[str]:
+    """Effort rungs a catalogue row names, or infers from its capability flags."""
+    stated = [item for item in _strings(source.get("reasoning_effort_levels"))]
+    if stated:
+        return [rung for rung in EFFORT_ORDER if rung in stated]
+    if not source.get("supports_reasoning"):
+        return []
+    rungs = ["medium", "high"]
+    for rung, flag in EFFORT_FLAGS.items():
+        if source.get(flag) is True:
+            rungs.append(rung)
+    return [rung for rung in EFFORT_ORDER if rung in rungs]
+
+
+def from_catalogues(entry: dict | None, price_entry: dict | None = None) -> dict:
+    """``reasoning_effort_levels`` / ``supported_endpoints`` from public rows.
+
+    ``entry`` is an Experiential Labs catalogue row (``{"model": {...}}``) and
+    ``price_entry`` a LiteLLM price map record. Either may be missing. A key is
+    only returned when a catalogue actually states or implies it, so a caller
+    can tell "not known yet" from "known to be empty".
+    """
+    found: dict = {}
+    model = (entry or {}).get("model") or {}
+    sources = [source for source in (model, price_entry or {}) if isinstance(source, dict)]
+    endpoints: list[str] = []
+    efforts: list[str] = []
+    for source in sources:
+        endpoints = endpoints or _endpoints(source)
+        efforts = efforts or _efforts(source)
+    if endpoints:
+        found["supported_endpoints"] = endpoints
+    if efforts:
+        found["reasoning_effort_levels"] = efforts
+        default = str(
+            model.get("default_reasoning_effort")
+            or (price_entry or {}).get("default_reasoning_effort")
+            or ""
+        )
+        if default in efforts:
+            found["default_reasoning_effort"] = default
+    return found
+
+
+def missing(info: dict) -> list[str]:
+    """Which capability keys a registered row still has no answer for."""
+    return [
+        key
+        for key in ("reasoning_effort_levels", "supported_endpoints")
+        if not info.get(key)
+    ]
