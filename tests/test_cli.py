@@ -218,6 +218,28 @@ class SelectedModelsTest(unittest.TestCase):
         self.assertEqual(cli.selected_models(rows, {"gpt-4": "primary"}), ["primary"])
 
 
+class WatchProbeTest(unittest.TestCase):
+    def test_a_not_chat_verdict_is_not_a_catalogue_change(self):
+        verdicts = {
+            "ok": (True, "ok"),
+            "embed": (False, "not_chat"),
+            "down": (False, "unavailable_429"),
+        }
+        with mock.patch.object(cli, "probe", side_effect=lambda _c, name: verdicts[name]):
+            self.assertEqual(cli.unavailable_chat(None, list(verdicts)), ["down"])
+
+    def test_a_model_serving_traffic_is_not_replanned_away(self):
+        # A failed probe while the group is answering real requests is the probe
+        # losing a race, not a reason to move live traffic to another role.
+        with mock.patch.object(cli, "probe", return_value=(False, "unavailable_429")):
+            self.assertEqual(
+                cli.unavailable_chat(None, ["busy", "idle"], in_use={"busy"}), ["idle"]
+            )
+            self.assertEqual(
+                cli.unavailable_chat(None, ["busy", "idle"], in_use=None), []
+            )
+
+
 class StubClient:
     def __init__(self, result):
         self.result = result
@@ -227,6 +249,17 @@ class StubClient:
 
 
 class ProbeTest(unittest.TestCase):
+    def test_a_probe_explicitly_bypasses_the_response_cache(self):
+        seen = {}
+
+        class Capture:
+            def post(self, path, body, timeout=None):
+                seen.update(body)
+                return {"model": "m"}
+
+        self.assertEqual(client.probe_with_usage(Capture(), "m")[0], True)
+        self.assertEqual(seen["cache"], {"no-cache": True, "no-store": True})
+
     def test_cooldown_is_unavailable(self):
         self.assertEqual(client.probe(StubClient({"error_status": 429}), "gpt-6.2-sol"),
                          (False, "unavailable_429"))
@@ -234,6 +267,33 @@ class ProbeTest(unittest.TestCase):
     def test_rejected_model_is_unavailable(self):
         self.assertEqual(client.probe(StubClient({"error_status": 400}), "m"),
                          (False, "unavailable_400"))
+
+    def test_a_provider_saying_not_a_chat_model_is_its_own_verdict(self):
+        # LM Studio and oMLX answer this instead of a bare 400 when the group is
+        # registered in the wrong mode: nothing is broken, the registration is.
+        result = {
+            "error_status": 400,
+            "error_body": {"error": {
+                "message": "Model 'embeddinggemma-2@8bit' is not an LLM / chat model",
+            }},
+        }
+        self.assertEqual(client.probe(StubClient(result), "embeddinggemma"),
+                         (False, "not_chat"))
+
+    def test_a_model_that_says_it_serves_another_route_is_not_chat(self):
+        result = {
+            "error_status": 400,
+            "error_body": {"error": {
+                "message": "This model does not serve chat. POST /v1/audio/transcriptions",
+            }},
+        }
+        self.assertEqual(client.probe(StubClient(result), "transcribe"),
+                         (False, "not_chat"))
+
+    def test_a_generic_400_is_still_an_unavailable_status(self):
+        result = {"error_status": 400,
+                  "error_body": {"error": {"message": "bad request: missing messages"}}}
+        self.assertEqual(client.probe(StubClient(result), "m"), (False, "unavailable_400"))
 
     def test_fallback_answer_is_not_availability(self):
         self.assertEqual(
@@ -441,6 +501,25 @@ class TriageTest(unittest.TestCase):
                          ([], "single_deployment"))
         self.assertEqual(client_.blocks, [])
 
+    def test_a_group_serving_traffic_is_not_triaged(self):
+        rows = [deployment_row("m", "a"), deployment_row("m", "b")]
+        client_ = DeploymentClient({"a": ["ok", "rate_limited", "ok"],
+                                    "b": ["ok", "ok", "ok"]})
+        self.assertEqual(
+            cli.triage_deployments(client_, rows, "m", apply=True, in_use={"m"}),
+            ([], "in_use"),
+        )
+        self.assertEqual(client_.blocks, [])
+
+    def test_unknown_traffic_is_treated_as_possibly_in_use(self):
+        rows = [deployment_row("m", "a"), deployment_row("m", "b")]
+        client_ = DeploymentClient({"a": ["ok", "rate_limited", "ok"],
+                                    "b": ["ok", "ok", "ok"]})
+        self.assertEqual(
+            cli.triage_deployments(client_, rows, "m", apply=True, in_use=None),
+            ([], "in_use_unknown"),
+        )
+
     def test_no_stable_sibling_means_a_group_outage_not_a_bad_deployment(self):
         rows = [deployment_row("m", "a"), deployment_row("m", "b")]
         client_ = DeploymentClient({"a": ["ok", "rate_limited", "ok"],
@@ -563,6 +642,47 @@ class RefreshTest(unittest.TestCase):
         self.assertIn("pool-recovered", selected)
         self.assertIn("standalone", selected)
 
+    def test_watch_does_not_chat_probe_a_media_tier_member(self):
+        # An image group has no chat turn to answer, so probing it would report a
+        # failure and re-plan on every tick.
+        self.rows.extend([
+            {"model_name": "pool-image",
+             "model_info": {"id": "pool-image", "mode": "image_generation",
+                            "max_input_tokens": 400000}},
+            {"model_name": "pool-embed",
+             "model_info": {"id": "pool-embed", "mode": "embedding",
+                            "max_input_tokens": 400000}},
+        ])
+        self.router["litellm_params"]["complexity_router_config"]["tiers"] = {
+            "IMAGE": ["pool-image"], "SIMPLE": ["pool-primary", "pool-embed"],
+        }
+        self.assertEqual(
+            cli.chat_solvers(self.rows, catalog={}), ["pool-primary"]
+        )
+
+    def test_a_not_chat_answer_is_reported_not_triaged(self):
+        self.rows.append({
+            "model_name": "pool-embed",
+            "model_info": {"id": "pool-embed", "max_input_tokens": 400000},
+        })
+        real = cli.probe_with_usage
+
+        def fake(litellm, name):
+            if name == "pool-embed":
+                return False, "not_chat", None
+            return real(litellm, name)
+
+        def triage(_litellm, _rows, name, **kwargs):
+            self.assertNotEqual(name, "pool-embed")
+            return [], "single_deployment"
+
+        with mock.patch.object(cli, "probe_with_usage", side_effect=fake), \
+                mock.patch.object(cli, "triage_deployments", side_effect=triage):
+            code, output = self.refresh()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(output["status"]["pool-embed"], "not_chat")
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -611,3 +731,4 @@ class LiveFallbackDispatchTest(unittest.TestCase):
             cli.run(cli.parse_args(["--live-fallbacks", "--env-file", str(env)]))
 
         self.assertNotIn("--apply", seen["argv"])
+

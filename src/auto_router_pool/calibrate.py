@@ -138,7 +138,9 @@ def _page(client, days: int, page_size: int, page: int, model: str | None):
     start = end - timedelta(days=days)
     params = {
         "start_date": start.isoformat(),
-        "end_date": end.isoformat(),
+        # ``end_date`` is exclusive: today's date would return only rows before
+        # midnight and hide the traffic that just ran.
+        "end_date": (end + timedelta(days=1)).isoformat(),
         "page": page,
         "page_size": page_size,
         "exclude_internal_health_checks": "true",

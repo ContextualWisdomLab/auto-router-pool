@@ -20,6 +20,7 @@ from pathlib import Path
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -41,6 +42,27 @@ LIVE_FAILURE_MIN_ERRORS = 5
 LIVE_FAILURE_MIN_RATE = 0.80
 LIVE_FAILURE_WINDOW_MINUTES = 30
 LIVE_FAILURE_RETRY_HOURS = 24
+# A probe must never take capacity away from a model that is answering real
+# requests at this moment: a 429 to a 1-token probe is not the same as a group
+# that cannot serve. Five minutes covers a long stream plus spend-log lag while
+# still releasing the guard soon after traffic stops.
+IN_USE_WINDOW_MINUTES = 5
+
+
+def health_many(health, model_ids, workers: int = 8) -> list:
+    """Call ``health`` for many deployments at once, preserving order.
+
+    These are independent read-only checks about one deployment each. Asking
+    for them one at a time made the credit sweep the second-largest cost of a
+    refresh tick, which is what pushed the tick past its cron slot.
+    """
+    ids = list(model_ids)
+    if len(ids) < 2 or workers < 2:
+        return [health(model_id) for model_id in ids]
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(workers, len(ids))
+    ) as pool:
+        return list(pool.map(health, ids))
 
 
 def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
@@ -63,20 +85,24 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
         if credential and (row.get("model_info") or {}).get("id"):
             groups.setdefault(credential, []).append(row)
 
-    actions: list[dict] = []
-    for credential in sorted(groups):
-        group = groups[credential]
-        canary = min(
-            group,
+    credentials = sorted(groups)
+    canaries = {
+        credential: min(
+            groups[credential],
             key=lambda row: (
                 str((row.get("model_info") or {}).get("mode") or "chat")
                 not in ("chat", "completion"),
                 bool((row.get("model_info") or {}).get("blocked")),
                 (row.get("litellm_params") or {}).get("order", 1),
             ),
-        )
-        identifier = canary["model_info"]["id"]
-        state = health(identifier)
+        )["model_info"]["id"]
+        for credential in credentials
+    }
+    states = health_many(health, [canaries[c] for c in credentials])
+
+    actions: list[dict] = []
+    for credential, state in zip(credentials, states):
+        group = groups[credential]
         if state == "budget_exceeded":
             for row in group:
                 info = row.get("model_info") or {}
@@ -134,13 +160,19 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
     return actions
 
 
-def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health=None) -> list[dict]:
+def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health=None,
+          in_use=frozenset()) -> list[dict]:
     """Probe every named group and align its block flags with the answer.
 
     ``probe(name)`` returns ``(ok, reason)``. A failing group keeps its last live
     deployment: blocking every deployment would remove the group from routing
     instead of narrowing it, which is a worse outcome than one failing call.
     Triage blocks require an independent successful ``health(deployment_id)``.
+
+    ``in_use`` names groups that served real traffic inside
+    ``IN_USE_WINDOW_MINUTES``: a probe cannot prove such a group dead, so it is
+    never narrowed. ``None`` means the traffic log could not be read, which is
+    treated the same way rather than evicting capacity that might be live.
     """
     actions: list[dict] = []
     for name in sorted(set(names)):
@@ -188,6 +220,20 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             continue
 
         ok, detail = probe(name)
+        if detail == "not_chat":
+            # A registration in the wrong mode is not a failing deployment, so
+            # narrowing it would take a live model out of routing for a bug in
+            # the catalogue.
+            actions.append({"model": name, "action": "skipped", "reason": "not_chat"})
+            continue
+        if not ok and (in_use is None or name in in_use):
+            # The probe failed while the group is serving real requests. That is
+            # the probe being unlucky, not the group being dead, so keep it.
+            actions.append({
+                "model": name, "action": "skipped",
+                "reason": "in_use_unknown" if in_use is None else "in_use",
+            })
+            continue
         live = [
             row for row in group
             if not (row.get("model_info") or {}).get("blocked")
@@ -325,6 +371,118 @@ def spend_failure_stats(
     except ValueError:
         return []
     return parsed if isinstance(parsed, list) else []
+
+
+def recent_traffic(
+    client,
+    window_minutes: int = IN_USE_WINDOW_MINUTES,
+    page_size: int = 1000,
+    max_pages: int = 5,
+    now: datetime | None = None,
+) -> list[dict] | None:
+    """Model groups that served real requests inside the window.
+
+    Uses LiteLLM's own spend-log route, newest first, so the guard reads the same
+    evidence the gateway reports rather than requiring database access. The
+    route treats ``end_date`` as exclusive, so it is one day ahead of today --
+    asking for today's date alone silently returns only yesterday's traffic.
+
+    Returns ``None`` when the log cannot be read, so the caller can fail safe
+    (skip eviction) instead of treating an unreadable log as no traffic.
+    """
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    cutoff = current - timedelta(minutes=window_minutes)
+    entries = _recent_entries(client, cutoff, page_size, max_pages, current)
+    if entries is None:
+        return None
+    groups: dict[str, dict] = {}
+    for entry in entries:
+        group = entry.get("model_group")
+        if not group:
+            continue
+        fact = groups.setdefault(
+            group, {"model_group": group, "requests": 0, "last": ""}
+        )
+        fact["requests"] += 1
+        fact["last"] = max(fact["last"], str(entry.get("startTime") or ""))
+    return [groups[name] for name in sorted(groups)]
+
+
+def recent_routes(
+    client,
+    window_minutes: int = 30,
+    page_size: int = 1000,
+    max_pages: int = 2,
+    now: datetime | None = None,
+) -> list[dict] | None:
+    """Recent requests that carry both a router group and a deployment id.
+
+    Real traffic is the strongest proof that a router dispatches: these rows are
+    what the gateway already logged, so a rate-limited probe cannot hide it.
+    """
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    cutoff = current - timedelta(minutes=window_minutes)
+    entries = _recent_entries(client, cutoff, page_size, max_pages, current)
+    if entries is None:
+        return None
+    return [
+        {
+            "model_group": entry.get("model_group"),
+            "model_id": entry.get("model_id"),
+            "model": entry.get("model"),
+            "status": entry.get("status"),
+            "startTime": entry.get("startTime"),
+        }
+        for entry in entries
+        if entry.get("model_group")
+    ]
+
+
+def _recent_entries(
+    client, cutoff: datetime, page_size: int, max_pages: int, current: datetime
+) -> list[dict] | None:
+    """Spend-log rows newer than ``cutoff``, newest-first pages until exhausted."""
+    found: list[dict] = []
+    for page in range(1, max(1, max_pages) + 1):
+        params = urllib.parse.urlencode({
+            "start_date": (current - timedelta(days=1)).date().isoformat(),
+            "end_date": (current + timedelta(days=1)).date().isoformat(),
+            "page": page,
+            "page_size": page_size,
+            "exclude_internal_health_checks": "true",
+        })
+        payload = client.get("/spend/logs/v2?" + params)
+        if not isinstance(payload, dict) or payload.get("error_status") is not None:
+            return None
+        rows = payload.get("data") or []
+        stamps = []
+        for entry in rows:
+            stamp = _parse_iso(entry.get("startTime"))
+            if stamp is None:
+                continue
+            stamps.append(stamp)
+            if stamp >= cutoff:
+                found.append(entry)
+        # Newest first: once the page reaches past the window, older pages cannot
+        # add anything inside it.
+        if len(rows) < page_size or (stamps and min(stamps) < cutoff):
+            break
+    return found
+
+
+def in_use_models(traffic: list[dict] | None) -> set[str] | None:
+    """Names inside a ``recent_traffic`` report, or ``None`` when unknown."""
+    if traffic is None:
+        return None
+    return {
+        str(item.get("model_group"))
+        for item in traffic
+        if isinstance(item, dict) and item.get("model_group")
+    }
 
 
 def _parse_iso(value: str | None) -> datetime | None:

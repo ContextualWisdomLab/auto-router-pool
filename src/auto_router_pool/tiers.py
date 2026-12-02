@@ -37,7 +37,7 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from .assign import DEFAULT_PROFILE, EFFORT_ORDER, grow, members, place
+from .assign import DEFAULT_PROFILE, EFFORT_ORDER, cost, grow, members, place
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
@@ -430,6 +430,7 @@ def routers(
     task_floors=None,
     task_caps=None,
     caps=None,
+    prices=None,
 ):
     """Map router name -> tier spec.
 
@@ -491,8 +492,71 @@ def routers(
             )
             for name, tier_map in maps.items()
         }
+    if ladders:
+        # The classification group keeps its deliberate order: it needs
+        # predictable labels, and its own model is pinned by configuration.
+        maps = {
+            name: _cheap_first(
+                tier_map, profiles[name], score_map(name),
+                () if name == "auto-classify" else free_models,
+                prices,
+            )
+            if name != "auto-classify" else tier_map
+            for name, tier_map in maps.items()
+        }
     return maps
 
+
+
+def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
+                 prices=None) -> dict:
+    """Order each tier's fallbacks cheapest-first.
+
+    A tier is a fallback list, so its order is a price decision: LiteLLM tries
+    the entries in order, and a cheap model placed behind an expensive one is
+    only reached after the expensive call already succeeded and was billed.
+    Membership and effort are untouched -- the LP has already proved every entry
+    is score-equal -- so this only stops a fallback list from spending more than
+    the tier's floor requires. Free groups lead, as everywhere else.
+
+    A model with no AA ladder would otherwise be unrankable (the cache covers a
+    minority of the catalogue), so its pinned token price is used instead. Both
+    prices are converted to the same per-run unit as ``assign.cost`` so a rated
+    and an unrated model can be compared in one key.
+    """
+    from .assign import PROFILES
+
+    prices = prices or {}
+    ordered = {}
+    for tier, entries in tier_map.items():
+        # Media tiers are generators, and FRONTIER is the one tier a request only
+        # reaches after being classified as the hardest; its placement order is
+        # already the LP's choice of premium/primary/runner-up, so cost must not
+        # reorder it into a cheaper model that merely measured a high rung.
+        if tier in MEDIA_TIERS or tier == FRONTIER:
+            ordered[tier] = entries
+            continue
+        selected = profile.get(tier, DEFAULT_PROFILE)
+        mix = PROFILES.get(selected, PROFILES[DEFAULT_PROFILE])
+
+        def rank(item):
+            model, effort = item
+            variants = ladders.get(model) or {}
+            rung = variants.get(effort) if effort else None
+            if rung is None and variants:
+                rung = variants.get(top_effort(variants))
+            if rung is not None:
+                price = cost({**rung, "effort": effort or "medium"}, selected)
+            elif model in prices:
+                pin, pout = prices[model]
+                # Per-token prices to the per-run dollars ``cost`` produces.
+                price = (pin * mix["in"] + pout * mix["out"]) * 1000
+            else:
+                price = float("inf")
+            return (0 if model in free_models else 1, price)
+
+        ordered[tier] = sorted(entries, key=rank)
+    return ordered
 
 
 def clamp_effort(effort: str | None, allowed) -> str | None:

@@ -350,6 +350,92 @@ def apply(client, changes: list[dict]):
                 raise RuntimeError("verification failed; rolled back")
 
 
+def _fallback_edges(settings: dict) -> dict[str, list[str]]:
+    edges: dict[str, list[str]] = {}
+    for entry in settings.get("fallbacks") or []:
+        source, targets = next(iter(entry.items()))
+        edges[source] = list(targets)
+    return edges
+
+
+def _reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
+    """Whether ``goal`` is reachable from ``start`` (a new edge would cycle)."""
+    seen, stack = set(), [start]
+    while stack:
+        node = stack.pop()
+        if node == goal:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(edges.get(node) or [])
+    return False
+
+
+def tier_fallback_targets(rows: list[dict]) -> dict[str, list[str]]:
+    """Every tier member -> the later members of its own tiers.
+
+    A tier is only a fallback list if LiteLLM can enter it: when every
+    deployment of the *selected* group is cooling down, the pre-call check
+    rejects the request before the next tier entry is tried, and the router
+    answers 429 instead of failing over. A group-level fallback edge makes that
+    handoff explicit, and the tier order makes it go to the next-cheapest
+    score-equal model rather than a premium one.
+    """
+    from .tiers import ROUTERS
+
+    wanted: dict[str, list[str]] = {}
+    for row in rows:
+        if row.get("model_name") not in ROUTERS:
+            continue
+        tiers = _router_tiers(row)
+        for entries in tiers.values():
+            names = [name for name in entries or [] if name]
+            for index, source in enumerate(names[:-1]):
+                targets = wanted.setdefault(source, [])
+                for target in names[index + 1:]:
+                    if target != source and target not in targets:
+                        targets.append(target)
+    return wanted
+
+
+def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict:
+    """Add the tier handoffs that keep a cooling group from becoming a 429.
+
+    Existing edges are preserved and only appended to, and an edge is added
+    only when it cannot close a cycle, so a chain never loops and other writers
+    are not overwritten. Nothing is removed: this pass is additive by design.
+    """
+    state = client.get("/router/settings")
+    if state.get("error_status") is not None:
+        return {"error": f"router_settings_{state['error_status']}"}
+    settings = state.get("current_values") or state
+    edges = _fallback_edges(settings)
+    added = []
+    for source, targets in sorted(tier_fallback_targets(rows).items()):
+        for target in targets:
+            if target in (edges.get(source) or []):
+                continue
+            if _reaches(edges, target, source):
+                continue
+            edges.setdefault(source, []).append(target)
+            added.append({"source": source, "target": target})
+    if not added or not apply:
+        return {"added": added, "written": False}
+    fallbacks = [{source: targets} for source, targets in sorted(edges.items()) if targets]
+    result = client.post("/config/update", {"router_settings": {"fallbacks": fallbacks}})
+    if result.get("error_status") is not None:
+        return {"added": added, "written": False,
+                "error": f"update_{result['error_status']}"}
+    after = client.get("/router/settings")
+    actual = _fallback_edges((after.get("current_values") or after) if isinstance(after, dict) else {})
+    missing = [
+        item for item in added
+        if item["target"] not in (actual.get(item["source"]) or [])
+    ]
+    return {"added": added, "written": not missing, "missing": missing}
+
+
 def clear_auto_fallback(client) -> bool:
     """Remove the ``auto`` edge, preserving every other fallback.
 
@@ -382,18 +468,205 @@ def clear_auto_fallback(client) -> bool:
     return True
 
 
-def smoke(client) -> dict:
-    result = client.post(
-        "/v1/chat/completions",
-        {
-            "model": "auto",
-            "max_tokens": 8,
-            "messages": [{"role": "user", "content": "Return the word ok."}],
-        },
-    )
-    if result.get("error_status"):
-        return {"smoke": "failed", "status": result["error_status"]}
+ROUTING_PROBE = {
+    "max_tokens": 8,
+    "messages": [{"role": "user", "content": "Return the word ok."}],
+    # A cached answer would not prove the router dispatched anything.
+    "cache": {"no-cache": True, "no-store": True},
+}
+
+
+def _router_tiers(row: dict) -> dict:
+    config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+    tiers = config.get("tiers")
+    return tiers if isinstance(tiers, dict) else {}
+
+
+def routing_check(client, router_names=(), routes=None) -> dict:
+    """Send one request to each configured router and see where it lands.
+
+    Writing a tier map proves LiteLLM accepted it, not that traffic reaches it:
+    a router whose classifier or default model is broken can answer with a
+    fallback outside its tiers, and a verification that only reads the catalogue
+    would still look healthy. The deployment-id response header names the group
+    that served the request, so membership in the router's own tiers is direct
+    evidence of dispatch.
+
+    A probe can be rate-limited even while the router is serving: when that
+    happens, ``routes`` (recent spend rows) shows a real request that already
+    landed on a tier member, which is stronger evidence than one test call.
+
+    Returns ``{"ok": bool, "routers": [...]}``; a router is ``ok`` only when the
+    served group is one of its tier members (or its declared default model).
+    """
+    from .tiers import ROUTERS
+
+    watched = set(router_names) or set(ROUTERS)
+    info = client.get("/model/info")
+    status = info.get("error_status") if isinstance(info, dict) else None
+    if status is not None:
+        return {"ok": False, "error": f"model_info_{status}", "routers": []}
+    rows = info.get("data") or []
+    # A model_group_alias lists the same deployment ids under a second name, so
+    # one id can legitimately answer to several group names.
+    names_of: dict[str, list[str]] = {}
+    for row in rows:
+        identifier = (row.get("model_info") or {}).get("id")
+        name = row.get("model_name")
+        if identifier and name:
+            known = names_of.setdefault(identifier, [])
+            if name not in known:
+                known.append(name)
+    results = []
+    for row in rows:
+        name = row.get("model_name")
+        if name not in watched:
+            continue
+        tiers = _router_tiers(row)
+        if not tiers:
+            continue
+        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+        membership = {}
+        for tier, entries in tiers.items():
+            for entry in entries or []:
+                membership.setdefault(entry, tier)
+        default = config.get("default_model")
+        sender = getattr(client, "post_with_headers", None)
+        answer, headers = {}, {}
+        for attempt in range(2):
+            request = (
+                sender("/v1/chat/completions", {"model": name, **ROUTING_PROBE})
+                if sender else client.post("/v1/chat/completions", {"model": name, **ROUTING_PROBE})
+            )
+            answer, headers = request if isinstance(request, tuple) else (request, {})
+            if answer.get("error_status") != "unreachable":
+                break
+        status = answer.get("error_status")
+        if status is not None:
+            # A 429/5xx probe says the gateway is busy or this one call failed,
+            # not that the router cannot dispatch. Real traffic can still prove
+            # it did.
+            evidence = next(
+                (
+                    row for row in (routes or [])
+                    if row.get("model_group") == name
+                    and str(row.get("status") or "").lower() in ("success", "successful")
+                    and any(
+                        candidate in membership
+                        for candidate in names_of.get(row.get("model_id"), [])
+                    )
+                ),
+                None,
+            )
+            if evidence:
+                candidates = names_of.get(evidence.get("model_id"), [])
+                served = next(
+                    (candidate for candidate in candidates if candidate in membership),
+                    candidates[0],
+                )
+                results.append({
+                    "router": name, "ok": True, "reason": "spend_logs",
+                    "served": served, "tier": membership[served],
+                    "observed_at": evidence.get("startTime"),
+                    "probe": f"unavailable_{status}",
+                })
+            else:
+                results.append({
+                    "router": name, "ok": False,
+                    "reason": f"unavailable_{status}",
+                })
+            continue
+        # LiteLLM sometimes echoes the router name in ``model``; the deployment
+        # id header is the authoritative record of which group answered.
+        candidates = names_of.get(headers.get("x-litellm-model-id"), [])
+        served = (
+            next((candidate for candidate in candidates if candidate in membership), None)
+            or (candidates[0] if candidates else None)
+            or answer.get("model")
+        )
+        entry = {
+            "router": name,
+            "served": served,
+            "upstream": headers.get("x-litellm-model-name"),
+            "cause": headers.get("x-litellm-complexity-router-cause"),
+            "effort": headers.get("x-litellm-complexity-router-reasoning-effort"),
+            "retries": headers.get("x-litellm-attempted-retries"),
+            "fallbacks": headers.get("x-litellm-attempted-fallbacks"),
+            "finish": (answer.get("choices") or [{}])[0].get("finish_reason"),
+            "tiers": len(tiers),
+            "members": len(membership),
+        }
+        if served in membership:
+            entry.update(ok=True, reason="tier", tier=membership[served])
+        elif default and served == default:
+            entry.update(ok=True, reason="default_model")
+        elif served == name:
+            # The answer names the router instead of a member: routing itself
+            # works, but the winning tier cannot be proven from this response.
+            entry.update(ok=False, reason="router_name_echoed")
+        else:
+            entry.update(ok=False, reason="served_outside_tiers")
+        results.append(entry)
     return {
-        "smoke": "ok",
-        "finish": result.get("choices", [{}])[0].get("finish_reason"),
+        "ok": bool(results) and all(item["ok"] for item in results),
+        "routers": results,
     }
+
+
+def tier_integrity(rows: list[dict], router_names=()) -> dict:
+    """Static checks that the live tier maps are routable at all.
+
+    Missing members, fully blocked members and a missing classifier are the
+    failure modes a routed request cannot report as cleanly as a static map.
+    """
+    from .tiers import ROUTERS
+
+    watched = set(router_names) or set(ROUTERS)
+    live: set[str] = set()
+    registered: set[str] = set()
+    for row in rows:
+        name = row.get("model_name")
+        if not name:
+            continue
+        registered.add(name)
+        if not (row.get("model_info") or {}).get("blocked"):
+            live.add(name)
+    issues: list[str] = []
+    routers: dict[str, dict] = {}
+    for row in rows:
+        name = row.get("model_name")
+        if name not in watched:
+            continue
+        tiers = _router_tiers(row)
+        if not tiers:
+            continue
+        members = sorted({entry for entries in tiers.values() for entry in entries or []})
+        missing = [member for member in members if member not in registered]
+        dead = [member for member in members if member not in live]
+        classifier = (row.get("litellm_params") or {}).get(
+            "complexity_router_config", {}
+        ).get("classifier_type") or "llm"
+        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+        default = config.get("default_model")
+        if missing:
+            issues.append(f"{name}: unregistered tier members {missing}")
+        if dead:
+            issues.append(f"{name}: blocked tier members {dead}")
+        if default and default not in registered:
+            issues.append(f"{name}: default model {default} is not registered")
+        if default and default not in live:
+            issues.append(f"{name}: default model {default} is blocked")
+        routers[name] = {
+            "tiers": len(tiers),
+            "members": len(members),
+            "classifier": classifier,
+            "default": default,
+            "missing": missing,
+            "blocked": dead,
+        }
+    return {"ok": not issues and bool(routers), "issues": issues, "routers": routers}
+
+
+def smoke(client) -> dict:
+    """Backwards-compatible alias: the old smoke test was one ``auto`` call."""
+    return routing_check(client, ("auto",))

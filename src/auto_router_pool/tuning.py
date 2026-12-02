@@ -18,6 +18,7 @@ is kept, because a setting the logs cannot prove is not tuned on a hunch.
 """
 from __future__ import annotations
 
+import json
 import math
 
 from .calibrate import fetch_logs
@@ -48,10 +49,64 @@ def _percentile(values: list[float], fraction: float) -> float | None:
 
 
 def _duration_ms(entry: dict) -> float | None:
+    """A measured upstream latency, or ``None`` when the log has none.
+
+    ``request_duration_ms`` is 0 on rows where the field was never recorded, so
+    a non-positive value is missing data rather than a zero-millisecond call.
+    Counting it would drag p50 to 0 and make the timeout floor meaningless.
+    """
     value = entry.get("request_duration_ms")
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
         return float(value)
     return None
+
+
+# Errors a retry cannot fix. A spent budget or a revoked key fails identically
+# on every attempt, so charging retries for it buys latency and no success.
+PERMANENT_CODES = frozenset({400, 401, 402, 403, 404, 413, 422})
+PERMANENT_WORDS = (
+    "budget has been exceeded",
+    "budget exceeded",
+    "exceededbudget",
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "not an llm",
+    "does not serve chat",
+)
+
+
+def _error_information(entry: dict) -> dict:
+    metadata = entry.get("metadata")
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except ValueError:
+            return {}
+    if not isinstance(metadata, dict):
+        return {}
+    information = metadata.get("error_information")
+    return information if isinstance(information, dict) else {}
+
+
+def retryable(entry: dict) -> bool:
+    """Whether another attempt could plausibly succeed.
+
+    Rate limits, timeouts and 5xx are the failures a retry budget addresses;
+    budget exhaustion, auth errors and shape errors are not. Unknown failures
+    are treated as retryable, because the risk of one extra attempt is cheaper
+    than silently assuming a transient outage is permanent.
+    """
+    information = _error_information(entry)
+    raw = information.get("error_code")
+    try:
+        code = int(str(raw).strip()) if raw is not None else None
+    except ValueError:
+        code = None
+    if code in PERMANENT_CODES:
+        return False
+    message = str(information.get("error_message") or "").lower()
+    return not any(word in message for word in PERMANENT_WORDS)
 
 
 def summarise(entries: list[dict]) -> dict:
@@ -60,11 +115,14 @@ def summarise(entries: list[dict]) -> dict:
     groups: dict[str, dict] = {}
     latencies: list[float] = []
     failures = 0
+    retryable_failures = 0
     for entry in entries:
         status = str(entry.get("status") or "").lower()
         bad = status not in ("success", "successful")
         if bad:
             failures += 1
+            if retryable(entry):
+                retryable_failures += 1
         identifier = str(entry.get("model_id") or "")
         group = str(entry.get("model_group") or "")
         for bucket, key in ((deployments, identifier), (groups, group)):
@@ -73,7 +131,12 @@ def summarise(entries: list[dict]) -> dict:
             fact = bucket.setdefault(key, {"ok": 0, "bad": 0, "latencies": []})
             fact["bad" if bad else "ok"] += 1
         duration = _duration_ms(entry)
-        if duration is not None and not bad:
+        # A cache hit never reaches the deployment, so its near-zero duration is
+        # not evidence about upstream latency.
+        cache_hit = entry.get("cache_hit")
+        if isinstance(cache_hit, str):
+            cache_hit = cache_hit.strip().lower() == "true"
+        if duration is not None and not bad and not cache_hit:
             latencies.append(duration)
             if identifier:
                 deployments[identifier]["latencies"].append(duration)
@@ -85,6 +148,8 @@ def summarise(entries: list[dict]) -> dict:
     return {
         "total": len(entries),
         "failures": failures,
+        "retryable_failures": retryable_failures,
+        "permanent_failures": failures - retryable_failures,
         "p50_ms": _percentile(latencies, 0.50),
         "p95_ms": _percentile(latencies, 0.95),
         "p99_ms": _percentile(latencies, 0.99),
@@ -116,6 +181,8 @@ def propose(summary: dict, current: dict) -> dict:
     evidence = {
         "samples": total,
         "failures": int(summary.get("failures") or 0),
+        "retryable_failures": int(summary.get("retryable_failures") or 0),
+        "permanent_failures": int(summary.get("permanent_failures") or 0),
         "p50_ms": summary.get("p50_ms"),
         "p95_ms": summary.get("p95_ms"),
         "p99_ms": summary.get("p99_ms"),
@@ -125,14 +192,23 @@ def propose(summary: dict, current: dict) -> dict:
         return {"settings": {}, "evidence": evidence,
                 "skipped": "insufficient_samples"}
 
-    p = evidence["failures"] / total
+    # Only failures a retry can fix set the retry budget: a 402 or a bad key
+    # fails on every attempt, so counting it would buy pure latency.
+    p = evidence["retryable_failures"] / total
     settings: dict = {}
     settings["num_retries"] = _retries(p)
     settings["allowed_fails"] = _clamp(p * 20, 1, 5)
 
     p50, p95, p99 = summary.get("p50_ms"), summary.get("p95_ms"), summary.get("p99_ms")
     if p99 is not None:
-        settings["timeout"] = _clamp(p99 * 1.5 / 1000, 30, 600)
+        timeout = _clamp(p99 * 1.5 / 1000, 30, 600)
+        # Never shorten a timeout that is already working: p99 only covers calls
+        # that finished, so a long stream still in flight is invisible, and a
+        # lower ceiling would turn those into failures this job created.
+        current_timeout = current.get("timeout")
+        if isinstance(current_timeout, (int, float)) and current_timeout > timeout:
+            timeout = int(current_timeout)
+        settings["timeout"] = timeout
     if p95 is not None:
         settings["cooldown_time"] = _clamp(p95 * 2 / 1000, 15, 300)
     if p50 is not None:

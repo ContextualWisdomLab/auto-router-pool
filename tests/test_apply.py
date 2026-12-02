@@ -348,3 +348,226 @@ class DecisionClassifierPlanTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "server rejected auto: opensource_classifier_config invalid"):
             apply.validate(RejectingClient(), [{"model_name": "auto", "config": {}}])
+
+
+class RoutingClient:
+    def __init__(self, rows, answers):
+        self.rows = rows
+        self.answers = list(answers)
+        self.posts = []
+
+    def get(self, path):
+        return {"data": self.rows}
+
+    def post(self, path, body, **kwargs):
+        self.posts.append((path, body))
+        return self.answers.pop(0)
+
+    def post_with_headers(self, path, body, **kwargs):
+        payload = self.post(path, body)
+        return payload, payload.pop("_headers", {})
+
+
+def live_router(tiers, default=None):
+    return {
+        "model_name": "auto",
+        "model_info": {"id": "auto", "blocked": False},
+        "litellm_params": {"complexity_router_config": {
+            "tiers": tiers,
+            "default_model": default,
+            "classifier_type": "llm",
+        }},
+    }
+
+
+class RoutingCheckTest(unittest.TestCase):
+    TIERS = {"SIMPLE": ["budget"], "COMPLEX": ["primary"]}
+
+    def test_a_served_tier_member_is_proof_of_dispatch(self):
+        client = RoutingClient(
+            [live_router(self.TIERS)], [{"model": "budget", "choices": [{"finish_reason": "stop"}]}]
+        )
+        result = apply.routing_check(client)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["routers"][0]["tier"], "SIMPLE")
+        self.assertEqual(client.posts[0][1]["model"], "auto")
+        self.assertTrue(client.posts[0][1]["cache"]["no-cache"])
+
+    def test_an_answer_outside_the_tiers_is_not_a_working_router(self):
+        client = RoutingClient([live_router(self.TIERS)], [{"model": "foreign"}])
+        result = apply.routing_check(client)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "served_outside_tiers")
+
+    def test_the_declared_default_model_counts_as_inside_the_router(self):
+        client = RoutingClient(
+            [live_router(self.TIERS, default="fallback")], [{"model": "fallback"}]
+        )
+        result = apply.routing_check(client)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "default_model")
+
+    def test_a_failed_request_reports_the_status(self):
+        client = RoutingClient(
+            [live_router(self.TIERS)], [{"error_status": 503}]
+        )
+        result = apply.routing_check(client)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "unavailable_503")
+
+    def test_real_traffic_proves_dispatch_when_the_probe_is_rate_limited(self):
+        rows = [live_router(self.TIERS),
+                {"model_name": "budget", "model_info": {"id": "dep-1"},
+                 "litellm_params": {}}]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "dep-1", "status": "success",
+            "startTime": "2026-12-01T12:00:00+00:00",
+        }])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "spend_logs")
+        self.assertEqual(result["routers"][0]["tier"], "SIMPLE")
+
+    def test_failed_traffic_outside_the_tiers_is_not_proof(self):
+        rows = [live_router(self.TIERS),
+                {"model_name": "budget", "model_info": {"id": "dep-1"},
+                 "litellm_params": {}}]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "dep-1", "status": "failure",
+        }])
+        self.assertFalse(result["ok"])
+
+    def test_the_deployment_id_header_names_the_serving_group(self):
+        router = live_router(self.TIERS)
+        rows = [router, {"model_name": "budget", "model_info": {"id": "dep-1", "blocked": False},
+                         "litellm_params": {}}]
+        client = RoutingClient(
+            rows,
+            [{"model": "auto", "choices": [{}],
+              "_headers": {"x-litellm-model-id": "dep-1",
+                           "x-litellm-attempted-retries": "0"}}],
+        )
+        result = apply.routing_check(client)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["routers"][0]["served"], "budget")
+        self.assertEqual(result["routers"][0]["tier"], "SIMPLE")
+        self.assertEqual(result["routers"][0]["retries"], "0")
+
+    def test_a_deployment_listed_under_an_alias_still_counts(self):
+        # model_group_alias repeats the same deployment id under a second name,
+        # so the served group must be matched against every name of that id.
+        router = live_router(self.TIERS)
+        rows = [router,
+                {"model_name": "budget", "model_info": {"id": "dep-1"},
+                 "litellm_params": {}},
+                {"model_name": "budget-preview", "model_info": {"id": "dep-1"},
+                 "litellm_params": {}}]
+        client = RoutingClient(
+            rows, [{"model": "auto", "_headers": {"x-litellm-model-id": "dep-1"}}]
+        )
+        result = apply.routing_check(client)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["routers"][0]["served"], "budget")
+        self.assertEqual(result["routers"][0]["tier"], "SIMPLE")
+
+    def test_an_unreadable_model_info_is_reported_as_an_error(self):
+        class Down:
+            def get(self, path):
+                return {"error_status": 503}
+
+        self.assertEqual(
+            apply.routing_check(Down())["error"], "model_info_503"
+        )
+
+    def test_no_router_configured_is_not_a_pass(self):
+        self.assertFalse(apply.routing_check(RoutingClient([], []))["ok"])
+
+
+class TierIntegrityTest(unittest.TestCase):
+    def test_missing_and_blocked_members_are_reported(self):
+        rows = [
+            live_router({"SIMPLE": ["budget", "ghost"],
+                         "COMPLEX": ["blocked"]}, default="budget"),
+            {"model_name": "budget", "model_info": {"id": "b", "blocked": False},
+             "litellm_params": {}},
+            {"model_name": "blocked", "model_info": {"id": "c", "blocked": True},
+             "litellm_params": {}},
+        ]
+        result = apply.tier_integrity(rows)
+        self.assertFalse(result["ok"])
+        self.assertIn("auto: unregistered tier members ['ghost']", result["issues"])
+        blocked_issue = next(
+            issue for issue in result["issues"] if "blocked tier members" in issue
+        )
+        self.assertIn("'blocked'", blocked_issue)
+        self.assertIn("'ghost'", blocked_issue)
+
+    def test_a_healthy_map_passes(self):
+        rows = [
+            live_router({"SIMPLE": ["budget"]}, default="budget"),
+            {"model_name": "budget", "model_info": {"id": "b", "blocked": False},
+             "litellm_params": {}},
+        ]
+        result = apply.tier_integrity(rows)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["issues"], [])
+
+
+class TierFallbackClient:
+    def __init__(self, fallbacks):
+        self.settings = {"current_values": {"fallbacks": fallbacks}}
+        self.posts = []
+
+    def get(self, path):
+        return self.settings
+
+    def post(self, path, body):
+        self.posts.append((path, body))
+        self.settings = {"current_values": body["router_settings"]}
+        return {"ok": True}
+
+
+class TierFallbackTest(unittest.TestCase):
+    def rows(self, entries):
+        return [live_router({"SIMPLE": entries})]
+
+    def test_every_tier_member_gets_the_next_member_as_a_fallback(self):
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid", "premium"]), apply=True
+        )
+        self.assertTrue(result["written"])
+        self.assertEqual(
+            result["added"],
+            [
+                {"source": "cheap", "target": "mid"},
+                {"source": "cheap", "target": "premium"},
+                {"source": "mid", "target": "premium"},
+            ],
+        )
+        self.assertEqual(client.posts[0][0], "/config/update")
+
+    def test_an_edge_that_would_close_a_cycle_is_skipped(self):
+        client = TierFallbackClient([{"mid": ["cheap"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertEqual(result["added"], [])
+        self.assertFalse(result["written"])
+        self.assertEqual(client.posts, [])
+
+    def test_existing_edges_are_preserved_and_not_duplicated(self):
+        client = TierFallbackClient([{"cheap": ["other"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
+        written = client.posts[0][1]["router_settings"]["fallbacks"]
+        self.assertIn({"cheap": ["other", "mid"]}, written)
+
+    def test_a_preview_writes_nothing(self):
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(client, self.rows(["a", "b"]))
+        self.assertEqual(result["added"], [{"source": "a", "target": "b"}])
+        self.assertEqual(client.posts, [])
