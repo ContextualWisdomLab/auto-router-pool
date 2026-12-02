@@ -30,6 +30,9 @@ DEFAULT_MULTIPLIERS = {
 MIN_SAMPLES = 30
 PAGE_SIZE = 500
 MAX_PAGES = 20
+# Effort multipliers want a week of traffic; a sustained rate is a claim about
+# what the provider allows *now*, so only the last day may describe it.
+LIMIT_HOURS = 24
 
 
 def effort_of(entry: dict) -> str | None:
@@ -131,6 +134,25 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
         },
         "models": len(samples),
     }
+
+
+def recent(entries, hours: float = LIMIT_HOURS, now: float | None = None) -> list:
+    """Rows from the last ``hours``.
+
+    A row whose timestamp cannot be read is kept: this filter only removes rows
+    it can *prove* are old, and the rate measurement drops unreadable rows
+    anyway. ``now`` is injectable so the window is testable.
+    """
+    from .limits import _epoch
+
+    cutoff = (now if now is not None else datetime.now(timezone.utc).timestamp())
+    cutoff -= hours * 3600
+    kept = []
+    for entry in entries or ():
+        moment = _epoch(entry)
+        if moment is None or moment >= cutoff:
+            kept.append(entry)
+    return kept
 
 
 def _page(client, days: int, page_size: int, page: int, model: str | None):
@@ -248,10 +270,15 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
     # solver needs. Summarising them here keeps the caller from asking the
     # spend-log route a second time for a page it already has.
     from .assign import reliability
-    from .limits import observed_limits
+    from .limits import observed_deployment_limits, observed_limits
 
     result["groups"] = reliability(entries)
-    result["limits"] = observed_limits(entries)
+    # The multiplier fit uses the whole window; a rate is only current if it is
+    # measured over the last day, so the two readings do not share a slice.
+    recent_entries = recent(entries)
+    result["limits"] = observed_limits(recent_entries)
+    result["deployment_limits"] = observed_deployment_limits(recent_entries)
+    result["limit_entries"] = len(recent_entries)
     if error:
         result["error"] = error
     return result
