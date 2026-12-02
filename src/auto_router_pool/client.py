@@ -103,11 +103,23 @@ def budget_exceeded(error) -> bool:
 RATE_LIMIT_MARKERS = (
     "429", "rate limit", "rate_limit", "usage limit", "cooling down",
 )
+# The wording only. A bare ``429`` in a body can be a cost figure -- LiteLLM
+# renders ``Current cost: 4.429`` -- so a caller that already knows the status,
+# or reads a health report rather than a response, must not treat it as proof.
+RATE_LIMIT_PHRASES = tuple(marker for marker in RATE_LIMIT_MARKERS if marker != "429")
 
 
-def rate_limited(error) -> bool:
+def rate_limited(error, *, numeric: bool = True) -> bool:
+    """Whether an answer says the call was rate limited rather than refused.
+
+    ``numeric=False`` drops the bare ``429`` marker for callers that either
+    already know the status or are reading a message where a number is not a
+    status: otherwise a spent budget whose cost happens to contain 429 would be
+    read as a temporary limit and the exhausted credential would stay in use.
+    """
     text = str(error or "").lower()
-    return any(marker in text for marker in RATE_LIMIT_MARKERS)
+    markers = RATE_LIMIT_MARKERS if numeric else RATE_LIMIT_PHRASES
+    return any(marker in text for marker in markers)
 
 
 # A local inference server cannot answer a chat request for a model that has no
@@ -184,10 +196,14 @@ def deployment_health_detail(
     unhealthy = reported("unhealthy_endpoints")
     if unhealthy:
         error = str(unhealthy[0].get("error", "")).lower()
+        # The word order matters: "Rate limit exceeded for model budget-chat"
+        # names a budget group, and a budget verdict blocks every deployment on
+        # the credential. Only the wording counts here, so a cost figure in the
+        # text cannot turn a spent budget into a temporary limit either.
+        if rate_limited(error, numeric=False):
+            return "rate_limited", error
         if budget_exceeded(error):
             return "budget_exceeded", error
-        if rate_limited(error):
-            return "rate_limited", error
         return "unhealthy", error
     # A gateway over its key budget can answer with 400/402/422 and no health
     # report at all (``{"error": {"message": "Budget has been exceeded"}}``).
@@ -206,7 +222,7 @@ def deployment_health_detail(
         # rate-limited call often names the group it was limited on, and a group
         # called ``budget-chat`` would otherwise retire a whole credential over
         # a temporary 429.
-        if status == 429 and rate_limited(text):
+        if status == 429 and rate_limited(text, numeric=False):
             return "rate_limited", text[:400]
         if budget_exceeded(text):
             return "budget_exceeded", text[:400]

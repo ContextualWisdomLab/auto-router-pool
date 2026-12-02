@@ -583,14 +583,18 @@ class TierFallbackTest(unittest.TestCase):
         )
         self.assertNotIn({"source": "cheap", "target": "mid"}, result["added"])
 
-    def test_a_loop_inside_one_tier_is_refused(self):
-        # ``mid`` already hands to ``cheap``; adding the reverse would make the
-        # fallback walk retry members it has already exhausted.
+    def test_the_old_wrap_edge_is_replaced_by_the_forward_handoff(self):
+        # The wrap-around implementation left ``mid -> cheap``. Keeping it would
+        # both close the loop and make ``_reaches`` veto ``cheap -> mid``, so the
+        # reverse edge is dropped and the forward one written in the same pass.
         client = TierFallbackClient([{"mid": ["cheap"]}])
         result = apply.ensure_tier_fallbacks(
             client, self.rows(["cheap", "mid"]), apply=True
         )
-        self.assertNotIn({"source": "cheap", "target": "mid"}, result["added"])
+        self.assertEqual(result["pruned"], [{"source": "mid", "target": "cheap"}])
+        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
+        written = client.posts[0][1]["router_settings"]["fallbacks"]
+        self.assertEqual(written, [{"cheap": ["mid"]}])
 
     def test_existing_edges_are_preserved_and_not_duplicated(self):
         client = TierFallbackClient([{"cheap": ["other"]}])

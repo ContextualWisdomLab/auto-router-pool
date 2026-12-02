@@ -125,6 +125,32 @@ class TierHandoffTest(unittest.TestCase):
         self.assertNotIn("a", handoffs.get("b", []))
 
 
+class TierChainTest(unittest.TestCase):
+    def rows(self):
+        return [router(["a", "b"]), row("a"), row("b"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+
+    def test_a_tier_member_is_not_in_the_other_member_resort_tail(self):
+        # ``a -> [b, ...]`` and ``b -> [a, ...]`` would let a fallback walk
+        # re-enter the group it just exhausted.
+        chains = live.required("gemini-3.8-flash", self.rows(), PRICES)
+        self.assertEqual(chains["a"][0], "b")
+        self.assertNotIn("a", chains["b"])
+
+    def test_the_handoff_leads_the_chain(self):
+        chains = live.required("gemini-3.8-flash", self.rows(), PRICES)
+        self.assertEqual(chains["a"][0], "b")
+
+    def test_a_sibling_first_reorder_is_written(self):
+        settings = {"fallbacks": [{"a": ["claude-sonnet-5-5", "b"]},
+                                  {"b": ["gemini-3.8-flash"]}]}
+        result = live.sanitize(self.rows(), settings, PRICES)
+        graph = live.edges_from(result["fallbacks"])
+        # The members are the same, but the sibling no longer leads: the order
+        # is the handoff policy, so it is not left to the gateway.
+        self.assertEqual(graph["a"][0], "b")
+
+
 class SanitizeTest(unittest.TestCase):
     def rows(self, dead_terminal_blocked=True):
         return [

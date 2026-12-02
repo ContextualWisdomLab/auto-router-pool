@@ -518,6 +518,25 @@ class DeploymentHealthTest(unittest.TestCase):
                 }}}
         self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
 
+    def test_endpoint_429_naming_a_budget_group_is_a_rate_limit(self):
+        # The health report reaches the same verdict as an HTTP 429: a group
+        # whose name holds both budget words is not evidence the budget is spent.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"unhealthy_endpoints": [{
+                    "error": "Rate limit exceeded for model budget-chat"}]}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
+
+    def test_a_cost_containing_429_is_not_a_rate_limit(self):
+        # LiteLLM renders ``Current cost: 4.429``; the digits are not a status.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"error": {
+                    "message": "Budget has been exceeded! Current cost: 4.429, "
+                               "Max budget: 4.0",
+                }}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
     def test_plain_422_shape_error_is_not_a_dead_endpoint(self):
         class Plain:
             def get(self, path, timeout=None):

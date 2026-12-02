@@ -350,6 +350,38 @@ class RedirectTest(unittest.TestCase):
         self.assertEqual(plan["aliases"], {"o3": "gpt-6-luna"})
         self.assertEqual(plan["actions"][0]["action"], "would_alias")
 
+    def test_a_saved_chain_is_followed_to_its_end(self):
+        # Both hops were recorded before their deployments were deleted, so the
+        # records are gone and only the saved decisions remain.
+        rows = [self.row("c", "3")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"a", "b"}, removed_ids={"1", "2"},
+            existing={}, saved={"a": "b", "b": "c"},
+        )
+        self.assertEqual(plan["aliases"]["a"], "c")
+
+    def test_a_saved_target_that_is_now_blocked_is_not_aliased(self):
+        rows = [{"model_name": "gpt-6-luna",
+                 "litellm_params": {"model": "openai/gpt-6-luna"},
+                 "model_info": {"id": "2", "mode": "chat", "blocked": True}}]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"o3"}, removed_ids={"1"}, existing={},
+            saved={"o3": "gpt-6-luna"},
+        )
+        self.assertEqual(plan["aliases"], {})
+        self.assertEqual(plan["actions"][0]["action"], "no_replacement")
+
+    def test_a_manual_route_sharing_an_alias_row_id_is_kept(self):
+        # The alias expansion row shares the deployment id, but the manual
+        # deployment is still a live route, so no alias may replace it.
+        rows = [self.row("old-model", "X"), self.row("legacy-old", "X"),
+                self.row("target", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"old-model"}, removed_ids=set(),
+            existing={"legacy-old": "target"}, saved={"old-model": "target"},
+        )
+        self.assertNotIn("old-model", plan["aliases"])
+
     def test_a_stale_alias_is_cleared(self):
         rows = [self.row("gpt-6-luna", "2")]
         plan = retirements.redirect_plan(

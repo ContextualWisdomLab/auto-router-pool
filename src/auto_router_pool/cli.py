@@ -1411,7 +1411,12 @@ def run(args) -> int:
         }, ensure_ascii=False))
         return 0 if live["ok"] else 1
 
-    if not changes and not (args.apply and fallback_pending):
+    # A limit write is an apply action of its own: when the routers already
+    # match, a deployment that still states no rate would otherwise never be
+    # patched, and every run would report the same plan as unchanged.
+    limits_pending = bool(limit_plan.get("would_write"))
+    pending = fallback_pending or limits_pending
+    if not changes and not (args.apply and pending):
         if not fallback_pending:
             save_state(state_path, current_fp, hashes, pool=pool)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
@@ -1430,6 +1435,14 @@ def run(args) -> int:
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
             apply_changes(litellm, changes)
+            clock.mark("apply")
+            if any("config" in change for change in changes):
+                # Accepted config is not the same as working routing: send one
+                # tiny request per router and confirm it lands on a tier member.
+                output["routing"] = routing_check(
+                    litellm, routes=recent_routes(litellm)
+                )
+        if args.apply and (changes or limits_pending):
             # A deployment the registry leaves unrated cannot be load-balanced: the
             # router has no ceiling to divide traffic by. The spend log already
             # proved what this deployment sustained, so that floor is written for
@@ -1438,13 +1451,6 @@ def run(args) -> int:
                 litellm, rows, measured_limits,
                 apply=True, deployments=deployment_limits,
             )
-            clock.mark("apply")
-            if any("config" in change for change in changes):
-                # Accepted config is not the same as working routing: send one
-                # tiny request per router and confirm it lands on a tier member.
-                output["routing"] = routing_check(
-                    litellm, routes=recent_routes(litellm)
-                )
         clear_auto_fallback(litellm)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))

@@ -608,13 +608,20 @@ def redirect_plan(
         if identifier:
             id_names.setdefault(identifier, set()).add(str(row.get("model_name") or ""))
     surviving: set[str] = set()
+    # ``alive`` is what an alias may point at: a group that still has a
+    # deployment which is neither removed nor blocked. Only alias rows are
+    # excluded by name -- a manual deployment that happens to share an id with
+    # one is still a route the operator kept.
+    alive: set[str] = set()
     for row in rows:
         name = str(row.get("model_name") or "")
         info = row.get("model_info") or {}
-        if name in alias_names or len(id_names.get(info.get("id"), ())) > 1:
+        if name in alias_names:
             continue
         if info.get("id") and info["id"] not in removed:
             surviving.add(name)
+            if not info.get("blocked"):
+                alive.add(name)
 
     by_model = {record["model"]: record for record in report.get("expired") or []}
     registered = {
@@ -639,8 +646,14 @@ def redirect_plan(
                 return None
             seen.add(target)
             if target not in retired:
-                return target if target in registered else None
-            target = _successor(by_model.get(target) or {})
+                # A saved decision outlives the roster it came from: the group
+                # it names can be blocked by the time the alias write is
+                # retried, and an alias onto a dead group is worse than none.
+                return target if target in alive else None
+            # The chain is followed through the same saved decisions: the first
+            # hop's recorded successor may itself have been recorded before its
+            # deployment was deleted.
+            target = _successor(by_model.get(target) or {"model": target}, saved)
         return None
 
     aliases = {

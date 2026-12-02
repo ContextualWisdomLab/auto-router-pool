@@ -174,6 +174,19 @@ put it there, and an expensive model leaves one the same way.
   only-unstated limit fields written, per-deployment rate measurement, a
   24-hour limit window, no tunable shorter than measured latency, and an
   unreadable blocked-deployment lookup aborting the write.
+- **The 12 unresolved threads on PR #27** were read on 2026-12-02 and fixed in
+  one pass: the reverse edge the wrap-around left behind is now pruned before
+  the forward handoff is planned (`_reaches` no longer vetoes it), the resort
+  tail excludes tier members so `a -> b` and `b -> a` cannot both exist, a
+  sibling-first reorder is written while a resort-tail reorder is not, a limit
+  plan is applied on its own even when no router changed, the group size for a
+  group total comes from every row rather than the unrated ones, a 429 names a
+  budget group without retiring the credential and a cost figure containing
+  429 is not a rate limit, the LM Studio budget starts before the listing, the
+  retry cap compares the reading to the cap, a saved alias target must still be
+  alive and a saved successor chain is followed to its end, and a manual route
+  sharing an id with an alias row is kept. The spend-log walk is also
+  parallelized (24 models: 47.8s -> 26.2s, same rows).
 - **A cooling router** is prevented, not recovered: if an operator sets
   `disable_cooldowns=false` and the router cools anyway, the per-deployment
   override is what lifts it on the next applied tick. There is no separate

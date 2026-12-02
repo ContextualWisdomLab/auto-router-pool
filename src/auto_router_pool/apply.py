@@ -414,27 +414,45 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
 
     Existing edges are preserved and only appended to, and an edge is added
     only when it cannot close a cycle, so a chain never loops and other writers
-    are not overwritten. Nothing is removed: this pass is additive by design.
+    are not overwritten. The one thing this pass removes is the reverse of a
+    handoff it owns: the wrap-around implementation left ``last -> first``
+    edges, and such an edge both closes the loop the forward-only handoff
+    avoids and makes ``_reaches`` veto the forward edge that replaces it.
     """
     state = client.get("/router/settings")
     if state.get("error_status") is not None:
         return {"error": f"router_settings_{state['error_status']}"}
     settings = state.get("current_values") or state
     edges = _fallback_edges(settings)
+    handoffs = tier_fallback_targets(rows)
+    owned = set(handoffs)
+    pruned = []
+    for source, targets in list(edges.items()):
+        keep = [target for target in targets if (target, source) not in owned]
+        if len(keep) == len(targets):
+            continue
+        pruned.extend(
+            {"source": source, "target": target}
+            for target in targets if target not in keep
+        )
+        if keep:
+            edges[source] = keep
+        else:
+            del edges[source]
     added = []
-    for source, target in tier_fallback_targets(rows):
+    for source, target in handoffs:
         if target in (edges.get(source) or []):
             continue
         if _reaches(edges, target, source):
             continue
         edges.setdefault(source, []).append(target)
         added.append({"source": source, "target": target})
-    if not added or not apply:
-        return {"added": added, "written": False}
+    if (not added and not pruned) or not apply:
+        return {"added": added, "pruned": pruned, "written": False}
     fallbacks = [{source: targets} for source, targets in sorted(edges.items()) if targets]
     result = client.post("/config/update", {"router_settings": {"fallbacks": fallbacks}})
     if result.get("error_status") is not None:
-        return {"added": added, "written": False,
+        return {"added": added, "pruned": pruned, "written": False,
                 "error": f"update_{result['error_status']}"}
     after = client.get("/router/settings")
     actual = _fallback_edges((after.get("current_values") or after) if isinstance(after, dict) else {})
@@ -442,7 +460,12 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
         item for item in added
         if item["target"] not in (actual.get(item["source"]) or [])
     ]
-    return {"added": added, "written": not missing, "missing": missing}
+    lingering = [
+        item for item in pruned
+        if item["target"] in (actual.get(item["source"]) or [])
+    ]
+    return {"added": added, "pruned": pruned, "written": not missing and not lingering,
+            "missing": missing, "lingering": lingering}
 
 
 def clear_auto_fallback(client) -> bool:

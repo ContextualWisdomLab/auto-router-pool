@@ -133,6 +133,17 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(client.patches, [])
         self.assertEqual(report["would_write"], [])
 
+    def test_a_partly_rated_group_is_not_treated_as_a_lone_deployment(self):
+        # ``unknown`` lists only the unrated member, so the group would look
+        # single-deployment and the group total would be written as its rate.
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a", "id-1", rpm=1, tpm=10), row("a", "id-2")],
+            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
+        )
+        self.assertEqual(client.patches, [])
+        self.assertEqual(report["would_write"], [])
+
     def test_a_per_deployment_measurement_wins_over_the_group_total(self):
         client = self.Client()
         report = limits.apply_limits(

@@ -163,6 +163,16 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
     write and patch nothing.
     """
     measured_here = deployments or {}
+    # ``unknown`` lists only the deployments still missing a limit, so it cannot
+    # say how large the group is: when one member is already rated, the other
+    # would look like a lone deployment and be given the group's total.
+    group_sizes: dict[str, int] = {}
+    for row in rows or ():
+        if _is_router(row):
+            continue
+        name = row.get("model_name")
+        if name:
+            group_sizes[name] = group_sizes.get(name, 0) + 1
     planned = []
     for name, members in sorted(unknown(rows).items()):
         group = limits.get(name) or {}
@@ -174,7 +184,7 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
                 continue
             own = measured_here.get(identifier)
             # A multi-deployment group's total is nobody's rate.
-            source = own if own is not None else (group if len(members) == 1 else {})
+            source = own if own is not None else (group if group_sizes.get(name) == 1 else {})
             fields = {}
             if info.get("rpm") is None and source.get("rpm"):
                 fields["rpm"] = source["rpm"]

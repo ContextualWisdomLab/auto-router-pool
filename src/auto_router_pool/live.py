@@ -179,11 +179,16 @@ def required(terminal: str, rows: list[dict], prices: dict,
             name,
         )
 
+    members = tier_members(rows)
+    # The resort tail leaves the tier on purpose. A tier member in it would make
+    # ``a -> [b, ...]`` and ``b -> [a, ...]`` at once, and a fallback walk then
+    # re-enters a group it has just exhausted.
     live = sorted(
         (
             name for name, fact in facts.items()
             if usable(name, facts)
             and name != terminal
+            and name not in members
             and not name.startswith(("__", "auto"))
         ),
         key=rank,
@@ -216,16 +221,21 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
 
     edges[terminal] = []
     changes = []
+    handoff_names = set(tier_handoffs(rows))
     for source, wanted in required(terminal, rows, prices, frozenset(edges)).items():
         current = edges.get(source, [])
         # Exact on purpose: stale resort hops and sub-floor targets do not linger.
         filtered = [target for target in wanted if usable(target, facts) and target != source]
         if not filtered and source != terminal:
             filtered = [terminal]
-        # Same members in a different order is not a change: rewriting the list
-        # every tick would churn the gateway for nothing.
-        if set(filtered) == set(current) and filtered != current:
-            filtered = current
+        if filtered != current:
+            # A resort tail reordered on its own is not a change worth a write:
+            # its order follows the inferred terminal, which can shift between
+            # runs. The sibling-first prefix is different -- it is the handoff
+            # policy, so a chain that does not lead with it is rewritten.
+            siblings = [target for target in filtered if target in handoff_names]
+            if set(filtered) == set(current) and current[:len(siblings)] == siblings:
+                filtered = current
         if filtered != current:
             changes.append({"source": source, "before": current, "after": filtered})
             edges[source] = filtered

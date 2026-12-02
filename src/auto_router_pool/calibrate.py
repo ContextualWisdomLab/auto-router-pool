@@ -16,8 +16,13 @@ from __future__ import annotations
 import json
 import statistics
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
+
+# Each model is a separate page walk, and the walks do not depend on each other:
+# running them one at a time made the roster's size the latency of the step.
+LOG_WORKERS = 6
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_MULTIPLIERS = {
@@ -217,8 +222,15 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
         return _pages(client, days, page_size, max_pages, spread=spread)
     entries = []
     seen = set()
-    for model in models:
-        rows, error = _pages(client, days, page_size, max_pages, model=model, spread=spread)
+    with ThreadPoolExecutor(max_workers=min(LOG_WORKERS, len(models))) as pool:
+        per_model = list(pool.map(
+            lambda model: _pages(client, days, page_size, max_pages,
+                                model=model, spread=spread),
+            models,
+        ))
+    # Read back in roster order so the deduplication keeps the same rows it
+    # would have kept one model at a time.
+    for rows, error in per_model:
         for row in rows:
             request_id = row.get("request_id")
             if request_id and request_id in seen:

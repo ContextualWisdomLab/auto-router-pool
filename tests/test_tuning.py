@@ -45,6 +45,19 @@ class ProposeTest(unittest.TestCase):
         self.assertEqual(result["settings"]["num_retries"], 3)
         self.assertEqual(result["settings"]["allowed_fails"], 5)
 
+    def test_a_p50_inside_the_cap_is_not_read_as_over_it(self):
+        # 1200ms rounds down to 1s. Comparing the rounded value to the reading
+        # reported a cap breach that never happened.
+        result = tuning.propose(self.summary(latencies=[1200]), {})
+        self.assertEqual(result["settings"]["retry_after"], 1)
+        self.assertNotIn("retry_after", result["skipped_keys"])
+
+    def test_a_p50_over_the_cap_is_skipped(self):
+        result = tuning.propose(self.summary(total=100, latencies=[45000] * 100), {})
+        self.assertNotIn("retry_after", result["settings"])
+        self.assertEqual(result["skipped_keys"]["retry_after"],
+                         "cap_below_observed_p50")
+
     def test_thin_sample_changes_nothing(self):
         result = tuning.propose(self.summary(total=10), {})
         self.assertEqual(result["settings"], {})
