@@ -510,6 +510,31 @@ def routers(
 
 
 
+def _run_price(model, effort, ladders, prices, measured, scored_via, mix, selected):
+    """One model's cost for one routed run, in the unit ``assign.cost`` uses.
+
+    The sources are tried in decreasing authority: what the gateway billed, the
+    pinned list price, then the model's own benchmark ladder. Missing is
+    infinity, so an unpriced model is tried after every priced one.
+    """
+    if model in measured:
+        return measured[model] * (mix["in"] + mix["out"])
+    if model in prices:
+        pin, pout = prices[model]
+        return (pin * mix["in"] + pout * mix["out"]) * 1000
+    if model in scored_via:
+        # The ladder belongs to the base model, so its price would describe a
+        # different deployment: scoring may borrow it, pricing may not.
+        return float("inf")
+    variants = ladders.get(model) or {}
+    rung = variants.get(effort) if effort else None
+    if rung is None and variants:
+        rung = variants.get(top_effort(variants))
+    if rung is None:
+        return float("inf")
+    return cost({**rung, "effort": effort or "medium"}, selected)
+
+
 def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
                  prices=None, measured=None, scored_via=None) -> dict:
     """Order each tier's fallbacks cheapest-first.
@@ -522,13 +547,9 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
     the tier's floor requires. Free groups lead, as everywhere else.
 
     The price is the one the gateway actually charged for a probe, when the
-    probe's ``usage`` reported a cost: a benchmark table and a pinned list price
+    probe's ``usage`` reported one: a benchmark table and a pinned list price
     describe the model, while ``usage.cost`` is what this deployment bills.
-    Remaining models fall back to their pinned token price. A model scored
-    through another model's benchmark (``scored_via``) is *not* priced from that
-    model's ladder: the alias has its own deployment and often its own price, so
-    inheriting the base model's price invents a position it never earned.
-    Anything still unpriced keeps its LP position instead of being moved.
+    A model whose price nothing states goes last.
 
     Ties are left alone. The sort is stable, so two models at the same measured
     price stay in the order the LP placed them: paying the same for both means
@@ -551,26 +572,11 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
         selected = profile.get(tier, DEFAULT_PROFILE)
         mix = PROFILES.get(selected, PROFILES[DEFAULT_PROFILE])
 
-        def rank(item):
+        def rank(item, selected=selected, mix=mix):
             model, effort = item
-            if model in measured:
-                # A measured per-token cost, converted to the same per-run unit.
-                price = measured[model] * (mix["in"] + mix["out"])
-            elif model in prices:
-                pin, pout = prices[model]
-                # Per-token prices to the per-run dollars ``cost`` produces.
-                price = (pin * mix["in"] + pout * mix["out"]) * 1000
-            elif model in scored_via:
-                # The ladder is the base model's, so its price is too: scoring
-                # may borrow it, pricing may not.
-                price = float("inf")
-            else:
-                variants = ladders.get(model) or {}
-                rung = variants.get(effort) if effort else None
-                if rung is None and variants:
-                    rung = variants.get(top_effort(variants))
-                price = (cost({**rung, "effort": effort or "medium"}, selected)
-                         if rung is not None else float("inf"))
+            price = _run_price(
+                model, effort, ladders, prices, measured, scored_via, mix, selected
+            )
             return (0 if model in free_models else 1, price)
 
         ordered[tier] = sorted(entries, key=rank)

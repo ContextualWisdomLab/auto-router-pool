@@ -353,6 +353,36 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(client.measured_price(usage), 0.00002)
 
 
+class MeasuredPricingTest(unittest.TestCase):
+    def row(self, name, info=None):
+        return {"model_name": name, "model_info": info or {}}
+
+    def test_a_measured_zero_cost_probe_makes_a_group_free(self):
+        pricing = cli.measured_pricing(
+            [self.row("a")], {"a": {"free": True, "price": 0.0}}, {}
+        )
+        self.assertIn("a", pricing["free"])
+        self.assertEqual(pricing["measured"]["a"], 0.0)
+
+    def test_a_measured_positive_cost_vetoes_a_declaration(self):
+        pricing = cli.measured_pricing(
+            [self.row("a", {"is_free": True})],
+            {"a": {"free": False, "price": 1e-6}},
+            {},
+        )
+        self.assertNotIn("a", pricing["free"])
+
+    def test_a_declaration_fills_a_group_the_probe_could_not_bill(self):
+        pricing = cli.measured_pricing(
+            [self.row("a", {"is_free": True})], {}, {}
+        )
+        self.assertIn("a", pricing["free"])
+
+    def test_a_model_scored_through_another_is_reported_as_such(self):
+        pricing = cli.measured_pricing([], {}, {"alias": "base", "own": "own"})
+        self.assertEqual(pricing["scored_via"], {"alias"})
+
+
 class MicroTest(unittest.TestCase):
     def row(self, name):
         return {"model_name": name, "model_info": {"max_input_tokens": 400000}}

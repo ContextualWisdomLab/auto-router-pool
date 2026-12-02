@@ -24,6 +24,7 @@ import urllib.parse
 import urllib.request
 
 from . import capabilities
+from . import jsonstore
 from . import retirements
 
 API = "https://api.experientiallabs.ai"
@@ -438,26 +439,18 @@ REMOVED_TTL_HOURS = 24
 
 def load_removed(home: Path) -> dict:
     """Names discovery must not re-add yet: ``{name: {"at": ..., "reason": ...}}``."""
-    path = Path(home) / REMOVED_FILE
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return {}
+    data = jsonstore.read(Path(home) / REMOVED_FILE, {})
     return data if isinstance(data, dict) else {}
 
 
 def record_removed(home: Path, names, reason: str) -> dict:
     """Add names to the removal ledger, keeping the previous entries."""
-    path = Path(home) / REMOVED_FILE
     ledger = load_removed(home)
     stamp = utc_now()
     for name in names:
         if name:
             ledger[str(name)] = {"at": stamp, "reason": reason}
-    try:
-        path.write_text(json.dumps(ledger, indent=1, sort_keys=True))
-    except OSError:
-        return ledger
+    jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger)
     return ledger
 
 
@@ -735,6 +728,78 @@ def remove_deployment(client, row: dict, reason: str) -> dict:
     return record
 
 
+def _row_name(row: dict) -> str | None:
+    """The model name of a registry row, or ``None`` when the row is unusable."""
+    name = row.get("model_name")
+    return str(name) if name else None
+
+
+def _capability_rows(client, names, limit: int | None) -> dict:
+    """``{name: row}`` for the requested names, in the order they were asked for."""
+    info = client.get("/model/info")
+    rows = info.get("data") if isinstance(info, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    wanted = list(dict.fromkeys(names or ()))
+    if limit is not None:
+        wanted = wanted[:limit]
+    by_name = {}
+    for row in rows:
+        name = _row_name(row)
+        if name in wanted and name not in by_name:
+            by_name[name] = row
+    return by_name
+
+
+def _chat_identifier(row: dict) -> str | None:
+    """The deployment id to patch, when this row is a chat model worth probing.
+
+    Embeddings, batch and media rows have no effort ladder, and an endpoint
+    probe cannot prove a generator without producing one, so they are skipped.
+    """
+    model_info = row.get("model_info") or {}
+    if model_info.get("mode") != "chat":
+        return None
+    return model_info.get("id")
+
+
+def _measure_capabilities(client, name: str) -> dict:
+    """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
+    from .client import probe_with_usage, supported_endpoints, supported_efforts
+
+    ok, reason, _ = probe_with_usage(client, name)
+    if not ok:
+        # A 404 is a withdrawal (the provider stopped serving it); anything else
+        # is a rate limit or an outage, which says nothing about capabilities.
+        return {"remove": reason == "unavailable_404", "reason": reason}
+    return {
+        "levels": supported_efforts(client, name),
+        "endpoints": supported_endpoints(client, name),
+    }
+
+
+def _store_capabilities(client, name: str, identifier: str, measured: dict) -> dict:
+    """Write the measured keys back, reporting what could not be written."""
+    patch = {"model_info": {"id": identifier}}
+    if measured["levels"]:
+        patch["model_info"]["reasoning_effort_levels"] = measured["levels"]
+    if measured["endpoints"]:
+        patch["model_info"]["supported_endpoints"] = measured["endpoints"]
+    record = {"model": name, "action": "capabilities",
+              "effort_levels": measured["levels"],
+              "endpoints": measured["endpoints"]}
+    if len(patch["model_info"]) == 1:
+        record["detail"] = "no_evidence"
+        return record
+    written = client.patch(
+        f"/model/{urllib.parse.quote(identifier, safe='')}/update", patch
+    )
+    status = written.get("error_status") if isinstance(written, dict) else None
+    if status is not None:
+        record["detail"] = f"error_{status}"
+    return record
+
+
 def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
@@ -749,61 +814,21 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     The deployment is deleted and named in the removal ledger, so the next tick
     does not register it again only to delete it again.
     """
-    from .client import probe_with_usage, supported_endpoints, supported_efforts
-
-    info = client.get("/model/info")
-    rows = info.get("data") if isinstance(info, dict) else None
-    if not isinstance(rows, list):
-        return []
-    wanted = list(dict.fromkeys(names or ()))
-    if limit is not None:
-        wanted = wanted[:limit]
-    by_name = {}
-    for row in rows:
-        name = row.get("model_name")
-        if name in wanted and name not in by_name:
-            by_name[name] = row
     results = []
-    for name in wanted:
-        row = by_name.get(name)
-        if row is None:
+    for name, row in _capability_rows(client, names, limit).items():
+        identifier = _chat_identifier(row)
+        if not identifier:
             continue
-        model_info = row.get("model_info") or {}
-        identifier = model_info.get("id")
-        if not identifier or model_info.get("mode") != "chat":
-            # Embeddings, batch and media rows have no effort ladder, and an
-            # endpoint probe cannot prove a generator without producing one.
-            continue
-        ok, reason, _ = probe_with_usage(client, name)
-        if not ok and reason == "unavailable_404":
+        measured = _measure_capabilities(client, name)
+        if measured.get("remove"):
             results.append(remove_deployment(client, row, "discovery_404"))
             continue
-        if not ok:
-            # A rate limit or an outage says nothing about the capabilities; the
-            # next run asks again.
+        if "levels" not in measured:
+            # A rate limit or an outage: the next run asks again.
             results.append({"model": name, "action": "capabilities",
-                            "detail": f"deferred_{reason}"})
+                            "detail": f"deferred_{measured['reason']}"})
             continue
-        levels = supported_efforts(client, name)
-        endpoints = supported_endpoints(client, name)
-        patch = {"model_info": {"id": identifier}}
-        if levels:
-            patch["model_info"]["reasoning_effort_levels"] = levels
-        if endpoints:
-            patch["model_info"]["supported_endpoints"] = endpoints
-        record = {"model": name, "action": "capabilities",
-                  "effort_levels": levels, "endpoints": endpoints}
-        if len(patch["model_info"]) == 1:
-            record["detail"] = "no_evidence"
-            results.append(record)
-            continue
-        written = client.patch(
-            f"/model/{urllib.parse.quote(identifier, safe='')}/update", patch
-        )
-        status = written.get("error_status") if isinstance(written, dict) else None
-        if status is not None:
-            record["detail"] = f"error_{status}"
-        results.append(record)
+        results.append(_store_capabilities(client, name, identifier, measured))
     return results
 
 

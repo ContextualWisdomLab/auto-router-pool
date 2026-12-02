@@ -740,6 +740,13 @@ closed when nothing qualifies.
 The "no state write" rule is the important one: saving the fingerprint while a
 model failed to parse would hide that model forever.
 
+Every file this package owns -- `auto-pool-state.json`, the removal ledger, the
+score caches -- is written through `jsonstore.write_atomic`: a temporary file
+beside the target, then a rename. An interrupted write therefore leaves the
+previous document intact. A half-written state file would read as "no previous
+run" (re-planning the roles it was keeping stable), and a half-written removal
+ledger would read as "nothing was removed" (restarting the add/remove loop).
+
 ## Install
 
 ```bash
