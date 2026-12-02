@@ -114,7 +114,9 @@ class PlanTest(unittest.TestCase):
                      supported_endpoints=["/v1/chat/completions", "/v1/decisions"])
         _, body = by_name(catalog.plan({"gpt-6-luna"}, {"gpt-6-luna": luna}, []), "gpt-6-luna")
         self.assertEqual(body["model_info"]["mode"], "chat")
-        self.assertNotIn("supported_endpoints", body["model_info"])
+        # The catalogue names both endpoints; only the routed chat one is kept,
+        # which is still an answer and no longer an absent key.
+        self.assertEqual(body["model_info"]["supported_endpoints"], ["/v1/chat/completions"])
 
     def test_a_media_model_with_a_route_price_is_priced(self):
         image = entry("gpt-image-1.5", maker="OpenAI", outputs=("image",),
@@ -353,7 +355,7 @@ class BatchTest(unittest.TestCase):
         chat = entry("m", supported_endpoints=["/v1/chat/completions", "/v1/batch"])
         _, body = by_name(catalog.plan({"m"}, {"m": chat}, []), "m")
         self.assertEqual(body["model_info"]["mode"], "chat")
-        self.assertNotIn("supported_endpoints", body["model_info"])
+        self.assertEqual(body["model_info"]["supported_endpoints"], ["/v1/chat/completions"])
 
     def test_a_provider_prefixed_batch_route_is_not_doubled(self):
         batch = entry("claude-opus-5-batch", maker="Anthropic",
@@ -440,6 +442,12 @@ class FakeClient:
         self.calls.append(("PATCH", path, body))
         return {}
 
+    def get(self, path, timeout=None):
+        self.calls.append(("GET", path, None))
+        # No rows means the created model is not readable yet, so the capability
+        # probe has nothing to measure and writes nothing.
+        return {"data": []}
+
 
 class ApplyTest(unittest.TestCase):
     def test_create_and_update_hit_the_right_routes(self):
@@ -455,7 +463,50 @@ class ApplyTest(unittest.TestCase):
             [{"model": "a", "action": "created"}, {"model": "b", "action": "updated"}],
         )
         self.assertEqual([call[1] for call in client.calls],
-                         ["/model/new", "/model/id-b/update"])
+                         ["/model/new", "/model/id-b/update", "/model/info"])
+
+    def test_a_new_deployment_is_asked_what_it_supports(self):
+        class Caps(FakeClient):
+            def get(self, path, timeout=None):
+                if path != "/model/info":
+                    return {"data": []}
+                return {"data": [{
+                    "model_name": "new",
+                    "model_info": {"id": "id-new", "mode": "chat"},
+                }]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/embeddings":
+                    return {"error_status": 400}
+                if body.get("reasoning_effort") == "xhigh":
+                    return {"error_status": 400}
+                return {"model": "new"}
+
+        client = Caps()
+        records = catalog.probe_new_deployments(client, ["new"])
+        self.assertEqual(records, [{
+            "model": "new", "action": "capabilities",
+            "effort_levels": ["minimal", "low", "medium", "high", "max"],
+            "endpoints": ["/v1/chat/completions"],
+        }])
+        patches = [call for call in client.calls if call[0] == "PATCH"]
+        self.assertEqual(
+            patches[0][2]["model_info"]["reasoning_effort_levels"],
+            ["minimal", "low", "medium", "high", "max"],
+        )
+
+    def test_an_existing_deployment_is_not_probed_again(self):
+        class Caps(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model_name": "old",
+                    "model_info": {"id": "id-old", "mode": "chat"},
+                }]}
+
+        client = Caps()
+        self.assertEqual(catalog.probe_new_deployments(client, []), [])
+        self.assertEqual([call for call in client.calls if call[0] == "POST"], [])
 
     def test_a_failed_write_is_reported_not_raised(self):
         class Failing(FakeClient):
@@ -467,6 +518,81 @@ class ApplyTest(unittest.TestCase):
                                                        "litellm_params": {}, "model_info": {}})]),
             [{"model": "a", "action": "failed", "detail": "error_400"}],
         )
+
+
+class RemovalTest(unittest.TestCase):
+    def test_a_404_from_the_deployment_deletes_it(self):
+        class Gone(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model_name": "gone",
+                    "model_info": {"id": "id-gone", "mode": "chat"},
+                }]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 404}
+                return {}
+
+        client = Gone()
+        self.assertEqual(
+            catalog.probe_new_deployments(client, ["gone"]),
+            [{"model": "gone", "action": "removed", "reason": "discovery_404"}],
+        )
+        self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
+
+    def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
+        class Busy(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model_name": "busy",
+                    "model_info": {"id": "id-busy", "mode": "chat"},
+                }]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 429}
+
+        client = Busy()
+        records = catalog.probe_new_deployments(client, ["busy"])
+        self.assertEqual(records[0]["detail"], "deferred_unavailable_429")
+        self.assertEqual([call for call in client.calls if call[1] == "/model/delete"], [])
+
+    def test_an_update_that_404s_is_flagged_for_the_ledger(self):
+        class Gone(FakeClient):
+            def patch(self, path, body):
+                return {"error_status": 404}
+
+        records = catalog.apply_plan(Gone(), [
+            ("update", {"model_name": "a", "litellm_params": {},
+                        "model_info": {"id": "id-a"}}),
+        ])
+        self.assertEqual(records[0]["removed"], "a")
+
+    def test_the_ledger_keeps_a_model_out_of_discovery_and_expires(self):
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "discovery_404")
+            ledger = catalog.load_removed(Path(home))
+            self.assertIn("gone", ledger)
+            self.assertEqual(
+                catalog.active_removed(ledger, datetime.now(timezone.utc)), {"gone"}
+            )
+            later = datetime.now(timezone.utc) + timedelta(
+                hours=catalog.REMOVED_TTL_HOURS + 1
+            )
+            self.assertEqual(catalog.active_removed(ledger, later), set())
+
+    def test_a_removed_model_is_not_planned_again(self):
+        luna = entry("gpt-6-luna", maker="OpenAI")
+        planned = catalog.plan(
+            {"gpt-6-luna"}, {"gpt-6-luna": luna}, [], removed={"gpt-6-luna"}
+        )
+        self.assertEqual(planned, [])
 
 
 class SyncTest(unittest.TestCase):

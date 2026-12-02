@@ -22,10 +22,12 @@ from pathlib import Path
 from . import aa
 from . import retirements
 from .assign import (
-    efficiency, equated, place, resolution, roles, schedule, set_reasoning_multipliers,
+    RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, equated, place,
+    reliability, resolution, roles, schedule, set_reasoning_multipliers,
 )
 from . import tuning
 from .calibrate import calibrate as calibrate_effort
+from .calibrate import fetch_logs
 from .apply import apply as apply_changes
 from .apply import (
     backup,
@@ -82,6 +84,7 @@ from .pool import (
     decision_catalog,
     decision_models,
     specialized_models,
+    declared_free_models,
     free_gaps,
     free_models,
 )
@@ -288,9 +291,9 @@ def required_env(settings: "Settings") -> list[str]:
 DEPLOYMENT_SAMPLES = 3
 
 # Independent one-token probes run in this many threads. Serial probing of a
-# full catalogue took longer than the 15-minute cron slot, so the next tick
-# found the lock held and skipped. The pool stays small: the point of the probe
-# is to observe rate limits, not to create them.
+# full catalogue took longer than the cron slot, so the next tick found the lock
+# held and skipped. The pool stays small: the point of the probe is to observe
+# rate limits, not to create them.
 PROBE_WORKERS = 8
 
 
@@ -986,8 +989,12 @@ def run(args) -> int:
     clock.mark("effort")
 
     # Roles are solved, not capped: the cheapest model that reaches each role's
-    # measured floor wins, so no price is written into the policy.
-    assigned = roles(candidates, previous=previous_pool)
+    # measured floor wins, so no price is written into the policy. Price alone
+    # would route to a model that fails every fifth call, so the same solver
+    # reads this gateway's own call log and holds a reliability floor from it.
+    log_entries, log_error = fetch_logs(litellm, days=1, max_pages=3)
+    rates = reliability(log_entries)
+    assigned = roles(candidates, previous=previous_pool, rates=rates)
     pool = {
         role: (value[0] if value else None) for role, value in assigned.items()
     }
@@ -1029,6 +1036,25 @@ def run(args) -> int:
     # positive measured cost, and a measured zero-cost call can add a group the
     # marker missed.
     free = free_models(rows, observed_usage)
+    # A declaration is weak evidence, but it is not nothing: every deployment the
+    # gateway serves is marked free, and the probe could not price the call at
+    # all (a group with no pricing answers without a ``usage.cost``). Only a
+    # measured positive cost vetoes the declaration, so a declared free group
+    # that is really billed still stops leading its tier.
+    for name in declared_free_models(rows):
+        seen = observed_usage.get(name)
+        if isinstance(seen, dict) and seen.get("free") is False:
+            continue
+        free.add(name)
+    # The per-token cost the gateway actually billed on the probe. Re-planning
+    # on a benchmark table's price was pricing a different deployment.
+    measured_prices = {
+        name: seen["price"] for name, seen in observed_usage.items()
+        if isinstance(seen, dict) and isinstance(seen.get("price"), (int, float))
+    }
+    # A model scored through another model's benchmark borrows the ladder, not
+    # the deployment: its own price decides its position.
+    scored_via = {name for name, base in base_models.items() if base != name}
     top = {name: top_effort(variants) for name, variants in candidates.items()}
     frontier = place(
         [premium[0], primary[0], runner_up], candidates, free_models=free
@@ -1100,6 +1126,8 @@ def run(args) -> int:
         task_floors=task_floors,
         task_caps=task_caps,
         prices=group_prices,
+        measured=measured_prices,
+        scored_via=scored_via,
     )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
@@ -1167,6 +1195,24 @@ def run(args) -> int:
     clock.mark("plan")
     summary = {
         "catalogue": source,
+        # Measured reliability of the pool, and what it removed from the solve:
+        # a role is only worth its token price if the model answers.
+        "reliability": {
+            "floor": RELIABILITY_FLOOR,
+            "min_samples": RELIABILITY_MIN_SAMPLES,
+            "measured": {
+                name: round(fact["rate"], 3)
+                for name, fact in sorted(rates.items())
+                if fact.get("rate") is not None
+            },
+            "excluded": sorted(
+                name for name, fact in rates.items()
+                if fact.get("samples", 0) >= RELIABILITY_MIN_SAMPLES
+                and (fact.get("rate") is not None)
+                and fact["rate"] < RELIABILITY_FLOOR
+            ),
+            "error": log_error,
+        },
         "pool": {
             "premium": premium[0],
             "primary": primary[0],

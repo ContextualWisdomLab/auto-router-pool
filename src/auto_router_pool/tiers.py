@@ -431,6 +431,8 @@ def routers(
     task_caps=None,
     caps=None,
     prices=None,
+    measured=None,
+    scored_via=None,
 ):
     """Map router name -> tier spec.
 
@@ -499,7 +501,7 @@ def routers(
             name: _cheap_first(
                 tier_map, profiles[name], score_map(name),
                 () if name == "auto-classify" else free_models,
-                prices,
+                prices, measured, scored_via,
             )
             if name != "auto-classify" else tier_map
             for name, tier_map in maps.items()
@@ -509,7 +511,7 @@ def routers(
 
 
 def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
-                 prices=None) -> dict:
+                 prices=None, measured=None, scored_via=None) -> dict:
     """Order each tier's fallbacks cheapest-first.
 
     A tier is a fallback list, so its order is a price decision: LiteLLM tries
@@ -519,14 +521,24 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
     is score-equal -- so this only stops a fallback list from spending more than
     the tier's floor requires. Free groups lead, as everywhere else.
 
-    A model with no AA ladder would otherwise be unrankable (the cache covers a
-    minority of the catalogue), so its pinned token price is used instead. Both
-    prices are converted to the same per-run unit as ``assign.cost`` so a rated
-    and an unrated model can be compared in one key.
+    The price is the one the gateway actually charged for a probe, when the
+    probe's ``usage`` reported a cost: a benchmark table and a pinned list price
+    describe the model, while ``usage.cost`` is what this deployment bills.
+    Remaining models fall back to their pinned token price. A model scored
+    through another model's benchmark (``scored_via``) is *not* priced from that
+    model's ladder: the alias has its own deployment and often its own price, so
+    inheriting the base model's price invents a position it never earned.
+    Anything still unpriced keeps its LP position instead of being moved.
+
+    Ties are left alone. The sort is stable, so two models at the same measured
+    price stay in the order the LP placed them: paying the same for both means
+    the order between them is a routing preference, not a price decision.
     """
     from .assign import PROFILES
 
     prices = prices or {}
+    measured = measured or {}
+    scored_via = scored_via or ()
     ordered = {}
     for tier, entries in tier_map.items():
         # Media tiers are generators, and FRONTIER is the one tier a request only
@@ -541,18 +553,24 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
 
         def rank(item):
             model, effort = item
-            variants = ladders.get(model) or {}
-            rung = variants.get(effort) if effort else None
-            if rung is None and variants:
-                rung = variants.get(top_effort(variants))
-            if rung is not None:
-                price = cost({**rung, "effort": effort or "medium"}, selected)
+            if model in measured:
+                # A measured per-token cost, converted to the same per-run unit.
+                price = measured[model] * (mix["in"] + mix["out"])
             elif model in prices:
                 pin, pout = prices[model]
                 # Per-token prices to the per-run dollars ``cost`` produces.
                 price = (pin * mix["in"] + pout * mix["out"]) * 1000
-            else:
+            elif model in scored_via:
+                # The ladder is the base model's, so its price is too: scoring
+                # may borrow it, pricing may not.
                 price = float("inf")
+            else:
+                variants = ladders.get(model) or {}
+                rung = variants.get(effort) if effort else None
+                if rung is None and variants:
+                    rung = variants.get(top_effort(variants))
+                price = (cost({**rung, "effort": effort or "medium"}, selected)
+                         if rung is not None else float("inf"))
             return (0 if model in free_models else 1, price)
 
         ordered[tier] = sorted(entries, key=rank)

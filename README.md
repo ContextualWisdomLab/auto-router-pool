@@ -188,6 +188,43 @@ that marker. Budget is enforced per key, so a sibling deployment on another key
 cannot hide it. A 422 that is only a shape error stays `unknown`: a malformed
 probe does not prove the model dead.
 
+### New deployments are asked what they support
+
+Discovery registers what the catalogue claims, and a catalogue claim describes
+the *model*: the deployment in front of it can be an older build, a proxy that
+drops `reasoning_effort`, or a provider that rejects `xhigh`. A tier that
+assigns such a rung then answers 400 for every request placed there.
+
+Capability metadata is filled in three passes, cheapest source first:
+
+1. **The public catalogues already read.** The Experiential Labs row and the
+   LiteLLM price map state `supported_endpoints` (or a `mode` / output modality
+   that names one) and `reasoning_effort_levels` (or `supports_reasoning` plus
+   the per-rung `supports_*_reasoning_effort` flags). `capabilities.from_catalogues`
+   turns either into the same two keys, and registration writes them before the
+   deployment is created. Already-present keys are never overwritten: a measured
+   answer outranks an inherited one.
+2. **The deployment itself.** What no catalogue could describe is measured after
+   registration, a bounded number per run: one one-token call per effort rung and
+   one call each to `/v1/chat/completions` and `/v1/embeddings`. A 400/422 on a
+   rung means this deployment does not take it; a 429 or a 5xx stops the loop,
+   because a rate limit is not evidence about the remaining rungs. The keys stay
+   absent and the next run asks again.
+3. **Nothing.** Image and video endpoints are deliberately not probed by
+   generating one -- that bills a real asset -- so they keep the catalogue's
+   declared modality.
+
+### A 404 is a withdrawal, not a failure
+
+On OpenRouter a provider that stops serving a model leaves the catalogue row
+behind, so a tick can register it, discover it answers 404, delete it, and do
+the whole thing again fifteen minutes later. A 404 on registration or on the
+discovery probe therefore **deletes the deployment** (`/model/delete`) and names
+it in `auto-pool-removed.json` with the time and reason. Discovery skips a name
+inside that window (`REMOVED_TTL_HOURS`, 24h), so the model is re-admitted when
+the window expires instead of every tick. A rate limit or an outage is not a
+withdrawal: those defer the probe and change nothing.
+
 ### Model retirement
 
 A provider does not remove a model id without notice: it publishes a shutdown
@@ -511,9 +548,22 @@ because a template listed a role first. Media tiers keep their generator order,
 and the hardest-reasoning tier keeps its LP placement (premium first) so a cheap
 model that measured one high rung cannot replace the top model on deep work.
 This is also why a free group leads its tier: the probe's usage object decides
-`free`, not a name. The AA cache covers only part of the catalogue, so a model
-with no measured ladder is ordered by its pinned token price in the LiteLLM
-price map instead of being left unrankable.
+`free`, not a name. A free route -- a subscription key, an NVIDIA NIM or exaone
+endpoint -- has nothing to bill and answers with no `cost` field at all, so a
+completed call without one is priced at zero; only a measured **positive** cost
+makes a group paid.
+
+The price itself is the one the gateway **billed**. `usage.cost / total_tokens`
+from the probe is the real cost of this deployment, so it decides the order; the
+AA ladder and the pinned price map are only used where no call could be priced.
+A model scored through another model's benchmark (`aa_base_model`,
+`benchmark_base`, the base-model map) borrows the *ladder*, never the price: the
+alias runs on its own deployment, and pricing it from the base model's page was
+inventing a position it never earned. Such a group keeps its LP position.
+
+Equal prices are left alone. Because the sort is stable, two models the gateway
+bills the same stay in the order the LP placed them -- same price, same position
+in the tier -- instead of being ranked against each other by a proxy number.
 
 ## Tier handoffs as real fallbacks
 
@@ -527,6 +577,23 @@ existing edges are preserved, an edge is never added when it would close a
 cycle, and the result is read back and reported as `tier_fallbacks`. That turns
 a dead premium group into a failover instead of an outage, and the failover
 lands on the next-cheapest model rather than a more expensive one.
+
+## Minimising failures in the solve
+
+Price alone picks the cheapest model that reaches a role's floor, and a model
+that fails one call in five is not cheap: the retry, the fallback and the lost
+request are billed in latency and in duplicate input tokens. So the solve holds
+a reliability floor taken from this gateway's own call log (`/spend/logs/v2`,
+last day): a group whose measured success rate is below 90% with at least five
+logged calls is removed from every role, and the report lists it under
+`reliability.excluded`.
+
+Two guards keep the floor from being too eager. A group with fewer than five
+calls keeps competing -- no evidence is not a failure -- and if the floor would
+empty the roster the unfiltered list is used instead, so one bad day cannot
+leave a router with nothing to route to. Among admissible models the solver
+still minimises cost, but a proven-stabler option within 5% of the cheapest one
+wins, because that slack is smaller than the cost of one retried call.
 
 ## Role stability
 
@@ -594,13 +661,20 @@ when nothing changed. A context floor that drifted from its own tiers also
 forces a run, so a cap change is never masked by an unchanged catalogue. Before
 skipping, it probes only the models the routers currently select, because a
 cooldown or a recovery never changes the catalogue fingerprint: if a selected
-model cannot answer, the run re-plans against the models that can. That keeps a
-15-minute cron cheap: no score traffic unless something is actually out of date.
+model cannot answer, the run re-plans against the models that can.
+
+A tick is not obliged to change anything. The LP keeps a role whenever the
+measured spread cannot justify moving it, and an applied run whose proposal is
+identical writes nothing, so most ticks are a probe plus a no-op. That is why the
+schedule is 30 minutes rather than the shortest interval the lock would tolerate:
+a denser cron spends the same probe traffic to reach the same decision, and a
+slot barely longer than a tick leaves the next run queued on the lock.
 
 ```cron
-*/15 * * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+*/30 * * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 # Safety net: a full re-score and re-plan even when the catalogue is unchanged.
-3 4,12,20 * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+# :10 starts after the :00 tick has released the lock and 20 minutes before :30.
+10 4,12,20 * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
 
 Scores are cached for 7 days (`AA_TTL`) because a released model's index barely
@@ -609,7 +683,7 @@ Use `--refresh-scores` to re-read everything on demand.
 
 Independent probes and per-deployment health checks run in a small bounded pool
 (8 threads) instead of one at a time. Serial probing of a full catalogue took
-longer than the 15-minute slot, so the next tick found the refresh lock held and
+longer than the cron slot, so the next tick found the refresh lock held and
 skipped; the pool stays small because the probe is there to observe rate limits,
 not to create them. Every report carries `timings` with the seconds each phase
 spent, which is how an overrunning tick names the phase it lost in.

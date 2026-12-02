@@ -315,3 +315,42 @@ class PinnedPriceOrderTest(unittest.TestCase):
         ladders = {"rated": {"max": {"index": 50, "in": 0.1, "out": 0.2}}}
         ordered = tiers._cheap_first(tier_map, {"SIMPLE": "extract"}, ladders)
         self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["rated", "unknown"])
+
+
+class MeasuredPriceOrderTest(unittest.TestCase):
+    LADDERS = {
+        "rated": {"max": {"index": 50, "in": 1e-5, "out": 2e-5}},
+    }
+
+    def test_the_price_the_gateway_billed_beats_the_benchmark_table(self):
+        # The benchmark says "rated" is dear; the probe was billed almost
+        # nothing for it. The measurement wins.
+        tier_map = {"SIMPLE": [("rated", "max"), ("pinned", "max")]}
+        ordered = tiers._cheap_first(
+            tier_map, {"SIMPLE": "extract"}, self.LADDERS,
+            prices={"pinned": (8e-6, 8e-6)},
+            measured={"rated": 1e-9},
+        )
+        self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["rated", "pinned"])
+
+    def test_equal_measured_prices_keep_the_lp_order(self):
+        tier_map = {"SIMPLE": [("second", "max"), ("first", "max")]}
+        ordered = tiers._cheap_first(
+            tier_map, {"SIMPLE": "extract"}, {},
+            measured={"second": 1e-9, "first": 1e-9},
+        )
+        self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["second", "first"])
+
+    def test_a_group_scored_through_another_model_is_not_priced_from_its_ladder(self):
+        # The ladder belongs to the base model, so its price describes a
+        # different deployment; the group keeps its LP position instead of
+        # borrowing a position from a benchmark page.
+        tier_map = {"SIMPLE": [("alias", "max"), ("own", "max")]}
+        ladders = {
+            "alias": {"max": {"index": 50, "in": 1e-5, "out": 2e-5}},
+            "own": {"max": {"index": 50, "in": 1e-6, "out": 2e-6}},
+        }
+        ordered = tiers._cheap_first(
+            tier_map, {"SIMPLE": "extract"}, ladders, scored_via={"alias"}
+        )
+        self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["own", "alias"])

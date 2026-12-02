@@ -256,6 +256,47 @@ class RolesTest(unittest.TestCase):
     def test_empty_roster_assigns_nothing(self):
         self.assertEqual(set(assign.roles({}).values()), {None})
 
+    def test_a_failing_model_loses_the_role_it_would_have_won_on_price(self):
+        cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
+        dear = {"max": {"index": 57.0, "in": 3, "out": 6}}
+        rates = {"cheap": {"rate": 0.42, "samples": 40},
+                 "dear": {"rate": 0.99, "samples": 40}}
+        chosen = assign.roles(
+            {"cheap": cheap, "dear": dear, "other": ladder(max=50.0)}, rates=rates
+        )
+        self.assertEqual(chosen["premium"][0], "dear")
+
+    def test_a_thin_log_does_not_disqualify_a_model(self):
+        cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
+        rates = {"cheap": {"rate": 0.0, "samples": 1}}
+        chosen = assign.roles(
+            {"cheap": cheap, "other": ladder(max=50.0)}, rates=rates
+        )
+        self.assertEqual(chosen["premium"][0], "cheap")
+
+    def test_a_roster_where_everyone_fails_still_assigns_roles(self):
+        cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
+        rates = {"cheap": {"rate": 0.1, "samples": 30}}
+        chosen = assign.roles(
+            {"cheap": cheap, "other": ladder(max=50.0)}, rates=rates
+        )
+        self.assertIsNotNone(chosen["premium"])
+
+
+class ReliabilityTest(unittest.TestCase):
+    def test_the_call_log_is_counted_per_group(self):
+        entries = [
+            {"model_group": "auto", "status": "success"},
+            {"model_group": "auto", "status": "failure"},
+            {"model_group": "auto", "status": "success"},
+            {"model_group": "other", "status": "success"},
+            {"status": "success"},
+        ]
+        rates = assign.reliability(entries)
+        self.assertEqual(rates["auto"]["samples"], 3)
+        self.assertAlmostEqual(rates["auto"]["rate"], 2 / 3)
+        self.assertEqual(rates["other"]["rate"], 1.0)
+
 
 class CostTest(unittest.TestCase):
     def test_input_and_output_prices_are_priced_separately(self):

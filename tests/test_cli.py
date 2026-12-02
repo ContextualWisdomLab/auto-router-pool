@@ -321,8 +321,9 @@ class UsageTest(unittest.TestCase):
     def test_a_positive_cost_is_paid(self):
         self.assertIs(client.usage_free({"cost": 0.0001}), False)
 
-    def test_missing_cost_is_unknown(self):
-        self.assertIsNone(client.usage_free({"prompt_tokens": 7}))
+    def test_a_free_route_answers_without_a_cost(self):
+        # NIM and exaone are free: nothing to bill, so no cost field.
+        self.assertIs(client.usage_free({"prompt_tokens": 7}), True)
 
     def test_byok_is_not_a_free_tier(self):
         self.assertIs(client.usage_free({"cost": 0.0, "is_byok": True}), False)
@@ -332,11 +333,24 @@ class UsageTest(unittest.TestCase):
         self.assertIs(client.usage_free({"cost": "0.001"}), False)
 
     def test_probe_keeps_the_usage_observation(self):
-        result = {"model": "m", "usage": {"cost": 0.0}}
+        result = {"model": "m", "usage": {"cost": 0.0, "total_tokens": 10}}
         self.assertEqual(
             client.probe_with_usage(StubClient(result), "m"),
-            (True, "ok", {"free": True, "cost": 0.0}),
+            (True, "ok", {"free": True, "cost": 0.0, "price": 0.0}),
         )
+
+    def test_a_free_route_is_priced_at_zero_without_a_cost_field(self):
+        # NIM and exaone are free: the gateway has nothing to bill, so the
+        # answer carries no cost and the call costs zero.
+        result = {"model": "m", "usage": {"total_tokens": 19, "prompt_tokens": 18}}
+        self.assertEqual(
+            client.probe_with_usage(StubClient(result), "m"),
+            (True, "ok", {"free": True, "cost": None, "price": 0.0}),
+        )
+
+    def test_the_measured_price_is_the_billed_cost_per_token(self):
+        usage = {"cost": 0.0004, "total_tokens": 20, "prompt_tokens": 16}
+        self.assertEqual(client.measured_price(usage), 0.00002)
 
 
 class MicroTest(unittest.TestCase):

@@ -235,14 +235,58 @@ def _cheapest_above(options: list[tuple], tolerance: float, profile="code"):
     return min(here, key=lambda item: (cost(item[1], profile), -item[1]["index"]))
 
 
-def roles(ladders: dict, previous: dict | None = None) -> dict[str, tuple | None]:
+RELIABILITY_FLOOR = 0.90
+RELIABILITY_MIN_SAMPLES = 5
+RELIABILITY_COST_SLACK = 1.05
+
+
+def reliability(entries) -> dict[str, dict]:
+    """``{model_group: {ok, bad, samples, rate}}`` from the gateway's call log.
+
+    The spend log is the gateway's own record of what it served and what it
+    failed to serve, so a rate here is a count of real requests, not a provider
+    claim. Deployments are not separated: the router picks among them by its own
+    strategy, and a group that fails either deployment is a group that fails.
+    """
+    groups: dict[str, dict] = {}
+    for entry in entries or ():
+        name = str(entry.get("model_group") or "")
+        if not name:
+            continue
+        fact = groups.setdefault(name, {"ok": 0, "bad": 0})
+        status = str(entry.get("status") or "").lower()
+        fact["bad" if status not in ("success", "successful") else "ok"] += 1
+    for fact in groups.values():
+        samples = fact["ok"] + fact["bad"]
+        fact["samples"] = samples
+        fact["rate"] = fact["ok"] / samples if samples else None
+    return groups
+
+
+def _rate(rates: dict | None, name: str) -> float | None:
+    fact = (rates or {}).get(name)
+    return fact.get("rate") if isinstance(fact, dict) else None
+
+
+def roles(ladders: dict, previous: dict | None = None,
+          rates: dict | None = None) -> dict[str, tuple | None]:
     """Role assignment as a linear program over the measured ladders.
 
     ::
 
         minimise   run cost of the four roles, priced in and out separately
         s.t.       index[role] >= best_available(role) - tolerance
+                   success_rate[role] >= RELIABILITY_FLOOR (measured groups)
                    one model per role, distinct where the roster allows
+
+    A model that fails more than it answers costs more than its token price: the
+    retry, the fallback and the lost request are billed in latency and in
+    duplicate input tokens. The gateway's own spend log supplies that failure
+    count, so the floor is measured on this deployment rather than assumed from
+    the provider. A group with too few logged calls keeps competing -- absence
+    of evidence is not a failure -- and among admissible models a slightly
+    pricier one that fails less wins, because the slack is smaller than the cost
+    of one retried call.
 
     Floors are index points taken from the roster itself, so no price cap is ever
     written down and a price change cannot silently demote a role: the cheapest
@@ -254,16 +298,41 @@ def roles(ladders: dict, previous: dict | None = None) -> dict[str, tuple | None
     ``previous`` is the role table from the last applied run. An incumbent that
     is still admissible (within the role's tolerance of the current best index)
     keeps the role so a benchmark refresh that moves the top by less than the
-    measurement can resolve cannot churn premium/primary every 15 minutes and
+    measurement can resolve cannot churn premium/primary on every tick and
     concentrate traffic on whichever model won the last tie.
     """
     rungs = {name: _rungs(variants or {}) for name, variants in (ladders or {}).items()}
     chosen: dict[str, tuple | None] = {}
     held_roles = previous or {}
+    # A measured group below the floor is excluded outright: no price makes a
+    # role worth routing to a model that fails one call in five. Groups without
+    # enough logged calls stay eligible, and a roster where the floor excludes
+    # every option is left unfiltered so one thin day cannot empty the pool.
+    unreliable = {
+        name for name, fact in (rates or {}).items()
+        if isinstance(fact, dict)
+        and (fact.get("samples") or 0) >= RELIABILITY_MIN_SAMPLES
+        and (fact.get("rate") is not None)
+        and fact["rate"] < RELIABILITY_FLOOR
+    }
 
     def solve(role: str, exclude=()):
         options = _options(rungs, ROLE_EFFORT[role], set(exclude))
+        stable = [(name, rung) for name, rung in options if name not in unreliable]
+        options = stable or options
         best = _cheapest_above(options, ROLE_TOL[role], ROLE_PROFILE[role])
+        if best is not None:
+            # Cheapest is the objective, but a model that fails often is not
+            # cheaper once the retry is billed. A proven-stabler option inside
+            # the slack wins instead.
+            ceiling_cost = cost(best[1], ROLE_PROFILE[role]) * RELIABILITY_COST_SLACK
+            best_rate = _rate(rates, best[0])
+            for name, rung in options:
+                if name == best[0] or cost(rung, ROLE_PROFILE[role]) > ceiling_cost:
+                    continue
+                rate = _rate(rates, name)
+                if rate is not None and (best_rate is None or rate > best_rate):
+                    best, best_rate = (name, rung), rate
         incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
         if best is not None and isinstance(incumbent, str):
             held = next(((name, rung) for name, rung in options if name == incumbent), None)
@@ -282,9 +351,11 @@ def roles(ladders: dict, previous: dict | None = None) -> dict[str, tuple | None
     primary = keep("primary", solve("primary", [premium]) or solve("primary"))
     keep("runner_up", solve("runner_up", [premium, primary]) or solve("runner_up", [primary]))
 
+    budget_options = _options(rungs, ROLE_EFFORT["budget"])
+    stable_budget = [item for item in budget_options if item[0] not in unreliable]
     cheap = [
         (item[1]["index"] / cost(item[1], ROLE_PROFILE["budget"]), item)
-        for item in _options(rungs, ROLE_EFFORT["budget"])
+        for item in (stable_budget or budget_options)
         if cost(item[1], ROLE_PROFILE["budget"]) > 0
     ]
     best_value = (
