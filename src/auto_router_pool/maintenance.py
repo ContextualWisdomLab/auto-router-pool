@@ -28,11 +28,6 @@ REDIS_CONF = Path(os.environ.get(
     Path.home() / ".local/share/agent-gateway-redis/redis/redis.conf",
 ))
 COOLDOWN_CAP = 30
-COOLDOWN_NAMES = (
-    "gpt-6-luna", "gpt-6.1-sol", "gpt-6-sol", "claude-opus-5-5",
-    "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1",
-    "gpt-6-astra", "gpt-5.5",
-)
 COOLDOWN_PROBES = (
     ("348 + 259를 계산하고 숫자만 출력하세요.", "607"),
     ("Output exactly the lowercase word: ready", "ready"),
@@ -655,11 +650,11 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
             "error": "redis_config_unavailable",
         }
 
-    for name in COOLDOWN_NAMES:
-        candidates = [
-            row for row in selected.values()
-            if row["model_name"] == name and row["model_info"]["id"] in selected
-        ]
+    # The names come from the roster: a pooled deployment this host owns is the
+    # only cooldown that is ours to clear, and naming models here would go stale
+    # the next time the pool changes.
+    for name in sorted({row["model_name"] for row in selected.values()}):
+        candidates = [row for row in selected.values() if row["model_name"] == name]
         if not candidates:
             continue
         row = min(candidates, key=lambda item: (item.get("litellm_params") or {}).get("order", 1))

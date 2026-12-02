@@ -117,6 +117,29 @@ itself. On 2026-12-02 the pool ran 179 calls for $0.207 while a single advisor
 group (`__advisor_astra`, 7 calls, ~50k-token contexts) took $0.647 — so the
 concentration the ADR warns about is measurable and, that day, outside the pool.
 
+### 10. No model name is written into the code (Accepted)
+
+A model name in the source is a policy that outlives its evidence: it keeps an
+expensive model in a tier after the roster changed, and it survives a rename as a
+silent failure. Every place that used to name models now reads the roster or the
+operator's data:
+
+- `live.required` derives each fallback chain from the groups the routers can
+  select, ordered by family, then measured price, then liveness; the resort is
+  last. Previously four names and their hops were written down.
+- `maintenance.repair_cooldowns` clears the cooldown of every pooled deployment
+  the host owns, not nine named models.
+- `aa.decision_slug` looks a model up under its own slug; the caller supplies the
+  alias map as data, and the built-in table is gone.
+- The CLIProxyAPI route (`CLIPROXY_ARGON_PUBLIC` / `CLIPROXY_ARGON_UPSTREAMS`) is
+  operator configuration; with no value the pass does nothing instead of
+  registering a guessed model.
+- What is left is naming *grammar* (`live.FAMILIES` maps a prefix to a vendor),
+  not a choice of model.
+
+The consequence is intended: a new model joins a tier because the measurements
+put it there, and an expensive model leaves one the same way.
+
 ## Consequences
 
 - A tie in every goal is resolved by the candidate order, which is the roster

@@ -49,8 +49,15 @@ LMSTUDIO_CREDENTIAL = os.environ.get("LMSTUDIO_CREDENTIAL", "lmstudio")
 LMSTUDIO_OWNER = "lmstudio-sync-v1"
 LMSTUDIO_MAX = 1024
 
-ARGON_PUBLIC = "gemini-4-argon"
-ARGON_UPSTREAMS = ("gemini-4-argon", "gemini-4-argon-high")
+# The CLIProxyAPI route this pass mirrors is deployment data, not policy: the
+# operator names the published model and the upstream ids behind it. Nothing here
+# decides which model the pool buys, and an empty value disables the pass.
+ARGON_PUBLIC = os.environ.get("CLIPROXY_ARGON_PUBLIC", "").strip()
+ARGON_UPSTREAMS = tuple(
+    value.strip()
+    for value in os.environ.get("CLIPROXY_ARGON_UPSTREAMS", "").split(",")
+    if value.strip()
+)
 ARGON_CREDENTIAL = "cliproxyapi-shared"
 ARGON_OWNER = "cliproxy-argon-sync-v1"
 ARGON_INPUT_LIMIT = 1048576
@@ -864,6 +871,10 @@ def plan_argon(existing, upstream):
 
 
 def sync_argon(client, home: Path, rows: list[dict], apply: bool = False) -> dict:
+    if not ARGON_PUBLIC:
+        # No published name configured: this route is the operator's to declare,
+        # and guessing one would register a model nobody asked for.
+        return {"configured": False}
     base = os.environ.get("CLIPROXY_BASE", "http://192.168.68.3:8317")
     found = proxy_models(base)
     upstream = choose_argon(found)
