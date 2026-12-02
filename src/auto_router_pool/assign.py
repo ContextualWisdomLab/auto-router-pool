@@ -268,6 +268,37 @@ def _rate(rates: dict | None, name: str) -> float | None:
     return fact.get("rate") if isinstance(fact, dict) else None
 
 
+def unreliable(rates: dict | None) -> set[str]:
+    """Groups the log measured below the floor, with enough calls to say so."""
+    return {
+        name for name, fact in (rates or {}).items()
+        if isinstance(fact, dict)
+        and (fact.get("samples") or 0) >= RELIABILITY_MIN_SAMPLES
+        and fact.get("rate") is not None
+        and fact["rate"] < RELIABILITY_FLOOR
+    }
+
+
+def _stabler(options, best, rates: dict | None, profile: str):
+    """A slightly dearer option that fails less, or ``best`` unchanged.
+
+    The objective is cost, so the slack is what bounds the trade: a model that
+    costs more than a few percent extra is a price decision, not a reliability
+    one, and the cheapest admissible model wins again.
+    """
+    if best is None:
+        return None
+    ceiling = cost(best[1], profile) * RELIABILITY_COST_SLACK
+    chosen, chosen_rate = best, _rate(rates, best[0])
+    for name, rung in options:
+        if name == best[0] or cost(rung, profile) > ceiling:
+            continue
+        rate = _rate(rates, name)
+        if rate is not None and (chosen_rate is None or rate > chosen_rate):
+            chosen, chosen_rate = (name, rung), rate
+    return chosen
+
+
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None) -> dict[str, tuple | None]:
     """Role assignment as a linear program over the measured ladders.
@@ -308,31 +339,17 @@ def roles(ladders: dict, previous: dict | None = None,
     # role worth routing to a model that fails one call in five. Groups without
     # enough logged calls stay eligible, and a roster where the floor excludes
     # every option is left unfiltered so one thin day cannot empty the pool.
-    unreliable = {
-        name for name, fact in (rates or {}).items()
-        if isinstance(fact, dict)
-        and (fact.get("samples") or 0) >= RELIABILITY_MIN_SAMPLES
-        and (fact.get("rate") is not None)
-        and fact["rate"] < RELIABILITY_FLOOR
-    }
+    excluded = unreliable(rates)
 
     def solve(role: str, exclude=()):
         options = _options(rungs, ROLE_EFFORT[role], set(exclude))
-        stable = [(name, rung) for name, rung in options if name not in unreliable]
+        stable = [(name, rung) for name, rung in options if name not in excluded]
         options = stable or options
         best = _cheapest_above(options, ROLE_TOL[role], ROLE_PROFILE[role])
-        if best is not None:
-            # Cheapest is the objective, but a model that fails often is not
-            # cheaper once the retry is billed. A proven-stabler option inside
-            # the slack wins instead.
-            ceiling_cost = cost(best[1], ROLE_PROFILE[role]) * RELIABILITY_COST_SLACK
-            best_rate = _rate(rates, best[0])
-            for name, rung in options:
-                if name == best[0] or cost(rung, ROLE_PROFILE[role]) > ceiling_cost:
-                    continue
-                rate = _rate(rates, name)
-                if rate is not None and (best_rate is None or rate > best_rate):
-                    best, best_rate = (name, rung), rate
+        # Cheapest is the objective, but a model that fails often is not cheaper
+        # once the retry is billed. A proven-stabler option inside the slack
+        # wins instead.
+        best = _stabler(options, best, rates, ROLE_PROFILE[role])
         incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
         if best is not None and isinstance(incumbent, str):
             held = next(((name, rung) for name, rung in options if name == incumbent), None)
@@ -352,7 +369,7 @@ def roles(ladders: dict, previous: dict | None = None,
     keep("runner_up", solve("runner_up", [premium, primary]) or solve("runner_up", [primary]))
 
     budget_options = _options(rungs, ROLE_EFFORT["budget"])
-    stable_budget = [item for item in budget_options if item[0] not in unreliable]
+    stable_budget = [item for item in budget_options if item[0] not in excluded]
     cheap = [
         (item[1]["index"] / cost(item[1], ROLE_PROFILE["budget"]), item)
         for item in (stable_budget or budget_options)

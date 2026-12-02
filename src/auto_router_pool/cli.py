@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
+from . import jsonstore
 from . import retirements
 from .assign import (
     RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, equated, place,
@@ -259,8 +260,36 @@ def verification(litellm, rows: list[dict]) -> dict:
     }
 
 
+def measured_pricing(rows, observed_usage, base_models) -> dict:
+    """What the probes and the deployment metadata say about price.
+
+    Three answers in one place, because the tier ordering needs all of them and
+    they must agree on ``free``:
+
+    * ``free``  -- groups that cost nothing. A measured zero-cost probe decides
+      it; a positive measured cost vetoes it; a declaration fills the gap when
+      the gateway had nothing to bill and sent no cost field.
+    * ``measured`` -- the per-token cost the gateway actually billed.
+    * ``scored_via`` -- groups whose benchmark ladder belongs to another model,
+      so that ladder may score them but must not price them.
+    """
+    free = free_models(rows, observed_usage)
+    for name in declared_free_models(rows):
+        seen = observed_usage.get(name)
+        if isinstance(seen, dict) and seen.get("free") is False:
+            continue
+        free.add(name)
+    measured = {
+        name: seen["price"] for name, seen in observed_usage.items()
+        if isinstance(seen, dict) and isinstance(seen.get("price"), (int, float))
+    }
+    scored_via = {name for name, base in base_models.items() if base != name}
+    return {"free": free, "measured": measured, "scored_via": scored_via}
+
+
 def load_json(path: Path) -> dict:
-    return json.loads(path.read_text()) if path.exists() else {}
+    data = jsonstore.read(path, {})
+    return data if isinstance(data, dict) else {}
 
 
 def save_state(
@@ -274,7 +303,9 @@ def save_state(
     }
     if pool:
         state["pool"] = pool
-    path.write_text(json.dumps(state) + "\n")
+    # A half-written state file reads as "no previous run", which would re-plan
+    # from scratch and churn the roles it was keeping stable.
+    jsonstore.write_atomic(path, state)
 
 
 def csv(value) -> tuple[str, ...]:
@@ -1035,26 +1066,9 @@ def run(args) -> int:
     # usage object is direct evidence: a stale :free marker does not outrank a
     # positive measured cost, and a measured zero-cost call can add a group the
     # marker missed.
-    free = free_models(rows, observed_usage)
-    # A declaration is weak evidence, but it is not nothing: every deployment the
-    # gateway serves is marked free, and the probe could not price the call at
-    # all (a group with no pricing answers without a ``usage.cost``). Only a
-    # measured positive cost vetoes the declaration, so a declared free group
-    # that is really billed still stops leading its tier.
-    for name in declared_free_models(rows):
-        seen = observed_usage.get(name)
-        if isinstance(seen, dict) and seen.get("free") is False:
-            continue
-        free.add(name)
-    # The per-token cost the gateway actually billed on the probe. Re-planning
-    # on a benchmark table's price was pricing a different deployment.
-    measured_prices = {
-        name: seen["price"] for name, seen in observed_usage.items()
-        if isinstance(seen, dict) and isinstance(seen.get("price"), (int, float))
-    }
-    # A model scored through another model's benchmark borrows the ladder, not
-    # the deployment: its own price decides its position.
-    scored_via = {name for name, base in base_models.items() if base != name}
+    pricing = measured_pricing(rows, observed_usage, base_models)
+    free, measured_prices = pricing["free"], pricing["measured"]
+    scored_via = pricing["scored_via"]
     top = {name: top_effort(variants) for name, variants in candidates.items()}
     frontier = place(
         [premium[0], primary[0], runner_up], candidates, free_models=free
