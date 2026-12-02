@@ -166,6 +166,43 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("hero", code)
         self.assertNotIn("weak", code)
 
+    def test_an_unfillable_tier_keeps_its_template_and_says_why(self):
+        # Nothing on this roster reaches the primary/premium floors, so those
+        # tiers fall back to their template -- but the fallback is reported with
+        # the floor it missed instead of passing for a measured membership.
+        ladders = {
+            "p": ladder(max=40.0), "m": ladder(max=45.0),
+            "b": ladder(max=30.0), "r": ladder(max=35.0),
+        }
+        gaps = []
+        routers = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders, band=3.0,
+            floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
+            gaps=gaps,
+        )
+        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
+        self.assertIn("p", code)
+        reported = [gap for gap in gaps if gap["tier"] == tiers.T_CODE]
+        self.assertEqual(len(reported), 1)
+        self.assertEqual(reported[0]["role"], "primary")
+        self.assertEqual(reported[0]["floor"], 60.0)
+        self.assertEqual(reported[0]["router"], "auto")
+        self.assertEqual(reported[0]["candidates"], len(ladders))
+        self.assertTrue(reported[0]["kept"])
+
+    def test_a_filled_tier_reports_no_gap(self):
+        ladders = {
+            "p": ladder(max=60.0), "m": ladder(max=65.0),
+            "b": ladder(max=30.0), "r": ladder(max=55.0),
+        }
+        gaps = []
+        tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders, band=3.0,
+            floors={"budget": 30.0, "primary": 58.0, "premium": 60.0},
+            gaps=gaps,
+        )
+        self.assertEqual(gaps, [])
+
     def test_top_tier_uses_each_models_peak_effort(self):
         routers = tiers.routers(
             "primary", "premium", "budget", "runner-up", (),

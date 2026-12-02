@@ -273,8 +273,15 @@ TIER_TASKS = {
 
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
-                  profiles: dict, allow, micro=(), free_models=(), caps=None) -> dict:
-    """Replace a template's model list with the roster's qualifying models."""
+                  profiles: dict, allow, micro=(), free_models=(), caps=None,
+                  gaps=None) -> dict:
+    """Replace a template's model list with the roster's qualifying models.
+
+    A tier whose measured members all fall below the floor (or outside the
+    anchor's price caps) keeps its template so routing still has an answer, and
+    the gap is appended to ``gaps``: silently reusing the template is how a tier
+    keeps naming models the roster has long stopped qualifying.
+    """
     plan = TIER_FLOORS.get(name, {})
     out = {}
     for tier, entries in tier_map.items():
@@ -282,12 +289,26 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         if tier in MEDIA_TIERS or tier == FRONTIER or role not in (floors or {}):
             out[tier] = entries
             continue
-        out[tier] = members(
+        picked = members(
             ladders, floors[role], profiles.get(tier, DEFAULT_PROFILE),
             allow=lambda model, tier=tier: allow(tier, model),
             free_models=free_models,
             caps=(caps or {}).get(role),
-        ) or entries
+        )
+        if picked:
+            out[tier] = picked
+            continue
+        out[tier] = entries
+        if gaps is not None:
+            gaps.append({
+                "router": name,
+                "tier": tier,
+                "role": role,
+                "floor": round(floors[role], 2),
+                "candidates": len(ladders),
+                "kept": [model for model, _ in entries],
+                "reason": "no measured model reaches the tier floor",
+            })
     # ``--micro`` is an operator override, not a template: keep the named light
     # models in front even when the roster has not measured them yet.
     light = T_SIMPLE if name == "auto" else "SIMPLE"
@@ -433,6 +454,7 @@ def routers(
     prices=None,
     measured=None,
     scored_via=None,
+    gaps=None,
 ):
     """Map router name -> tier spec.
 
@@ -480,6 +502,7 @@ def routers(
                 profiles[name], allow, micro,
                 () if name == "auto-classify" else free_models,
                 caps=task_caps.get(name) or caps,
+                gaps=gaps,
             )
             for name, tier_map in maps.items()
         }
