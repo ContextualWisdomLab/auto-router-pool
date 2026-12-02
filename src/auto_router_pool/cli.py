@@ -1161,6 +1161,10 @@ def run(args) -> int:
         if isinstance(pin, (int, float)) and isinstance(pout, (int, float)):
             group_prices[name] = (float(pin), float(pout))
 
+    # Tiers whose measured members were all filtered out keep their template;
+    # collect them so the summary says so instead of the stale list looking
+    # deliberate.
+    tier_gaps: list[dict] = []
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro, top,
         ladders=candidates,
@@ -1175,6 +1179,7 @@ def run(args) -> int:
         prices=group_prices,
         measured=measured_prices,
         scored_via=scored_via,
+        gaps=tier_gaps,
     )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
@@ -1341,6 +1346,9 @@ def run(args) -> int:
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
+        # Tiers that could not be derived from the roster and still carry their
+        # template list, with the floor nothing met.
+        "tier_gaps": tier_gaps,
         "traffic_in_use": (
             "unknown" if in_use is None else sorted(in_use)
         ),
