@@ -3,15 +3,18 @@ import unittest
 from auto_router_pool import live
 
 
-def row(name, blocked=False, window=500000):
-    return {"model_name": name, "model_info": {"blocked": blocked, "max_input_tokens": window}}
+def row(name, blocked=False, window=500000, mode=None):
+    info = {"blocked": blocked, "max_input_tokens": window}
+    if mode:
+        info["mode"] = mode
+    return {"model_name": name, "model_info": info}
 
 
-def router(solvers):
+def router(solvers, tier="SIMPLE"):
     return {
         "model_name": "auto",
         "model_info": {},
-        "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": list(solvers)}}},
+        "litellm_params": {"complexity_router_config": {"tiers": {tier: list(solvers)}}},
     }
 
 
@@ -88,7 +91,7 @@ class RequiredTest(unittest.TestCase):
 
     def test_every_required_chain_ends_on_the_terminal(self):
         for terminal in ("gemini-3.8-flash", "claude-sonnet-5-5"):
-            chains = live.required(terminal, self.rows(), PRICES)
+            chains = live.required({"chat": terminal}, self.rows(), PRICES)
             self.assertTrue(chains)
             for source, targets in chains.items():
                 self.assertEqual(targets[-1], terminal, source)
@@ -97,17 +100,17 @@ class RequiredTest(unittest.TestCase):
     def test_the_chains_come_from_the_roster_not_a_written_list(self):
         # A model nobody listed gets a chain because a router can select it.
         rows = self.rows() + [router(["fresh-model"]), row("fresh-model")]
-        chains = live.required("gemini-3.8-flash", rows, PRICES)
+        chains = live.required({"chat": "gemini-3.8-flash"}, rows, PRICES)
         self.assertIn("fresh-model", chains)
         self.assertIn("gpt-6.2-sol", chains)
 
     def test_a_source_outside_the_tiers_keeps_its_chain(self):
-        chains = live.required("gemini-3.8-flash", self.rows(), PRICES,
+        chains = live.required({"chat": "gemini-3.8-flash"}, self.rows(), PRICES,
                                frozenset({"legacy-source"}))
         self.assertIn("legacy-source", chains)
 
     def test_without_a_roster_there_are_no_chains(self):
-        self.assertEqual(live.required("gemini-3.8-flash", [], PRICES), {})
+        self.assertEqual(live.required({"chat": "gemini-3.8-flash"}, [], PRICES), {})
 
 
 class TierHandoffTest(unittest.TestCase):
@@ -133,7 +136,7 @@ class TierChainTest(unittest.TestCase):
     def test_a_tier_member_is_not_in_the_other_member_resort_tail(self):
         # ``a -> [b, ...]`` and ``b -> [a, ...]`` would let a fallback walk
         # re-enter the group it just exhausted.
-        chains = live.required("gemini-3.8-flash", self.rows(), PRICES)
+        chains = live.required({"chat": "gemini-3.8-flash"}, self.rows(), PRICES)
         self.assertEqual(chains["a"][0], "b")
         self.assertNotIn("a", chains["b"])
 
@@ -149,7 +152,7 @@ class TierChainTest(unittest.TestCase):
         self.assertTrue(forward != backward)
 
     def test_the_handoff_leads_the_chain(self):
-        chains = live.required("gemini-3.8-flash", self.rows(), PRICES)
+        chains = live.required({"chat": "gemini-3.8-flash"}, self.rows(), PRICES)
         self.assertEqual(chains["a"][0], "b")
 
     def test_a_sibling_first_reorder_is_written(self):
@@ -239,6 +242,45 @@ class SanitizeTest(unittest.TestCase):
         rows = [router(["gpt-6.2-sol"]), row("gpt-6.2-sol"), row("grok-4.7", blocked=True)]
         with self.assertRaises(ValueError):
             live.sanitize(rows, {"fallbacks": [{"gpt-6.2-sol": ["grok-4.7"]}]}, PRICES)
+
+
+class CrossFamilyTest(unittest.TestCase):
+    """A fallback may not change the API family it was written for."""
+
+    def rows(self):
+        return [
+            router(["gpt-6.2-sol"], tier="CHAT"),
+            router(["img-a", "img-b"], tier="IMAGE"),
+            row("gpt-6.2-sol"), row("gemini-3.8-flash"),
+            row("img-a", window=0, mode="image_generation"),
+            row("img-b", window=0, mode="image_generation"),
+        ]
+
+    def test_a_mixed_tier_never_bridges_families(self):
+        tiers = {"model_name": "auto", "model_info": {},
+                 "litellm_params": {"complexity_router_config":
+                                    {"tiers": {"IMAGE": ["img-a", "gpt-6.2-sol"]}}}}
+        rows = [tiers, row("img-a", window=0, mode="image_generation"), row("gpt-6.2-sol")]
+        self.assertEqual(live.tier_handoffs(rows), {})
+
+    def test_an_image_chain_never_ends_on_a_chat_model(self):
+        result = live.sanitize(self.rows(), {"fallbacks": [{"img-a": ["gpt-6.2-sol"]}]}, PRICES)
+        graph = live.edges_from(result["fallbacks"])
+        self.assertEqual(result["terminals"]["image"], "img-a")
+        self.assertNotIn("img-a", graph)
+        self.assertEqual(graph.get("img-b"), ["img-a"])
+
+    def test_a_chat_chain_does_not_point_at_a_media_group(self):
+        result = live.sanitize(self.rows(), {"fallbacks": [{"gpt-6.2-sol": ["img-a"]}]}, PRICES)
+        chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
+        self.assertNotIn("img-a", chain)
+        self.assertEqual(chain, ["gemini-3.8-flash"])
+
+    def test_a_media_group_does_not_need_the_chat_context_floor(self):
+        rows = [row("img-a", window=0, mode="image_generation")]
+        facts = live.group_facts(rows)
+        self.assertFalse(live.usable("img-a", facts))
+        self.assertTrue(live.usable("img-a", facts, "image"))
 
 
 if __name__ == "__main__":

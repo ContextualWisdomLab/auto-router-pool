@@ -265,6 +265,31 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(chosen["premium"][0], "free")
         self.assertEqual(chosen["budget"][0], "mid")
 
+    def test_budget_reuses_a_reliable_model_before_an_unreliable_unused_one(self):
+        # The three paid roles hold prem/prim/run and only ``fail`` is unused,
+        # but it fails most calls. Reliability is a constraint, so budget must
+        # fall back to a proven model instead of buying a cheap failure.
+        roster = {
+            "prem": ladder(max=57.0), "prim": ladder(max=56.0),
+            "run": ladder(max=55.0), "fail": ladder(max=54.0),
+        }
+        rates = {"fail": {"rate": 0.4, "samples": 40}}
+        chosen = assign.roles(roster, rates=rates)
+        self.assertNotEqual(chosen["budget"][0], "fail")
+        self.assertIn(chosen["budget"][0], {"prem", "prim", "run"})
+
+    def test_budget_does_not_become_empty_on_a_zero_cost_unused_model(self):
+        # A free model that no role selected cannot be priced per run cost; the
+        # role falls back to a priced model that already holds a role.
+        roster = {
+            "prem": ladder(max=57.0), "prim": ladder(max=56.0),
+            "run": ladder(max=55.0),
+            "free": {"max": {"index": 30.0, "in": 0, "out": 0}},
+        }
+        chosen = assign.roles(roster)
+        self.assertIsNotNone(chosen["budget"])
+        self.assertNotEqual(chosen["budget"][0], "free")
+
     def test_a_failing_model_loses_the_role_it_would_have_won_on_price(self):
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
         dear = {"max": {"index": 57.0, "in": 3, "out": 6}}

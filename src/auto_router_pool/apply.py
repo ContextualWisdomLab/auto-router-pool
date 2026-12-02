@@ -460,6 +460,26 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
             "missing": missing, "lingering": lingering}
 
 
+def auto_fallback_edges(client) -> list[str]:
+    """``auto``/``auto-*`` sources the registry still carries as fallbacks.
+
+    Such an edge retries a failed request outside the tier the complexity
+    router chose, so it has to disappear even on a tick that changes no model.
+    An unreadable registry is not proof of a clean graph, so it reports nothing
+    and the next readable tick decides; the write path re-checks anyway.
+    """
+    result = client.get("/router/settings")
+    if result.get("error_status") is not None:
+        return []
+    settings = result.get("current_values") or {}
+    return sorted(
+        source
+        for entry in settings.get("fallbacks") or []
+        for source in [next(iter(entry))]
+        if source == "auto" or source.startswith("auto-")
+    )
+
+
 def clear_auto_fallback(client) -> bool:
     """Remove every ``auto``/``auto-*`` edge, preserving other fallbacks.
 

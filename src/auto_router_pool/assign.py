@@ -429,17 +429,25 @@ def roles(ladders: dict, previous: dict | None = None,
     # free model would otherwise win both premium and budget, and the "two
     # models" the pool reports would be one deployment wearing two hats.
     used = {value[0] for value in chosen.values() if value}
-    distinct = [item for item in budget_options if item[0] not in used]
-    budget_options = distinct or budget_options
-    stable_budget = [item for item in budget_options if item[0] not in excluded]
-    cheap = [
-        (item[1]["index"] / cost(item[1], ROLE_PROFILE["budget"]), item)
-        for item in (stable_budget or budget_options)
-        if cost(item[1], ROLE_PROFILE["budget"]) > 0
-    ]
-    best_value = (
-        max(cheap, key=lambda pair: (pair[0], pair[1][1]["index"]))[1] if cheap else None
-    )
+    # Reliability is a constraint on the role, not a tie-break: excluding one
+    # unused model that fails often must not leave a failing candidate as the
+    # only option, so the filter comes before the distinct-preference.
+    reliable = [item for item in budget_options if item[0] not in excluded]
+    pool = reliable or budget_options
+    distinct = [item for item in pool if item[0] not in used]
+
+    def value_of(items):
+        priced = [
+            (item[1]["index"] / cost(item[1], ROLE_PROFILE["budget"]), item)
+            for item in items
+            if cost(item[1], ROLE_PROFILE["budget"]) > 0
+        ]
+        return max(priced, key=lambda pair: (pair[0], pair[1][1]["index"]))[1] \
+            if priced else None
+
+    # A zero-cost or unreliable unused candidate is not a priceable option; fall
+    # back to the whole reliable pool rather than leaving budget empty.
+    best_value = value_of(distinct) or value_of(pool)
     chosen["budget"] = (
         None
         if best_value is None

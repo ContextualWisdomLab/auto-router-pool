@@ -539,6 +539,24 @@ class TierFallbackClient:
         return {"ok": True}
 
 
+class AutoFallbackEdgesTest(unittest.TestCase):
+    def test_reports_every_managed_router_source(self):
+        client = TierFallbackClient([
+            {"auto": ["premium"]}, {"auto-strix": ["premium"]},
+            {"leaf": ["other"]},
+        ])
+        self.assertEqual(apply.auto_fallback_edges(client), ["auto", "auto-strix"])
+
+    def test_a_clean_graph_and_an_unreadable_one_report_nothing(self):
+        self.assertEqual(apply.auto_fallback_edges(TierFallbackClient([{"leaf": ["x"]}])), [])
+
+        class Broken:
+            def get(self, path):
+                return {"error_status": 500}
+
+        self.assertEqual(apply.auto_fallback_edges(Broken()), [])
+
+
 class TierFallbackTest(unittest.TestCase):
     def rows(self, entries):
         return [live_router({"SIMPLE": entries})]

@@ -149,6 +149,24 @@ operator's data:
 The consequence is intended: a new model joins a tier because the measurements
 put it there, and an expensive model leaves one the same way.
 
+## Fallbacks stay inside a model family
+
+A fallback edge is only a retry if the target can answer the request the source
+failed. `pool.row_kind` names the family (chat, image, video, audio, embedding,
+batch, decision, search) from the registered mode, and both writers use it:
+
+- `live.tier_handoffs` groups a tier by family before chaining it, so a
+  mis-built tier cannot create a chat-to-image handoff;
+- `live.required` gives each family its own resort terminal and builds every
+  chain, including the three-hop tail, from that family's groups only;
+- `live.sanitize` strips a target of another family and reports it as
+  `strip_blocked_or_cross_family`.
+
+The 128k input floor applies to chat only; image and video groups declare a
+small or absent window, and applying the chat floor to them is what made chat
+models their terminal. On the live gateway this removed 12 cross-family edges
+(every image and video chain ended on `claude-opus-5-5` and three chat models).
+
 ## Consequences
 
 - A tie in every goal is resolved by the candidate order, which is the roster
@@ -174,6 +192,15 @@ put it there, and an expensive model leaves one the same way.
   only-unstated limit fields written, per-deployment rate measurement, a
   24-hour limit window, no tunable shorter than measured latency, and an
   unreadable blocked-deployment lookup aborting the write.
+- **The 22 threads on #15/#18** were re-read on 2026-12-02 and matched against the
+  code: 21 already held. Two gaps were closed here — an `auto`/`auto-*` fallback
+  edge is now detected without a model change, so an applied tick removes it
+  instead of returning `unchanged` (the watch fast path refuses to skip while one
+  exists), and the budget role filters reliability before preferring an unused
+  model, falling back to the priced pool when the only unused candidate is free
+  or failing. The watch fast path still cannot see a pending limit plan, because
+  computing one needs the spend-log walk the skip exists to avoid; the applied
+  cron path does the write.
 - **The 12 unresolved threads on PR #27** were read on 2026-12-02 and fixed in
   one pass: the reverse edge the wrap-around left behind is now pruned before
   the forward handoff is planned (`_reaches` no longer vetoes it), the resort

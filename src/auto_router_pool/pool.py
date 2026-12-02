@@ -384,6 +384,33 @@ def _specialized_kind(row: dict, catalog: dict | None = None) -> str | None:
     return None
 
 
+def row_kind(row: dict, catalog: dict | None = None) -> str:
+    """The API family a deployment answers, as a name two edges can compare.
+
+    A fallback only helps when the target can answer the request the source
+    failed. A chat turn, an image generation, a video render, an embedding and
+    a batch, decision or search call are different families, so an edge has to
+    stay inside one: sending an image request to the cheapest chat model turns
+    a retry into a 400. ``chat_capable`` asks the same question as a boolean;
+    this keeps the family so a fallback graph can be checked edge by edge.
+    """
+    kind = _specialized_kind(row, catalog)
+    if kind:
+        return kind
+    info = row.get("model_info") or {}
+    mode = str(info.get("mode") or "").strip().lower()
+    if mode == "batch" or is_batch(row):
+        return "batch"
+    if mode in DECISION_MODES or is_decision(row):
+        return "decision"
+    endpoints = [str(endpoint).lower() for endpoint in info.get("supported_endpoints") or []]
+    if any("/search" in endpoint for endpoint in endpoints):
+        return "search"
+    if mode.startswith("embedding"):
+        return "embedding"
+    return "chat"
+
+
 def specialized_models(rows: list[dict], catalog: dict | None = None,
                         scores: dict | None = None) -> dict[str, list[str]]:
     """Rank each non-chat family by score per original input price.

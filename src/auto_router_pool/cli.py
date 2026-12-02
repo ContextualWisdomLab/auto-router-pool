@@ -31,6 +31,7 @@ from .calibrate import calibrate as calibrate_effort
 from .limits import apply_limits
 from .apply import apply as apply_changes
 from .apply import (
+    auto_fallback_edges,
     backup,
     classifier_drift,
     context_drift,
@@ -849,6 +850,10 @@ def run(args) -> int:
     cache_path = settings.home / "auto-pool-aa-cache.json"
     pending_path = settings.home / "auto-pool-fallback-pending"
     fallback_pending = pending_path.exists()
+    # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
+    # a failed request outside the tier the router chose, so an applied tick
+    # must remove it even when no model changed.
+    auto_fallbacks = auto_fallback_edges(litellm) if args.apply else []
     state = load_json(state_path)
     retirement_drift = bool(retired_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
@@ -857,6 +862,7 @@ def run(args) -> int:
     if (
         args.watch
         and not fallback_pending
+        and not auto_fallbacks
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, ROUTERS)
         and not classifier_drift(rows, ROUTERS, catalog)
@@ -1415,7 +1421,7 @@ def run(args) -> int:
     # match, a deployment that still states no rate would otherwise never be
     # patched, and every run would report the same plan as unchanged.
     limits_pending = bool(limit_plan.get("would_write"))
-    pending = fallback_pending or limits_pending
+    pending = fallback_pending or limits_pending or bool(auto_fallbacks)
     if not changes and not (args.apply and pending):
         if not fallback_pending:
             save_state(state_path, current_fp, hashes, pool=pool)
@@ -1458,7 +1464,7 @@ def run(args) -> int:
 
     clock.mark("routing")
     save_state(state_path, current_fp, hashes, pool=pool)
-    pending_path.unlink()
+    pending_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))

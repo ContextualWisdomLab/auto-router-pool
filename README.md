@@ -470,7 +470,11 @@ LMSTUDIO_CONTEXT_LIMITS=lmstudio-macbook=16384 \
 
 `--live-fallbacks --apply` runs the fallback sanitizer in this package
 (`live.py`): dead targets are stripped from every chain and the graph ends on a
-live model, with `--prices` and `--seed-file` as its inputs. It is a separate
+live model, with `--prices` and `--seed-file` as its inputs. A chain never
+changes model family: an image request retries an image model, a video request a
+video model, and only chat groups end on the chat resort. The 128k context floor
+is a chat rule; a media group is judged by its registered mode instead, so it
+stops receiving chat models as its last resort. It is a separate
 run from tier planning because the two write different things (router settings
 vs. router tiers), and keeping them apart means one failing never half-applies
 the other.
