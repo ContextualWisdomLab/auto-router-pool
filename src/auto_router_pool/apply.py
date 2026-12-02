@@ -1,6 +1,7 @@
 """Diff, validate, patch, verify and roll back router configuration."""
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import json
 from datetime import datetime, timezone
@@ -482,6 +483,91 @@ def _router_tiers(row: dict) -> dict:
     return tiers if isinstance(tiers, dict) else {}
 
 
+ROUTING_WORKERS = 4
+
+
+def _route_one(client, row: dict, names_of: dict, routes) -> dict:
+    """Send the routing probe to one router and classify where it landed."""
+    name = row.get("model_name")
+    tiers = _router_tiers(row)
+    config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+    membership = {}
+    for tier, entries in tiers.items():
+        for entry in entries or []:
+            membership.setdefault(entry, tier)
+    default = config.get("default_model")
+    sender = getattr(client, "post_with_headers", None)
+    answer, headers = {}, {}
+    for _ in range(2):
+        request = (
+            sender("/v1/chat/completions", {"model": name, **ROUTING_PROBE})
+            if sender else client.post("/v1/chat/completions", {"model": name, **ROUTING_PROBE})
+        )
+        answer, headers = request if isinstance(request, tuple) else (request, {})
+        if answer.get("error_status") != "unreachable":
+            break
+    status = answer.get("error_status")
+    if status is not None:
+        # A 429/5xx probe says the gateway is busy or this one call failed, not
+        # that the router cannot dispatch. Real traffic can still prove it did.
+        evidence = next(
+            (
+                row for row in (routes or [])
+                if row.get("model_group") == name
+                and str(row.get("status") or "").lower() in ("success", "successful")
+                and any(
+                    candidate in membership
+                    for candidate in names_of.get(row.get("model_id"), [])
+                )
+            ),
+            None,
+        )
+        if evidence:
+            candidates = names_of.get(evidence.get("model_id"), [])
+            served = next(
+                (candidate for candidate in candidates if candidate in membership),
+                candidates[0],
+            )
+            return {
+                "router": name, "ok": True, "reason": "spend_logs",
+                "served": served, "tier": membership[served],
+                "observed_at": evidence.get("startTime"),
+                "probe": f"unavailable_{status}",
+            }
+        return {"router": name, "ok": False, "reason": f"unavailable_{status}"}
+    # LiteLLM sometimes echoes the router name in ``model``; the deployment id
+    # header is the authoritative record of which group answered.
+    candidates = names_of.get(headers.get("x-litellm-model-id"), [])
+    served = (
+        next((candidate for candidate in candidates if candidate in membership), None)
+        or (candidates[0] if candidates else None)
+        or answer.get("model")
+    )
+    entry = {
+        "router": name,
+        "served": served,
+        "upstream": headers.get("x-litellm-model-name"),
+        "cause": headers.get("x-litellm-complexity-router-cause"),
+        "effort": headers.get("x-litellm-complexity-router-reasoning-effort"),
+        "retries": headers.get("x-litellm-attempted-retries"),
+        "fallbacks": headers.get("x-litellm-attempted-fallbacks"),
+        "finish": (answer.get("choices") or [{}])[0].get("finish_reason"),
+        "tiers": len(tiers),
+        "members": len(membership),
+    }
+    if served in membership:
+        entry.update(ok=True, reason="tier", tier=membership[served])
+    elif default and served == default:
+        entry.update(ok=True, reason="default_model")
+    elif served == name:
+        # The answer names the router instead of a member: routing works, but
+        # the winning tier cannot be proven from this response.
+        entry.update(ok=False, reason="router_name_echoed")
+    else:
+        entry.update(ok=False, reason="served_outside_tiers")
+    return entry
+
+
 def routing_check(client, router_names=(), routes=None) -> dict:
     """Send one request to each configured router and see where it lands.
 
@@ -517,96 +603,22 @@ def routing_check(client, router_names=(), routes=None) -> dict:
             known = names_of.setdefault(identifier, [])
             if name not in known:
                 known.append(name)
-    results = []
-    for row in rows:
-        name = row.get("model_name")
-        if name not in watched:
-            continue
-        tiers = _router_tiers(row)
-        if not tiers:
-            continue
-        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
-        membership = {}
-        for tier, entries in tiers.items():
-            for entry in entries or []:
-                membership.setdefault(entry, tier)
-        default = config.get("default_model")
-        sender = getattr(client, "post_with_headers", None)
-        answer, headers = {}, {}
-        for attempt in range(2):
-            request = (
-                sender("/v1/chat/completions", {"model": name, **ROUTING_PROBE})
-                if sender else client.post("/v1/chat/completions", {"model": name, **ROUTING_PROBE})
-            )
-            answer, headers = request if isinstance(request, tuple) else (request, {})
-            if answer.get("error_status") != "unreachable":
-                break
-        status = answer.get("error_status")
-        if status is not None:
-            # A 429/5xx probe says the gateway is busy or this one call failed,
-            # not that the router cannot dispatch. Real traffic can still prove
-            # it did.
-            evidence = next(
-                (
-                    row for row in (routes or [])
-                    if row.get("model_group") == name
-                    and str(row.get("status") or "").lower() in ("success", "successful")
-                    and any(
-                        candidate in membership
-                        for candidate in names_of.get(row.get("model_id"), [])
-                    )
-                ),
-                None,
-            )
-            if evidence:
-                candidates = names_of.get(evidence.get("model_id"), [])
-                served = next(
-                    (candidate for candidate in candidates if candidate in membership),
-                    candidates[0],
-                )
-                results.append({
-                    "router": name, "ok": True, "reason": "spend_logs",
-                    "served": served, "tier": membership[served],
-                    "observed_at": evidence.get("startTime"),
-                    "probe": f"unavailable_{status}",
-                })
-            else:
-                results.append({
-                    "router": name, "ok": False,
-                    "reason": f"unavailable_{status}",
-                })
-            continue
-        # LiteLLM sometimes echoes the router name in ``model``; the deployment
-        # id header is the authoritative record of which group answered.
-        candidates = names_of.get(headers.get("x-litellm-model-id"), [])
-        served = (
-            next((candidate for candidate in candidates if candidate in membership), None)
-            or (candidates[0] if candidates else None)
-            or answer.get("model")
-        )
-        entry = {
-            "router": name,
-            "served": served,
-            "upstream": headers.get("x-litellm-model-name"),
-            "cause": headers.get("x-litellm-complexity-router-cause"),
-            "effort": headers.get("x-litellm-complexity-router-reasoning-effort"),
-            "retries": headers.get("x-litellm-attempted-retries"),
-            "fallbacks": headers.get("x-litellm-attempted-fallbacks"),
-            "finish": (answer.get("choices") or [{}])[0].get("finish_reason"),
-            "tiers": len(tiers),
-            "members": len(membership),
-        }
-        if served in membership:
-            entry.update(ok=True, reason="tier", tier=membership[served])
-        elif default and served == default:
-            entry.update(ok=True, reason="default_model")
-        elif served == name:
-            # The answer names the router instead of a member: routing itself
-            # works, but the winning tier cannot be proven from this response.
-            entry.update(ok=False, reason="router_name_echoed")
-        else:
-            entry.update(ok=False, reason="served_outside_tiers")
-        results.append(entry)
+    watched_rows = [
+        row for row in rows
+        if row.get("model_name") in watched and _router_tiers(row)
+    ]
+    # One router per thread: each probe is a full request that may sit on its
+    # own timeout, and four routers in sequence made a busy gateway's
+    # verification the slowest phase of the run.
+    if len(watched_rows) > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(ROUTING_WORKERS, len(watched_rows))
+        ) as pool:
+            results = list(pool.map(
+                lambda row: _route_one(client, row, names_of, routes), watched_rows
+            ))
+    else:
+        results = [_route_one(client, row, names_of, routes) for row in watched_rows]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),
         "routers": results,

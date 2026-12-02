@@ -244,6 +244,14 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
     result["source"] = "spend_logs"
     result["entries"] = len(entries)
     result["models_queried"] = len(chosen)
+    # The same rows answer "how often did this group fail", which the role
+    # solver needs. Summarising them here keeps the caller from asking the
+    # spend-log route a second time for a page it already has.
+    from .assign import reliability
+    from .limits import observed_limits
+
+    result["groups"] = reliability(entries)
+    result["limits"] = observed_limits(entries)
     if error:
         result["error"] = error
     return result

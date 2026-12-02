@@ -24,11 +24,11 @@ from . import jsonstore
 from . import retirements
 from .assign import (
     RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, equated, place,
-    reliability, resolution, roles, schedule, set_reasoning_multipliers,
+    resolution, roles, schedule, set_reasoning_multipliers,
 )
 from . import tuning
 from .calibrate import calibrate as calibrate_effort
-from .calibrate import fetch_logs
+from .limits import apply_limits
 from .apply import apply as apply_changes
 from .apply import (
     backup,
@@ -1017,14 +1017,18 @@ def run(args) -> int:
     clock.mark("aa")
     effort_calibration = calibrate_effort(litellm, models=upstream)
     set_reasoning_multipliers(effort_calibration["multipliers"])
+    # Kept aside for the write below, not repeated in the report twice.
+    measured_limits = effort_calibration.pop("limits", {}) or {}
     clock.mark("effort")
 
     # Roles are solved, not capped: the cheapest model that reaches each role's
     # measured floor wins, so no price is written into the policy. Price alone
     # would route to a model that fails every fifth call, so the same solver
-    # reads this gateway's own call log and holds a reliability floor from it.
-    log_entries, log_error = fetch_logs(litellm, days=1, max_pages=3)
-    rates = reliability(log_entries)
+    # holds a reliability floor. The effort calibration already read this
+    # gateway's spend log for the same roster, so its rows answer the failure
+    # question too: asking the route again cost a second pass over the log.
+    rates = effort_calibration.get("groups") or {}
+    log_error = effort_calibration.get("error")
     assigned = roles(candidates, previous=previous_pool, rates=rates)
     pool = {
         role: (value[0] if value else None) for role, value in assigned.items()
@@ -1352,6 +1356,11 @@ def run(args) -> int:
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
             apply_changes(litellm, changes)
+            # A deployment the registry leaves unrated cannot be load-balanced: the
+            # router has no ceiling to divide traffic by. The spend log already
+            # proved what this deployment sustained, so that floor is written for
+            # the groups that still state nothing.
+            output["limits"] = apply_limits(litellm, rows, measured_limits, apply=True)
             clock.mark("apply")
             if any("config" in change for change in changes):
                 # Accepted config is not the same as working routing: send one

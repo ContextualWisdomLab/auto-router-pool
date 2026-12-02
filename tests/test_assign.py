@@ -256,6 +256,15 @@ class RolesTest(unittest.TestCase):
     def test_empty_roster_assigns_nothing(self):
         self.assertEqual(set(assign.roles({}).values()), {None})
 
+    def test_the_budget_role_does_not_reuse_an_assigned_model(self):
+        # A free model wins both the cheapest role and the best value per run;
+        # reporting it twice would hide a slot the pool actually has.
+        free = {"max": {"index": 57.0, "in": 0, "out": 0}}
+        mid = {"max": {"index": 50.0, "in": 1, "out": 2}}
+        chosen = assign.roles({"free": free, "mid": mid})
+        self.assertEqual(chosen["premium"][0], "free")
+        self.assertEqual(chosen["budget"][0], "mid")
+
     def test_a_failing_model_loses_the_role_it_would_have_won_on_price(self):
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
         dear = {"max": {"index": 57.0, "in": 3, "out": 6}}
