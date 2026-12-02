@@ -506,7 +506,7 @@ deployments; `--tune` turns those into the smallest change that covers the
 measured behaviour:
 
 - `num_retries` and `allowed_fails` are the smallest numbers that leave a
-  `(1 - p) ** (retries + 1)` chance of surviving a failed call above 99%.
+  `1 - p ** (retries + 1)` chance of surviving a failed call above 99%.
 - `timeout` is the p99 of successful runs with a floor, and `cooldown_time`
   follows the same percentile, so a slow model is not cooled down for a
   timeout it never hit. A timeout that is already higher is never shortened:
