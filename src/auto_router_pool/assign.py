@@ -369,6 +369,12 @@ def roles(ladders: dict, previous: dict | None = None,
     keep("runner_up", solve("runner_up", [premium, primary]) or solve("runner_up", [primary]))
 
     budget_options = _options(rungs, ROLE_EFFORT["budget"])
+    # The budget role is a fifth slot, not an alias of one already filled: a
+    # free model would otherwise win both premium and budget, and the "two
+    # models" the pool reports would be one deployment wearing two hats.
+    used = {value[0] for value in chosen.values() if value}
+    distinct = [item for item in budget_options if item[0] not in used]
+    budget_options = distinct or budget_options
     stable_budget = [item for item in budget_options if item[0] not in excluded]
     cheap = [
         (item[1]["index"] / cost(item[1], ROLE_PROFILE["budget"]), item)

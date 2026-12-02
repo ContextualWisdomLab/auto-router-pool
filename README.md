@@ -595,6 +595,22 @@ leave a router with nothing to route to. Among admissible models the solver
 still minimises cost, but a proven-stabler option within 5% of the cheapest one
 wins, because that slack is smaller than the cost of one retried call.
 
+## Unknown limits are measured, not left blank
+
+`model_info.tpm` / `model_info.rpm` are what LiteLLM load-balances on. A
+deployment without them is not "unlimited": the router cannot tell a provider
+that answers twenty requests a minute from one that answers two thousand, so the
+faster one takes the traffic until it rate-limits.
+
+The spend log already proves what each deployment sustained. `limits.observed_limits`
+buckets the last day of **successful** calls by minute per model group and keeps
+the busiest minute: N requests that succeeded in one minute is a minute the
+provider allowed at least N. Groups with fewer than three minutes of traffic are
+skipped, failures are not counted (a 429 is the provider saying no), and a group
+that already states its limits keeps them — the registry's number is the ceiling
+the router needs, the measurement is a proven floor. Applied runs write the result
+per deployment and report it under `limits`; a preview lists `would_write`.
+
 ## Role stability
 
 Role assignment is re-solved from the benchmark on every run, so a refresh that
@@ -655,6 +671,10 @@ written to `~/.claude/plugins/data/litellm-lens-berriai-lens/last_error.txt`,
 and the plugin retries from its last accepted position.
 
 ## Cadence
+
+The four router verifications run in parallel (four threads): each is a full
+request that can sit on its own timeout, and probing them in sequence made a
+busy gateway's verification the slowest phase of a run.
 
 `--watch` compares a fingerprint of the catalogue and blocked flags and exits
 when nothing changed. A context floor that drifted from its own tiers also
