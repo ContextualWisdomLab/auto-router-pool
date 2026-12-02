@@ -97,6 +97,45 @@ def group_state(rows: list[dict], name: str, minimum: int = MIN_INPUT_TOKENS):
     return True, "registered"
 
 
+CHAT_MODES = frozenset({"chat", "completion", "responses"})
+
+
+def chat_capable(rows: list[dict], name: str, catalog: dict | None = None) -> bool:
+    """Whether a chat completion can be sent to this group at all.
+
+    ``group_state`` answers "may the router use it this run"; this answers the
+    earlier question "is it a chat model". An embedding, decision, search,
+    image or video deployment has no chat turn to answer, so probing it with one
+    produces a 400 on every run (and can make a local server try to load a model
+    that cannot fit). The registry ``mode`` is the primary claim, the price map
+    is the reference when the registration is vague, and a decision-only
+    endpoint list keeps a mislabelled chat row out of the ladder.
+    """
+    group = [row for row in rows if row["model_name"] == name]
+    if not group:
+        return False
+    for row in group:
+        info = row.get("model_info") or {}
+        mode = str(info.get("mode") or "chat").lower()
+        if mode not in CHAT_MODES:
+            continue
+        if is_batch(row) or is_decision(row):
+            continue
+        # A generator or transcriber is told apart by its modality even when its
+        # mode still says chat.
+        if _specialized_kind(row, catalog):
+            continue
+        entry = catalog_entry(
+            str((row.get("litellm_params") or {}).get("model") or ""), catalog
+        )
+        if isinstance(entry, dict):
+            upstream = str(entry.get("mode") or "").lower()
+            if upstream and upstream not in CHAT_MODES:
+                continue
+        return True
+    return False
+
+
 def flaky_deployments(samples: dict[str, list[str]]) -> list[str]:
     """Deployments that both answered and rate-limited in the sample window.
 

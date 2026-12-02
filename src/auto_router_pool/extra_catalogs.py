@@ -984,8 +984,15 @@ def probe(item):
     if not mid:
         return "invalid"
     kind = str(item.get("type") or "").strip().lower()
-    embed = kind in ("embedding", "embeddings") or (
+    arch = str(item.get("arch") or "").strip().lower()
+    # An embedding model can be listed as ``vlm`` (embeddinggemma is), so the
+    # architecture and the id decide when the advertised type does not.
+    embed = kind in ("embedding", "embeddings") or "embed" in arch or (
         not kind and "embed" in mid.lower())
+    if kind in ("decision", "decisions"):
+        # A decision model answers a schema, not a chat turn; a chat probe would
+        # only record "invalid model identifier" as if the route were dead.
+        return "unknown"
     path = "/embeddings" if embed else "/chat/completions"
     body = {"model": mid, "input": "ping"} if embed else {
         "model": mid, "max_tokens": 1,
@@ -1053,6 +1060,31 @@ def lmstudio_public_name(upstream_id: str, colliding_tails: set[str]) -> str:
     if tail in colliding_tails:
         return catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
     return tail
+
+
+def lmstudio_mode(model: dict) -> str | None:
+    """The serving mode LM Studio advertises, when it can be trusted.
+
+    ``type`` is the direct claim, but an embedding model is routinely listed as
+    ``vlm`` (``embeddinggemma`` reports ``type: vlm`` with
+    ``arch: embedding_gemma2``), and registering that as chat hands the router a
+    model whose every chat probe is a 400. The architecture, then the id, are
+    consulted before the generic ``llm``/``vlm`` label is believed. A model
+    whose kind cannot be determined is left alone rather than registered as
+    chat.
+    """
+    raw = str(model.get("type") or "").strip().lower()
+    arch = str(model.get("arch") or "").strip().lower()
+    identifier = str(model.get("id") or "").strip().lower()
+    if raw in ("embedding", "embeddings"):
+        return "embedding"
+    if "embed" in arch or (not raw and "embed" in identifier):
+        return "embedding"
+    if raw in ("decision", "decisions"):
+        return "decisions"
+    if raw in ("llm", "vlm"):
+        return "chat"
+    return None
 
 
 def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
@@ -1152,14 +1184,14 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         previous = owned[0] if owned else None
 
         raw_type = str(model.get("type") or "").strip().lower()
-        if raw_type in ("embedding", "embeddings"):
-            mode = "embedding"
-        elif raw_type in ("llm", "vlm"):
-            mode = "chat"
-        elif not raw_type and "embed" in upstream_id.lower():
-            mode = "embedding"
-        else:
+        mode = lmstudio_mode(model)
+        if mode is None:
             # The OpenAI-compatible listing can omit type. Leave unknown routes alone.
+            continue
+        if mode == "decisions":
+            # A decision engine answers a schema, not a conversation, and its
+            # wire shape is not verified; registering it would add a classifier
+            # candidate that cannot answer.
             continue
         is_embedding = mode == "embedding"
 
@@ -1231,7 +1263,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             info["max_output_tokens"] = 8192
             info["max_tokens"] = 8192
 
-        if raw_type == "vlm":
+        if raw_type == "vlm" and mode == "chat":
             info["supports_vision"] = True
         caps = model.get("capabilities")
         if isinstance(caps, list) and "tool_use" in caps:

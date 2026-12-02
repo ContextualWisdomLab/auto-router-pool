@@ -166,6 +166,18 @@ class SweepTest(unittest.TestCase):
         self.assertTrue(rows[1]["model_info"]["blocked"])
         self.assertTrue(rows[1]["model_info"][quarantine.MARKER])
 
+    def test_a_group_registered_in_the_wrong_mode_is_not_narrowed(self):
+        # The provider rejected the chat shape, so no deployment is proven dead;
+        # narrowing would take a live model out of routing for a catalogue bug.
+        rows = [row("g", "a"), row("g", "b")]
+        actions = quarantine.sweep(
+            FakeClient(), rows, ["g"], lambda name: (False, "not_chat"), apply=True
+        )
+        self.assertEqual(
+            actions, [{"model": "g", "action": "skipped", "reason": "not_chat"}]
+        )
+        self.assertFalse(any(item["model_info"]["blocked"] for item in rows))
+
     def test_the_last_live_deployment_is_left_alone(self):
         rows = [row("g", "a")]
         actions = quarantine.sweep(FakeClient(), rows, ["g"], lambda name: (False, "unavailable_500"))
@@ -630,3 +642,72 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         )
         self.assertEqual(reset_calls, [])
         self.assertEqual(actions, [])
+
+
+class RecentTrafficTest(unittest.TestCase):
+    class SpendClient:
+        def __init__(self, *pages):
+            self.pages = list(pages)
+            self.paths = []
+
+        def get(self, path):
+            self.paths.append(path)
+            return self.pages.pop(0) if self.pages else {"data": []}
+
+    def test_only_groups_inside_the_window_count(self):
+        from datetime import datetime, timezone
+
+        client = self.SpendClient({"data": [
+            {"model_group": "busy", "startTime": "2026-12-01T11:58:00+00:00"},
+            {"model_group": "busy", "startTime": "2026-12-01T11:57:00+00:00"},
+            {"model_group": "idle", "startTime": "2026-12-01T11:40:00+00:00"},
+            {"model_group": "", "startTime": "2026-12-01T11:59:00+00:00"},
+        ]})
+        traffic = quarantine.recent_traffic(
+            client, now=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual(traffic, [{
+            "model_group": "busy", "requests": 2,
+            "last": "2026-12-01T11:58:00+00:00",
+        }])
+        self.assertIn("end_date=2026-12-02", client.paths[0])
+        self.assertIn("start_date=2026-11-30", client.paths[0])
+
+    def test_an_unreadable_log_is_unknown_not_empty(self):
+        class Broken:
+            def get(self, path):
+                return {"error_status": 503}
+
+        self.assertIsNone(quarantine.recent_traffic(Broken()))
+        self.assertIsNone(quarantine.in_use_models(None))
+        self.assertEqual(quarantine.in_use_models([]), set())
+
+    def test_a_group_serving_traffic_is_not_narrowed_by_a_failed_probe(self):
+        rows = [row("g", "a"), row("g", "b")]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda name: (False, "unavailable_429"),
+            apply=True, in_use={"g"},
+        )
+        self.assertEqual(
+            actions, [{"model": "g", "action": "skipped", "reason": "in_use"}]
+        )
+        self.assertEqual(client.calls, [])
+        self.assertFalse(any(item["model_info"]["blocked"] for item in rows))
+
+    def test_an_unreadable_traffic_log_never_empties_a_group(self):
+        rows = [row("g", "a"), row("g", "b")]
+        actions = quarantine.sweep(
+            FakeClient(), rows, ["g"], lambda name: (False, "unavailable_500"),
+            apply=True, in_use=None,
+        )
+        self.assertEqual(actions[0]["reason"], "in_use_unknown")
+        self.assertFalse(any(item["model_info"]["blocked"] for item in rows))
+
+    def test_recovery_still_runs_while_a_group_is_in_use(self):
+        rows = [row("g", "a", blocked=True, marked=True), row("g", "b")]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda name: (True, "ok"), apply=True, in_use={"g"},
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")

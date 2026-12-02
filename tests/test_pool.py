@@ -99,6 +99,59 @@ class GroupStateTest(unittest.TestCase):
         self.assertEqual(pool.group_state([], "m"), (False, "unregistered"))
 
 
+class ChatCapableTest(unittest.TestCase):
+    def row(self, mode, name="m", model=None):
+        return {
+            "model_name": name,
+            "litellm_params": {"model": model or name},
+            "model_info": {"mode": mode, "blocked": False},
+        }
+
+    def test_a_chat_model_is_probed(self):
+        self.assertTrue(pool.chat_capable([self.row("chat")], "m"))
+
+    def test_a_completion_model_is_also_chat(self):
+        self.assertTrue(pool.chat_capable([self.row("completion")], "m"))
+
+    def test_an_embedding_model_is_not_chat(self):
+        # Every chat probe of an embedding model is a 400 on the server, and a
+        # local server may try to load it for the attempt.
+        self.assertFalse(pool.chat_capable([self.row("embedding")], "m"))
+
+    def test_a_decision_model_is_not_chat(self):
+        self.assertFalse(pool.chat_capable([self.row("decisions")], "m"))
+
+    def test_a_search_model_is_not_chat(self):
+        self.assertFalse(pool.chat_capable([self.row("search")], "m"))
+
+    def test_a_generator_is_not_chat(self):
+        self.assertFalse(pool.chat_capable([self.row("image_generation")], "m"))
+        self.assertFalse(pool.chat_capable([self.row("video_generation")], "m"))
+
+    def test_a_batch_group_is_not_chat(self):
+        self.assertFalse(pool.chat_capable([self.row("chat", name="m-batch")], "m-batch"))
+
+    def test_the_price_map_corrects_a_chat_label(self):
+        # a local embedding model can be registered as chat; the reference says
+        # what it actually is.
+        rows = [self.row("chat", name="gemma-embed", model="lm_studio/gemma-embed")]
+        self.assertFalse(pool.chat_capable(
+            rows, "gemma-embed", {"gemma-embed": {"mode": "embedding"}}
+        ))
+
+    def test_a_generator_labelled_chat_is_not_chat(self):
+        row = self.row("chat", name="gpt-image-2", model="openai/gpt-image-2")
+        row["model_info"]["output_modalities"] = ["image"]
+        self.assertFalse(pool.chat_capable([row], "gpt-image-2"))
+
+    def test_one_chat_deployment_makes_the_group_probeable(self):
+        rows = [self.row("embedding"), self.row("chat")]
+        self.assertTrue(pool.chat_capable(rows, "m"))
+
+    def test_an_unregistered_group_is_not_chat(self):
+        self.assertFalse(pool.chat_capable([], "m"))
+
+
 class ContextFloorTest(unittest.TestCase):
     def rows(self, *windows):
         return [

@@ -15,6 +15,11 @@ import urllib.request
 # stall the 15-minute refresh. Long enough for a slow reasoning first token.
 PROBE_TIMEOUT = 30
 
+# A probe must reach the deployment. LiteLLM answers a repeated "ping" from its
+# own response cache without calling upstream, which looks like a healthy model
+# and hides a dead one, so every probe opts out of caching explicitly.
+NO_CACHE = {"no-cache": True, "no-store": True}
+
 
 class Client:
     def __init__(self, base: str, key: str, timeout: float = 120):
@@ -23,6 +28,17 @@ class Client:
         self.timeout = timeout
 
     def request(self, path: str, body=None, method=None, timeout: float | None = None):
+        return self.request_with_headers(path, body, method, timeout)[0]
+
+    def request_with_headers(
+        self, path: str, body=None, method=None, timeout: float | None = None
+    ):
+        """``(payload, response headers)``; headers are lower-cased.
+
+        LiteLLM reports the deployment, tier cause and retry count of a routed
+        request only in response headers, so a caller that has to prove where a
+        request landed needs them alongside the body.
+        """
         data = json.dumps(body).encode() if body is not None else None
         headers = {
             "Authorization": "Bearer " + self.key,
@@ -33,22 +49,28 @@ class Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as response:
-                return json.loads(response.read())
+                payload = json.loads(response.read())
+                seen = {name.lower(): value for name, value in response.headers.items()}
+                return payload, seen
         except urllib.error.HTTPError as error:
             try:
                 body = json.loads(error.read())
             except Exception:
                 body = None
-            return {"error_status": error.code, "error_body": body}
+            seen = {name.lower(): value for name, value in (error.headers or {}).items()}
+            return {"error_status": error.code, "error_body": body}, seen
         except (urllib.error.URLError, TimeoutError, OSError):
             # A hung deployment must be a data point, not a crashed run.
-            return {"error_status": "unreachable"}
+            return {"error_status": "unreachable"}, {}
 
     def get(self, path: str, timeout: float | None = None):
         return self.request(path, timeout=timeout)
 
     def post(self, path: str, body, timeout: float | None = None):
         return self.request(path, body, "POST", timeout)
+
+    def post_with_headers(self, path: str, body, timeout: float | None = None):
+        return self.request_with_headers(path, body, "POST", timeout)
 
     def patch(self, path: str, body):
         return self.request(path, body, "PATCH")
@@ -73,6 +95,49 @@ def budget_exceeded(error) -> bool:
     return any(word in text for word in BUDGET_WORDS) or (
         "budget" in text and "exceed" in text
     )
+
+
+# A local inference server cannot answer a chat request for a model that has no
+# chat turn, and says so in the body instead of a status worth reading on its own:
+# LM Studio and oMLX answer ``Model 'x' is not an LLM / chat model`` with 400.
+# That is proof the group is registered in the wrong mode, not proof its
+# deployment is dead, so the two verdicts must not collapse into one.
+NOT_CHAT_PHRASES = (
+    "not an llm",
+    "not an chat model",
+    "not a chat model",
+    "does not support chat",
+    "does not serve chat",
+    "not serve chat",
+    "not a text generation model",
+    "not a completion model",
+)
+
+
+def error_message(body) -> str:
+    """The human-readable message of an error body, lower-cased."""
+    if not isinstance(body, dict):
+        return str(body or "").lower()
+    error = body.get("error")
+    message = error.get("message") if isinstance(error, dict) else error
+    if not message:
+        message = body.get("message") or body.get("detail")
+    return str(message or "").lower()
+
+
+def not_a_chat_model(result: dict) -> bool:
+    """Whether an upstream answer proves the group is not a chat model at all.
+
+    A registration written by another party can claim ``chat`` for an embedding,
+    decision or transcription model, and the registry then looks correct to every
+    check that only reads the catalogue. The provider's rejection is the first
+    place that claim is tested, so it is read here rather than counted as a
+    failed candidate that a quarantine sweep would narrow.
+    """
+    if result.get("error_status") not in (400, 404, 422):
+        return False
+    text = error_message(result.get("error_body"))
+    return any(phrase in text for phrase in NOT_CHAT_PHRASES)
 
 
 def deployment_health_detail(
@@ -297,11 +362,14 @@ def probe_with_usage(client: Client, model: str):
             "model": model,
             "max_tokens": 1,
             "messages": [{"role": "user", "content": "ping"}],
+            "cache": dict(NO_CACHE),
         },
         timeout=PROBE_TIMEOUT,
     )
     status = result.get("error_status")
     if status is not None:
+        if not_a_chat_model(result):
+            return False, "not_chat", None
         return False, f"unavailable_{status}", None
     served = result.get("model")
     if served and served != model:

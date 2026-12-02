@@ -18,11 +18,22 @@ the same model at `max`.
    neither flag the whole catalogue is considered. Candidates come from
    LiteLLM's own `/model/info` by default, so no extra service is required; a
    separate catalogue proxy (CLIProxyAPI) is used only when `CPAPI_API_KEY` is
-   set, which keeps `/v1/models` authoritative for setups that prefer it.
+   set, which keeps `/v1/models` authoritative for setups that prefer it. A name
+   in `router_settings.model_group_alias` is a redirect LiteLLM serves from its
+   target, so it is never a candidate: probing it would score the target twice,
+   and a retired name kept as an alias must not find its way back into a tier.
+   The same names are skipped by the availability probe and by the quarantine
+   sweep, which would otherwise judge one deployment under two names.
    With `--sync-catalog` the upstream Experiential Labs catalogue is read first
    and every active text model the account can call is registered if it is
    missing. A model routed by any provider is eligible, not only ones served by
-   `experiential_cloud`, so a new model appears without a separate cron. A model
+   `experiential_cloud`, so a new model appears without a separate cron. An
+   `image` or `video` output modality is registered with `mode:
+   image_generation`/`video_generation` and its declared modalities, because a
+   generator registered as `chat` would be offered to text tiers. A media group
+   that already exists is left alone rather than given a second route: media
+   deployments are outside the availability probe, so a duplicate could take
+   traffic and never be caught as dead. A model
    the catalogue describes as a decision model (`/v1/systemone`) is registered on
    the native SystemOne transport instead of the OpenAI chat one, which would
    send `/v1/decisions` and be refused. A **batch** entry (`-batch` name,
@@ -46,7 +57,20 @@ the same model at `max`.
    by a fallback means the model cannot serve this run, so it is not a candidate.
    Nothing is written to the catalogue, so the next run re-admits the model as
    soon as it answers. A model below the 128k floor is never a candidate or a
-   `--micro` entry.
+   `--micro` entry. A group that cannot answer a chat turn at all — embedding,
+   decision, search, image, video — is not probed: its mode, its output
+   modality, or the price map already says so, and a chat probe would only
+   record a `400` every run (a local inference server would also try to load a
+   model that is not a chat model). Those groups are reported as `not_chat`.
+   A registration written by another party can claim `chat` for such a model,
+   and no catalogue field contradicts it, so the provider's own rejection is
+   read too: a `400` saying the model is not an LLM or does not serve chat is a
+   `not_chat` verdict, not a failed candidate, and no deployment is narrowed for
+   it. `--watch` judges only the tier members a chat probe can decide, because a
+   media tier is answered by its own modality.
+   The LM Studio sync applies the same rule to what it registers: an embedding
+   model is recognised by `arch` even when the listing calls it a `vlm`, and a
+   decision engine is not registered as chat.
 3. **Fetch scores** from the Artificial Analysis model page, cached per slug.
 4. **Solve roles** as a linear program over the measured ladders
    (`assign.roles`): minimise the modelled price of the four roles subject to
@@ -139,6 +163,7 @@ a host schedules one entry point instead of a directory of scripts:
 | `--health-report` | write a bounded per-deployment health report |
 | `--retirements` | report dated model retirements and remove expired auto-registered deployments |
 | `--tune` | propose (or `--apply`) retry, cooldown and routing settings from the spend log |
+| `--verify` | check routing, tier integrity and retry settings against the live gateway, writing nothing |
 
 Each mode honours `--apply`; without it they preview. A missing credential, an
 unreachable catalogue or a failed discovery is reported in the JSON summary and
@@ -447,7 +472,9 @@ measured behaviour:
   `(1 - p) ** (retries + 1)` chance of surviving a failed call above 99%.
 - `timeout` is the p99 of successful runs with a floor, and `cooldown_time`
   follows the same percentile, so a slow model is not cooled down for a
-  timeout it never hit.
+  timeout it never hit. A timeout that is already higher is never shortened:
+  p99 only sees calls that finished, so a long stream still in flight is not
+  evidence that the current ceiling is too high.
 - `routing_strategy` moves to `latency-based-routing` only when the p95 spread
   between deployments makes latency the thing worth balancing; otherwise the
   current strategy stays.
@@ -457,16 +484,49 @@ measured behaviour:
 Deployments the registry has blocked and deployments that never succeeded in
 the window (a revoked or over-budget key) are counted under
 `excluded_blocked`/`excluded_dead` instead of as flakiness: retries cannot fix
-them. The spend log does not carry a status code, so a per-request 422 from a
-key that still answers some calls is indistinguishable from a transient
-failure; review the preview before applying while a key is over budget.
+them. Failures are also split by `metadata.error_information.error_code`:
+`num_retries` is fitted to the **retryable** rate only (429, timeouts, 5xx),
+while 400/401/402/403/404/413/422 and context-length errors are reported as
+`permanent_failures` and buy no retries. Latency percentiles ignore cache hits
+and rows with no recorded duration (`0` is missing data, not a zero-millisecond
+call), so a cached afternoon cannot talk the timeout floor down to seconds.
 
 Fewer than 30 rows, or fewer than 20 per deployment, changes nothing and the
 report says `insufficient_samples`. The run only touches keys whose proposed
 value differs from the current one, reads the settings back after writing, and
 reports `update_failed` instead of raising. It never edits the model list,
-fallbacks, or budgets; a preview (`--tune` without `--apply`) prints the same
-proposal and is the safe way to review a change first.
+fallbacks, or budgets. With that evidence split and the read-back check, a cron
+entry can carry `--apply`; a preview (`--tune` without `--apply`) still prints
+the same proposal when a change is worth reviewing first.
+
+## Cost order inside a tier
+
+A tier is a fallback list, so its order is a price decision: LiteLLM tries the
+entries in order and bills the first one that answers. Entries were already
+score-equal (the LP places them inside the measured band), so the run now orders
+every text tier **free groups first, then by measured run cost**, keeping each
+model's chosen effort. Membership and quality floors are unchanged; an expensive
+model is only reached when the cheaper score-equal sibling actually fails, not
+because a template listed a role first. Media tiers keep their generator order,
+and the hardest-reasoning tier keeps its LP placement (premium first) so a cheap
+model that measured one high rung cannot replace the top model on deep work.
+This is also why a free group leads its tier: the probe's usage object decides
+`free`, not a name. The AA cache covers only part of the catalogue, so a model
+with no measured ladder is ordered by its pinned token price in the LiteLLM
+price map instead of being left unrankable.
+
+## Tier handoffs as real fallbacks
+
+A tier list alone is not enough: when every deployment of the **selected** group
+is cooling down, LiteLLM's pre-call check returns `429 No deployments available`
+before it tries the next tier entry. The router then retries the same cooling
+group until the client gives up. So every applied run also writes the missing
+router-level handoff `member -> later members of its own tiers`, in tier order
+(cheapest score-equal first), for every managed router. The pass is additive:
+existing edges are preserved, an edge is never added when it would close a
+cycle, and the result is read back and reported as `tier_fallbacks`. That turns
+a dead premium group into a failover instead of an outage, and the failover
+lands on the next-cheapest model rather than a more expensive one.
 
 ## Role stability
 
@@ -500,6 +560,33 @@ with `Illegal instruction`; the script detects that and pins the last ClickHouse
 line that runs on SSE4.2-only hosts. Lens data lives in its own volumes and the
 admin token stays in `~/.config/lens/.env`.
 
+### Agent traces
+
+Traces are uploaded by the agent, not by the gateway: this build answers `410`
+on `/v1/traces` and tells the caller to send to the Lens endpoint, so an agent
+uses the Lens address and a dedicated tracing key. Issue one with the admin key
+and keep it out of Git:
+
+```bash
+curl -s -X POST "$LITELLM_BASE/lens/admin/tracing/keys" \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{}'
+```
+
+For Claude Code, whose model calls already go through the gateway, install the
+Lens plugin against the Lens address and that key. The plugin stays silent while
+Claude Code's own export is on, so leave `CLAUDE_CODE_ENABLE_TELEMETRY` and
+`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA` unset rather than recording a turn twice:
+
+```bash
+claude plugin marketplace add BerriAI/litellm-lens-plugins
+claude plugin install litellm-lens@berriai-lens \
+  --config lens_url=http://127.0.0.1:4318 --config lens_key="$LITELLM_TRACING_KEY"
+```
+
+A success is a row in Lens `Traces` (service `claude-code`); a failure is
+written to `~/.claude/plugins/data/litellm-lens-berriai-lens/last_error.txt`,
+and the plugin retries from its last accepted position.
+
 ## Cadence
 
 `--watch` compares a fingerprint of the catalogue and blocked flags and exits
@@ -519,6 +606,33 @@ model cannot answer, the run re-plans against the models that can. That keeps a
 Scores are cached for 7 days (`AA_TTL`) because a released model's index barely
 moves; a newly registered model has no cache entry and is fetched on first sight.
 Use `--refresh-scores` to re-read everything on demand.
+
+Independent probes and per-deployment health checks run in a small bounded pool
+(8 threads) instead of one at a time. Serial probing of a full catalogue took
+longer than the 15-minute slot, so the next tick found the refresh lock held and
+skipped; the pool stays small because the probe is there to observe rate limits,
+not to create them. Every report carries `timings` with the seconds each phase
+spent, which is how an overrunning tick names the phase it lost in.
+
+Every probe sends `cache: {"no-cache": true, "no-store": true}`. LiteLLM would
+otherwise answer a repeated one-token "ping" from its response cache without
+calling the deployment, so a cached 200 would look like a healthy model after
+the upstream had already died.
+
+Probing never takes capacity away from a model that is serving. Before the
+quarantine and triage probes run, the run reads the last five minutes of
+`/spend/logs/v2`: a group with real traffic is skipped by both `sweep` and
+triage, and a failed probe on a busy group does not trigger a re-plan or a
+`not_chat`-style removal. If that log cannot be read, the run treats the pool as
+possibly busy and narrows nothing rather than evicting live capacity.
+
+After a tier change is applied, the run sends one small request to every managed
+router and reads the deployment id from the response headers, so the report
+proves which group and tier actually served it (`routing` in the JSON). A probe
+can be rate-limited while the router is healthy, so recent successful spend rows
+stand in as evidence when the test call is refused. `--verify` runs the same
+checks without writing, and adds the static tier map, the LP plan and the retry
+proposal to one JSON report; it exits 1 when any check fails.
 
 ## Chain hygiene
 
@@ -544,6 +658,7 @@ closed when nothing qualifies.
 | `LITELLM_MASTER_KEY` missing | `{"error": "missing environment"}`, exit 1 |
 | another run holds the lock | `{"skipped": "locked"}`, exit 0 |
 | probe errors (`429`/`5xx`/timeout) or a fallback answers | `unavailable_*` / `fallback_*`, model is not a candidate for that run |
+| probe errors but the group served real traffic in the last 5 minutes | `in_use;unavailable_*`, the model keeps its role and deployments |
 | a selected model is unavailable while the catalogue is unchanged | `--watch` re-plans instead of skipping |
 | server rejects a tier config | `{"result": "rejected"}`, exit 1, nothing written |
 | patch does not persist | all routers restored from the backup |
@@ -573,8 +688,9 @@ Requires Python 3.10+. No third-party runtime dependencies.
 | `AUTO_POOL_HOME` | `~/.local/state/auto-router-pool` | state, cache, backups, lock |
 | `AUTO_POOL_ENV_FILE` | — | file with `KEY=VALUE` secrets |
 
-Flags: `--apply`, `--watch`, `--refresh-scores`, `--smoke`, `--prefix`,
-`--suffixes`, `--micro`, `--catalogue-proxy`, `--home`, `--env-file`.
+Flags: `--apply`, `--watch`, `--refresh-scores`, `--smoke`, `--verify`,
+`--prefix`, `--suffixes`, `--micro`, `--catalogue-proxy`, `--home`,
+`--env-file`.
 `--micro` stays as an override, but no list is required: the light tiers are
 filled from the cheapest candidates the run already proved usable.
 

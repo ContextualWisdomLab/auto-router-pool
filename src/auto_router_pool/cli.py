@@ -9,10 +9,12 @@ come from LiteLLM's own catalogue.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import fcntl
 import json
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,8 +32,11 @@ from .apply import (
     classifier_drift,
     context_drift,
     clear_auto_fallback,
+    ensure_tier_fallbacks,
     plan,
+    routing_check,
     smoke,
+    tier_integrity,
     validate,
 )
 from .client import (
@@ -61,6 +66,7 @@ from .modality_benchmarks import load as load_modality_benchmarks
 from .pool import (
     MIN_INPUT_TOKENS,
     changed_scores,
+    chat_capable,
     fingerprint,
     flaky_deployments,
     group_state,
@@ -83,7 +89,11 @@ from .quarantine import (
     TRIAGE_MARKER,
     budget_sweep,
     cliproxy_recovery_sweep,
+    health_many,
+    in_use_models,
     live_failure_sweep,
+    recent_routes,
+    recent_traffic,
     spend_failure_stats,
 )
 from .quarantine import sweep as quarantine_sweep
@@ -163,30 +173,87 @@ def discover(client: Client, prefix: str = "", suffixes=()) -> list[str]:
     return filtered([item["id"] for item in payload.get("data", [])], prefix, suffixes)
 
 
-def catalogue(rows: list[dict], prefix: str = "", suffixes=()) -> list[str]:
+def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
+              aliases=None) -> list[str]:
     """Candidate ids from LiteLLM's own catalogue, used when no proxy is set.
 
     A row carrying a complexity router config is a router rather than a model,
-    so it is never a candidate however it is named.
+    so it is never a candidate however it is named. A name in
+    ``model_group_alias`` is a redirect, not a deployment: LiteLLM serves it
+    from the target group, so probing it would only measure the target a second
+    time and could put a retired name back into a router tier.
     """
+    redirected = set(aliases or ())
     names = [
         row["model_name"]
         for row in rows
         if "complexity_router_config" not in (row.get("litellm_params") or {})
+        and row["model_name"] not in redirected
     ]
     return filtered(names, prefix, suffixes)
 
 
-def selected_models(rows: list[dict]) -> list[str]:
+def unavailable_chat(litellm, names, in_use=frozenset()):
+    """Chat solvers that failed a probe for a reason a re-plan can fix.
+
+    A model whose provider says it is not a chat model is not down, and no
+    re-plan will make it answer a chat turn, so it must not make the watcher
+    look like it saw a catalogue change on every tick. A model serving real
+    traffic right now is not down either: the probe lost a race, and re-planning
+    away from it would move live traffic for no reason. ``in_use=None`` means
+    the traffic log was unreadable, which is treated the same way.
+    """
+    failed = []
+    for name in names:
+        ok, reason = probe(litellm, name)
+        if ok or reason == "not_chat":
+            continue
+        if in_use is None or name in in_use:
+            continue
+        failed.append(name)
+    return failed
+
+
+def chat_solvers(rows: list[dict], aliases=None, catalog: dict | None = None) -> list[str]:
+    """Selected models a chat probe can actually judge.
+
+    A media tier is answered by its own modality, and an embedding or decision
+    group has no chat turn at all; probing either one can only fail and would
+    make the watcher look like it saw a catalogue change on every tick.
+    """
+    return [
+        name for name in selected_models(rows, aliases)
+        if chat_capable(rows, name, catalog)
+    ]
+
+
+def selected_models(rows: list[dict], aliases=None) -> list[str]:
     """Models the managed routers currently hand requests to."""
+    redirected = set(aliases or ())
     names: set[str] = set()
     for row in rows:
         if row["model_name"] not in ROUTERS:
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         for tier_names in (config.get("tiers") or {}).values():
-            names.update(tier_names)
+            names.update(name for name in tier_names if name not in redirected)
     return sorted(names)
+
+
+def verification(litellm, rows: list[dict]) -> dict:
+    """Live checks a plan cannot make: dispatch, tier integrity and settings."""
+    routing = routing_check(litellm, routes=recent_routes(litellm))
+    tiers = tier_integrity(rows)
+    settings_report = tuning.tune(litellm)
+    ok = bool(
+        routing["ok"] and tiers["ok"] and "error" not in settings_report
+    )
+    return {
+        "ok": ok,
+        "routing": routing,
+        "tier_integrity": tiers,
+        "tuning": settings_report,
+    }
 
 
 def load_json(path: Path) -> dict:
@@ -220,14 +287,40 @@ def required_env(settings: "Settings") -> list[str]:
 # so flakiness is only reported when the same deployment both passes and 429s.
 DEPLOYMENT_SAMPLES = 3
 
+# Independent one-token probes run in this many threads. Serial probing of a
+# full catalogue took longer than the 15-minute cron slot, so the next tick
+# found the lock held and skipped. The pool stays small: the point of the probe
+# is to observe rate limits, not to create them.
+PROBE_WORKERS = 8
 
-def triage_deployments(litellm, rows, name, *, apply=False):
+
+class _Clock:
+    """Wall-clock seconds per phase, so a slow tick names the phase it lost in.
+
+    A refresh that overruns the cron slot makes the next tick skip on the lock,
+    and the ordinary report of what changed says nothing about why.
+    """
+
+    def __init__(self):
+        self._last = time.monotonic()
+        self.spans: dict[str, float] = {}
+
+    def mark(self, phase: str) -> None:
+        now = time.monotonic()
+        self.spans[phase] = round(now - self._last, 1)
+        self._last = now
+
+
+def triage_deployments(litellm, rows, name, *, apply=False, in_use=frozenset()):
     """Disable only deployments that are intermittently rate-limiting.
 
     Returns ``(blocked_ids, note)``. Blocking is skipped when the group has no
     other deployment (the model itself would disappear) or when no sibling was
     stable across every sample (the whole group is down, not one bad endpoint).
+    A group serving real requests is never narrowed by a probe's opinion.
     """
+    if in_use is None or name in in_use:
+        return [], "in_use_unknown" if in_use is None else "in_use"
     group = [
         row
         for row in rows
@@ -242,12 +335,14 @@ def triage_deployments(litellm, rows, name, *, apply=False):
     if len(ids) < 2:
         return [], "single_deployment"
 
-    samples = {
-        model_id: [
-            deployment_health(litellm, model_id) for _ in range(DEPLOYMENT_SAMPLES)
-        ]
-        for model_id in ids
-    }
+    # Repeated samples are independent calls; asking for them one at a time made
+    # triage of a rate-limited gateway the largest cost of a refresh tick.
+    jobs = [model_id for model_id in ids for _ in range(DEPLOYMENT_SAMPLES)]
+    samples = {model_id: [] for model_id in ids}
+    for model_id, state in zip(
+        jobs, health_many(lambda identifier: deployment_health(litellm, identifier), jobs)
+    ):
+        samples[model_id].append(state)
     flaky = flaky_deployments(samples)
     if not flaky:
         return [], "none_flaky"
@@ -308,6 +403,10 @@ def parse_args(argv=None):
     parser.add_argument("--watch", action="store_true", help="skip refresh when catalogue and policy match")
     parser.add_argument("--refresh-scores", action="store_true", help="re-read every AA page")
     parser.add_argument("--smoke", action="store_true", help="one tiny auto completion after applying")
+    parser.add_argument(
+        "--verify", action="store_true",
+        help="check routing, tiers and retry settings without writing anything",
+    )
     parser.add_argument(
         "--register", action="store_true",
         help="register declared guest models that the catalogue does not carry",
@@ -414,6 +513,7 @@ def run(args) -> int:
         return 0
 
     litellm = Client(settings.litellm_base, settings.key)
+    clock = _Clock()
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
@@ -493,6 +593,12 @@ def run(args) -> int:
         return 0
 
     rows = models(litellm)
+    clock.mark("models")
+
+    # An alias is a redirect that LiteLLM serves from its target, so it is not a
+    # second model: read the map once here and keep it out of probes and tiers.
+    group_aliases = retirements.current_aliases(litellm) or {}
+    clock.mark("aliases")
 
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
@@ -516,6 +622,7 @@ def run(args) -> int:
     except (OSError, ValueError):
         catalog = {}
     modality_scores = load_modality_benchmarks(settings.home)
+    clock.mark("prices")
 
     # A model missing from the registry is invisible to the router, and the
     # upstream catalogue is the only place a new one exists. Registration is
@@ -536,6 +643,7 @@ def run(args) -> int:
     # free upstream router, a decision endpoint, a preview alias. They are
     # declared in a file and registered here, because a model the router does
     # not know about cannot be routed to at all.
+    clock.mark("catalog_sync")
     guests = load_guests(args.guests or (settings.home / "auto-pool-guests.json"))
     guest_results: list[dict] = []
     if guests and args.register:
@@ -554,6 +662,15 @@ def run(args) -> int:
                 for guest in guests
             ]
 
+    # A one-token probe is a sample, not the truth about a busy model. Read the
+    # real traffic log once per run so a model that is answering requests right
+    # now is never taken out of the pool by this run's probes. ``None`` means the
+    # log could not be read, which is treated as "possibly in use" so an outage
+    # cannot silently empty the router.
+    clock.mark("register")
+    in_use = in_use_models(recent_traffic(litellm))
+    clock.mark("traffic")
+
     # Blocks are capacity, so the same probe that chooses a model keeps the flags
     # honest: a group that answers is unblocked, one that cannot is narrowed.
     budget_quarantine: list[dict] = []
@@ -570,6 +687,7 @@ def run(args) -> int:
         )
         if budget_quarantine and args.apply:
             rows = models(litellm)
+        clock.mark("budget_quarantine")
 
         # CLIProxyAPI multiplexes OAuth accounts behind one shared credential:
         # unblock deployments once new credentials or quota resets restore them.
@@ -584,6 +702,7 @@ def run(args) -> int:
         )
         if cliproxy_recovery and args.apply:
             rows = models(litellm)
+        clock.mark("cliproxy_recovery")
 
         managed: set[str] = set()
         for row in rows:
@@ -596,22 +715,19 @@ def run(args) -> int:
                 managed.update(entries)
         # Only chat solvers: a media tier is judged by its own modality, and a
         # decision model is handled by the classifier probe, not a chat probe.
-        managed = {
-            name for name in managed
-            if any(
-                row["model_name"] == name
-                and str((row.get("model_info") or {}).get("mode") or "chat")
-                in ("chat", "completion")
-                for row in rows
-            )
-        }
+        managed = {name for name in managed if chat_capable(rows, name, catalog)}
+        # An alias is served by its target, so probing it would judge the target
+        # twice; the redirect belongs in the alias map, not in the probe set.
+        managed -= set(retirements.current_aliases(litellm) or {})
         quarantine = quarantine_sweep(
             litellm, rows, managed,
             lambda name: probe(litellm, name), apply=args.apply,
             health=lambda model_id: deployment_health(litellm, model_id),
+            in_use=in_use,
         )
         if quarantine and args.apply:
             rows = models(litellm)
+        clock.mark("quarantine")
 
         live_failure_quarantine = live_failure_sweep(
             litellm, rows, managed, spend_failure_stats(),
@@ -619,6 +735,16 @@ def run(args) -> int:
         )
         if live_failure_quarantine and args.apply:
             rows = models(litellm)
+        clock.mark("live_failure")
+
+    # A selected group whose deployments are all cooling down answers 429 before
+    # LiteLLM can try the next tier entry, so the handoff has to exist as a
+    # router-level fallback. Additive and idempotent, so it runs every applied
+    # tick even when the catalogue is unchanged.
+    tier_fallbacks: dict | None = None
+    if args.apply:
+        tier_fallbacks = ensure_tier_fallbacks(litellm, rows)
+    clock.mark("tier_fallbacks")
 
     # LiteLLM's registrations are the routing truth: a model the proxy lists but
     # LiteLLM does not register can never serve a request. The proxy stays an
@@ -628,8 +754,9 @@ def run(args) -> int:
         names = discover(cliproxy, args.prefix, csv(args.suffixes))
         source = "cliproxy"
     else:
-        names = catalogue(rows, args.prefix, csv(args.suffixes))
+        names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         source = "litellm"
+    clock.mark("names")
     if retired_models:
         kept = [name for name in names if name not in retired_models]
         if len(kept) != len(names):
@@ -649,6 +776,9 @@ def run(args) -> int:
     fallback_pending = pending_path.exists()
     state = load_json(state_path)
     retirement_drift = bool(retired_models & set(selected_models(rows)))
+    # A tier still naming a redirect has to be rebuilt from real groups, even
+    # when nothing about the catalogue changed.
+    alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
     if (
         args.watch
         and not fallback_pending
@@ -656,25 +786,33 @@ def run(args) -> int:
         and not context_drift(rows, ROUTERS)
         and not classifier_drift(rows, ROUTERS, catalog)
         and not retirement_drift
+        and not alias_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
         # when a selected model is actually unavailable.
-        unavailable = [
-            name for name in selected_models(rows) if not probe(litellm, name)[0]
-        ]
+        # A media tier is judged by its own modality; a chat probe of an image
+        # or video group can only fail, and would make the watcher re-plan on
+        # every tick.
+        solvers = chat_solvers(rows, group_aliases, catalog)
+        unavailable = unavailable_chat(litellm, solvers, in_use=in_use)
+        clock.mark("fast_check")
         if unavailable and args.apply:
             for name in unavailable:
-                blocked, _ = triage_deployments(litellm, rows, name, apply=True)
+                blocked, _ = triage_deployments(
+                    litellm, rows, name, apply=True, in_use=in_use
+                )
                 quarantined.extend(blocked)
             if quarantined:
                 current_fp = fingerprint(rows, names)
-                unavailable = [
-                    name for name in selected_models(rows)
-                    if not probe(litellm, name)[0]
-                ]
+                unavailable = unavailable_chat(litellm, solvers, in_use=in_use)
         if not unavailable and not quarantined:
-            print(json.dumps({"skipped": "no catalogue change", "fingerprint": current_fp[:12]}))
+            print(json.dumps({
+                "skipped": "no catalogue change",
+                "fingerprint": current_fp[:12],
+                "tier_fallbacks": tier_fallbacks,
+                "timings": clock.spans,
+            }))
             return 0
 
     cache = load_json(cache_path)
@@ -715,43 +853,95 @@ def run(args) -> int:
     candidates: dict[str, dict] = {}
     structural: list[str] = []
 
-    def note_usage(observation) -> None:
-        """Keep a probe's usage verdict without changing availability."""
-        if isinstance(observation, dict):
-            observed_usage[name] = observation
+    # The probes are independent one-token calls, so they run in a small pool.
+    # Verdicts are consumed in catalogue order below, so the report keeps its
+    # ordering and the first failure still stops nothing that came before it.
+    def probe_group(name: str):
+        return name, probe_with_usage(litellm, name)
 
+    eligible: list[str] = []
     for name in names:
         usable, reason = group_state(rows, name)
+        # A model with no chat turn to answer (embedding, decision, search,
+        # image, video) is not a failed candidate: probing it would only record a
+        # 400 every run, and a local inference server would try to load it.
+        if not chat_capable(rows, name, catalog):
+            status[name] = "batch_model" if reason == "batch_model" else "not_chat"
+            continue
         if not usable:
             status[name] = reason
             continue
-        ok, reason, observation = probe_with_usage(litellm, name)
-        note_usage(observation)
-        if not ok:
-            blocked, note = triage_deployments(
-                litellm, rows, name, apply=args.apply
-            )
-            if blocked and args.apply:
-                quarantined.extend(blocked)
-                ok, reason, observation = probe_with_usage(litellm, name)
-                note_usage(observation)
-            elif blocked:
-                reason = f"{reason};would_block={','.join(blocked)}"
-            elif note in ("single_deployment", "no_stable_sibling"):
-                reason = f"{reason};{note}"
-        status[name] = reason
-        if not ok:
-            probe_failures[name] = reason
-            continue
+        eligible.append(name)
+
+    probes: dict[str, tuple] = {}
+    if eligible:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(PROBE_WORKERS, len(eligible))
+        ) as pool:
+            probes.update(pool.map(probe_group, eligible))
+
+    def fetch_variants(name: str):
         base = base_models.get(name, name)
-        aa_slug = base.removesuffix(":free").split("/")[-1].replace(".", "-")
+        slug = base.removesuffix(":free").split("/")[-1].replace(".", "-")
         variants, error = aa.get_variants(
-            aa_slug,
+            slug,
             cache,
             base=settings.aa_base,
             ttl=settings.aa_ttl,
             force=args.refresh_scores,
         )
+        return name, variants, error
+
+    scored: list[str] = []
+    for name in eligible:
+        ok, reason, observation = probes.get(name, (False, "unreachable", None))
+        # Keep a probe's usage verdict without changing availability.
+        if isinstance(observation, dict):
+            observed_usage[name] = observation
+        if not ok:
+            # The provider rejected the chat shape itself: the registration is in
+            # the wrong mode, so there is no failing deployment to triage.
+            if reason == "not_chat":
+                status[name] = "not_chat"
+                continue
+            if in_use is None or name in in_use:
+                # Real traffic proves the model serves; a failed probe while it
+                # is busy must not move its role or narrow its deployments.
+                status[name] = f"in_use;{reason}"
+                ok = True
+            else:
+                blocked, note = triage_deployments(
+                    litellm, rows, name, apply=args.apply, in_use=in_use
+                )
+                if blocked and args.apply:
+                    quarantined.extend(blocked)
+                    ok, reason, observation = probe_with_usage(litellm, name)
+                    if isinstance(observation, dict):
+                        observed_usage[name] = observation
+                elif blocked:
+                    reason = f"{reason};would_block={','.join(blocked)}"
+                elif note in ("single_deployment", "no_stable_sibling"):
+                    reason = f"{reason};{note}"
+        status[name] = reason
+        if not ok:
+            probe_failures[name] = reason
+            continue
+        scored.append(name)
+
+    clock.mark("probes")
+
+    # The benchmark pages are independent fetches too, and a cold cache means
+    # one HTTP round trip per model.
+    variants_by_name: dict[str, tuple] = {}
+    if scored:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(PROBE_WORKERS, len(scored))
+        ) as pool:
+            for name, variants, error in pool.map(fetch_variants, scored):
+                variants_by_name[name] = (variants, error)
+
+    for name in scored:
+        variants, error = variants_by_name[name]
         if error in aa.STRUCTURAL and not variants:
             structural.append(name)
             status[name] = error
@@ -790,8 +980,10 @@ def run(args) -> int:
         if row.get("model_name") in candidates
         and (model := (row.get("litellm_params") or {}).get("model"))
     })
+    clock.mark("aa")
     effort_calibration = calibrate_effort(litellm, models=upstream)
     set_reasoning_multipliers(effort_calibration["multipliers"])
+    clock.mark("effort")
 
     # Roles are solved, not capped: the cheapest model that reaches each role's
     # measured floor wins, so no price is written into the policy.
@@ -803,11 +995,17 @@ def run(args) -> int:
     primary = assigned["primary"]
     budget = assigned["budget"]
     if not (premium and primary and budget):
-        print(json.dumps({"error": "insufficient valid candidates", "status": status}))
+        report = {"error": "insufficient valid candidates", "status": status}
+        if args.verify:
+            report["verification"] = verification(litellm, rows)
+        print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = assigned["runner_up"]
     if not runner_up:
-        print(json.dumps({"error": "no runner-up candidate", "status": status}))
+        report = {"error": "no runner-up candidate", "status": status}
+        if args.verify:
+            report["verification"] = verification(litellm, rows)
+        print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = runner_up[0]
 
@@ -874,6 +1072,22 @@ def run(args) -> int:
         if chosen and chosen[3]:
             anchor_floors[role] = chosen[2]
             anchor_caps[role] = efficiency(chosen[3])
+    # Pinned token prices per model group, used only to order score-equal tier
+    # fallbacks: the measured AA price is missing for most of the catalogue, and
+    # an unranked expensive model would otherwise sit in front of a cheap one.
+    group_prices: dict[str, tuple[float, float]] = {}
+    for row in rows:
+        name = row.get("model_name")
+        if not name or name in group_prices:
+            continue
+        params = row.get("litellm_params") or {}
+        entry = catalog.get(str(params.get("model") or "")) or catalog.get(name)
+        if not isinstance(entry, dict):
+            continue
+        pin, pout = entry.get("input_cost_per_token"), entry.get("output_cost_per_token")
+        if isinstance(pin, (int, float)) and isinstance(pout, (int, float)):
+            group_prices[name] = (float(pin), float(pout))
+
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro, top,
         ladders=candidates,
@@ -885,6 +1099,7 @@ def run(args) -> int:
         task_ladders=task_ladders,
         task_floors=task_floors,
         task_caps=task_caps,
+        prices=group_prices,
     )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
@@ -949,6 +1164,7 @@ def run(args) -> int:
         rows, router_map, default, classifier,
         extras=policies(router_map),
     )
+    clock.mark("plan")
     summary = {
         "catalogue": source,
         "pool": {
@@ -1029,8 +1245,13 @@ def run(args) -> int:
         "effort_calibration": effort_calibration,
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
+        "tier_fallbacks": tier_fallbacks,
+        "traffic_in_use": (
+            "unknown" if in_use is None else sorted(in_use)
+        ),
         "status": status,
         "minimum_input_tokens": MIN_INPUT_TOKENS,
+        "timings": clock.spans,
         "changed": len(changes),
         "max_input_tokens": {
             change["model_name"]: change["model_info"]["max_input_tokens"]
@@ -1038,6 +1259,19 @@ def run(args) -> int:
             if change.get("model_info")
         },
     }
+
+    if args.verify:
+        # The preview above already computed the LP plan (roles, floors, tiers),
+        # so this adds the checks a plan cannot make about the live gateway:
+        # where a routed request actually lands, whether the tier map is intact,
+        # and whether the retry/cooldown/timeout settings still match the logs.
+        live = verification(litellm, rows)
+        print(json.dumps({
+            **summary,
+            "result": "verified" if live["ok"] else "verification_failed",
+            **live,
+        }, ensure_ascii=False))
+        return 0 if live["ok"] else 1
 
     if not changes and not (args.apply and fallback_pending):
         if not fallback_pending:
@@ -1058,11 +1292,19 @@ def run(args) -> int:
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
             apply_changes(litellm, changes)
+            clock.mark("apply")
+            if any("config" in change for change in changes):
+                # Accepted config is not the same as working routing: send one
+                # tiny request per router and confirm it lands on a tier member.
+                output["routing"] = routing_check(
+                    litellm, routes=recent_routes(litellm)
+                )
         clear_auto_fallback(litellm)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
         return 1
 
+    clock.mark("routing")
     save_state(state_path, current_fp, hashes, pool=pool)
     pending_path.unlink()
     if args.smoke:

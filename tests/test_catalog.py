@@ -116,6 +116,18 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(body["model_info"]["mode"], "chat")
         self.assertNotIn("supported_endpoints", body["model_info"])
 
+    def test_a_media_model_with_a_route_price_is_priced(self):
+        image = entry("gpt-image-1.5", maker="OpenAI", outputs=("image",),
+                      routes=(("openai", True),))
+        image["providers"][0].update({
+            "input_nano_usd_per_million": 5_000_000_000,
+            "output_nano_usd_per_million": 10_000_000_000,
+        })
+        _, body = by_name(catalog.plan({"gpt-image-1.5"}, {"gpt-image-1.5": image}, []),
+                          "gpt-image-1.5")
+        self.assertEqual(body["litellm_params"]["input_cost_per_token"], 5e-6)
+        self.assertEqual(body["litellm_params"]["output_cost_per_token"], 1e-5)
+
     def test_a_described_decision_only_model_uses_the_openai_route(self):
         gemini = entry(
             "gemini-decision-1", maker="Google",
@@ -177,16 +189,77 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(body["model_info"]["mode"], "decisions")
         self.assertEqual(body["model_info"]["supported_endpoints"], ["/v1/systemone"])
 
-    def test_unreachable_inactive_or_non_text_models_are_not_registered(self):
+    def test_unreachable_inactive_or_non_generation_models_are_not_registered(self):
         public = {
             "unreachable": entry("unreachable"),
             "inactive": entry("inactive", status="inactive"),
-            "images": entry("images", outputs=("image",)),
+            "speech": entry("speech", outputs=("audio",)),
             "no-route": {"model": {"slug": "no-route", "status": "active",
                                    "output_modalities": ["text"]},
                          "providers": [{"provider": "x", "routable": False}]},
         }
-        self.assertEqual(catalog.plan({"inactive", "images", "no-route"}, public, []), [])
+        self.assertEqual(catalog.plan({"inactive", "speech", "no-route"}, public, []), [])
+
+    def test_an_image_generator_is_registered_as_an_image_model(self):
+        # Image models were filtered out as non-text, so a model the account
+        # can call never reached the image tier that publishes them.
+        image = entry("gpt-image-1.5", maker="OpenAI", outputs=("image",),
+                      routes=(("openai", True),))
+        _, body = by_name(catalog.plan({"gpt-image-1.5"}, {"gpt-image-1.5": image}, []),
+                          "gpt-image-1.5")
+        self.assertEqual(body["model_info"]["mode"], "image_generation")
+        self.assertEqual(body["model_info"]["output_modalities"], ["image"])
+        self.assertEqual(body["litellm_params"]["model"], "openai/gpt-image-1.5")
+
+    def test_a_video_generator_is_registered_as_a_video_model(self):
+        video = entry("veo-3.1-generate-preview", maker="Google", outputs=("video",))
+        _, body = by_name(
+            catalog.plan({"veo-3.1-generate-preview"},
+                         {"veo-3.1-generate-preview": video}, []),
+            "veo-3.1-generate-preview",
+        )
+        self.assertEqual(body["model_info"]["mode"], "video_generation")
+        self.assertEqual(body["litellm_params"]["model"], "openai/veo-3.1-generate-preview")
+
+    def test_an_image_model_that_also_returns_text_stays_a_generator(self):
+        gemini = entry("gemini-3-pro-image", outputs=("text", "image"))
+        _, body = by_name(
+            catalog.plan({"gemini-3-pro-image"}, {"gemini-3-pro-image": gemini}, []),
+            "gemini-3-pro-image",
+        )
+        self.assertEqual(body["model_info"]["mode"], "image_generation")
+        self.assertEqual(body["model_info"]["output_modalities"], ["image", "text"])
+
+    def test_an_existing_media_group_is_not_given_a_second_route(self):
+        # Media deployments are outside the probe, so a duplicate route could
+        # take traffic and never be caught as dead.
+        rows = [{
+            "model_name": "gpt-image-2",
+            "litellm_params": {"model": "openai/gpt-image-2",
+                               "custom_llm_provider": "openai",
+                               "litellm_credential_name": "other-shared"},
+            "model_info": {"id": "i2", "mode": "image_generation"},
+        }]
+        image = entry("gpt-image-2", maker="OpenAI", outputs=("image",),
+                      routes=(("openai", True),))
+        self.assertEqual(catalog.plan({"gpt-image-2"}, {"gpt-image-2": image}, rows), [])
+
+    def test_a_media_row_this_stage_owns_is_still_corrected_in_place(self):
+        rows = [{
+            "model_name": "gpt-image-2",
+            "litellm_params": {"model": "openai/gpt-image-2",
+                               "custom_llm_provider": "openai",
+                               "litellm_credential_name": catalog.CREDENTIAL, "order": 1},
+            "model_info": {"id": "i9", "mode": "chat", catalog.OWNER: catalog.OWNER},
+        }]
+        image = entry("gpt-image-2", maker="OpenAI", outputs=("image",),
+                      routes=(("openai", True),))
+        action, body = by_name(
+            catalog.plan({"gpt-image-2"}, {"gpt-image-2": image}, rows), "gpt-image-2"
+        )
+        self.assertEqual(action, "update")
+        self.assertEqual(body["model_info"]["id"], "i9")
+        self.assertEqual(body["model_info"]["mode"], "image_generation")
 
     def test_a_free_variant_is_registered_from_its_base_entry(self):
         luna = entry(

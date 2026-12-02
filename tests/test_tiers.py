@@ -258,3 +258,60 @@ class BuildTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CheapFirstTest(unittest.TestCase):
+    LADDERS = {
+        "pricey": {"max": {"index": 60, "in": 10.0, "out": 30.0}},
+        "cheap": {"max": {"index": 59, "in": 0.1, "out": 0.2}},
+        "free": {"max": {"index": 58, "in": 0.0, "out": 0.0}},
+    }
+
+    def test_fallbacks_are_ordered_free_then_cheapest(self):
+        tier_map = {"SIMPLE": [("pricey", "max"), ("cheap", "max"), ("free", "max")]}
+        ordered = tiers._cheap_first(
+            tier_map, {"SIMPLE": "extract"}, self.LADDERS, {"free"}
+        )
+        self.assertEqual(
+            [name for name, _ in ordered["SIMPLE"]], ["free", "cheap", "pricey"]
+        )
+
+    def test_membership_and_effort_are_unchanged(self):
+        tier_map = {"SIMPLE": [("pricey", "max"), ("cheap", "max")]}
+        ordered = tiers._cheap_first(tier_map, {"SIMPLE": "extract"}, self.LADDERS)
+        self.assertEqual(set(ordered["SIMPLE"]), set(tier_map["SIMPLE"]))
+
+    def test_frontier_keeps_the_lp_placement_order(self):
+        # The hardest tier must keep at least one top model first: cost ordering
+        # there would send deep work to whichever model measured a high rung.
+        tier_map = {tiers.FRONTIER: [("pricey", "xhigh"), ("cheap", "max")]}
+        ordered = tiers._cheap_first(tier_map, {tiers.FRONTIER: "deep"}, self.LADDERS)
+        self.assertEqual(ordered[tiers.FRONTIER], tier_map[tiers.FRONTIER])
+
+    def test_media_tiers_keep_their_generator_order(self):
+        tier_map = {tiers.T_IMAGE: [("pricey", None), ("cheap", None)]}
+        ordered = tiers._cheap_first(tier_map, {}, self.LADDERS)
+        self.assertEqual(ordered[tiers.T_IMAGE], tier_map[tiers.T_IMAGE])
+
+    def test_an_unrated_model_goes_last(self):
+        tier_map = {"SIMPLE": [("unrated", "low"), ("cheap", "max")]}
+        ordered = tiers._cheap_first(tier_map, {"SIMPLE": "extract"}, self.LADDERS)
+        self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["cheap", "unrated"])
+
+
+class PinnedPriceOrderTest(unittest.TestCase):
+    def test_an_unrated_model_is_ordered_by_its_pinned_token_price(self):
+        tier_map = {"SIMPLE": [("pricey", "low"), ("cheap-unrated", "low")]}
+        ordered = tiers._cheap_first(
+            tier_map, {"SIMPLE": "extract"}, {},
+            prices={"pricey": (1e-5, 1e-5), "cheap-unrated": (1e-8, 1e-8)},
+        )
+        self.assertEqual(
+            [name for name, _ in ordered["SIMPLE"]], ["cheap-unrated", "pricey"]
+        )
+
+    def test_unknown_price_keeps_the_measured_order_after_known_ones(self):
+        tier_map = {"SIMPLE": [("unknown", "low"), ("rated", "max")]}
+        ladders = {"rated": {"max": {"index": 50, "in": 0.1, "out": 0.2}}}
+        ordered = tiers._cheap_first(tier_map, {"SIMPLE": "extract"}, ladders)
+        self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["rated", "unknown"])

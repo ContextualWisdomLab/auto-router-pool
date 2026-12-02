@@ -291,6 +291,11 @@ def decisions_endpoint(entry: dict) -> str | None:
 
 
 BATCH_ENDPOINT = "/v1/batches"
+# The catalogue carries no shared mode field, so the output modality is what
+# makes a model a generator. LiteLLM needs the mode spelled its way, or the
+# model is offered as a chat model the router would send a prompt it cannot
+# answer.
+MEDIA_MODES = {"image": "image_generation", "video": "video_generation"}
 
 
 def batch_endpoint(entry: dict) -> str | None:
@@ -434,7 +439,12 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             continue
         if model.get("status") != "active":
             continue
-        if "text" not in (model.get("output_modalities") or []):
+        outputs = {str(item).lower() for item in (model.get("output_modalities") or [])}
+        # An image generator that also returns text (``gemini-3-pro-image``) is
+        # still a generator: registering it as chat would offer it to tiers that
+        # send a conversation and get a picture back.
+        media = next((mode for output, mode in MEDIA_MODES.items() if output in outputs), None)
+        if media is None and "text" not in outputs:
             continue
 
         same = [row for row in rows if row.get("model_name") == public_slug]
@@ -449,6 +459,11 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         ]
         if len(owned) > 1 or len(legacy) > 1:
             raise ValueError("ambiguous owned route for " + slug)
+        # Media deployments are not probed, so a second route cannot be proven
+        # alive the way a chat guest is. A media group registered by someone
+        # else is left alone; one this stage owns is still updated in place.
+        if media and same and not (owned or legacy):
+            continue
         # A batch group that already exists as chat must be corrected in place:
         # mode=chat would keep it out of the batch API, and creating a second
         # group would leave the wrong registration behind.
@@ -486,6 +501,14 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
                     break
             params = {
                 "model": transport + "/" + (provider_id or slug),
+                "custom_llm_provider": transport,
+            }
+        elif media:
+            # A generator answers ``/v1/images/generations`` or
+            # ``/v1/videos/generations``. Nothing in the catalogue names that
+            # endpoint, so the mode is what tells LiteLLM which API to call.
+            params = {
+                "model": transport + "/" + slug,
                 "custom_llm_provider": transport,
             }
         elif endpoint == "/v1/systemone":
@@ -527,7 +550,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         info = {
             "mode": (
                 "batch" if batch
-                else ("decisions" if endpoint else ("search" if search else "chat"))
+                else (media or ("decisions" if endpoint else ("search" if search else "chat")))
             ),
             **(({"is_free": True}) if free else {}),
             OWNER: OWNER,
@@ -539,6 +562,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             ),
             "availability": "Experiential Labs catalog",
         }
+        if media:
+            # The pool classifies a row by its mode first and its modalities
+            # second; writing both keeps the tier stable if a mode is edited.
+            info["output_modalities"] = sorted(outputs)
         if (
             free
             and isinstance(in_nano, int) and not isinstance(in_nano, bool)

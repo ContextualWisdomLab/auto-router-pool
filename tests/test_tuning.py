@@ -62,6 +62,14 @@ class ProposeTest(unittest.TestCase):
         result = tuning.propose(tuning.summarise(rows), {"routing_strategy": "simple-shuffle"})
         self.assertEqual(result["settings"]["routing_strategy"], "simple-shuffle")
 
+    def test_a_working_timeout_is_never_shortened(self):
+        # p99 sees only calls that finished; a long stream still in flight is
+        # not evidence that the current ceiling is too high.
+        result = tuning.propose(
+            self.summary(), {"routing_strategy": "simple-shuffle", "timeout": 1200}
+        )
+        self.assertEqual(result["settings"]["timeout"], 1200)
+
 
 class ApplyTest(unittest.TestCase):
     class Client:
@@ -137,3 +145,46 @@ class ApplyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def failed(code=None, message="", model_id="d1"):
+    row = entry(ok=False, model_id=model_id)
+    if code is not None or message:
+        row["metadata"] = {"error_information": {
+            "error_code": code, "error_message": message,
+        }}
+    return row
+
+
+class FailureClassTest(unittest.TestCase):
+    def test_a_spent_budget_does_not_buy_retries(self):
+        entries = [entry() for _ in range(95)]
+        entries += [failed(402, "Budget has been exceeded!") for _ in range(5)]
+        summary = tuning.summarise(entries)
+        self.assertEqual(summary["retryable_failures"], 0)
+        self.assertEqual(summary["permanent_failures"], 5)
+        result = tuning.propose(summary, {})
+        self.assertEqual(result["settings"]["num_retries"], 0)
+        self.assertEqual(result["evidence"]["permanent_failures"], 5)
+
+    def test_rate_limits_and_timeouts_do_buy_retries(self):
+        entries = [entry() for _ in range(60)]
+        entries += [failed(429, "rate limit exceeded") for _ in range(20)]
+        entries += [failed(message="ReadTimeout: upstream timed out") for _ in range(20)]
+        summary = tuning.summarise(entries)
+        self.assertEqual(summary["retryable_failures"], 40)
+        self.assertGreaterEqual(tuning.propose(summary, {})["settings"]["num_retries"], 1)
+
+
+class LatencyEvidenceTest(unittest.TestCase):
+    def test_a_missing_duration_is_not_a_zero_millisecond_call(self):
+        rows = [entry(ms=0) for _ in range(40)] + [entry(ms=2000) for _ in range(10)]
+        self.assertEqual(tuning.summarise(rows)["p50_ms"], 2000)
+
+    def test_cache_hits_do_not_set_the_latency_floor(self):
+        rows = [entry(ms=2) for _ in range(40)] + [entry(ms=2000) for _ in range(10)]
+        for row in rows[:40]:
+            row["cache_hit"] = "True"
+        summary = tuning.summarise(rows)
+        self.assertEqual(summary["p50_ms"], 2000)
+        self.assertEqual(summary["total"], 50)

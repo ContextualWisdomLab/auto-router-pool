@@ -329,6 +329,41 @@ class LMStudioTest(unittest.TestCase):
         self.assertEqual(b1["litellm_params"]["input_cost_per_token"], 0.0)
         self.assertEqual(b1["litellm_params"]["output_cost_per_token"], 0.0)
 
+    def test_an_embedding_model_listed_as_vlm_is_registered_as_embedding(self):
+        # LM Studio reports embeddinggemma as a vlm; registering that as chat
+        # made every chat probe a 400 and put an embedding model in the ladder.
+        planned = extra.plan_lmstudio(
+            [{
+                "id": "embeddinggemma-2@4bit", "type": "vlm",
+                "arch": "embedding_gemma2", "max_context_length": 262144,
+            }],
+            [], "http://172.21.0.1:12340/v1",
+        )
+        action, body = planned[0]
+        self.assertEqual(action, "create")
+        self.assertEqual(body["model_info"]["mode"], "embedding")
+        self.assertNotIn("max_output_tokens", body["model_info"])
+        self.assertNotIn("supports_vision", body["model_info"])
+
+    def test_a_decision_engine_is_not_registered(self):
+        planned = extra.plan_lmstudio(
+            [{"id": "laya", "type": "decision"}], [], "http://example.test/v1"
+        )
+        self.assertEqual(planned, [])
+
+    def test_the_serving_mode_comes_from_type_arch_and_id(self):
+        self.assertEqual(
+            extra.lmstudio_mode({"id": "x", "type": "vlm", "arch": "embedding_gemma2"}),
+            "embedding",
+        )
+        self.assertEqual(extra.lmstudio_mode({"id": "x", "type": "llm"}), "chat")
+        self.assertEqual(extra.lmstudio_mode({"id": "x", "type": "decision"}), "decisions")
+        self.assertEqual(
+            extra.lmstudio_mode({"id": "text-embedding-nomic", "type": "embeddings"}),
+            "embedding",
+        )
+        self.assertIsNone(extra.lmstudio_mode({"id": "x"}))
+
     def test_colliding_tails_are_disambiguated_without_slash(self):
         models = [
             {"id": "org-a/shared-model", "type": "llm"},
