@@ -373,30 +373,8 @@ def _reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
     return False
 
 
-def _reaches_within(edges: dict[str, list[str]], start: str, goal: str,
-                    scope: frozenset) -> bool:
-    """Whether ``goal`` is reachable from ``start`` without leaving ``scope``.
-
-    A handoff that closes a ring *inside one tier* is what lets the tier's last
-    member fail over at all: the members are score-equal, so the only cycle-free
-    way to cover every one of them is a group outside the tier -- and that is the
-    premium redirect this pass exists to avoid. A cycle that leaves the tier is
-    still refused.
-    """
-    seen, stack = set(), [start]
-    while stack:
-        node = stack.pop()
-        if node == goal:
-            return True
-        if node in seen or node not in scope:
-            continue
-        seen.add(node)
-        stack.extend(edges.get(node) or [])
-    return False
-
-
-def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str, frozenset]]:
-    """``(source, target, tier members)`` for every tier handoff.
+def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str]]:
+    """``(source, target)`` for every tier handoff.
 
     A tier is only a fallback list if LiteLLM can enter it: when every
     deployment of the *selected* group is cooling down, the pre-call check
@@ -405,14 +383,15 @@ def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str, frozenset]]:
     handoff explicit, and the tier order makes it go to the next-cheapest
     score-equal model rather than a premium one.
 
-    Each member points at the later members of its own tiers *and* at the tier's
-    first entry, so the last (most expensive) member is not the one member left
-    with nowhere to go. Edges never leave the tier, which is what keeps a cooling
-    cheap model from becoming a premium call.
+    Each member points at the later members of its own tiers: a cooling cheap
+    model hands to its score-equal sibling instead of leaving the tier. Edges
+    only ever go forward in the tier order, so no handoff can close a loop, and
+    the last member falls through to the resort chain ``live.sanitize`` already
+    appends to every group.
     """
     from .tiers import ROUTERS
 
-    handoffs: list[tuple[str, str, frozenset]] = []
+    handoffs: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for row in rows:
         if row.get("model_name") not in ROUTERS:
@@ -421,18 +400,12 @@ def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str, frozenset]]:
             names = list(dict.fromkeys(name for name in entries or [] if name))
             if len(names) < 2:
                 continue
-            scope = frozenset(names)
             for index, source in enumerate(names):
-                targets = names[index + 1:]
-                if index == len(names) - 1:
-                    # The last member wraps: it has no later sibling to hand off
-                    # to, and stopping there is the 429 this pass exists to stop.
-                    targets = names[:1]
-                for target in targets:
+                for target in names[index + 1:]:
                     if target == source or (source, target) in seen:
                         continue
                     seen.add((source, target))
-                    handoffs.append((source, target, scope))
+                    handoffs.append((source, target))
     return handoffs
 
 
@@ -449,10 +422,10 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
     settings = state.get("current_values") or state
     edges = _fallback_edges(settings)
     added = []
-    for source, target, scope in tier_fallback_targets(rows):
+    for source, target in tier_fallback_targets(rows):
         if target in (edges.get(source) or []):
             continue
-        if _reaches(edges, target, source) and not _reaches_within(edges, target, source, scope):
+        if _reaches(edges, target, source):
             continue
         edges.setdefault(source, []).append(target)
         added.append({"source": source, "target": target})
@@ -473,14 +446,16 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
 
 
 def clear_auto_fallback(client) -> bool:
-    """Remove the ``auto`` edge, preserving every other fallback.
+    """Remove every ``auto``/``auto-*`` edge, preserving other fallbacks.
 
     An ``auto`` group-level fallback is a second router outside the LP: it
     ignores the tier the complexity router chose, so a SIMPLE request whose
-    tier momentarily fails is redirected to a premium model. The tiers already
-    carry their own score-equal fallbacks (``tier_model_configs``), and a
-    static chain also goes stale as roles move. Returns whether an edge was
-    removed.
+    tier momentarily fails is redirected to a premium model. The focus routers
+    are the same kind of edge, which is why the managed set is ``auto-*`` and
+    not the single name: a leftover ``auto-strix`` hop can still retry past the
+    tier it chose. The tiers already carry their own score-equal fallbacks
+    (``tier_model_configs``), and a static chain also goes stale as roles move.
+    Leaf groups keep their edges. Returns whether one was removed.
     """
     result = client.get("/router/settings")
     if result.get("error_status") is not None:
@@ -494,9 +469,14 @@ def clear_auto_fallback(client) -> bool:
     for entry in settings.get("fallbacks") or []:
         source, targets = next(iter(entry.items()))
         edges[source] = list(targets)
-    if "auto" not in edges:
+    routed = [
+        source for source in edges
+        if source == "auto" or source.startswith("auto-")
+    ]
+    if not routed:
         return False
-    del edges["auto"]
+    for source in routed:
+        del edges[source]
     fallbacks = [{src: targets} for src, targets in sorted(edges.items()) if targets]
     result = client.post("/config/update", {"router_settings": {"fallbacks": fallbacks}})
     if result.get("error_status") is not None:
