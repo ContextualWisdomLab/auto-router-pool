@@ -65,11 +65,19 @@ class DecisionPageTest(unittest.TestCase):
         with self.assertRaises(aa.LayoutError):
             aa.parse_decision_page("<html>client side only</html>")
 
-    def test_gateway_names_map_to_aa_slugs(self):
+    def test_a_free_tier_is_looked_up_under_its_base_slug(self):
         self.assertEqual(aa.decision_slug("gpt-6-luna-decisions:free"),
                          "gpt-6-luna-decisions")
-        self.assertEqual(aa.decision_slug("gpt-6-luna"), "gpt-6-luna-decisions")
-        self.assertEqual(aa.decision_slug("jev-latest"), "jev-1-14")
+
+    def test_an_unknown_name_is_looked_up_under_its_own_slug(self):
+        # No table in the code decides this: AA serves the name it was given.
+        self.assertEqual(aa.decision_slug("some-model"), "some-model")
+
+    def test_the_caller_supplies_the_mapping(self):
+        aliases = {"jev-latest": "jev-1-14", "gpt-6-luna": "gpt-6-luna-decisions"}
+        self.assertEqual(aa.decision_slug("jev-latest", aliases), "jev-1-14")
+        self.assertEqual(aa.decision_slug("gpt-6-luna:free", aliases),
+                         "gpt-6-luna-decisions")
 
 
 class DecisionFetchTest(unittest.TestCase):

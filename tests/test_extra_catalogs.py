@@ -127,6 +127,17 @@ class CursorReconcileTest(unittest.TestCase):
 
 
 class ArgonTest(unittest.TestCase):
+    def setUp(self):
+        # The published name and its upstreams are operator configuration, so the
+        # test supplies them the way an operator's environment would.
+        patcher = mock.patch.multiple(
+            extra,
+            ARGON_PUBLIC="gemini-4-argon",
+            ARGON_UPSTREAMS=("gemini-4-argon", "gemini-4-argon-high"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_client_key_is_read_without_a_yaml_dependency(self):
         yaml_text = "port: 8317\napi-keys:\n  - 'secret-key'\n  - other\n"
         self.assertEqual(extra.config_api_keys(yaml_text), ["secret-key", "other"])

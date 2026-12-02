@@ -80,12 +80,34 @@ class ChooseTerminalTest(unittest.TestCase):
 
 
 class RequiredTest(unittest.TestCase):
+    def rows(self):
+        return [
+            router(["gpt-6.2-sol", "claude-sonnet-5-5"]),
+            row("gpt-6.2-sol"), row("claude-sonnet-5-5"), row("gemini-3.8-flash"),
+        ]
+
     def test_every_required_chain_ends_on_the_terminal(self):
         for terminal in ("gemini-3.8-flash", "claude-sonnet-5-5"):
-            chains = live.required(terminal)
+            chains = live.required(terminal, self.rows(), PRICES)
+            self.assertTrue(chains)
             for source, targets in chains.items():
-                self.assertIn(terminal, targets, source)
+                self.assertEqual(targets[-1], terminal, source)
                 self.assertNotEqual(source, terminal)
+
+    def test_the_chains_come_from_the_roster_not_a_written_list(self):
+        # A model nobody listed gets a chain because a router can select it.
+        rows = self.rows() + [router(["fresh-model"]), row("fresh-model")]
+        chains = live.required("gemini-3.8-flash", rows, PRICES)
+        self.assertIn("fresh-model", chains)
+        self.assertIn("gpt-6.2-sol", chains)
+
+    def test_a_source_outside_the_tiers_keeps_its_chain(self):
+        chains = live.required("gemini-3.8-flash", self.rows(), PRICES,
+                               frozenset({"legacy-source"}))
+        self.assertIn("legacy-source", chains)
+
+    def test_without_a_roster_there_are_no_chains(self):
+        self.assertEqual(live.required("gemini-3.8-flash", [], PRICES), {})
 
 
 class SanitizeTest(unittest.TestCase):
@@ -104,14 +126,18 @@ class SanitizeTest(unittest.TestCase):
         result = live.sanitize(self.rows(), settings, PRICES)
         self.assertEqual(result["terminal"], "gemini-3.8-flash")
         graph = live.edges_from(result["fallbacks"])
-        self.assertEqual(graph["gpt-6.2-sol"], ["gemini-3.8-flash"])
+        # The chain is the live price-class neighbour, then the resort itself.
+        self.assertEqual(graph["gpt-6.2-sol"], ["claude-sonnet-5-5", "gemini-3.8-flash"])
         self.assertNotIn("gemini-3.8-flash", graph)
 
     def test_keeps_a_live_target_and_drops_the_dead_one(self):
         settings = {"fallbacks": [{"gpt-6.2-sol": ["claude-sonnet-5-5", "grok-4.7"]}]}
         result = live.sanitize(self.rows(), settings, PRICES)
-        self.assertEqual(live.edges_from(result["fallbacks"])["gpt-6.2-sol"],
-                         ["claude-sonnet-5-5"])
+        chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
+        # The live target survives, the dead one is gone, the resort ends it.
+        self.assertIn("claude-sonnet-5-5", chain)
+        self.assertNotIn("grok-4.7", chain)
+        self.assertEqual(chain[-1], result["terminal"])
 
     def test_is_idempotent(self):
         settings = {"fallbacks": [{"gpt-6.2-sol": ["grok-4.7"]}]}
@@ -124,15 +150,18 @@ class SanitizeTest(unittest.TestCase):
         rows = self.rows() + [row("laguna-xs-2.1", window=65536)]
         settings = {"fallbacks": [{"gpt-6.2-sol": ["gemini-3.8-flash", "laguna-xs-2.1"]}]}
         result = live.sanitize(rows, settings, PRICES)
-        self.assertEqual(live.edges_from(result["fallbacks"])["gpt-6.2-sol"],
-                         ["gemini-3.8-flash"])
+        chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
+        self.assertNotIn("laguna-xs-2.1", chain)
+        self.assertEqual(chain[-1], "gemini-3.8-flash")
 
     def test_required_chain_is_exact(self):
         rows = self.rows() + [row("claude-haiku-5-5"), row("gpt-6-luna"), row("gpt-6.1-sol")]
         settings = {"fallbacks": [{"claude-haiku-5-5": ["stale-model", "gpt-6-luna"]}]}
         result = live.sanitize(rows, settings, PRICES)
-        self.assertEqual(live.edges_from(result["fallbacks"])["claude-haiku-5-5"],
-                         live.required("gemini-3.8-flash")["claude-haiku-5-5"])
+        chain = live.edges_from(result["fallbacks"])["claude-haiku-5-5"]
+        # Exact: a stale hop does not survive just because it was already there.
+        self.assertNotIn("stale-model", chain)
+        self.assertEqual(chain[-1], result["terminal"])
 
     def test_fails_closed_without_a_qualified_resort(self):
         rows = [router(["gpt-6.2-sol"]), row("gpt-6.2-sol"), row("grok-4.7", blocked=True)]

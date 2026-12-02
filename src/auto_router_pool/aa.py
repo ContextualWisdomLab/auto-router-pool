@@ -83,13 +83,11 @@ def parse_variants(html: str, slug: str) -> dict[str, dict]:
     return variants
 
 
-# The Decision Index uses its own model pages and slugs. Gateway names are not
-# always the AA slug, and a free tier is the same model as its base.
-DECISION_ALIASES = {
-    "gpt-6-luna": "gpt-6-luna-decisions",
-    "jev": "jev-1-14",
-    "jev-latest": "jev-1-14",
-}
+# The Decision Index uses its own model pages and slugs, and a gateway name is not
+# always the AA slug (a free tier is the same model as its base, and a few names
+# differ outright). Nothing is written down here: ``aliases`` is the caller's map,
+# so a correction is data an operator can edit rather than a code change. An
+# unknown name is looked up under its own slug, which is what AA does.
 _DECISION_SCORE = re.compile(
     r"scores ([\d.]+) on the Artificial Analysis Decision Index"
 )
@@ -104,14 +102,13 @@ def decision_slug(name: str, aliases: dict | None = None) -> str:
     """AA's Decision Index slug for a gateway model name.
 
     ``aliases`` maps a gateway model to the base model whose AA page should be
-    borrowed when the model has none of its own. The alias is applied before the
-    built-in ``DECISION_ALIASES`` table, so a correction can target any scored
-    base model rather than only the hardcoded ones.
+    borrowed when the model has none of its own. It is the only source of
+    mapping: the code names no model.
     """
     base = str(name).removesuffix(":free")
     if aliases:
         base = str(aliases.get(base, base)).removesuffix(":free")
-    return DECISION_ALIASES.get(base, base)
+    return base
 
 
 def _number(pattern, text: str) -> float | None:

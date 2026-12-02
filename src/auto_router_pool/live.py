@@ -119,15 +119,44 @@ def choose_terminal(
     return best, facts[best]
 
 
-def required(terminal: str) -> dict[str, list[str]]:
-    """Chains whose resort hop matters beyond price similarity.
+def required(terminal: str, rows: list[dict], prices: dict,
+             extra: frozenset = frozenset()) -> dict[str, list[str]]:
+    """Chains the pool has to carry, derived from the roster instead of a list.
 
-    The resort itself is absent on purpose: it keeps no chain of its own.
+    A chain exists for every group a managed router can select, plus any source
+    that already has one: the resort hop is a property of the graph, not of four
+    model names somebody wrote down. Targets are ordered the way the terminal was
+    chosen -- same family first, then cheapest, then the liveliest -- so a hop
+    stays inside one price class, and the terminal itself is last.
+
+    The resort keeps no chain of its own on purpose: it is the end of the graph.
     """
+    facts = group_facts(rows)
+    used = {family(terminal)}
+
+    def rank(name: str):
+        price = blended_price(prices, name)
+        return (
+            family(name) in used,
+            price is None,
+            price or 0.0,
+            -facts.get(name, {}).get("unblocked", 0),
+            name,
+        )
+
+    live = sorted(
+        (
+            name for name, fact in facts.items()
+            if usable(name, facts)
+            and name != terminal
+            and not name.startswith(("__", "auto"))
+        ),
+        key=rank,
+    )
+    sources = (tier_members(rows) | set(extra)) - {terminal}
     return {
-        "gemini-4-argon": [terminal, "claude-sonnet-5-5", "gpt-6.1-sol"],
-        "gpt-6.1-terra": ["claude-sonnet-5-5", terminal, "gpt-6.1-sol"],
-        "claude-haiku-5-5": [terminal, "gpt-6-luna", "claude-sonnet-5-5"],
+        source: live[:3] + [terminal]
+        for source in sorted(sources)
     }
 
 
@@ -146,12 +175,16 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
 
     edges[terminal] = []
     changes = []
-    for source, wanted in required(terminal).items():
+    for source, wanted in required(terminal, rows, prices, frozenset(edges)).items():
         current = edges.get(source, [])
         # Exact on purpose: stale resort hops and sub-floor targets do not linger.
         filtered = [target for target in wanted if usable(target, facts) and target != source]
         if not filtered and source != terminal:
             filtered = [terminal]
+        # Same members in a different order is not a change: rewriting the list
+        # every tick would churn the gateway for nothing.
+        if set(filtered) == set(current) and filtered != current:
+            filtered = current
         if filtered != current:
             changes.append({"source": source, "before": current, "after": filtered})
             edges[source] = filtered
@@ -184,7 +217,7 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
 
 def verify(fallbacks: list[dict], alive: dict, terminal: str) -> None:
     graph = edges_from(fallbacks)
-    for source in required(terminal):
+    for source in graph:
         if not any(alive.get(target) for target in graph.get(source, [])):
             raise ValueError(f"{source} still has no alive fallback")
     if graph.get(terminal):
