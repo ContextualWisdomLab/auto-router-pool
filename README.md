@@ -611,6 +611,28 @@ that already states its limits keeps them — the registry's number is the ceili
 the router needs, the measurement is a proven floor. Applied runs write the result
 per deployment and report it under `limits`; a preview lists `would_write`.
 
+## The six goals, as a lexicographic program
+
+A role is not chosen by one number. The pool has six measured goals and they do
+not share a unit, so averaging them (or building a Pareto front the router
+cannot act on) only moves the guess into the weights. `optimize.py` orders them
+and solves one mixed-integer program per goal with scipy:
+
+1. minimise input USD,
+2. minimise output USD,
+3. maximise the equipercentile equated intelligence,
+4. maximise the measured success rate,
+5. maximise the proven TPM,
+6. maximise the proven RPM.
+
+Each stage keeps the previous optimum as a constraint, so a later goal only
+breaks ties the earlier ones left open, and the role's quality floor stays a
+constraint — no price buys a model that misses it. Every goal is divided by its
+own maximum before it reaches the solver; a per-goal positive scale cannot change
+which solution is optimal and keeps a TPM in the millions from drowning a dollar
+price. The budget role keeps its own rule (best intelligence per run cost) and
+never reuses a model another role already holds.
+
 ## Role stability
 
 Role assignment is re-solved from the benchmark on every run, so a refresh that

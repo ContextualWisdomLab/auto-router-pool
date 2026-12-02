@@ -1029,7 +1029,12 @@ def run(args) -> int:
     # question too: asking the route again cost a second pass over the log.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
-    assigned = roles(candidates, previous=previous_pool, rates=rates)
+    assigned = roles(
+        candidates, previous=previous_pool, rates=rates,
+        # A proven TPM/RPM is a goal in its own right: the router prefers a
+        # deployment that has already carried a burst over one nobody has tested.
+        capacities=measured_limits,
+    )
     pool = {
         role: (value[0] if value else None) for role, value in assigned.items()
     }
