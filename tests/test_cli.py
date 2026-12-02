@@ -638,6 +638,13 @@ class RefreshTest(unittest.TestCase):
         self.router.update(body)
         self.patch_count += 1
 
+    def test_a_quarantine_tick_reports_the_deployment_sweep(self):
+        # The sweep result used to be written into ``output`` before that dict
+        # existed, which aborted the whole tick after the plan was built.
+        code, output = self.refresh("--apply", "--quarantine")
+        self.assertEqual(code, 0)
+        self.assertIn("structure_quarantine", output)
+
     def refresh(self, *flags):
         out = io.StringIO()
         with redirect_stdout(out):

@@ -711,6 +711,7 @@ def run(args) -> int:
     budget_quarantine: list[dict] = []
     cliproxy_recovery: list[dict] = []
     quarantine: list[dict] = []
+    structure_quarantine: list[dict] = []
     live_failure_quarantine: list[dict] = []
     if args.quarantine:
         # Budget is per key: one budget-exceeded answer blocks every deployment
@@ -782,7 +783,6 @@ def run(args) -> int:
         )
         if structure_quarantine and args.apply:
             rows = models(litellm)
-        output["structure_quarantine"] = structure_quarantine
         clock.mark("structure_quarantine")
 
     # A selected group whose deployments are all cooling down answers 429 before
@@ -1296,6 +1296,7 @@ def run(args) -> int:
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
         "quarantine": quarantine,
+        "structure_quarantine": structure_quarantine,
         "budget_quarantine": budget_quarantine,
         "cliproxy_recovery": cliproxy_recovery,
         "live_failure_quarantine": live_failure_quarantine,
