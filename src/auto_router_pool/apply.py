@@ -389,24 +389,16 @@ def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str]]:
     the last member falls through to the resort chain ``live.sanitize`` already
     appends to every group.
     """
-    from .tiers import ROUTERS
+    # The planner and this pass must agree on the edge set, including which
+    # direction a pair that two tiers order differently gets: the handoff graph
+    # is acyclic, and ``live.tier_handoffs`` is where that is decided.
+    from .live import tier_handoffs
 
-    handoffs: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for row in rows:
-        if row.get("model_name") not in ROUTERS:
-            continue
-        for entries in _router_tiers(row).values():
-            names = list(dict.fromkeys(name for name in entries or [] if name))
-            if len(names) < 2:
-                continue
-            for index, source in enumerate(names):
-                for target in names[index + 1:]:
-                    if target == source or (source, target) in seen:
-                        continue
-                    seen.add((source, target))
-                    handoffs.append((source, target))
-    return handoffs
+    return [
+        (source, target)
+        for source, targets in tier_handoffs(rows).items()
+        for target in targets
+    ]
 
 
 def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict:

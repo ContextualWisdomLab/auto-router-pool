@@ -137,6 +137,17 @@ class TierChainTest(unittest.TestCase):
         self.assertEqual(chains["a"][0], "b")
         self.assertNotIn("a", chains["b"])
 
+    def test_a_pair_two_tiers_order_both_ways_gets_one_edge(self):
+        # Tier A is [x, y] and tier B is [y, x]: both directions are "later",
+        # so the handoff graph itself has to refuse the cycle.
+        tiers = {"model_name": "auto", "model_info": {},
+                 "litellm_params": {"complexity_router_config":
+                                    {"tiers": {"A": ["x", "y"], "B": ["y", "x"]}}}}
+        handoffs = live.tier_handoffs([tiers, row("x"), row("y")])
+        forward = "y" in handoffs.get("x", [])
+        backward = "x" in handoffs.get("y", [])
+        self.assertTrue(forward != backward)
+
     def test_the_handoff_leads_the_chain(self):
         chains = live.required("gemini-3.8-flash", self.rows(), PRICES)
         self.assertEqual(chains["a"][0], "b")

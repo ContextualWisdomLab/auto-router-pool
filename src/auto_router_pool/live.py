@@ -87,19 +87,36 @@ def tier_handoffs(rows: list[dict]) -> dict[str, list[str]]:
         if row["model_name"] not in ROUTERS:
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
-        for names in (config.get("tiers") or {}).values():
-            order = list(dict.fromkeys(name for name in names or () if name))
+        tiers = config.get("tiers") or {}
+        for name in sorted(tiers):
+            order = list(dict.fromkeys(entry for entry in tiers[name] or () if entry))
             if len(order) < 2:
                 continue
             for index, source in enumerate(order):
-                tail = order[index + 1:]
-                if not tail:
-                    continue
-                later = out.setdefault(source, [])
-                for target in tail:
-                    if target not in later:
-                        later.append(target)
+                for target in order[index + 1:]:
+                    if target in (out.get(source) or ()):
+                        continue
+                    # Two tiers can order the same pair in opposite directions.
+                    # Both edges exist only if the handoff graph itself can reach
+                    # ``source`` from ``target``, and such a pair is a cycle.
+                    if _handoff_reaches(out, target, source):
+                        continue
+                    out.setdefault(source, []).append(target)
     return out
+
+
+def _handoff_reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
+    """Whether ``goal`` is already reachable from ``start`` through handoffs."""
+    seen, stack = set(), [start]
+    while stack:
+        node = stack.pop()
+        if node == goal:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(edges.get(node) or ())
+    return False
 
 
 def blended_price(prices: dict, name: str) -> float | None:
@@ -180,21 +197,23 @@ def required(terminal: str, rows: list[dict], prices: dict,
         )
 
     members = tier_members(rows)
-    # The resort tail leaves the tier on purpose. A tier member in it would make
-    # ``a -> [b, ...]`` and ``b -> [a, ...]`` at once, and a fallback walk then
-    # re-enters a group it has just exhausted.
+    handoffs = tier_handoffs(rows)
+    sources = (members | set(extra)) - {terminal}
+    # The resort tail is built from groups that are not sources: a tier member
+    # in it would make ``a -> [b, ...]`` and ``b -> [a, ...]`` at once, and two
+    # legacy chains could point at each other the same way. Either shape lets a
+    # fallback walk re-enter a group it has just exhausted.
     live = sorted(
         (
             name for name, fact in facts.items()
             if usable(name, facts)
             and name != terminal
             and name not in members
+            and name not in sources
             and not name.startswith(("__", "auto"))
         ),
         key=rank,
     )
-    handoffs = tier_handoffs(rows)
-    sources = (tier_members(rows) | set(extra)) - {terminal}
     return {
         # The tier's later members come first so a cooling group hands over to a
         # score-equal sibling; the resort chain still terminates every walk.
