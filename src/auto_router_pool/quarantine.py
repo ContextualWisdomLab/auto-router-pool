@@ -160,6 +160,108 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
     return actions
 
 
+STRUCTURE_MARKER = "auto_pool_structure_blocked"
+
+# An upstream that refuses the *model id itself* is not a flaky deployment: the
+# same call will fail the same way forever, and no retry or cooldown will help.
+STRUCTURE_ERRORS = (
+    "unexpected model name format",
+    "model not found",
+    "no such model",
+    "invalid model",
+    "does not exist",
+)
+
+
+def structure_error(error: str) -> bool:
+    """Whether an upstream answer says the model id itself is unusable."""
+    text = (error or "").lower()
+    return any(marker in text for marker in STRUCTURE_ERRORS)
+
+
+def verify_deployments(client, rows: list[dict], names, health, apply: bool = False,
+                       in_use=None) -> list[dict]:
+    """Ask every deployment of each managed group for its own answer.
+
+    A group probe is answered by whichever deployment the router picks, so one
+    healthy sibling hides a deployment whose upstream model id is wrong -- the
+    call that lands on it is a 400 for as long as it stays in the tier. The
+    deployment-scoped health call is the only way to judge them separately.
+
+    Only a structural rejection blocks: a cooldown or a rate limit is a state the
+    deployment comes back from, and blocking it would turn a wait into lost
+    capacity. A group's last usable deployment is never blocked, so the tier
+    keeps naming a group that exists.
+    """
+    actions: list[dict] = []
+    managed = set(names)
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        if row.get("model_name") in managed:
+            grouped.setdefault(row["model_name"], []).append(row)
+
+    for name in sorted(grouped):
+        if in_use is not None and name in in_use:
+            # It answered real traffic this window, so a probe cannot call it
+            # broken.
+            continue
+        group = grouped[name]
+        for row in group:
+            info = row.get("model_info") or {}
+            deployment = info.get("id")
+            if not deployment:
+                continue
+            state, error = health(deployment)
+            if state == "ok":
+                if not info.get(STRUCTURE_MARKER):
+                    continue
+                if apply:
+                    client.post("/model/unblock", {"model_id": deployment})
+                    client.patch(
+                        f"/model/{deployment}/update",
+                        {"model_info": {STRUCTURE_MARKER: False}},
+                    )
+                    info[STRUCTURE_MARKER] = False
+                    info["blocked"] = bool(info.get(MARKER))
+                actions.append({"model": name, "deployment": deployment,
+                                "action": "cleared", "reason": "structure_recovered"})
+                continue
+            if state != "unhealthy" or not structure_error(error):
+                continue
+            if info.get(STRUCTURE_MARKER):
+                continue
+            others = [
+                other for other in group
+                if other is not row
+                and not (other.get("model_info") or {}).get("blocked")
+            ]
+            if not others:
+                actions.append({"model": name, "deployment": deployment,
+                                "action": "kept", "reason": "last_deployment"})
+                continue
+            if apply:
+                result = client.post("/model/block", {"model_id": deployment})
+                if result.get("error_status") is not None:
+                    actions.append({"model": name, "deployment": deployment,
+                                    "action": "failed",
+                                    "detail": f"block_{result['error_status']}"})
+                    continue
+                client.patch(
+                    f"/model/{deployment}/update",
+                    {"model_info": {STRUCTURE_MARKER: True}},
+                )
+                # A preview leaves the row alone: the flags are the gateway's
+                # state, and only a written block may claim them.
+                info["blocked"] = True
+                info[STRUCTURE_MARKER] = True
+            actions.append({
+                "model": name, "deployment": deployment,
+                "action": "blocked", "reason": "upstream_model_rejected",
+                "detail": (error or "")[:160],
+            })
+    return actions
+
+
 def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health=None,
           in_use=frozenset()) -> list[dict]:
     """Probe every named group and align its block flags with the answer.

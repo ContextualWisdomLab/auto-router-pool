@@ -99,6 +99,7 @@ from .quarantine import (
     recent_routes,
     recent_traffic,
     spend_failure_stats,
+    verify_deployments,
 )
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
@@ -770,6 +771,19 @@ def run(args) -> int:
         if live_failure_quarantine and args.apply:
             rows = models(litellm)
         clock.mark("live_failure")
+
+        # A group answer hides the deployment that gave it: one healthy sibling
+        # makes the group probe pass while a deployment behind it 400s every time
+        # the router picks it. Judge each deployment on its own answer.
+        structure_quarantine = verify_deployments(
+            litellm, rows, managed,
+            lambda model_id: deployment_health_detail(litellm, model_id),
+            apply=args.apply, in_use=in_use,
+        )
+        if structure_quarantine and args.apply:
+            rows = models(litellm)
+        output["structure_quarantine"] = structure_quarantine
+        clock.mark("structure_quarantine")
 
     # A selected group whose deployments are all cooling down answers 429 before
     # LiteLLM can try the next tier entry, so the handoff has to exist as a

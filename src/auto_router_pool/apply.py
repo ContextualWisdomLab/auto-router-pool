@@ -373,8 +373,30 @@ def _reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
     return False
 
 
-def tier_fallback_targets(rows: list[dict]) -> dict[str, list[str]]:
-    """Every tier member -> the later members of its own tiers.
+def _reaches_within(edges: dict[str, list[str]], start: str, goal: str,
+                    scope: frozenset) -> bool:
+    """Whether ``goal`` is reachable from ``start`` without leaving ``scope``.
+
+    A handoff that closes a ring *inside one tier* is what lets the tier's last
+    member fail over at all: the members are score-equal, so the only cycle-free
+    way to cover every one of them is a group outside the tier -- and that is the
+    premium redirect this pass exists to avoid. A cycle that leaves the tier is
+    still refused.
+    """
+    seen, stack = set(), [start]
+    while stack:
+        node = stack.pop()
+        if node == goal:
+            return True
+        if node in seen or node not in scope:
+            continue
+        seen.add(node)
+        stack.extend(edges.get(node) or [])
+    return False
+
+
+def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str, frozenset]]:
+    """``(source, target, tier members)`` for every tier handoff.
 
     A tier is only a fallback list if LiteLLM can enter it: when every
     deployment of the *selected* group is cooling down, the pre-call check
@@ -382,22 +404,36 @@ def tier_fallback_targets(rows: list[dict]) -> dict[str, list[str]]:
     answers 429 instead of failing over. A group-level fallback edge makes that
     handoff explicit, and the tier order makes it go to the next-cheapest
     score-equal model rather than a premium one.
+
+    Each member points at the later members of its own tiers *and* at the tier's
+    first entry, so the last (most expensive) member is not the one member left
+    with nowhere to go. Edges never leave the tier, which is what keeps a cooling
+    cheap model from becoming a premium call.
     """
     from .tiers import ROUTERS
 
-    wanted: dict[str, list[str]] = {}
+    handoffs: list[tuple[str, str, frozenset]] = []
+    seen: set[tuple[str, str]] = set()
     for row in rows:
         if row.get("model_name") not in ROUTERS:
             continue
-        tiers = _router_tiers(row)
-        for entries in tiers.values():
-            names = [name for name in entries or [] if name]
-            for index, source in enumerate(names[:-1]):
-                targets = wanted.setdefault(source, [])
-                for target in names[index + 1:]:
-                    if target != source and target not in targets:
-                        targets.append(target)
-    return wanted
+        for entries in _router_tiers(row).values():
+            names = list(dict.fromkeys(name for name in entries or [] if name))
+            if len(names) < 2:
+                continue
+            scope = frozenset(names)
+            for index, source in enumerate(names):
+                targets = names[index + 1:]
+                if index == len(names) - 1:
+                    # The last member wraps: it has no later sibling to hand off
+                    # to, and stopping there is the 429 this pass exists to stop.
+                    targets = names[:1]
+                for target in targets:
+                    if target == source or (source, target) in seen:
+                        continue
+                    seen.add((source, target))
+                    handoffs.append((source, target, scope))
+    return handoffs
 
 
 def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict:
@@ -413,14 +449,13 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
     settings = state.get("current_values") or state
     edges = _fallback_edges(settings)
     added = []
-    for source, targets in sorted(tier_fallback_targets(rows).items()):
-        for target in targets:
-            if target in (edges.get(source) or []):
-                continue
-            if _reaches(edges, target, source):
-                continue
-            edges.setdefault(source, []).append(target)
-            added.append({"source": source, "target": target})
+    for source, target, scope in tier_fallback_targets(rows):
+        if target in (edges.get(source) or []):
+            continue
+        if _reaches(edges, target, source) and not _reaches_within(edges, target, source, scope):
+            continue
+        edges.setdefault(source, []).append(target)
+        added.append({"source": source, "target": target})
     if not added or not apply:
         return {"added": added, "written": False}
     fallbacks = [{source: targets} for source, targets in sorted(edges.items()) if targets]
