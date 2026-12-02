@@ -298,5 +298,63 @@ class PriceSyncPassTest(unittest.TestCase):
         self.assertEqual(client.calls, [])
 
 
+class RouterCooldownTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+
+    def test_a_router_is_pinned_open_while_members_keep_theirs(self):
+        router = row("auto", "r1")
+        member = row("cheap", "m1")
+        # ``info`` mirrors what the gateway would answer after the patch, so the
+        # verification step reads a real state instead of the input rows.
+        client = FakeClient(info=[row("auto", "r1"), row("cheap", "m1")])
+
+        def patch(path, body):
+            client.calls.append(("PATCH", path, body))
+            for stored in client.info:
+                if "/model/" + stored["model_info"]["id"] + "/update" == path:
+                    stored["model_info"].update(body["model_info"])
+            return {"ok": True}
+
+        client.patch = patch
+        result = maintenance.exempt_router_cooldowns(
+            client, [router, member], self.home, apply=True
+        )
+        self.assertEqual(result["changed"], ["r1"])
+        patched = [call for call in client.calls if call[0] == "PATCH"]
+        self.assertEqual(patched[0][1], "/model/r1/update")
+        self.assertEqual(patched[0][2]["model_info"], maintenance.ROUTER_COOLDOWN_EXEMPT)
+        self.assertNotIn("/model/m1/update", [call[1] for call in patched])
+
+    def test_an_exempt_router_is_not_patched_again(self):
+        router = row("auto", "r1")
+        router["model_info"].update(maintenance.ROUTER_COOLDOWN_EXEMPT)
+        client = FakeClient(info=[router])
+        result = maintenance.exempt_router_cooldowns(
+            client, [router], self.home, apply=True
+        )
+        self.assertEqual(result["changed"], [])
+        self.assertEqual([call for call in client.calls if call[0] == "PATCH"], [])
+
+    def test_a_gateway_that_drops_the_override_is_reported(self):
+        router = row("auto", "r1")
+        client = FakeClient(info=[row("auto", "r1")])
+        result = maintenance.exempt_router_cooldowns(
+            client, [router], self.home, apply=True
+        )
+        self.assertEqual(result["changed"], ["r1"])
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["missing"], ["r1"])
+
+    def test_a_preview_writes_nothing(self):
+        router = row("auto", "r1")
+        client = FakeClient(info=[router])
+        result = maintenance.exempt_router_cooldowns(
+            client, [router], self.home, apply=False
+        )
+        self.assertEqual(result["would_change"], ["r1"])
+        self.assertEqual([call for call in client.calls if call[0] == "PATCH"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

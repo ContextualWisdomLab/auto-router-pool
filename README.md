@@ -856,3 +856,28 @@ change.
 - **Discovery is name-based.** Ids are taken from the catalogue verbatim and
   ids containing `/` are skipped; use `--prefix`/`--suffixes` to keep a pool in
   one family when the catalogue mixes vendors.
+
+## Agent skills shipped with this repository
+
+`.agents/skills/` holds the skills every session gets, vendored so a clone has
+them without a network call:
+
+- `korean-editing` and `apa7-manuscript-writing` from
+  [ContextualWisdomLab/korean-writing-skills](https://github.com/ContextualWisdomLab/korean-writing-skills)
+- `stack-diagram` from [caru-ini/stack-diagram](https://github.com/caru-ini/stack-diagram)
+
+`scripts/install-agent-skills.sh` reinstalls them and, with `--with-pstack`, adds
+[cursor/plugins · pstack](https://github.com/cursor/plugins/tree/main/pstack).
+pstack is opt-in rather than vendored: it is 59 third-party skills, and shipping
+that much unreviewed instruction text to every agent session is a supply-chain
+decision this repository does not make for its users by default.
+
+## Supply chain
+
+`python -m auto_router_pool.sbom` prints a CycloneDX 1.5 inventory of the running
+environment; `python -m auto_router_pool.sbom --check` exits non-zero when an
+installed package is missing from `uv.lock` or has no pinned hash. Pins carry
+SHA-256 digests, so the inventory can be compared against what was resolved.
+
+See `docs/adr/0001-pool-objectives-and-router-availability.md` for the decisions
+behind the LP, the router cooldown exemption, and these gates.

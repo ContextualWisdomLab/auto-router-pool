@@ -63,6 +63,7 @@ from .maintenance import (
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
+    exempt_router_cooldowns,
     repair_cooldowns,
 )
 from .modality_benchmarks import load as load_modality_benchmarks
@@ -608,6 +609,11 @@ def run(args) -> int:
             output["cooldowns"] = repair_cooldowns(
                 litellm, rows, settings.home, apply=args.apply
             )
+            # A cooled router is not a cooled upstream: it is the name the client
+            # asks for, so its cooldown takes the whole pool out of service.
+            output["router_cooldowns"] = exempt_router_cooldowns(
+                litellm, rows, settings.home, apply=args.apply
+            )
         if args.health_report:
             output["health"] = health_report(
                 litellm, rows, settings.home, redact=settings.key
@@ -790,8 +796,12 @@ def run(args) -> int:
     # router-level fallback. Additive and idempotent, so it runs every applied
     # tick even when the catalogue is unchanged.
     tier_fallbacks: dict | None = None
+    router_cooldowns: dict | None = None
     if args.apply:
         tier_fallbacks = ensure_tier_fallbacks(litellm, rows)
+        router_cooldowns = exempt_router_cooldowns(
+            litellm, rows, settings.home, apply=True
+        )
     clock.mark("tier_fallbacks")
 
     # LiteLLM's registrations are the routing truth: a model the proxy lists but
@@ -1297,6 +1307,7 @@ def run(args) -> int:
         "classifier": classifier,
         "quarantine": quarantine,
         "structure_quarantine": structure_quarantine,
+        "router_cooldowns": router_cooldowns,
         "budget_quarantine": budget_quarantine,
         "cliproxy_recovery": cliproxy_recovery,
         "live_failure_quarantine": live_failure_quarantine,

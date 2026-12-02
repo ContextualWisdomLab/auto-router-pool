@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import cli, client
+from auto_router_pool import cli, client, maintenance
 
 
 class FakeClient:
@@ -586,7 +586,10 @@ class RefreshTest(unittest.TestCase):
         ]
         self.router = {
             "model_name": "auto",
-            "model_info": {"id": "auto", "max_input_tokens": 400000},
+            # A router is pinned open by the cooldown exemption; a pool already in
+            # that state writes nothing on a refresh.
+            "model_info": {"id": "auto", "max_input_tokens": 400000,
+                           **maintenance.ROUTER_COOLDOWN_EXEMPT},
             "litellm_params": {"complexity_router_config": {"tiers": {}}},
         }
         self.rows.append(self.router)
@@ -635,7 +638,12 @@ class RefreshTest(unittest.TestCase):
 
     def patch(self, path, body):
         self.assertEqual(path, "/model/auto/update")
-        self.router.update(body)
+        # A deployment patch merges: the gateway keeps the keys it was not sent.
+        for key, value in body.items():
+            if isinstance(value, dict):
+                self.router.setdefault(key, {}).update(value)
+            else:
+                self.router[key] = value
         self.patch_count += 1
 
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):

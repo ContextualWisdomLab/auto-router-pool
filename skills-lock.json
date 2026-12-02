@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "skills": {
+    "apa7-manuscript-writing": {
+      "source": "ContextualWisdomLab/korean-writing-skills",
+      "sourceType": "github",
+      "skillPath": "skills/apa7-manuscript-writing/SKILL.md",
+      "computedHash": "589c82887222c75da4cff7cb988e03e92d17da4fc26e88896c8426245fc1abde"
+    },
+    "korean-editing": {
+      "source": "ContextualWisdomLab/korean-writing-skills",
+      "sourceType": "github",
+      "skillPath": "skills/korean-editing/SKILL.md",
+      "computedHash": "9fa6bed0ef4588770040b804129ec3b2c086210072ff094eb285f22fae110e79"
+    },
+    "stack-diagram": {
+      "source": "caru-ini/stack-diagram",
+      "sourceType": "github",
+      "skillPath": "skills/stack-diagram/SKILL.md",
+      "computedHash": "48f290bc318d9b32497ce650eba945fe9f69b3c8f3d5050886ab4103ac286df3"
+    }
+  }
+}
