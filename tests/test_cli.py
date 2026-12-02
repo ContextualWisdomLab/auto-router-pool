@@ -405,6 +405,14 @@ class MicroTest(unittest.TestCase):
         self.assertEqual(micro, ["micro"])
         self.assertEqual(reasons, {})
 
+    def test_a_retired_micro_is_dropped_even_when_it_answers(self):
+        micro, reasons = cli.usable_micro(
+            StubClient({}), [self.row("old-micro")], {}, ["old-micro"],
+            retired={"old-micro"},
+        )
+        self.assertEqual(micro, [])
+        self.assertEqual(reasons, {"old-micro": "retired"})
+
     def test_unregistered_micro_is_dropped(self):
         micro, reasons = cli.usable_micro(StubClient({}), [], {}, ["ghost"])
         self.assertEqual(micro, [])
@@ -490,6 +498,25 @@ class DeploymentHealthTest(unittest.TestCase):
                     "message": "Rate limit exceeded", "model": "budget-chat",
                 }}}
         self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
+
+    def test_a_429_naming_a_budget_group_does_not_retire_the_credential(self):
+        # "Rate limit exceeded for model budget-chat" holds both budget words.
+        # It is a temporary 429, so it must not block every deployment on the
+        # credential the way a spent budget does.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"error": {
+                    "message": "Rate limit exceeded for model budget-chat",
+                }}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
+
+    def test_a_429_that_really_spent_the_budget_is_still_a_budget(self):
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"error": {
+                    "message": "Budget has been exceeded! Max budget: 500.0",
+                }}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
 
     def test_plain_422_shape_error_is_not_a_dead_endpoint(self):
         class Plain:

@@ -53,13 +53,12 @@ def _tokens(entry: dict) -> int:
     return 0
 
 
-def observed_limits(entries, window_seconds: int = WINDOW_SECONDS,
-                    min_minutes: int = MIN_MINUTES) -> dict[str, dict]:
-    """``{model_group: {"rpm": n, "tpm": n, "minutes": n}}`` from real traffic.
+def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, dict]:
+    """Busiest successful minute per ``key(entry)``.
 
     Only successful calls count. A rate limit or a 5xx is the provider saying no,
     so including those rows would inflate the limit with traffic that was never
-    served. A group with fewer than ``min_minutes`` minutes of successful traffic
+    served. A name with fewer than ``min_minutes`` minutes of successful traffic
     is left out entirely: no answer is better than a guess the router will act
     on.
     """
@@ -67,31 +66,55 @@ def observed_limits(entries, window_seconds: int = WINDOW_SECONDS,
     for entry in entries or ():
         if str(entry.get("status") or "").lower() not in SUCCESS:
             continue
-        group = str(entry.get("model_group") or "")
-        if not group:
+        name = str(key(entry) or "")
+        if not name:
             continue
         moment = _epoch(entry)
         if moment is None:
             continue
         bucket = int(moment // window_seconds)
-        fact = buckets.setdefault(group, {}).setdefault(
+        fact = buckets.setdefault(name, {}).setdefault(
             bucket, {"requests": 0, "tokens": 0}
         )
         fact["requests"] += 1
         fact["tokens"] += _tokens(entry)
     limits = {}
-    for group, minutes in buckets.items():
+    for name, minutes in buckets.items():
         if len(minutes) < min_minutes:
             continue
         scale = 60 / window_seconds
         rpm = max(fact["requests"] for fact in minutes.values())
         tpm = max(fact["tokens"] for fact in minutes.values())
-        limits[group] = {
+        limits[name] = {
             "rpm": max(1, int(rpm * scale)),
             "tpm": max(1, int(tpm * scale)),
             "minutes": len(minutes),
         }
     return limits
+
+
+def observed_limits(entries, window_seconds: int = WINDOW_SECONDS,
+                    min_minutes: int = MIN_MINUTES) -> dict[str, dict]:
+    """``{model_group: {"rpm": n, "tpm": n, "minutes": n}}`` from real traffic.
+
+    A group's figure is the sum over its deployments, so it describes the group
+    and not any one deployment behind it; use ``observed_deployment_limits``
+    before writing a value onto a deployment row.
+    """
+    return _observed(entries, lambda entry: entry.get("model_group"),
+                     window_seconds, min_minutes)
+
+
+def observed_deployment_limits(entries, window_seconds: int = WINDOW_SECONDS,
+                               min_minutes: int = MIN_MINUTES) -> dict[str, dict]:
+    """The same measurement keyed by deployment id.
+
+    Spend rows name the deployment that served the call, so a group with two
+    deployments that each answered fifty requests a minute yields fifty for each
+    of them -- not the hundred the group total would claim.
+    """
+    return _observed(entries, lambda entry: entry.get("model_id"),
+                     window_seconds, min_minutes)
 
 
 def _is_router(row: dict) -> bool:
@@ -125,38 +148,56 @@ def unknown(rows) -> dict[str, list[dict]]:
     return missing
 
 
-def apply_limits(client, rows, limits: dict, apply: bool = False) -> dict:
-    """Write the measured rate to every group the registry leaves unknown.
+def apply_limits(client, rows, limits: dict, apply: bool = False,
+                 deployments: dict | None = None) -> dict:
+    """Write the measured rate onto the deployment rows that state nothing.
 
-    A group that already states a limit keeps it: that value is the operator's
-    (or the provider's) claim about the ceiling, while the measurement is a
-    floor taken from traffic, and the router needs the ceiling. The write is
-    reported per group, and preview runs list what they would write.
+    Two rules keep a measurement from becoming a false ceiling. Only the fields
+    a deployment leaves unset are written: a stated ``tpm`` is the operator's
+    claim and a measured value must not overwrite it. And a deployment is only
+    given its *own* measurement: a group's figure is the sum over its members,
+    so it is used alone when the group has a single deployment, or not at all.
+
+    ``deployments`` maps a deployment id to its own ``{"rpm", "tpm"}``; it is
+    the spend log's per-deployment reading. Preview runs list what they would
+    write and patch nothing.
     """
+    measured_here = deployments or {}
     planned = []
-    for name, deployments in sorted(unknown(rows).items()):
-        measured = limits.get(name)
-        if not measured:
-            continue
-        planned.append({
-            "model": name,
-            "rpm": measured["rpm"],
-            "tpm": measured["tpm"],
-            "deployments": [row["model_info"]["id"] for row in deployments],
-        })
+    for name, members in sorted(unknown(rows).items()):
+        group = limits.get(name) or {}
+        items = []
+        for row in members:
+            info = row.get("model_info") or {}
+            identifier = info.get("id")
+            if not identifier:
+                continue
+            own = measured_here.get(identifier)
+            # A multi-deployment group's total is nobody's rate.
+            source = own if own is not None else (group if len(members) == 1 else {})
+            fields = {}
+            if info.get("rpm") is None and source.get("rpm"):
+                fields["rpm"] = source["rpm"]
+            if info.get("tpm") is None and source.get("tpm"):
+                fields["tpm"] = source["tpm"]
+            if fields:
+                items.append({"id": identifier, "fields": fields})
+        if items:
+            planned.append({"model": name, "deployments": items})
     if not apply or not planned:
         return {"would_write": planned, "written": []}
     written, failed = [], []
     for item in planned:
-        for identifier in item["deployments"]:
+        for deployment in item["deployments"]:
+            identifier = deployment["id"]
             result = client.patch(
                 f"/model/{identifier}/update",
-                {"model_info": {"id": identifier,
-                                "rpm": item["rpm"], "tpm": item["tpm"]}},
+                {"model_info": {"id": identifier, **deployment["fields"]}},
             )
             status = result.get("error_status") if isinstance(result, dict) else None
             if status is None:
-                written.append({"model": item["model"], "id": identifier})
+                written.append({"model": item["model"], "id": identifier,
+                                "fields": deployment["fields"]})
             else:
                 failed.append({"model": item["model"], "id": identifier,
                                "detail": f"error_{status}"})

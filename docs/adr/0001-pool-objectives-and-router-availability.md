@@ -66,12 +66,21 @@ they are real provider deployments and a cooldown there is the correct answer.
 
 ### 4. A cooling tier member hands off inside its tier (Accepted)
 
-`apply.tier_fallback_targets` makes each tier a ring: every member points at its
-later siblings and the last member points at the tier's first entry. A cycle is
-allowed when it stays *inside one tier*, because the members are price-equal and
-the only cycle-free way to cover all of them is a group outside the tier — the
-premium redirect this pass exists to avoid. A cycle that leaves the tier is still
-refused.
+A tier is a pool, not a chain: LiteLLM 1.108.3's complexity router selects one
+entry with `random.choice` (`complexity_router.py:2983-2989`), so the second
+entry is never tried after the first fails. The handoff has to be a
+router-level fallback edge, which is what `apply.tier_fallback_targets` writes
+and what `live.required` now derives from the same tier order — otherwise the
+next `live.sanitize` run rewrote every source to the resort chain and the
+handoff never survived a tick.
+
+The edge only ever goes *forward* in the tier order: every member points at its
+later siblings, and the last member drops to the resort chain. Wrapping the last
+member back to the first (an in-tier ring) was tried and removed: it closes a
+cycle, so a walk that exhausts a cooling tier retries members it already failed,
+and LiteLLM's fallback depth is the only thing that ends it. A handoff to a
+score-equal sibling is still what keeps a cooling cheap model from becoming a
+premium call.
 
 ### 5. Verification is per deployment, not per group (Accepted)
 
@@ -144,9 +153,9 @@ put it there, and an expensive model leaves one the same way.
 
 - A tie in every goal is resolved by the candidate order, which is the roster
   order — stable across ticks, so an unchanged roster produces an unchanged pool.
-- The tier rings mean that when every member of a tier is cooling, a request
-  walks the tier once and then fails. That is bounded by LiteLLM's fallback
-  depth and by the members being price-equal; it never escalates to premium.
+- A cooling tier member hands to its later siblings and then to the resort
+  chain. The walk is finite (forward-only, one hop per member), so an exhausted
+  tier ends at the resort instead of looping, and it never escalates to premium.
 - `scipy` is a hard runtime dependency of role selection. `optimize.available()`
   reports its absence and the previous heuristic stays in charge rather than
   crashing a tick.
@@ -155,10 +164,16 @@ put it there, and an expensive model leaves one the same way.
 
 ## Open items
 
-- **Review threads on PRs #15–#18** could not be read: the GitHub API answers
-  `403 API rate limit exceeded` for `pulls/{n}/comments` (verified again
-  2026-12-02 07:19 UTC, `rate_limit.core.remaining = 0`). Nothing was applied
-  without reading it.
+- **Review threads on PRs #15–#18** were read on 2026-12-02 over GraphQL (the
+  REST core quota was exhausted; `pulls/{n}/comments` still answers
+  `core.remaining = 0`). 22 unresolved comments: 17 on #15, 5 on #18, none on
+  #16 or #17. Applied: 429-before-budget precedence, alias rows kept out of
+  replacement candidates and out of probes (registry-derived when
+  `/router/settings` is unreadable), alias decisions persisted before a delete,
+  unverified LM Studio models never deleted, bounded discovery probing,
+  only-unstated limit fields written, per-deployment rate measurement, a
+  24-hour limit window, no tunable shorter than measured latency, and an
+  unreadable blocked-deployment lookup aborting the write.
 - **A cooling router** is prevented, not recovered: if an operator sets
   `disable_cooldowns=false` and the router cools anyway, the per-deployment
   override is what lifts it on the next applied tick. There is no separate

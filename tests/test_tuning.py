@@ -62,6 +62,25 @@ class ProposeTest(unittest.TestCase):
         result = tuning.propose(tuning.summarise(rows), {"routing_strategy": "simple-shuffle"})
         self.assertEqual(result["settings"]["routing_strategy"], "simple-shuffle")
 
+    def test_a_cap_never_shortens_a_limit_below_measured_latency(self):
+        # 700s calls finished successfully. A 10-minute timeout and a 5-minute
+        # cooldown would fail work that currently works, so neither is proposed.
+        rows = [entry(ms=700000) for _ in range(40)]
+        result = tuning.propose(
+            tuning.summarise(rows), {"timeout": 900, "cooldown_time": 300}
+        )
+        self.assertNotIn("timeout", result["settings"])
+        self.assertNotIn("cooldown_time", result["settings"])
+        self.assertEqual(result["skipped_keys"]["timeout"], "cap_below_observed_p99")
+        self.assertEqual(
+            result["skipped_keys"]["cooldown_time"], "cap_below_observed_p95"
+        )
+
+    def test_an_ordinary_latency_floor_is_still_written(self):
+        result = tuning.propose(self.summary(latencies=[1000]), {})
+        self.assertEqual(result["skipped_keys"], {})
+        self.assertEqual(result["settings"]["timeout"], 30)
+
     def test_a_working_timeout_is_never_shortened(self):
         # p99 sees only calls that finished; a long stream still in flight is
         # not evidence that the current ceiling is too high.
@@ -136,6 +155,21 @@ class ApplyTest(unittest.TestCase):
             report = tuning.tune(self.Client({"num_retries": 1}), apply=False)
         self.assertEqual(report["excluded_dead"], 1)
         self.assertEqual(report["evidence"]["failures"], 0)
+
+    def test_an_unreadable_blocked_lookup_stops_the_write(self):
+        outer = self
+
+        class Unreadable(outer.Client):
+            def get(self, path, timeout=None):
+                if path == "/model/info":
+                    return {"error_status": 503}
+                return super().get(path, timeout)
+
+        entries = [entry() for _ in range(40)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(Unreadable({"num_retries": 2}), apply=True)
+        self.assertEqual(report["error"], "model_info_unavailable")
+        self.assertEqual(report["status"], "503")
 
     def test_log_read_error_is_returned(self):
         with mock.patch.object(tuning, "fetch_logs", return_value=([], "http_500")):

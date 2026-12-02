@@ -110,6 +110,21 @@ class RequiredTest(unittest.TestCase):
         self.assertEqual(live.required("gemini-3.8-flash", [], PRICES), {})
 
 
+class TierHandoffTest(unittest.TestCase):
+    def test_handoffs_are_the_later_members_of_the_same_tier(self):
+        rows = [router(["a", "b", "c"])]
+        self.assertEqual(live.tier_handoffs(rows), {"a": ["b", "c"], "b": ["c"]})
+
+    def test_a_single_member_tier_has_no_handoff(self):
+        self.assertEqual(live.tier_handoffs([router(["only"])]), {})
+
+    def test_the_last_member_does_not_wrap_to_the_first(self):
+        # A cycle would make the fallback walk retry an exhausted tier.
+        handoffs = live.tier_handoffs([router(["a", "b"])])
+        self.assertNotIn("b", handoffs)
+        self.assertNotIn("a", handoffs.get("b", []))
+
+
 class SanitizeTest(unittest.TestCase):
     def rows(self, dead_terminal_blocked=True):
         return [
@@ -161,6 +176,26 @@ class SanitizeTest(unittest.TestCase):
         chain = live.edges_from(result["fallbacks"])["claude-haiku-5-5"]
         # Exact: a stale hop does not survive just because it was already there.
         self.assertNotIn("stale-model", chain)
+        self.assertEqual(chain[-1], result["terminal"])
+
+    def test_a_tier_handoff_survives_as_the_first_target(self):
+        rows = [router(["gpt-6.2-sol", "claude-sonnet-5-5"]),
+                row("gpt-6.2-sol"), row("claude-sonnet-5-5"), row("gemini-3.8-flash")]
+        # The written graph points straight at the resort; the tier says the
+        # score-equal sibling comes first, so a cooling member lands there.
+        settings = {"fallbacks": [{"gpt-6.2-sol": ["gemini-3.8-flash"]}]}
+        result = live.sanitize(rows, settings, PRICES)
+        chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
+        self.assertEqual(chain[0], "claude-sonnet-5-5")
+        self.assertEqual(chain[-1], result["terminal"])
+
+    def test_a_handoff_to_a_dead_sibling_still_ends_on_the_resort(self):
+        rows = [router(["gpt-6.2-sol", "claude-sonnet-5-5"]),
+                row("gpt-6.2-sol"), row("claude-sonnet-5-5", blocked=True),
+                row("gemini-3.8-flash")]
+        result = live.sanitize(rows, {"fallbacks": []}, PRICES)
+        chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
+        self.assertNotIn("claude-sonnet-5-5", chain)
         self.assertEqual(chain[-1], result["terminal"])
 
     def test_fails_closed_without_a_qualified_resort(self):

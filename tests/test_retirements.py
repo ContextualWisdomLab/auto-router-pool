@@ -203,6 +203,45 @@ class ReplacementSuggestionTest(unittest.TestCase):
             report["scheduled"][0]["suggested_replacement"]["model"], "gpt-5.1"
         )
 
+    def test_an_alias_row_is_not_a_candidate_but_its_target_is(self):
+        # LiteLLM repeats the target deployment under the alias name. Only the
+        # name the deployment declares for itself is a real group.
+        rows = [
+            {"model_name": "gpt-5.6-sol",
+             "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "shared", "key": "gpt-5.6-sol", "mode": "chat"}},
+            {"model_name": "gpt-4-legacy",
+             "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "shared", "key": "gpt-5.6-sol", "mode": "chat"}},
+        ]
+        modes, _, _, _, alive = retirements._registered_index(rows)
+        self.assertIn("gpt-5.6-sol", modes)
+        self.assertIn("gpt-5.6-sol", alive)
+        self.assertNotIn("gpt-4-legacy", modes)
+
+    def test_a_fully_blocked_group_is_not_a_replacement(self):
+        rows = self.ROWS + [{
+            "model_name": "gpt-6.2-sol",
+            "litellm_params": {"litellm_credential_name": "openai"},
+            "model_info": {"id": "g62", "mode": "chat", "blocked": True},
+        }]
+        report = {"scheduled": [{"model": "gpt-5"}], "expired": []}
+        retirements.attach_replacements(report, rows, {"gpt-5"})
+        self.assertNotEqual(
+            report["scheduled"][0]["suggested_replacement"]["model"], "gpt-6.2-sol"
+        )
+
+    def test_a_blocked_provider_successor_is_not_marked_registered(self):
+        rows = [{
+            "model_name": "gpt-5.6-sol",
+            "litellm_params": {"litellm_credential_name": "openai"},
+            "model_info": {"id": "b", "mode": "chat", "blocked": True},
+        }]
+        report = {"scheduled": [{"model": "o3", "replacement": "gpt-5.6-sol"}],
+                  "expired": []}
+        retirements.attach_replacements(report, rows, {"o3"})
+        self.assertFalse(report["scheduled"][0]["replacement_registered"])
+
     def test_an_unmatched_mode_yields_no_suggestion(self):
         rows = self.ROWS + [{
             "model_name": "text-embedding-3-large",
@@ -300,6 +339,17 @@ class RedirectTest(unittest.TestCase):
         self.assertEqual(result["retired"], [])
         self.assertEqual(client.calls, [])
 
+    def test_a_saved_decision_is_retried_after_its_deployment_is_gone(self):
+        # The deployment was deleted last run and the alias write failed. The
+        # replacement mode is no longer readable from the roster.
+        rows = [self.row("gpt-6-luna", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"o3"}, removed_ids={"1"}, existing={},
+            saved={"o3": "gpt-6-luna"},
+        )
+        self.assertEqual(plan["aliases"], {"o3": "gpt-6-luna"})
+        self.assertEqual(plan["actions"][0]["action"], "would_alias")
+
     def test_a_stale_alias_is_cleared(self):
         rows = [self.row("gpt-6-luna", "2")]
         plan = retirements.redirect_plan(
@@ -333,6 +383,26 @@ class RedirectTest(unittest.TestCase):
         )
         self.assertEqual(proxy.posts[0][0], "/config/update")
         self.assertEqual(actions[0]["action"], "aliased")
+
+
+class DerivedAliasTest(unittest.TestCase):
+    def test_a_redirect_is_identified_from_the_registry(self):
+        # The alias map was unreadable, but the shared deployment id still says
+        # one of these names is a redirect; the target declares itself.
+        rows = [
+            {"model_name": "gpt-5.6-sol",
+             "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "shared", "key": "gpt-5.6-sol"}},
+            {"model_name": "gpt-4-legacy",
+             "litellm_params": {"model": "openai/gpt-5.6-sol"},
+             "model_info": {"id": "shared", "key": "gpt-5.6-sol"}},
+        ]
+        self.assertEqual(retirements.derived_aliases(rows), {"gpt-4-legacy": ""})
+
+    def test_unique_deployments_are_not_aliases(self):
+        rows = [{"model_name": "solo", "litellm_params": {},
+                 "model_info": {"id": "one"}}]
+        self.assertEqual(retirements.derived_aliases(rows), {})
 
 
 class EnforcementTest(unittest.TestCase):
@@ -440,6 +510,40 @@ class EnforcementTest(unittest.TestCase):
             self.assertEqual(result["retired"][0]["model"], "old-model")
             self.assertEqual(result["retired_models"], ["old-model"])
             self.assertTrue((home / retirements.REPORT_FILE).exists())
+
+    def test_a_failed_alias_write_keeps_its_decision_for_the_next_run(self):
+        class AliasFailing(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append((path, body))
+                if path == "/config/update":
+                    return {"error_status": 500}
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            write(home, retirements.LEDGER_FILE, {"models": {
+                "old-model": {"model": "old-model", "retires_at": "2026-11-01"},
+            }})
+            retirements.sync(
+                AliasFailing(), self.ROWS, home, apply=True,
+                today=date(2026, 12, 1),
+            )
+            saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
+            self.assertEqual(saved, {"old-model": "live-model"})
+
+            # Next run: the deployment is gone, so nothing on the roster can
+            # still say what old-model was. The saved decision has to carry it.
+            rows = [row for row in self.ROWS if row["model_name"] != "old-model"]
+            result = retirements.sync(
+                FakeClient(), rows, home, apply=True, today=date(2026, 12, 1)
+            )
+            self.assertEqual(
+                [item for item in result["redirects"]
+                 if item.get("to") == "live-model"][0]["action"],
+                "aliased",
+            )
+            saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
+            self.assertEqual(saved, {})
 
 
 if __name__ == "__main__":

@@ -70,6 +70,38 @@ def tier_members(rows: list[dict]) -> set[str]:
     return members
 
 
+def tier_handoffs(rows: list[dict]) -> dict[str, list[str]]:
+    """``source -> later members of its own tier``, in the router's order.
+
+    A tier list is a pool, not a chain: LiteLLM picks one entry at random, and a
+    group whose deployments are all cooling down answers 429 before the next
+    entry is ever considered. The handoff therefore has to be a fallback edge,
+    and it has to come from the tier order rather than a written list.
+
+    Only later members are returned. Wrapping the last member back to the first
+    would close a cycle, and a cycle makes the fallback walk repeat a tier it has
+    already exhausted; the last member simply drops to the resort chain instead.
+    """
+    out: dict[str, list[str]] = {}
+    for row in rows:
+        if row["model_name"] not in ROUTERS:
+            continue
+        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+        for names in (config.get("tiers") or {}).values():
+            order = list(dict.fromkeys(name for name in names or () if name))
+            if len(order) < 2:
+                continue
+            for index, source in enumerate(order):
+                tail = order[index + 1:]
+                if not tail:
+                    continue
+                later = out.setdefault(source, [])
+                for target in tail:
+                    if target not in later:
+                        later.append(target)
+    return out
+
+
 def blended_price(prices: dict, name: str) -> float | None:
     entry = prices.get(name) or {}
     pin, pout = entry.get("input_cost_per_token"), entry.get("output_cost_per_token")
@@ -130,6 +162,9 @@ def required(terminal: str, rows: list[dict], prices: dict,
     stays inside one price class, and the terminal itself is last.
 
     The resort keeps no chain of its own on purpose: it is the end of the graph.
+    A tier's later members lead each chain (see ``tier_handoffs``) and the resort
+    hop closes it, so a cooling tier member hands to its sibling rather than
+    leaving the tier on the first failure.
     """
     facts = group_facts(rows)
     used = {family(terminal)}
@@ -153,9 +188,15 @@ def required(terminal: str, rows: list[dict], prices: dict,
         ),
         key=rank,
     )
+    handoffs = tier_handoffs(rows)
     sources = (tier_members(rows) | set(extra)) - {terminal}
     return {
-        source: live[:3] + [terminal]
+        # The tier's later members come first so a cooling group hands over to a
+        # score-equal sibling; the resort chain still terminates every walk.
+        source: list(dict.fromkeys(
+            [name for name in handoffs.get(source, []) if name != terminal]
+            + live[:3] + [terminal]
+        ))
         for source in sorted(sources)
     }
 

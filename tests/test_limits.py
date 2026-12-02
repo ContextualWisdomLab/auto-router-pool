@@ -8,9 +8,10 @@ def row(name, identifier="id-1", tpm=None, rpm=None):
             "model_info": {"id": identifier, "tpm": tpm, "rpm": rpm}}
 
 
-def entry(minute, ok=True, tokens=100, group="g", second=0):
+def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None):
     return {
         "model_group": group,
+        "model_id": model_id,
         "status": "success" if ok else "failure",
         "startTime": f"2026-12-02T05:{minute:02d}:{second:02d}+00:00",
         "total_tokens": tokens,
@@ -46,6 +47,23 @@ class ObservedLimitsTest(unittest.TestCase):
             entry(1), entry(2), entry(3),
         ])
         self.assertEqual(found["g"]["minutes"], 3)
+
+
+class ObservedDeploymentLimitsTest(unittest.TestCase):
+    def test_a_deployment_is_measured_on_its_own_traffic(self):
+        # Two deployments of one group, each answering one request a minute:
+        # the group total would say two, but neither deployment carried two.
+        found = limits.observed_deployment_limits([
+            entry(1, model_id="id-1"), entry(2, model_id="id-1"),
+            entry(3, model_id="id-1"),
+            entry(1, model_id="id-2"), entry(2, model_id="id-2"),
+            entry(3, model_id="id-2"),
+        ])
+        self.assertEqual(found["id-1"]["rpm"], 1)
+        self.assertEqual(found["id-2"]["rpm"], 1)
+
+    def test_rows_without_a_deployment_id_are_not_attributed(self):
+        self.assertEqual(limits.observed_deployment_limits([entry(1), entry(2)]), {})
 
 
 class UnknownTest(unittest.TestCase):
@@ -91,15 +109,46 @@ class ApplyTest(unittest.TestCase):
             client, [row("a")], {"a": {"rpm": 5, "tpm": 500}}, apply=False
         )
         self.assertEqual(client.patches, [])
-        self.assertEqual(report["would_write"][0]["rpm"], 5)
+        self.assertEqual(
+            report["would_write"][0]["deployments"][0]["fields"],
+            {"rpm": 5, "tpm": 500},
+        )
 
-    def test_an_applied_run_writes_every_deployment_of_the_group(self):
+    def test_only_the_unstated_fields_are_patched(self):
+        # The operator already claimed tpm=10; the measurement is a floor and
+        # must not overwrite a stated ceiling.
+        client = self.Client()
+        limits.apply_limits(
+            client, [row("a", "id-1", tpm=10)],
+            {"a": {"rpm": 5, "tpm": 500}}, apply=True,
+        )
+        self.assertEqual(client.patches[0][1]["model_info"], {"id": "id-1", "rpm": 5})
+
+    def test_a_group_total_is_not_written_onto_each_deployment(self):
         client = self.Client()
         report = limits.apply_limits(
-            client,
-            [row("a", "id-1"), row("a", "id-2", tpm=1, rpm=1)],
-            {"a": {"rpm": 5, "tpm": 500}},
-            apply=True,
+            client, [row("a", "id-1"), row("a", "id-2")],
+            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
+        )
+        self.assertEqual(client.patches, [])
+        self.assertEqual(report["would_write"], [])
+
+    def test_a_per_deployment_measurement_wins_over_the_group_total(self):
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a", "id-1"), row("a", "id-2")],
+            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
+            deployments={"id-2": {"rpm": 50, "tpm": 4000}},
+        )
+        self.assertEqual(len(report["written"]), 1)
+        self.assertEqual(client.patches[0][0], "/model/id-2/update")
+        self.assertEqual(client.patches[0][1]["model_info"]["rpm"], 50)
+
+    def test_an_applied_run_writes_every_unknown_deployment_of_a_single_group(self):
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a", "id-1")],
+            {"a": {"rpm": 5, "tpm": 500}}, apply=True,
         )
         self.assertEqual(len(report["written"]), 1)
         self.assertEqual(client.patches[0][1]["model_info"]["tpm"], 500)

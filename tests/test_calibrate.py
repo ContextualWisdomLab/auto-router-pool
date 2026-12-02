@@ -60,6 +60,25 @@ class MultiplierTest(unittest.TestCase):
         self.assertEqual(calibrate.effort_of(row), "high")
 
 
+class RecentTest(unittest.TestCase):
+    def entry_at(self, moment):
+        return {"model_group": "g", "status": "success",
+                "model_id": "id", "startTime": f"2026-12-0{moment}+00:00"}
+
+    def test_only_the_last_day_survives(self):
+        # A rate is a claim about the provider *now*; a five-day-old burst is
+        # not evidence that the provider allows it today.
+        now = 1796212800.0  # 2026-12-02T12:00:00Z
+        kept = calibrate.recent(
+            [self.entry_at(1), self.entry_at(2)], hours=24, now=now
+        )
+        self.assertEqual([row["startTime"] for row in kept], ["2026-12-02+00:00"])
+
+    def test_an_unreadable_timestamp_is_kept(self):
+        kept = calibrate.recent([{"startTime": "not a date"}], now=1796256000.0)
+        self.assertEqual(len(kept), 1)
+
+
 class FetchTest(unittest.TestCase):
     def test_pages_stop_at_a_short_page(self):
         calls = []

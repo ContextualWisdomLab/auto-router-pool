@@ -38,6 +38,10 @@ LEDGER_FILE = "model-retirements.json"
 DECLARED_FILE = "auto-pool-retirements.json"
 LEGACY_FILE = "retired-commercial-models.json"
 REPORT_FILE = "model-retirement-report.json"
+# The alias decision outlives the deployment that justified it: a deleted
+# model's mode cannot be re-read, so a failed alias write has to be retryable
+# from what was decided before the delete.
+REPLACEMENT_FILE = "auto-pool-retirement-replacements.json"
 LEAD_DAYS = 30
 
 # A *retirement* date stops inference. Azure names its inference shutdown
@@ -382,12 +386,32 @@ def _version_key(name: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", name))
 
 
-def _registered_index(rows: list[dict]) -> tuple[dict, dict, set, set]:
-    """Mode, credentials, router groups and pool members from the registry."""
+def _is_alias_row(name: str, params: dict, info: dict, shared: bool) -> bool:
+    """Whether this row is a redirect rather than the deployment itself.
+
+    LiteLLM repeats the target deployment under every alias name, so a shared id
+    says only that *some* name is a redirect. The deployment declares its own
+    name in ``model_info.key`` and in the upstream route, and that is the name a
+    replacement may point at; the rest are redirects. When nothing declares a
+    name, a shared id cannot be attributed, so every row is treated as a
+    redirect -- as before -- rather than double-counting one deployment.
+    """
+    if not shared:
+        return False
+    route = str(params.get("model") or "")
+    own = {str(info.get("key") or ""), route.rsplit("/", 1)[-1]} - {""}
+    if not own:
+        return True
+    return name not in own
+
+
+def _registered_index(rows: list[dict]) -> tuple[dict, dict, set, set, set]:
+    """Mode, credentials, routers, pool members and live groups."""
     modes: dict[str, str] = {}
     creds: dict[str, set[str]] = {}
     routers: set[str] = set()
     pool: set[str] = set()
+    alive: set[str] = set()
     id_names: dict[str, set[str]] = {}
     for row in rows:
         identifier = (row.get("model_info") or {}).get("id")
@@ -406,15 +430,19 @@ def _registered_index(rows: list[dict]) -> tuple[dict, dict, set, set]:
                 pool.update(entries)
             continue
         identifier = info.get("id")
-        if not identifier or len(id_names.get(identifier, ())) > 1:
-            # An alias has no deployment of its own; LiteLLM repeats the target
-            # deployment under the alias name. It is not a candidate either way.
+        if not identifier:
             continue
+        shared = len(id_names.get(identifier, ())) > 1
+        if _is_alias_row(name, params, info, shared):
+            # An alias has no deployment of its own; its name is a redirect.
+            continue
+        if not info.get("blocked"):
+            alive.add(name)
         modes.setdefault(name, str(info.get("mode") or "chat").lower())
         credential = params.get("litellm_credential_name")
         if isinstance(credential, str) and credential:
             creds.setdefault(name, set()).add(credential)
-    return modes, creds, routers, pool
+    return modes, creds, routers, pool, alive
 
 
 def suggest_replacement(name: str, rows: list[dict], retired: set[str]) -> dict | None:
@@ -424,7 +452,7 @@ def suggest_replacement(name: str, rows: list[dict], retired: set[str]) -> dict 
     the retired model's credential, then by being one the routers already use,
     then by the newest version. A retired model is never suggested.
     """
-    modes, creds, routers, pool = _registered_index(rows)
+    modes, creds, routers, pool, alive = _registered_index(rows)
     mode = modes.get(name)
     if mode is None:
         return None
@@ -435,6 +463,9 @@ def suggest_replacement(name: str, rows: list[dict], retired: set[str]) -> dict 
         if (
             candidate == name or candidate in retired or candidate in routers
             or candidate.startswith("__") or candidate_mode != mode
+            # A group whose every deployment is blocked answers nothing; an
+            # alias onto it would fail the call it was created to preserve.
+            or candidate not in alive
         ):
             continue
         key = (
@@ -456,13 +487,33 @@ def suggest_replacement(name: str, rows: list[dict], retired: set[str]) -> dict 
     return {"model": candidate, "reason": reason}
 
 
+def load_replacements(home: Path) -> dict[str, str]:
+    """Saved ``retired name -> replacement`` decisions from earlier runs."""
+    path = home / REPLACEMENT_FILE
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text() or "{}")
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {
+        name: target
+        for name, target in payload.items()
+        if isinstance(name, str) and name and isinstance(target, str) and target
+    }
+
+
+def save_replacements(home: Path, decisions: dict[str, str]) -> None:
+    write_atomic(home / REPLACEMENT_FILE, dict(sorted(decisions.items())))
+
+
 def attach_replacements(report: dict, rows: list[dict], retired: set[str]) -> None:
     """Add the provider's successor, or a measured local stand-in."""
-    registered = {
-        str(row.get("model_name") or "")
-        for row in rows
-        if (row.get("model_info") or {}).get("id")
-    }
+    # Provisional, not merely present: a successor whose deployments are all
+    # blocked would turn a working name into a failing one.
+    _, _, _, _, registered = _registered_index(rows)
     for bucket in ("scheduled", "expired"):
         for record in report.get(bucket) or []:
             if record.get("replacement"):
@@ -470,6 +521,36 @@ def attach_replacements(report: dict, rows: list[dict], retired: set[str]) -> No
             found = suggest_replacement(record["model"], rows, retired)
             if found and found["model"] != record.get("replacement"):
                 record["suggested_replacement"] = found
+
+
+def derived_aliases(rows: list[dict]) -> dict[str, str]:
+    """Alias names inferred from the registry when the alias map is unreadable.
+
+    LiteLLM repeats a target's deployment under each alias name and the target
+    is the name the deployment declares for itself, so redirects can still be
+    identified without ``/router/settings``. The target is not recovered -- the
+    value is empty -- which is enough to keep a redirect out of probes and
+    tiers, the two things an unreadable map used to leak into.
+    """
+    id_names: dict[str, set[str]] = {}
+    params_by_name: dict[str, dict] = {}
+    info_by_name: dict[str, dict] = {}
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        identifier = (row.get("model_info") or {}).get("id")
+        if not name or not identifier:
+            continue
+        id_names.setdefault(identifier, set()).add(name)
+        params_by_name.setdefault(name, row.get("litellm_params") or {})
+        info_by_name.setdefault(name, row.get("model_info") or {})
+    aliases: dict[str, str] = {}
+    for names in id_names.values():
+        if len(names) < 2:
+            continue
+        for name in names:
+            if _is_alias_row(name, params_by_name[name], info_by_name[name], True):
+                aliases[name] = ""
+    return aliases
 
 
 def current_aliases(client) -> dict | None:
@@ -488,12 +569,19 @@ def current_aliases(client) -> dict | None:
     return aliases if isinstance(aliases, dict) else None
 
 
-def _successor(record: dict) -> str | None:
-    """The provider's registered successor, else the local stand-in."""
+def _successor(record: dict, saved: dict | None = None) -> str | None:
+    """The provider's registered successor, else the local stand-in.
+
+    ``saved`` is the decision recorded before the deployment was deleted. A
+    retired model's mode can only be read while a deployment of it still exists,
+    so the decision has to outlive the deletion for a retried alias write.
+    """
     if record.get("replacement_registered"):
         return record["replacement"]
     suggestion = record.get("suggested_replacement") or {}
-    return suggestion.get("model")
+    if suggestion.get("model"):
+        return suggestion["model"]
+    return (saved or {}).get(str(record.get("model") or ""))
 
 
 def redirect_plan(
@@ -502,6 +590,7 @@ def redirect_plan(
     retired: set[str],
     removed_ids: set[str] | None = None,
     existing: dict | None = None,
+    saved: dict | None = None,
 ) -> dict:
     """Alias an expired group name onto a live replacement group.
 
@@ -544,7 +633,7 @@ def redirect_plan(
 
     def resolve(name: str) -> str | None:
         seen = {name}
-        target = _successor(by_model.get(name) or {})
+        target = _successor(by_model.get(name) or {"model": name}, saved)
         while target:
             if target in seen:
                 return None
@@ -571,12 +660,16 @@ def redirect_plan(
             actions.append({"from": source, "to": target, "action": "would_clear"})
             del aliases[source]
 
-    for name, record in sorted(by_model.items()):
+    # A saved decision outlives the record it came from: the deployment may be
+    # long deleted while its alias write is still owed.
+    for name in sorted(set(by_model) | set(saved or {})):
+        record = by_model.get(name) or {"model": name}
         # A group deleted before this feature existed is still known by its
         # provider successor; a name the proxy never carried is not aliased on
         # a guess alone.
         if name in surviving or (
             name not in known and not record.get("replacement_registered")
+            and name not in (saved or {})
         ):
             continue
         target = resolve(name)
@@ -726,6 +819,17 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
     result["expired"].sort(
         key=lambda record: (record.get("retires_at") or "9999", record["model"])
     )
+    # Record every alias decision *before* anything is deleted. The decision
+    # comes from the deployment that still exists right now; once it is gone
+    # ``suggest_replacement`` has no mode to match, and a failed alias write
+    # would stay failed forever.
+    decisions = load_replacements(home)
+    for record in result["expired"]:
+        target = _successor(record)
+        if target and target != record["model"]:
+            decisions[record["model"]] = target
+    save_replacements(home, decisions)
+
     existing = current_aliases(client)
     aliases = set(existing or {})
     result.update(retire_expired(client, rows, names, apply=apply, aliases=aliases))
@@ -734,9 +838,23 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
         result["redirects"] = [{"action": "skipped",
                                 "detail": "router_settings_unavailable"}]
     else:
-        plan = redirect_plan(result, rows, names, removed_ids=removed, existing=existing)
+        plan = redirect_plan(
+            result, rows, names, removed_ids=removed, existing=existing,
+            saved=decisions,
+        )
         apply_redirects(client, plan["aliases"], plan["actions"], apply)
         result["redirects"] = plan["actions"]
+        if apply:
+            # A written alias is the recovery state now; keep only the decisions
+            # that still have a write to retry.
+            aliased = {
+                action["from"] for action in plan["actions"]
+                if action.get("action") == "aliased"
+            }
+            if aliased:
+                save_replacements(
+                    home, {k: v for k, v in decisions.items() if k not in aliased}
+                )
     result["retired_models"] = sorted(names)
     write_atomic(home / REPORT_FILE, result)
     return result

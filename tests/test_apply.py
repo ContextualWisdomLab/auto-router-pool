@@ -204,6 +204,17 @@ class AutoFallbackTest(unittest.TestCase):
             "router_settings": {"fallbacks": [{"other": ["keep"]}]}
         })])
 
+    def test_every_auto_router_edge_is_removed(self):
+        # ``auto-strix`` is the same kind of second router as ``auto``: leaving
+        # it lets a failed tier retry outside the tier map.
+        client = FallbackClient({"current_values": {"fallbacks": [
+            {"auto": ["old"]}, {"auto-strix": ["old"]},
+            {"auto-classify": ["old"]}, {"other": ["keep"]},
+        ]}})
+        self.assertTrue(apply.clear_auto_fallback(client))
+        self.assertEqual(client.posts[0][1]["router_settings"]["fallbacks"],
+                         [{"other": ["keep"]}])
+
     def test_an_absent_auto_edge_is_not_rewritten(self):
         client = FallbackClient({"current_values": {"fallbacks": [
             {"other": ["keep"]}
@@ -544,19 +555,18 @@ class TierFallbackTest(unittest.TestCase):
                 {"source": "cheap", "target": "mid"},
                 {"source": "cheap", "target": "premium"},
                 {"source": "mid", "target": "premium"},
-                # The most expensive member has no later sibling, and leaving it
-                # with nowhere to go is the 429 this pass exists to stop.
-                {"source": "premium", "target": "cheap"},
             ],
         )
         self.assertEqual(client.posts[0][0], "/config/update")
 
-    def test_the_last_tier_member_fails_over_to_the_tier_start(self):
+    def test_the_last_tier_member_gets_no_wrapping_edge(self):
+        # Wrapping to the tier start closes a loop. The last member already has
+        # the resort chain ``live.sanitize`` appends to every group.
         client = TierFallbackClient([])
         result = apply.ensure_tier_fallbacks(
             client, self.rows(["cheap", "mid"]), apply=True
         )
-        self.assertIn({"source": "mid", "target": "cheap"}, result["added"])
+        self.assertNotIn({"source": "mid", "target": "cheap"}, result["added"])
 
     def test_a_single_member_tier_gets_no_edge(self):
         client = TierFallbackClient([])
@@ -573,12 +583,14 @@ class TierFallbackTest(unittest.TestCase):
         )
         self.assertNotIn({"source": "cheap", "target": "mid"}, result["added"])
 
-    def test_a_ring_inside_one_tier_is_allowed(self):
+    def test_a_loop_inside_one_tier_is_refused(self):
+        # ``mid`` already hands to ``cheap``; adding the reverse would make the
+        # fallback walk retry members it has already exhausted.
         client = TierFallbackClient([{"mid": ["cheap"]}])
         result = apply.ensure_tier_fallbacks(
             client, self.rows(["cheap", "mid"]), apply=True
         )
-        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
+        self.assertNotIn({"source": "cheap", "target": "mid"}, result["added"])
 
     def test_existing_edges_are_preserved_and_not_duplicated(self):
         client = TierFallbackClient([{"cheap": ["other"]}])
@@ -592,8 +604,5 @@ class TierFallbackTest(unittest.TestCase):
     def test_a_preview_writes_nothing(self):
         client = TierFallbackClient([])
         result = apply.ensure_tier_fallbacks(client, self.rows(["a", "b"]))
-        self.assertEqual(
-            result["added"],
-            [{"source": "a", "target": "b"}, {"source": "b", "target": "a"}],
-        )
+        self.assertEqual(result["added"], [{"source": "a", "target": "b"}])
         self.assertEqual(client.posts, [])
