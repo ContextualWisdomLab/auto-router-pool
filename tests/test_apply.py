@@ -544,18 +544,41 @@ class TierFallbackTest(unittest.TestCase):
                 {"source": "cheap", "target": "mid"},
                 {"source": "cheap", "target": "premium"},
                 {"source": "mid", "target": "premium"},
+                # The most expensive member has no later sibling, and leaving it
+                # with nowhere to go is the 429 this pass exists to stop.
+                {"source": "premium", "target": "cheap"},
             ],
         )
         self.assertEqual(client.posts[0][0], "/config/update")
 
-    def test_an_edge_that_would_close_a_cycle_is_skipped(self):
+    def test_the_last_tier_member_fails_over_to_the_tier_start(self):
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertIn({"source": "mid", "target": "cheap"}, result["added"])
+
+    def test_a_single_member_tier_gets_no_edge(self):
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(client, self.rows(["only"]), apply=True)
+        self.assertEqual(result["added"], [])
+
+    def test_a_cycle_that_leaves_the_tier_is_still_skipped(self):
+        # ``mid`` already reaches ``cheap`` through a group outside the tier, so
+        # closing it here would turn a price-equal handoff into a loop across
+        # tiers -- which is the shape that produced premium redirects before.
+        client = TierFallbackClient([{"mid": ["outside"]}, {"outside": ["cheap"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertNotIn({"source": "cheap", "target": "mid"}, result["added"])
+
+    def test_a_ring_inside_one_tier_is_allowed(self):
         client = TierFallbackClient([{"mid": ["cheap"]}])
         result = apply.ensure_tier_fallbacks(
             client, self.rows(["cheap", "mid"]), apply=True
         )
-        self.assertEqual(result["added"], [])
-        self.assertFalse(result["written"])
-        self.assertEqual(client.posts, [])
+        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
 
     def test_existing_edges_are_preserved_and_not_duplicated(self):
         client = TierFallbackClient([{"cheap": ["other"]}])
@@ -569,5 +592,8 @@ class TierFallbackTest(unittest.TestCase):
     def test_a_preview_writes_nothing(self):
         client = TierFallbackClient([])
         result = apply.ensure_tier_fallbacks(client, self.rows(["a", "b"]))
-        self.assertEqual(result["added"], [{"source": "a", "target": "b"}])
+        self.assertEqual(
+            result["added"],
+            [{"source": "a", "target": "b"}, {"source": "b", "target": "a"}],
+        )
         self.assertEqual(client.posts, [])
