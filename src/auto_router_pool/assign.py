@@ -279,6 +279,49 @@ def unreliable(rates: dict | None) -> set[str]:
     }
 
 
+def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float]:
+    """``(input USD, output USD)`` for one run, split the way billing is.
+
+    The pool's first two goals are separate because the two prices move
+    independently: a model can be cheap to prompt and expensive to think, and a
+    blended number would hide which one the role is paying for.
+    """
+    mix = PROFILES[profile] if isinstance(profile, str) else profile
+    multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
+    return (
+        (rung.get("in") or 0) * mix["in"] / 1000,
+        (rung.get("out") or 0) * mix["out"] * multiplier / 1000,
+    )
+
+
+def _goal(role: str, options, rates: dict | None, capacities: dict | None):
+    """One role as a lexicographic program over the six measured goals."""
+    from .optimize import Goal
+
+    profile = ROLE_PROFILE[role]
+    measured = [(name, rung) for name, rung in options if isinstance(rung, dict)]
+    if not measured:
+        return None
+    columns = {name: [] for name, _ in Goal.__dataclass_fields__.items()
+               if name not in ("names", "floor_intel", "floor_success")}
+    for name, rung in measured:
+        input_usd, output_usd = split_cost(rung, profile)
+        columns["in_usd"].append(input_usd)
+        columns["out_usd"].append(output_usd)
+        columns["intel"].append(float(rung.get("index") or 0.0))
+        rate = _rate(rates, name)
+        # A group with no logged calls is not excluded by the reliability floor,
+        # so it enters at the floor instead of at zero.
+        columns["success"].append(RELIABILITY_FLOOR if rate is None else rate)
+        capacity = (capacities or {}).get(name) or {}
+        columns["tpm"].append(float(capacity.get("tpm") or 0))
+        columns["rpm"].append(float(capacity.get("rpm") or 0))
+    goal = Goal(names=[name for name, _ in measured], **columns)
+    goal.floor_intel = max(columns["intel"]) - ROLE_TOL[role]
+    goal.floor_success = None
+    return goal
+
+
 def _stabler(options, best, rates: dict | None, profile: str):
     """A slightly dearer option that fails less, or ``best`` unchanged.
 
@@ -300,7 +343,8 @@ def _stabler(options, best, rates: dict | None, profile: str):
 
 
 def roles(ladders: dict, previous: dict | None = None,
-          rates: dict | None = None) -> dict[str, tuple | None]:
+          rates: dict | None = None, capacities: dict | None = None
+          ) -> dict[str, tuple | None]:
     """Role assignment as a linear program over the measured ladders.
 
     ::
@@ -350,6 +394,18 @@ def roles(ladders: dict, previous: dict | None = None,
         # once the retry is billed. A proven-stabler option inside the slack
         # wins instead.
         best = _stabler(options, best, rates, ROLE_PROFILE[role])
+        # Then the lexicographic program: it keeps the role's quality floor as a
+        # constraint and orders the remaining ties by input USD, output USD,
+        # intelligence, success, TPM and RPM -- one LP per goal, no weights.
+        goal = _goal(role, options, rates, capacities)
+        if goal is not None:
+            from .optimize import choose_model
+
+            winner = choose_model(goal)
+            if winner is not None:
+                found = next(((name, rung) for name, rung in options if name == winner), None)
+                if found is not None:
+                    best = found
         incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
         if best is not None and isinstance(incumbent, str):
             held = next(((name, rung) for name, rung in options if name == incumbent), None)
