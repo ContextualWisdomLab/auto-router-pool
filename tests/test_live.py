@@ -151,6 +151,15 @@ class TierChainTest(unittest.TestCase):
         backward = "x" in handoffs.get("y", [])
         self.assertTrue(forward != backward)
 
+    def test_the_last_tier_member_is_still_a_sibling(self):
+        # In [a, b] only ``a`` is a handoff *key*, but ``b`` is still the sibling
+        # a chain has to lead with; leading with the resort must be rewritten.
+        rows = [router(["a", "b"]), row("a"), row("b"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+        settings = {"fallbacks": [{"a": ["gemini-3.8-flash", "b"]}]}
+        result = live.sanitize(rows, settings, PRICES)
+        self.assertEqual(live.edges_from(result["fallbacks"])["a"][0], "b")
+
     def test_the_handoff_leads_the_chain(self):
         chains = live.required({"chat": "gemini-3.8-flash"}, self.rows(), PRICES)
         self.assertEqual(chains["a"][0], "b")
@@ -237,6 +246,21 @@ class SanitizeTest(unittest.TestCase):
         chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
         self.assertNotIn("claude-sonnet-5-5", chain)
         self.assertEqual(chain[-1], result["terminal"])
+
+    def test_the_inferred_incumbent_does_not_depend_on_edge_order(self):
+        # Both ends appear once, so the counts tie. Insertion order follows the
+        # graph the run is about to rewrite; the name has to break the tie or
+        # the terminal flips and the whole graph is rewritten every tick.
+        rows = [router(["a"]), row("a"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+        forwards = live.sanitize(
+            rows, {"fallbacks": [{"a": ["claude-sonnet-5-5", "gemini-3.8-flash"]}]}, PRICES
+        )
+        backwards = live.sanitize(
+            rows, {"fallbacks": [{"a": ["gemini-3.8-flash", "claude-sonnet-5-5"]}]}, PRICES
+        )
+        self.assertEqual(forwards["terminal"], "claude-sonnet-5-5")
+        self.assertEqual(backwards["terminal"], forwards["terminal"])
 
     def test_fails_closed_without_a_qualified_resort(self):
         rows = [router(["gpt-6.2-sol"]), row("gpt-6.2-sol"), row("grok-4.7", blocked=True)]

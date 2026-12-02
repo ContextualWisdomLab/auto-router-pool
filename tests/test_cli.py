@@ -527,6 +527,21 @@ class DeploymentHealthTest(unittest.TestCase):
                     "error": "Rate limit exceeded for model budget-chat"}]}}
         self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
 
+    def test_a_bare_429_in_an_endpoint_report_is_still_a_rate_limit(self):
+        # The status is direct evidence even when the snippet is only the code.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"unhealthy_endpoints": [
+                    {"error": "429"}]}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
+
+    def test_an_endpoint_budget_error_with_a_cost_holding_429_is_a_budget(self):
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"unhealthy_endpoints": [{
+                    "error": "Budget has been exceeded! Current cost: 4.429"}]}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
     def test_a_cost_containing_429_is_not_a_rate_limit(self):
         # LiteLLM renders ``Current cost: 4.429``; the digits are not a status.
         class Plain:

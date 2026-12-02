@@ -577,6 +577,32 @@ class EnforcementTest(unittest.TestCase):
             saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
             self.assertEqual(saved, {})
 
+    def test_a_pending_chain_resolves_past_the_hop_written_this_run(self):
+        # ``a`` still has a manual deployment, so its alias stays pending. Its
+        # saved ``a -> b`` must not outlive ``b -> c`` as a dead middle hop: the
+        # decision is re-recorded against the final live target.
+        rows = [
+            {"model_name": "a", "litellm_params": {"model": "openai/a"},
+             "model_info": {"id": "m1"}},
+            {"model_name": "b", "litellm_params": {"model": "openai/b"},
+             "model_info": {"id": "o2",
+                            "credential_auto_sync": "credential-auto-sync-v1"}},
+            {"model_name": "c", "litellm_params": {"model": "openai/c"},
+             "model_info": {"id": "o3"}},
+        ]
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            write(home, retirements.LEDGER_FILE, {"models": {
+                "a": {"model": "a", "retires_at": "2026-11-01"},
+                "b": {"model": "b", "retires_at": "2026-11-01"},
+            }})
+            write(home, retirements.REPLACEMENT_FILE, {"a": "b", "b": "c"})
+            retirements.sync(
+                FakeClient(), rows, home, apply=True, today=date(2026, 12, 1)
+            )
+            saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
+            self.assertEqual(saved, {"a": "c"})
+
 
 if __name__ == "__main__":
     unittest.main()

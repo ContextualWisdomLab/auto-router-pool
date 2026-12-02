@@ -204,6 +204,10 @@ def deployment_health_detail(
             return "rate_limited", error
         if budget_exceeded(error):
             return "budget_exceeded", error
+        # The report answered 429 itself: a bare ``429`` string is not a rate
+        # limit *phrase*, but the status is direct evidence and is kept.
+        if result.get("error_status") == 429:
+            return "rate_limited", error
         return "unhealthy", error
     # A gateway over its key budget can answer with 400/402/422 and no health
     # report at all (``{"error": {"message": "Budget has been exceeded"}}``).

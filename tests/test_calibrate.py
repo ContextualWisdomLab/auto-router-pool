@@ -103,9 +103,12 @@ class FetchTest(unittest.TestCase):
                 return {"data": [{"model": "a"}]}
 
         calibrate.fetch_logs(Fake(), days=1, models=["a", "b"], spread=False)
+        # The queries run on a thread pool, so only the set and count are fixed.
         self.assertEqual(len(calls), 2)
-        self.assertIn("model=a", calls[0])
-        self.assertIn("model=b", calls[1])
+        self.assertEqual(
+            sorted(call.split("model=")[1].split("&")[0] for call in calls),
+            ["a", "b"],
+        )
 
     def test_api_error_is_reported_not_raised(self):
         class Fake:

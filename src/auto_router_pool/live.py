@@ -268,7 +268,14 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
     edges = edges_from(settings.get("fallbacks"))
     if incumbent is None:
         counts = Counter(target for targets in edges.values() for target in targets)
-        incumbent = counts.most_common(1)[0][0] if counts else None
+        # Every chain ends on the same group, so the most common target is the
+        # incumbent -- and several groups tie when the chains are alike. Break
+        # the tie by name: insertion order follows the graph we are about to
+        # rewrite, and would flip the terminal back and forth each run.
+        top = max(counts.values()) if counts else 0
+        incumbent = min(
+            (name for name, count in counts.items() if count == top), default=None
+        )
     terminal, fact = choose_terminal(rows, prices, tier_members(rows), incumbent)
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
@@ -286,7 +293,7 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
     for chosen in set(terminals.values()):
         edges[chosen] = []
     changes = []
-    handoff_names = set(tier_handoffs(rows))
+    handoffs = tier_handoffs(rows)
     for source, wanted in required(terminals, rows, prices, frozenset(edges)).items():
         kind = kinds.get(source, "chat")
         current = edges.get(source, [])
@@ -304,7 +311,13 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
             # its order follows the inferred terminal, which can shift between
             # runs. The sibling-first prefix is different -- it is the handoff
             # policy, so a chain that does not lead with it is rewritten.
-            siblings = [target for target in filtered if target in handoff_names]
+            # Only *this* source's later members are siblings: the last member
+            # of a tier is nobody's handoff key, but it is still a sibling of
+            # every member before it.
+            siblings = [
+                target for target in filtered
+                if target in (handoffs.get(source) or ())
+            ]
             if set(filtered) == set(current) and current[:len(siblings)] == siblings:
                 filtered = current
         if filtered != current:

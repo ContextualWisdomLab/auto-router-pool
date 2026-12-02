@@ -645,11 +645,12 @@ def redirect_plan(
             if target in seen:
                 return None
             seen.add(target)
-            if target not in retired:
-                # A saved decision outlives the roster it came from: the group
-                # it names can be blocked by the time the alias write is
-                # retried, and an alias onto a dead group is worse than none.
-                return target if target in alive else None
+            if target not in retired and target in alive:
+                return target
+            # A saved decision outlives the roster it came from: the group it
+            # names can be blocked or gone by the time the alias write is
+            # retried. Follow its own saved successor rather than writing an
+            # alias onto a dead group.
             # The chain is followed through the same saved decisions: the first
             # hop's recorded successor may itself have been recorded before its
             # deployment was deleted.
@@ -865,9 +866,14 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
                 if action.get("action") == "aliased"
             }
             if aliased:
-                save_replacements(
-                    home, {k: v for k, v in decisions.items() if k not in aliased}
-                )
+                remaining = {k: v for k, v in decisions.items() if k not in aliased}
+                # A hop another pending chain points at has to outlive its own
+                # successful write: dropping ``b -> c`` because ``b`` is now
+                # aliased would leave ``a -> b`` resolving to a name whose
+                # deployment is already deleted.
+                referenced = set(remaining.values())
+                kept = {k: v for k, v in decisions.items() if k in referenced}
+                save_replacements(home, {**remaining, **kept})
     result["retired_models"] = sorted(names)
     write_atomic(home / REPORT_FILE, result)
     return result

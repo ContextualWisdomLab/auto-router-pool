@@ -591,6 +591,23 @@ class TierFallbackTest(unittest.TestCase):
         result = apply.ensure_tier_fallbacks(client, self.rows(["only"]), apply=True)
         self.assertEqual(result["added"], [])
 
+    def test_a_failed_readback_is_not_reported_as_written(self):
+        class ReadbackFailing(TierFallbackClient):
+            reads = 0
+
+            def get(self, path):
+                self.reads += 1
+                if self.reads > 1:
+                    return {"error_status": 503}
+                return super().get(path)
+
+        client = ReadbackFailing([])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertFalse(result["written"])
+        self.assertEqual(result["error"], "readback_503")
+
     def test_a_cycle_that_leaves_the_tier_is_still_skipped(self):
         # ``mid`` already reaches ``cheap`` through a group outside the tier, so
         # closing it here would turn a price-equal handoff into a loop across
