@@ -517,6 +517,82 @@ def _probe_fixture(client, model: str, prompt: str, expected: str) -> dict:
     return {"passed": expected in content.strip().lower()}
 
 
+# A router deployment is not an upstream: it is the entry point the client names.
+# Cooling it answers 429 for every request -- including the models that are
+# healthy -- so it is pinned open while its members keep their own cooldowns.
+# LiteLLM reads these per-deployment overrides from ``model_info`` first.
+ROUTER_COOLDOWN_EXEMPT = {"allowed_fails": 1_000_000, "cooldown_time": 0}
+
+
+def exempt_router_cooldowns(client, rows: list[dict], home: Path,
+                            apply: bool = False) -> dict:
+    """Pin every router deployment open, and verify the gateway kept it.
+
+    An ``auto`` group has no provider to protect: a cooldown there does not shed
+    load, it removes the pool's only entry point. The override is written to
+    ``model_info`` because that key wins over ``litellm_params`` and survives the
+    planner's own patches.
+    """
+    from .tiers import ROUTERS
+
+    routers = [
+        row for row in rows
+        if row.get("model_name") in ROUTERS
+        and (row.get("model_info") or {}).get("id")
+    ]
+    to_patch = [
+        row for row in routers
+        if any(
+            (row["model_info"] or {}).get(key) != value
+            for key, value in ROUTER_COOLDOWN_EXEMPT.items()
+        )
+    ]
+    if not apply:
+        return {
+            "routers": len(routers),
+            "would_change": [row["model_info"]["id"] for row in to_patch],
+        }
+    changed = []
+    if to_patch:
+        atomic(home / (
+            "router-cooldown-before-"
+            + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            + ".json"
+        ), to_patch)
+    for row in to_patch:
+        identifier = row["model_info"]["id"]
+        result = client.patch(
+            f"/model/{identifier}/update",
+            {"model_info": dict(ROUTER_COOLDOWN_EXEMPT)},
+        ) or {}
+        if result.get("error_status") is not None:
+            continue
+        row["model_info"].update(ROUTER_COOLDOWN_EXEMPT)
+        changed.append(identifier)
+
+    verified = True
+    missing = []
+    if changed:
+        fresh = client.get("/model/info")
+        data = fresh.get("data") if isinstance(fresh, dict) else None
+        if isinstance(data, list):
+            current = {
+                (row.get("model_info") or {}).get("id"): row.get("model_info") or {}
+                for row in data
+            }
+            for identifier in changed:
+                info = current.get(identifier) or {}
+                if any(info.get(key) != value for key, value in ROUTER_COOLDOWN_EXEMPT.items()):
+                    missing.append(identifier)
+            verified = not missing
+    return {
+        "routers": len(routers),
+        "changed": changed,
+        "verified": verified,
+        "missing": missing,
+    }
+
+
 def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) -> dict:
     """Cap pooled cooldowns, and clear one only after two real answers."""
     selected = {
