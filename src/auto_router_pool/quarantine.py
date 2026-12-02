@@ -419,7 +419,11 @@ sql = (
     "    AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%'"
     ") AS bad "
     'FROM "LiteLLM_SpendLogs" '
-    'WHERE "startTime" >= CURRENT_TIMESTAMP - make_interval(mins => %s) '
+    # ``startTime`` is a naive UTC column and the gateway's session runs in
+    # local time, so comparing it with ``CURRENT_TIMESTAMP`` shifts the whole
+    # window by the UTC offset -- a 30 minute window then matches nothing and
+    # a 5xx that repeats every call is never quarantined.
+    'WHERE "startTime" AT TIME ZONE $$UTC$$ >= CURRENT_TIMESTAMP - make_interval(mins => %s) '
     "  AND model_id IS NOT NULL AND model_id <> '' "
     "  AND call_type IN ('anthropic_messages', 'acompletion', 'aresponses') "
     "  AND NOT ("

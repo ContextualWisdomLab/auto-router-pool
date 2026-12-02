@@ -789,8 +789,15 @@ def run(args) -> int:
             rows = models(litellm)
         clock.mark("quarantine")
 
+        # The traffic log judges every pooled group, not only the ones a tier
+        # routes right now: a deployment a client calls by name is still one the
+        # gateway forwards to, and one answering 500 on every call is capacity
+        # that never comes back on its own.
+        pooled = set(managed) | set(
+            catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
+        )
         live_failure_quarantine = live_failure_sweep(
-            litellm, rows, managed, spend_failure_stats(),
+            litellm, rows, pooled, spend_failure_stats(),
             apply=args.apply,
         )
         if live_failure_quarantine and args.apply:

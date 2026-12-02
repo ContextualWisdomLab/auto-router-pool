@@ -426,6 +426,17 @@ class LiveFailureSweepTest(unittest.TestCase):
 
         self.assertEqual(quarantine.spend_failure_stats(runner=lambda *a, **k: Fail()), [])
 
+    def test_spend_failure_window_reads_start_time_as_utc(self):
+        """A naive UTC column must not be compared in the session's zone.
+
+        ``LiteLLM_SpendLogs.startTime`` is naive UTC while the gateway session
+        runs in local time; a plain comparison shifts the window by the offset,
+        so a 30 minute window matches nothing and a deployment returning 500 on
+        every call is never quarantined.
+        """
+        self.assertIn('"startTime" AT TIME ZONE $$UTC$$', quarantine.SPEND_FAILURE_QUERY)
+        self.assertNotIn('"startTime" >= CURRENT_TIMESTAMP', quarantine.SPEND_FAILURE_QUERY)
+
 
 class CliproxyRecoverySweepTest(unittest.TestCase):
     def _cp_row(self, name, dep_id, upstream, *, blocked=True, extra_info=None):
