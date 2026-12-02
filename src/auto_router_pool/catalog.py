@@ -337,6 +337,25 @@ def is_decisions_model(entry: dict) -> bool:
     return decisions_endpoint(entry) is not None
 
 
+def upstream_model(transport: str, slug: str) -> str:
+    """``transport/model`` with the provider's own model id, not a path.
+
+    A catalogue slug can carry the supplier's route (``devin/gemini-3-8-flash``)
+    while the transport is the native API. Sending ``gemini/devin/gemini-3-8-flash``
+    asks Gemini for a model named ``devin/gemini-3-8-flash``, which it rejects with
+    ``GetModelRequest.name: unexpected model name format`` -- a 400 the router
+    would otherwise spend a retry on. The native APIs take a bare model id, so the
+    route prefix is dropped there; an OpenAI-compatible surface keeps the path it
+    was given.
+    """
+    model = (slug or "").strip()
+    while model.startswith(transport + "/"):
+        model = model[len(transport) + 1:]
+    if transport != "openai" and "/" in model:
+        model = model.rsplit("/", 1)[-1]
+    return transport + "/" + model
+
+
 def prompt_cache_drop(params: dict) -> dict:
     """Add prompt_cache_key to a deployment that would be sent it and refuse it."""
     model = str(params.get("model") or "")
@@ -566,7 +585,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
                     provider_id = provider_id[len(prefix) + 1:]
                     break
             params = {
-                "model": transport + "/" + (provider_id or slug),
+                "model": upstream_model(transport, provider_id or slug),
                 "custom_llm_provider": transport,
             }
         elif media:
@@ -574,7 +593,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             # ``/v1/videos/generations``. Nothing in the catalogue names that
             # endpoint, so the mode is what tells LiteLLM which API to call.
             params = {
-                "model": transport + "/" + slug,
+                "model": upstream_model(transport, slug),
                 "custom_llm_provider": transport,
             }
         elif endpoint == "/v1/systemone":
@@ -591,7 +610,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             }
         else:
             params = {
-                "model": transport + "/" + slug,
+                "model": upstream_model(transport, slug),
                 "custom_llm_provider": transport,
             }
         endpoints = (
