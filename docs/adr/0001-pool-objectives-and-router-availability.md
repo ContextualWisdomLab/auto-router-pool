@@ -110,7 +110,12 @@ hold it in place: the LP's cost-first order, the budget role's distinct model
 (never a model another role already holds), and strict incumbency (an admissible
 incumbent keeps its role, so a tie does not churn traffic onto the newest model).
 Any change to role selection must report the per-role model and its measured run
-cost before and after.
+cost before and after. `scripts/spend-share.py` prints today's ledger split
+between the router groups and direct calls: a spike inside `auto` means the pool
+is concentrating, a spike elsewhere means a client named an expensive model
+itself. On 2026-12-02 the pool ran 179 calls for $0.207 while a single advisor
+group (`__advisor_astra`, 7 calls, ~50k-token contexts) took $0.647 — so the
+concentration the ADR warns about is measurable and, that day, outside the pool.
 
 ## Consequences
 
