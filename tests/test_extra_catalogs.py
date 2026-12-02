@@ -288,6 +288,15 @@ class LMStudioTest(unittest.TestCase):
         self.assertEqual([(a, b.get("reason")) for a, b in planned],
                          [("delete", "invalid_model")])
 
+    def test_an_unverified_model_keeps_its_owned_deployment(self):
+        # A probe that could not decide leaves the registry as it is; deleting
+        # on an unproven "invalid" is how a live embedding route disappeared.
+        planned = extra.plan_lmstudio(
+            [{"id": "bge-small", "probe": "unknown"}],
+            [self.owned("bge-small", "d1")], "http://example.test/v1",
+        )
+        self.assertFalse(any(action == "delete" for action, _ in planned))
+
     def test_an_empty_catalogue_deletes_nothing(self):
         planned = extra.plan_lmstudio(
             [], [self.owned("gone", "d1")], "http://example.test/v1",
@@ -580,6 +589,49 @@ class ContainerDiscoveryTest(unittest.TestCase):
                         "replacement": "embed-chat-2",
                     }])
                     self.assertEqual(result[1]["error"], "http_302: gemini")
+
+
+    def test_an_untyped_model_on_the_wrong_route_is_not_judged_dead(self):
+        # The listing omits the type, so discovery probed the chat route and got
+        # "not an LLM". That is a wrong guess about the route, not proof the id
+        # is gone, and deleting on it would remove a live embedding deployment.
+        vals = {"api_base": "https://catalog.example.test/v1", "api_key": "t",
+                "custom_llm_provider": "lm_studio"}
+        psycopg = types.ModuleType("psycopg")
+        psycopg.connect = mock.MagicMock()
+        psycopg.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [(vals,)]
+        nacl = types.ModuleType("nacl")
+        nacl.secret = types.ModuleType("nacl.secret")
+        nacl.secret.SecretBox = mock.Mock()
+        nacl.secret.SecretBox.return_value.decrypt.side_effect = ValueError
+        class Body:
+            # urllib closes the response on an HTTPError; a real body stays
+            # readable, so this one ignores close().
+            def read(self, *args):
+                return b'{"error": "Model bge-small is not an LLM"}'
+
+            def close(self):
+                pass
+
+        body = Body()
+
+        def open_request(req, **kwargs):
+            if req.full_url.endswith("/v1/models"):
+                return io.StringIO(json.dumps({"data": [{"id": "bge-small"}]}))
+            raise urllib.error.HTTPError(req.full_url, 400, "bad request", {}, body)
+
+        def build_opener(handler):
+            return types.SimpleNamespace(open=open_request)
+
+        stdout = io.StringIO()
+        with mock.patch.dict(sys.modules, {"psycopg": psycopg, "nacl": nacl, "nacl.secret": nacl.secret}), \
+                mock.patch.dict(os.environ, {"DATABASE_URL": "postgresql://example.test/db",
+                                             "LITELLM_SALT_KEY": "fixture"}), \
+                mock.patch.object(extra.urllib.request, "build_opener", side_effect=build_opener), \
+                contextlib.redirect_stdout(stdout):
+            exec(extra.LMSTUDIO_DISCOVERY, {})
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["models"][0]["probe"], "unknown")
 
 
 class UnusedCredentialsTest(unittest.TestCase):

@@ -190,7 +190,7 @@ def propose(summary: dict, current: dict) -> dict:
     }
     if total < MIN_SAMPLES:
         return {"settings": {}, "evidence": evidence,
-                "skipped": "insufficient_samples"}
+                "skipped": "insufficient_samples", "skipped_keys": {}}
 
     # Only failures a retry can fix set the retry budget: a 402 or a bad key
     # fails on every attempt, so counting it would buy pure latency.
@@ -200,19 +200,35 @@ def propose(summary: dict, current: dict) -> dict:
     settings["allowed_fails"] = _clamp(p * 20, 1, 5)
 
     p50, p95, p99 = summary.get("p50_ms"), summary.get("p95_ms"), summary.get("p99_ms")
+    # A safety cap must never become a shorter limit than latency that already
+    # succeeded. When the cap wins, the key is skipped and the reason reported:
+    # silently writing it would fail requests this job was supposed to protect.
+    skipped_keys: dict[str, str] = {}
     if p99 is not None:
         timeout = _clamp(p99 * 1.5 / 1000, 30, 600)
-        # Never shorten a timeout that is already working: p99 only covers calls
-        # that finished, so a long stream still in flight is invisible, and a
-        # lower ceiling would turn those into failures this job created.
-        current_timeout = current.get("timeout")
-        if isinstance(current_timeout, (int, float)) and current_timeout > timeout:
-            timeout = int(current_timeout)
-        settings["timeout"] = timeout
+        if timeout * 1000 < p99:
+            skipped_keys["timeout"] = "cap_below_observed_p99"
+        else:
+            # Never shorten a timeout that is already working: p99 only covers
+            # calls that finished, so a long stream still in flight is
+            # invisible, and a lower ceiling would turn those into failures this
+            # job created.
+            current_timeout = current.get("timeout")
+            if isinstance(current_timeout, (int, float)) and current_timeout > timeout:
+                timeout = int(current_timeout)
+            settings["timeout"] = timeout
     if p95 is not None:
-        settings["cooldown_time"] = _clamp(p95 * 2 / 1000, 15, 300)
+        cooldown = _clamp(p95 * 2 / 1000, 15, 300)
+        if cooldown * 1000 < p95:
+            skipped_keys["cooldown_time"] = "cap_below_observed_p95"
+        else:
+            settings["cooldown_time"] = cooldown
     if p50 is not None:
-        settings["retry_after"] = _clamp(p50 / 1000, 1, 30)
+        retry_after = _clamp(p50 / 1000, 1, 30)
+        if retry_after * 1000 < p50:
+            skipped_keys["retry_after"] = "cap_below_observed_p50"
+        else:
+            settings["retry_after"] = retry_after
 
     measured = [
         fact for fact in (summary.get("deployments") or {}).values()
@@ -227,26 +243,29 @@ def propose(summary: dict, current: dict) -> dict:
     rates = [fact["bad"] / fact["samples"] for fact in measured if fact.get("samples")]
     if len(rates) >= 2:
         settings["enable_weighted_failover"] = max(rates) >= 2 * min(rates) + 0.01
-    return {"settings": settings, "evidence": evidence, "skipped": None}
+    return {"settings": settings, "evidence": evidence, "skipped": None,
+            "skipped_keys": skipped_keys}
 
 
-def _blocked_deployments(client) -> set[str]:
-    """Deployment ids the registry has blocked.
+def _blocked_deployments(client) -> tuple[set[str], str | None]:
+    """Deployment ids the registry has blocked, or why it could not be read.
 
     A blocked deployment fails every call for a reason retries cannot fix (a
     dead credential, an exhausted key), so its failures must not set the retry
-    budget for the deployments that still serve traffic.
+    budget for the deployments that still serve traffic. An unreadable registry
+    is *not* the same as no blocked deployments: treating it as an empty set
+    would let those failures set the budget, so the caller aborts instead.
     """
     info = client.get("/model/info")
     if info.get("error_status") is not None:
-        return set()
+        return set(), str(info["error_status"])
     blocked: set[str] = set()
     for row in info.get("data") or []:
         meta = row.get("model_info") or {}
         identifier = meta.get("id")
         if meta.get("blocked") and identifier:
             blocked.add(str(identifier))
-    return blocked
+    return blocked, None
 
 
 def _dead_deployments(entries: list[dict]) -> set[str]:
@@ -276,7 +295,11 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
     entries, error = fetch_logs(client, days=days, max_pages=max_pages)
     if error:
         return {"error": error}
-    blocked = _blocked_deployments(client)
+    blocked, blocked_error = _blocked_deployments(client)
+    if blocked_error is not None:
+        # Without the blocked set the retry budget would be set by deployments
+        # whose every call fails; a wrong write is worse than no write.
+        return {"error": "model_info_unavailable", "status": blocked_error}
     dead = _dead_deployments(entries)
     excluded = blocked | dead
     if excluded:
@@ -303,6 +326,7 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         "excluded_dead": len(dead),
         "evidence": proposal["evidence"],
         "skipped": proposal["skipped"],
+        "skipped_keys": proposal["skipped_keys"],
         "current": {key: current.get(key) for key in TUNED_KEYS},
         "proposed": proposal["settings"],
         "changes": changes,

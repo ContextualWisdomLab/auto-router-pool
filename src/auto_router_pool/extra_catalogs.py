@@ -990,6 +990,12 @@ if data is None:
 # still answers "invalid model identifier", and an embedding id probed on the
 # chat route answers "not an LLM". Probe each id on its own route so discovery
 # can delete the dead entries instead of reading them on every scheduled run.
+# The whole listing has a fixed budget, and a silent model can spend 20s of it.
+# A probe that starts after the budget is exhausted reports "unknown" -- which
+# never deletes anything -- instead of running the job past its timeout.
+import time
+deadline = time.monotonic() + 120
+
 def probe(item):
     mid = str(item.get("id") or "").strip()
     if not mid:
@@ -1011,8 +1017,11 @@ def probe(item):
     request = urllib.request.Request(
         base + path, data=json.dumps(body).encode(), method="POST",
         headers={**headers, "Content-Type": "application/json"})
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return "unknown"
     try:
-        with opener.open(request, timeout=20):
+        with opener.open(request, timeout=min(20, max(1, remaining))):
             return "ok"
     except urllib.error.HTTPError as exc:
         if exc.code in (301, 302, 303, 307, 308):
@@ -1022,9 +1031,18 @@ def probe(item):
         exc.close()
         detail = (raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray))
                   else str(raw)).lower()
+        # "invalid model identifier" is about the id; "not an LLM" is about the
+        # route we guessed. When the type was not advertised, a wrong route is
+        # not proof the model is gone -- and deleting on it would remove a live
+        # embedding deployment that no longer appears as chat.
         dead = ("invalid model identifier", "invalid model", "model not found",
-                "does not exist", "not an llm", "unknown model")
-        return "invalid" if any(word in detail for word in dead) else "unknown"
+                "does not exist", "unknown model")
+        if any(word in detail for word in dead):
+            return "invalid"
+        wrong_route = ("not an llm", "not a chat model", "does not support chat")
+        if any(word in detail for word in wrong_route):
+            return "invalid" if kind or arch else "unknown"
+        return "unknown"
     except (OSError, ValueError):
         return "unknown"
 

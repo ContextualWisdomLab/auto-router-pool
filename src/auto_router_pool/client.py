@@ -97,6 +97,19 @@ def budget_exceeded(error) -> bool:
     )
 
 
+# Words that make a 429 a temporary rate limit rather than a spent credential.
+# A body can name both -- "Rate limit exceeded for model budget-chat" -- so the
+# status and the phrase have to be read together.
+RATE_LIMIT_MARKERS = (
+    "429", "rate limit", "rate_limit", "usage limit", "cooling down",
+)
+
+
+def rate_limited(error) -> bool:
+    text = str(error or "").lower()
+    return any(marker in text for marker in RATE_LIMIT_MARKERS)
+
+
 # A local inference server cannot answer a chat request for a model that has no
 # chat turn, and says so in the body instead of a status worth reading on its own:
 # LM Studio and oMLX answer ``Model 'x' is not an LLM / chat model`` with 400.
@@ -173,10 +186,7 @@ def deployment_health_detail(
         error = str(unhealthy[0].get("error", "")).lower()
         if budget_exceeded(error):
             return "budget_exceeded", error
-        if any(
-            marker in error
-            for marker in ("429", "rate limit", "rate_limit", "usage limit", "cooling down")
-        ):
+        if rate_limited(error):
             return "rate_limited", error
         return "unhealthy", error
     # A gateway over its key budget can answer with 400/402/422 and no health
@@ -191,9 +201,16 @@ def deployment_health_detail(
         if not message and isinstance(body, dict):
             message = body.get("message") or body.get("detail")
         text = str(message or "").lower()
+        status = result.get("error_status")
+        # Read a 429 as a rate limit *before* the budget check: the message of a
+        # rate-limited call often names the group it was limited on, and a group
+        # called ``budget-chat`` would otherwise retire a whole credential over
+        # a temporary 429.
+        if status == 429 and rate_limited(text):
+            return "rate_limited", text[:400]
         if budget_exceeded(text):
             return "budget_exceeded", text[:400]
-        if result.get("error_status") == 429:
+        if status == 429:
             return "rate_limited", ""
     return "unknown", ""
 

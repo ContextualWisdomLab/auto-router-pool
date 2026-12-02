@@ -13,8 +13,10 @@
 #
 #   docker compose -f docker-compose.yml -f docker-compose.lens.yml up -d --no-deps litellm
 #
-# or copy the overlay's two blocks into the existing compose file and restart
-# the gateway. Restarting re-creates the gateway containers.
+# or copy the overlay's two blocks into the existing compose file and re-create
+# the gateway container with ``docker compose up -d --no-deps litellm``.
+# ``docker compose restart`` does NOT apply: it reuses the container, so the
+# new env file and the ``lens`` network never reach the process.
 set -euo pipefail
 
 LENS_HOME="${LENS_HOME:-$HOME/.config/lens}"
@@ -32,7 +34,16 @@ $COMPOSE version | grep -qE 'v?2\.(2[4-9]|[3-9][0-9])|v?[3-9]\.' || {
 
 mkdir -p "$LENS_HOME" "$GATEWAY_HOME"
 cd "$LENS_HOME"
-[ -f compose.yaml ] || curl -fsSLO https://raw.githubusercontent.com/BerriAI/lens/main/deploy/lens/compose.yaml
+# Download to a temporary file and move it into place only on success: a dropped
+# connection otherwise leaves a truncated compose.yaml that every later run
+# trusts because the file exists.
+if [ ! -f compose.yaml ]; then
+  tmp=$(mktemp "$LENS_HOME/compose.yaml.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  curl -fsSL -o "$tmp" https://raw.githubusercontent.com/BerriAI/lens/main/deploy/lens/compose.yaml
+  mv -f "$tmp" compose.yaml
+  trap - EXIT
+fi
 
 # The ClickHouse build Lens pins needs AVX2. On a host without it the server
 # dies with "Illegal instruction" and Lens never becomes healthy, so pin the
@@ -46,8 +57,23 @@ services:
 EOF
 fi
 
+# ``up --wait`` only waits for the container to run: the compose file declares
+# no healthcheck, so it says nothing about the HTTP server. Poll the readiness
+# route with a bounded budget instead of trusting one curl.
+wait_ready() {
+  attempt=0
+  until curl --fail --silent --max-time 2 \
+      "http://127.0.0.1:$LENS_PORT/health/ready" >/dev/null 2>&1; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 30 ]; then
+      echo "Lens is not ready at http://127.0.0.1:$LENS_PORT/health/ready after 60s" >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
 $COMPOSE up -d --wait
-curl --fail --silent "http://127.0.0.1:$LENS_PORT/health/ready" >/dev/null
+wait_ready
 
 # Reuse the connection secrets if the gateway already has them; generate a pair
 # only on first install. Both services must carry the same two values, so the
@@ -81,7 +107,10 @@ set_env LENS_GATEWAY_SECRET "$gateway_secret" "$lens_env"
 grep -q '^LENS_GATEWAY_PUBLIC_URL=' "$lens_env" \
   || printf '%s\n' 'LENS_GATEWAY_PUBLIC_URL=http://localhost:4000' >> "$lens_env"
 if [ "$lens_before" != "$(cat "$lens_env")" ]; then
+  # New secrets change the environment, so the container is re-created -- and
+  # the successful readiness check above no longer applies to the new process.
   $COMPOSE up -d lens
+  wait_ready
 fi
 
 umask 077

@@ -406,16 +406,23 @@ def triage_deployments(litellm, rows, name, *, apply=False, in_use=frozenset()):
     return blocked, "blocked"
 
 
-def usable_micro(litellm, rows, candidates, requested, *, probe_failures=None):
+def usable_micro(litellm, rows, candidates, requested, *, probe_failures=None,
+                 retired=()):
     """Micro models that can serve this run.
 
     Reuse failed candidate probes and skip probing scored candidates again.
     Other requested models are checked against registration and blocked flags,
-    then probed to see whether they can serve a light tier.
+    then probed to see whether they can serve a light tier. A retirement date
+    outranks a successful probe: the model may still answer today, but naming it
+    in a light tier only to remove it later is churn the ledger already ruled
+    out.
     """
     chosen = []
     reasons = {}
     for name in requested:
+        if name in retired:
+            reasons[name] = "retired"
+            continue
         if probe_failures and name in probe_failures:
             reasons[name] = probe_failures[name]
             continue
@@ -638,7 +645,15 @@ def run(args) -> int:
 
     # An alias is a redirect that LiteLLM serves from its target, so it is not a
     # second model: read the map once here and keep it out of probes and tiers.
-    group_aliases = retirements.current_aliases(litellm) or {}
+    # ``None`` is an unreadable map, not an empty one. Treating it as empty lets
+    # every alias row through as a real candidate and into a probe. The registry
+    # still names the redirects -- LiteLLM repeats the target's deployment under
+    # each alias name -- so use that instead of giving up on the tick.
+    group_aliases = retirements.current_aliases(litellm)
+    aliases_source = "router_settings"
+    if group_aliases is None:
+        group_aliases = retirements.derived_aliases(rows)
+        aliases_source = "registry"
     clock.mark("aliases")
 
     # A retirement notice is a date, not a probe: a model past its date must not
@@ -760,7 +775,9 @@ def run(args) -> int:
         managed = {name for name in managed if chat_capable(rows, name, catalog)}
         # An alias is served by its target, so probing it would judge the target
         # twice; the redirect belongs in the alias map, not in the probe set.
-        managed -= set(retirements.current_aliases(litellm) or {})
+        # The map read at the top of this run is the only alias source: a second
+        # failed read must not quietly re-admit the redirects it excluded.
+        managed -= set(group_aliases)
         quarantine = quarantine_sweep(
             litellm, rows, managed,
             lambda name: probe(litellm, name), apply=args.apply,
@@ -1041,8 +1058,17 @@ def run(args) -> int:
     clock.mark("aa")
     effort_calibration = calibrate_effort(litellm, models=upstream)
     set_reasoning_multipliers(effort_calibration["multipliers"])
-    # Kept aside for the write below, not repeated in the report twice.
+    # Kept aside for the write below, not repeated in the report twice. The
+    # per-deployment reading is the one a deployment row may be given: a group
+    # total is the sum over its members.
     measured_limits = effort_calibration.pop("limits", {}) or {}
+    deployment_limits = effort_calibration.pop("deployment_limits", {}) or {}
+    # Preview and unchanged runs report the plan too: a promised
+    # ``limits.would_write`` that only appears in applied runs is not visible to
+    # the operator who is deciding whether to apply.
+    limit_plan = apply_limits(
+        litellm, rows, measured_limits, deployments=deployment_limits
+    )
     clock.mark("effort")
 
     # Roles are solved, not capped: the cheapest model that reaches each role's
@@ -1087,7 +1113,8 @@ def run(args) -> int:
     # is large enough.
     if settings.micro:
         micro, micro_status = usable_micro(
-            litellm, rows, candidates, settings.micro, probe_failures=probe_failures
+            litellm, rows, candidates, settings.micro, probe_failures=probe_failures,
+            retired=retired_models,
         )
         status.update(micro_status)
     else:
@@ -1112,9 +1139,15 @@ def run(args) -> int:
     )
     specialized = specialized_models(rows, catalog, modality_scores)
     # The complexity router has image and video tiers only; audio and OCR are
-    # ranked in the summary but must not be handed to a text/media tier.
+    # ranked in the summary but must not be handed to a text/media tier. A
+    # redirect is served by its target, and a retired group answers no more, so
+    # neither may be written into a media tier as if it were the deployment.
     media_specialized = {
-        kind: specialized.get(kind, []) for kind in ("image", "video")
+        kind: [
+            name for name in specialized.get(kind, [])
+            if name not in group_aliases and name not in retired_models
+        ]
+        for kind in ("image", "video")
     }
     # A task-specific scale is usable only when every candidate reports at
     # least one AA task eval: otherwise the unscored majority would vanish from
@@ -1346,6 +1379,8 @@ def run(args) -> int:
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
+        "limits": limit_plan,
+        "aliases": {"source": aliases_source, "count": len(group_aliases)},
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
@@ -1399,7 +1434,10 @@ def run(args) -> int:
             # router has no ceiling to divide traffic by. The spend log already
             # proved what this deployment sustained, so that floor is written for
             # the groups that still state nothing.
-            output["limits"] = apply_limits(litellm, rows, measured_limits, apply=True)
+            output["limits"] = apply_limits(
+                litellm, rows, measured_limits,
+                apply=True, deployments=deployment_limits,
+            )
             clock.mark("apply")
             if any("config" in change for change in changes):
                 # Accepted config is not the same as working routing: send one
