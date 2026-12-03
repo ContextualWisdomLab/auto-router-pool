@@ -12,7 +12,8 @@ So each role is a small mixed-integer program solved *lexicographically*:
    constraints;
 2. among the solutions already optimal on (1), minimise reasoning USD;
 3. then minimise the visible output USD;
-4. then maximise the equipercentile equated intelligence;
+4. then maximise the measured quality column (AA's published intelligence
+   index, a published measurement with no averaging by this pool);
 5. then maximise the measured success rate;
 6. then the proven capacity (TPM, RPM) and the largest turn the endpoint was
    measured answering (input tokens, then output tokens) -- more room wins.

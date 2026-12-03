@@ -23,9 +23,10 @@ from . import aa
 from . import jsonstore
 from . import retirements
 from .assign import (
-    RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, equated, place,
+    RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, place,
     resolution, roles, schedule, set_reasoning_multipliers,
 )
+from .psychometrics import equate
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import apply_limits
@@ -106,7 +107,9 @@ from .quarantine import (
 )
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
-from .tiers import FRONTIER, ROUTERS, TIER_TASKS, policies, routers, top_effort
+from .tiers import (
+    FRONTIER, ROUTERS, TIER_DIMENSIONS, dimension_map, policies, routers,
+)
 
 
 def default_home() -> Path:
@@ -289,6 +292,13 @@ def measured_pricing(rows, observed_usage, base_models) -> dict:
     }
     scored_via = {name for name, base in base_models.items() if base != name}
     return {"free": free, "measured": measured, "scored_via": scored_via}
+
+
+def _rounded(value):
+    """Round the report's numbers, keeping a measurement vector a vector."""
+    if isinstance(value, dict):
+        return {name: round(item, 2) for name, item in value.items()}
+    return None if value is None else round(value, 2)
 
 
 def load_json(path: Path) -> dict:
@@ -1158,7 +1168,6 @@ def run(args) -> int:
     pricing = measured_pricing(rows, observed_usage, base_models)
     free, measured_prices = pricing["free"], pricing["measured"]
     scored_via = pricing["scored_via"]
-    top = {name: top_effort(variants) for name, variants in candidates.items()}
     frontier = place(
         [premium[0], primary[0], runner_up], candidates, free_models=free
     )
@@ -1178,27 +1187,34 @@ def run(args) -> int:
         ]
         for kind in ("image", "video")
     }
-    # A task-specific scale is usable only when every candidate reports at
-    # least one AA task eval: otherwise the unscored majority would vanish from
-    # every tier. When it is complete, each tier floor is the equated score of
-    # the LP-selected role, not its aggregate index.
+    # Each router's tiers are defined on a MECE set of task constructs. Every
+    # eval is equated to its own percentile dimension and never averaged, so a
+    # candidate that is missing one eval lacks that dimension only and still
+    # competes on the constructs it does report. Each tier floor is the LP
+    # anchor rung's dimension vector, so it is a system of inequalities rather
+    # than a composite score.
     task_ladders, task_floors, task_caps = {}, {}, {}
-    for router_name, tasks in TIER_TASKS.items():
-        scaled = equated(candidates, tasks)
-        if set(scaled) != set(candidates):
+    for router_name in TIER_DIMENSIONS:
+        dimensions = dimension_map(router_name)
+        scaled = equate(candidates, dimensions)
+        if not scaled:
             continue
         anchors, caps = {}, {}
         for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
             rung = chosen[3] if chosen else None
             entry = scaled.get(chosen[0], {}).get(rung.get("effort")) if rung else None
             if not entry:
-                break
-            anchors[role] = entry["index"]
+                continue
+            anchors[role] = dict(entry.get("dims") or {})
             caps[role] = efficiency(entry)
-        else:
-            task_ladders[router_name] = scaled
-            task_floors[router_name] = anchors
-            task_caps[router_name] = caps
+        if not anchors:
+            # No anchor rung reports a dimension of this router, so there is no
+            # task floor to set. The aggregate ladder stays in charge; that is a
+            # different measurement (AA's published index), not a template.
+            continue
+        task_ladders[router_name] = scaled
+        task_floors[router_name] = anchors
+        task_caps[router_name] = caps
     # The aggregate path is the default when task coverage is incomplete. Its
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
@@ -1223,12 +1239,11 @@ def run(args) -> int:
         if isinstance(pin, (int, float)) and isinstance(pout, (int, float)):
             group_prices[name] = (float(pin), float(pout))
 
-    # Tiers whose measured members were all filtered out keep their template;
-    # collect them so the summary says so instead of the stale list looking
-    # deliberate.
+    # Tiers the measurements could not fill are withheld; collect the reasons so
+    # an absent tier is explained instead of a template quietly standing in.
     tier_gaps: list[dict] = []
     router_map = routers(
-        primary[0], premium[0], budget[0], runner_up, micro, top,
+        primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
         windows={name: input_window(rows, name) for name in candidates},
         specialized=media_specialized,
@@ -1339,9 +1354,10 @@ def run(args) -> int:
             "budget": round(budget[2], 1),
         },
         "frontier": {
-            "target": None if frontier["target"] is None else round(frontier["target"], 2),
+            "target": _rounded(frontier["target"]),
+            "band": _rounded(frontier["band"]),
             "spread": round(frontier["spread"], 2),
-            "efforts": dict(router_map["auto"][FRONTIER]),
+            "efforts": dict(router_map["auto"].get(FRONTIER, ())),
         },
         "specialized": specialized,
         # Free groups the pool cannot route yet, so a registered-but-blocked or
@@ -1389,8 +1405,11 @@ def run(args) -> int:
         "tier_plan": {
             "tiers": len(tier_plan),
             "band": round(resolution(candidates), 2),
+            "dimensions": {
+                name: sorted(dimension_map(name)) for name in TIER_DIMENSIONS
+            },
             "task_scale": {
-                name: len(task_ladders.get(name, {})) for name in TIER_TASKS
+                name: len(task_ladders.get(name, {})) for name in TIER_DIMENSIONS
             },
             "candidates": len(candidates),
             "assignments": [

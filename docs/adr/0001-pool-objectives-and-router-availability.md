@@ -8,11 +8,20 @@
 ## Context
 
 The pool exists to buy required quality at the lowest cost while failing as
-rarely as possible: minimise input USD, minimise output USD, maximise equated
-intelligence, maximise success rate, maximise TPM and maximise RPM. Those six
-goals do not share a unit, so every attempt to collapse them into one number
-(weighted sum, Pareto front, "quality per dollar") moved the decision into a
-weight nobody could defend and made the result unreadable after the fact.
+rarely as possible: minimise input USD, minimise reasoning USD, minimise visible
+output USD, maximise measured quality, maximise success rate, then TPM, RPM and
+the largest measured turn. Those goals do not share a unit, so every attempt to
+collapse them into one number (weighted sum, Pareto front, "quality per dollar")
+moved the decision into a weight nobody could defend and made the result
+unreadable after the fact.
+
+Quality itself is not one number. Artificial Analysis publishes per-task evals on
+incomparable scales, and a task-specific tier needs all of them that define it.
+Averaging those evals would be the same mistake in the measurement layer: a rung
+strong in code and weak in reasoning would read as "good" by the mean, and the
+tier would buy it for work it cannot do. The decision is therefore a
+**multidimensional** program: one coordinate per task construct, one inequality
+per coordinate, and no stage that sums or averages the coordinates.
 
 Two failure modes were observed live on 2026-12-02 and force the rest of this
 record:
@@ -49,8 +58,8 @@ tier decision in this record is one of these programs.
   integers. Role assignment is one, because the 0/1 fill variables are what make
   "one model per role" an ordinary constraint rather than special-case code.
 - **Lexicographic program** — several LPs solved in a fixed order, each pinning
-  its optimum as a constraint on the next. This is how six goals in six different
-  units are used without inventing weights: earlier goals are strictly preferred,
+  its optimum as a constraint on the next. This is how goals in different units
+  are used without inventing weights: earlier goals are strictly preferred,
   later goals only break ties the earlier ones left open.
 - **Feasibility** — whether any assignment satisfies every constraint. Infeasible
   means the floor is unreachable, which is a reportable outcome: the floor is
@@ -58,7 +67,7 @@ tier decision in this record is one of these programs.
 
 ## Decisions
 
-### 1. The six goals are solved as a lexicographic program (Accepted)
+### 1. The goals are solved as a lexicographic program (Accepted)
 
 `optimize.py` orders the goals and solves one MILP per goal with
 `scipy.optimize.milp`. Each stage pins its optimum as a constraint, so a later
@@ -68,7 +77,8 @@ goal only breaks ties the earlier ones left open:
 2. minimise reasoning USD -- thinking is billed as output but produced by the
    effort rung (`1 - 1/multiplier` of the completion), so it gets its own line
 3. minimise visible output USD
-4. maximise equated intelligence
+4. maximise measured quality (the `intel` column: AA's published Intelligence
+   Index, a published measurement, not a composite this pool forms)
 5. maximise measured success rate
 6. maximise proven TPM
 7. maximise proven RPM
@@ -80,7 +90,7 @@ goal: no price buys a model below it. Each column is divided by its own maximum
 before it reaches the solver — a positive scale cannot change which solution is
 optimal, and it keeps a TPM in the millions from swamping a dollar price.
 
-Before those six stages, `optimize.choose_pool` solves the quality roles
+Before those stages, `optimize.choose_pool` solves the quality roles
 (premium, primary, runner-up) as one program whose first stage minimises the
 pool's **total** spend, not each role's run price:
 
@@ -288,33 +298,103 @@ shortlist: measuring only the candidates that carry an AA score left every
 `:free` and unbanked model unqueried, and an empty row was indistinguishable from
 "no ceiling".
 
-## Effort is a variable of the program, not a per-role constant
+## Quality is a vector of MECE task dimensions
 
-A tier is an equal-score band, and membership used to be chosen by a scan: for
-every measured index, price each model inside the band around it, then keep the
-best tuple of (count, target, -spread, -price). That is a pairwise search
-dressed as an objective, and it is why a frontier tier listed every member at
-`max` without ever asking what that cost. The band and its members are now one
-program, with a continuous target ``t`` and a binary per candidate rung::
+AA's task evals do not measure one thing, and several of them measure the same
+thing twice: `frontierCode` and `frontierCode20` are two versions of one coding
+benchmark, `terminalBench40`/`41`/`21`/`hard` are one agentic construct at four
+vintages, and `hle`/`hleDiamond` are nested. Summing or averaging such a set
+counts one construct several times and lets a rung's strong evals pay for its
+weak ones. `tiers.TASK_DIMENSIONS` therefore fixes a **MECE** vocabulary: one AA
+field per construct, versions collapsed to the current form, subsets not counted
+twice, and open-weight and closed models read from the same AA index (the roster
+is not filtered by creator, so open-weight models are covered by the same
+equating population).
 
-    maximise   sum_k y[k]                      members in the tier
-    then       maximise t                      the highest band that wins
-    then       minimise sum_k cost[k] * y[k]   what the tier spends
-    s.t.       sum_{k in m} y[k] <= 1          one rung per model
-               index[k] <= t + band           the rung sits in the band
-               index[k] >= t                  the band's floor
-               y[k] in {0,1}, t continuous
+| construct | AA eval |
+|---|---|
+| code | `frontierCode20` |
+| agentic | `terminalBench41` |
+| science | `terminalBenchScience` |
+| reasoning | `hleDiamond` |
+| knowledge | `gdpval` |
+| broad | `omniscience` |
+| instruction | `ifbench` |
+| multimodal | `mmmuPro` |
+| operations | `itBenchSre` |
 
-The count comes first because a tier is a fallback list -- its value is how many
-models can answer. The target is then raised as far as it goes, but only to set
-a *reference*: the spend stage may lower it by at most one resolution step
-(`t >= t* - band`), and that floor is the whole of the quality rule. There is
-no separate "tier contract": the band is the roster's own resolution, the
-smallest difference the measurements can distinguish, so a rung cheaper by less
-than that is not measurably weaker and is taken, while a rung cheaper by more is
-not. Whether a tier reads `max` or `high` therefore follows from the measured
-gap: on a roster where one rung apart is 0.4 and the resolution is 0.43, the
-cheaper rung wins; where the gap is 2.4 points it does not.
+A tier declares the constructs its work is defined on (`tiers.TIER_DIMENSIONS`).
+Its floor is the LP anchor rung's vector over exactly those dimensions, so a
+model must clear **every** coordinate: strength on coding cannot buy a seat in a
+tier that also requires hard reasoning. A dimension the anchor did not report is
+not imputed -- the constraint does not exist and the omission is reported. If no
+coordinate is left, the tier has no measured floor and is withheld.
+
+## Equipercentile equating is per dimension, and raw scores are kept
+
+Raw AA scores are on incommensurable scales (a proportion, a dollar figure, a
+net score that can be negative), so each dimension is equated before anything
+compares two rungs. `psychometrics.equate` applies the single-group design of
+Kolen & Brennan (2014): the population is the measured rungs of this roster, the
+equating function is the midrank percentile rank
+
+    PR(x) = 100 * (#{X < x} + 0.5 * #{X = x}) / N
+
+and the target metric is the percentile scale itself, so `G^-1(F(x))` is the
+monotone identity link. Ties share their average rank; the worst rung stays above
+0 and the best below 100. There is no smoothing (sparse rungs would be filled
+with invented information) and no chaining (a chain of pairwise links would make
+the result depend on link order). The raw task values and the published index
+stay on the rung, so nothing is discarded: the equated vector is an additional
+field, not a replacement.
+
+A rung that does not report a dimension carries no key for it. Missing evidence
+is not a zero, and it is never imputed; the rung is simply ineligible for tiers
+that require that construct. Models that report a subset of the vocabulary still
+compete on that subset, which is how the same code covers open-weight and closed
+models without dropping either.
+
+## The tier program is multidimensional, in base form
+
+Placement used to be a pairwise scan: walk every measured index, price each model
+inside the band around it, keep the best tuple of (count, target, -spread,
+-price). That is why a frontier tier listed every member at `max`: the scan never
+compared three vectors, and when a scalar band could not hold all three the
+template was published instead. Membership and placement are now one program over
+vectors. With `y[m,e]` the binary "model `m` at effort `e`", `t[d]` the target of
+dimension `d`, `z` the smallest target, `M_d` a per-dimension big-M, and `s`/`u`
+non-negative slacks, the base form is:
+
+```
+maximise   1'y                                   fallbacks in the tier
+s.t.       sum_{e in m} y[m,e] + s[m]      = 1   one rung per model
+then       maximise z                            the weakest coordinate
+then       minimise 1' input y                  ADR goal 1
+then       minimise 1' reasoning y              ADR goal 2
+then       minimise 1' visible output y         ADR goal 3
+
+           score[k,d] - t[d] <= band[d] + M_d (1 - y[k])   upper cell
+           t[d] - score[k,d] <= M_d (1 - y[k])             lower cell
+           z + u[d] = t[d]                                 maximin target
+           y in {0,1},  t, z, s, u >= 0
+```
+
+Every inequality is written once per construct, so the cells intersect and no
+coordinate is traded against another. The quality stage maximises the *weakest*
+coordinate (`z`), a maximin order rather than a sum. The three spend stages run
+after it and in the ADR's order, so they may buy a cheaper rung only inside one
+measured step of the target -- a step is that dimension's own resolution, taken
+from the roster, never a constant. `assign.members` solves the same system as a
+feasibility program for a fixed floor vector (maximise the count of admitted
+models, then the same three spend stages, then the weakest coordinate).
+
+There is no template fallback anywhere in this path. A tier the measurements
+cannot fill is withheld and reported with the floor vector, the anchor role, the
+band and the models it could not place. A tier the band can only hold one member
+is published with one member: a single measured fallback is an answer, three
+unmeasured ones are a fabrication. `_top` no longer rewrites the frontier to
+"every role at its peak effort" when placement fails, which is exactly the
+behaviour that made three models 2.6 index points apart read as `max` each.
 
 `assign.roles` makes the same statement about the pool: candidates are rungs, not
 models, so ``premium`` is no longer pinned to ``xhigh`` by ``ROLE_EFFORT``. The

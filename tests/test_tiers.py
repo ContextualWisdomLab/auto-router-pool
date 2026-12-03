@@ -14,8 +14,9 @@ class RoutersTest(unittest.TestCase):
         )
 
     def test_expected_tier_counts(self):
-        # Media tiers are absent until a deployment of that modality exists.
-        self.assertEqual(len(self.routers["auto"]), 6)
+        # Media tiers are absent until a deployment of that modality exists,
+        # and the frontier tier is withheld without a measurement to place.
+        self.assertEqual(len(self.routers["auto"]), 5)
         self.assertEqual(len(self.routers["auto-classify"]), 4)
         self.assertEqual(len(self.routers["auto-strix"]), 4)
         self.assertEqual(len(self.routers["auto-advisor"]), 4)
@@ -66,9 +67,9 @@ class RoutersTest(unittest.TestCase):
                 for _, effort in entries:
                     self.assertIn(effort, allowed)
 
-    def test_frontier_starts_with_premium(self):
-        frontier = self.routers["auto"][tiers.FRONTIER]
-        self.assertEqual(frontier[0], ("premium", "xhigh"))
+    def test_frontier_is_withheld_without_a_measurement(self):
+        # No template means no top tier until the roster can place one.
+        self.assertNotIn(tiers.FRONTIER, self.routers["auto"])
 
     def test_light_tier_does_not_use_low_effort_for_budget(self):
         simple = self.routers["auto"][tiers.T_SIMPLE]
@@ -187,10 +188,10 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("hero", code)
         self.assertNotIn("weak", code)
 
-    def test_an_unfillable_tier_keeps_its_template_and_says_why(self):
+    def test_an_unfillable_tier_is_withheld_and_says_why(self):
         # Nothing on this roster reaches the primary/premium floors, so those
-        # tiers fall back to their template -- but the fallback is reported with
-        # the floor it missed instead of passing for a measured membership.
+        # tiers are withheld and the floor that nothing met is reported. There is
+        # no template to stand in for a measured membership.
         ladders = {
             "p": ladder(max=40.0), "m": ladder(max=45.0),
             "b": ladder(max=30.0), "r": ladder(max=35.0),
@@ -201,15 +202,14 @@ class RoutersTest(unittest.TestCase):
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
             gaps=gaps,
         )
-        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
-        self.assertIn("p", code)
+        self.assertNotIn(tiers.T_CODE, routers["auto"])
         reported = [gap for gap in gaps if gap["tier"] == tiers.T_CODE]
         self.assertEqual(len(reported), 1)
         self.assertEqual(reported[0]["role"], "primary")
         self.assertEqual(reported[0]["floor"], 60.0)
         self.assertEqual(reported[0]["router"], "auto")
         self.assertEqual(reported[0]["candidates"], len(ladders))
-        self.assertTrue(reported[0]["kept"])
+        self.assertEqual(reported[0]["kept"], [])
 
     def test_a_filled_tier_reports_no_gap(self):
         ladders = {
@@ -222,18 +222,14 @@ class RoutersTest(unittest.TestCase):
             floors={"budget": 30.0, "primary": 58.0, "premium": 60.0},
             gaps=gaps,
         )
-        self.assertEqual(gaps, [])
+        # The top tier is a placement question, not a floor question: its gap
+        # (if any) is reported separately and never reuses a template.
+        self.assertEqual([gap for gap in gaps if gap["tier"] != tiers.FRONTIER], [])
 
-    def test_top_tier_uses_each_models_peak_effort(self):
-        routers = tiers.routers(
-            "primary", "premium", "budget", "runner-up", (),
-            {"premium": "xhigh", "primary": "max", "runner-up": "max"},
-        )
-        frontier = routers["auto"][tiers.FRONTIER]
-        self.assertEqual(
-            frontier,
-            [("premium", "xhigh"), ("primary", "max"), ("runner-up", "max")],
-        )
+    def test_top_tier_comes_from_the_placement_not_a_peak_effort_template(self):
+        # With no ladder there is nothing to place, so the tier is withheld.
+        routers = tiers.routers("primary", "premium", "budget", "runner-up", ())
+        self.assertNotIn(tiers.FRONTIER, routers["auto"])
         self.assertEqual(
             routers["auto-strix"]["REASONING"][0], ("premium", "xhigh")
         )

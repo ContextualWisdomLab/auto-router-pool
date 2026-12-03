@@ -29,15 +29,32 @@ interval-cover problem, which ``schedule`` solves by the greedy sweep.
 """
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
-
 # Reasoning rungs from cheapest to dearest in tokens produced. Used only to
 # break price ties: a higher rung reasons longer, so at the same per-token price
 # it costs more per request.
 EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 
 
-def resolution(ladders: dict) -> float:
+def _scores(rung: dict) -> dict:
+    """The rung's measurement vector, never a blended score.
+
+    A rung measured on task evals carries one entry per construct in ``dims``.
+    A rung with no task score falls back to the published aggregate index as a
+    one-dimensional vector: that is AA's own composite, not a number this pool
+    invented, and it is compared against itself only. Nothing here averages two
+    dimensions into one.
+    """
+    return rung.get("dims") or {"intel": rung["index"]}
+
+
+def _vector(value, fill=0.0) -> dict:
+    """A scalar as the one-dimensional vector the programs are written over."""
+    if isinstance(value, dict):
+        return dict(value)
+    return {"intel": fill if value is None else value}
+
+
+def resolution(ladders: dict, dimension: str | None = None) -> float:
     """Quality difference the roster's measurements can actually resolve.
 
     A tier is a set of fallbacks, so its members are interchangeable only down
@@ -46,16 +63,59 @@ def resolution(ladders: dict) -> float:
     as a constant and two models are never called equal merely because a loose
     band covers them. A roster with a single rung per model has no resolution
     data and therefore no admissible padding.
+
+    ``dimension`` selects one construct of the measurement vector. Each task
+    dimension is equated to its own percentile scale, so each has its own
+    resolution: a step in coding percentiles says nothing about a step in hard
+    reasoning, and one shared band would be a constant dressed as a measurement.
     """
     gaps = []
     for variants in (ladders or {}).values():
-        indexes = sorted(
-            entry["index"]
-            for entry in (variants or {}).values()
-            if entry.get("index") is not None
-        )
-        gaps.extend(b - a for a, b in zip(indexes, indexes[1:]) if b > a)
+        values = []
+        for entry in (variants or {}).values():
+            dims = entry.get("dims") or {}
+            if dimension is None or (dimension == "intel" and not dims):
+                value = entry.get("index")
+            else:
+                value = dims.get(dimension)
+            if value is not None:
+                values.append(value)
+        values.sort()
+        gaps.extend(b - a for a, b in zip(values, values[1:]) if b > a)
     return min(gaps) if gaps else 0.0
+
+
+def measured_dimensions(ladders: dict) -> set:
+    """The task constructs this ladder actually carries.
+
+    An empty set means the caller passed the aggregate ladder: AA's published
+    index is then the one dimension in play, and asking for a task vector would
+    be asking for a measurement that does not exist.
+    """
+    return {
+        name
+        for variants in (ladders or {}).values()
+        for entry in (variants or {}).values()
+        for name in (entry.get("dims") or {})
+    }
+
+
+def dimensional_resolution(ladders: dict, dimensions) -> dict:
+    """``{dimension: resolution}`` for the constructs a caller cares about."""
+    return {name: resolution(ladders, name) for name in dimensions}
+
+
+def bands_for(ladders: dict, dimensions, band=None) -> dict:
+    """Per-dimension bands, measured unless the caller pinned them.
+
+    A caller-supplied scalar band states one admissible step for every
+    dimension; otherwise each dimension contributes its own measured step.
+    """
+    if isinstance(band, dict):
+        return dict(band)
+    if band is not None:
+        return {name: band for name in dimensions}
+    return dimensional_resolution(ladders, dimensions)
 
 # Token mix of one run, in thousands: how much context goes in and how much text
 # comes back. Prices are quoted per million tokens, so a run costs
@@ -149,7 +209,7 @@ def efficiency(entry: dict) -> tuple[float, float]:
 
 
 def _rungs(variants: dict) -> list[dict]:
-    """``[{effort, index, in, out}]`` sorted by measured index."""
+    """``[{effort, index, in, out, dims}]`` sorted by measured index."""
     rungs = []
     for effort, entry in (variants or {}).items():
         index = entry.get("index")
@@ -161,6 +221,13 @@ def _rungs(variants: dict) -> list[dict]:
                 "index": index,
                 "in": entry.get("in") or 0,
                 "out": entry.get("out") or 0,
+                # The equated task vector travels with the rung, so every
+                # program below can constrain each construct separately. The
+                # raw task scores stay on the ladder untouched.
+                "dims": {
+                    name: float(value)
+                    for name, value in (entry.get("dims") or {}).items()
+                },
             }
         )
     return sorted(rungs, key=lambda rung: rung["index"])
@@ -185,19 +252,37 @@ def _effort_rank(effort: str) -> int:
     return EFFORT_ORDER.index(effort) if effort in EFFORT_ORDER else len(EFFORT_ORDER)
 
 
-def _cheapest(rungs: list[dict], target: float, band: float, profile=DEFAULT_PROFILE):
-    """Cheapest rung inside ``[target, target + band]``.
+def _cheapest(rungs: list[dict], target, band, profile=DEFAULT_PROFILE):
+    """Cheapest rung inside the target cell ``[t_d, t_d + band_d]``.
 
-    Effort is priced through its reasoning tokens, so a higher rung is only
-    chosen when its extra quality is actually needed. A remaining cost tie goes
-    to the highest measured index, then to the cheaper rung.
+    ``target`` and ``band`` are either a scalar (the aggregate index) or a
+    mapping per construct. Every dimension of the target must hold at once:
+    the cell is an intersection of inequalities, not a blended score. Effort is
+    priced through its reasoning tokens, so a higher rung is only chosen when
+    its extra quality is actually needed. A remaining cost tie goes to the
+    highest measured index, then to the cheaper rung.
     """
-    inside = [rung for rung in rungs if target <= rung["index"] <= target + band]
-    if not inside:
+    cell = _vector(target)
+    steps = _vector(band)
+
+    def inside(rung: dict) -> bool:
+        scores = _scores(rung)
+        return all(
+            name in scores
+            and cell[name] <= scores[name] <= cell[name] + steps.get(name, 0.0)
+            for name in cell
+        )
+
+    here = [rung for rung in rungs if inside(rung)]
+    if not here:
         return None
     return min(
-        inside,
-        key=lambda rung: (cost(rung, profile), -rung["index"], _effort_rank(rung["effort"])),
+        here,
+        key=lambda rung: (
+            ordered_cost(rung, profile),
+            -min(_scores(rung).values()),
+            _effort_rank(rung["effort"]),
+        ),
     )
 
 
@@ -299,6 +384,17 @@ def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float, float
         output_usd * (1 - share),
         output_usd * share,
     )
+
+
+def ordered_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple:
+    """``(input, reasoning, visible output)`` USD -- the ADR's goal order.
+
+    The three bills stay separate and this tuple only fixes their priority, so
+    two offers are compared on the side of the bill that matters first instead
+    of on a sum that hides which side a saving came from.
+    """
+    input_usd, output_usd, reason_usd = split_cost(rung, profile)
+    return (input_usd, reason_usd, output_usd)
 
 
 def _goal(role: str, options, rates: dict | None, capacities: dict | None):
@@ -608,88 +704,67 @@ def roles(ladders: dict, previous: dict | None = None,
     return chosen
 
 
-def equated(ladders: dict, tasks) -> dict:
-    """Ladders whose index is an equipercentile composite of task scores.
+def members(ladders: dict, floor, profile=DEFAULT_PROFILE, allow=None,
+            free_models=(), caps=None, slack=0.0, ceiling=None) -> list[tuple]:
+    """The tier's membership as the solution of a multidimensional program.
 
-    Raw scores on different benchmarks are not comparable percentages, so each
-    task is linked to a common scale by its roster percentile (equipercentile
-    equating, Kolen & Brennan 2014), then averaged over the tasks the rung
-    actually reports. The result is on the same 0-100 scale as ``index``, so a
-    task-specific floor can be compared with aggregate scores. Rungs with no
-    task score are dropped rather than scored as zero.
+    ``floor`` is the anchor rung's measurement vector: one entry per construct
+    the tier is defined on, or a scalar for the aggregate index. A candidate is
+    admitted only when **every** dimension clears the floor minus that
+    dimension's resolution; the floors are never summed or averaged, so a model
+    that is strong on one construct cannot buy its way past a weak one.
+
+    ::  (base form)
+
+        maximise   1' y
+        s.t.       sum_{e in m} y[m,e] + s[m]   = 1        one rung per model
+                   d[m,e,k] + u[m,e,k]          = t[k]    reach the floor
+                   d[m,e,k] <= M_k (1 - y[m,e])           only if selected
+                   y in {0,1}, s,u >= 0
+
+    The slacks ``s`` and ``u`` are the base-form surplus/bound variables: a
+    model that is not selected carries its deficit in ``u`` instead of making
+    the system infeasible, which is what lets the program drop a model rather
+    than force the floor to cover everyone. Membership is monotone, so the count
+    optimum is every admissible model; the stages after it choose the cheapest
+    rung per member in the ADR's order (input USD, reasoning USD, visible
+    output USD) instead of a rule written into this function.
+
+    A model that does not report a required dimension is ineligible for that
+    tier. Missing evidence is not a zero and is never imputed: imputation would
+    fabricate the measurement the tier is supposed to rest on.
     """
-    tasks = tuple(tasks)
-    values: dict[str, list[float]] = {task: [] for task in tasks}
-    for variants in (ladders or {}).values():
-        for entry in (variants or {}).values():
-            for task in tasks:
-                score = (entry.get("tasks") or {}).get(task)
-                if isinstance(score, (int, float)) and not isinstance(score, bool):
-                    values[task].append(score)
-    values = {task: sorted(scores) for task, scores in values.items() if scores}
-
-    def percentile(task: str, score: float) -> float:
-        scores = values[task]
-        low = bisect_left(scores, score)
-        high = bisect_right(scores, score)
-        # Midrank on a 0-1 scale: the worst score maps to 0, the best to 1.
-        return (low + (high - 1)) / 2 / max(len(scores) - 1, 1)
-
-    out = {}
-    for name, variants in (ladders or {}).items():
-        converted = {}
-        for effort, entry in (variants or {}).items():
-            reported = entry.get("tasks") or {}
-            scored = [percentile(task, reported[task]) for task in tasks if task in reported]
-            if not scored:
-                continue
-            converted[effort] = {**entry, "index": 100 * sum(scored) / len(scored)}
-        if converted:
-            out[name] = converted
-    return out
-
-
-def members(ladders: dict, floor: float, profile=DEFAULT_PROFILE, allow=None,
-            free_models=(), caps=None, slack: float = 0.0) -> list[tuple]:
-    """Every model that can reach ``floor``, at its cheapest qualifying rung.
-
-    ``slack`` is the roster's own resolution, and it is what makes the floor a
-    measurement instead of a constant: a model whose best rung sits within one
-    adjacent-rung step of the floor is not measurably below it, so excluding it
-    would be a hand-drawn line rather than a reading. Two steps below is a real
-    gap and stays excluded. The caller supplies the step from
-    ``assign.resolution``; nothing here invents a tolerance.
-
-    A tier is defined by a measured quality floor taken from an LP role, not by
-    a list of model names written into a template. Any deployment the roster
-    scores at or above the floor competes, so membership follows the catalogue
-    instead of a hand-maintained tuple. ``caps`` are the anchor's two
-    price-per-index ceilings; a rung above either is not a value even when its
-    run is cheap. Ties go to the higher index, then the cheaper rung; free
-    groups lead.
-    """
-    picked = []
+    asked = _vector(floor, fill=float("-inf"))
+    room = _vector(slack)
+    ceil = None if ceiling is None else _vector(ceiling)
+    eligible: dict[str, list[dict]] = {}
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
             continue
-        rungs = _rungs(variants or {})
-        here = [rung for rung in rungs if rung["index"] >= floor - slack]
-        if caps:
-            here = [
-                rung for rung in here
-                if efficiency(rung)[0] <= caps[0] and efficiency(rung)[1] <= caps[1]
-            ]
-        if not here:
-            continue
-        rung = min(
-            here,
-            key=lambda item: (cost(item, profile), -item["index"], _effort_rank(item["effort"])),
-        )
-        picked.append((name, rung))
+        keep = []
+        for rung in _rungs(variants or {}):
+            scores = _scores(rung)
+            if any(
+                name not in scores or scores[name] < asked[name] - room.get(name, 0.0)
+                for name in asked
+            ):
+                continue
+            if ceil is not None and any(
+                name in scores and scores[name] > ceil[name] for name in ceil
+            ):
+                continue
+            if caps and not _within_caps(rung, caps):
+                continue
+            keep.append(rung)
+        if keep:
+            eligible[name] = keep
+    if not eligible:
+        return []
+    picked = _choose_rungs(eligible, profile)
     picked.sort(
         key=lambda item: (
             0 if item[0] in free_models else 1,
-            cost(item[1], profile),
+            ordered_cost(item[1], profile),
             -item[1]["index"],
             item[0],
         )
@@ -697,30 +772,169 @@ def members(ladders: dict, floor: float, profile=DEFAULT_PROFILE, allow=None,
     return [(name, rung["effort"]) for name, rung in picked]
 
 
-def _place_program(models, rungs: dict, band: float, profile=DEFAULT_PROFILE):
-    """One program for the whole band, not a scan over candidate targets.
+def _within_caps(rung: dict, caps) -> bool:
+    """Both price-per-index ceilings, kept separate."""
+    input_ratio, output_ratio = efficiency(rung)
+    return input_ratio <= caps[0] and output_ratio <= caps[1]
 
-    The old placement walked every measured index, priced each model inside the
-    band around it, and kept the best tuple of (count, target, -spread, -price).
-    That is a pairwise search dressed as an objective: it fixed the effort to
-    whichever rung sat in the *highest* band that still held everyone, which is
-    why a tier listing read `max` even when a cheaper rung was equal-score. Here
-    the membership and the band are chosen together::
 
-        maximise   sum_k y[k]                       models in the tier
-        then       maximise t                       the highest band that wins
-        then       minimise sum_k cost[k] * y[k]    what the tier spends
-        s.t.       sum_{k in m} y[k] <= 1           one rung per model
-                   index[k] <= t + band             rung sits in the band
-                   index[k] >= t                    the band's floor
-                   y[k] in {0,1},  t continuous
+def _choose_rungs(eligible: dict[str, list[dict]], profile=DEFAULT_PROFILE) -> list[tuple]:
+    """Cheapest admissible rung per member, solved rather than scanned.
 
-    The two band constraints are relaxed by ``M`` when ``y[k] = 0``, which is what
-    lets the solver drop a model instead of forcing the band to cover every rung.
+    One binary per (model, rung). The count of distinct models is maximised,
+    then the input, reasoning and visible-output bills are minimised in that
+    order, then the weakest measured dimension is maximised. When no solver is
+    available the identical lexicographic order is read off directly; it is the
+    same objective, not a different routing rule.
+    """
+    pairs = [(name, rung) for name, rungs in eligible.items() for rung in rungs]
+    solver = None
+    try:
+        from .optimize import _solver
 
-    Returns ``(target, [(model, effort, index), ...])`` in the order the models
-    were given, or ``None`` when no solver is available or fewer than two models
-    can be placed at the same score.
+        solver = _solver()
+    except Exception:  # pragma: no cover - defensive: keep routing alive
+        solver = None
+    if solver is None or len(pairs) < 2:
+        return _pick_by_rule(eligible, profile)
+
+    milp, Bounds, LinearConstraint = solver
+    import numpy as np
+
+    size = len(pairs)
+    rows: list[list[float]] = []
+    lows: list[float] = []
+    highs: list[float] = []
+
+    def constrain(values, low=float("-inf"), high=float("inf")):
+        rows.append(list(values))
+        lows.append(low)
+        highs.append(high)
+
+    holders: dict[str, list[int]] = {}
+    for position, (name, _) in enumerate(pairs):
+        holders.setdefault(name, []).append(position)
+    for positions in holders.values():
+        row = [0.0] * size
+        for position in positions:
+            row[position] = 1.0
+        # sum y + s = 1, with s >= 0 implicit in the bounds of y <= 1.
+        constrain(row, high=1.0)
+
+    integrality = np.ones(size, dtype=int)
+    bounds = Bounds(np.zeros(size), np.ones(size))
+    stages = [
+        ("count", -1.0, [1.0] * size),
+        ("input", 1.0, [ordered_cost(rung, profile)[0] for _, rung in pairs]),
+        ("reasoning", 1.0, [ordered_cost(rung, profile)[1] for _, rung in pairs]),
+        ("output", 1.0, [ordered_cost(rung, profile)[2] for _, rung in pairs]),
+        ("quality", -1.0, [min(_scores(rung).values()) for _, rung in pairs]),
+    ]
+    result = _solve_stages(milp, LinearConstraint, np, rows, lows, highs,
+                           integrality, bounds, stages)
+    if result is None:
+        return _pick_by_rule(eligible, profile)
+    chosen = {}
+    for position, (name, rung) in enumerate(pairs):
+        if result.x[position] > 0.5:
+            chosen[name] = rung
+    return [(name, rung) for name, rung in chosen.items()]
+
+
+def _pick_by_rule(eligible: dict[str, list[dict]], profile=DEFAULT_PROFILE) -> list[tuple]:
+    """The same lexicographic order when no solver is installed."""
+    return [
+        (
+            name,
+            min(
+                rungs,
+                key=lambda rung: (
+                    ordered_cost(rung, profile),
+                    -min(_scores(rung).values()),
+                    _effort_rank(rung["effort"]),
+                ),
+            ),
+        )
+        for name, rungs in eligible.items()
+    ]
+
+
+def _solve_stages(milp, LinearConstraint, np, rows, lows, highs, integrality,
+                  bounds, stages, relax=None):
+    """Run a lexicographic sequence, pinning each stage's optimum.
+
+    This is the only place the staged program is assembled, so every caller
+    (membership, placement, growth) solves the same mathematical object and the
+    stages stay in one order. Each stage is added to the constraint set in base
+    form: the optimum becomes a row with a slack variable of its own, which is
+    what makes the later stages tie-breaks rather than new trade-offs.
+
+    ``relax`` maps a stage label to the distance its optimum may move in later
+    stages. Placement uses it for the quality stage only, and only by one
+    measured step: a cheaper rung may be bought if the target falls no further
+    than the roster can resolve, which is the same inequality the bands express.
+    """
+    room = relax or {}
+    pinned_rows, pinned_lows, pinned_highs = list(rows), list(lows), list(highs)
+    result = None
+    for label, sign, coefficients in stages:
+        top = max((abs(value) for value in coefficients), default=0.0)
+        scaled = [value / top for value in coefficients] if top else [0.0] * len(coefficients)
+        result = milp(
+            c=np.asarray(scaled) * sign,
+            constraints=LinearConstraint(
+                np.array(pinned_rows), pinned_lows, pinned_highs
+            ),
+            integrality=integrality,
+            bounds=bounds,
+        )
+        if not result.success:
+            return None
+        optimum = sign * float(result.fun)
+        slack = room.get(label, 0.0)
+        pinned_rows.append(list(scaled))
+        if sign > 0:
+            pinned_lows.append(float("-inf"))
+            pinned_highs.append(optimum + slack + 1e-9)
+        else:
+            pinned_lows.append(optimum - slack - 1e-9)
+            pinned_highs.append(float("inf"))
+    return result
+
+
+def _place_program(models, rungs: dict, bands, profile=DEFAULT_PROFILE,
+                   dimensions=None):
+    """Tier placement as one multidimensional mixed-integer program.
+
+    The rung's quality is a *vector*: one coordinate per task construct, each
+    already equated to its own percentile scale. The program chooses the rungs
+    and the band together, one constraint per coordinate::
+
+        maximise   1'y                                 fallbacks in the tier
+        then       maximise z                          the weakest coordinate
+        then       minimise 1' input y                 ADR goal 1
+        then       minimise 1' reasoning y             ADR goal 2
+        then       minimise 1' visible output y        ADR goal 3
+        s.t.       sum_{e in m} y[m,e] + s[m]    = 1   one rung per model
+                   score[k,d] - t[d] <= band[d] + M_d (1 - y[k])
+                   t[d] - score[k,d] <= M_d (1 - y[k])
+                   z + u[d]           = t[d]            maximin target
+                   y in {0,1}, s,u >= 0
+
+    This is the base form: one equation per row, non-negative slacks ``s`` and
+    ``u``, binary ``y`` and continuous ``t``. The two band rows are relaxed by
+    ``M_d`` when a rung is not selected, so a model is dropped instead of being
+    forced into a band it cannot reach. ``z`` is the smallest coordinate of the
+    target, so the quality stage maximises the weakest construct -- a maximin
+    order, not a sum or an average over constructs.
+
+    After the quality stage the target floor is pinned one measured step below
+    its optimum, so the three spend stages may buy a cheaper rung only inside
+    the roster's own resolution. Nothing here is a fixed effort or a pairwise
+    comparison: every model and every rung enter the same program.
+
+    Returns ``(target, [(model, effort, index), ...])`` or ``None`` when no
+    solver is available or no rung can be placed.
     """
     from .optimize import _solver
 
@@ -735,13 +949,37 @@ def _place_program(models, rungs: dict, band: float, profile=DEFAULT_PROFILE):
         for model in models
         for rung in rungs.get(model) or []
     ]
-    if len(candidates) < 2:
+    if not candidates:
         return None
-    size = len(candidates) + 1
-    t_index = size - 1
-    indexes = [float(rung["index"]) for _, rung in candidates]
-    prices = [cost(rung, profile) for _, rung in candidates]
-    span = (max(indexes) - min(indexes)) + band + 1.0
+    # A tier is defined on one construct set, and a rung that does not report a
+    # coordinate has no evidence for it. It is ineligible rather than scored as
+    # zero: missing is not a measurement, and imputing one would fabricate the
+    # equality the tier is supposed to rest on.
+    dimensions = (
+        sorted(dimensions) if dimensions
+        else sorted({name for _, rung in candidates for name in _scores(rung)})
+    )
+    if len(dimensions) > 1 or dimensions != ["intel"]:
+        candidates = [
+            (model, rung) for model, rung in candidates
+            if all(name in _scores(rung) for name in dimensions)
+        ]
+        if not candidates:
+            return None
+    steps = bands_for({}, dimensions, bands)
+    spans = {
+        name: (
+            max(_scores(rung).get(name, -1e9) for _, rung in candidates)
+            - min(_scores(rung).get(name, 1e9) for _, rung in candidates)
+            + steps.get(name, 0.0)
+            + 1.0
+        )
+        for name in dimensions
+    }
+    count = len(candidates)
+    offset = {name: count + position for position, name in enumerate(dimensions)}
+    z_index = count + len(dimensions)
+    size = z_index + 1
     rows, lows, highs = [], [], []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
@@ -757,78 +995,75 @@ def _place_program(models, rungs: dict, band: float, profile=DEFAULT_PROFILE):
         for position in positions:
             row[position] = 1.0
         constrain(row, high=1.0)
-    for position, index in enumerate(indexes):
-        # index[k] - t <= band + M(1 - y[k])   ->   -t + M*y[k] <= band + M - index[k]
-        row = [0.0] * size
-        row[position] = span
-        row[t_index] = -1.0
-        constrain(row, high=band + span - index)
-        # t - index[k] <= M(1 - y[k])   ->   t + M*y[k] <= M + index[k]
-        row = [0.0] * size
-        row[position] = span
-        row[t_index] = 1.0
-        constrain(row, high=span + index)
-
-    bounds = Bounds(
-        np.array([0.0] * len(candidates) + [min(indexes)]),
-        np.array([1.0] * len(candidates) + [max(indexes)]),
-    )
-    integrality = np.array([1] * len(candidates) + [0])
-    stages = [
-        ("count", -1.0, [1.0] * len(candidates) + [0.0]),
-        ("band", -1.0, [0.0] * len(candidates) + [1.0]),
-        ("spend", 1.0, [price / (max(prices) or 1.0) for price in prices] + [0.0]),
-    ]
-    # How far the band may sit below the best one and still be the same score is
-    # the roster's own resolution, not a policy: it is the smallest difference
-    # the measurements can distinguish. Inside that step money decides, below it
-    # the tier is measurably weaker.
-    floor_t = None
-    pinned_rows, pinned_lows, pinned_highs = list(rows), list(lows), list(highs)
-    solution = None
-    for label, sign, coefficients in stages:
-        outcome = milp(
-            c=np.asarray(coefficients) * sign,
-            constraints=LinearConstraint(
-                np.array(pinned_rows), pinned_lows, pinned_highs
-            ),
-            integrality=integrality,
-            bounds=bounds,
-        )
-        if not outcome.success:
-            return None
-        optimum = sign * float(outcome.fun)
-        if label == "count":
-            pinned_rows.append(list(coefficients))
-            pinned_lows.append(optimum - 1e-6)
-            pinned_highs.append(float("inf"))
-        elif label == "band":
-            # Only the resolution floor is pinned, not the optimum itself: the
-            # spend stage is allowed to buy a cheaper rung while the target stays
-            # inside one measurement step of the best one.
-            floor_t = optimum - band
+    for position, (_, rung) in enumerate(candidates):
+        scores = _scores(rung)
+        for name in dimensions:
+            if name not in scores:
+                continue
+            span = spans[name]
+            band = steps.get(name, 0.0)
+            # score - t <= band + M(1 - y)  ->  M*y - t <= band + M - score
             row = [0.0] * size
-            row[t_index] = -1.0
-            pinned_rows.append(row)
-            pinned_lows.append(float("-inf"))
-            pinned_highs.append(-floor_t)
-        elif label == "spend":
-            pinned_rows.append(list(coefficients))
-            pinned_lows.append(float("-inf"))
-            pinned_highs.append(optimum + 1e-6)
-        solution = outcome
-    if solution is None:
+            row[position] = span
+            row[offset[name]] = -1.0
+            constrain(row, high=band + span - scores[name])
+            # t - score <= M(1 - y)        ->  M*y + t <= M + score
+            row = [0.0] * size
+            row[position] = span
+            row[offset[name]] = 1.0
+            constrain(row, high=span + scores[name])
+    for name in dimensions:
+        # z <= t[d]  ->  z - t[d] <= 0
+        row = [0.0] * size
+        row[z_index] = 1.0
+        row[offset[name]] = -1.0
+        constrain(row, high=0.0)
+
+    lower = [0.0] * count
+    upper = [1.0] * count
+    for name in dimensions:
+        values = [
+            _scores(rung).get(name) for _, rung in candidates
+            if name in _scores(rung)
+        ]
+        lower.append(min(values))
+        upper.append(max(values))
+    lower.append(min(lower[count:count + len(dimensions)] or [0.0]))
+    upper.append(max(upper[count:count + len(dimensions)] or [1.0]))
+
+    bounds = Bounds(np.array(lower), np.array(upper))
+    integrality = np.array([1] * count + [0] * (size - count))
+    stages = [
+        ("count", -1.0, [1.0] * count + [0.0] * (size - count)),
+        ("quality", -1.0, [0.0] * count + [0.0] * len(dimensions) + [1.0]),
+        ("input", 1.0, [ordered_cost(rung, profile)[0] for _, rung in candidates]
+         + [0.0] * (len(dimensions) + 1)),
+        ("reasoning", 1.0, [ordered_cost(rung, profile)[1] for _, rung in candidates]
+         + [0.0] * (len(dimensions) + 1)),
+        ("output", 1.0, [ordered_cost(rung, profile)[2] for _, rung in candidates]
+         + [0.0] * (len(dimensions) + 1)),
+    ]
+    result = _solve_stages(
+        milp, LinearConstraint, np, rows, lows, highs, integrality, bounds,
+        stages, relax={"quality": min(steps.values()) if steps else 0.0},
+    )
+    if result is None:
         return None
 
     chosen = {}
     for position, (model, rung) in enumerate(candidates):
-        if solution.x[position] > 0.5:
+        if result.x[position] > 0.5:
             chosen[model] = rung
-    if len(chosen) < 2:
+    if not chosen:
         return None
-    # The band floor is the weakest index that made it in, which is what the
-    # solver's ``t`` is up to a tolerance; reporting the rung keeps it exact.
-    target = min(rung["index"] for rung in chosen.values())
+    # The band floor is the weakest measured coordinate that made it in; the
+    # solver's ``t`` is the same quantity up to a tolerance, and reporting the
+    # rung keeps it exact.
+    target = {
+        name: min(_scores(rung)[name] for rung in chosen.values() if name in _scores(rung))
+        for name in dimensions
+    }
+    target = {name: value for name, value in target.items() if value is not None}
     entries = [
         (model, chosen[model]["effort"], chosen[model]["index"])
         for model in models
@@ -837,42 +1072,75 @@ def _place_program(models, rungs: dict, band: float, profile=DEFAULT_PROFILE):
     return target, entries
 
 
-def place(models, ladders: dict, band: float | None = None, profile=DEFAULT_PROFILE,
-          free_models=()) -> dict:
+def place(models, ladders: dict, band=None, profile=DEFAULT_PROFILE,
+          free_models=(), dimensions=None) -> dict:
     """Equal-score placement of ``models`` given their measured ladders.
 
-    Returns ``target`` (the chain's assumed score), ``entries`` as
-    ``(model, effort, index)`` in the order the models were given, the realised
-    ``spread``, the models ``skipped`` because no rung stayed inside the band,
-    and ``unrated`` models that have no measured ladder at all.
+    Returns ``target`` (the chain's assumed score, a vector when the rungs carry
+    task dimensions), ``entries`` as ``(model, effort, index)`` in the order the
+    models were given, the realised ``spread`` (the widest single-coordinate
+    spread), the models ``skipped`` because no rung stayed inside the band, and
+    ``unrated`` models that have no measured ladder at all.
+
+    A single placed model is a valid answer: a tier of one is a measured member
+    with no interchangeable fallback, and inventing siblings for it would be the
+    fallback this pool does not allow. Nothing is returned through a template.
     """
-    band = resolution(ladders) if band is None else band
     rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
     rated = [model for model in models if rungs[model]]
     unrated = [model for model in models if not rungs[model]]
+    # A tier's construct set comes from its definition, not from whatever the
+    # candidates happen to report: a union of subsets is not a construct any one
+    # model measures, and deriving it from the roster would let the roster
+    # redefine the tier. Callers without a dimension list fall back to the
+    # aggregate index, which is a single published dimension.
+    dimensions = (
+        list(dimensions) if dimensions
+        else sorted({
+            name for model in rated for rung in rungs[model] for name in _scores(rung)
+        })
+    )
+    steps = bands_for(ladders, dimensions, band)
+    reported_steps = steps["intel"] if dimensions == ["intel"] else steps
     empty = {
         "target": None,
-        "band": band,
+        "band": reported_steps,
         "entries": [],
         "spread": 0.0,
         "skipped": [],
         "unrated": unrated,
     }
-    if len(rated) < 2:
+    if not rated:
         return empty
 
-    solved = _place_program(rated, rungs, band, profile)
+    solved = _place_program(rated, rungs, steps, profile, dimensions)
     if solved is None:
         return {**empty, "skipped": list(rated)}
     target, entries = solved
     entries = _free_first(entries, free_models)
     placed = [model for model, _, _ in entries]
-    indexes = [index for _, _, index in entries]
+    chosen = [
+        next(rung for rung in rungs[model] if rung["effort"] == effort)
+        for model, effort, _ in entries
+    ]
+    if len(dimensions) > 1:
+        spread = max(
+            max(_scores(rung).get(name, 0.0) for rung in chosen)
+            - min(_scores(rung).get(name, 0.0) for rung in chosen)
+            for name in dimensions
+        )
+    else:
+        indexes = [index for _, _, index in entries]
+        spread = max(indexes) - min(indexes)
+    # A one-dimensional placement reports a scalar, so callers of the aggregate
+    # path keep reading the same shape; a task-vector placement stays a vector.
+    if dimensions == ["intel"]:
+        target = target["intel"]
     return {
         "target": target,
-        "band": band,
+        "band": reported_steps,
         "entries": entries,
-        "spread": max(indexes) - min(indexes),
+        "spread": spread,
         "skipped": [model for model in rated if model not in placed],
         "unrated": unrated,
     }
@@ -901,7 +1169,6 @@ def grow(
     optimum is every model that satisfies the constraints -- the roster decides
     how wide a tier gets. ``limit`` exists only for callers that want less.
     """
-    band = resolution(ladders) if band is None else band
     rungs = {
         name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
     }
@@ -914,37 +1181,48 @@ def grow(
             grown[tier] = kept
             continue
 
-        indexes, window = [], None
+        placed = []
+        window = None
         for model, effort in kept:
-            choices = rungs.get(model) or []
-            here = next((r for r in choices if r["effort"] == effort), None)
-            if here is None and choices:
-                here = choices[-1]
-            if here:
-                indexes.append(here["index"])
+            here = next(
+                (r for r in (rungs.get(model) or []) if r["effort"] == effort), None
+            )
+            if here is not None:
+                placed.append(here)
             if windows and model in windows:
                 window = windows[model] if window is None else min(window, windows[model])
-        if not indexes:
+        if not placed:
             grown[tier] = kept
             continue
 
-        target = min(indexes)
+        dimensions = sorted({name for rung in placed for name in _scores(rung)})
+        steps = bands_for(ladders, dimensions, band)
+        # The cell is the intersection of the members' own measured floors, one
+        # coordinate at a time: a candidate must sit inside every dimension of
+        # the tier, which is what "same score" means for a vector.
+        target = {
+            name: min(_scores(rung)[name] for rung in placed if name in _scores(rung))
+            for name in dimensions
+        }
+        target = {name: value for name, value in target.items() if value is not None}
         have = {model for model, _ in kept}
-        extra = []
-        for name, choices in rungs.items():
-            if name in have or (allow and not allow(tier, name)):
-                continue
-            if window is not None and windows and windows.get(name, 0) < window:
-                continue
-            rung = _cheapest(choices, target, band, profile)
-            if rung is None:
-                continue
-            extra.append((cost(rung, profile), -rung["index"], name, rung["effort"]))
-        extra.sort()
-        room = len(extra) if limit is None else min(limit - len(kept), len(extra))
-        grown[tier] = _free_first(
-            kept + [(name, effort) for _, _, name, effort in extra[:room]], free_models
+        # Growth is the same membership program over the same cell: the floor is
+        # the tier's own vector, the band is each dimension's measured step, and
+        # the ceiling is that same step above the floor. No scan, and no rung
+        # admitted by a hand-written comparison.
+        rest = {
+            name: variants for name, variants in ladders.items()
+            if name not in have
+            and not (window is not None and windows and windows.get(name, 0) < window)
+        }
+        extra = members(
+            rest, target, profile,
+            allow=(lambda model: allow(tier, model)) if allow else None,
+            free_models=free_models, slack=0.0,
+            ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
         )
+        room = len(extra) if limit is None else min(limit - len(kept), len(extra))
+        grown[tier] = _free_first(kept + extra[:room], free_models)
     return grown
 
 

@@ -622,19 +622,25 @@ that already states its limits keeps them — the registry's number is the ceili
 the router needs, the measurement is a proven floor. Applied runs write the result
 per deployment and report it under `limits`; a preview lists `would_write`.
 
-## The six goals, as a lexicographic program
+## The goals, as a lexicographic program
 
-A role is not chosen by one number. The pool has six measured goals and they do
-not share a unit, so averaging them (or building a Pareto front the router
-cannot act on) only moves the guess into the weights. `optimize.py` orders them
-and solves one mixed-integer program per goal with scipy:
+A role is not chosen by one number. The pool's goals do not share a unit, so
+averaging them (or building a Pareto front the router cannot act on) only moves
+the guess into the weights. `optimize.py` orders them and solves one
+mixed-integer program per goal with scipy:
 
 1. minimise input USD,
-2. minimise output USD,
-3. maximise the equipercentile equated intelligence,
-4. maximise the measured success rate,
-5. maximise the proven TPM,
-6. maximise the proven RPM.
+2. minimise reasoning USD,
+3. minimise visible output USD,
+4. maximise the measured quality column,
+5. maximise the measured success rate,
+6. maximise the proven TPM, then RPM, then the largest measured input and output
+   turns.
+
+Task quality is not that column and is never averaged: each AA eval is its own
+dimension, equated to its own percentile scale, and a tier is a system of
+inequalities over the dimensions it names (see ADR 0001, "Quality is a vector of
+MECE task dimensions").
 
 Each stage keeps the previous optimum as a constraint, so a later goal only
 breaks ties the earlier ones left open, and the role's quality floor stays a

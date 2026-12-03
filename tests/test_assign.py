@@ -1,6 +1,6 @@
 import unittest
 
-from auto_router_pool import assign, tiers
+from auto_router_pool import assign, psychometrics, tiers
 
 
 def ladder(**pairs):
@@ -83,10 +83,12 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual(placed["unrated"], ["ghost"])
         self.assertEqual(len(placed["entries"]), 2)
 
-    def test_single_rated_model_is_left_alone(self):
+    def test_a_single_rated_model_is_placed_alone_not_templated(self):
+        # One measured model is a tier of one. Inventing siblings for it would
+        # be the template fallback this pool no longer has.
         placed = assign.place(["astra", "ghost"], {"astra": ASTRA})
-        self.assertIsNone(placed["target"])
-        self.assertEqual(placed["entries"], [])
+        self.assertEqual([model for model, _, _ in placed["entries"]], ["astra"])
+        self.assertEqual(placed["unrated"], ["ghost"])
 
 
 class ResolutionTest(unittest.TestCase):
@@ -143,11 +145,13 @@ class PlaceEffortTest(unittest.TestCase):
             [("a", "high"), ("b", "max")],
         )
 
-    def test_a_drop_of_exactly_one_step_is_the_boundary(self):
-        # 0.4 below the floor with a 0.3 band is measurably weaker: the pair no
-        # longer fits the same band at all.
+    def test_a_pair_that_cannot_fit_keeps_only_the_stronger_single_member(self):
+        # 0.2 and 0.4 apart with a 0.1 band: the pair is measurably weaker, so
+        # only ``a`` is placed. A tier of one is a measured answer; inventing a
+        # second fallback would fabricate equivalence.
         placed = assign.place(["a", "b"], self.LADDERS, band=0.1)
-        self.assertEqual(placed["entries"], [])
+        self.assertEqual([model for model, _, _ in placed["entries"]], ["a"])
+        self.assertEqual(placed["skipped"], ["b"])
 
 
 class EffortIsADecisionTest(unittest.TestCase):
@@ -194,34 +198,91 @@ class EfficiencyTest(unittest.TestCase):
 
 
 class EquateTest(unittest.TestCase):
-    def test_different_benchmarks_are_linked_by_roster_percentile(self):
-        ladders = {
-            "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
-            "b": {"max": {"index": 1.0, "tasks": {"code": 0.5, "tau": 0.8}}},
-            "c": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
-            "unscored": {"max": {"index": 1.0}},
-        }
-        converted = assign.equated(ladders, ("code", "tau"))
+    LADDERS = {
+        "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
+        "b": {"max": {"index": 1.0, "tasks": {"code": 0.5, "tau": 0.8}}},
+        "c": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+        "unscored": {"max": {"index": 1.0}},
+    }
+    DIMENSIONS = {"code": "code", "tau": "tau"}
+
+    def test_each_dimension_is_equated_on_its_own_scale(self):
+        converted = psychometrics.equate(self.LADDERS, self.DIMENSIONS)
         self.assertNotIn("unscored", converted)
-        # b is strong on both tasks, a only on code, c on neither.
-        self.assertGreater(converted["b"]["max"]["index"], converted["a"]["max"]["index"])
-        self.assertGreater(converted["a"]["max"]["index"], converted["c"]["max"]["index"])
+        # code has three measured values, so its midranks are 83.3/50/16.7.
+        self.assertAlmostEqual(converted["a"]["max"]["dims"]["code"], 83.33, places=2)
+        self.assertAlmostEqual(converted["b"]["max"]["dims"]["code"], 50.0, places=2)
+        self.assertAlmostEqual(converted["c"]["max"]["dims"]["code"], 16.67, places=2)
+        # tau has two measured values: the best is 75, the worst 25.
+        self.assertAlmostEqual(converted["b"]["max"]["dims"]["tau"], 75.0, places=2)
+        self.assertAlmostEqual(converted["a"]["max"]["dims"]["tau"], 25.0, places=2)
+
+    def test_the_raw_score_is_kept_beside_the_equated_one(self):
+        converted = psychometrics.equate(self.LADDERS, self.DIMENSIONS)
+        self.assertEqual(converted["a"]["max"]["tasks"]["tau"], 0.2)
+        self.assertEqual(converted["a"]["max"]["index"], 1.0)
 
     def test_a_missing_task_does_not_count_as_zero(self):
+        converted = psychometrics.equate(self.LADDERS, self.DIMENSIONS)
+        # c reports code only: tau is absent, not a zero observation.
+        self.assertNotIn("tau", converted["c"]["max"]["dims"])
+
+
+class MultidimensionalTest(unittest.TestCase):
+    """No score is ever a sum or a mean over task constructs."""
+
+    def vector(self, **dims):
+        return {"max": {"index": 50.0, "in": 1, "out": 1, "dims": dims}}
+
+    def test_a_model_must_clear_every_dimension_of_the_floor(self):
         ladders = {
-            "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
-            "c": {"max": {"index": 1.0, "tasks": {"code": 0.5}}},
-            "d": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+            "balanced": self.vector(code=80.0, reasoning=80.0),
+            "coder": self.vector(code=95.0, reasoning=10.0),
+            "low": self.vector(code=40.0, reasoning=40.0),
         }
-        converted = assign.equated(ladders, ("code", "tau"))
-        # c's code score is exactly mid-roster; the absent tau is not zero.
-        self.assertEqual(converted["c"]["max"]["index"], 50.0)
+        drawn = assign.members(ladders, {"code": 70.0, "reasoning": 70.0})
+        # The coder is stronger on the mean and on code; it still misses.
+        self.assertEqual([name for name, _ in drawn], ["balanced"])
+
+    def test_placement_keeps_only_the_members_the_band_can_hold(self):
+        ladders = {
+            "top": self.vector(code=90.0, reasoning=90.0),
+            "near": self.vector(code=90.0, reasoning=89.9),
+            "far": self.vector(code=90.0, reasoning=60.0),
+        }
+        placed = assign.place(["top", "near", "far"], ladders, band=0.5)
+        self.assertEqual([m for m, _, _ in placed["entries"]], ["top", "near"])
+        self.assertEqual(placed["skipped"], ["far"])
+        self.assertEqual(placed["target"], {"code": 90.0, "reasoning": 89.9})
+
+    def test_a_missing_dimension_makes_the_model_ineligible_not_zero(self):
+        ladders = {
+            "complete": self.vector(code=80.0, reasoning=80.0),
+            "partial": {"max": {"index": 99.0, "in": 1, "out": 1,
+                                 "dims": {"code": 99.0}}},
+        }
+        drawn = assign.members(ladders, {"code": 70.0, "reasoning": 70.0})
+        self.assertEqual([name for name, _ in drawn], ["complete"])
+
+    def test_open_and_closed_entries_share_one_equating_population(self):
+        # Nothing in the equating filters by creator or by weights: every
+        # measured rung is an observation, so an open-weight deployment is
+        # scored on the same scale as a closed one.
+        ladders = {
+            "open-a": {"max": {"index": 1.0, "tasks": {"eval": 90.0}}},
+            "open-b": {"max": {"index": 1.0, "tasks": {"eval": 70.0}}},
+            "closed": {"max": {"index": 1.0, "tasks": {"eval": 50.0}}},
+            "small-open": {"max": {"index": 1.0, "tasks": {"eval": 30.0}}},
+        }
+        converted = psychometrics.equate(ladders, {"quality": "eval"})
+        self.assertEqual(set(converted), set(ladders))
+        self.assertAlmostEqual(converted["open-b"]["max"]["dims"]["quality"], 62.5)
 
 
 class FrontierTest(unittest.TestCase):
     def test_frontier_is_placed_for_equal_score(self):
         routers = tiers.routers(
-            "sol", "astra", "budget", "old", (), {},
+            "sol", "astra", "budget", "old", (),
             ladders={"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, band=3.0,
         )
         frontier = routers["auto"]["최고난도 추론·심층 연구·복잡한 장기 작업"]
@@ -229,7 +290,7 @@ class FrontierTest(unittest.TestCase):
 
     def test_routers_pad_every_tier_when_ladders_are_known(self):
         routers = tiers.routers(
-            "sol", "astra", "budget", "old", (), {},
+            "sol", "astra", "budget", "old", (),
             ladders={"astra": ASTRA, "sol": SOL, "old": OLD_SOL, "budget": ladder(max=18.5)},
         )
         for tier_map in routers.values():
@@ -242,10 +303,11 @@ class FrontierTest(unittest.TestCase):
         vision = routers["auto"][tiers.T_VISION]
         self.assertEqual(len(vision), 2)
 
-    def test_frontier_keeps_peak_efforts_without_ladders(self):
-        routers = tiers.routers("sol", "astra", "budget", "old", (), {"astra": "max"})
-        frontier = routers["auto"]["최고난도 추론·심층 연구·복잡한 장기 작업"]
-        self.assertEqual(frontier, [("astra", "max"), ("sol", "xhigh"), ("old", "xhigh")])
+    def test_frontier_without_ladders_is_withheld_not_templated(self):
+        routers = tiers.routers("sol", "astra", "budget", "old", ())
+        self.assertNotIn(
+            "최고난도 추론·심층 연구·복잡한 장기 작업", routers["auto"]
+        )
 
 
 class RolesTest(unittest.TestCase):
@@ -440,14 +502,21 @@ class CostTest(unittest.TestCase):
         self.assertLess(assign.cost(chatty, "extract"), assign.cost(bulk, "extract"))
         self.assertLess(assign.cost(bulk, "deep"), assign.cost(chatty, "deep"))
 
-    def test_profile_decides_the_cheapest_rung(self):
-        # Same two rungs, opposite winners depending on the token mix.
+    def test_bills_are_compared_never_blended(self):
+        # Each side of the bill is priced separately. The ADR's priority is
+        # input, then reasoning, then visible output, so the cheaper prompt wins
+        # even when the answer would be the dearer side.
         rungs = assign._rungs({
             "max": {"index": 60.0, "in": 0.1, "out": 10.0},
             "high": {"index": 58.0, "in": 6.0, "out": 0.2},
         })
-        self.assertEqual(assign._cheapest(rungs, 58.0, 3.0, "extract")["effort"], "max")
-        self.assertEqual(assign._cheapest(rungs, 58.0, 3.0, "deep")["effort"], "high")
+        chosen = assign._cheapest(rungs, 58.0, 3.0, "extract")
+        self.assertEqual(chosen["effort"], "max")
+        # The output-heavy profile does not flip the order: output is a later
+        # goal, not a weight folded into the input decision.
+        self.assertEqual(
+            assign._cheapest(rungs, 58.0, 3.0, "deep")["effort"], "max"
+        )
 
 
 class GrowTest(unittest.TestCase):
