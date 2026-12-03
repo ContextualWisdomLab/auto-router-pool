@@ -2,9 +2,9 @@
 
 A tier's entries are fallbacks for the same request, so the router's choice
 between them is only sound if they measure the same. "The same" is a vector
-question: every Artificial Analysis task eval is its own construct, equated to
-its own percentile scale, and a tier's floor is a vector over the constructs
-that define it. A candidate is admitted only when **every** coordinate clears
+question: every Artificial Analysis task eval is its own construct, linked by
+its midrank to a fixed reference form, and a tier's floor is a vector over the
+constructs that define it. A candidate is admitted only when **every** coordinate clears
 the floor; no coordinate is added to another and none is averaged away.
 
 Each decision is one program with one objective -- money, in USD:
@@ -69,7 +69,7 @@ def resolution(ladders: dict, dimension: str | None = None) -> float:
     data and therefore no admissible padding.
 
     ``dimension`` selects one construct of the measurement vector. Each task
-    dimension is equated to its own percentile scale, so each has its own
+    dimension is linked to its own percentile scale, so each has its own
     resolution: a step in coding percentiles says nothing about a step in hard
     reasoning, and one shared band would be a constant dressed as a measurement.
     """
@@ -210,7 +210,7 @@ def _rungs(variants: dict) -> list[dict]:
                 "index": index,
                 "in": entry.get("in") or 0,
                 "out": entry.get("out") or 0,
-                # The equated task vector travels with the rung, so every
+                # The linked task vector travels with the rung, so every
                 # program below can constrain each construct separately. The
                 # raw task scores stay on the ladder untouched.
                 "dims": {
@@ -421,6 +421,26 @@ def _measurably_better(candidates, incumbent, floors, steps):
     return kept
 
 
+class RoleOptimizerUnavailable(RuntimeError):
+    """The MILP solver is missing, so no role program can be solved."""
+
+
+class RoleAssignmentFailed(RuntimeError):
+    """A nonempty role program did not yield a valid assignment."""
+
+
+def require_role_optimizer() -> None:
+    """Refuse to plan roles when the solver is not installed.
+
+    There is no rule-based substitute. A hand-written ranking published under
+    the optimizer's name is exactly the fallback this pool does not allow, so
+    the refresh stops before it reads the gateway and the previous assignment
+    stays live.
+    """
+    if not optimize.available():
+        raise RoleOptimizerUnavailable("role_assignment_solver_unavailable")
+
+
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
           gaps: list | None = None) -> dict[str, tuple | None]:
@@ -464,6 +484,7 @@ def roles(ladders: dict, previous: dict | None = None,
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
         return plans
+    require_role_optimizer()
 
     excluded = unreliable(rates)
     dimensions = sorted({name for peak in peaks.values() for name in peak})
@@ -611,7 +632,9 @@ def roles(ladders: dict, previous: dict | None = None,
                 "relaxed": "infeasible",
                 "roles": sorted(goals),
             })
-        return plans
+        raise RoleAssignmentFailed(
+            "role_assignment_no_solution:" + "+".join(sorted(goals))
+        )
     for role, (candidates, _) in goals.items():
         found = candidates[picked[role]]
         plans[role] = (found[0], None, found[1]["index"], found[1])

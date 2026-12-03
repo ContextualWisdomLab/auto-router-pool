@@ -211,7 +211,9 @@ class EfficiencyTest(unittest.TestCase):
         self.assertEqual([name for name, _ in drawn], ["cheap"])
 
 
-class EquateTest(unittest.TestCase):
+class LinkTest(unittest.TestCase):
+    """Anchored percentile linking to a fixed reference form."""
+
     LADDERS = {
         "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
         "b": {"max": {"index": 1.0, "tasks": {"code": 0.5, "tau": 0.8}}},
@@ -220,8 +222,12 @@ class EquateTest(unittest.TestCase):
     }
     DIMENSIONS = {"code": "code", "tau": "tau"}
 
-    def test_each_dimension_is_equated_on_its_own_scale(self):
-        converted = psychometrics.equate(self.LADDERS, self.DIMENSIONS)
+    def linked(self, shortlist=None):
+        reference = psychometrics.reference_form(self.LADDERS, self.DIMENSIONS)
+        return psychometrics.link(shortlist or self.LADDERS, self.DIMENSIONS, reference)
+
+    def test_each_dimension_is_linked_on_its_own_scale(self):
+        converted = self.linked()
         self.assertNotIn("unscored", converted)
         # code has three measured values, so its midranks are 83.3/50/16.7.
         self.assertAlmostEqual(converted["a"]["max"]["dims"]["code"], 83.33, places=2)
@@ -231,13 +237,35 @@ class EquateTest(unittest.TestCase):
         self.assertAlmostEqual(converted["b"]["max"]["dims"]["tau"], 75.0, places=2)
         self.assertAlmostEqual(converted["a"]["max"]["dims"]["tau"], 25.0, places=2)
 
-    def test_the_raw_score_is_kept_beside_the_equated_one(self):
-        converted = psychometrics.equate(self.LADDERS, self.DIMENSIONS)
+    def test_the_same_observation_keeps_its_score_when_the_shortlist_changes(self):
+        # This is the defect of a roster-relative percentile: the linked value
+        # of "a" must not move because "b" is being routed or retired.
+        full = self.linked()
+        alone = self.linked({"a": self.LADDERS["a"]})
+        self.assertAlmostEqual(
+            alone["a"]["max"]["dims"]["code"], full["a"]["max"]["dims"]["code"]
+        )
+
+    def test_the_reference_form_is_digested(self):
+        reference = psychometrics.reference_form(self.LADDERS, self.DIMENSIONS)
+        self.assertEqual(psychometrics.digest(reference),
+                         psychometrics.digest(dict(reference)))
+        moved = dict(reference, code=reference["code"] + [0.05])
+        self.assertNotEqual(psychometrics.digest(reference),
+                            psychometrics.digest(moved))
+
+    def test_without_a_reference_form_no_linked_scale_is_claimed(self):
+        # No fixed form means no linked comparison: an empty result is reported
+        # instead of a percentile over whichever models happen to be present.
+        self.assertEqual(psychometrics.link(self.LADDERS, self.DIMENSIONS, {}), {})
+
+    def test_the_raw_score_is_kept_beside_the_linked_one(self):
+        converted = self.linked()
         self.assertEqual(converted["a"]["max"]["tasks"]["tau"], 0.2)
         self.assertEqual(converted["a"]["max"]["index"], 1.0)
 
     def test_a_missing_task_does_not_count_as_zero(self):
-        converted = psychometrics.equate(self.LADDERS, self.DIMENSIONS)
+        converted = self.linked()
         # c reports code only: tau is absent, not a zero observation.
         self.assertNotIn("tau", converted["c"]["max"]["dims"])
 
@@ -288,7 +316,8 @@ class MultidimensionalTest(unittest.TestCase):
             "closed": {"max": {"index": 1.0, "tasks": {"eval": 50.0}}},
             "small-open": {"max": {"index": 1.0, "tasks": {"eval": 30.0}}},
         }
-        converted = psychometrics.equate(ladders, {"quality": "eval"})
+        reference = psychometrics.reference_form(ladders, {"quality": "eval"})
+        converted = psychometrics.link(ladders, {"quality": "eval"}, reference)
         self.assertEqual(set(converted), set(ladders))
         self.assertAlmostEqual(converted["open-b"]["max"]["dims"]["quality"], 62.5)
 

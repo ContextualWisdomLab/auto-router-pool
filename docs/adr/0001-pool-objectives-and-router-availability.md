@@ -296,7 +296,7 @@ weak ones. `tiers.TASK_DIMENSIONS` therefore fixes a **MECE** vocabulary: one AA
 field per construct, versions collapsed to the current form, subsets not counted
 twice, and open-weight and closed models read from the same AA index (the roster
 is not filtered by creator, so open-weight models are covered by the same
-equating population).
+reference form).
 
 | construct | AA eval |
 |---|---|
@@ -317,23 +317,43 @@ tier that also requires hard reasoning. A dimension the anchor did not report is
 not imputed -- the constraint does not exist and the omission is reported. If no
 coordinate is left, the tier has no measured floor and is withheld.
 
-## Equipercentile equating is per dimension, and raw scores are kept
+## Scores are linked to a fixed reference form, and raw values are kept
 
 Raw AA scores are on incommensurable scales (a proportion, a dollar figure, a
-net score that can be negative), so each dimension is equated before anything
-compares two rungs. `psychometrics.equate` applies the single-group design of
-Kolen & Brennan (2014): the population is the measured rungs of this roster, the
-equating function is the midrank percentile rank
+net score that can be negative), so each dimension is placed on a common metric
+before anything compares two rungs. That operation is an **anchored percentile
+link to a fixed reference form**, and the code says so: `psychometrics.link`.
 
-    PR(x) = 100 * (#{X < x} + 0.5 * #{X = x}) / N
+A percentile taken over the routing shortlist would not be equating, and the
+earlier revision of this document wrongly called it that. Two defects make it
+unusable: it has no base form, so an observation's linked value changes whenever
+an unrelated model joins or leaves the roster, and it certifies nothing about
+the construct's published scale. `psychometrics.reference_form` therefore fixes
+the reference as the **full in-scope population** -- every model the score cache
+holds, open-weight and currently unroutable included -- captured once per refresh
+and identified by a digest that the summary publishes. The link is the midrank
+CDF of that reference,
 
-and the target metric is the percentile scale itself, so `G^-1(F(x))` is the
-monotone identity link. Ties share their average rank; the worst rung stays above
-0 and the best below 100. There is no smoothing (sparse rungs would be filled
-with invented information) and no chaining (a chain of pairwise links would make
-the result depend on link order). The raw task values and the published index
-stay on the rung, so nothing is discarded: the equated vector is an additional
-field, not a replacement.
+    link_d(x) = 100 * (#{X < x} + 0.5 * #{X = x}) / N,   X ~ reference form d
+
+so an observation's linked score depends only on the fixed form, never on the
+shortlist. Ties share their average rank; the worst observation stays above 0 and
+the best below 100. There is no smoothing (sparse rungs would be filled with
+invented information) and no chaining (a chain of pairwise links would make the
+result depend on link order).
+
+True equipercentile equating relates two forms observed in the same population,
+through `G^-1(F(x))` (Kolen & Brennan, 2014, §§1.3.4, 1.4, 2.5). AA publishes
+one form per construct, and versions of one benchmark are collapsed into a
+single construct instead of being treated as independent evidence, so there is
+no second form here to equate against. Calling the link an equating would be an
+unearned psychometric claim, so the report calls it `score_link` and publishes
+the reference sizes and digest. When no reference form is available, no linked
+score is produced: the comparison is marked unavailable and no tier floor is
+certified from it.
+
+The raw task values and the published index stay on the rung, so nothing is
+discarded: the linked vector is an additional field, not a replacement.
 
 A rung that does not report a dimension carries no key for it. Missing evidence
 is not a zero, and it is never imputed; the rung is simply ineligible for tiers
@@ -420,9 +440,12 @@ being emptied before the diff is taken.
   chain. The walk is finite (forward-only, one hop per member), so an exhausted
   tier ends at the resort instead of looping, and it never escalates to premium.
 - `scipy` is a hard runtime dependency of every decision. `optimize.available()`
-  reports its absence, `assign.schedule` raises, and there is no rule-based path
-  to fall back to: a pool computed by a hand-written ranking is not a pool this
-  record accepts.
+  reports its absence and `assign.require_role_optimizer()` raises
+  `role_assignment_solver_unavailable` before the refresh reads the gateway, so
+  the live assignment survives. A role program with no solution raises
+  `role_assignment_no_solution:<roles>` instead of returning a partial pool.
+  There is no rule-based path to fall back to: a pool computed by a hand-written
+  ranking is not a pool this record accepts.
 - Router exemptions are written as `model_info`, which survives the planner's
   own patches, so the pass is a no-op after the first write.
 

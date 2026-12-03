@@ -24,9 +24,10 @@ from . import jsonstore
 from . import retirements
 from .assign import (
     RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, place,
-    resolution, roles, schedule, set_reasoning_multipliers,
+    require_role_optimizer, resolution, roles, schedule,
+    set_reasoning_multipliers,
 )
-from .psychometrics import equate
+from .psychometrics import digest, link, reference_form
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import apply_limits
@@ -555,6 +556,16 @@ def run(args) -> int:
     missing = required_env(settings)
     if missing:
         print(json.dumps({"error": "missing environment", "names": missing}))
+        return 1
+
+    # The pool is the solution of a program. Without the solver there is no
+    # assignment, and the previous one stays live: refusing here -- before the
+    # gateway is read -- is what keeps a rule-based answer from being published
+    # under the optimizer's name.
+    try:
+        require_role_optimizer()
+    except RuntimeError as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=False))
         return 1
 
     settings.home.mkdir(parents=True, exist_ok=True)
@@ -1120,13 +1131,21 @@ def run(args) -> int:
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []
-    assigned = roles(
-        candidates, previous=previous_pool, rates=rates,
-        # A proven TPM/RPM is a floor of the role program: the endpoint must not
-        # fall below the rate its incumbent has already served.
-        capacities=measured_limits,
-        gaps=role_gaps,
-    )
+    try:
+        assigned = roles(
+            candidates, previous=previous_pool, rates=rates,
+            # A proven TPM/RPM is a floor of the role program: the endpoint must
+            # not fall below the rate its incumbent has already served.
+            capacities=measured_limits,
+            gaps=role_gaps,
+        )
+    except RuntimeError as error:
+        # An infeasible program is a result, not a reason to hand-pick: the
+        # previous assignment stays live and the constraint is reported.
+        print(json.dumps({
+            "error": str(error), "status": status, "role_gaps": role_gaps,
+        }, ensure_ascii=False))
+        return 1
     pool = {
         role: (value[0] if value else None) for role, value in assigned.items()
     }
@@ -1191,15 +1210,39 @@ def run(args) -> int:
         for kind in ("image", "video")
     }
     # Each router's tiers are defined on a MECE set of task constructs. Every
-    # eval is equated to its own percentile dimension and never averaged, so a
+    # eval is linked to its own percentile dimension and never averaged, so a
     # candidate that is missing one eval lacks that dimension only and still
     # competes on the constructs it does report. Each tier floor is the LP
     # anchor rung's dimension vector, so it is a system of inequalities rather
     # than a composite score.
+    #
+    # The scale is anchored to a fixed reference form: every model the score
+    # cache holds -- open-weight and currently unroutable included -- not the
+    # routing shortlist. A percentile computed on the shortlist would move the
+    # same observation whenever an unrelated model joined or left, which is why
+    # this is a link to a fixed form and not an equating.
+    population = {
+        slug: entry.get("variants") or {}
+        for slug, entry in (cache or {}).items()
+        if isinstance(entry, dict)
+    }
+    # A cold cache would otherwise leave nothing to anchor to. Every model this
+    # tick measured joins the population, so the reference form exists on the
+    # first run; it is the union of all measured models, never just the
+    # shortlist being routed.
+    for name, variants in (candidates or {}).items():
+        population.setdefault(name, variants)
     task_ladders, task_floors, task_caps = {}, {}, {}
+    score_link: dict = {}
     for router_name in TIER_DIMENSIONS:
         dimensions = dimension_map(router_name)
-        scaled = equate(candidates, dimensions)
+        reference = reference_form(population, dimensions)
+        scaled = link(candidates, dimensions, reference)
+        score_link[router_name] = {
+            "dimensions": sorted(dimensions),
+            "reference": {name: len(scores) for name, scores in reference.items()},
+            "digest": digest(reference) if reference else None,
+        }
         if not scaled:
             continue
         anchors, caps = {}, {}
@@ -1405,6 +1448,9 @@ def run(args) -> int:
         # The catalogue's own decision models: what to look for (and register)
         # when no deployed deployment can classify yet.
         "decision_catalog": decision_catalog(catalog),
+        # The reference form each linked scale was anchored to: sample size per
+        # construct and a digest, so a moved score is traced to the measurement.
+        "score_link": score_link,
         "tier_plan": {
             "tiers": len(tier_plan),
             "band": round(resolution(candidates), 2),

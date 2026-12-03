@@ -358,3 +358,53 @@ class RouterCooldownTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CooldownCapTest(unittest.TestCase):
+    """Capping must not overwrite a cooldown the gateway wrote meanwhile."""
+
+    ROW = {
+        "model_name": "pool-a",
+        "litellm_params": {
+            "api_base": "http://127.0.0.1:8319", "model": "bridge/a", "order": 1,
+        },
+        "model_info": {"id": "dep-a", "cooldown_time": maintenance.COOLDOWN_CAP},
+    }
+
+    def run_cap(self, current_value):
+        seen = []
+
+        def fake_redis(*args, config=None, **kwargs):
+            seen.append(args)
+            if args[0] == "TTL":
+                return 86400
+            if args[0] == "GET":
+                return '{"cooldown_time": 86400}'
+            if args[0] == "EVAL":
+                return 1 if current_value == args[4] else 0
+            raise AssertionError(args[0])
+
+        with mock.patch.object(maintenance, "redis_config", return_value={}), \
+                mock.patch.object(maintenance, "redis_command", side_effect=fake_redis), \
+                mock.patch.object(maintenance, "_probe_fixture",
+                                  return_value={"passed": True}):
+            report = maintenance.repair_cooldowns(
+                FakeClient(), [self.ROW], Path(tempfile.mkdtemp()), apply=True
+            )
+        return report, seen
+
+    def test_the_cap_is_one_compare_and_set(self):
+        report, seen = self.run_cap(current_value='{"cooldown_time": 86400}')
+        evals = [args for args in seen if args[0] == "EVAL" and "SET" in args[1]]
+        self.assertEqual(len(evals), 1)
+        # The observed payload is the compare value: a plain SET here would
+        # overwrite a cooldown the gateway wrote between the GET and the write.
+        self.assertEqual(evals[0][4], '{"cooldown_time": 86400}')
+        self.assertEqual(report["capped"][0]["capped_to"], maintenance.COOLDOWN_CAP)
+
+    def test_a_changed_cooldown_is_reported_not_overwritten(self):
+        report, _ = self.run_cap(current_value='{"cooldown_time": 120}')
+        self.assertEqual(
+            report["capped"][0].get("skipped"), "cooldown_changed_during_cap"
+        )
+        self.assertNotIn("capped_to", report["capped"][0])

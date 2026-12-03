@@ -739,11 +739,30 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
         if not isinstance(value, dict):
             value = {}
         value["cooldown_time"] = COOLDOWN_CAP
+        # Between the GET and a plain SET the gateway can write a new cooldown
+        # (its cooldown handler rewrites this very key), and the SET would then
+        # overwrite the fresh entry with a copy of the stale one. The compare and
+        # the write are one Redis script, so the cap only lands on the value that
+        # was measured; a changed key is reported instead of clobbered.
+        script = (
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+            "redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]) "
+            "return 1 else return 0 end"
+        )
         try:
-            redis_command("SET", cache_key, json.dumps(value), "EX", COOLDOWN_CAP,
-                          config=config)
+            capped_now = redis_command(
+                "EVAL", script, 1, cache_key, raw, json.dumps(value),
+                COOLDOWN_CAP, config=config,
+            ) == 1
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
             capped.append({"deployment_id": identifier, "error": type(error).__name__})
+            continue
+        if not capped_now:
+            capped.append({
+                "deployment_id": identifier,
+                "previous_ttl_seconds": ttl,
+                "skipped": "cooldown_changed_during_cap",
+            })
             continue
         capped.append({
             "deployment_id": identifier,

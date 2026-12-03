@@ -192,7 +192,7 @@ ADVISOR_PROFILE = {
 def dimension_map(router: str) -> dict:
     """``{construct: AA eval}`` for the constructs one router's tiers use.
 
-    Only the evals that router actually constrains are equated, so a router
+    Only the evals that router actually constrains are linked, so a router
     never carries a dimension no tier asks for.
     """
     names = {
@@ -312,9 +312,10 @@ TIER_FLOORS = {
 # supersedes 40/21/hard) and subset pairs to the distinct construct they add
 # (``hleDiamond`` is hard reasoning; ``hle`` is not also counted).
 #
-# The eval only supplies the *measurement*: the raw score is equated to its
-# dimension's percentile scale by ``psychometrics.equate`` before any program
-# sees it, and it never leaves its dimension.
+# The eval only supplies the *measurement*: the raw score is linked to its
+# dimension's percentile scale against a fixed reference form by
+# ``psychometrics.link`` before any program sees it, and it never leaves its
+# dimension.
 TASK_DIMENSIONS = {
     "code": "frontierCode20",
     "agentic": "terminalBench41",

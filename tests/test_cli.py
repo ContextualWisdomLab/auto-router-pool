@@ -714,11 +714,58 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("structure_quarantine", output)
 
+    def test_an_unmeasured_population_claims_no_linked_scale(self):
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        links = output["score_link"]
+        self.assertTrue(links)
+        for report in links.values():
+            self.assertTrue(report["dimensions"])
+            # This roster reports no task eval, so there is no form to link to:
+            # the comparison is unavailable rather than a percentile over the
+            # two models that happen to be present.
+            self.assertEqual(report["reference"], {})
+            self.assertIsNone(report["digest"])
+
+    def test_a_measured_population_publishes_its_reference_digest(self):
+        def measured(name, *args, **kwargs):
+            score = 80 if name == "pool-primary" else 40
+            entry = {"index": score, "in": 1, "out": 3,
+                     "tasks": {"frontierCode20": float(score)}}
+            return {"max": entry}, None
+
+        # A moved score has to be traceable to the fixed form and its digest,
+        # not to whichever models happened to be routed this tick.
+        patcher = mock.patch.object(cli.aa, "get_variants", side_effect=measured)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        code_link = output["score_link"]["auto"]
+        self.assertEqual(code_link["reference"]["code"], 2)
+        self.assertTrue(code_link["digest"])
+
     def refresh(self, *flags):
         out = io.StringIO()
         with redirect_stdout(out):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
+
+    def test_role_solver_failure_preserves_active_router_and_state(self):
+        cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
+        original_state = self.state_path.read_bytes()
+
+        with mock.patch("auto_router_pool.assign.optimize.choose_pool",
+                        return_value=None):
+            code, report = self.refresh("--apply")
+
+        self.assertEqual(code, 1)
+        self.assertTrue(
+            report["error"].startswith("role_assignment_no_solution:")
+        )
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+        self.assertEqual(self.state_path.read_bytes(), original_state)
 
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})

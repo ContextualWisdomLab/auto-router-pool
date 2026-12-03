@@ -639,9 +639,10 @@ s.t.       one candidate per role
 
 The three bills are summed because they are the same unit, and they are still
 reported separately. Quality never enters the objective, so it can never be
-spent: each AA eval is its own dimension, equated to its own percentile scale,
-and a role's floor is the k-th model's peak vector minus one measured resolution
-step -- never a tolerance written into the code. Models are ordered by their
+spent: each AA eval is its own dimension, linked by its midrank to a fixed
+reference form (the full measured population, digested and published in
+`score_link`), and a role's floor is the k-th model's peak vector minus one
+measured resolution step -- never a tolerance written into the code. Models are ordered by their
 weakest construct (a maximin order, not a mean), and the budget role is the
 pool's measured floor (the weakest model's peak), which is also the measurement
 slot: the one role an unproven candidate can be given traffic in without asking
@@ -653,6 +654,13 @@ then the capacity floors, then distinctness from the weakest role outwards -- an
 `role_gaps` names what was dropped. The effort multipliers used to price a rung
 come from the spend log; a rung the log has not measured is priced at its
 declared price and listed under `unmeasured`, never charged a guessed 4x.
+
+A missing solver is not a reason to hand-pick a pool. The refresh stops before
+it reads the gateway and reports `role_assignment_solver_unavailable`, so the
+live assignment is untouched; a program that cannot be satisfied is reported the
+same way (`role_assignment_no_solution:<roles>`). No rule answers in the
+optimizer's place, and the summary publishes `score_link`, the reference form and
+digest every linked dimension was anchored to.
 
 ## Role stability
 

@@ -24,7 +24,7 @@ MARKERS = ('"initialModels":[', '"models":[')
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
-# across models, so linking several evals is a percentile/equating problem, not
+# across models, so linking several evals is a percentile-scale problem, not
 # a comparison of unlike percentages.
 TASK_FIELDS = (
     "aime25", "gpqa", "hle", "hleDiamond", "livecodebench", "scicode",
