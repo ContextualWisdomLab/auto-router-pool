@@ -640,6 +640,15 @@ def run(args) -> int:
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
+    # Do not start catalog or routing mutations if optimization cannot run.
+    from .assign import RoleOptimizerUnavailable, require_role_optimizer
+
+    try:
+        require_role_optimizer()
+    except RoleOptimizerUnavailable as error:
+        print(json.dumps({"error": str(error)}))
+        return 1
+
     rows = models(litellm)
     clock.mark("models")
 

@@ -342,6 +342,17 @@ def _stabler(options, best, rates: dict | None, profile: str):
     return chosen
 
 
+class RoleOptimizerUnavailable(RuntimeError):
+    """The routing refresh cannot make a solver-backed assignment."""
+
+
+def require_role_optimizer() -> None:
+    from .optimize import available
+
+    if not available():
+        raise RoleOptimizerUnavailable("role_assignment_solver_unavailable")
+
+
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None
           ) -> dict[str, tuple | None]:
@@ -377,6 +388,10 @@ def roles(ladders: dict, previous: dict | None = None,
     concentrate traffic on whichever model won the last tie.
     """
     rungs = {name: _rungs(variants or {}) for name, variants in (ladders or {}).items()}
+    # With no solver, the former reliability rule could replace a qualifying
+    # primary with a more reliable model below that role's quality floor.
+    if any(rungs.values()):
+        require_role_optimizer()
     chosen: dict[str, tuple | None] = {}
     held_roles = previous or {}
     # A measured group below the floor is excluded outright: no price makes a
