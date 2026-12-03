@@ -362,12 +362,15 @@ class DecisionClassifierPlanTest(unittest.TestCase):
 
 
 class RoutingClient:
-    def __init__(self, rows, answers):
+    def __init__(self, rows, answers, settings=None):
         self.rows = rows
         self.answers = list(answers)
+        self.settings = settings
         self.posts = []
 
     def get(self, path):
+        if path == "/router/settings" and self.settings is not None:
+            return {"current_values": self.settings}
         return {"data": self.rows}
 
     def post(self, path, body, **kwargs):
@@ -406,6 +409,31 @@ class RoutingCheckTest(unittest.TestCase):
 
     def test_an_answer_outside_the_tiers_is_not_a_working_router(self):
         client = RoutingClient([live_router(self.TIERS)], [{"model": "foreign"}])
+        result = apply.routing_check(client)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "served_outside_tiers")
+
+    def test_a_declared_fallback_of_a_tier_member_is_recorded(self):
+        # A member can hand to a group the pool declared as its fallback; that is
+        # a routed answer with a path, so it counts and the path is named.
+        client = RoutingClient(
+            [live_router(self.TIERS)],
+            [{"model": "spare", "choices": [{}]}],
+            settings={"fallbacks": [{"budget": ["spare"]}]},
+        )
+        result = apply.routing_check(client)
+        entry = result["routers"][0]
+        self.assertTrue(result["ok"])
+        self.assertEqual(entry["reason"], "member_fallback")
+        self.assertEqual(entry["via"], "budget")
+        self.assertEqual(entry["tier"], "SIMPLE")
+
+    def test_a_served_model_with_no_fallback_path_stays_outside_the_tiers(self):
+        client = RoutingClient(
+            [live_router(self.TIERS)],
+            [{"model": "foreign"}],
+            settings={"fallbacks": [{"budget": ["other"]}]},
+        )
         result = apply.routing_check(client)
         self.assertFalse(result["ok"])
         self.assertEqual(result["routers"][0]["reason"], "served_outside_tiers")

@@ -359,6 +359,18 @@ def _fallback_edges(settings: dict) -> dict[str, list[str]]:
     return edges
 
 
+def _reachable(edges: dict[str, list[str]], start: str) -> set[str]:
+    """Every group reachable from ``start`` by one or more fallback edges."""
+    seen, stack = set(), [start]
+    while stack:
+        node = stack.pop()
+        for target in edges.get(node) or []:
+            if target not in seen:
+                seen.add(target)
+                stack.append(target)
+    return seen
+
+
 def _reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
     """Whether ``goal`` is reachable from ``start`` (a new edge would cycle)."""
     seen, stack = set(), [start]
@@ -555,7 +567,7 @@ def _router_tiers(row: dict) -> dict:
 ROUTING_WORKERS = 4
 
 
-def _route_one(client, row: dict, names_of: dict, routes) -> dict:
+def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
     """Send the routing probe to one router and classify where it landed."""
     name = row.get("model_name")
     tiers = _router_tiers(row)
@@ -626,6 +638,19 @@ def _route_one(client, row: dict, names_of: dict, routes) -> dict:
     }
     if served in membership:
         entry.update(ok=True, reason="tier", tier=membership[served])
+    elif served and (via := next(
+        (
+            member for member in membership
+            if served in _reachable(edges or {}, member)
+        ),
+        None,
+    )):
+        # The router left its tiers along a declared fallback: a member failed
+        # and handed to a group the pool decided may take over. That is a routed
+        # answer with a recorded path, not an untracked one, so it counts and the
+        # path is named.
+        entry.update(ok=True, reason="member_fallback", via=via,
+                     tier=membership[via])
     elif default and served == default:
         entry.update(ok=True, reason="default_model")
     elif served == name:
@@ -676,6 +701,12 @@ def routing_check(client, router_names=(), routes=None) -> dict:
         row for row in rows
         if row.get("model_name") in watched and _router_tiers(row)
     ]
+    # The router's own fallback graph is what a served-but-outside-the-tiers
+    # answer has to be explained by; an unreadable graph leaves it unexplained.
+    settings = client.get("/router/settings")
+    edges = _fallback_edges(
+        (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
+    )
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.
@@ -684,10 +715,10 @@ def routing_check(client, router_names=(), routes=None) -> dict:
             max_workers=min(ROUTING_WORKERS, len(watched_rows))
         ) as pool:
             results = list(pool.map(
-                lambda row: _route_one(client, row, names_of, routes), watched_rows
+                lambda row: _route_one(client, row, names_of, routes, edges), watched_rows
             ))
     else:
-        results = [_route_one(client, row, names_of, routes) for row in watched_rows]
+        results = [_route_one(client, row, names_of, routes, edges) for row in watched_rows]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),
         "routers": results,
