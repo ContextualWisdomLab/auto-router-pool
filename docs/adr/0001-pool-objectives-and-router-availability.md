@@ -243,14 +243,15 @@ swamping an RPM of tens. Fixed one-minute buckets were the loose special case: a
 burst crossing a bucket boundary read as two calm minutes, and the understatement
 landed on exactly the deployments with heavy traffic.
 
-The spend log is written per request, so the derived variables the inequality is
-really about come out of the same rows: a **session** is a run of requests from
-one client, a **turn** is one request, **tokens per turn** is the column each row
-carries, and **turns per session** is requests over sessions. Peak turns in a
-window and peak tokens in a window are the same burst in two units, and the
-sustained rate a client can complete is bounded by total response time per turn;
-that is why all six numbers belong to one program rather than six independent
-maxima.
+The spend log is written per request, so the derived variables come out of the
+same rows: a **session** is a run of requests from one client, a **turn** is one
+request, **tokens per turn** is the column each row carries, and **turns per
+session** is requests over sessions. Only TPM and RPM enter the capacity
+program; sessions, turns, tokens per turn, turns per session and the response
+time per turn are measured separately and published beside it as the context
+that explains a moving rate. The two programs' peaks need not come from the same
+burst -- the heaviest token window and the busiest request window can be
+different windows -- and the report does not claim they are the same burst.
 
 Scope is the deployment, not the group: a spend row names the `model_id` that
 answered it, so a group whose two deployments each answered fifty requests a

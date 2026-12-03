@@ -217,6 +217,12 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
     so including those rows would credit traffic that was never served. A name
     with fewer than ``min_minutes`` minutes of successful traffic is left out
     entirely: no answer is better than a guess the router will act on.
+
+    ``window_seconds`` is the bucket that evidence is counted in for the
+    ``min_minutes`` gate; it is not the capacity window. The program is solved
+    over the fixed alignments in ``_windows()`` (60/120/300 s) so that a burst
+    falling across a bucket boundary cannot lower the bound, which is why
+    passing a different ``window_seconds`` cannot change the measured rate.
     """
     grouped: dict[str, list[tuple]] = {}
     for entry in entries or ():
