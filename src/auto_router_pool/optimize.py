@@ -287,6 +287,55 @@ def choose_pool(goals: dict, volumes: dict | None = None,
                     row[position] = column[index]
             constrain(row, low=float(goal.floor_success))
 
+    # Effort dominance as a constraint of the same program. A rung that another
+    # candidate beats on both price and measured index is never the answer to
+    # either goal, so the two may not be chosen together: if the cheaper,
+    # stronger rung is in the pool at all, the weaker one is out. It is written
+    # as an inequality over the same binaries rather than as a filter on the
+    # candidate list, because a filtered list cannot say *why* the rung is gone
+    # and cannot express the case where the dominator was itself not selected.
+    #
+    #   x[r, a] + x[s, b] <= 1     for every a dominated by b
+    #
+    # Both sides are priced in the role's own run mix (``Goal.in_usd`` /
+    # ``out_usd`` are already split by profile), so the comparison is run cost
+    # for the role that would pay it, not a list price.
+    chips = [
+        goals[role].in_usd[index] + goals[role].out_usd[index]
+        for role, index in pairs
+    ]
+    scores = [goals[role].intel[index] for role, index in pairs]
+    # The exploration slot is exempt: its whole point is that the pool has no
+    # evidence about it, so judging it dominated by a measured candidate is
+    # the loop the slot exists to break, not a saving.
+    reserved = set()
+    if reserve:
+        reserved_role, reserved_names = reserve
+        reserved = {
+            position
+            for position, (owner, index) in enumerate(pairs)
+            if owner == reserved_role
+            and goals[reserved_role].names[index] in reserved_names
+        }
+    dominance_rows: set[int] = set()
+    for a, (role_a, _) in enumerate(pairs):
+        if a in reserved:
+            continue
+        for b in range(len(pairs)):
+            if a == b or b in reserved:
+                continue
+            cheaper = chips[b] <= chips[a] and (chips[b] < chips[a])
+            stronger = scores[b] >= scores[a] and (scores[b] > scores[a])
+            if not (chips[b] <= chips[a] and scores[b] >= scores[a]):
+                continue
+            if not (cheaper or stronger):
+                continue
+            row = [0.0] * size
+            row[a] = 1.0
+            row[b] = 1.0
+            dominance_rows.add(len(rows))
+            constrain(row, high=1.0)
+
     # Exploration: one role is filled from the unmeasured candidates, so the next
     # run has evidence it does not have now. Dropped when the set is empty, which
     # is how the rotation ends once every candidate has been measured.
@@ -306,8 +355,38 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     integrality = np.ones(size, dtype=int)
     bounds = Bounds(np.zeros(size), np.ones(size))
     stages = [("total spend", None)] + [(name, sense) for name, sense in GOALS]
-    result = None
-    for label, sense in stages:
+
+    def solve_program(active_rows, active_lows, active_highs):
+        """Run the stages against one constraint set; ``None`` if infeasible."""
+        pinned_rows, pinned_lows, pinned_highs = list(active_rows), list(active_lows), list(active_highs)
+        issued = None
+        for label, sense in stages:
+            values = _stage_values(label, sense)
+            top = max((abs(value) for value in values), default=0.0)
+            coefficients = values / top if top else np.zeros(size, dtype=float)
+            sign = -1.0 if sense == "min" else 1.0
+            issued = milp(
+                c=sign * coefficients,
+                constraints=LinearConstraint(
+                    np.array(pinned_rows), pinned_lows, pinned_highs
+                ),
+                integrality=integrality,
+                bounds=bounds,
+            )
+            if not issued.success:
+                return None
+            optimum = sign * float(issued.fun)
+            if sense == "min":
+                pinned_rows.append(list(coefficients))
+                pinned_lows.append(float("-inf"))
+                pinned_highs.append(optimum + _TOLERANCE)
+            else:
+                pinned_rows.append(list(coefficients))
+                pinned_lows.append(optimum - _TOLERANCE)
+                pinned_highs.append(float("inf"))
+        return issued
+
+    def _stage_values(label, sense):
         if label == "total spend":
             values = np.asarray(
                 [
@@ -329,22 +408,21 @@ def choose_pool(goals: dict, volumes: dict | None = None,
                 ] + [0.0],
                 dtype=float,
             )
-        top = max((abs(value) for value in values), default=0.0)
-        coefficients = values / top if top else np.zeros(size, dtype=float)
-        sign = -1.0 if sense == "max" else 1.0
-        result = milp(
-            c=sign * coefficients,
-            constraints=LinearConstraint(np.array(rows), lows, highs),
-            integrality=integrality,
-            bounds=bounds,
+        return values
+
+    result = solve_program(rows, lows, highs)
+    if result is None and dominance_rows:
+        # The rule can be unsatisfiable when the only strong rung is already
+        # spoken for: excluding a dominated rung is not worth an empty pool, so
+        # the dominance rows are dropped and the program is solved without them.
+        keep = [index for index in range(len(rows)) if index not in dominance_rows]
+        result = solve_program(
+            [rows[index] for index in keep],
+            [lows[index] for index in keep],
+            [highs[index] for index in keep],
         )
-        if not result.success:
-            return None
-        optimum = sign * float(result.fun)
-        if sense == "min":
-            constrain(coefficients, high=optimum + _TOLERANCE)
-        else:
-            constrain(coefficients, low=optimum - _TOLERANCE)
+    if result is None:
+        return None
 
     picked = {}
     for position, (role, index) in enumerate(pairs):

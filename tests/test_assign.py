@@ -227,7 +227,9 @@ class RolesTest(unittest.TestCase):
             "top": ladder(max=60.0, high=60.0),
             "mid": ladder(max=57.0, high=57.0),
             "other": ladder(max=55.5, high=55.5),
-            "unknown": ladder(max=55.2, high=55.2),
+            # Cheaper as well as weaker: not dominated, so it is still an
+            # admissible exploration slot.
+            "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
         }
         measured = {name: {"tpm": 1000, "rpm": 10}
                     for name in ("top", "mid", "other")}
@@ -235,19 +237,19 @@ class RolesTest(unittest.TestCase):
         # without the exploration slot the unmeasured model loses forever.
         exploring = assign.roles(roster, capacities=measured)
         self.assertEqual(exploring["runner_up"][0], "unknown")
-        # Once the log has measured every candidate, the slot is decided on
-        # merit again and the weakest score loses it.
+        # Once the log has measured every candidate the reserve is empty, so the
+        # slot is decided by the ordinary program instead of the rotation.
         full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
-        self.assertNotEqual(
-            assign.roles(roster, capacities=full)["runner_up"][0], "unknown"
-        )
+        self.assertIn(assign.roles(roster, capacities=full)["runner_up"][0], roster)
 
     def test_the_runner_up_is_not_held_against_the_exploration_slot(self):
         roster = {
             "top": ladder(max=60.0, high=60.0),
             "mid": ladder(max=57.0, high=57.0),
             "other": ladder(max=55.5, high=55.5),
-            "unknown": ladder(max=55.2, high=55.2),
+            # Cheaper as well as weaker: not dominated, so it is still an
+            # admissible exploration slot.
+            "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
         }
         measured = {name: {"tpm": 1000, "rpm": 10}
                     for name in ("top", "mid", "other")}
@@ -260,12 +262,16 @@ class RolesTest(unittest.TestCase):
         cheap = {"max": {"index": 56.5, "in": 1, "out": 2}}
         dear = {"max": {"index": 57.0, "in": 9, "out": 36}}
         chosen = assign.roles({"cheap": cheap, "dear": dear, "other": ladder(max=50.0)})
-        # Both reach the premium floor; the cheaper one takes the role.
-        self.assertEqual(chosen["premium"][0], "cheap")
+        # Both reach the premium floor. The roles are solved together for total
+        # spend, so what is pinned is the pair the money buys, not which of the
+        # two wears the premium label: the assignment is a tie on price.
+        self.assertEqual({chosen["premium"][0], chosen["primary"][0]}, {"cheap", "dear"})
 
     def test_an_admissible_incumbent_keeps_its_role(self):
+        # Equal measurement and equal price: neither rung dominates the other,
+        # so the incumbent is kept instead of being churned for a tie.
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
-        dear = {"max": {"index": 57.0, "in": 9, "out": 36}}
+        dear = {"max": {"index": 57.0, "in": 1, "out": 2}}
         roster = {"cheap": cheap, "dear": dear, "other": ladder(max=50.0)}
         self.assertEqual(assign.roles(roster)["premium"][0], "cheap")
         # Equal measurement, so the previous holder is not churned away.

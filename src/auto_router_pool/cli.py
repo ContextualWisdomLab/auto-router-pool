@@ -1079,8 +1079,12 @@ def run(args) -> int:
     # Preview and unchanged runs report the plan too: a promised
     # ``limits.would_write`` that only appears in applied runs is not visible to
     # the operator who is deciding whether to apply.
+    # The measurement replaces a stated key policy instead of only filling the
+    # deployments that state nothing: the pool routes on what an endpoint proved,
+    # and a policy number that disagrees with the log is a stale ceiling.
     limit_plan = apply_limits(
-        litellm, rows, measured_limits, deployments=deployment_limits
+        litellm, rows, measured_limits,
+        deployments=deployment_limits, measured_wins=True,
     )
     clock.mark("effort")
 
@@ -1462,7 +1466,7 @@ def run(args) -> int:
             # the groups that still state nothing.
             output["limits"] = apply_limits(
                 litellm, rows, measured_limits,
-                apply=True, deployments=deployment_limits,
+                apply=True, deployments=deployment_limits, measured_wins=True,
             )
             if output["limits"].get("failed"):
                 # A refused PATCH is not an applied tick: keep the pending marker

@@ -98,6 +98,24 @@ budget role keeps its own rule (maximise measured index per run cost) and is not
 part of this program: it has no quality floor of its own, so a total-spend
 objective would collapse the light tiers it defines.
 
+The same program carries the **effort-dominance** constraint. A rung is a price
+and a score together, so a candidate that another candidate beats on both can
+never be the answer to any goal: it loses the cost stage to the cheaper rung and
+the intelligence stage to the stronger one. A filter on the candidate list would
+hide the reason, so it is a constraint of the program:
+
+```
+x[role_a, a] + x[role_b, b] <= 1      for every rung a dominated by b
+```
+
+A dominated rung may be assigned only while its dominator is not in the pool at
+all. The comparison is run cost in the role's own mix (`in_usd` + `out_usd`), not
+a list price. If the rule leaves no feasible assignment -- the only strong rung is
+already spoken for -- the dominance rows are dropped and that is reported,
+because an empty pool is worse than a dominated rung. The exploration slot is
+exempt: a candidate with no measured capacity is not weaker, it is unmeasured,
+and excluding it is the loop that slot exists to break.
+
 ### 2. Pareto fronts and weighted sums are rejected (Accepted)
 
 A Pareto front is not a decision: the router must name one model, so the choice

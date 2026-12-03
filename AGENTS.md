@@ -1,5 +1,43 @@
 # Agent rules
 
+## A decision is a linear program, or it is not a decision
+
+"Solve it" means write the program and solve it. Every rule that picks a model,
+a rung, a tier or a fallback is expressed as linear constraints and an ordered
+objective, then answered by the solver:
+
+- A rule discovered in conversation becomes a **constraint of the same
+  program**, not a filter applied to the candidate list beforehand. A filter
+  removes the evidence of why an option disappeared, cannot be relaxed
+  explicitly, and cannot interact with another role's choice. Dominance, for
+  example, is `x[a] + x[b] <= 1` over the same binaries, not a pruned list.
+- If the program is infeasible, the failure is the finding: name which
+  constraint could not be met, drop the least important one deliberately, and
+  report it. Never fall back to a hand-picked answer without saying so.
+- An estimate is a program too. A measured rate is the optimum of the
+  inequalities the log supports, not an average and not the largest bucket.
+- If a quantity cannot be measured, it is reported as unmeasured and handled by
+  an explicit rule (the exploration slot), never filled with a zero that quietly
+  loses every tie.
+
+## Do the work honestly, and keep doing it
+
+No shortcuts, no luck, no substituting a different level of analysis for the one
+that was asked for:
+
+- Build the thing the request describes. If a measurement is wrong, fix the
+  measurement; if a constraint is missing, add the constraint; do not exchange
+  it for an easier statement that merely looks similar.
+- Verify against the live system, not against a plausible narrative. An
+  assertion about production is worth only the probe, log line or test that
+  produced it.
+- A claim without a number is not a result. Cite the measurement, the file and
+  line, or say plainly that it was not checked.
+- When the first attempt is wrong, correct the cause and say what was wrong.
+  Repeatedly restating the intent is not progress.
+- Prefer the smallest change that makes the statement true, and keep the change
+  atomic: one reason to change, one test that would fail without it.
+
 ## Every assignment is an optimisation, not a preference
 
 The pool exists to buy the required quality at the lowest cost. Any choice of a
@@ -63,6 +101,22 @@ completed task. The hosted evidence for today's skew is the spend log: the
 primary role flipped between two models every few refreshes while the scores
 moved less than the roster resolution, which is what `assign.roles(previous=)`
 now prevents.
+
+## A measurement replaces a stated limit
+
+TPM and RPM are measured per deployment from the spend log, and the measurement
+replaces a value the key policy states rather than only filling the blank rows:
+the pool routes on what an endpoint proved, and a policy number the log
+contradicts is a stale ceiling. The value that was replaced is reported, so the
+overwrite is auditable and reversible.
+
+- Capacity is a count, so the estimate solves an integer program over every
+  window of the log at 60, 120 and 300 seconds; it is never an average, and never
+  the busiest fixed bucket.
+- The result is a lower bound on supply and a function of demand. A model that is
+  never selected therefore measures low and stays unselected, which is why one
+  role is reserved for candidates with no evidence until they have some.
+- Scope is the deployment id: one endpoint's burst is not credited to its sibling.
 
 ## Reliability settings come from the spend log
 

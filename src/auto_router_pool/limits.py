@@ -304,12 +304,20 @@ def _is_router(row: dict) -> bool:
     )
 
 
-def unknown(rows) -> dict[str, list[dict]]:
-    """Deployments whose limits the registry does not state, by model group."""
+def unknown(rows, include_stated: bool = False) -> dict[str, list[dict]]:
+    """Deployments whose limits the registry does not state, by model group.
+
+    ``include_stated`` also lists the rows that carry a stated value. A stated
+    TPM/RPM is a key policy -- an allowance the provider enforces uniformly --
+    while the measured figure is what this deployment actually served, and the
+    measurement is the one the pool routes on. The flag is how a caller asks for
+    the measured value to replace the policy value instead of only filling the
+    blank rows.
+    """
     missing: dict[str, list[dict]] = {}
     for row in rows or ():
         info = row.get("model_info") or {}
-        if info.get("tpm") is not None and info.get("rpm") is not None:
+        if not include_stated and info.get("tpm") is not None and info.get("rpm") is not None:
             continue
         if _is_router(row):
             continue
@@ -320,7 +328,8 @@ def unknown(rows) -> dict[str, list[dict]]:
 
 
 def apply_limits(client, rows, limits: dict, apply: bool = False,
-                 deployments: dict | None = None) -> dict:
+                 deployments: dict | None = None,
+                 measured_wins: bool = False) -> dict:
     """Write the measured rate onto the deployment rows that state nothing.
 
     Two rules keep a measurement from becoming a false ceiling. Only the fields
@@ -345,7 +354,7 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
         if name:
             group_sizes[name] = group_sizes.get(name, 0) + 1
     planned = []
-    for name, members in sorted(unknown(rows).items()):
+    for name, members in sorted(unknown(rows, include_stated=measured_wins).items()):
         group = limits.get(name) or {}
         items = []
         for row in members:
@@ -356,13 +365,23 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
             own = measured_here.get(identifier)
             # A multi-deployment group's total is nobody's rate.
             source = own if own is not None else (group if group_sizes.get(name) == 1 else {})
-            fields = {}
-            if info.get("rpm") is None and source.get("rpm"):
-                fields["rpm"] = source["rpm"]
-            if info.get("tpm") is None and source.get("tpm"):
-                fields["tpm"] = source["tpm"]
+            fields, previous = {}, {}
+            for field in ("rpm", "tpm"):
+                measured = source.get(field)
+                stated = info.get(field)
+                if not measured:
+                    continue
+                # ``measured_wins`` replaces a policy value with the measurement;
+                # the value it replaced is reported so the change is auditable.
+                if stated is not None and not measured_wins:
+                    continue
+                if stated is not None and measured == stated:
+                    continue
+                fields[field] = measured
+                if stated is not None:
+                    previous[field] = stated
             if fields:
-                items.append({"id": identifier, "fields": fields})
+                items.append({"id": identifier, "fields": fields, "previous": previous})
         if items:
             planned.append({"model": name, "deployments": items})
     if not apply or not planned:
