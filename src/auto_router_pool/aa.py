@@ -284,6 +284,17 @@ def resolved_slugs() -> dict[str, str]:
     return dict(_resolved)
 
 
+def _is_model_page(slug: str) -> bool:
+    """Whether a ``/models/<slug>`` entry is a model page and not a creator one.
+
+    The sitemap lists ``/models/nvidia`` alongside ``/models/nvidia-...``, and the
+    prefix rule below would read a registered ``nvidia-nemotron-nano-3-30b`` as an
+    extension of the creator overview. A model page is always ``creator-model``,
+    so a dash-less slug is a creator index and never carries a score.
+    """
+    return "-" in slug
+
+
 def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
                 base: str = "https://artificialanalysis.ai") -> set[str]:
     """Every ``/models/<slug>`` AA publishes, cached for ``ttl``.
@@ -300,13 +311,8 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     except Exception:
         return _index_cache["slugs"] or set()
     slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
-    # The sitemap also lists creator index pages (``/models/nvidia``), and a
-    # registered name starting with the creator would match one: the prefix rule
-    # below reads ``nvidia-nemotron-nano-3-30b`` as an extension of ``nvidia``.
-    # A model page is always ``creator-model``, so a slug without a dash is a
-    # creator page and never a score page.
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
-    slugs = {slug for slug in slugs if "-" in slug}
+    slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
         _index_cache.update(fetched=time.time(), slugs=slugs)
     return slugs
@@ -320,6 +326,8 @@ def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:
     a quantised pair (``-4gb`` / ``-q4km``) is not the same model, so the caller
     reports the ambiguity instead of picking one.
     """
+    # A creator overview page is not a score page even when it is in the index.
+    index = {slug for slug in index if _is_model_page(slug)}
     if name in index:
         return name, None
     # Two shapes are the same page: AA may append qualifiers (a size, a
