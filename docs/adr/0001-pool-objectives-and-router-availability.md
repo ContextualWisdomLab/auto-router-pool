@@ -213,12 +213,15 @@ s.t.       tokens(W)   <= tpm * |W| / 60      for every window W
 ```
 
 Every successful window is a witness that the endpoint served at least that
-much, so the minimum is the tightest capacity the log explains. The two
-resources have disjoint constraints, so the optimum has a closed form -- the
-maximum observed rate over every window and every alignment -- and `limits`
-computes that instead of running a solver on every tick. Fixed one-minute
-buckets were the loose special case: a burst crossing a bucket boundary read as
-two calm minutes.
+much, so the minimum is the tightest capacity the log explains, and one window
+of every length and alignment contributes its own row against the same two
+variables. TPM and RPM are counts, so both are **integer** variables and the
+program is a MILP (`scipy.optimize.milp`); a fractional rate is not a rate a
+provider would state. Each objective coefficient is divided by its own observed
+peak, which cannot move the optimum and keeps a TPM in the millions from
+swamping an RPM of tens. Fixed one-minute buckets were the loose special case: a
+burst crossing a bucket boundary read as two calm minutes, and the understatement
+landed on exactly the deployments with heavy traffic.
 
 The spend log is written per request, so the derived variables the inequality is
 really about come out of the same rows: a **session** is a run of requests from
@@ -232,7 +235,8 @@ maxima.
 Scope is the deployment, not the group: a spend row names the `model_id` that
 answered it, so a group whose two deployments each answered fifty requests a
 minute yields fifty for each of them, not the hundred a group total would claim.
-That is what `observed_deployment_limits` writes back.
+That is what `observed_deployment_limits` writes back, and the estimate is run
+per deployment for that reason.
 
 Two consequences of measuring demand are recorded rather than hidden. The figure
 is a **lower bound**: an endpoint that was never driven hard measures low. It is

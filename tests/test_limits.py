@@ -8,14 +8,20 @@ def row(name, identifier="id-1", tpm=None, rpm=None):
             "model_info": {"id": identifier, "tpm": tpm, "rpm": rpm}}
 
 
-def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None):
-    return {
+def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None,
+          session=None, ttft=None):
+    row = {
         "model_group": group,
         "model_id": model_id,
         "status": "success" if ok else "failure",
         "startTime": f"2026-12-02T05:{minute:02d}:{second:02d}+00:00",
         "total_tokens": tokens,
     }
+    if session:
+        row["session_id"] = session
+    if ttft is not None:
+        row["completionStartTime"] = f"2026-12-02T05:{minute:02d}:{ttft:02d}+00:00"
+    return row
 
 
 class ObservedLimitsTest(unittest.TestCase):
@@ -39,6 +45,28 @@ class ObservedLimitsTest(unittest.TestCase):
         ])
         self.assertEqual(found["g"]["rpm"], 6)
         self.assertEqual(found["g"]["tpm"], 600)
+
+    def test_the_turns_behind_a_rate_are_reported(self):
+        # Two sessions of two turns each, 1200 tokens overall and one second to
+        # first token: the rate is those turns, and the factors explain it.
+        found = limits.observed_limits([
+            entry(1, tokens=300, session="a", ttft=1),
+            entry(2, tokens=300, session="a", ttft=1),
+            entry(3, tokens=300, session="b", ttft=1),
+            entry(4, tokens=300, session="b", ttft=1),
+        ])["g"]
+        self.assertEqual(found["turns"], 4)
+        self.assertEqual(found["sessions"], 2)
+        self.assertEqual(found["turns_per_session"], 2.0)
+        self.assertEqual(found["tokens_per_turn"], 300.0)
+        self.assertEqual(found["ttft_ms"], 1000.0)
+
+    def test_a_row_without_a_session_is_its_own_session(self):
+        found = limits.observed_limits([
+            entry(1), entry(2), entry(3),
+        ])["g"]
+        self.assertEqual(found["sessions"], 3)
+        self.assertEqual(found["turns_per_session"], 1.0)
 
     def test_failed_calls_do_not_count_towards_the_rate(self):
         found = limits.observed_limits([

@@ -64,9 +64,41 @@ def _windows() -> tuple[int, ...]:
     return (60, 120, 300)
 
 
-def _peak(times: list[float], amounts: list[float], window: float) -> float:
-    """Largest amount served by any sliding ``window`` seconds."""
-    best = 0.0
+def _session(entry: dict) -> str:
+    """Identity of one conversation, so a turn can be counted inside it.
+
+    ``session_id`` is what the gateway records for a client conversation. A row
+    without one is its own session: counting it as no session would divide the
+    turns of an anonymous client by zero, and inventing a shared session would
+    merge unrelated clients into one long conversation.
+    """
+    value = entry.get("session_id") or entry.get("request_id")
+    return str(value) if value else ""
+
+
+def _ttft_ms(entry: dict) -> float | None:
+    """Time to first token, from the two timestamps the log carries."""
+    start = _epoch(entry)
+    first = _epoch({"startTime": entry.get("completionStartTime")})
+    if start is None or first is None or first < start:
+        return None
+    return (first - start) * 1000
+
+
+def _median(values: list[float]) -> float | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _window_totals(times: list[float], amounts: list[float], window: float,
+                   ends) -> list[float]:
+    """Amount served by every sliding ``window`` that ends at ``ends``."""
+    totals = []
     start = 0
     running = 0.0
     for end, moment in enumerate(times):
@@ -74,8 +106,77 @@ def _peak(times: list[float], amounts: list[float], window: float) -> float:
         while times[start] <= moment - window:
             running -= amounts[start]
             start += 1
-        best = max(best, running)
-    return best
+        totals.append(running)
+    return totals
+
+
+def _capacity(times: list[float], tokens: list[float]) -> tuple[int, int] | None:
+    """``(tpm, rpm)`` as the solution of one integer program.
+
+    Every window the log recorded is a witness that the endpoint served at least
+    what the client asked for, so the smallest capacity that explains all of
+    them at once is::
+
+        minimise   tpm / tokens_peak + rpm / turns_peak
+        s.t.       turns(W)    <= rpm * |W| / 60     for every window W
+                   tokens(W)   <= tpm * |W| / 60     for every window W
+                   tpm, rpm  integer >= 1
+
+    TPM and RPM are counts, so they are integer variables and the program is a
+    MILP; a fractional rate is not a rate a provider would state. Every window
+    of every length contributes its own inequality against the same two
+    variables, so the rows are one simultaneous system rather than a maximum
+    read off one window at a time.
+
+    Each variable is divided by its own peak before it reaches the solver -- a
+    positive scale cannot move the optimum, and it keeps a TPM of millions from
+    swamping an RPM of tens. ``None`` when no solver is installed, so the caller
+    can report that it has no answer instead of guessing one.
+    """
+    try:
+        import numpy as np
+        from scipy.optimize import Bounds, LinearConstraint, milp
+    except ImportError:  # pragma: no cover - exercised only without the extra
+        return None
+    if not times:
+        return None
+    tokens_peak = max(tokens) if tokens else 0.0
+    if not tokens_peak:
+        return None
+    ones = [1.0] * len(times)
+    rows: list[list[float]] = []
+    rhs: list[float] = []
+    turns_peak = 1.0
+    for window in _windows():
+        # ``scale`` is the window in minutes, so the bound is the rate a window
+        # of this length demands: turns(W) / (|W|/60) <= rpm.
+        scale = window / 60
+        for total, count in zip(
+            _window_totals(times, tokens, window, times),
+            _window_totals(times, ones, window, times),
+        ):
+            # tokens(W) - tpm * |W| / 60 <= 0, and the same for the turns.
+            rows.append([-scale, 0.0])
+            rhs.append(-total)
+            rows.append([0.0, -scale])
+            rhs.append(-count)
+            turns_peak = max(turns_peak, count)
+    result = milp(
+        c=np.asarray([1.0 / tokens_peak, 1.0 / turns_peak], dtype=float),
+        constraints=LinearConstraint(
+            np.asarray(rows, dtype=float), -np.inf, np.asarray(rhs, dtype=float)
+        ),
+        integrality=np.ones(2, dtype=int),
+        bounds=Bounds(np.ones(2), np.asarray([np.inf, np.inf])),
+    )
+    if not result.success:
+        return None
+    # A count rounded up is still the smallest integer that covers every window.
+    import math
+
+    tpm = max(1, math.ceil(float(result.x[0]) - 1e-9))
+    rpm = max(1, math.ceil(float(result.x[1]) - 1e-9))
+    return tpm, rpm
 
 
 def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, dict]:
@@ -101,7 +202,7 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
     with fewer than ``min_minutes`` minutes of successful traffic is left out
     entirely: no answer is better than a guess the router will act on.
     """
-    grouped: dict[str, list[tuple[float, int]]] = {}
+    grouped: dict[str, list[tuple[float, int, str, float | None, float | None]]] = {}
     for entry in entries or ():
         if str(entry.get("status") or "").lower() not in SUCCESS:
             continue
@@ -111,25 +212,54 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
         moment = _epoch(entry)
         if moment is None:
             continue
-        grouped.setdefault(name, []).append((moment, _tokens(entry)))
+        duration = entry.get("request_duration_ms")
+        grouped.setdefault(name, []).append((
+            moment,
+            _tokens(entry),
+            _session(entry) or f"row:{len(grouped[name])}",
+            _ttft_ms(entry),
+            float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
+        ))
     limits = {}
     for name, rows in grouped.items():
-        rows.sort()
-        times = [moment for moment, _ in rows]
-        tokens = [float(count) for _, count in rows]
+        rows.sort(key=lambda row: row[0])
+        times = [row[0] for row in rows]
+        tokens = [float(row[1]) for row in rows]
         ones = [1.0] * len(rows)
         minutes = {int(moment // window_seconds) for moment in times}
         if min_minutes and len(minutes) < min_minutes:
             continue
-        rpm = 0.0
-        tpm = 0.0
-        for window in _windows():
-            rpm = max(rpm, _peak(times, ones, window) * 60 / window)
-            tpm = max(tpm, _peak(times, tokens, window) * 60 / window)
+        solved = _capacity(times, tokens)
+        if solved is None:
+            # No solver, so the program is evaluated in closed form: with two
+            # independent resources the optimum is the largest rate any window
+            # demands. It is the same answer, kept so a tick without scipy still
+            # measures instead of silently writing nothing.
+            rpm = max(
+                max(_window_totals(times, ones, window, times) or [0.0]) * 60 / window
+                for window in _windows()
+            )
+            tpm = max(
+                max(_window_totals(times, tokens, window, times) or [0.0]) * 60 / window
+                for window in _windows()
+            )
+            solved = (max(1, int(tpm)), max(1, int(rpm)))
+        tpm, rpm = solved
+        # The rate is a count of turns; the tokens are turns times tokens per
+        # turn. Recording the factors keeps the figure checkable: a peak that
+        # moved because the client sent longer turns is not a capacity change.
+        turns = len(rows)
+        sessions = len({row[2] for row in rows})
         limits[name] = {
-            "rpm": max(1, int(round(rpm))),
-            "tpm": max(1, int(round(tpm))),
+            "rpm": rpm,
+            "tpm": tpm,
             "minutes": len(minutes),
+            "turns": turns,
+            "sessions": sessions,
+            "turns_per_session": round(turns / sessions, 3) if sessions else None,
+            "tokens_per_turn": round(sum(tokens) / turns, 1) if turns else None,
+            "ttft_ms": _median([row[3] for row in rows if row[3] is not None]),
+            "response_ms": _median([row[4] for row in rows if row[4] is not None]),
         }
     return limits
 
