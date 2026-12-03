@@ -686,6 +686,18 @@ class RefreshTest(unittest.TestCase):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
 
+    def test_role_solver_failure_preserves_active_router_and_state(self):
+        cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
+        original_state = self.state_path.read_bytes()
+
+        with mock.patch("auto_router_pool.optimize.choose_model", return_value=None):
+            code, report = self.refresh("--apply")
+
+        self.assertEqual((code, report["error"]), (1, "role_assignment_no_solution:premium"))
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+        self.assertEqual(self.state_path.read_bytes(), original_state)
+
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})
         original_state = self.state_path.read_text()

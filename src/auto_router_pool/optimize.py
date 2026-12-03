@@ -106,9 +106,8 @@ def available() -> bool:
 def choose(goal: Goal) -> int | None:
     """Index of the candidate that wins every goal in ``GOALS`` order.
 
-    Returns ``None`` when the program is infeasible — a roster where no model
-    clears the role's floors — so the caller can fall back to its own rule
-    instead of treating an empty answer as "no model".
+    Returns ``None`` if the program does not produce a solution. A caller must
+    not treat that as proof that any candidate satisfies the role's floors.
     """
     solver = _solver()
     if solver is None or not len(goal):

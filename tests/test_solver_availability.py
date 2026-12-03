@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import assign, cli
+from auto_router_pool import assign, cli, optimize
 
 
 def ladder(**rungs):
@@ -28,6 +28,30 @@ class RoleLibraryTest(unittest.TestCase):
         }
         with mock.patch("auto_router_pool.optimize._solver", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "role_assignment_solver_unavailable"):
+                assign.roles(roster, rates=rates)
+
+
+    def test_unsuccessful_primary_solver_does_not_activate_legacy_choice(self):
+        roster = {
+            "premium": ladder(max=100.0),
+            "primary": ladder(max=80.0),
+            "reliable": {"max": {"index": 50.0, "in": 1.03, "out": 1.03}},
+        }
+        rates = {
+            "premium": {"rate": 0.999, "samples": 40},
+            "primary": {"rate": 0.92, "samples": 40},
+            "reliable": {"rate": 0.99, "samples": 40},
+        }
+        real_solver = optimize._solver()
+        milp, bounds, constraint = real_solver
+
+        def fail_primary(*args, **kwargs):
+            if 78.0 in kwargs["constraints"].lb:
+                return mock.Mock(success=False)
+            return milp(*args, **kwargs)
+
+        with mock.patch.object(optimize, "_solver", return_value=(fail_primary, bounds, constraint)):
+            with self.assertRaisesRegex(RuntimeError, "role_assignment_no_solution:primary"):
                 assign.roles(roster, rates=rates)
 
 

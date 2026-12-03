@@ -641,7 +641,7 @@ def run(args) -> int:
         return 0
 
     # Do not start catalog or routing mutations if optimization cannot run.
-    from .assign import RoleOptimizerUnavailable, require_role_optimizer
+    from .assign import RoleAssignmentFailed, RoleOptimizerUnavailable, require_role_optimizer
 
     try:
         require_role_optimizer()
@@ -1088,12 +1088,16 @@ def run(args) -> int:
     # question too: asking the route again cost a second pass over the log.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
-    assigned = roles(
-        candidates, previous=previous_pool, rates=rates,
-        # A proven TPM/RPM is a goal in its own right: the router prefers a
-        # deployment that has already carried a burst over one nobody has tested.
-        capacities=measured_limits,
-    )
+    try:
+        assigned = roles(
+            candidates, previous=previous_pool, rates=rates,
+            # A proven TPM/RPM is a goal in its own right: the router prefers a
+            # deployment that has already carried a burst over one nobody has tested.
+            capacities=measured_limits,
+        )
+    except RoleAssignmentFailed as error:
+        print(json.dumps({"error": str(error), "status": status}, ensure_ascii=False))
+        return 1
     pool = {
         role: (value[0] if value else None) for role, value in assigned.items()
     }
