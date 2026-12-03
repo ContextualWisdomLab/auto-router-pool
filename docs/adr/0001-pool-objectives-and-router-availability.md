@@ -65,11 +65,13 @@ tier decision in this record is one of these programs.
 goal only breaks ties the earlier ones left open:
 
 1. minimise input USD
-2. minimise output USD
-3. maximise equated intelligence
-4. maximise measured success rate
-5. maximise proven TPM
-6. maximise proven RPM
+2. minimise reasoning USD -- thinking is billed as output but produced by the
+   effort rung (`1 - 1/multiplier` of the completion), so it gets its own line
+3. minimise visible output USD
+4. maximise equated intelligence
+5. maximise measured success rate
+6. maximise proven TPM
+7. maximise proven RPM
 
 The role's quality floor (`best index − role tolerance`) is a *constraint*, not a
 goal: no price buys a model below it. Each column is divided by its own maximum

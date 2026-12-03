@@ -157,11 +157,20 @@ class PoolTest(unittest.TestCase):
 
 
 class SplitCostTest(unittest.TestCase):
-    def test_input_and_output_are_priced_separately(self):
-        rung = {"in": 1.0, "out": 40.0, "effort": "medium", "index": 50.0}
-        input_usd, output_usd = assign.split_cost(rung, "code")
+    def test_input_output_and_reasoning_are_priced_separately(self):
+        rung = {"in": 1.0, "out": 40.0, "effort": "max", "index": 50.0}
+        input_usd, output_usd, reason_usd = assign.split_cost(rung, "code")
         self.assertGreater(input_usd, 0)
-        self.assertGreater(output_usd, input_usd)
+        self.assertGreater(output_usd, 0)
+        # ``max`` emits four times the completion of ``medium``, so three
+        # quarters of the completion bill is thinking, on its own line.
+        self.assertAlmostEqual(reason_usd / output_usd, 3.0, places=6)
+
+    def test_a_medium_rung_has_no_reasoning_line(self):
+        rung = {"in": 1.0, "out": 40.0, "effort": "medium", "index": 50.0}
+        _, output_usd, reason_usd = assign.split_cost(rung, "code")
+        self.assertEqual(reason_usd, 0.0)
+        self.assertGreater(output_usd, 0)
 
 
 if __name__ == "__main__":

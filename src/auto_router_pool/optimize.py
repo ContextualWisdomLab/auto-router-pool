@@ -10,9 +10,10 @@ So each role is a small mixed-integer program solved *lexicographically*:
 
 1. minimise input USD, with the role's quality and reliability floors as
    constraints;
-2. among the solutions that are already optimal on (1), minimise output USD;
-3. then maximise the equipercentile equated intelligence;
-4. then maximise the measured success rate.
+2. among the solutions already optimal on (1), minimise reasoning USD;
+3. then minimise the visible output USD;
+4. then maximise the equipercentile equated intelligence;
+5. then maximise the measured success rate.
 
 TPM and RPM come last, and they describe what the endpoint proved it could
 serve, solved per deployment from the spend log rather than copied from a
@@ -46,6 +47,7 @@ from dataclasses import dataclass, field
 # capacity program in ``limits`` (see ADR 0001, "TPM and RPM are solved").
 GOALS = (
     ("in_usd", "min"),
+    ("reason_usd", "min"),
     ("out_usd", "min"),
     ("intel", "max"),
     ("success", "max"),
@@ -64,6 +66,7 @@ class Goal:
 
     names: list = field(default_factory=list)
     in_usd: list = field(default_factory=list)
+    reason_usd: list = field(default_factory=list)
     out_usd: list = field(default_factory=list)
     intel: list = field(default_factory=list)
     success: list = field(default_factory=list)

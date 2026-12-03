@@ -129,12 +129,9 @@ def cost(rung: dict, profile=DEFAULT_PROFILE) -> float:
     so ``max`` can be several times the run cost of ``medium`` at the same
     advertised per-token price.
     """
-    mix = PROFILES[profile] if isinstance(profile, str) else profile
-    multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
-    return (
-        (rung.get("in") or 0) * mix["in"] / 1000
-        + (rung.get("out") or 0) * mix["out"] * multiplier / 1000
-    )
+    # The scalar below is only an ordering key for sorts and tie-breaks; the
+    # program itself never optimises it (see ``split_cost``).
+    return sum(split_cost(rung, profile))
 
 
 def efficiency(entry: dict) -> tuple[float, float]:
@@ -279,18 +276,28 @@ def unreliable(rates: dict | None) -> set[str]:
     }
 
 
-def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float]:
-    """``(input USD, output USD)`` for one run, split the way billing is.
+def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float, float]:
+    """``(input USD, visible output USD, reasoning USD)`` for one run.
 
-    The pool's first two goals are separate because the two prices move
-    independently: a model can be cheap to prompt and expensive to think, and a
-    blended number would hide which one the role is paying for.
+    The three bills are separate because they move independently: a model can be
+    cheap to prompt, dear to answer and dearer to think, and one blended number
+    would hide which one the role is paying for. Reasoning tokens are billed at
+    the output rate but they are produced by the effort rung, so they are
+    accounted for on their own line: the multiplier says how much more the rung
+    emits, and the visible answer is the tokens that were asked for.
+
+    ``REASONING_MULTIPLIER`` is relative to ``medium``, so the share of the
+    completion that is thinking is ``1 - 1/multiplier`` -- a ratio of measured
+    amounts, not a hand-set price.
     """
     mix = PROFILES[profile] if isinstance(profile, str) else profile
     multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
+    output_usd = (rung.get("out") or 0) * mix["out"] * multiplier / 1000
+    share = 0.0 if multiplier <= 1 else 1 - 1 / multiplier
     return (
         (rung.get("in") or 0) * mix["in"] / 1000,
-        (rung.get("out") or 0) * mix["out"] * multiplier / 1000,
+        output_usd * (1 - share),
+        output_usd * share,
     )
 
 
@@ -305,9 +312,10 @@ def _goal(role: str, options, rates: dict | None, capacities: dict | None):
     columns = {name: [] for name, _ in Goal.__dataclass_fields__.items()
                if name not in ("names", "floor_intel", "floor_success")}
     for name, rung in measured:
-        input_usd, output_usd = split_cost(rung, profile)
+        input_usd, output_usd, reason_usd = split_cost(rung, profile)
         columns["in_usd"].append(input_usd)
         columns["out_usd"].append(output_usd)
+        columns["reason_usd"].append(reason_usd)
         columns["intel"].append(float(rung.get("index") or 0.0))
         rate = _rate(rates, name)
         # A group with no logged calls is not excluded by the reliability floor,
