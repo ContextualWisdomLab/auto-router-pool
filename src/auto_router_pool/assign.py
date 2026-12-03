@@ -349,7 +349,7 @@ def roles(ladders: dict, previous: dict | None = None,
 
     ::
 
-        minimise   run cost of the four roles, priced in and out separately
+        minimise   total spend: sum over roles of calls[role] * run cost[role]
         s.t.       index[role] >= best_available(role) - tolerance
                    success_rate[role] >= RELIABILITY_FLOOR (measured groups)
                    one model per role, distinct where the roster allows
@@ -362,6 +362,12 @@ def roles(ladders: dict, previous: dict | None = None,
     of evidence is not a failure -- and among admissible models a slightly
     pricier one that fails less wins, because the slack is smaller than the cost
     of one retried call.
+
+    The quality roles are solved together rather than in sequence: the objective
+    is the pool's total spend, weighted by the calls each role serves, so the
+    cheap model goes to the role that will pay for it the most times instead of
+    to the role that happens to be solved first. A pool with no solver, a thin
+    roster or an infeasible floor falls back to the per-role rule below.
 
     Floors are index points taken from the roster itself, so no price cap is ever
     written down and a price change cannot silently demote a role: the cheapest
@@ -420,9 +426,81 @@ def roles(ladders: dict, previous: dict | None = None,
         )
         return best[0] if best else None
 
-    premium = keep("premium", solve("premium"))
-    primary = keep("primary", solve("primary", [premium]) or solve("primary"))
-    keep("runner_up", solve("runner_up", [premium, primary]) or solve("runner_up", [primary]))
+    def volumes(plans: dict, held: dict) -> dict:
+        """Measures of work per role: the calls its incumbent actually served.
+
+        A role's demand is evidence, not a written weight: the number of calls
+        the model holding it answered in the spend log is the volume the role
+        will spend again. A role with no incumbent or no logged calls competes
+        as one run, the smallest non-zero volume.
+        """
+        out = {}
+        for role in plans:
+            fact = (rates or {}).get((held or {}).get(role) or "")
+            samples = fact.get("samples") if isinstance(fact, dict) else None
+            out[role] = float(samples) if samples else 1.0
+        return out
+
+    def pooled():
+        """The quality roles as one program over the pool's total spend.
+
+        ``solve`` prices one role at a time and removes the winner from the next
+        role's candidates, so the cheap model goes to whichever role is solved
+        first. This program keeps the same floors as constraints and minimises
+        the spend over the whole pool, each role weighted by the calls it serves,
+        with distinctness written into the solver instead of into the candidate
+        list. It returns ``None`` whenever the per-role rule should stay in
+        charge: no solver, a thin roster, or an infeasible floor.
+        """
+        from .optimize import choose_pool
+
+        plans = {}
+        for role in ("premium", "primary", "runner_up"):
+            options = _options(rungs, ROLE_EFFORT[role])
+            stable = [(name, rung) for name, rung in options if name not in excluded]
+            options = stable or options
+            goal = _goal(role, options, rates, capacities)
+            if goal is None or not options:
+                return None
+            plans[role] = (options, goal)
+        picked = choose_pool(
+            {role: goal for role, (_, goal) in plans.items()},
+            volumes(plans, held_roles),
+        )
+        if not picked:
+            return None
+        out = {}
+        for role, (options, _) in plans.items():
+            found = next(((name, rung) for name, rung in options if name == picked[role]), None)
+            if found is None:
+                return None
+            out[role] = found
+        return out
+
+    def hold(role: str, best):
+        """An admissible incumbent keeps its role instead of a tie."""
+        incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
+        if best is None or not isinstance(incumbent, str):
+            return best
+        options = _options(rungs, ROLE_EFFORT[role])
+        held = next(((name, rung) for name, rung in options if name == incumbent), None)
+        if held is None:
+            return best
+        top = max(rung["index"] for _, rung in options)
+        return held if held[1]["index"] >= top - ROLE_TOL[role] else best
+
+    joint = pooled()
+    if joint:
+        premium = keep("premium", hold("premium", joint["premium"]))
+        primary = keep("primary", hold("primary", joint["primary"]))
+        keep("runner_up", hold("runner_up", joint["runner_up"]))
+    else:
+        premium = keep("premium", solve("premium"))
+        primary = keep("primary", solve("primary", [premium]) or solve("primary"))
+        keep(
+            "runner_up",
+            solve("runner_up", [premium, primary]) or solve("runner_up", [primary]),
+        )
 
     budget_options = _options(rungs, ROLE_EFFORT["budget"])
     # The budget role is a fifth slot, not an alias of one already filled: a
@@ -498,8 +576,15 @@ def equated(ladders: dict, tasks) -> dict:
 
 
 def members(ladders: dict, floor: float, profile=DEFAULT_PROFILE, allow=None,
-            free_models=(), caps=None) -> list[tuple]:
+            free_models=(), caps=None, slack: float = 0.0) -> list[tuple]:
     """Every model that can reach ``floor``, at its cheapest qualifying rung.
+
+    ``slack`` is the roster's own resolution, and it is what makes the floor a
+    measurement instead of a constant: a model whose best rung sits within one
+    adjacent-rung step of the floor is not measurably below it, so excluding it
+    would be a hand-drawn line rather than a reading. Two steps below is a real
+    gap and stays excluded. The caller supplies the step from
+    ``assign.resolution``; nothing here invents a tolerance.
 
     A tier is defined by a measured quality floor taken from an LP role, not by
     a list of model names written into a template. Any deployment the roster
@@ -514,7 +599,7 @@ def members(ladders: dict, floor: float, profile=DEFAULT_PROFILE, allow=None,
         if allow and not allow(name):
             continue
         rungs = _rungs(variants or {})
-        here = [rung for rung in rungs if rung["index"] >= floor]
+        here = [rung for rung in rungs if rung["index"] >= floor - slack]
         if caps:
             here = [
                 rung for rung in here

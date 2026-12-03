@@ -83,6 +83,54 @@ class ChooseTest(unittest.TestCase):
                                                      intel=[], success=[])))
 
 
+class PoolTest(unittest.TestCase):
+    """The whole pool, priced by total spend instead of one role at a time."""
+
+    def test_the_cheap_model_goes_to_the_role_that_serves_more_calls(self):
+        # Both roles would take the cheap model on their own; distinctness means
+        # one of them cannot. Total spend is minimised by giving the cheap model
+        # to the busy role, which the per-role cheapest-first order cannot see.
+        shared = dict(
+            names=["cheap", "dear"],
+            in_usd=[1.0, 5.0], out_usd=[2.0, 9.0],
+            intel=[56.0, 58.0], success=[1.0, 1.0],
+        )
+        picked = optimize.choose_pool(
+            {"primary": goal(**shared), "runner_up": goal(**shared)},
+            {"primary": 10.0, "runner_up": 1000.0},
+        )
+        self.assertEqual(picked, {"primary": "dear", "runner_up": "cheap"})
+
+    def test_total_spend_cannot_buy_below_a_role_floor(self):
+        picked = optimize.choose_pool({
+            "primary": goal(
+                names=["cheap", "dear"], in_usd=[1.0, 9.0], out_usd=[1.0, 9.0],
+                intel=[40.0, 60.0], success=[1.0, 1.0], floor_intel=57.0,
+            ),
+        })
+        self.assertEqual(picked, {"primary": "dear"})
+
+    def test_one_model_cannot_hold_two_roles(self):
+        single = goal(
+            names=["only", "other"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            intel=[58.0, 58.0], success=[1.0, 1.0],
+        )
+        picked = optimize.choose_pool({"primary": single, "runner_up": single})
+        self.assertEqual(sorted(picked.values()), ["only", "other"])
+
+    def test_a_tied_pool_is_broken_on_the_candidate_order(self):
+        same = goal(
+            names=["first", "second"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            intel=[58.0, 58.0], success=[1.0, 1.0],
+        )
+        self.assertEqual(
+            optimize.choose_pool({"primary": same}), {"primary": "first"}
+        )
+
+    def test_an_empty_pool_returns_nothing(self):
+        self.assertIsNone(optimize.choose_pool({}))
+
+
 class SplitCostTest(unittest.TestCase):
     def test_input_and_output_are_priced_separately(self):
         rung = {"in": 1.0, "out": 40.0, "effort": "medium", "index": 50.0}

@@ -28,6 +28,34 @@ record:
    native Gemini API. Every group probe passed, because a healthy sibling
    answered them.
 
+## Terms
+
+**LP (linear programming)** is a mathematical program with one linear objective
+and a set of linear constraints over decision variables, solved to a provable
+optimum. "Solving the LP" therefore means letting the solver pick the variable
+values that minimise the objective subject to every constraint — it is not a
+ranking, a score, or the best-looking candidate chosen by hand. Every role and
+tier decision in this record is one of these programs.
+
+- **Decision variable** — a quantity the solver chooses. Every candidate model
+  contributes one column per goal, plus a 0/1 column for "model `m` fills role
+  `r`".
+- **Objective** — the single linear quantity one LP stage minimises.
+- **Constraint** — a linear inequality every feasible solution must satisfy. The
+  quality floor (`best index − role tolerance`), one-model-per-role and the
+  reliability floor are constraints, not goals: no price buys a solution that
+  violates them.
+- **MILP (mixed-integer linear program)** — an LP whose variables include
+  integers. Role assignment is one, because the 0/1 fill variables are what make
+  "one model per role" an ordinary constraint rather than special-case code.
+- **Lexicographic program** — several LPs solved in a fixed order, each pinning
+  its optimum as a constraint on the next. This is how six goals in six different
+  units are used without inventing weights: earlier goals are strictly preferred,
+  later goals only break ties the earlier ones left open.
+- **Feasibility** — whether any assignment satisfies every constraint. Infeasible
+  means the floor is unreachable, which is a reportable outcome: the floor is
+  relaxed explicitly and reported, never silently swapped for the nearest model.
+
 ## Decisions
 
 ### 1. The six goals are solved as a lexicographic program (Accepted)
@@ -47,6 +75,28 @@ The role's quality floor (`best index − role tolerance`) is a *constraint*, no
 goal: no price buys a model below it. Each column is divided by its own maximum
 before it reaches the solver — a positive scale cannot change which solution is
 optimal, and it keeps a TPM in the millions from swamping a dollar price.
+
+Before those six stages, `optimize.choose_pool` solves the quality roles
+(premium, primary, runner-up) as one program whose first stage minimises the
+pool's **total** spend, not each role's run price:
+
+```
+minimise   sum over roles of calls[role] * run cost[role, model]
+s.t.       one model per role, and a model holds only one role
+           each role's quality and reliability floors
+```
+
+`calls[role]` is the measured number of requests the role's incumbent served, so
+the weight is evidence and not a parameter; a role with no log evidence competes
+as a single run. The distinction matters because a per-role price is not the
+pool's price: two roles want the same cheap model, and the per-role order gives
+it to whichever role happens to be solved first, leaving the busy role on the
+dear one. Solving the roles together, with distinctness as a constraint of the
+program instead of a model removed from the next role's candidate list, lets the
+solver give the cheap model to the role that will pay for it the most times. The
+budget role keeps its own rule (maximise measured index per run cost) and is not
+part of this program: it has no quality floor of its own, so a total-spend
+objective would collapse the light tiers it defines.
 
 ### 2. Pareto fronts and weighted sums are rejected (Accepted)
 

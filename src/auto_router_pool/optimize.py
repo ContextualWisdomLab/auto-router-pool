@@ -20,6 +20,11 @@ Every stage keeps the previous optimum as a constraint, so later goals only
 break ties the earlier ones left open. That is one LP per goal, not a weight
 vector, and the answer is a model, not a blend.
 
+``choose_pool`` is the same idea over the whole pool instead of one role: the
+objective it minimises is the pool's total spend, weighted by the calls each
+role actually serves, so a role that is cheap per run cannot hide a roster that
+is expensive per day.
+
 Scaling: each goal is divided by its own largest value before it reaches the
 solver. A per-goal positive scale cannot change which solution is optimal, and
 it keeps a TPM in the millions from swamping a dollar price in the same problem.
@@ -168,3 +173,139 @@ def choose_model(goal: Goal) -> str | None:
     """``choose`` as the model name, which is what the callers route by."""
     index = choose(goal)
     return None if index is None else goal.names[index]
+
+
+def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
+    """Every role at once, minimising the pool's **total** spend.
+
+    ``choose`` prices one role's run and asks which model is cheapest for it.
+    That is a per-model decision, and it is blind to what the pool spends: a
+    roster can hold four cheapest-per-run models and still spend the most,
+    because the role that serves the most calls took the dearest admissible
+    model and the role that serves few took the cheapest. The pool-level program
+    prices volume instead::
+
+        minimise   sum over roles of volume[r] * run_cost[r, m]   (total spend)
+        s.t.       sum_m x[r, m] = 1                    one model per role
+                   sum_r x[r, m] <= 1                   a model holds one role
+                   sum_m intel[r, m] x[r, m] >= floor[r]        quality floor
+                   sum_m success[r, m] x[r, m] >= floor[r]      reliability floor
+                   x[r, m] in {0, 1}
+
+    ``volume`` is the measured number of calls the role serves, so no weight is
+    written down: a role with no log evidence competes as one run, which is the
+    same statement at the smallest non-zero volume. Distinctness is a constraint
+    of this program rather than a model removed from the next role's candidate
+    list, which is what lets the solver give the cheap model to the role that
+    will pay for it the most times instead of to whichever role is solved first.
+
+    After the total-spend stage the same ``GOALS`` order breaks the remaining
+    ties, each stage still weighted by volume so the later goals answer the same
+    question. Returns ``None`` when the program is infeasible or scipy is absent,
+    so the caller keeps its per-role rule as the fallback.
+    """
+    solver = _solver()
+    if solver is None or not goals:
+        return None
+    milp, Bounds, LinearConstraint = solver
+
+    import numpy as np
+
+    pairs = [
+        (role, index)
+        for role, goal in goals.items()
+        for index in range(len(goal))
+    ]
+    if not pairs:
+        return None
+    size = len(pairs)
+    volume = {
+        role: float((volumes or {}).get(role) or 0.0) or 1.0 for role in goals
+    }
+    weights = np.asarray([volume[role] for role, _ in pairs], dtype=float)
+
+    rows: list[list[float]] = []
+    lows: list[float] = []
+    highs: list[float] = []
+
+    def constrain(values, low=float("-inf"), high=float("inf")):
+        rows.append(list(values))
+        lows.append(low)
+        highs.append(high)
+
+    # One model per role, and a model that takes a role takes only that one.
+    for role in goals:
+        constrain(
+            [1.0 if pair[0] == role else 0.0 for pair in pairs], 1.0, 1.0
+        )
+    holders: dict[str, list[int]] = {}
+    for position, (role, index) in enumerate(pairs):
+        holders.setdefault(goals[role].names[index], []).append(position)
+    for positions in holders.values():
+        row = [0.0] * size
+        for position in positions:
+            row[position] = 1.0
+        constrain(row, high=1.0)
+    # Every floor is a constraint on the role it belongs to, so no total-spend
+    # win can be bought below a role's quality or reliability floor.
+    for role, goal in goals.items():
+        for measure, floor in (
+            ("intel", goal.floor_intel), ("success", goal.floor_success)
+        ):
+            if floor is None:
+                continue
+            column = goal.column(measure)
+            row = [0.0] * size
+            for position, (owner, index) in enumerate(pairs):
+                if owner == role:
+                    row[position] = column[index]
+            constrain(row, low=float(floor))
+
+    integrality = np.ones(size, dtype=int)
+    bounds = Bounds(np.zeros(size), np.ones(size))
+    stages = [("total spend", None)] + [(name, sense) for name, sense in GOALS]
+    result = None
+    for label, sense in stages:
+        if label == "total spend":
+            values = np.asarray(
+                [
+                    volume[role]
+                    * (
+                        goals[role].in_usd[index]
+                        + goals[role].out_usd[index]
+                    )
+                    for role, index in pairs
+                ],
+                dtype=float,
+            )
+            sense = "min"
+        else:
+            values = np.asarray(
+                [
+                    volume[role] * goals[role].column(label)[index]
+                    for role, index in pairs
+                ],
+                dtype=float,
+            )
+        top = max((abs(value) for value in values), default=0.0)
+        coefficients = values / top if top else np.zeros(size, dtype=float)
+        sign = -1.0 if sense == "max" else 1.0
+        result = milp(
+            c=sign * coefficients,
+            constraints=LinearConstraint(np.array(rows), lows, highs),
+            integrality=integrality,
+            bounds=bounds,
+        )
+        if not result.success:
+            return None
+        optimum = sign * float(result.fun)
+        if sense == "min":
+            constrain(coefficients, high=optimum + _TOLERANCE)
+        else:
+            constrain(coefficients, low=optimum - _TOLERANCE)
+
+    picked = {}
+    for position, (role, index) in enumerate(pairs):
+        if result.x[position] > 0.5:
+            picked[role] = goals[role].names[index]
+    return picked if len(picked) == len(goals) else None

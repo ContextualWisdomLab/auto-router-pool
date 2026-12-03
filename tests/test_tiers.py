@@ -145,6 +145,27 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("p", code)
         self.assertNotIn("weak", code)
 
+    def test_a_rung_within_the_roster_resolution_joins_the_tier(self):
+        # The floor is the primary role's serving rung. "near" measures 0.1
+        # below it, which the roster cannot separate (its finest step is 0.2),
+        # so the tier admits it; "far" is a full step and a half below, which the
+        # roster does resolve, so it stays out. Nothing here is a constant.
+        ladders = {
+            "p": ladder(low=54.7, high=54.9),
+            "m": ladder(low=59.8, high=60.0),
+            "b": ladder(low=30.0, high=30.2),
+            "r": ladder(low=48.0, high=48.2),
+            "near": ladder(low=54.6, high=54.8),
+            "far": ladder(low=54.4, high=54.6),
+        }
+        routers = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders, band=0.2,
+            floors={"budget": 30.0, "primary": 54.9, "premium": 59.0},
+        )
+        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
+        self.assertIn("near", code)
+        self.assertNotIn("far", code)
+
     def test_a_complete_task_scale_sets_tier_membership(self):
         # Aggregate index says the opposite: hero is weak overall but strongest
         # on the task, weak is strong overall but fails the task floor.

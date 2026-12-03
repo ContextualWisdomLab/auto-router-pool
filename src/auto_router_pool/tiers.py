@@ -37,7 +37,15 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from .assign import DEFAULT_PROFILE, EFFORT_ORDER, cost, grow, members, place
+from .assign import (
+    DEFAULT_PROFILE,
+    EFFORT_ORDER,
+    cost,
+    grow,
+    members,
+    place,
+    resolution as assign_resolution,
+)
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
@@ -283,6 +291,12 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     keeps naming models the roster has long stopped qualifying.
     """
     plan = TIER_FLOORS.get(name, {})
+    # A model whose best rung is one adjacent-rung step below the floor is not
+    # measurably below it, so the step is the roster's resolution rather than a
+    # written-down band: the tier admits what the measurement cannot separate and
+    # nothing else. A roster with no adjacent rungs has no resolution and no
+    # slack, so the inequality stays exact.
+    slack = assign_resolution(ladders)
     out = {}
     for tier, entries in tier_map.items():
         role = plan.get(tier)
@@ -294,6 +308,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             allow=lambda model, tier=tier: allow(tier, model),
             free_models=free_models,
             caps=(caps or {}).get(role),
+            slack=slack,
         )
         if picked:
             out[tier] = picked
