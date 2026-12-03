@@ -280,6 +280,38 @@ shortlist: measuring only the candidates that carry an AA score left every
 `:free` and unbanked model unqueried, and an empty row was indistinguishable from
 "no ceiling".
 
+## Effort is a variable of the program, not a per-role constant
+
+A tier is an equal-score band, and membership used to be chosen by a scan: for
+every measured index, price each model inside the band around it, then keep the
+best tuple of (count, target, -spread, -price). That is a pairwise search
+dressed as an objective, and it is why a frontier tier listed every member at
+`max` without ever asking what that cost. The band and its members are now one
+program, with a continuous target ``t`` and a binary per candidate rung::
+
+    maximise   sum_k y[k]                      members in the tier
+    then       maximise t                      the highest band that wins
+    then       minimise sum_k cost[k] * y[k]   what the tier spends
+    s.t.       sum_{k in m} y[k] <= 1          one rung per model
+               index[k] <= t + band           the rung sits in the band
+               index[k] >= t                  the band's floor
+               y[k] in {0,1}, t continuous
+
+The count comes first because a tier is a fallback list -- its value is how many
+models can answer. The target comes next because a tier's contract is its score,
+and dropping a whole tier to a cheaper rung would trade quality for money that
+the role never asked to save. Only inside an equal-score band does price decide,
+which is what makes a lower rung win when it fits and `max` win when it does not:
+on the live roster the band is the measured resolution (0.43) while one rung
+apart is 0.4-3 index points, so the frontier tier keeps `max` for a stated
+reason rather than a constant.
+
+`assign.roles` makes the same statement about the pool: candidates are rungs, not
+models, so ``premium`` is no longer pinned to ``xhigh`` by ``ROLE_EFFORT``. The
+program picks the rung whose index clears the role's floor for the least money,
+and a model still holds only one role because the distinctness rows group the
+candidates that share a name.
+
 ## Fallbacks stay inside a model family
 
 A fallback edge is only a retry if the target can answer the request the source

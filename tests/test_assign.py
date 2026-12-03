@@ -116,6 +116,30 @@ class ResolutionTest(unittest.TestCase):
         self.assertEqual(placed["skipped"], ["b"])
 
 
+class EffortIsADecisionTest(unittest.TestCase):
+    def test_the_pool_program_picks_the_rung_not_a_role_constant(self):
+        # ``a`` is cheaper at ``high`` than at ``max`` and still reaches the
+        # premium floor, so the program is expected to take the cheaper rung.
+        # A per-role constant would have written ``max`` here.
+        ladders = {
+            "a": {
+                "max": {"index": 57.0, "in": 9, "out": 36},
+                "high": {"index": 56.9, "in": 2, "out": 8},
+            },
+            "b": {
+                "max": {"index": 55.0, "in": 9, "out": 36},
+                "high": {"index": 54.9, "in": 2, "out": 8},
+            },
+            "c": {
+                "max": {"index": 52.0, "in": 9, "out": 36},
+                "high": {"index": 51.9, "in": 2, "out": 8},
+            },
+        }
+        roles = assign.roles(ladders)
+        self.assertEqual(roles["premium"][0], "a")
+        self.assertNotEqual(roles["premium"][3]["effort"], "max")
+
+
 class EfficiencyTest(unittest.TestCase):
     def test_price_per_index_is_read_separately(self):
         self.assertEqual(

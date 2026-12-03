@@ -480,7 +480,17 @@ def roles(ladders: dict, previous: dict | None = None,
 
         plans = {}
         for role in ("premium", "primary", "runner_up"):
-            options = _options(rungs, ROLE_EFFORT[role])
+            # Every measured rung of every model enters the program, not one rung
+            # picked by a per-role constant. Fixing the effort to ``max`` made the
+            # tier listing look like a decision it never took: the solver now
+            # answers *which effort* as well, because the floor is an index the
+            # rung must reach and the objective is what the role actually spends.
+            options = [
+                (name, rung)
+                for name, choices in rungs.items()
+                for rung in choices
+                if rung.get("effort")
+            ]
             stable = [(name, rung) for name, rung in options if name not in excluded]
             options = stable or options
             goal = _goal(role, options, rates, capacities)
@@ -512,28 +522,38 @@ def roles(ladders: dict, previous: dict | None = None,
             # candidate cannot lower what a request is served by unless the
             # proven members have already failed.
             ("runner_up", unmeasured(plans["runner_up"][0])),
+            detail=True,
         )
         if not picked:
             return None
         out = {}
         for role, (options, _) in plans.items():
-            found = next(((name, rung) for name, rung in options if name == picked[role]), None)
+            found = options[picked[role]]
             if found is None:
                 return None
             out[role] = found
         return out
 
     def hold(role: str, best):
-        """An admissible incumbent keeps its role instead of a tie."""
+        """An admissible incumbent keeps its role instead of a tie.
+
+        The incumbent is held at the cheapest of *its* rungs that still reaches
+        the floor the winner set, so stability never re-fixes the effort to a
+        per-role constant: the rung stays a decision of the same program.
+        """
         incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
-        if best is None or not isinstance(incumbent, str):
+        if best is None or not isinstance(incumbent, str) or best[0] == incumbent:
             return best
-        options = _options(rungs, ROLE_EFFORT[role])
-        held = next(((name, rung) for name, rung in options if name == incumbent), None)
-        if held is None:
+        if incumbent in excluded:
             return best
-        top = max(rung["index"] for _, rung in options)
-        return held if held[1]["index"] >= top - ROLE_TOL[role] else best
+        choices = rungs.get(incumbent) or []
+        floor = best[1]["index"] - ROLE_TOL[role]
+        inside = [rung for rung in choices if rung["index"] >= floor]
+        if not inside:
+            return best
+        held = min(inside, key=lambda rung: (cost(rung, ROLE_PROFILE[role]),
+                                             -rung["index"]))
+        return (incumbent, held)
 
     joint = pooled()
     if joint:
@@ -672,6 +692,135 @@ def members(ladders: dict, floor: float, profile=DEFAULT_PROFILE, allow=None,
     return [(name, rung["effort"]) for name, rung in picked]
 
 
+def _place_program(models, rungs: dict, band: float, profile=DEFAULT_PROFILE):
+    """One program for the whole band, not a scan over candidate targets.
+
+    The old placement walked every measured index, priced each model inside the
+    band around it, and kept the best tuple of (count, target, -spread, -price).
+    That is a pairwise search dressed as an objective: it fixed the effort to
+    whichever rung sat in the *highest* band that still held everyone, which is
+    why a tier listing read `max` even when a cheaper rung was equal-score. Here
+    the membership and the band are chosen together::
+
+        maximise   sum_k y[k]                       models in the tier
+        then       maximise t                       the highest band that wins
+        then       minimise sum_k cost[k] * y[k]    what the tier spends
+        s.t.       sum_{k in m} y[k] <= 1           one rung per model
+                   index[k] <= t + band             rung sits in the band
+                   index[k] >= t                    the band's floor
+                   y[k] in {0,1},  t continuous
+
+    The two band constraints are relaxed by ``M`` when ``y[k] = 0``, which is what
+    lets the solver drop a model instead of forcing the band to cover every rung.
+
+    Returns ``(target, [(model, effort, index), ...])`` in the order the models
+    were given, or ``None`` when no solver is available or fewer than two models
+    can be placed at the same score.
+    """
+    from .optimize import _solver
+
+    solver = _solver()
+    if solver is None:
+        return None
+    milp, Bounds, LinearConstraint = solver
+    import numpy as np
+
+    candidates = [
+        (model, rung)
+        for model in models
+        for rung in rungs.get(model) or []
+    ]
+    if len(candidates) < 2:
+        return None
+    size = len(candidates) + 1
+    t_index = size - 1
+    indexes = [float(rung["index"]) for _, rung in candidates]
+    prices = [cost(rung, profile) for _, rung in candidates]
+    span = (max(indexes) - min(indexes)) + band + 1.0
+    rows, lows, highs = [], [], []
+
+    def constrain(values, low=float("-inf"), high=float("inf")):
+        rows.append(list(values))
+        lows.append(low)
+        highs.append(high)
+
+    holders: dict[str, list[int]] = {}
+    for position, (model, _) in enumerate(candidates):
+        holders.setdefault(model, []).append(position)
+    for positions in holders.values():
+        row = [0.0] * size
+        for position in positions:
+            row[position] = 1.0
+        constrain(row, high=1.0)
+    for position, index in enumerate(indexes):
+        # index[k] - t <= band + M(1 - y[k])   ->   -t + M*y[k] <= band + M - index[k]
+        row = [0.0] * size
+        row[position] = span
+        row[t_index] = -1.0
+        constrain(row, high=band + span - index)
+        # t - index[k] <= M(1 - y[k])   ->   t + M*y[k] <= M + index[k]
+        row = [0.0] * size
+        row[position] = span
+        row[t_index] = 1.0
+        constrain(row, high=span + index)
+
+    bounds = Bounds(
+        np.array([0.0] * len(candidates) + [min(indexes)]),
+        np.array([1.0] * len(candidates) + [max(indexes)]),
+    )
+    integrality = np.array([1] * len(candidates) + [0])
+    stages = [
+        ("count", -1.0, [1.0] * len(candidates) + [0.0]),
+        ("band", -1.0, [0.0] * len(candidates) + [1.0]),
+        ("spend", 1.0, [price / (max(prices) or 1.0) for price in prices] + [0.0]),
+    ]
+    pinned_rows, pinned_lows, pinned_highs = list(rows), list(lows), list(highs)
+    solution = None
+    for label, sign, coefficients in stages:
+        outcome = milp(
+            c=np.asarray(coefficients) * sign,
+            constraints=LinearConstraint(
+                np.array(pinned_rows), pinned_lows, pinned_highs
+            ),
+            integrality=integrality,
+            bounds=bounds,
+        )
+        if not outcome.success:
+            return None
+        optimum = sign * float(outcome.fun)
+        if label == "count":
+            pinned_rows.append(list(coefficients))
+            pinned_lows.append(optimum - 1e-6)
+            pinned_highs.append(float("inf"))
+        elif label == "band":
+            pinned_rows.append(list(coefficients))
+            pinned_lows.append(optimum - 1e-6)
+            pinned_highs.append(float("inf"))
+        elif label == "spend":
+            pinned_rows.append(list(coefficients))
+            pinned_lows.append(float("-inf"))
+            pinned_highs.append(optimum + 1e-6)
+        solution = outcome
+    if solution is None:
+        return None
+
+    chosen = {}
+    for position, (model, rung) in enumerate(candidates):
+        if solution.x[position] > 0.5:
+            chosen[model] = rung
+    if len(chosen) < 2:
+        return None
+    # The band floor is the weakest index that made it in, which is what the
+    # solver's ``t`` is up to a tolerance; reporting the rung keeps it exact.
+    target = min(rung["index"] for rung in chosen.values())
+    entries = [
+        (model, chosen[model]["effort"], chosen[model]["index"])
+        for model in models
+        if model in chosen
+    ]
+    return target, entries
+
+
 def place(models, ladders: dict, band: float | None = None, profile=DEFAULT_PROFILE,
           free_models=()) -> dict:
     """Equal-score placement of ``models`` given their measured ladders.
@@ -696,25 +845,10 @@ def place(models, ladders: dict, band: float | None = None, profile=DEFAULT_PROF
     if len(rated) < 2:
         return empty
 
-    best = None
-    for target in sorted({rung["index"] for model in rated for rung in rungs[model]}):
-        chosen, price = [], 0.0
-        for model in rated:
-            rung = _cheapest(rungs[model], target, band, profile)
-            if rung is None:
-                continue
-            price += cost(rung, profile)
-            chosen.append((model, rung["effort"], rung["index"]))
-        if len(chosen) < 2:
-            continue
-        indexes = [index for _, _, index in chosen]
-        score = (len(chosen), target, -(max(indexes) - min(indexes)), -price)
-        if best is None or score > best[0]:
-            best = (score, target, chosen)
-    if best is None:
+    solved = _place_program(rated, rungs, band, profile)
+    if solved is None:
         return {**empty, "skipped": list(rated)}
-
-    _, target, entries = best
+    target, entries = solved
     entries = _free_first(entries, free_models)
     placed = [model for model, _, _ in entries]
     indexes = [index for _, _, index in entries]

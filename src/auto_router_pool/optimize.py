@@ -187,7 +187,8 @@ def choose_model(goal: Goal) -> str | None:
 
 
 def choose_pool(goals: dict, volumes: dict | None = None,
-                reserve: tuple[str, set] | None = None) -> dict | None:
+                reserve: tuple[str, set] | None = None,
+                detail: bool = False) -> dict | None:
     """Every role at once, minimising the pool's **total** spend.
 
     ``choose`` prices one role's run and asks which model is cheapest for it.
@@ -220,6 +221,15 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     ties, each stage still weighted by volume so the later goals answer the same
     question. Returns ``None`` when the program is infeasible or scipy is absent,
     so the caller keeps its per-role rule as the fallback.
+
+    A candidate is a **rung**, not a model: ``Goal.names`` may repeat a model
+    once per effort level it was measured at, so effort is chosen by the same
+    program instead of being fixed by role. A model still holds one role, which
+    the distinctness rows enforce by grouping the candidates that share a name.
+
+    With ``detail`` the return maps a role to the index of the winning candidate
+    rather than to its name, so a caller that offered several rungs of one model
+    can tell which rung won.
 
     ``reserve`` is the exploration constraint, ``(role, names)``: that role must
     be filled from ``names``. It exists because every measured quantity the
@@ -424,5 +434,5 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     picked = {}
     for position, (role, index) in enumerate(pairs):
         if result.x[position] > 0.5:
-            picked[role] = goals[role].names[index]
+            picked[role] = index if detail else goals[role].names[index]
     return picked if len(picked) == len(goals) else None
