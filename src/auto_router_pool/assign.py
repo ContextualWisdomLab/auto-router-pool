@@ -226,18 +226,8 @@ def _options(rungs: dict, effort: str, skip=()) -> list[tuple]:
     return options
 
 
-def _cheapest_above(options: list[tuple], tolerance: float, profile="code"):
-    """Cheapest option within ``tolerance`` of the best index; price first."""
-    if not options:
-        return None
-    top = max(rung["index"] for _, rung in options)
-    here = [(name, rung) for name, rung in options if rung["index"] >= top - tolerance]
-    return min(here, key=lambda item: (cost(item[1], profile), -item[1]["index"]))
-
-
 RELIABILITY_FLOOR = 0.90
 RELIABILITY_MIN_SAMPLES = 5
-RELIABILITY_COST_SLACK = 1.05
 
 
 def reliability(entries) -> dict[str, dict]:
@@ -322,28 +312,12 @@ def _goal(role: str, options, rates: dict | None, capacities: dict | None):
     return goal
 
 
-def _stabler(options, best, rates: dict | None, profile: str):
-    """A slightly dearer option that fails less, or ``best`` unchanged.
-
-    The objective is cost, so the slack is what bounds the trade: a model that
-    costs more than a few percent extra is a price decision, not a reliability
-    one, and the cheapest admissible model wins again.
-    """
-    if best is None:
-        return None
-    ceiling = cost(best[1], profile) * RELIABILITY_COST_SLACK
-    chosen, chosen_rate = best, _rate(rates, best[0])
-    for name, rung in options:
-        if name == best[0] or cost(rung, profile) > ceiling:
-            continue
-        rate = _rate(rates, name)
-        if rate is not None and (chosen_rate is None or rate > chosen_rate):
-            chosen, chosen_rate = (name, rung), rate
-    return chosen
-
-
 class RoleOptimizerUnavailable(RuntimeError):
     """The routing refresh cannot make a solver-backed assignment."""
+
+
+class RoleAssignmentFailed(RuntimeError):
+    """A nonempty role program did not yield a valid assignment."""
 
 
 def require_role_optimizer() -> None:
@@ -388,8 +362,7 @@ def roles(ladders: dict, previous: dict | None = None,
     concentrate traffic on whichever model won the last tie.
     """
     rungs = {name: _rungs(variants or {}) for name, variants in (ladders or {}).items()}
-    # With no solver, the former reliability rule could replace a qualifying
-    # primary with a more reliable model below that role's quality floor.
+    # Do not build new assignments without a working optimizer.
     if any(rungs.values()):
         require_role_optimizer()
     chosen: dict[str, tuple | None] = {}
@@ -404,28 +377,21 @@ def roles(ladders: dict, previous: dict | None = None,
         options = _options(rungs, ROLE_EFFORT[role], set(exclude))
         stable = [(name, rung) for name, rung in options if name not in excluded]
         options = stable or options
-        best = _cheapest_above(options, ROLE_TOL[role], ROLE_PROFILE[role])
-        # Cheapest is the objective, but a model that fails often is not cheaper
-        # once the retry is billed. A proven-stabler option inside the slack
-        # wins instead.
-        best = _stabler(options, best, rates, ROLE_PROFILE[role])
-        # Then the lexicographic program: it keeps the role's quality floor as a
-        # constraint and orders the remaining ties by input USD, output USD,
-        # intelligence, success, TPM and RPM -- one LP per goal, no weights.
         goal = _goal(role, options, rates, capacities)
-        if goal is not None:
-            from .optimize import choose_model
+        if goal is None:
+            return None
 
-            winner = choose_model(goal)
-            if winner is not None:
-                found = next(((name, rung) for name, rung in options if name == winner), None)
-                if found is not None:
-                    best = found
+        from .optimize import choose_model
+
+        winner = choose_model(goal)
+        best = next(((name, rung) for name, rung in options if name == winner), None)
+        if best is None or best[1]["index"] < goal.floor_intel:
+            raise RoleAssignmentFailed(f"role_assignment_no_solution:{role}")
+
         incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
-        if best is not None and isinstance(incumbent, str):
+        if isinstance(incumbent, str):
             held = next(((name, rung) for name, rung in options if name == incumbent), None)
-            top = max(rung["index"] for _, rung in options)
-            if held is not None and held[1]["index"] >= top - ROLE_TOL[role]:
+            if held is not None and held[1]["index"] >= goal.floor_intel:
                 return held
         return best
 
