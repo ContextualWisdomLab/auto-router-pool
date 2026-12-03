@@ -441,6 +441,22 @@ def roles(ladders: dict, previous: dict | None = None,
             out[role] = float(samples) if samples else 1.0
         return out
 
+    def unmeasured(options) -> set:
+        """Candidates this tick has no capacity evidence for.
+
+        Everything the program optimises about reliability is produced by the
+        traffic a model already served, so a candidate nobody routed to is
+        scored on nothing and loses every tie it reaches -- and losing is what
+        keeps it unmeasured. The set is what the exploration constraint is built
+        from, and it empties itself as the rotation measures each candidate.
+        """
+        known = set()
+        for name, _ in options:
+            fact = (capacities or {}).get(name)
+            if isinstance(fact, dict) and (fact.get("tpm") or fact.get("rpm")):
+                known.add(name)
+        return {name for name, _ in options} - known
+
     def pooled():
         """The quality roles as one program over the pool's total spend.
 
@@ -463,9 +479,27 @@ def roles(ladders: dict, previous: dict | None = None,
             if goal is None or not options:
                 return None
             plans[role] = (options, goal)
+        # Distinctness-aware floors. An absolute floor taken from the roster's
+        # top would demand the same model for premium and primary and make the
+        # program infeasible whenever one model leads; the k-th strictest role
+        # instead settles for the k-th best score the roster measured, which is
+        # what the sequential rule reaches by excluding the earlier winner.
+        ladder_indexes = sorted(
+            {rung["index"] for choices in rungs.values() for rung in choices},
+            reverse=True,
+        )
+        if ladder_indexes:
+            for rank, role in enumerate(("premium", "primary", "runner_up")):
+                anchor = ladder_indexes[min(rank, len(ladder_indexes) - 1)]
+                plans[role][1].floor_intel = anchor - ROLE_TOL[role]
         picked = choose_pool(
             {role: goal for role, (_, goal) in plans.items()},
             volumes(plans, held_roles),
+            # The runner-up is the exploration slot: it carries the widest index
+            # tolerance and only fallback traffic, so spending it on an unproven
+            # candidate cannot lower what a request is served by unless the
+            # proven members have already failed.
+            ("runner_up", unmeasured(plans["runner_up"][0])),
         )
         if not picked:
             return None
@@ -493,7 +527,10 @@ def roles(ladders: dict, previous: dict | None = None,
     if joint:
         premium = keep("premium", hold("premium", joint["premium"]))
         primary = keep("primary", hold("primary", joint["primary"]))
-        keep("runner_up", hold("runner_up", joint["runner_up"]))
+        # Incumbency must not undo the exploration slot: holding the previous
+        # runner-up is exactly how a candidate that was never measured stays
+        # unmeasured, so the rotation wins over churn here.
+        keep("runner_up", joint["runner_up"])
     else:
         premium = keep("premium", solve("premium"))
         primary = keep("primary", solve("primary", [premium]) or solve("primary"))

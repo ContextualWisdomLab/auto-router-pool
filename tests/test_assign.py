@@ -222,6 +222,40 @@ class RolesTest(unittest.TestCase):
         names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
+    def test_the_runner_up_explores_a_candidate_with_no_capacity_evidence(self):
+        roster = {
+            "top": ladder(max=60.0, high=60.0),
+            "mid": ladder(max=57.0, high=57.0),
+            "other": ladder(max=55.5, high=55.5),
+            "unknown": ladder(max=55.2, high=55.2),
+        }
+        measured = {name: {"tpm": 1000, "rpm": 10}
+                    for name in ("top", "mid", "other")}
+        # Every candidate that has evidence outranks the one that has none, so
+        # without the exploration slot the unmeasured model loses forever.
+        exploring = assign.roles(roster, capacities=measured)
+        self.assertEqual(exploring["runner_up"][0], "unknown")
+        # Once the log has measured every candidate, the slot is decided on
+        # merit again and the weakest score loses it.
+        full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
+        self.assertNotEqual(
+            assign.roles(roster, capacities=full)["runner_up"][0], "unknown"
+        )
+
+    def test_the_runner_up_is_not_held_against_the_exploration_slot(self):
+        roster = {
+            "top": ladder(max=60.0, high=60.0),
+            "mid": ladder(max=57.0, high=57.0),
+            "other": ladder(max=55.5, high=55.5),
+            "unknown": ladder(max=55.2, high=55.2),
+        }
+        measured = {name: {"tpm": 1000, "rpm": 10}
+                    for name in ("top", "mid", "other")}
+        chosen = assign.roles(
+            roster, previous={"runner_up": "other"}, capacities=measured
+        )
+        self.assertEqual(chosen["runner_up"][0], "unknown")
+
     def test_cheapest_model_inside_the_floor_wins(self):
         cheap = {"max": {"index": 56.5, "in": 1, "out": 2}}
         dear = {"max": {"index": 57.0, "in": 9, "out": 36}}

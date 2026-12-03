@@ -127,6 +127,31 @@ class PoolTest(unittest.TestCase):
             optimize.choose_pool({"primary": same}), {"primary": "first"}
         )
 
+    def test_the_exploration_slot_takes_an_unmeasured_candidate(self):
+        # The measured model is cheaper and better scored, so it would win every
+        # stage; the reserve constraint is what sends the runner-up to the model
+        # nobody has measured yet, and the next run has evidence because of it.
+        measured = goal(
+            names=["proven", "unproven"],
+            in_usd=[1.0, 4.0], out_usd=[1.0, 4.0],
+            intel=[58.0, 58.0], success=[1.0, 1.0],
+        )
+        picked = optimize.choose_pool(
+            {"premium": measured, "runner_up": measured},
+            reserve=("runner_up", {"unproven"}),
+        )
+        self.assertEqual(picked, {"premium": "proven", "runner_up": "unproven"})
+
+    def test_an_empty_reserve_changes_nothing(self):
+        same = goal(
+            names=["a", "b"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            intel=[58.0, 58.0], success=[1.0, 1.0],
+        )
+        self.assertEqual(
+            optimize.choose_pool({"runner_up": same}, reserve=("runner_up", set())),
+            optimize.choose_pool({"runner_up": same}),
+        )
+
     def test_an_empty_pool_returns_nothing(self):
         self.assertIsNone(optimize.choose_pool({}))
 

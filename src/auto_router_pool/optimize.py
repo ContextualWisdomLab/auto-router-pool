@@ -183,7 +183,8 @@ def choose_model(goal: Goal) -> str | None:
     return None if index is None else goal.names[index]
 
 
-def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
+def choose_pool(goals: dict, volumes: dict | None = None,
+                reserve: tuple[str, set] | None = None) -> dict | None:
     """Every role at once, minimising the pool's **total** spend.
 
     ``choose`` prices one role's run and asks which model is cheapest for it.
@@ -211,6 +212,16 @@ def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
     ties, each stage still weighted by volume so the later goals answer the same
     question. Returns ``None`` when the program is infeasible or scipy is absent,
     so the caller keeps its per-role rule as the fallback.
+
+    ``reserve`` is the exploration constraint, ``(role, names)``: that role must
+    be filled from ``names``. It exists because every measured quantity the
+    program optimises -- success, capacity, even price where the log is the only
+    source -- is produced by traffic. A candidate with no traffic is therefore
+    scored on nothing, loses the tie, and stays unmeasured forever; the way out
+    is an assignment that is deliberately not the cheapest, so the next tick has
+    evidence it did not have this one. The constraint is dropped when ``names``
+    is empty, which is what ends the rotation once every candidate has been
+    measured.
     """
     solver = _solver()
     if solver is None or not goals:
@@ -226,11 +237,11 @@ def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
     ]
     if not pairs:
         return None
-    size = len(pairs)
+    size = len(pairs) + 1  # one score variable ``z`` at the end
+    z = size - 1
     volume = {
         role: float((volumes or {}).get(role) or 0.0) or 1.0 for role in goals
     }
-    weights = np.asarray([volume[role] for role, _ in pairs], dtype=float)
 
     rows: list[list[float]] = []
     lows: list[float] = []
@@ -244,7 +255,7 @@ def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
     # One model per role, and a model that takes a role takes only that one.
     for role in goals:
         constrain(
-            [1.0 if pair[0] == role else 0.0 for pair in pairs], 1.0, 1.0
+            [1.0 if pair[0] == role else 0.0 for pair in pairs] + [0.0], 1.0, 1.0
         )
     holders: dict[str, list[int]] = {}
     for position, (role, index) in enumerate(pairs):
@@ -254,20 +265,43 @@ def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
         for position in positions:
             row[position] = 1.0
         constrain(row, high=1.0)
+
     # Every floor is a constraint on the role it belongs to, so no total-spend
-    # win can be bought below a role's quality or reliability floor.
+    # win can be bought below a role's quality or reliability floor. The floors
+    # arrive absolute because the caller owns the role order: it is the only
+    # place that knows which score the next role has to settle for once a
+    # stricter role has taken the model above it.
     for role, goal in goals.items():
-        for measure, floor in (
-            ("intel", goal.floor_intel), ("success", goal.floor_success)
-        ):
-            if floor is None:
-                continue
-            column = goal.column(measure)
+        if goal.floor_intel is not None:
+            column = goal.column("intel")
             row = [0.0] * size
             for position, (owner, index) in enumerate(pairs):
                 if owner == role:
                     row[position] = column[index]
-            constrain(row, low=float(floor))
+            constrain(row, low=float(goal.floor_intel))
+        if goal.floor_success is not None:
+            column = goal.column("success")
+            row = [0.0] * size
+            for position, (owner, index) in enumerate(pairs):
+                if owner == role:
+                    row[position] = column[index]
+            constrain(row, low=float(goal.floor_success))
+
+    # Exploration: one role is filled from the unmeasured candidates, so the next
+    # run has evidence it does not have now. Dropped when the set is empty, which
+    # is how the rotation ends once every candidate has been measured.
+    if reserve:
+        role, names = reserve
+        positions = [
+            position
+            for position, (owner, index) in enumerate(pairs)
+            if owner == role and goals[role].names[index] in names
+        ]
+        if positions:
+            row = [0.0] * size
+            for position in positions:
+                row[position] = 1.0
+            constrain(row, 1.0, 1.0)
 
     integrality = np.ones(size, dtype=int)
     bounds = Bounds(np.zeros(size), np.ones(size))
@@ -283,7 +317,7 @@ def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
                         + goals[role].out_usd[index]
                     )
                     for role, index in pairs
-                ],
+                ] + [0.0],
                 dtype=float,
             )
             sense = "min"
@@ -292,7 +326,7 @@ def choose_pool(goals: dict, volumes: dict | None = None) -> dict | None:
                 [
                     volume[role] * goals[role].column(label)[index]
                     for role, index in pairs
-                ],
+                ] + [0.0],
                 dtype=float,
             )
         top = max((abs(value) for value in values), default=0.0)
