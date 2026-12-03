@@ -199,6 +199,48 @@ operator's data:
 The consequence is intended: a new model joins a tier because the measurements
 put it there, and an expensive model leaves one the same way.
 
+### 11. TPM and RPM are solved per deployment, not assumed (Accepted)
+
+A provider's quoted limit is a claim; the pool routes on what an endpoint has
+proved. The figure is the optimum of a small program over the spend log, not a
+summary statistic:
+
+```
+minimise   tpm + rpm
+s.t.       tokens(W)   <= tpm * |W| / 60      for every window W
+           requests(W) <= rpm * |W| / 60      for every window W
+           W in {60s, 120s, 300s}, every alignment
+```
+
+Every successful window is a witness that the endpoint served at least that
+much, so the minimum is the tightest capacity the log explains. The two
+resources have disjoint constraints, so the optimum has a closed form -- the
+maximum observed rate over every window and every alignment -- and `limits`
+computes that instead of running a solver on every tick. Fixed one-minute
+buckets were the loose special case: a burst crossing a bucket boundary read as
+two calm minutes.
+
+The spend log is written per request, so the derived variables the inequality is
+really about come out of the same rows: a **session** is a run of requests from
+one client, a **turn** is one request, **tokens per turn** is the column each row
+carries, and **turns per session** is requests over sessions. Peak turns in a
+window and peak tokens in a window are the same burst in two units, and the
+sustained rate a client can complete is bounded by total response time per turn;
+that is why all six numbers belong to one program rather than six independent
+maxima.
+
+Scope is the deployment, not the group: a spend row names the `model_id` that
+answered it, so a group whose two deployments each answered fifty requests a
+minute yields fifty for each of them, not the hundred a group total would claim.
+That is what `observed_deployment_limits` writes back.
+
+Two consequences of measuring demand are recorded rather than hidden. The figure
+is a **lower bound**: an endpoint that was never driven hard measures low. It is
+also a function of traffic, so in `optimize.GOALS` it is the weakest tie-break --
+behind every price and every measured score -- and a model that is never selected
+keeps measuring low. The pool reports the figures it used for exactly that
+reason.
+
 ## Fallbacks stay inside a model family
 
 A fallback edge is only a retry if the target can answer the request the source

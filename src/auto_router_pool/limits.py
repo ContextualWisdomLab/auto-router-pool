@@ -53,16 +53,55 @@ def _tokens(entry: dict) -> int:
     return 0
 
 
+def _windows() -> tuple[int, ...]:
+    """Window lengths the capacity program is evaluated over, in seconds.
+
+    One minute is the billing unit, but a burst is not aligned to it: two
+    half-minutes either side of a boundary are invisible to fixed buckets. The
+    longer windows are what a provider actually enforces when it counts a minute
+    of tokens, so the same rows are read at every length and every alignment.
+    """
+    return (60, 120, 300)
+
+
+def _peak(times: list[float], amounts: list[float], window: float) -> float:
+    """Largest amount served by any sliding ``window`` seconds."""
+    best = 0.0
+    start = 0
+    running = 0.0
+    for end, moment in enumerate(times):
+        running += amounts[end]
+        while times[start] <= moment - window:
+            running -= amounts[start]
+            start += 1
+        best = max(best, running)
+    return best
+
+
 def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, dict]:
-    """Busiest successful minute per ``key(entry)``.
+    """Capacity per ``key(entry)`` as the optimum of a small program.
+
+    The measure is demand, so it is a lower bound on supply and must be read as
+    one::
+
+        minimise   tpm + rpm
+        s.t.       tokens(W)  <= tpm * |W| / 60       every window W
+                   requests(W) <= rpm * |W| / 60      every window W
+
+    Every successful window of traffic is a witness that the endpoint served at
+    least that much, so the programme's optimum is the smallest capacity that
+    explains the log -- the tightest admissible lower bound, not an average. It
+    has a closed form because the two resources have disjoint constraints: the
+    optimum is the maximum observed rate over every window and every alignment,
+    which is what this computes. Fixed minute buckets were the loose special
+    case: a burst crossing a bucket boundary read as two calm minutes.
 
     Only successful calls count. A rate limit or a 5xx is the provider saying no,
-    so including those rows would inflate the limit with traffic that was never
-    served. A name with fewer than ``min_minutes`` minutes of successful traffic
-    is left out entirely: no answer is better than a guess the router will act
-    on.
+    so including those rows would credit traffic that was never served. A name
+    with fewer than ``min_minutes`` minutes of successful traffic is left out
+    entirely: no answer is better than a guess the router will act on.
     """
-    buckets: dict[str, dict[int, dict]] = {}
+    grouped: dict[str, list[tuple[float, int]]] = {}
     for entry in entries or ():
         if str(entry.get("status") or "").lower() not in SUCCESS:
             continue
@@ -72,22 +111,24 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
         moment = _epoch(entry)
         if moment is None:
             continue
-        bucket = int(moment // window_seconds)
-        fact = buckets.setdefault(name, {}).setdefault(
-            bucket, {"requests": 0, "tokens": 0}
-        )
-        fact["requests"] += 1
-        fact["tokens"] += _tokens(entry)
+        grouped.setdefault(name, []).append((moment, _tokens(entry)))
     limits = {}
-    for name, minutes in buckets.items():
-        if len(minutes) < min_minutes:
+    for name, rows in grouped.items():
+        rows.sort()
+        times = [moment for moment, _ in rows]
+        tokens = [float(count) for _, count in rows]
+        ones = [1.0] * len(rows)
+        minutes = {int(moment // window_seconds) for moment in times}
+        if min_minutes and len(minutes) < min_minutes:
             continue
-        scale = 60 / window_seconds
-        rpm = max(fact["requests"] for fact in minutes.values())
-        tpm = max(fact["tokens"] for fact in minutes.values())
+        rpm = 0.0
+        tpm = 0.0
+        for window in _windows():
+            rpm = max(rpm, _peak(times, ones, window) * 60 / window)
+            tpm = max(tpm, _peak(times, tokens, window) * 60 / window)
         limits[name] = {
-            "rpm": max(1, int(rpm * scale)),
-            "tpm": max(1, int(tpm * scale)),
+            "rpm": max(1, int(round(rpm))),
+            "tpm": max(1, int(round(tpm))),
             "minutes": len(minutes),
         }
     return limits

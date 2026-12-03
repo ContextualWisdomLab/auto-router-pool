@@ -28,6 +28,18 @@ class ObservedLimitsTest(unittest.TestCase):
         self.assertEqual(found["g"]["tpm"], 500)
         self.assertEqual(found["g"]["minutes"], 3)
 
+    def test_a_burst_across_a_bucket_boundary_is_one_burst(self):
+        # Three requests either side of the minute boundary, 40 seconds apart in
+        # total: fixed buckets read two calm minutes, the sliding window reads
+        # the six requests per minute the endpoint actually served.
+        found = limits.observed_limits([
+            entry(0, second=40), entry(0, second=50), entry(1, second=0),
+            entry(1, second=10), entry(1, second=15), entry(1, second=20),
+            entry(5), entry(6), entry(7),
+        ])
+        self.assertEqual(found["g"]["rpm"], 6)
+        self.assertEqual(found["g"]["tpm"], 600)
+
     def test_failed_calls_do_not_count_towards_the_rate(self):
         found = limits.observed_limits([
             entry(1), entry(2), entry(3),

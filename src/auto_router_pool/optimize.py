@@ -12,9 +12,15 @@ So each role is a small mixed-integer program solved *lexicographically*:
    constraints;
 2. among the solutions that are already optimal on (1), minimise output USD;
 3. then maximise the equipercentile equated intelligence;
-4. then maximise the measured success rate;
-5. then maximise the proven TPM;
-6. then maximise the proven RPM.
+4. then maximise the measured success rate.
+
+TPM and RPM come last, and they describe what the endpoint proved it could
+serve, solved per deployment from the spend log rather than copied from a
+provider claim (ADR 0001, "TPM and RPM are solved, not assumed"). Because that
+number is measured demand, it is a lower bound on supply and is inversely
+related to price: the expensive models nobody calls are the ones holding spare
+headroom. A capacity tie is therefore a weak preference, not a quality claim,
+and it can never outrank a price or a measured score.
 
 Every stage keeps the previous optimum as a constraint, so later goals only
 break ties the earlier ones left open. That is one LP per goal, not a weight
@@ -35,7 +41,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 # (field, "min" or "max") in priority order. The order is the policy: change it
-# here and every role follows.
+# here and every role follows. TPM and RPM are last because they only break a tie
+# the cost and quality stages already left open; how they are measured is the
+# capacity program in ``limits`` (see ADR 0001, "TPM and RPM are solved").
 GOALS = (
     ("in_usd", "min"),
     ("out_usd", "min"),
