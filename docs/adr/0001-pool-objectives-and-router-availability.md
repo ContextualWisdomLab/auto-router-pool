@@ -57,79 +57,66 @@ tier decision in this record is one of these programs.
 - **MILP (mixed-integer linear program)** — an LP whose variables include
   integers. Role assignment is one, because the 0/1 fill variables are what make
   "one model per role" an ordinary constraint rather than special-case code.
-- **Lexicographic program** — several LPs solved in a fixed order, each pinning
-  its optimum as a constraint on the next. This is how goals in different units
-  are used without inventing weights: earlier goals are strictly preferred,
-  later goals only break ties the earlier ones left open.
+- **Epsilon constraint** — a quantity optimised in one place is held fixed, as a
+  bound, everywhere else. The step a tier admits is the roster's measured
+  resolution; the price a rung may cost is the cheapest price of a rung that
+  clears the same floors; the capacity a role needs is the rate its incumbent
+  already served. A bound derived from the roster is not a weight.
+- **Dominance** — candidate `a` dominates `b` when `a` is no dearer and no
+  weaker on any construct, and strictly better somewhere. `b` leaves the choice
+  set because `a` is always available to the same role. It is a statement about
+  interchangeable options, never across models that fill different roles.
+- **Lexicographic staging is not used.** An earlier version of this record
+  ordered nine goals and solved one LP per goal. That is gone: a quality point
+  must not be traded for a price by being asked a second time.
 - **Feasibility** — whether any assignment satisfies every constraint. Infeasible
   means the floor is unreachable, which is a reportable outcome: the floor is
   relaxed explicitly and reported, never silently swapped for the nearest model.
 
 ## Decisions
 
-### 1. The goals are solved as a lexicographic program (Accepted)
+### 1. Each role is one program with one objective (Accepted)
 
-`optimize.py` orders the goals and solves one MILP per goal with
-`scipy.optimize.milp`. Each stage pins its optimum as a constraint, so a later
-goal only breaks ties the earlier ones left open:
-
-1. minimise input USD
-2. minimise reasoning USD -- thinking is billed as output but produced by the
-   effort rung (`1 - 1/multiplier` of the completion), so it gets its own line
-3. minimise visible output USD
-4. maximise measured quality (the `intel` column: AA's published Intelligence
-   Index, a published measurement, not a composite this pool forms)
-5. maximise measured success rate
-6. maximise proven TPM
-7. maximise proven RPM
-8. maximise the largest measured input turn (prompt tokens)
-9. maximise the largest measured output turn (completion tokens)
-
-The role's quality floor (`best index − role tolerance`) is a *constraint*, not a
-goal: no price buys a model below it. Each column is divided by its own maximum
-before it reaches the solver — a positive scale cannot change which solution is
-optimal, and it keeps a TPM in the millions from swamping a dollar price.
-
-Before those stages, `optimize.choose_pool` solves the quality roles
-(premium, primary, runner-up) as one program whose first stage minimises the
-pool's **total** spend, not each role's run price:
+There is one quantity the pool minimises, and it has one unit: the expected USD
+of a run, divided by the measured success rate so a retried request is charged.
 
 ```
-minimise   sum over roles of calls[role] * input USD[role, model]
-then       sum over roles of calls[role] * output USD[role, model]
-s.t.       one model per role, and a model holds only one role
-           each role's quality and reliability floors
+minimise   sum over roles of calls[role] * (input + reasoning + output USD) / success
+s.t.       sum_c x[r,c] = 1                               one candidate per role
+           sum_{c in m} x[r,c] <= 1                        a model holds one role
+           sum_c score[c,d] * x[r,c] >= floor[r,d]         every construct, every role
+           sum_c tpm[c] * x[r,c] >= need[r,tpm]            capacity the role proved it used
+           sum_c rpm[c] * x[r,c] >= need[r,rpm]
+           x[r,c] = 0                                      candidates the log measured failing
 ```
+
+There is no stage order, no weight vector, and no tie-break sequence in which a
+quality point is traded for a price by being asked a second time. Money is
+additive, so the three bills are summed; they are still reported separately by
+`assign.split_cost`, so a saving on one side remains visible.
+
+The floors are the roster's own measurements. Models are ordered by their
+*weakest* construct (a maximin order, never a mean), the k-th model's peak vector
+sets the k-th role's floor, and the floor sits one measured resolution step below
+that peak -- the smallest difference the roster can resolve, taken per construct
+from the ladders. The former per-role tolerances (1, 2 and 6 index points) are
+deleted: they were written-down banding. `budget` is the pool's measured floor
+(the weakest model's peak), and it is also the measurement slot, because it is
+the only role an unproven candidate can be given traffic in without demanding
+quality no measurement supports.
 
 `calls[role]` is the measured number of requests the role's incumbent served, so
-the weight is evidence and not a parameter; a role with no log evidence competes
-as a single run. The distinction matters because a per-role price is not the
-pool's price: two roles want the same cheap model, and the per-role order gives
-it to whichever role happens to be solved first, leaving the busy role on the
-dear one. Solving the roles together, with distinctness as a constraint of the
-program instead of a model removed from the next role's candidate list, lets the
-solver give the cheap model to the role that will pay for it the most times. The
-budget role keeps its own rule (maximise measured index per run cost) and is not
-part of this program: it has no quality floor of its own, so a total-spend
-objective would collapse the light tiers it defines.
+the weight is evidence and not a parameter. Distinctness is a constraint of the
+program, written per pair of roles and grouped by priority, so an infeasible
+roster gives up its weakest separation (`budget` first, then `runner_up`) instead
+of all of them, and the report names the pair that had to share a model.
 
-The same program carries the **effort-dominance** constraint. A rung is a price
-and a score together, so a candidate that another candidate beats on both can
-never be the answer to any goal: it loses the cost stage to the cheaper rung and
-the intelligence stage to the stronger one. A filter on the candidate list would
-hide the reason, so it is a constraint of the program:
-
-```
-x[role_a, a] + x[role_b, b] <= 1      for every rung a dominated by b
-```
-
-A dominated rung may be assigned only while its dominator is not in the pool at
-all. The comparison is the role's own two prices separately -- input USD and
-output USD, never added together -- not a list price. If the rule leaves no feasible assignment -- the only strong rung is
-already spoken for -- the dominance rows are dropped and that is reported,
-because an empty pool is worse than a dominated rung. The exploration slot is
-exempt: a candidate with no measured capacity is not weaker, it is unmeasured,
-and excluding it is the loop that slot exists to break.
+Infeasibility is settled in a fixed, reported order: dominance, then the capacity
+floors, then distinctness from the weakest pair outwards. Every drop is appended
+to `role_gaps`; a role that still cannot be filled is `None` and the run reports
+it rather than substituting a model the program rejected. A candidate is a rung,
+not a model: every rung of every model is a column, so the effort level is a
+decision of the same program instead of a per-role constant.
 
 ### 2. Pareto fronts and weighted sums are rejected (Accepted)
 
@@ -273,9 +260,9 @@ per deployment for that reason.
 
 Two consequences of measuring demand are recorded rather than hidden. The figure
 is a **lower bound**: an endpoint that was never driven hard measures low. It is
-also a function of traffic, so in `optimize.GOALS` it is the weakest tie-break --
-behind every price and every measured score -- and a model that is never selected
-keeps measuring low. The pool reports the figures it used for exactly that
+also a function of traffic, so it is a capacity *floor* of the role program and
+a reported measurement, never an ordering preference -- and a model that is never
+selected keeps measuring low. The pool reports the figures it used for exactly that
 reason.
 
 The same rows also answer "how large a turn has this endpoint actually
@@ -356,51 +343,41 @@ models without dropping either.
 
 ## The tier program is multidimensional, in base form
 
-Placement used to be a pairwise scan: walk every measured index, price each model
-inside the band around it, keep the best tuple of (count, target, -spread,
--price). That is why a frontier tier listed every member at `max`: the scan never
-compared three vectors, and when a scalar band could not hold all three the
-template was published instead. Membership and placement are now one program over
-vectors. With `y[m,e]` the binary "model `m` at effort `e`", `t[d]` the target of
-dimension `d`, `z` the smallest target, `M_d` a per-dimension big-M, and `s`/`u`
-non-negative slacks, the base form is:
+Placement used to be a pairwise scan plus a template. It is now the feasible set
+of a vector program whose objective is money. With `score[r,d]` the score of rung
+`r` on construct `d`, `floor[d] = max_r score[r,d] - band[d]` -- the best measured
+coordinate minus one measured resolution step -- and `c[r]` the run cost:
 
 ```
-maximise   1'y                                   fallbacks in the tier
-s.t.       sum_{e in m} y[m,e] + s[m]      = 1   one rung per model
-then       maximise z                            the weakest coordinate
-then       minimise 1' input y                  ADR goal 1
-then       minimise 1' reasoning y              ADR goal 2
-then       minimise 1' visible output y         ADR goal 3
-
-           score[k,d] - t[d] <= band[d] + M_d (1 - y[k])   upper cell
-           t[d] - score[k,d] <= M_d (1 - y[k])             lower cell
-           z + u[d] = t[d]                                 maximin target
-           y in {0,1},  t, z, s, u >= 0
+minimise   c[r]                       one variable per model
+s.t.       score[r,d] >= floor[d]     for every construct d
+           score[r,d] <= ceiling[d]   when the cell has a top
+           p[r] <= cap                when the tier is capped
 ```
 
-Every inequality is written once per construct, so the cells intersect and no
-coordinate is traded against another. The quality stage maximises the *weakest*
-coordinate (`z`), a maximin order rather than a sum. The three spend stages run
-after it and in the ADR's order, so they may buy a cheaper rung only inside one
-measured step of the target -- a step is that dimension's own resolution, taken
-from the roster, never a constant. `assign.members` solves the same system as a
-feasibility program for a fixed floor vector (maximise the count of admitted
-models, then the same three spend stages, then the weakest coordinate).
+The program separates across models, so the optimum of the joint program is the
+union of the per-model optima: each model's rung is the cheapest one that clears
+every coordinate. That is a property of the constraints, not a routing rule. A
+rung that another rung of the *same model* beats on price and on every construct
+is removed by dominance, so the cheapest survivor is the answer without a second
+objective, and a model is never throttled to a weaker rung to fit a cheaper tier.
 
-There is no template fallback anywhere in this path. A tier the measurements
-cannot fill is withheld and reported with the floor vector, the anchor role, the
-band and the models it could not place. A tier the band can only hold one member
-is published with one member: a single measured fallback is an answer, three
-unmeasured ones are a fabrication. `_top` no longer rewrites the frontier to
-"every role at its peak effort" when placement fails, which is exactly the
-behaviour that made three models 2.6 index points apart read as `max` each.
+The target a tier reports is the per-coordinate minimum of its members, and its
+spread is the widest single-coordinate difference, which the floor bounds by one
+measured step. `assign.members` solves the same program with a fixed floor vector
+(the anchor rung's dimensions), and `assign.grow` reuses it with a ceiling.
 
-`assign.roles` makes the same statement about the pool: candidates are rungs, not
-models, so ``premium`` is no longer pinned to ``xhigh`` by ``ROLE_EFFORT``. The
-program picks the rung whose index clears the role's floor for the least money,
-and a model still holds only one role because the distinctness rows group the
-candidates that share a name.
+There is no template fallback anywhere: a tier the measurements cannot fill is
+withheld and reported with the floor vector, the anchor role, the band and the
+models it could not place. A tier the band can only hold one member is published
+with one member: a single measured fallback is an answer, three unmeasured ones
+are a fabrication. `_top` no longer rewrites the frontier to "every role at its
+peak effort" when placement fails.
+
+`assign.schedule` is a set-covering MILP rather than a sweep: each measured level
+must be covered by at least one chosen tier, and the objective is the number of
+tiers. A roster that cannot cover a level raises instead of returning a shorter
+list.
 
 ## Fallbacks stay inside a model family
 
@@ -435,14 +412,17 @@ being emptied before the diff is taken.
 
 ## Consequences
 
-- A tie in every goal is resolved by the candidate order, which is the roster
-  order — stable across ticks, so an unchanged roster produces an unchanged pool.
+- A tie on the objective is a tie: two assignments that cost exactly the same are
+  equally optimal. The solver returns a deterministic assignment for the same
+  input, so an unchanged roster produces an unchanged pool, and the report names
+  the assignment instead of inventing a preference to break it.
 - A cooling tier member hands to its later siblings and then to the resort
   chain. The walk is finite (forward-only, one hop per member), so an exhausted
   tier ends at the resort instead of looping, and it never escalates to premium.
-- `scipy` is a hard runtime dependency of role selection. `optimize.available()`
-  reports its absence and the previous heuristic stays in charge rather than
-  crashing a tick.
+- `scipy` is a hard runtime dependency of every decision. `optimize.available()`
+  reports its absence, `assign.schedule` raises, and there is no rule-based path
+  to fall back to: a pool computed by a hand-written ranking is not a pool this
+  record accepts.
 - Router exemptions are written as `model_info`, which survives the planner's
   own patches, so the pass is a no-op after the first write.
 

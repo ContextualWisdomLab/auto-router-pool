@@ -43,11 +43,13 @@ class MultiplierTest(unittest.TestCase):
             result["multipliers"]["xhigh"], result["multipliers"]["high"]
         )
 
-    def test_sparse_rungs_keep_the_policy_default(self):
+    def test_a_sparse_rung_is_reported_as_unmeasured_not_defaulted(self):
+        # One model's three calls are task mix, not the effort ladder. The rung
+        # is left unmeasured; no written-down 4x stands in for the reading.
         rows = entry("a", "medium", 100, 30) + entry("a", "max", 300, 3)
         result = calibrate.multipliers(rows, min_samples=30)
-        self.assertEqual(result["multipliers"]["max"],
-                         calibrate.DEFAULT_MULTIPLIERS["max"])
+        self.assertIsNone(result["multipliers"]["max"])
+        self.assertIn("max", result["unmeasured"])
 
     def test_metadata_can_be_a_json_string(self):
         row = {
@@ -122,14 +124,14 @@ class FetchTest(unittest.TestCase):
 
 class ApplyTest(unittest.TestCase):
     def tearDown(self):
-        assign.set_reasoning_multipliers(calibrate.DEFAULT_MULTIPLIERS)
+        assign.set_reasoning_multipliers({})
 
     def test_calibrated_multipliers_change_the_run_price(self):
         rung = {"index": 50.0, "in": 0, "out": 10, "effort": "max"}
         before = assign.cost(rung, "chat")
-        assign.set_reasoning_multipliers({"max": 2.0})
+        assign.set_reasoning_multipliers({"max": 2.5})
         after = assign.cost(rung, "chat")
-        self.assertAlmostEqual(after, before / 2)
+        self.assertAlmostEqual(after, before * 2.5)
 
 
 if __name__ == "__main__":

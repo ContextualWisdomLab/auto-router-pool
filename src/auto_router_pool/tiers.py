@@ -677,41 +677,36 @@ def routers(
 
 
 
-def _run_bills(model, effort, ladders, prices, measured, scored_via, mix, selected):
-    """``(input, reasoning, visible output)`` USD for one routed run.
+def _run_cost(model, effort, ladders, prices, measured, scored_via, mix, selected):
+    """USD for one routed run, from the most authoritative price source.
 
-    The three bills are returned separately and never summed: the ordering of
-    a fallback list follows the ADR's priority, so the input side is compared
-    first and a cheap answer cannot be paid for with an unseen reasoning bill.
+    One unit, one number: the entry the router reaches first is the one that
+    costs least to run, and a dollar of prompt is the same dollar as a dollar
+    of completion. The split bill is still reported per role by ``assign``;
+    this function only orders a fallback list, which is a price decision.
 
     The sources are tried in decreasing authority: what the gateway billed, the
     pinned list price, then the model's own benchmark ladder. Missing is
-    infinity on every side, so an unpriced model is tried after every priced
-    one. A measured per-token cost carries no split, so it is applied to each
-    side at its own token volume rather than pretended to be one blended bill.
+    infinity, so an unpriced model is tried after every priced one. Scoring may
+    borrow a base model's ladder; pricing may not, because the bill would
+    describe a different deployment.
     """
     if model in measured:
-        return (
-            measured[model] * mix["in"],
-            measured[model] * mix["out"],
-            measured[model] * mix["out"],
-        )
+        return measured[model] * (mix["in"] + mix["out"])
     if model in prices:
         pin, pout = prices[model]
-        return (pin * mix["in"] * 1000, pout * mix["out"] * 1000, pout * mix["out"] * 1000)
+        return (pin * mix["in"] + pout * mix["out"]) * 1000
     if model in scored_via:
-        # The ladder belongs to the base model, so its price would describe a
-        # different deployment: scoring may borrow it, pricing may not.
-        return (float("inf"),) * 3
+        return float("inf")
     variants = ladders.get(model) or {}
     rung = variants.get(effort) if effort else None
     if rung is None and variants:
         rung = variants.get(top_effort(variants))
     if rung is None:
-        return (float("inf"),) * 3
-    from .assign import ordered_cost
+        return float("inf")
+    from .assign import run_cost
 
-    return ordered_cost({**rung, "effort": effort or "medium"}, selected)
+    return run_cost({**rung, "effort": effort or "medium"}, selected)
 
 
 def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
@@ -753,10 +748,10 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
 
         def rank(item, selected=selected, mix=mix):
             model, effort = item
-            bills = _run_bills(
+            cost = _run_cost(
                 model, effort, ladders, prices, measured, scored_via, mix, selected
             )
-            return (0 if model in free_models else 1, bills)
+            return (0 if model in free_models else 1, cost)
 
         ordered[tier] = sorted(entries, key=rank)
     return ordered

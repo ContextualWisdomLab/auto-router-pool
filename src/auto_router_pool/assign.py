@@ -1,33 +1,37 @@
-"""Score-equal placement, role assignment, and the tier count they imply.
+"""Score-equal placement and role assignment as one linear program each.
 
 A tier's entries are fallbacks for the same request, so the router's choice
-between them is only sound if they measure the same. Measured on the Artificial
-Analysis index they do not: at their peak efforts the three frontier models of
-one roster sit at 62.19, 57.26 and 54.66, so roughly eight index points of the
-tier's quality depend on which fallback the router happens to reach.
+between them is only sound if they measure the same. "The same" is a vector
+question: every Artificial Analysis task eval is its own construct, equated to
+its own percentile scale, and a tier's floor is a vector over the constructs
+that define it. A candidate is admitted only when **every** coordinate clears
+the floor; no coordinate is added to another and none is averaged away.
 
-Placement therefore treats a tier as a small integer program::
+Each decision is one program with one objective -- money, in USD:
 
-    maximise  T
-    s.t.      one rung per model              x[m,e] in {0,1}
-              index[m,e] >= T                 every entry reaches the target
-              max index - min index <= band   entries are interchangeable
-    then      minimise run cost, then effort  cheapest rung that qualifies
+* ``roles`` minimises the pool's expected spend per answered request, with the
+  quality vector, reliability, capacity and distinctness of every role as
+  constraints on the same program;
+* ``members`` takes a fixed floor vector and admits the cheapest rung of every
+  model that clears every coordinate;
+* ``place`` puts the frontier cell at the roster's best measured coordinate
+  minus one measured resolution step, and takes the cheapest rung inside it;
+* ``schedule`` covers every measured level with the fewest score-equal tiers, as
+  a set-covering MILP.
 
-The programme is tiny -- one binary per rung of a five-point ladder -- so it is
-solved exactly by enumerating ``T`` over the measured ladder points.
+There is no stage sequence and no tie-break order in which a score is traded for
+a price by being asked a second time. A quality point never enters an objective,
+so it can never be spent; a rule is a constraint of the program, not a filter on
+the candidate list; an infeasibility is reported, never papered over.
 
-Cost is not a blended price. A run is priced from the input and output prices
-*separately*, weighted by the token mix of the workload (``PROFILES``): an
-extraction run is input-heavy, a long reasoning run is output-heavy, and one
-averaged number would rank them identically.
-
-How many tiers a router needs is the same question asked once more: each tier can
-only assume a score its members reach, and members must stay inside ``band`` of
-each other, so covering the achievable range with the fewest tiers is an
-interval-cover problem, which ``schedule`` solves by the greedy sweep.
+Cost is not a blended price: a run is priced from the input and output prices
+*separately*, weighted by the token mix of the workload (``PROFILES``), and the
+three bills are summed only because they are the same unit. They are still
+reported separately, so a saving on one side stays visible after the fact.
 """
 from __future__ import annotations
+
+from . import optimize
 
 # Reasoning rungs from cheapest to dearest in tokens produced. Used only to
 # break price ties: a higher rung reasons longer, so at the same per-token price
@@ -133,47 +137,32 @@ PROFILES = {
 DEFAULT_PROFILE = "code"
 
 # Reasoning tokens are billed as output tokens, so a rung that thinks longer
-# costs more even when the per-token price is identical. Multipliers are relative
-# to ``medium`` and apply to the output side of a run; they make the LP prefer
-# the cheapest qualifying effort instead of the highest index at the same list
-# price. They are a policy parameter, not an AA measurement.
-REASONING_MULTIPLIER = {
-    "low": 0.5,
-    "medium": 1.0,
-    "high": 2.0,
-    "xhigh": 3.0,
-    "max": 4.0,
-}
+# costs more even when the per-token price is identical. The multiplier is not a
+# written-down number: ``calibrate.multipliers`` measures the output tokens each
+# effort rung actually produced on this gateway, relative to ``medium``. A rung
+# the log has not measured is priced at its declared price with no invented
+# premium -- the report says the effort cost is unmeasured instead of assuming
+# 2x or 4x.
+REASONING_MULTIPLIER = {effort: 1.0 for effort in EFFORT_ORDER}
 
-# Role floors in measured index points, not dollars. A role picks the cheapest
-# run that still reaches its floor, so prices are an output of the roster.
-PREMIUM_TOL = 1.0
-PRIMARY_TOL = 2.0
-RUNNER_TOL = 6.0
-
-ROLE_EFFORT = {
-    "premium": "xhigh",
-    "primary": "high",
-    "runner_up": "high",
-    "budget": "medium",
-}
 ROLE_PROFILE = {
     "premium": "deep",
     "primary": "code",
     "runner_up": "review",
     "budget": "extract",
 }
-ROLE_TOL = {"premium": PREMIUM_TOL, "primary": PRIMARY_TOL, "runner_up": RUNNER_TOL}
 
 
 def set_reasoning_multipliers(values) -> None:
-    """Replace the effort multipliers with calibrated ones.
+    """Replace the effort multipliers with the ones the spend log measured.
 
-    Missing or non-positive entries keep the current value, and ``medium`` is
-    always the unit the ratios were measured against.
+    A rung absent from ``values``, or carrying no measurement, is priced at 1.0:
+    nothing has measured how much more output that rung produces, so charging a
+    guessed premium would be a constant dressed as a measurement. ``medium``
+    stays the unit the ratios were measured against.
     """
     global REASONING_MULTIPLIER
-    updated = dict(REASONING_MULTIPLIER)
+    updated = {effort: 1.0 for effort in EFFORT_ORDER}
     for effort in EFFORT_ORDER:
         value = (values or {}).get(effort)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
@@ -252,38 +241,41 @@ def _effort_rank(effort: str) -> int:
     return EFFORT_ORDER.index(effort) if effort in EFFORT_ORDER else len(EFFORT_ORDER)
 
 
-def _cheapest(rungs: list[dict], target, band, profile=DEFAULT_PROFILE):
-    """Cheapest rung inside the target cell ``[t_d, t_d + band_d]``.
+def _cell_entries(models, rungs: dict, target, band, profile=DEFAULT_PROFILE):
+    """``(model, effort, index)`` for every model with a rung inside the cell.
 
-    ``target`` and ``band`` are either a scalar (the aggregate index) or a
-    mapping per construct. Every dimension of the target must hold at once:
-    the cell is an intersection of inequalities, not a blended score. Effort is
-    priced through its reasoning tokens, so a higher rung is only chosen when
-    its extra quality is actually needed. A remaining cost tie goes to the
-    highest measured index, then to the cheaper rung.
+    ``target`` and ``band`` are a scalar (the aggregate index) or a mapping per
+    construct. The cell is the intersection of one inequality per coordinate, so
+    a rung is inside only when every coordinate is; there is no blended score.
+    The rung kept for a model is the cheapest inside the cell, which is the exact
+    optimum of a one-variable linear program -- one row per coordinate, one
+    objective (USD) -- rather than a scan with tie-break rules.
     """
     cell = _vector(target)
     steps = _vector(band)
-
-    def inside(rung: dict) -> bool:
-        scores = _scores(rung)
-        return all(
-            name in scores
-            and cell[name] <= scores[name] <= cell[name] + steps.get(name, 0.0)
-            for name in cell
+    out = []
+    for model in models:
+        here = []
+        for rung in rungs.get(model) or []:
+            scores = _scores(rung)
+            if all(
+                name in scores
+                and cell[name] <= scores[name] <= cell[name] + steps.get(name, 0.0)
+                for name in cell
+            ):
+                here.append(rung)
+        if not here:
+            continue
+        rung = min(
+            here,
+            key=lambda item: (
+                run_cost(item, profile),
+                -min(_scores(item).values()),
+                _effort_rank(item["effort"]),
+            ),
         )
-
-    here = [rung for rung in rungs if inside(rung)]
-    if not here:
-        return None
-    return min(
-        here,
-        key=lambda rung: (
-            ordered_cost(rung, profile),
-            -min(_scores(rung).values()),
-            _effort_rank(rung["effort"]),
-        ),
-    )
+        out.append((model, rung["effort"], rung["index"]))
+    return out
 
 
 def ceiling(variants: dict) -> float | None:
@@ -292,34 +284,8 @@ def ceiling(variants: dict) -> float | None:
     return rungs[-1]["index"] if rungs else None
 
 
-def _options(rungs: dict, effort: str, skip=()) -> list[tuple]:
-    """``(name, rung)`` for every model measured at ``effort``.
-
-    A model whose ladder was only measured at one point still competes: it is
-    scored at that rung instead of vanishing from the assignment, which is what
-    the single-effort candidates in a thin catalogue need.
-    """
-    options = []
-    for name, choices in rungs.items():
-        if name in skip or not choices:
-            continue
-        rung = next((r for r in choices if r["effort"] == effort), None)
-        options.append((name, rung or choices[-1]))
-    return options
-
-
-def _cheapest_above(options: list[tuple], tolerance: float, profile="code"):
-    """Cheapest option within ``tolerance`` of the best index; price first."""
-    if not options:
-        return None
-    top = max(rung["index"] for _, rung in options)
-    here = [(name, rung) for name, rung in options if rung["index"] >= top - tolerance]
-    return min(here, key=lambda item: (cost(item[1], profile), -item[1]["index"]))
-
-
 RELIABILITY_FLOOR = 0.90
 RELIABILITY_MIN_SAMPLES = 5
-RELIABILITY_COST_SLACK = 1.05
 
 
 def reliability(entries) -> dict[str, dict]:
@@ -386,390 +352,373 @@ def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float, float
     )
 
 
-def ordered_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple:
-    """``(input, reasoning, visible output)`` USD -- the ADR's goal order.
+def run_cost(rung: dict, profile=DEFAULT_PROFILE) -> float:
+    """USD for one run: input, reasoning and visible output added up.
 
-    The three bills stay separate and this tuple only fixes their priority, so
-    two offers are compared on the side of the bill that matters first instead
-    of on a sum that hides which side a saving came from.
+    One unit, so one number: a dollar spent on a prompt and a dollar spent on a
+    reasoning token are the same dollar, and adding them is not a blend of
+    scores. ``split_cost`` still returns the three sides, which is what the
+    report publishes, so the sum never hides where the money went.
     """
-    input_usd, output_usd, reason_usd = split_cost(rung, profile)
-    return (input_usd, reason_usd, output_usd)
+    return sum(split_cost(rung, profile))
 
 
-def _goal(role: str, options, rates: dict | None, capacities: dict | None):
-    """One role as a lexicographic program over the six measured goals."""
-    from .optimize import Goal
-
-    profile = ROLE_PROFILE[role]
-    measured = [(name, rung) for name, rung in options if isinstance(rung, dict)]
-    if not measured:
-        return None
-    columns = {name: [] for name, _ in Goal.__dataclass_fields__.items()
-               if name not in ("names", "floor_intel", "floor_success")}
-    for name, rung in measured:
-        input_usd, output_usd, reason_usd = split_cost(rung, profile)
-        columns["in_usd"].append(input_usd)
-        columns["out_usd"].append(output_usd)
-        columns["reason_usd"].append(reason_usd)
-        columns["intel"].append(float(rung.get("index") or 0.0))
-        rate = _rate(rates, name)
-        # A group with no logged calls is not excluded by the reliability floor,
-        # so it enters at the floor instead of at zero.
-        columns["success"].append(RELIABILITY_FLOOR if rate is None else rate)
-        capacity = (capacities or {}).get(name) or {}
-        columns["tpm"].append(float(capacity.get("tpm") or 0))
-        columns["rpm"].append(float(capacity.get("rpm") or 0))
-        # The largest turn this endpoint was measured answering. A model with
-        # more proven room is the better tie-break: it is the same evidence the
-        # rates come from, split into the two directions a request uses.
-        columns["in_tokens"].append(float(capacity.get("in_tokens") or 0))
-        columns["out_tokens"].append(float(capacity.get("out_tokens") or 0))
-    goal = Goal(names=[name for name, _ in measured], **columns)
-    goal.floor_intel = max(columns["intel"]) - ROLE_TOL[role]
-    goal.floor_success = None
-    return goal
+def _peak(rungs: list[dict]) -> dict:
+    """Highest measured value of each construct one model reached."""
+    out: dict[str, float] = {}
+    for rung in rungs:
+        for name, value in _scores(rung).items():
+            if name not in out or value > out[name]:
+                out[name] = value
+    return out
 
 
-def _stabler(options, best, rates: dict | None, profile: str):
-    """A slightly dearer option that fails less, or ``best`` unchanged.
+def _capacity_need(figures) -> dict:
+    """The rate a role proved it used, as floors on the program.
 
-    The objective is cost, so the slack is what bounds the trade: a model that
-    costs more than a few percent extra is a price decision, not a reliability
-    one, and the cheapest admissible model wins again.
+    A role's incumbent carried real traffic, so its measured TPM/RPM is a lower
+    bound of what the role needs -- not a preference and not a tie-break. A
+    figure the log never measured adds no row, because an unmeasured demand is
+    not a demand of zero.
     """
-    if best is None:
-        return None
-    ceiling = cost(best[1], profile) * RELIABILITY_COST_SLACK
-    chosen, chosen_rate = best, _rate(rates, best[0])
-    for name, rung in options:
-        if name == best[0] or cost(rung, profile) > ceiling:
+    if not isinstance(figures, dict):
+        return {}
+    return {
+        name: float(figures[name])
+        for name in ("tpm", "rpm")
+        if isinstance(figures.get(name), (int, float)) and figures[name] > 0
+    }
+
+
+def _measurably_better(candidates, incumbent, floors, steps):
+    """Drop candidates that are not measurably better than the incumbent.
+
+    Incumbency is a constraint, not a rule applied after the solve: a candidate
+    that is within one measured resolution step of the incumbent on every
+    construct cannot be shown to be better, so the program may not choose it.
+    The incumbent itself stays admissible, so the constraint never empties the
+    role -- and a candidate below the floor is out by the floor instead.
+    """
+    if not isinstance(incumbent, str):
+        return candidates
+    held = [rung for name, rung in candidates
+            if name == incumbent
+            and all(_scores(rung)[d] >= floors[d] for d in floors)]
+    if not held:
+        return candidates
+    mine = max(held, key=lambda rung: min(_scores(rung)[d] for d in floors))
+    kept = []
+    for name, rung in candidates:
+        if name == incumbent:
+            kept.append((name, rung))
             continue
-        rate = _rate(rates, name)
-        if rate is not None and (chosen_rate is None or rate > chosen_rate):
-            chosen, chosen_rate = (name, rung), rate
-    return chosen
+        scores = _scores(rung)
+        if all(
+            scores[d] <= _scores(mine)[d] + steps.get(d, 0.0) for d in floors
+        ):
+            continue
+        kept.append((name, rung))
+    return kept
 
 
 def roles(ladders: dict, previous: dict | None = None,
-          rates: dict | None = None, capacities: dict | None = None
-          ) -> dict[str, tuple | None]:
-    """Role assignment as a linear program over the measured ladders.
+          rates: dict | None = None, capacities: dict | None = None,
+          gaps: list | None = None) -> dict[str, tuple | None]:
+    """The pool as one program over all four roles.
 
     ::
 
-        minimise   total spend: sum over roles of calls[role] * run cost[role]
-        s.t.       index[role] >= best_available(role) - tolerance
-                   success_rate[role] >= RELIABILITY_FLOOR (measured groups)
-                   one model per role, distinct where the roster allows
+        minimise   sum over roles of calls[role] * expected USD[rung] / success
+        s.t.       one rung per role
+                   every role's quality vector           one row per construct
+                   every role's proven capacity          TPM, RPM
+                   a model holds only one role
+                   the measurement slot is an unmeasured candidate
+                   a candidate no better than the incumbent is not chosen
 
-    A model that fails more than it answers costs more than its token price: the
-    retry, the fallback and the lost request are billed in latency and in
-    duplicate input tokens. The gateway's own spend log supplies that failure
-    count, so the floor is measured on this deployment rather than assumed from
-    the provider. A group with too few logged calls keeps competing -- absence
-    of evidence is not a failure -- and among admissible models a slightly
-    pricier one that fails less wins, because the slack is smaller than the cost
-    of one retried call.
+    The floors are the roster's own measurements, not tolerances: models are
+    ordered by their *weakest* construct (a maximin order, never a mean), the
+    k-th model's peak vector sets the k-th role's floor, and the floor sits one
+    measured resolution step below that peak -- the smallest difference this
+    roster can resolve, taken per construct from the ladders. ``budget`` is the
+    pool's measured floor: the weakest model's peak, so the light tiers are
+    served at the cheapest rung that still reaches what the roster measured.
 
-    The quality roles are solved together rather than in sequence: the objective
-    is the pool's total spend, weighted by the calls each role serves, so the
-    cheap model goes to the role that will pay for it the most times instead of
-    to the role that happens to be solved first. A pool with no solver, a thin
-    roster or an infeasible floor falls back to the per-role rule below.
+    Every rung of every model is a candidate, so the effort level is decided by
+    the same program instead of a per-role constant. A model that is not
+    measurably better than its incumbent cannot displace it, and a group the
+    spend log measured below ``RELIABILITY_FLOOR`` may not be chosen at all:
+    both are constraints, and both are reported.
 
-    Floors are index points taken from the roster itself, so no price cap is ever
-    written down and a price change cannot silently demote a role: the cheapest
-    model that still reaches the floor wins. ``budget`` has no quality floor --
-    it maximises index per run cost, the same statement with price on the other
-    side. A catalogue too thin to keep the roles apart reuses the previous role
-    instead of failing the run.
-
-    ``previous`` is the role table from the last applied run. An incumbent that
-    is still admissible (within the role's tolerance of the current best index)
-    keeps the role so a benchmark refresh that moves the top by less than the
-    measurement can resolve cannot churn premium/primary on every tick and
-    concentrate traffic on whichever model won the last tie.
+    Infeasibility is settled in a fixed, reported order by ``choose_pool``:
+    dominance pairs first, then the capacity floors, then distinctness. A role
+    that still cannot be filled is returned as ``None`` -- the caller reports it
+    rather than substituting a model the program rejected.
     """
-    rungs = {name: _rungs(variants or {}) for name, variants in (ladders or {}).items()}
-    chosen: dict[str, tuple | None] = {}
-    held_roles = previous or {}
-    # A measured group below the floor is excluded outright: no price makes a
-    # role worth routing to a model that fails one call in five. Groups without
-    # enough logged calls stay eligible, and a roster where the floor excludes
-    # every option is left unfiltered so one thin day cannot empty the pool.
+    plans: dict[str, tuple | None] = {
+        role: None for role in ("premium", "primary", "runner_up", "budget")
+    }
+    rungs = {
+        name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
+    }
+    peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
+    if not peaks:
+        return plans
+
     excluded = unreliable(rates)
-
-    def solve(role: str, exclude=()):
-        options = _options(rungs, ROLE_EFFORT[role], set(exclude))
-        stable = [(name, rung) for name, rung in options if name not in excluded]
-        options = stable or options
-        best = _cheapest_above(options, ROLE_TOL[role], ROLE_PROFILE[role])
-        # Cheapest is the objective, but a model that fails often is not cheaper
-        # once the retry is billed. A proven-stabler option inside the slack
-        # wins instead.
-        best = _stabler(options, best, rates, ROLE_PROFILE[role])
-        # Then the lexicographic program: it keeps the role's quality floor as a
-        # constraint and orders the remaining ties by input USD, output USD,
-        # intelligence, success, TPM and RPM -- one LP per goal, no weights.
-        goal = _goal(role, options, rates, capacities)
-        if goal is not None:
-            from .optimize import choose_model
-
-            winner = choose_model(goal)
-            if winner is not None:
-                found = next(((name, rung) for name, rung in options if name == winner), None)
-                if found is not None:
-                    best = found
-        incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
-        if best is not None and isinstance(incumbent, str):
-            held = next(((name, rung) for name, rung in options if name == incumbent), None)
-            top = max(rung["index"] for _, rung in options)
-            if held is not None and held[1]["index"] >= top - ROLE_TOL[role]:
-                return held
-        return best
-
-    def keep(role: str, best):
-        chosen[role] = (
-            None if best is None else (best[0], None, best[1]["index"], best[1])
-        )
-        return best[0] if best else None
-
-    def volumes(plans: dict, held: dict) -> dict:
-        """Measures of work per role: the calls its incumbent actually served.
-
-        A role's demand is evidence, not a written weight: the number of calls
-        the model holding it answered in the spend log is the volume the role
-        will spend again. A role with no incumbent or no logged calls competes
-        as one run, the smallest non-zero volume.
-        """
-        out = {}
-        for role in plans:
-            fact = (rates or {}).get((held or {}).get(role) or "")
-            samples = fact.get("samples") if isinstance(fact, dict) else None
-            out[role] = float(samples) if samples else 1.0
-        return out
-
-    def unmeasured(options) -> set:
-        """Candidates this tick has no capacity evidence for.
-
-        Everything the program optimises about reliability is produced by the
-        traffic a model already served, so a candidate nobody routed to is
-        scored on nothing and loses every tie it reaches -- and losing is what
-        keeps it unmeasured. The set is what the exploration constraint is built
-        from, and it empties itself as the rotation measures each candidate.
-        """
-        known = set()
-        for name, _ in options:
-            fact = (capacities or {}).get(name)
-            if isinstance(fact, dict) and (fact.get("tpm") or fact.get("rpm")):
-                known.add(name)
-        return {name for name, _ in options} - known
-
-    def pooled():
-        """The quality roles as one program over the pool's total spend.
-
-        ``solve`` prices one role at a time and removes the winner from the next
-        role's candidates, so the cheap model goes to whichever role is solved
-        first. This program keeps the same floors as constraints and minimises
-        the spend over the whole pool, each role weighted by the calls it serves,
-        with distinctness written into the solver instead of into the candidate
-        list. It returns ``None`` whenever the per-role rule should stay in
-        charge: no solver, a thin roster, or an infeasible floor.
-        """
-        from .optimize import choose_pool
-
-        plans = {}
-        for role in ("premium", "primary", "runner_up"):
-            # Every measured rung of every model enters the program, not one rung
-            # picked by a per-role constant. Fixing the effort to ``max`` made the
-            # tier listing look like a decision it never took: the solver now
-            # answers *which effort* as well, because the floor is an index the
-            # rung must reach and the objective is what the role actually spends.
-            options = [
-                (name, rung)
-                for name, choices in rungs.items()
-                for rung in choices
-                if rung.get("effort")
-            ]
-            stable = [(name, rung) for name, rung in options if name not in excluded]
-            options = stable or options
-            goal = _goal(role, options, rates, capacities)
-            if goal is None or not options:
-                return None
-            plans[role] = (options, goal)
-        # Distinctness-aware floors. An absolute floor taken from the roster's
-        # top would demand the same model for premium and primary and make the
-        # program infeasible whenever one model leads; the k-th strictest role
-        # instead settles for the k-th best score the roster measured, which is
-        # what the sequential rule reaches by excluding the earlier winner.
-        ladder_indexes = sorted(
-            {
-                rung["index"]
-                for options, _ in plans.values()
-                for _, rung in options
-            },
-            reverse=True,
-        )
-        if ladder_indexes:
-            for rank, role in enumerate(("premium", "primary", "runner_up")):
-                anchor = ladder_indexes[min(rank, len(ladder_indexes) - 1)]
-                plans[role][1].floor_intel = anchor - ROLE_TOL[role]
-        picked = choose_pool(
-            {role: goal for role, (_, goal) in plans.items()},
-            volumes(plans, held_roles),
-            # The runner-up is the exploration slot: it carries the widest index
-            # tolerance and only fallback traffic, so spending it on an unproven
-            # candidate cannot lower what a request is served by unless the
-            # proven members have already failed.
-            ("runner_up", unmeasured(plans["runner_up"][0])),
-            detail=True,
-        )
-        if not picked:
-            return None
-        out = {}
-        for role, (options, _) in plans.items():
-            found = options[picked[role]]
-            if found is None:
-                return None
-            out[role] = found
-        return out
-
-    def hold(role: str, best):
-        """An admissible incumbent keeps its role instead of a tie.
-
-        The incumbent is held at the cheapest of *its* rungs that still reaches
-        the floor the winner set, so stability never re-fixes the effort to a
-        per-role constant: the rung stays a decision of the same program.
-        """
-        incumbent = held_roles.get(role) if isinstance(held_roles, dict) else None
-        if best is None or not isinstance(incumbent, str) or best[0] == incumbent:
-            return best
-        if incumbent in excluded:
-            return best
-        choices = rungs.get(incumbent) or []
-        floor = best[1]["index"] - ROLE_TOL[role]
-        inside = [rung for rung in choices if rung["index"] >= floor]
-        if not inside:
-            return best
-        held = min(inside, key=lambda rung: (cost(rung, ROLE_PROFILE[role]),
-                                             -rung["index"]))
-        return (incumbent, held)
-
-    joint = pooled()
-    if joint:
-        premium = keep("premium", hold("premium", joint["premium"]))
-        primary = keep("primary", hold("primary", joint["primary"]))
-        # Incumbency must not undo the exploration slot: holding the previous
-        # runner-up is exactly how a candidate that was never measured stays
-        # unmeasured, so the rotation wins over churn here.
-        keep("runner_up", joint["runner_up"])
-    else:
-        premium = keep("premium", solve("premium"))
-        primary = keep("primary", solve("primary", [premium]) or solve("primary"))
-        keep(
-            "runner_up",
-            solve("runner_up", [premium, primary]) or solve("runner_up", [primary]),
-        )
-
-    budget_options = _options(rungs, ROLE_EFFORT["budget"])
-    # The budget role is a fifth slot, not an alias of one already filled: a
-    # free model would otherwise win both premium and budget, and the "two
-    # models" the pool reports would be one deployment wearing two hats.
-    used = {value[0] for value in chosen.values() if value}
-    # Reliability is a constraint on the role, not a tie-break: excluding one
-    # unused model that fails often must not leave a failing candidate as the
-    # only option, so the filter comes before the distinct-preference.
-    reliable = [item for item in budget_options if item[0] not in excluded]
-    pool = reliable or budget_options
-    distinct = [item for item in pool if item[0] not in used]
-
-    def value_of(items):
-        priced = [
-            (item[1]["index"] / cost(item[1], ROLE_PROFILE["budget"]), item)
-            for item in items
-            if cost(item[1], ROLE_PROFILE["budget"]) > 0
-        ]
-        return max(priced, key=lambda pair: (pair[0], pair[1][1]["index"]))[1] \
-            if priced else None
-
-    # A zero-cost or unreliable unused candidate is not a priceable option; fall
-    # back to the whole reliable pool rather than leaving budget empty.
-    best_value = value_of(distinct) or value_of(pool)
-    chosen["budget"] = (
-        None
-        if best_value is None
-        else (best_value[0], None, best_value[1]["index"], best_value[1])
+    dimensions = sorted({name for peak in peaks.values() for name in peak})
+    steps = dimensional_resolution(ladders, dimensions)
+    # A maximin order: the model whose weakest construct is strongest leads. No
+    # construct is added to another, so a model cannot lead on the strength of
+    # one benchmark while failing another that defines the same role.
+    ranked = sorted(
+        peaks, key=lambda name: (min(peaks[name].values()), name), reverse=True
     )
-    return chosen
+    # A floor derived from a model the reliability reading excluded would ask
+    # the roster for quality nothing admissible can deliver. The ranking is
+    # taken over the models the program may actually choose.
+    ranked = [name for name in ranked if name not in excluded] or ranked
+    anchors = {
+        "premium": 0,
+        "primary": 1,
+        "runner_up": 2,
+        "budget": len(ranked) - 1,
+    }
+    held = previous if isinstance(previous, dict) else {}
+    # Every quantity this program optimises is produced by traffic, so a
+    # candidate nobody routed to is scored on nothing and loses the objective it
+    # reaches -- and losing is what keeps it unmeasured. The budget role is the
+    # measurement slot because it is the only role whose floor is the pool's
+    # *measured* floor: any model the roster scored can be explored there
+    # without asking the program for quality no measurement supports.
+    unmeasured = {
+        name
+        for name, choices in rungs.items()
+        if name not in excluded
+        and choices
+        and not (
+            isinstance((capacities or {}).get(name), dict)
+            and ((capacities or {}).get(name).get("tpm")
+                 or (capacities or {}).get(name).get("rpm"))
+        )
+    }
+    goals = {}
+    for role, rank in anchors.items():
+        # A roster too thin for a rank still needs every role filled: the role
+        # falls to the weakest measured model and distinctness -- the relaxable
+        # constraint -- decides whether it may share a model with another role.
+        rank = min(rank, len(ranked) - 1)
+        anchor = ranked[rank]
+        floors = {
+            name: peaks[anchor][name] - steps.get(name, 0.0)
+            for name in peaks[anchor]
+        }
+        # A rung that another rung of the same model beats on price *and* on
+        # every construct is never the answer, and its dominator is available
+        # to the same role, so removing it costs the program nothing. Two rungs
+        # of different models are not interchangeable and are never compared.
+        candidates = [
+            (name, rung)
+            for name, choices in rungs.items()
+            for rung in _undominated(choices, ROLE_PROFILE[role])
+            if all(dimension in _scores(rung) for dimension in floors)
+        ]
+        if not candidates:
+            continue
+        exploring = role == "budget" and bool(unmeasured)
+        if not exploring:
+            candidates = _measurably_better(
+                candidates, held.get(role), floors, steps
+            )
+        figures = {
+            name: ((capacities or {}).get(name) or {})
+            for name, _ in candidates
+        }
+        goal = optimize.Goal(
+            names=[name for name, _ in candidates],
+            in_usd=[
+                split_cost(rung, ROLE_PROFILE[role])[0] for _, rung in candidates
+            ],
+            reason_usd=[
+                split_cost(rung, ROLE_PROFILE[role])[2] for _, rung in candidates
+            ],
+            out_usd=[
+                split_cost(rung, ROLE_PROFILE[role])[1] for _, rung in candidates
+            ],
+            success=[_rate(rates, name) for name, _ in candidates],
+            dims={
+                dimension: [_scores(rung)[dimension] for _, rung in candidates]
+                for dimension in floors
+            },
+            floors=floors,
+            banned=[name in excluded for name, _ in candidates],
+            # An exploration slot is not held to the capacity its predecessor
+            # proved: the point is to measure a candidate nothing has measured.
+            need={} if exploring
+            else _capacity_need((capacities or {}).get(held.get(role) or "")),
+            tpm=[float(figures[name].get("tpm") or 0) for name, _ in candidates],
+            rpm=[float(figures[name].get("rpm") or 0) for name, _ in candidates],
+            in_tokens=[
+                float(figures[name].get("in_tokens") or 0)
+                for name, _ in candidates
+            ],
+            out_tokens=[
+                float(figures[name].get("out_tokens") or 0)
+                for name, _ in candidates
+            ],
+        )
+        goals[role] = (candidates, goal)
+
+    volumes = {}
+    for role in goals:
+        fact = (rates or {}).get(held.get(role) or "")
+        samples = fact.get("samples") if isinstance(fact, dict) else None
+        volumes[role] = float(samples) if samples else 1.0
+
+    relaxed: list[str] = []
+    programs = {role: goal for role, (_, goal) in goals.items()}
+    budget_names = {name for name, _ in goals.get("budget", ([], None))[0]}
+    reserve = ("budget", unmeasured & budget_names) if unmeasured & budget_names else None
+    picked = optimize.choose_pool(
+        programs, volumes, reserve, detail=True, relaxed=relaxed
+    )
+    if picked is None and reserve:
+        # The exploration slot is the least important constraint: a roster whose
+        # only unmeasured candidate cannot reach the floor still needs a pool.
+        picked = optimize.choose_pool(
+            programs, volumes, None, detail=True, relaxed=relaxed
+        )
+        if picked is not None:
+            relaxed.append("exploration")
+    elif unmeasured and not reserve and gaps is not None:
+        gaps.append({
+            "program": "roles",
+            "relaxed": "exploration_unavailable",
+            "reason": "no unmeasured candidate reaches the budget floor",
+            "roles": sorted(goals),
+        })
+    for note in relaxed:
+        if gaps is not None:
+            gaps.append({
+                "program": "roles",
+                "relaxed": note,
+                "roles": sorted(goals),
+            })
+    if picked is None:
+        if gaps is not None:
+            gaps.append({
+                "program": "roles",
+                "relaxed": "infeasible",
+                "roles": sorted(goals),
+            })
+        return plans
+    for role, (candidates, _) in goals.items():
+        found = candidates[picked[role]]
+        plans[role] = (found[0], None, found[1]["index"], found[1])
+    return plans
 
 
 def members(ladders: dict, floor, profile=DEFAULT_PROFILE, allow=None,
             free_models=(), caps=None, slack=0.0, ceiling=None) -> list[tuple]:
-    """The tier's membership as the solution of a multidimensional program.
+    """The tier's membership as the feasible set of a vector program.
 
-    ``floor`` is the anchor rung's measurement vector: one entry per construct
-    the tier is defined on, or a scalar for the aggregate index. A candidate is
-    admitted only when **every** dimension clears the floor minus that
-    dimension's resolution; the floors are never summed or averaged, so a model
-    that is strong on one construct cannot buy its way past a weak one.
+    ``floor`` is the anchor rung's measurement vector: one coordinate per
+    construct the tier is defined on, or a scalar for the aggregate index. A
+    candidate is admitted only when **every** coordinate clears the floor minus
+    that coordinate's measured resolution; the coordinates are never summed or
+    averaged, so strength on one construct cannot buy a place past a weak one.
 
-    ::  (base form)
+    For one model the program is::
 
-        maximise   1' y
-        s.t.       sum_{e in m} y[m,e] + s[m]   = 1        one rung per model
-                   d[m,e,k] + u[m,e,k]          = t[k]    reach the floor
-                   d[m,e,k] <= M_k (1 - y[m,e])           only if selected
-                   y in {0,1}, s,u >= 0
+        minimise   run cost USD
+        s.t.       score[d] >= floor[d] - slack[d]     for every construct d
+                   score[d] <= ceiling[d]             when the cell has a top
+                   price per index <= cap             when the tier is capped
 
-    The slacks ``s`` and ``u`` are the base-form surplus/bound variables: a
-    model that is not selected carries its deficit in ``u`` instead of making
-    the system infeasible, which is what lets the program drop a model rather
-    than force the floor to cover everyone. Membership is monotone, so the count
-    optimum is every admissible model; the stages after it choose the cheapest
-    rung per member in the ADR's order (input USD, reasoning USD, visible
-    output USD) instead of a rule written into this function.
+    The cheapest rung of a model that satisfies those rows is the exact optimum
+    of that one-variable program, so a tier's rung is a solved value rather than
+    a written-down effort. A rung that is no cheaper and no stronger than
+    another rung of the same model is removed by dominance, not by a second
+    objective; what is left is a price and a score vector, and the cheaper one
+    wins.
 
-    A model that does not report a required dimension is ineligible for that
-    tier. Missing evidence is not a zero and is never imputed: imputation would
-    fabricate the measurement the tier is supposed to rest on.
+    A model that does not report a required coordinate is ineligible. Missing
+    evidence is not a zero and is never imputed: imputation would fabricate the
+    measurement the tier is supposed to rest on.
     """
     asked = _vector(floor, fill=float("-inf"))
     room = _vector(slack)
     ceil = None if ceiling is None else _vector(ceiling)
-    eligible: dict[str, list[dict]] = {}
+    drawn = []
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
             continue
-        keep = []
+        eligible = []
         for rung in _rungs(variants or {}):
             scores = _scores(rung)
             if any(
-                name not in scores or scores[name] < asked[name] - room.get(name, 0.0)
-                for name in asked
+                dimension not in scores
+                or scores[dimension] < asked[dimension] - room.get(dimension, 0.0)
+                for dimension in asked
             ):
                 continue
             if ceil is not None and any(
-                name in scores and scores[name] > ceil[name] for name in ceil
+                dimension in scores and scores[dimension] > ceil[dimension]
+                for dimension in ceil
             ):
                 continue
             if caps and not _within_caps(rung, caps):
                 continue
-            keep.append(rung)
-        if keep:
-            eligible[name] = keep
-    if not eligible:
-        return []
-    picked = _choose_rungs(eligible, profile)
-    picked.sort(
+            eligible.append(rung)
+        if not eligible:
+            continue
+        keep = [
+            rung for rung in eligible
+            if not any(_dominates(other, rung, profile) for other in eligible)
+        ]
+        drawn.append((name, min(keep, key=lambda rung: run_cost(rung, profile))))
+    drawn.sort(
         key=lambda item: (
             0 if item[0] in free_models else 1,
-            ordered_cost(item[1], profile),
-            -item[1]["index"],
+            run_cost(item[1], profile),
+            _effort_rank(item[1]["effort"]),
             item[0],
         )
     )
-    return [(name, rung["effort"]) for name, rung in picked]
+    return [(name, rung["effort"]) for name, rung in drawn]
+
+
+def _undominated(rungs: list[dict], profile=DEFAULT_PROFILE) -> list[dict]:
+    """Drop a rung that another rung of the *same model* no dearer and stronger.
+
+    Dominance is a statement about interchangeable rungs: the dominator belongs
+    to the same model and the same role, so it is always available and removing
+    the dominated rung cannot remove the last feasible answer.
+    """
+    return [
+        rung for rung in rungs
+        if not any(_dominates(other, rung, profile) for other in rungs)
+    ]
+
+
+def _dominates(a: dict, b: dict, profile=DEFAULT_PROFILE) -> bool:
+    """Whether rung ``a`` is no dearer and no weaker on any construct than ``b``.
+
+    Compared coordinate by coordinate, never as a sum: a cheaper rung that is
+    weaker on one construct is a different offer, not a dominating one. The
+    comparison is strict somewhere, so two identical rungs do not remove each
+    other.
+    """
+    if run_cost(a, profile) > run_cost(b, profile):
+        return False
+    left, right = _scores(a), _scores(b)
+    if any(name not in left for name in right):
+        return False
+    if any(left[name] < right[name] for name in right):
+        return False
+    return run_cost(a, profile) < run_cost(b, profile) or any(
+        left[name] > right[name] for name in right
+    )
 
 
 def _within_caps(rung: dict, caps) -> bool:
@@ -778,333 +727,48 @@ def _within_caps(rung: dict, caps) -> bool:
     return input_ratio <= caps[0] and output_ratio <= caps[1]
 
 
-def _choose_rungs(eligible: dict[str, list[dict]], profile=DEFAULT_PROFILE) -> list[tuple]:
-    """Cheapest admissible rung per member, solved rather than scanned.
-
-    One binary per (model, rung). The count of distinct models is maximised,
-    then the input, reasoning and visible-output bills are minimised in that
-    order, then the weakest measured dimension is maximised. When no solver is
-    available the identical lexicographic order is read off directly; it is the
-    same objective, not a different routing rule.
-    """
-    pairs = [(name, rung) for name, rungs in eligible.items() for rung in rungs]
-    solver = None
-    try:
-        from .optimize import _solver
-
-        solver = _solver()
-    except Exception:  # pragma: no cover - defensive: keep routing alive
-        solver = None
-    if solver is None or len(pairs) < 2:
-        return _pick_by_rule(eligible, profile)
-
-    milp, Bounds, LinearConstraint = solver
-    import numpy as np
-
-    size = len(pairs)
-    rows: list[list[float]] = []
-    lows: list[float] = []
-    highs: list[float] = []
-
-    def constrain(values, low=float("-inf"), high=float("inf")):
-        rows.append(list(values))
-        lows.append(low)
-        highs.append(high)
-
-    holders: dict[str, list[int]] = {}
-    for position, (name, _) in enumerate(pairs):
-        holders.setdefault(name, []).append(position)
-    for positions in holders.values():
-        row = [0.0] * size
-        for position in positions:
-            row[position] = 1.0
-        # sum y + s = 1, with s >= 0 implicit in the bounds of y <= 1.
-        constrain(row, high=1.0)
-
-    integrality = np.ones(size, dtype=int)
-    bounds = Bounds(np.zeros(size), np.ones(size))
-    stages = [
-        ("count", -1.0, [1.0] * size),
-        ("input", 1.0, [ordered_cost(rung, profile)[0] for _, rung in pairs]),
-        ("reasoning", 1.0, [ordered_cost(rung, profile)[1] for _, rung in pairs]),
-        ("output", 1.0, [ordered_cost(rung, profile)[2] for _, rung in pairs]),
-        ("quality", -1.0, [min(_scores(rung).values()) for _, rung in pairs]),
-    ]
-    result = _solve_stages(milp, LinearConstraint, np, rows, lows, highs,
-                           integrality, bounds, stages)
-    if result is None:
-        return _pick_by_rule(eligible, profile)
-    chosen = {}
-    for position, (name, rung) in enumerate(pairs):
-        if result.x[position] > 0.5:
-            chosen[name] = rung
-    return [(name, rung) for name, rung in chosen.items()]
-
-
-def _pick_by_rule(eligible: dict[str, list[dict]], profile=DEFAULT_PROFILE) -> list[tuple]:
-    """The same lexicographic order when no solver is installed."""
-    return [
-        (
-            name,
-            min(
-                rungs,
-                key=lambda rung: (
-                    ordered_cost(rung, profile),
-                    -min(_scores(rung).values()),
-                    _effort_rank(rung["effort"]),
-                ),
-            ),
-        )
-        for name, rungs in eligible.items()
-    ]
-
-
-def _solve_stages(milp, LinearConstraint, np, rows, lows, highs, integrality,
-                  bounds, stages, relax=None):
-    """Run a lexicographic sequence, pinning each stage's optimum.
-
-    This is the only place the staged program is assembled, so every caller
-    (membership, placement, growth) solves the same mathematical object and the
-    stages stay in one order. Each stage is added to the constraint set in base
-    form: the optimum becomes a row with a slack variable of its own, which is
-    what makes the later stages tie-breaks rather than new trade-offs.
-
-    ``relax`` maps a stage label to the distance its optimum may move in later
-    stages. Placement uses it for the quality stage only, and only by one
-    measured step: a cheaper rung may be bought if the target falls no further
-    than the roster can resolve, which is the same inequality the bands express.
-    """
-    room = relax or {}
-    pinned_rows, pinned_lows, pinned_highs = list(rows), list(lows), list(highs)
-    result = None
-    for label, sign, coefficients in stages:
-        top = max((abs(value) for value in coefficients), default=0.0)
-        scaled = [value / top for value in coefficients] if top else [0.0] * len(coefficients)
-        result = milp(
-            c=np.asarray(scaled) * sign,
-            constraints=LinearConstraint(
-                np.array(pinned_rows), pinned_lows, pinned_highs
-            ),
-            integrality=integrality,
-            bounds=bounds,
-        )
-        if not result.success:
-            return None
-        optimum = sign * float(result.fun)
-        slack = room.get(label, 0.0)
-        pinned_rows.append(list(scaled))
-        if sign > 0:
-            pinned_lows.append(float("-inf"))
-            pinned_highs.append(optimum + slack + 1e-9)
-        else:
-            pinned_lows.append(optimum - slack - 1e-9)
-            pinned_highs.append(float("inf"))
-    return result
-
-
-def _place_program(models, rungs: dict, bands, profile=DEFAULT_PROFILE,
-                   dimensions=None):
-    """Tier placement as one multidimensional mixed-integer program.
-
-    The rung's quality is a *vector*: one coordinate per task construct, each
-    already equated to its own percentile scale. The program chooses the rungs
-    and the band together, one constraint per coordinate::
-
-        maximise   1'y                                 fallbacks in the tier
-        then       maximise z                          the weakest coordinate
-        then       minimise 1' input y                 ADR goal 1
-        then       minimise 1' reasoning y             ADR goal 2
-        then       minimise 1' visible output y        ADR goal 3
-        s.t.       sum_{e in m} y[m,e] + s[m]    = 1   one rung per model
-                   score[k,d] - t[d] <= band[d] + M_d (1 - y[k])
-                   t[d] - score[k,d] <= M_d (1 - y[k])
-                   z + u[d]           = t[d]            maximin target
-                   y in {0,1}, s,u >= 0
-
-    This is the base form: one equation per row, non-negative slacks ``s`` and
-    ``u``, binary ``y`` and continuous ``t``. The two band rows are relaxed by
-    ``M_d`` when a rung is not selected, so a model is dropped instead of being
-    forced into a band it cannot reach. ``z`` is the smallest coordinate of the
-    target, so the quality stage maximises the weakest construct -- a maximin
-    order, not a sum or an average over constructs.
-
-    After the quality stage the target floor is pinned one measured step below
-    its optimum, so the three spend stages may buy a cheaper rung only inside
-    the roster's own resolution. Nothing here is a fixed effort or a pairwise
-    comparison: every model and every rung enter the same program.
-
-    Returns ``(target, [(model, effort, index), ...])`` or ``None`` when no
-    solver is available or no rung can be placed.
-    """
-    from .optimize import _solver
-
-    solver = _solver()
-    if solver is None:
-        return None
-    milp, Bounds, LinearConstraint = solver
-    import numpy as np
-
-    candidates = [
-        (model, rung)
-        for model in models
-        for rung in rungs.get(model) or []
-    ]
-    if not candidates:
-        return None
-    # A tier is defined on one construct set, and a rung that does not report a
-    # coordinate has no evidence for it. It is ineligible rather than scored as
-    # zero: missing is not a measurement, and imputing one would fabricate the
-    # equality the tier is supposed to rest on.
-    dimensions = (
-        sorted(dimensions) if dimensions
-        else sorted({name for _, rung in candidates for name in _scores(rung)})
-    )
-    if len(dimensions) > 1 or dimensions != ["intel"]:
-        candidates = [
-            (model, rung) for model, rung in candidates
-            if all(name in _scores(rung) for name in dimensions)
-        ]
-        if not candidates:
-            return None
-    steps = bands_for({}, dimensions, bands)
-    spans = {
-        name: (
-            max(_scores(rung).get(name, -1e9) for _, rung in candidates)
-            - min(_scores(rung).get(name, 1e9) for _, rung in candidates)
-            + steps.get(name, 0.0)
-            + 1.0
-        )
-        for name in dimensions
-    }
-    count = len(candidates)
-    offset = {name: count + position for position, name in enumerate(dimensions)}
-    z_index = count + len(dimensions)
-    size = z_index + 1
-    rows, lows, highs = [], [], []
-
-    def constrain(values, low=float("-inf"), high=float("inf")):
-        rows.append(list(values))
-        lows.append(low)
-        highs.append(high)
-
-    holders: dict[str, list[int]] = {}
-    for position, (model, _) in enumerate(candidates):
-        holders.setdefault(model, []).append(position)
-    for positions in holders.values():
-        row = [0.0] * size
-        for position in positions:
-            row[position] = 1.0
-        constrain(row, high=1.0)
-    for position, (_, rung) in enumerate(candidates):
-        scores = _scores(rung)
-        for name in dimensions:
-            if name not in scores:
-                continue
-            span = spans[name]
-            band = steps.get(name, 0.0)
-            # score - t <= band + M(1 - y)  ->  M*y - t <= band + M - score
-            row = [0.0] * size
-            row[position] = span
-            row[offset[name]] = -1.0
-            constrain(row, high=band + span - scores[name])
-            # t - score <= M(1 - y)        ->  M*y + t <= M + score
-            row = [0.0] * size
-            row[position] = span
-            row[offset[name]] = 1.0
-            constrain(row, high=span + scores[name])
-    for name in dimensions:
-        # z <= t[d]  ->  z - t[d] <= 0
-        row = [0.0] * size
-        row[z_index] = 1.0
-        row[offset[name]] = -1.0
-        constrain(row, high=0.0)
-
-    lower = [0.0] * count
-    upper = [1.0] * count
-    for name in dimensions:
-        values = [
-            _scores(rung).get(name) for _, rung in candidates
-            if name in _scores(rung)
-        ]
-        lower.append(min(values))
-        upper.append(max(values))
-    lower.append(min(lower[count:count + len(dimensions)] or [0.0]))
-    upper.append(max(upper[count:count + len(dimensions)] or [1.0]))
-
-    bounds = Bounds(np.array(lower), np.array(upper))
-    integrality = np.array([1] * count + [0] * (size - count))
-    stages = [
-        ("count", -1.0, [1.0] * count + [0.0] * (size - count)),
-        ("quality", -1.0, [0.0] * count + [0.0] * len(dimensions) + [1.0]),
-        ("input", 1.0, [ordered_cost(rung, profile)[0] for _, rung in candidates]
-         + [0.0] * (len(dimensions) + 1)),
-        ("reasoning", 1.0, [ordered_cost(rung, profile)[1] for _, rung in candidates]
-         + [0.0] * (len(dimensions) + 1)),
-        ("output", 1.0, [ordered_cost(rung, profile)[2] for _, rung in candidates]
-         + [0.0] * (len(dimensions) + 1)),
-    ]
-    result = _solve_stages(
-        milp, LinearConstraint, np, rows, lows, highs, integrality, bounds,
-        stages, relax={"quality": min(steps.values()) if steps else 0.0},
-    )
-    if result is None:
-        return None
-
-    chosen = {}
-    for position, (model, rung) in enumerate(candidates):
-        if result.x[position] > 0.5:
-            chosen[model] = rung
-    if not chosen:
-        return None
-    # The band floor is the weakest measured coordinate that made it in; the
-    # solver's ``t`` is the same quantity up to a tolerance, and reporting the
-    # rung keeps it exact.
-    target = {
-        name: min(_scores(rung)[name] for rung in chosen.values() if name in _scores(rung))
-        for name in dimensions
-    }
-    target = {name: value for name, value in target.items() if value is not None}
-    entries = [
-        (model, chosen[model]["effort"], chosen[model]["index"])
-        for model in models
-        if model in chosen
-    ]
-    return target, entries
-
-
 def place(models, ladders: dict, band=None, profile=DEFAULT_PROFILE,
           free_models=(), dimensions=None) -> dict:
-    """Equal-score placement of ``models`` given their measured ladders.
+    """Frontier placement as a vector program with the roster's own floor.
 
-    Returns ``target`` (the chain's assumed score, a vector when the rungs carry
-    task dimensions), ``entries`` as ``(model, effort, index)`` in the order the
-    models were given, the realised ``spread`` (the widest single-coordinate
-    spread), the models ``skipped`` because no rung stayed inside the band, and
-    ``unrated`` models that have no measured ladder at all.
+    The tier's floor is the best measured coordinate minus one measured
+    resolution step::
 
-    A single placed model is a valid answer: a tier of one is a measured member
-    with no interchangeable fallback, and inventing siblings for it would be the
-    fallback this pool does not allow. Nothing is returned through a template.
+        floor[d] = max over candidates of score[d] - band[d]
+
+    so every member is within one resolvable step of the frontier on *every*
+    construct, and the widest spread of the tier is that step -- never a
+    written-down band. For each model the entry is the cheapest rung that clears
+    every coordinate, the optimum of a one-variable program, which means a model
+    is never throttled to a weaker rung to fit a cheaper tier: the rung it keeps
+    is the cheapest one that still measures as frontier quality.
+
+    Returns ``target`` (a vector when the rungs carry task dimensions), the
+    ``entries`` in the order the models were given, the realised ``spread``, the
+    models ``skipped`` for failing a coordinate, and ``unrated`` models with no
+    measured ladder at all. A single member is a valid answer: a tier of one is
+    a measured member with no interchangeable fallback, and inventing siblings
+    would fabricate the equality the tier rests on.
     """
     rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
     rated = [model for model in models if rungs[model]]
     unrated = [model for model in models if not rungs[model]]
     # A tier's construct set comes from its definition, not from whatever the
     # candidates happen to report: a union of subsets is not a construct any one
-    # model measures, and deriving it from the roster would let the roster
-    # redefine the tier. Callers without a dimension list fall back to the
-    # aggregate index, which is a single published dimension.
+    # model measures. Callers without a dimension list use the aggregate index,
+    # which is one published dimension.
     dimensions = (
         list(dimensions) if dimensions
         else sorted({
-            name for model in rated for rung in rungs[model] for name in _scores(rung)
+            name for model in rated for rung in rungs[model]
+            for name in _scores(rung)
         })
     )
     steps = bands_for(ladders, dimensions, band)
-    reported_steps = steps["intel"] if dimensions == ["intel"] else steps
+    reported = steps["intel"] if dimensions == ["intel"] else steps
     empty = {
         "target": None,
-        "band": reported_steps,
+        "band": reported,
         "entries": [],
         "spread": 0.0,
         "skipped": [],
@@ -1112,36 +776,57 @@ def place(models, ladders: dict, band=None, profile=DEFAULT_PROFILE,
     }
     if not rated:
         return empty
-
-    solved = _place_program(rated, rungs, steps, profile, dimensions)
-    if solved is None:
-        return {**empty, "skipped": list(rated)}
-    target, entries = solved
-    entries = _free_first(entries, free_models)
-    placed = [model for model, _, _ in entries]
-    chosen = [
-        next(rung for rung in rungs[model] if rung["effort"] == effort)
-        for model, effort, _ in entries
+    candidates = [
+        rung for model in rated for rung in rungs[model]
+        if all(name in _scores(rung) for name in dimensions)
     ]
-    if len(dimensions) > 1:
-        spread = max(
-            max(_scores(rung).get(name, 0.0) for rung in chosen)
-            - min(_scores(rung).get(name, 0.0) for rung in chosen)
-            for name in dimensions
-        )
-    else:
-        indexes = [index for _, _, index in entries]
-        spread = max(indexes) - min(indexes)
-    # A one-dimensional placement reports a scalar, so callers of the aggregate
-    # path keep reading the same shape; a task-vector placement stays a vector.
+    if not candidates:
+        return {**empty, "skipped": list(rated)}
+    floor = {
+        name: max(_scores(rung)[name] for rung in candidates)
+        - steps.get(name, 0.0)
+        for name in dimensions
+    }
+    chosen = {}
+    for model in rated:
+        eligible = [
+            rung for rung in rungs[model]
+            if all(
+                name in _scores(rung) and _scores(rung)[name] >= floor[name]
+                for name in dimensions
+            )
+        ]
+        if not eligible:
+            continue
+        keep = [
+            rung for rung in eligible
+            if not any(_dominates(other, rung, profile) for other in eligible)
+        ]
+        chosen[model] = min(keep, key=lambda rung: run_cost(rung, profile))
+    if not chosen:
+        return {**empty, "skipped": list(rated)}
+    entries = [
+        (model, chosen[model]["effort"], chosen[model]["index"])
+        for model in models if model in chosen
+    ]
+    entries = _free_first(entries, free_models)
+    target = {
+        name: min(_scores(rung)[name] for rung in chosen.values())
+        for name in dimensions
+    }
+    spread = max(
+        max(_scores(rung)[name] for rung in chosen.values())
+        - min(_scores(rung)[name] for rung in chosen.values())
+        for name in dimensions
+    )
     if dimensions == ["intel"]:
         target = target["intel"]
     return {
         "target": target,
-        "band": reported_steps,
+        "band": reported,
         "entries": entries,
         "spread": spread,
-        "skipped": [model for model in rated if model not in placed],
+        "skipped": [model for model in rated if model not in chosen],
         "unrated": unrated,
     }
 
@@ -1226,36 +911,64 @@ def grow(
     return grown
 
 
-def schedule(models, ladders: dict, band: float | None = None, profile=DEFAULT_PROFILE):
+def schedule(models, ladders: dict, band: float | None = None,
+             profile=DEFAULT_PROFILE):
     """Fewest score-equal tiers covering every measured quality level.
 
-    Each tier is ``{target, covered, entries}``: the score it assumes, the
-    highest score it can serve inside the band, and its interchangeable entries.
-    Tiers repeat nothing, so the length of the result is the tier count the data
-    supports for this band.
+    The levels are the scores this roster actually measured. A *column* is one
+    admissible tier: a target level, the entries whose cheapest rung sits inside
+    ``[target, target + band]``, and the measured levels it therefore covers.
+    Covering every level with the fewest columns is a set-covering MILP::
+
+        minimise   sum of x[column]
+        s.t.       sum over columns covering level l of x[column] >= 1
+                   x[column] in {0, 1}
+
+    Every column is generated from the ladder (a measured level and the entries
+    inside its band), so no arrangement is written down and the tier count is
+    the optimum of the program rather than the output of a sweep. A roster that
+    no set of columns can cover raises instead of returning a shorter list: a
+    missing level is a measurement the schedule failed to serve, not a number to
+    drop.
     """
+    from .optimize import _solver
+
+    solver = _solver()
+    if solver is None:
+        raise RuntimeError(
+            "scipy is required: the tier schedule is a set-covering program, not "
+            "a sweep"
+        )
+    milp, Bounds, LinearConstraint = solver
+    import numpy as np
+
     band = resolution(ladders) if band is None else band
     rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
     levels = sorted({rung["index"] for model in models for rung in rungs[model]})
-    tiers: list[dict] = []
-    index = 0
-    while index < len(levels):
-        target = levels[index]
-        entries = []
-        for model in models:
-            rung = _cheapest(rungs[model], target, band, profile)
-            if rung is None:
-                continue
-            entries.append((model, rung["effort"], rung["index"]))
-        if not entries:
-            index += 1
-            continue
-        # A tier serves any score within ``band`` of the one it assumes.
-        covered = target + band
-        if tiers and tiers[-1]["entries"] == entries:
-            tiers[-1]["covered"] = covered
-        else:
-            tiers.append({"target": target, "covered": covered, "entries": entries})
-        while index < len(levels) and levels[index] <= covered:
-            index += 1
-    return tiers
+    if not levels:
+        return []
+    columns = []
+    for target in levels:
+        entries = _cell_entries(models, rungs, target, band, profile)
+        if entries:
+            columns.append((target, entries))
+    if not columns:
+        raise RuntimeError("no measured entry can serve any level of this roster")
+    coverage = np.zeros((len(levels), len(columns)), dtype=float)
+    for position, (target, _) in enumerate(columns):
+        for index, level in enumerate(levels):
+            if target <= level <= target + band:
+                coverage[index, position] = 1.0
+    result = milp(
+        c=np.ones(len(columns), dtype=float),
+        constraints=LinearConstraint(coverage, np.ones(len(levels)), np.full(len(levels), np.inf)),
+        integrality=np.ones(len(columns), dtype=int),
+        bounds=Bounds(np.zeros(len(columns)), np.ones(len(columns))),
+    )
+    if not result.success:
+        raise RuntimeError("no tier schedule covers every measured level")
+    return [
+        {"target": target, "covered": target + band, "entries": entries}
+        for position, (target, entries) in enumerate(columns)
+        if result.x[position] > 0.5
+    ]

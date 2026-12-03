@@ -1110,19 +1110,22 @@ def run(args) -> int:
     )
     clock.mark("effort")
 
-    # Roles are solved, not capped: the cheapest model that reaches each role's
-    # measured floor wins, so no price is written into the policy. Price alone
-    # would route to a model that fails every fifth call, so the same solver
-    # holds a reliability floor. The effort calibration already read this
-    # gateway's spend log for the same roster, so its rows answer the failure
-    # question too: asking the route again cost a second pass over the log.
+    # Roles are one program, not four rankings: the pool's expected spend per
+    # answered request is minimised with each role's measured quality vector,
+    # its capacity floor, distinctness and the reliability reading as
+    # constraints of that same program. No price is written into the policy and
+    # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
+    # A constraint the roster could not satisfy is reported here instead of
+    # being silently dropped: the summary names what the program relaxed.
+    role_gaps: list[dict] = []
     assigned = roles(
         candidates, previous=previous_pool, rates=rates,
-        # A proven TPM/RPM is a goal in its own right: the router prefers a
-        # deployment that has already carried a burst over one nobody has tested.
+        # A proven TPM/RPM is a floor of the role program: the endpoint must not
+        # fall below the rate its incumbent has already served.
         capacities=measured_limits,
+        gaps=role_gaps,
     )
     pool = {
         role: (value[0] if value else None) for role, value in assigned.items()
@@ -1436,6 +1439,9 @@ def run(args) -> int:
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
+        # Constraints the role program had to relax: the roster could not meet
+        # every separation or capacity floor it asked for.
+        "role_gaps": role_gaps,
         "traffic_in_use": (
             "unknown" if in_use is None else sorted(in_use)
         ),

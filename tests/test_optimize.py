@@ -5,118 +5,102 @@ from auto_router_pool import assign, optimize
 
 def goal(**overrides):
     base = dict(
-        names=["a"], in_usd=[1.0], out_usd=[1.0], intel=[50.0],
-        success=[1.0], tpm=[0.0], rpm=[0.0],
-        in_tokens=[0.0], out_tokens=[0.0],
+        names=["a"],
+        in_usd=[1.0],
+        reason_usd=[0.0],
+        out_usd=[1.0],
+        success=[1.0],
+        dims={"intel": [50.0]},
+        floors={},
     )
     base.update(overrides)
     return optimize.Goal(**base)
 
 
 class ChooseTest(unittest.TestCase):
-    def test_input_price_is_the_first_goal(self):
+    """One program, one objective: expected USD per answered request."""
+
+    def test_the_cheapest_expected_run_wins(self):
         chosen = optimize.choose_model(goal(
-            names=["dear", "cheap"],
-            in_usd=[2.0, 1.0], out_usd=[1.0, 9.0],
-            intel=[57.0, 57.0], success=[1.0, 1.0],
+            names=["dear", "cheap"], in_usd=[3.0, 1.0], out_usd=[1.0, 2.0],
+            dims={"intel": [57.0, 57.0]},
         ))
         self.assertEqual(chosen, "cheap")
 
-    def test_output_price_breaks_an_input_tie(self):
+    def test_the_three_bills_are_one_amount_of_money(self):
+        # A cheap prompt with a dear completion is not cheaper than the reverse
+        # once both sides are billed; the objective is their sum, because a
+        # dollar is a dollar. No side is ranked ahead of another.
         chosen = optimize.choose_model(goal(
-            names=["dear", "cheap"],
-            in_usd=[1.0, 1.0], out_usd=[9.0, 1.0],
-            intel=[57.0, 57.0], success=[1.0, 1.0],
+            names=["prompt-cheap", "answer-cheap"],
+            in_usd=[0.1, 4.0], out_usd=[4.0, 0.1],
+            dims={"intel": [57.0, 57.0]},
         ))
-        self.assertEqual(chosen, "cheap")
+        self.assertEqual(chosen, "prompt-cheap")
 
-    def test_intelligence_breaks_a_cost_tie(self):
+    def test_a_failing_model_pays_for_its_retries(self):
+        # Equal price, but the flaky model answers nine calls in ten, so one
+        # *answered* request costs it more. The rate divides the objective
+        # instead of breaking a tie after the fact.
         chosen = optimize.choose_model(goal(
-            names=["weak", "strong"],
-            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[57.0, 60.0], success=[1.0, 1.0],
-        ))
-        self.assertEqual(chosen, "strong")
-
-    def test_success_rate_breaks_an_intelligence_tie(self):
-        chosen = optimize.choose_model(goal(
-            names=["flaky", "solid"],
-            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[57.0, 57.0], success=[0.92, 0.99],
+            names=["flaky", "solid"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            success=[0.9, 1.0], dims={"intel": [57.0, 57.0]},
         ))
         self.assertEqual(chosen, "solid")
 
-    def test_capacity_breaks_a_reliability_tie_tpm_first(self):
-        chosen = optimize.choose_model(goal(
-            names=["narrow", "wide"],
-            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[57.0, 57.0], success=[0.99, 0.99],
-            tpm=[1000.0, 5000.0], rpm=[99.0, 1.0],
-        ))
-        self.assertEqual(chosen, "wide")
-
-    def test_the_largest_measured_input_breaks_a_capacity_tie(self):
-        # Same price, score, reliability and rate: the endpoint proved it can
-        # take the longer prompt, so it wins.
-        chosen = optimize.choose_model(goal(
-            names=["short", "long"],
-            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[57.0, 57.0], success=[0.99, 0.99],
-            tpm=[5000.0, 5000.0], rpm=[50.0, 50.0],
-            in_tokens=[9000.0, 240000.0], out_tokens=[4000.0, 4000.0],
-        ))
-        self.assertEqual(chosen, "long")
-
-    def test_the_largest_measured_output_breaks_an_input_tie(self):
-        chosen = optimize.choose_model(goal(
-            names=["terse", "full"],
-            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[57.0, 57.0], success=[0.99, 0.99],
-            tpm=[5000.0, 5000.0], rpm=[50.0, 50.0],
-            in_tokens=[240000.0, 240000.0], out_tokens=[2000.0, 64000.0],
-        ))
-        self.assertEqual(chosen, "full")
-
-    def test_rpm_breaks_a_tpm_tie(self):
-        chosen = optimize.choose_model(goal(
-            names=["slow", "fast"],
-            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[57.0, 57.0], success=[0.99, 0.99],
-            tpm=[5000.0, 5000.0], rpm=[1.0, 90.0],
-        ))
-        self.assertEqual(chosen, "fast")
-
-    def test_the_quality_floor_is_a_constraint_not_a_goal(self):
+    def test_the_quality_floor_is_a_constraint_not_an_objective(self):
         # The cheap model is below the floor, so no price buys it the role.
         chosen = optimize.choose_model(goal(
             names=["cheap-weak", "dear-strong"],
             in_usd=[0.1, 9.0], out_usd=[0.1, 9.0],
-            intel=[40.0, 60.0], success=[1.0, 1.0], floor_intel=57.0,
+            dims={"intel": [40.0, 60.0]}, floors={"intel": 57.0},
         ))
         self.assertEqual(chosen, "dear-strong")
 
+    def test_every_construct_is_its_own_row(self):
+        # ``coder`` is far ahead on the mean and on code; it still misses the
+        # reasoning row. Nothing here sums or averages the two coordinates.
+        chosen = optimize.choose_model(goal(
+            names=["coder", "balanced", "cheap"],
+            in_usd=[5.0, 3.0, 1.0], out_usd=[5.0, 3.0, 1.0],
+            dims={"code": [99.0, 70.0, 20.0], "reasoning": [10.0, 70.0, 20.0]},
+            floors={"code": 50.0, "reasoning": 50.0},
+        ))
+        self.assertEqual(chosen, "balanced")
+
+    def test_a_missing_construct_makes_the_candidate_ineligible(self):
+        # The short column means "not measured", and it may not be read as a
+        # zero that the floor then decides about.
+        chosen = optimize.choose_model(goal(
+            names=["complete", "partial"],
+            in_usd=[5.0, 0.1], out_usd=[5.0, 0.1],
+            dims={"code": [60.0], "reasoning": [80.0, 99.0]},
+            floors={"code": 50.0, "reasoning": 50.0},
+        ))
+        self.assertEqual(chosen, "complete")
+
     def test_an_infeasible_floor_returns_nothing(self):
         self.assertIsNone(optimize.choose_model(goal(
-            names=["only"], in_usd=[1.0], out_usd=[1.0], intel=[40.0],
-            success=[1.0], floor_intel=57.0,
+            names=["only"], dims={"intel": [40.0]}, floors={"intel": 57.0},
         )))
 
     def test_an_empty_goal_returns_nothing(self):
-        self.assertIsNone(optimize.choose_model(goal(names=[], in_usd=[], out_usd=[],
-                                                     intel=[], success=[])))
+        self.assertIsNone(optimize.choose_model(goal(
+            names=[], in_usd=[], out_usd=[], success=[], dims={}
+        )))
 
 
 class PoolTest(unittest.TestCase):
-    """The whole pool, priced by total spend instead of one role at a time."""
+    """The whole pool, priced by total expected spend instead of one role."""
 
     def test_the_cheap_model_goes_to_the_role_that_serves_more_calls(self):
         # Both roles would take the cheap model on their own; distinctness means
         # one of them cannot. Total spend is minimised by giving the cheap model
-        # to the busy role, which the per-role cheapest-first order cannot see.
+        # to the busy role, which a per-role cheapest-first order cannot see.
         shared = dict(
             names=["cheap", "dear"],
             in_usd=[1.0, 5.0], out_usd=[2.0, 9.0],
-            intel=[56.0, 58.0], success=[1.0, 1.0],
+            dims={"intel": [56.0, 58.0]},
         )
         picked = optimize.choose_pool(
             {"primary": goal(**shared), "runner_up": goal(**shared)},
@@ -128,7 +112,7 @@ class PoolTest(unittest.TestCase):
         picked = optimize.choose_pool({
             "primary": goal(
                 names=["cheap", "dear"], in_usd=[1.0, 9.0], out_usd=[1.0, 9.0],
-                intel=[40.0, 60.0], success=[1.0, 1.0], floor_intel=57.0,
+                dims={"intel": [40.0, 60.0]}, floors={"intel": 57.0},
             ),
         })
         self.assertEqual(picked, {"primary": "dear"})
@@ -136,28 +120,31 @@ class PoolTest(unittest.TestCase):
     def test_one_model_cannot_hold_two_roles(self):
         single = goal(
             names=["only", "other"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[58.0, 58.0], success=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
         )
         picked = optimize.choose_pool({"primary": single, "runner_up": single})
         self.assertEqual(sorted(picked.values()), ["only", "other"])
 
-    def test_a_tied_pool_is_broken_on_the_candidate_order(self):
-        same = goal(
-            names=["first", "second"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[58.0, 58.0], success=[1.0, 1.0],
+    def test_a_roster_too_thin_for_four_roles_reports_the_relaxation(self):
+        # Distinctness is dropped only after the program has proved it cannot
+        # be met, and the drop is reported rather than hidden.
+        single = goal(names=["only"], dims={"intel": [58.0]})
+        relaxed = []
+        picked = optimize.choose_pool(
+            {"primary": single, "runner_up": single}, relaxed=relaxed
         )
-        self.assertEqual(
-            optimize.choose_pool({"primary": same}), {"primary": "first"}
-        )
+        self.assertEqual(picked, {"primary": "only", "runner_up": "only"})
+        self.assertTrue(any(note.startswith("distinctness") for note in relaxed))
 
     def test_the_exploration_slot_takes_an_unmeasured_candidate(self):
-        # The measured model is cheaper and better scored, so it would win every
-        # stage; the reserve constraint is what sends the runner-up to the model
-        # nobody has measured yet, and the next run has evidence because of it.
+        # The measured model is cheaper and better scored, so it would win the
+        # objective; the reserve constraint is what sends the runner-up to the
+        # model nobody has measured yet, and the next run has evidence because
+        # of it.
         measured = goal(
             names=["proven", "unproven"],
             in_usd=[1.0, 4.0], out_usd=[1.0, 4.0],
-            intel=[58.0, 58.0], success=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
         )
         picked = optimize.choose_pool(
             {"premium": measured, "runner_up": measured},
@@ -168,11 +155,22 @@ class PoolTest(unittest.TestCase):
     def test_an_empty_reserve_changes_nothing(self):
         same = goal(
             names=["a", "b"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            intel=[58.0, 58.0], success=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
         )
         self.assertEqual(
             optimize.choose_pool({"runner_up": same}, reserve=("runner_up", set())),
             optimize.choose_pool({"runner_up": same}),
+        )
+
+    def test_reliability_is_a_bound_of_the_program(self):
+        # A candidate the log measured as failing is not offered to the solver
+        # at all; the bound is part of the program, not a filter applied after.
+        flagged = goal(
+            names=["failing", "solid"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]}, banned=[True, False],
+        )
+        self.assertEqual(
+            optimize.choose_pool({"primary": flagged}), {"primary": "solid"}
         )
 
     def test_an_empty_pool_returns_nothing(self):
@@ -180,17 +178,25 @@ class PoolTest(unittest.TestCase):
 
 
 class SplitCostTest(unittest.TestCase):
+    def tearDown(self):
+        assign.set_reasoning_multipliers({})
+
     def test_input_output_and_reasoning_are_priced_separately(self):
+        # The multiplier is what the spend log measured, never a written-down
+        # effort curve; with no measurement every rung is priced at 1.0.
+        assign.set_reasoning_multipliers(
+            {"low": 0.5, "high": 2.0, "xhigh": 3.0, "max": 4.0}
+        )
         rung = {"in": 1.0, "out": 40.0, "effort": "max", "index": 50.0}
         input_usd, output_usd, reason_usd = assign.split_cost(rung, "code")
         self.assertGreater(input_usd, 0)
         self.assertGreater(output_usd, 0)
         # ``max`` emits four times the completion of ``medium``, so three
         # quarters of the completion bill is thinking, on its own line.
-        self.assertAlmostEqual(reason_usd / output_usd, 3.0, places=6)
+        self.assertAlmostEqual(reason_usd / (reason_usd + output_usd), 0.75, places=6)
 
-    def test_a_medium_rung_has_no_reasoning_line(self):
-        rung = {"in": 1.0, "out": 40.0, "effort": "medium", "index": 50.0}
+    def test_an_unmeasured_rung_is_not_charged_a_guessed_premium(self):
+        rung = {"in": 1.0, "out": 40.0, "effort": "max", "index": 50.0}
         _, output_usd, reason_usd = assign.split_cost(rung, "code")
         self.assertEqual(reason_usd, 0.0)
         self.assertGreater(output_usd, 0)

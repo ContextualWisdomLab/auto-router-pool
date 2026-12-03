@@ -25,13 +25,6 @@ from urllib.parse import urlencode
 LOG_WORKERS = 6
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-DEFAULT_MULTIPLIERS = {
-    "low": 0.5,
-    "medium": 1.0,
-    "high": 2.0,
-    "xhigh": 3.0,
-    "max": 4.0,
-}
 MIN_SAMPLES = 30
 PAGE_SIZE = 500
 MAX_PAGES = 20
@@ -64,11 +57,16 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
     """``{"multipliers", "samples", "models"}`` from spend-log entries.
 
     Every model contributes at most one ratio per rung, so a chatty model cannot
-    outvote the rest of the roster. A rung with too few samples keeps the
-    documented default instead of a noisy number. The result is made
-    non-decreasing because a higher rung cannot be cheaper than a lower one in
-    the cost model; a dip is sampling noise, not a licence to prefer ``max``
-    over ``xhigh``.
+    outvote the rest of the roster. A rung the log did not measure is ``None``:
+    there is no written-down default curve, because a guessed 2x/3x/4x is a
+    quantity nobody measured and the pool must not spend against it.
+    ``assign.set_reasoning_multipliers`` prices a ``None`` rung at 1.0 and the
+    report says the effort cost was unmeasured.
+
+    The sequence is made non-decreasing because a higher rung cannot produce
+    fewer reasoning tokens than a lower one in expectation; a dip is sampling
+    noise, not a licence to prefer ``max`` over ``xhigh``. ``low`` is capped at
+    ``medium`` for the same reason.
     """
     samples: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for entry in entries or []:
@@ -94,38 +92,21 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
             if effort != "medium":
                 ratios[effort].append(median / base)
 
-    measured = {
-        effort: (round(statistics.median(values), 3) if (values := ratios.get(effort)) else None)
-        for effort in EFFORTS
-    }
     # A rung backed by a single model is that model's task mix, not the effort
-    # ladder; it inherits the rung below until more models agree.
+    # ladder, so it needs at least two agreeing models to be a measurement.
     backed = {effort: len(values) >= 2 for effort, values in ratios.items()}
-    chosen = dict(DEFAULT_MULTIPLIERS)
-    chosen["medium"] = 1.0
-    if backed.get("low"):
-        # Low effort cannot cost more than medium in expectation. Higher
-        # readings are task mix, and letting one through would raise every
-        # rung above it.
-        chosen["low"] = round(min(measured["low"], 1.0), 3)
-    # An unmeasured rung keeps its policy value, but must not leap over a
-    # higher rung that was actually measured.
-    for index, effort in enumerate(EFFORTS):
-        if backed.get(effort):
-            continue
-        later = [
-            measured[later_effort]
-            for later_effort in EFFORTS[index + 1:]
-            if backed.get(later_effort)
-        ]
-        if later:
-            chosen[effort] = min(chosen[effort], min(later))
-
+    chosen = {"medium": 1.0}
     running = 1.0
-    for effort in ("high", "xhigh", "max"):
-        if backed.get(effort):
-            chosen[effort] = measured[effort]
-        running = max(running, chosen[effort])
+    for effort in EFFORTS:
+        if effort == "medium":
+            continue
+        if not backed.get(effort):
+            chosen[effort] = None
+            continue
+        value = round(statistics.median(ratios[effort]), 3)
+        if effort == "low":
+            value = min(value, 1.0)
+        running = max(running, value)
         chosen[effort] = round(running, 3)
     medium_models = sum(
         1 for by_effort in samples.values()
@@ -138,6 +119,7 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
             **{effort: len(ratios.get(effort, [])) for effort in EFFORTS if effort != "medium"},
         },
         "models": len(samples),
+        "unmeasured": sorted(effort for effort, value in chosen.items() if value is None),
     }
 
 

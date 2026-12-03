@@ -593,18 +593,18 @@ lands on the next-cheapest model rather than a more expensive one.
 
 Price alone picks the cheapest model that reaches a role's floor, and a model
 that fails one call in five is not cheap: the retry, the fallback and the lost
-request are billed in latency and in duplicate input tokens. So the solve holds
-a reliability floor taken from this gateway's own call log (`/spend/logs/v2`,
-last day): a group whose measured success rate is below 90% with at least five
-logged calls is removed from every role, and the report lists it under
-`reliability.excluded`.
+request are billed in latency and in duplicate input tokens. So the reliability
+reading is a constraint of the role program, taken from this gateway's own call
+log (`/spend/logs/v2`, last day): a group measured below 90% success over at
+least five calls is written into the program as an upper bound of zero, so the
+solver cannot choose it, and the report lists it under `reliability.excluded`.
 
-Two guards keep the floor from being too eager. A group with fewer than five
-calls keeps competing -- no evidence is not a failure -- and if the floor would
-empty the roster the unfiltered list is used instead, so one bad day cannot
-leave a router with nothing to route to. Among admissible models the solver
-still minimises cost, but a proven-stabler option within 5% of the cheapest one
-wins, because that slack is smaller than the cost of one retried call.
+The rate also divides the objective. A candidate that answers nine calls in ten
+pays its run price ten times for every nine answered requests, so reliability
+enters the price instead of being applied as a later selection stage. Two guards
+keep the reading from being too eager: a group with fewer than five calls keeps
+competing, and the role floors are derived from the models the program may
+actually choose, so one failing model cannot leave a role with nothing.
 
 ## Unknown limits are measured, not left blank
 
@@ -622,33 +622,37 @@ that already states its limits keeps them — the registry's number is the ceili
 the router needs, the measurement is a proven floor. Applied runs write the result
 per deployment and report it under `limits`; a preview lists `would_write`.
 
-## The goals, as a lexicographic program
+## One program, one objective: money
 
-A role is not chosen by one number. The pool's goals do not share a unit, so
-averaging them (or building a Pareto front the router cannot act on) only moves
-the guess into the weights. `optimize.py` orders them and solves one
-mixed-integer program per goal with scipy:
+A role is not chosen by a sequence of rankings. There is exactly one quantity
+the pool minimises, and it has one unit:
 
-1. minimise input USD,
-2. minimise reasoning USD,
-3. minimise visible output USD,
-4. maximise the measured quality column,
-5. maximise the measured success rate,
-6. maximise the proven TPM, then RPM, then the largest measured input and output
-   turns.
+```
+minimise   sum over roles of calls[role] * (input + reasoning + output USD) / success
+s.t.       one candidate per role
+           a model holds only one role
+           every role's quality vector          one row per construct
+           every role's proven capacity          TPM, RPM
+           candidates the log measured failing   bound 0
+           no candidate measurably better than its incumbent
+```
 
-Task quality is not that column and is never averaged: each AA eval is its own
-dimension, equated to its own percentile scale, and a tier is a system of
-inequalities over the dimensions it names (see ADR 0001, "Quality is a vector of
-MECE task dimensions").
+The three bills are summed because they are the same unit, and they are still
+reported separately. Quality never enters the objective, so it can never be
+spent: each AA eval is its own dimension, equated to its own percentile scale,
+and a role's floor is the k-th model's peak vector minus one measured resolution
+step -- never a tolerance written into the code. Models are ordered by their
+weakest construct (a maximin order, not a mean), and the budget role is the
+pool's measured floor (the weakest model's peak), which is also the measurement
+slot: the one role an unproven candidate can be given traffic in without asking
+the program for quality no measurement supports.
 
-Each stage keeps the previous optimum as a constraint, so a later goal only
-breaks ties the earlier ones left open, and the role's quality floor stays a
-constraint — no price buys a model that misses it. Every goal is divided by its
-own maximum before it reaches the solver; a per-goal positive scale cannot change
-which solution is optimal and keeps a TPM in the millions from drowning a dollar
-price. The budget role keeps its own rule (best intelligence per run cost) and
-never reuses a model another role already holds.
+If the program is infeasible, constraints are given up in a fixed, reported
+order -- per-model dominance first (a preference between interchangeable rungs),
+then the capacity floors, then distinctness from the weakest role outwards -- and
+`role_gaps` names what was dropped. The effort multipliers used to price a rung
+come from the spend log; a rung the log has not measured is priced at its
+declared price and listed under `unmeasured`, never charged a guessed 4x.
 
 ## Role stability
 
