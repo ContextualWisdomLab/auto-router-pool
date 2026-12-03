@@ -102,21 +102,32 @@ primary role flipped between two models every few refreshes while the scores
 moved less than the roster resolution, which is what `assign.roles(previous=)`
 now prevents.
 
-## A measurement replaces a stated limit
+## A measurement fills a blank ceiling and raises a stale one -- never cuts it
 
-TPM and RPM are measured per deployment from the spend log, and the measurement
-replaces a value the key policy states rather than only filling the blank rows:
-the pool routes on what an endpoint proved, and a policy number the log
-contradicts is a stale ceiling. The value that was replaced is reported, so the
-overwrite is auditable and reversible.
+TPM and RPM are measured per deployment from the spend log. A measurement is a
+**lower bound** of capacity: it proves the endpoint served at least that much.
+So it may fill a field the registry leaves empty, and it may raise a stated value
+the log has already beaten, but it may never lower one. An endpoint that simply
+ran a quiet hour would otherwise be capped at its own quiet hour, and `tpm=12`
+on a model that can serve millions is a self-inflicted 429. The value it replaced
+is reported, so a raise is auditable and reversible.
 
+- Scope is the registry, not the scored shortlist: coupling the limit measurement
+  to the candidates that happen to have an AA score left every `:free` and
+  unbanked model unqueried, and an empty row read as "no ceiling". The scope is
+  every upstream model in `/model/info`, excluding routers, and the coverage is
+  reported (`models_measured` / `models_total`).
+- A rate is written only when the sample can carry it: at least `MIN_TURNS`
+  turns, otherwise the reading is evidence of use, not of capacity.
+- A group's figure is the sum over its deployments, so a deployment without its
+  own reading gets the group total spread evenly across the group (`group_share`,
+  rounded up). The shares still add up to what was measured, and neither sibling
+  is left saying "unlimited".
 - Capacity is a count, so the estimate solves an integer program over every
   window of the log at 60, 120 and 300 seconds; it is never an average, and never
   the busiest fixed bucket.
-- The result is a lower bound on supply and a function of demand. A model that is
-  never selected therefore measures low and stays unselected, which is why one
-  role is reserved for candidates with no evidence until they have some.
-- Scope is the deployment id: one endpoint's burst is not credited to its sibling.
+- A model that is never selected measures low and stays unselected, which is why
+  one role is reserved for candidates with no evidence until they have some.
 
 ## Reliability settings come from the spend log
 

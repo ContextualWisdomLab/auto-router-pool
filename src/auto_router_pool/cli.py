@@ -27,8 +27,9 @@ from .assign import (
     resolution, roles, schedule, set_reasoning_multipliers,
 )
 from . import tuning
-from .calibrate import calibrate as calibrate_effort
+from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import apply_limits
+from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
     auto_fallback_edges,
@@ -1074,8 +1075,19 @@ def run(args) -> int:
     # Kept aside for the write below, not repeated in the report twice. The
     # per-deployment reading is the one a deployment row may be given: a group
     # total is the sum over its members.
-    measured_limits = effort_calibration.pop("limits", {}) or {}
-    deployment_limits = effort_calibration.pop("deployment_limits", {}) or {}
+    # A limit belongs to a deployment, not to the scored shortlist: measuring it
+    # through ``candidates`` left every ``:free`` and unbanked model with empty
+    # rows, which the pool then read as "no ceiling". The registry itself is the
+    # scope, so an endpoint is estimated even when it never earned a score.
+    limit_upstream = sorted({
+        str(model)
+        for row in rows
+        if (model := (row.get("litellm_params") or {}).get("model"))
+        and not limits_is_router(row)
+    })
+    limit_measurement = measure_limits(litellm, limit_upstream)
+    measured_limits = limit_measurement["limits"]
+    deployment_limits = limit_measurement["deployment_limits"]
     # Preview and unchanged runs report the plan too: a promised
     # ``limits.would_write`` that only appears in applied runs is not visible to
     # the operator who is deciding whether to apply.

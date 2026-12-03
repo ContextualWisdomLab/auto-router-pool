@@ -12,9 +12,9 @@ at least N. Taking the busiest such minute gives a rate the deployment has
 *already* achieved, which is the only number that cannot be wrong about the
 provider's ceiling.
 """
-
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 WINDOW_SECONDS = 60
@@ -22,6 +22,9 @@ WINDOW_SECONDS = 60
 # is the smallest sample that says the rate is repeatable.
 MIN_MINUTES = 3
 SUCCESS = ("success", "successful")
+# A rate is only written when the sample can carry it: below this many turns the
+# reading is evidence of use, not of capacity.
+MIN_TURNS = 20
 
 
 def _epoch(entry: dict) -> float | None:
@@ -288,7 +291,7 @@ def observed_deployment_limits(entries, window_seconds: int = WINDOW_SECONDS,
                      window_seconds, min_minutes)
 
 
-def _is_router(row: dict) -> bool:
+def is_router(row: dict) -> bool:
     """Whether this row is a complexity router rather than a deployment.
 
     A router group logs every request it dispatches, so its "rate" is the sum of
@@ -319,7 +322,7 @@ def unknown(rows, include_stated: bool = False) -> dict[str, list[dict]]:
         info = row.get("model_info") or {}
         if not include_stated and info.get("tpm") is not None and info.get("rpm") is not None:
             continue
-        if _is_router(row):
+        if is_router(row):
             continue
         name = row.get("model_name")
         if name and info.get("id"):
@@ -348,7 +351,7 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
     # would look like a lone deployment and be given the group's total.
     group_sizes: dict[str, int] = {}
     for row in rows or ():
-        if _is_router(row):
+        if is_router(row):
             continue
         name = row.get("model_name")
         if name:
@@ -356,6 +359,19 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
     planned = []
     for name, members in sorted(unknown(rows, include_stated=measured_wins).items()):
         group = limits.get(name) or {}
+        size = group_sizes.get(name) or 1
+        # A group's figure is the sum over its deployments, so each deployment's
+        # share is that total spread evenly. Without this, a deployment that ran
+        # less than the sample floor stayed unset forever while its siblings were
+        # rated, and "unmeasured" read as "unlimited".
+        share = {
+            field: math.ceil(group[field] / size)
+            for field in ("rpm", "tpm")
+            if isinstance(group.get(field), (int, float)) and group.get(field)
+        }
+        # Evidence is a property of the group, not a quantity to divide: the
+        # share is supported by every turn the group served.
+        share["turns"] = group.get("turns")
         items = []
         for row in members:
             info = row.get("model_info") or {}
@@ -363,25 +379,41 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
             if not identifier:
                 continue
             own = measured_here.get(identifier)
-            # A multi-deployment group's total is nobody's rate.
-            source = own if own is not None else (group if group_sizes.get(name) == 1 else {})
+            if own is not None:
+                source, basis = own, "measured"
+            elif size == 1:
+                # One deployment *is* the group, so the total is its own rate.
+                source, basis = group, "measured"
+            else:
+                source, basis = share, "group_share"
             fields, previous = {}, {}
+            turns = source.get("turns")
+            # A rate read from one or two requests says the endpoint was called,
+            # not how fast it can go; writing that as a ceiling would throttle a
+            # model the provider never limited.
+            if not isinstance(turns, (int, float)) or turns < MIN_TURNS:
+                continue
             for field in ("rpm", "tpm"):
                 measured = source.get(field)
                 stated = info.get(field)
                 if not measured:
                     continue
-                # ``measured_wins`` replaces a policy value with the measurement;
-                # the value it replaced is reported so the change is auditable.
-                if stated is not None and not measured_wins:
+                # The measurement is a *lower* bound of capacity: the log proves
+                # the endpoint served at least this much, so it may raise a claim
+                # that turned out to be stale, and it fills a field the registry
+                # leaves empty. It may never cut a stated ceiling -- an endpoint
+                # that simply ran light would be throttled to its own quiet hour.
+                target = measured if stated is None else max(measured, stated)
+                if not measured_wins and stated is not None:
                     continue
-                if stated is not None and measured == stated:
+                if target == stated or target == (info.get(field) or None):
                     continue
-                fields[field] = measured
-                if stated is not None:
+                fields[field] = target
+                if stated is not None and target != stated:
                     previous[field] = stated
             if fields:
-                items.append({"id": identifier, "fields": fields, "previous": previous})
+                items.append({"id": identifier, "fields": fields,
+                              "previous": previous, "basis": basis})
         if items:
             planned.append({"model": name, "deployments": items})
     if not apply or not planned:

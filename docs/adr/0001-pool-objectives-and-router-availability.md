@@ -266,6 +266,20 @@ behind every price and every measured score -- and a model that is never selecte
 keeps measuring low. The pool reports the figures it used for exactly that
 reason.
 
+Being a lower bound decides how the number may be written. `model_info.tpm` and
+`model_info.rpm` are ceilings the router enforces, so a measurement may fill a
+blank field and may raise a stated value the log has already beaten -- a claim
+below served traffic is the stale number -- but it may never lower one. A quiet
+hour is not a capacity limit, and writing it as one throttles the endpoint the
+pool just measured. Two guards follow: a rate is written only when the sample
+carries at least `MIN_TURNS` turns, and a deployment without its own reading is
+given the group total spread evenly across the group (`group_share`, rounded up)
+instead of nothing, so the shares still add up to what was measured and no
+sibling is left reading as unlimited. The scope is the registry, not the scored
+shortlist: measuring only the candidates that carry an AA score left every
+`:free` and unbanked model unqueried, and an empty row was indistinguishable from
+"no ceiling".
+
 ## Fallbacks stay inside a model family
 
 A fallback edge is only a retry if the target can answer the request the source

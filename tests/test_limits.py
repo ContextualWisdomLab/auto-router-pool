@@ -146,7 +146,7 @@ class ApplyTest(unittest.TestCase):
     def test_a_preview_writes_nothing(self):
         client = self.Client()
         report = limits.apply_limits(
-            client, [row("a")], {"a": {"rpm": 5, "tpm": 500}}, apply=False
+            client, [row("a")], {"a": {"rpm": 5, "tpm": 500, "turns": 100}}, apply=False
         )
         self.assertEqual(client.patches, [])
         self.assertEqual(
@@ -154,24 +154,54 @@ class ApplyTest(unittest.TestCase):
             {"rpm": 5, "tpm": 500},
         )
 
-    def test_only_the_unstated_fields_are_patched(self):
-        # The operator already claimed tpm=10; the measurement is a floor and
-        # must not overwrite a stated ceiling.
+    def test_a_measurement_fills_only_the_unstated_field(self):
+        # The operator already claimed tpm=10 and the log never beat it, so that
+        # ceiling stands; the unstated rpm is the one that gets a value.
         client = self.Client()
         limits.apply_limits(
             client, [row("a", "id-1", tpm=10)],
-            {"a": {"rpm": 5, "tpm": 500}}, apply=True,
+            {"a": {"rpm": 5, "tpm": 4, "turns": 100}}, apply=True,
         )
         self.assertEqual(client.patches[0][1]["model_info"], {"id": "id-1", "rpm": 5})
 
-    def test_a_group_total_is_not_written_onto_each_deployment(self):
+    def test_a_measured_rate_above_the_stated_one_raises_it(self):
+        # Served traffic is proof the allowance is larger than the claim, so the
+        # claim is the stale number, not the measurement.
         client = self.Client()
         report = limits.apply_limits(
-            client, [row("a", "id-1"), row("a", "id-2")],
-            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
+            client, [row("a", "id-1", tpm=10)],
+            {"a": {"rpm": 5, "tpm": 500, "turns": 100}}, apply=True,
+            measured_wins=True,
+        )
+        self.assertEqual(client.patches[0][1]["model_info"],
+                         {"id": "id-1", "rpm": 5, "tpm": 500})
+        self.assertEqual(report["would_write"][0]["deployments"][0]["previous"],
+                         {"tpm": 10})
+
+    def test_a_thin_sample_is_not_written(self):
+        # Three turns say the endpoint was called, not how fast it can go.
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a")],
+            {"a": {"rpm": 1, "tpm": 12, "turns": 3}}, apply=True,
         )
         self.assertEqual(client.patches, [])
         self.assertEqual(report["would_write"], [])
+
+    def test_a_group_total_is_split_across_its_deployments(self):
+        # The group figure is the sum over members, so a member's share is the
+        # total spread evenly: the pair still adds up to what was measured, and
+        # neither endpoint is left saying "no ceiling".
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a", "id-1"), row("a", "id-2")],
+            {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
+        )
+        written = {item["id"]: item["fields"] for item in report["written"]}
+        self.assertEqual(written, {"id-1": {"rpm": 50, "tpm": 4500},
+                                   "id-2": {"rpm": 50, "tpm": 4500}})
+        self.assertEqual(report["would_write"][0]["deployments"][0]["basis"],
+                         "group_share")
 
     def test_a_partly_rated_group_is_not_treated_as_a_lone_deployment(self):
         # ``unknown`` lists only the unrated member, so the group would look
@@ -179,27 +209,28 @@ class ApplyTest(unittest.TestCase):
         client = self.Client()
         report = limits.apply_limits(
             client, [row("a", "id-1", rpm=1, tpm=10), row("a", "id-2")],
-            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
+            {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
         )
-        self.assertEqual(client.patches, [])
-        self.assertEqual(report["would_write"], [])
+        written = {item["id"]: item["fields"] for item in report["written"]}
+        self.assertEqual(written, {"id-2": {"rpm": 50, "tpm": 4500}})
 
     def test_a_per_deployment_measurement_wins_over_the_group_total(self):
         client = self.Client()
         report = limits.apply_limits(
             client, [row("a", "id-1"), row("a", "id-2")],
-            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
-            deployments={"id-2": {"rpm": 50, "tpm": 4000}},
+            {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
+            deployments={"id-2": {"rpm": 50, "tpm": 4000, "turns": 80}},
         )
-        self.assertEqual(len(report["written"]), 1)
-        self.assertEqual(client.patches[0][0], "/model/id-2/update")
-        self.assertEqual(client.patches[0][1]["model_info"]["rpm"], 50)
+        written = {item["id"]: item["fields"] for item in report["written"]}
+        # id-2 has its own reading, so it is not given the group share.
+        self.assertEqual(written["id-2"], {"rpm": 50, "tpm": 4000})
+        self.assertEqual(written["id-1"], {"rpm": 50, "tpm": 4500})
 
     def test_an_applied_run_writes_every_unknown_deployment_of_a_single_group(self):
         client = self.Client()
         report = limits.apply_limits(
             client, [row("a", "id-1")],
-            {"a": {"rpm": 5, "tpm": 500}}, apply=True,
+            {"a": {"rpm": 5, "tpm": 500, "turns": 100}}, apply=True,
         )
         self.assertEqual(len(report["written"]), 1)
         self.assertEqual(client.patches[0][1]["model_info"]["tpm"], 500)

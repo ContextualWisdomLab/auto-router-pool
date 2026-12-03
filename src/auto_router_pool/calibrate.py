@@ -209,7 +209,8 @@ def _pages(client, days: int, page_size: int, max_pages: int, model: str | None 
 
 
 def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
-               max_pages: int = MAX_PAGES, models=None, spread: bool = False):
+               max_pages: int = MAX_PAGES, models=None, spread: bool = False,
+               workers: int = LOG_WORKERS):
     """``(entries, error)`` from ``/spend/logs/v2`` over the last ``days``.
 
     The route caps a single query at 10,000 rows, which on a busy gateway covers
@@ -222,7 +223,7 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
         return _pages(client, days, page_size, max_pages, spread=spread)
     entries = []
     seen = set()
-    with ThreadPoolExecutor(max_workers=min(LOG_WORKERS, len(models))) as pool:
+    with ThreadPoolExecutor(max_workers=min(workers, len(models))) as pool:
         per_model = list(pool.map(
             lambda model: _pages(client, days, page_size, max_pages,
                                 model=model, spread=spread),
@@ -241,6 +242,37 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
         if error:
             return entries, error
     return entries, None
+
+
+def measure_limits(client, models, days: int = 1, max_pages: int = 2,
+                   workers: int = LOG_WORKERS) -> dict:
+    """``{"limits", "deployment_limits", ...}`` measured over the whole registry.
+
+    A limit is a property of a deployment, not of the candidate shortlist, so the
+    scope here is every upstream model the registry carries rather than the ones
+    that happen to have a score. Coupling the two hid every ``:free`` and
+    unbanked model: it was never queried, so its rows stayed empty and the pool
+    read "unmeasured" as "unlimited".
+    """
+    from .limits import observed_deployment_limits, observed_limits
+
+    roster = sorted({str(model) for model in models or () if model})
+    entries, error = fetch_logs(
+        client, days=days, max_pages=max_pages, models=roster,
+        workers=workers,
+    )
+    recent_entries = recent(entries)
+    result = {
+        "limits": observed_limits(recent_entries),
+        "deployment_limits": observed_deployment_limits(recent_entries),
+        "entries": len(entries),
+        "recent_entries": len(recent_entries),
+        "models_total": len(roster),
+        "models_measured": len({row.get("model_group") for row in recent_entries}),
+    }
+    if error:
+        result["error"] = error
+    return result
 
 
 def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
