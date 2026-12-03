@@ -1035,7 +1035,7 @@ def run(args) -> int:
             structural.append(name)
             status[name] = error
         elif not variants:
-            status[name] = "no_aa_entry"
+            status[name] = error or "no_aa_entry"
         else:
             candidates[name] = variants
 
@@ -1405,6 +1405,10 @@ def run(args) -> int:
             ],
         },
         "effort_calibration": effort_calibration,
+        # A model measured under a different AA slug is named here, so "the
+        # registry name and the benchmark page differ" is visible instead of
+        # looking like a model AA never scored.
+        "aa_slugs": aa.resolved_slugs(),
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,

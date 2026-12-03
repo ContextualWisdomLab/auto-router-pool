@@ -45,6 +45,15 @@ class LayoutError(ValueError):
 
 def parse_variants(html: str, slug: str) -> dict[str, dict]:
     """Extract ``{effort: {index, in, out, tasks}}`` for one model slug."""
+    return parse_page(html, slug)[0]
+
+
+def parse_page(html: str, slug: str) -> tuple[dict[str, dict], int]:
+    """``(variants, listed)`` -- ``listed`` counts entries for this model.
+
+    ``listed`` is non-zero when the page carries the model but no scored rung
+    yet, which is a published-but-unscored model rather than a missing one.
+    """
     text = html.replace("\\", "")
     for marker in MARKERS:
         pos = text.find(marker)
@@ -57,16 +66,26 @@ def parse_variants(html: str, slug: str) -> dict[str, dict]:
     models, _ = json.JSONDecoder().raw_decode(text[start:])
 
     variants: dict[str, dict] = {}
+    listed = 0
     for model in models:
         name = model.get("slug") or ""
-        if not (name == slug or name.startswith(slug + "-")):
+        # AA publishes one entry per comparison name, and the creator is part of
+        # that name when it disambiguates (``nvidia-nemotron-3-ultra-...`` for a
+        # page we asked for as ``nemotron-3-ultra-...``). Both shapes are the
+        # same model page, so both are read.
+        if name == slug:
+            suffix = ""
+        elif name.startswith(slug + "-"):
+            suffix = name[len(slug) + 1 :]
+        elif name.endswith("-" + slug):
+            suffix = ""
+        else:
             continue
         index = model.get("intelligenceIndex")
         if index is None:
+            listed += 1
             continue
-        effort = (model.get("effort") or {}).get("slug") or (
-            "max" if name == slug else name[len(slug) + 1 :]
-        )
+        effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
         tasks = {
             field: model[field]
             for field in TASK_FIELDS
@@ -80,7 +99,7 @@ def parse_variants(html: str, slug: str) -> dict[str, dict]:
         }
         if tasks:
             variants[effort]["tasks"] = tasks
-    return variants
+    return variants, listed
 
 
 # The Decision Index uses its own model pages and slugs, and a gateway name is not
@@ -214,20 +233,100 @@ def get_variants(
         return entry["variants"], None
 
     try:
-        variants = parse_variants(fetch(base + slug), slug)
+        variants, listed = parse_page(fetch(base + slug), slug)
     except LayoutError:
         return (entry["variants"] if entry else {}), "missing_array"
     except urllib.error.HTTPError as error:
         # A 404 is the page saying "no such model", which is a skip, not a
         # layout break; 5xx and 429 stay structural so they are retried.
         if error.code == 404:
+            # A provider identifier is not a slug: the gateway registers
+            # ``nemotron-3.5-super-vl-120b-a12b`` while AA publishes one page per
+            # comparison entry (``nemotron-3-5-super-vl``). One lookup against
+            # AA's own URL space decides whether this is "unmeasured" or "we
+            # guessed the URL wrong", and two matching pages stay ambiguous
+            # rather than one of them being picked.
+            published, note = resolve_slug(slug, model_index())
+            if published and published != slug:
+                _resolved[slug] = published
+                return get_variants(
+                    published, cache, base=base, ttl=ttl, force=True, fetch=fetch
+                )
+            if note == "ambiguous":
+                return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
         return (entry["variants"] if entry else {}), "fetch_error"
     except Exception:
         return (entry["variants"] if entry else {}), "fetch_error"
 
     if not variants:
-        # Parsed fine, but this model is not in the comparison set.
-        return {}, "no_aa_entry"
+        # Two different facts share the empty result: AA lists the model but has
+        # not scored it, or the page carries no entry for this name at all. Only
+        # the first is a published-but-unscored model.
+        return {}, ("aa_unscored" if listed else "no_aa_entry")
     cache[slug] = {"fetched": time.time(), "variants": variants}
     return variants, None
+
+# AA's own URL space, used only to *resolve* a name to a page. The gateway
+# registers a provider's identifier (``nemotron-3.5-super-vl-120b-a12b``) while
+# AA publishes a page per comparison entry (``nemotron-3-5-super-vl``); requiring
+# the two to be equal made a registered model look unmeasured.
+INDEX_TTL = 24 * 3600
+_index_cache: dict[str, object] = {"fetched": 0.0, "slugs": set()}
+# ``registered -> published`` for the slugs this process had to look up, so the
+# tick can report "the page is under another name" instead of leaving the reader
+# to conclude AA never scored the model.
+_resolved: dict[str, str] = {}
+
+
+def resolved_slugs() -> dict[str, str]:
+    """Registered names that AA publishes under a different slug."""
+    return dict(_resolved)
+
+
+def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
+                base: str = "https://artificialanalysis.ai") -> set[str]:
+    """Every ``/models/<slug>`` AA publishes, cached for ``ttl``.
+
+    The sitemap is the one listing that is complete: the models page ships a
+    partial, paginated payload. An unreadable sitemap yields the previous index
+    rather than an empty one, because "no slugs" would turn every model into
+    ``no_aa_entry``.
+    """
+    if time.time() - float(_index_cache["fetched"] or 0) < ttl and _index_cache["slugs"]:
+        return _index_cache["slugs"]
+    try:
+        xml = fetch(base + "/sitemap.xml")
+    except Exception:
+        return _index_cache["slugs"] or set()
+    slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
+    slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
+    if slugs:
+        _index_cache.update(fetched=time.time(), slugs=slugs)
+    return slugs
+
+
+def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:
+    """``(slug, note)`` for a registered name against AA's published pages.
+
+    ``note`` is ``None`` for an exact hit, ``"resolved"`` when one published
+    slug is an extension of the other, and ``"ambiguous"`` when several are --
+    a quantised pair (``-4gb`` / ``-q4km``) is not the same model, so the caller
+    reports the ambiguity instead of picking one.
+    """
+    if name in index:
+        return name, None
+    # Two shapes are the same page: AA may append qualifiers (a size, a
+    # quantisation) to the name the gateway registered, or prefix the creator
+    # (``nvidia-``) because the bare name is what the registry carries.
+    candidates = {
+        slug for slug in index
+        if slug.startswith(name + "-")
+        or name.startswith(slug + "-")
+        or slug.endswith("-" + name)
+    }
+    if len(candidates) == 1:
+        return candidates.pop(), "resolved"
+    if len(candidates) > 1:
+        return None, "ambiguous"
+    return None, None
