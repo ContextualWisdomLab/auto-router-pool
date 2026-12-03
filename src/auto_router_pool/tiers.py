@@ -37,7 +37,16 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from .assign import DEFAULT_PROFILE, EFFORT_ORDER, cost, grow, members, place
+from .assign import (
+    DEFAULT_PROFILE,
+    EFFORT_ORDER,
+    dimensional_resolution,
+    grow,
+    measured_dimensions,
+    members,
+    place,
+    resolution as assign_resolution,
+)
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
@@ -180,6 +189,20 @@ ADVISOR_PROFILE = {
 }
 
 
+def dimension_map(router: str) -> dict:
+    """``{construct: AA eval}`` for the constructs one router's tiers use.
+
+    Only the evals that router actually constrains are linked, so a router
+    never carries a dimension no tier asks for.
+    """
+    names = {
+        name
+        for dims in TIER_DIMENSIONS.get(router, {}).values()
+        for name in dims
+    }
+    return {name: TASK_DIMENSIONS[name] for name in sorted(names)}
+
+
 def top_effort(variants: dict) -> str:
     """Effort where this model measured its highest index.
 
@@ -209,26 +232,54 @@ def _compact(tier_map: dict) -> dict:
     return cleaned
 
 
-def _top(entries, ladder_models, models_by_role, top, ladders, band, profile,
-         free_models=()):
-    """Top tier: equal-score placement when the ladders are known."""
-    fallback = [(models_by_role[role], top.get(models_by_role[role], "xhigh")) for role in entries]
+def _top(roles, models_by_role, ladders, band, profile, free_models=(),
+         gaps=None, router=None, tier=None):
+    """Top tier: equal-score placement, or no tier at all.
+
+    The entries are fallbacks for the same request, so a model that cannot sit
+    in the same measured band is *not* a fallback for it and is not listed. The
+    old template list -- every role at its peak effort -- claimed three
+    interchangeable models whose measured scores were points apart, which is
+    exactly the fabricated equivalence this pool must not publish. When the
+    program places nothing, the tier is withheld and the reason is reported; it
+    is never papered over with a template.
+    """
+    models = [models_by_role[role] for role in roles]
     if not ladders:
-        return fallback
-    placed = place(
-        [name for name, _ in fallback], ladders, band, profile, free_models
-    )
-    if len(placed["entries"]) != len(fallback):
-        return fallback
-    return [(model, effort) for model, effort, _ in placed["entries"]]
+        return []
+    asked = TIER_DIMENSIONS.get(router, {}).get(tier)
+    # The vector is used when the ladder carries it. An aggregate ladder has no
+    # task dimension to constrain, so the published index is the single
+    # dimension in play; that is a different measurement, not a template.
+    if asked and not (set(asked) & measured_dimensions(ladders)):
+        asked = None
+    placed = place(models, ladders, band, profile, free_models, dimensions=asked)
+    kept = [(model, effort) for model, effort, _ in placed["entries"]]
+    if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
+        gaps.append({
+            "router": router,
+            "tier": tier,
+            "role": "+".join(roles),
+            "floor": placed["target"],
+            "band": placed["band"],
+            "candidates": len(models),
+            "kept": [model for model, _ in kept],
+            "skipped": list(placed["skipped"]),
+            "unrated": list(placed["unrated"]),
+            "reason": (
+                "no measured band holds every fallback" if kept
+                else "no measured band holds any fallback"
+            ),
+        })
+    return kept
 
 
-def _frontier(premium, primary, runner_up, top, ladders, band, free_models=()):
+def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
+              gaps=None, router=None):
     return _top(
         ("premium", "primary", "runner_up"),
-        None,
         {"premium": premium, "primary": primary, "runner_up": runner_up},
-        top, ladders, band, "deep", free_models,
+        ladders, band, "deep", free_models, gaps, router, FRONTIER,
     )
 
 
@@ -254,60 +305,149 @@ TIER_FLOORS = {
 }
 
 
-# AA task evals that define each router's quality scale. They are only used
-# when every candidate reports at least one of them: a partial scale would drop
-# unscored models from every tier, so the caller falls back to the aggregate
-# index instead.
-TIER_TASKS = {
-    "auto": (
-        "scicode", "frontierCode", "frontierCode20", "terminalBench40",
-        "terminalBench41", "gdpval", "lcr", "healthbench",
-    ),
-    "auto-classify": ("scicode", "frontierCode", "gdpval", "hle", "hleDiamond"),
-    "auto-strix": (
-        "scicode", "frontierCode", "terminalBench40", "terminalBench41",
-        "terminalBenchScience",
-    ),
-    "auto-advisor": ("gdpval", "hle", "scicode", "lcr"),
+# Constructs, each measured by exactly one AA eval. The set is MECE by
+# construction: no two fields measure the same construct, so nothing is counted
+# twice and no composite is formed. Version pairs are collapsed to the current
+# form (``frontierCode20`` supersedes ``frontierCode``, ``terminalBench41``
+# supersedes 40/21/hard) and subset pairs to the distinct construct they add
+# (``hleDiamond`` is hard reasoning; ``hle`` is not also counted).
+#
+# The eval only supplies the *measurement*: the raw score is linked to its
+# dimension's percentile scale against a fixed reference form by
+# ``psychometrics.link`` before any program sees it, and it never leaves its
+# dimension.
+TASK_DIMENSIONS = {
+    "code": "frontierCode20",
+    "agentic": "terminalBench41",
+    "science": "terminalBenchScience",
+    "reasoning": "hleDiamond",
+    "knowledge": "gdpval",
+    "broad": "omniscience",
+    "instruction": "ifbench",
+    "multimodal": "mmmuPro",
+    "operations": "itBenchSre",
+}
+
+# Which constructs a tier is defined on. A tier's floor is the anchor rung's
+# vector over exactly these dimensions, so a model must meet every one of them:
+# strength on coding cannot pay for weakness in reasoning, and no tier's score
+# is a sum or a mean. Tiers whose work has one construct say so with one entry.
+# Media tiers are modality-bound and carry no quality vector.
+TIER_DIMENSIONS = {
+    "auto": {
+        T_SIMPLE: ("instruction",),
+        T_CHAT: ("broad",),
+        T_CODE: ("code", "agentic"),
+        T_OPS: ("code", "agentic", "knowledge"),
+        FRONTIER: ("reasoning", "science", "agentic"),
+        T_VISION: ("multimodal",),
+    },
+    "auto-classify": {
+        "SIMPLE": ("instruction",),
+        "MEDIUM": ("broad",),
+        "COMPLEX": ("code", "agentic"),
+        "REASONING": ("reasoning", "science"),
+    },
+    "auto-strix": {
+        "SIMPLE": ("code",),
+        "MEDIUM": ("agentic",),
+        "COMPLEX": ("code", "agentic"),
+        "REASONING": ("reasoning", "science"),
+    },
+    "auto-advisor": {
+        "SIMPLE": ("broad",),
+        "MEDIUM": ("code",),
+        "COMPLEX": ("knowledge", "reasoning"),
+        "REASONING": ("reasoning", "operations"),
+    },
 }
 
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   profiles: dict, allow, micro=(), free_models=(), caps=None,
                   gaps=None) -> dict:
-    """Replace a template's model list with the roster's qualifying models.
+    """Replace a template's model list with the roster's measured members.
 
-    A tier whose measured members all fall below the floor (or outside the
-    anchor's price caps) keeps its template so routing still has an answer, and
-    the gap is appended to ``gaps``: silently reusing the template is how a tier
-    keeps naming models the roster has long stopped qualifying.
+    There is no template to fall back to. A tier the measurements cannot fill
+    is withheld, and the reason is appended to ``gaps``: publishing the template
+    would name models no measured inequality admitted, which is exactly the
+    fake membership this pool must not route on. The taxonomy is the union of
+    the tiers the roster supports, not a constant list.
     """
     plan = TIER_FLOORS.get(name, {})
     out = {}
     for tier, entries in tier_map.items():
         role = plan.get(tier)
-        if tier in MEDIA_TIERS or tier == FRONTIER or role not in (floors or {}):
+        if tier in MEDIA_TIERS or role is None:
+            # Media tiers are chosen by modality and the top tier is a
+            # placement, not a floor. Neither has a template to reuse.
             out[tier] = entries
             continue
+        if role not in (floors or {}):
+            # A floored tier with no anchor measurement has no floor. Publishing
+            # the template would name models nothing measured admitted.
+            if gaps is not None:
+                gaps.append({
+                    "router": name,
+                    "tier": tier,
+                    "role": role,
+                    "floor": None,
+                    "candidates": len(ladders),
+                    "kept": [],
+                    "reason": "the anchor role has no measured ladder",
+                })
+            continue
+        floor = floors[role]
+        dimensions = TIER_DIMENSIONS.get(name, {}).get(tier)
+        if isinstance(floor, dict) and dimensions:
+            # A dimension the anchor did not report cannot set a floor. Dropping
+            # it from the vector is not imputation: the constraint simply does
+            # not exist, and the tier is reported with what the anchor did
+            # measure. With nothing left there is no measured floor at all.
+            floor = {dim: value for dim, value in floor.items() if dim in dimensions}
+        if not floor:
+            if gaps is not None:
+                gaps.append({
+                    "router": name,
+                    "tier": tier,
+                    "role": role,
+                    "floor": None,
+                    "candidates": len(ladders),
+                    "kept": [],
+                    "reason": "the anchor reports no dimension of this tier",
+                })
+            continue
+        # A model whose rung is one adjacent measurement step below the floor is
+        # not measurably below it, and one step is the roster's own resolution
+        # per dimension -- not a written-down band. A roster with no adjacent
+        # rungs has no resolution and no slack, so the inequality stays exact.
+        if isinstance(floor, dict):
+            slack = dimensional_resolution(ladders, floor)
+        else:
+            slack = assign_resolution(ladders)
         picked = members(
-            ladders, floors[role], profiles.get(tier, DEFAULT_PROFILE),
+            ladders, floor, profiles.get(tier, DEFAULT_PROFILE),
             allow=lambda model, tier=tier: allow(tier, model),
             free_models=free_models,
             caps=(caps or {}).get(role),
+            slack=slack,
         )
         if picked:
             out[tier] = picked
             continue
-        out[tier] = entries
         if gaps is not None:
+            reported = (
+                {key: round(value, 2) for key, value in floor.items()}
+                if isinstance(floor, dict) else round(floor, 2)
+            )
             gaps.append({
                 "router": name,
                 "tier": tier,
                 "role": role,
-                "floor": round(floors[role], 2),
+                "floor": reported,
                 "candidates": len(ladders),
-                "kept": [model for model, _ in entries],
-                "reason": "no measured model reaches the tier floor",
+                "kept": [],
+                "reason": "no measured model reaches every dimension of the floor",
             })
     # ``--micro`` is an operator override, not a template: keep the named light
     # models in front even when the roster has not measured them yet.
@@ -324,14 +464,13 @@ def auto_tiers(
     budget: str,
     runner_up: str,
     micro=(),
-    top=None,
     ladders=None,
     band: float | None = None,
     specialized=None,
     free_models=(),
+    gaps=None,
 ):
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
-    top = top or {}
     specialized = specialized or {}
     return _compact({
         T_SIMPLE: [
@@ -340,7 +479,7 @@ def auto_tiers(
         T_CODE: [(primary, "medium"), (runner_up, "medium"), (premium, "medium")],
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
-            premium, primary, runner_up, top, ladders, band, free_models
+            premium, primary, runner_up, ladders, band, free_models, gaps, "auto"
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -439,7 +578,6 @@ def routers(
     budget: str,
     runner_up: str,
     micro=(),
-    top=None,
     ladders=None,
     band: float | None = None,
     per_tier: int | None = None,
@@ -458,11 +596,11 @@ def routers(
 ):
     """Map router name -> tier spec.
 
-    ``top`` maps a model to its highest measured effort. ``ladders`` maps a model
-    to its measured ladder so the top tier can be placed for equal score and every
-    tier padded with same-score fallbacks; ``windows`` keeps that padding from
-    shrinking a tier's declared window, and ``specialized`` supplies the
-    image/video generators that only their own tiers may route to.
+    ``ladders`` maps a model to its measured ladder so the top tier is placed for
+    equal score and every tier is filled with same-score fallbacks; ``windows``
+    keeps that padding from shrinking a tier's declared window, and
+    ``specialized`` supplies the image/video generators that only their own tiers
+    may route to. A tier nothing measured supports is withheld, never templated.
     """
     media = {name for names in (specialized or {}).values() for name in names}
 
@@ -471,10 +609,25 @@ def routers(
         # tier must never fall back to a chat model.
         return name in media if tier in MEDIA_TIERS else name not in media
 
+    task_ladders = task_ladders or {}
+    task_floors = task_floors or {}
+    task_caps = task_caps or {}
+
+    def score_map(name):
+        # The task scale is the measurement when the caller supplied one. The
+        # aggregate index is a single published dimension, not a composite of
+        # task scores; a dimension a model did not report is missing, never
+        # averaged in as a zero.
+        return task_ladders.get(name) if name in task_ladders else ladders
+
     maps = {
+        # The top tier is placed on the same task vector as the rest of the
+        # router: its entries are fallbacks for the hardest requests, so they
+        # must be interchangeable on the constructs that define it, not merely
+        # on the published aggregate.
         "auto": auto_tiers(
-            primary, premium, budget, runner_up, micro, top, ladders, band,
-            specialized, free_models,
+            primary, premium, budget, runner_up, micro, score_map("auto"), band,
+            specialized, free_models, gaps,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -486,14 +639,6 @@ def routers(
         "auto-strix": STRIX_PROFILE,
         "auto-advisor": ADVISOR_PROFILE,
     }
-    task_ladders = task_ladders or {}
-    task_floors = task_floors or {}
-    task_caps = task_caps or {}
-
-    def score_map(name):
-        # A task scale is only usable when it covers every candidate and has a
-        # floor for every role; otherwise the aggregate index stays in charge.
-        return task_ladders.get(name) if name in task_floors else ladders
 
     if ladders and (floors or task_floors):
         maps = {
@@ -533,12 +678,19 @@ def routers(
 
 
 
-def _run_price(model, effort, ladders, prices, measured, scored_via, mix, selected):
-    """One model's cost for one routed run, in the unit ``assign.cost`` uses.
+def _run_cost(model, effort, ladders, prices, measured, scored_via, mix, selected):
+    """USD for one routed run, from the most authoritative price source.
+
+    One unit, one number: the entry the router reaches first is the one that
+    costs least to run, and a dollar of prompt is the same dollar as a dollar
+    of completion. The split bill is still reported per role by ``assign``;
+    this function only orders a fallback list, which is a price decision.
 
     The sources are tried in decreasing authority: what the gateway billed, the
     pinned list price, then the model's own benchmark ladder. Missing is
-    infinity, so an unpriced model is tried after every priced one.
+    infinity, so an unpriced model is tried after every priced one. Scoring may
+    borrow a base model's ladder; pricing may not, because the bill would
+    describe a different deployment.
     """
     if model in measured:
         return measured[model] * (mix["in"] + mix["out"])
@@ -546,8 +698,6 @@ def _run_price(model, effort, ladders, prices, measured, scored_via, mix, select
         pin, pout = prices[model]
         return (pin * mix["in"] + pout * mix["out"]) * 1000
     if model in scored_via:
-        # The ladder belongs to the base model, so its price would describe a
-        # different deployment: scoring may borrow it, pricing may not.
         return float("inf")
     variants = ladders.get(model) or {}
     rung = variants.get(effort) if effort else None
@@ -555,7 +705,9 @@ def _run_price(model, effort, ladders, prices, measured, scored_via, mix, select
         rung = variants.get(top_effort(variants))
     if rung is None:
         return float("inf")
-    return cost({**rung, "effort": effort or "medium"}, selected)
+    from .assign import run_cost
+
+    return run_cost({**rung, "effort": effort or "medium"}, selected)
 
 
 def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
@@ -597,10 +749,10 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
 
         def rank(item, selected=selected, mix=mix):
             model, effort = item
-            price = _run_price(
+            cost = _run_cost(
                 model, effort, ladders, prices, measured, scored_via, mix, selected
             )
-            return (0 if model in free_models else 1, price)
+            return (0 if model in free_models else 1, cost)
 
         ordered[tier] = sorted(entries, key=rank)
     return ordered

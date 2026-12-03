@@ -16,17 +16,15 @@ from __future__ import annotations
 import json
 import statistics
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
+# Each model is a separate page walk, and the walks do not depend on each other:
+# running them one at a time made the roster's size the latency of the step.
+LOG_WORKERS = 6
+
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-DEFAULT_MULTIPLIERS = {
-    "low": 0.5,
-    "medium": 1.0,
-    "high": 2.0,
-    "xhigh": 3.0,
-    "max": 4.0,
-}
 MIN_SAMPLES = 30
 PAGE_SIZE = 500
 MAX_PAGES = 20
@@ -59,11 +57,16 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
     """``{"multipliers", "samples", "models"}`` from spend-log entries.
 
     Every model contributes at most one ratio per rung, so a chatty model cannot
-    outvote the rest of the roster. A rung with too few samples keeps the
-    documented default instead of a noisy number. The result is made
-    non-decreasing because a higher rung cannot be cheaper than a lower one in
-    the cost model; a dip is sampling noise, not a licence to prefer ``max``
-    over ``xhigh``.
+    outvote the rest of the roster. A rung the log did not measure is ``None``:
+    there is no written-down default curve, because a guessed 2x/3x/4x is a
+    quantity nobody measured and the pool must not spend against it.
+    ``assign.set_reasoning_multipliers`` prices a ``None`` rung at 1.0 and the
+    report says the effort cost was unmeasured.
+
+    The sequence is made non-decreasing because a higher rung cannot produce
+    fewer reasoning tokens than a lower one in expectation; a dip is sampling
+    noise, not a licence to prefer ``max`` over ``xhigh``. ``low`` is capped at
+    ``medium`` for the same reason.
     """
     samples: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for entry in entries or []:
@@ -89,38 +92,21 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
             if effort != "medium":
                 ratios[effort].append(median / base)
 
-    measured = {
-        effort: (round(statistics.median(values), 3) if (values := ratios.get(effort)) else None)
-        for effort in EFFORTS
-    }
     # A rung backed by a single model is that model's task mix, not the effort
-    # ladder; it inherits the rung below until more models agree.
+    # ladder, so it needs at least two agreeing models to be a measurement.
     backed = {effort: len(values) >= 2 for effort, values in ratios.items()}
-    chosen = dict(DEFAULT_MULTIPLIERS)
-    chosen["medium"] = 1.0
-    if backed.get("low"):
-        # Low effort cannot cost more than medium in expectation. Higher
-        # readings are task mix, and letting one through would raise every
-        # rung above it.
-        chosen["low"] = round(min(measured["low"], 1.0), 3)
-    # An unmeasured rung keeps its policy value, but must not leap over a
-    # higher rung that was actually measured.
-    for index, effort in enumerate(EFFORTS):
-        if backed.get(effort):
-            continue
-        later = [
-            measured[later_effort]
-            for later_effort in EFFORTS[index + 1:]
-            if backed.get(later_effort)
-        ]
-        if later:
-            chosen[effort] = min(chosen[effort], min(later))
-
+    chosen = {"medium": 1.0}
     running = 1.0
-    for effort in ("high", "xhigh", "max"):
-        if backed.get(effort):
-            chosen[effort] = measured[effort]
-        running = max(running, chosen[effort])
+    for effort in EFFORTS:
+        if effort == "medium":
+            continue
+        if not backed.get(effort):
+            chosen[effort] = None
+            continue
+        value = round(statistics.median(ratios[effort]), 3)
+        if effort == "low":
+            value = min(value, 1.0)
+        running = max(running, value)
         chosen[effort] = round(running, 3)
     medium_models = sum(
         1 for by_effort in samples.values()
@@ -133,6 +119,7 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
             **{effort: len(ratios.get(effort, [])) for effort in EFFORTS if effort != "medium"},
         },
         "models": len(samples),
+        "unmeasured": sorted(effort for effort, value in chosen.items() if value is None),
     }
 
 
@@ -204,7 +191,8 @@ def _pages(client, days: int, page_size: int, max_pages: int, model: str | None 
 
 
 def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
-               max_pages: int = MAX_PAGES, models=None, spread: bool = False):
+               max_pages: int = MAX_PAGES, models=None, spread: bool = False,
+               workers: int = LOG_WORKERS):
     """``(entries, error)`` from ``/spend/logs/v2`` over the last ``days``.
 
     The route caps a single query at 10,000 rows, which on a busy gateway covers
@@ -217,8 +205,15 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
         return _pages(client, days, page_size, max_pages, spread=spread)
     entries = []
     seen = set()
-    for model in models:
-        rows, error = _pages(client, days, page_size, max_pages, model=model, spread=spread)
+    with ThreadPoolExecutor(max_workers=min(workers, len(models))) as pool:
+        per_model = list(pool.map(
+            lambda model: _pages(client, days, page_size, max_pages,
+                                model=model, spread=spread),
+            models,
+        ))
+    # Read back in roster order so the deduplication keeps the same rows it
+    # would have kept one model at a time.
+    for rows, error in per_model:
         for row in rows:
             request_id = row.get("request_id")
             if request_id and request_id in seen:
@@ -229,6 +224,37 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
         if error:
             return entries, error
     return entries, None
+
+
+def measure_limits(client, models, days: int = 1, max_pages: int = 2,
+                   workers: int = LOG_WORKERS) -> dict:
+    """``{"limits", "deployment_limits", ...}`` measured over the whole registry.
+
+    A limit is a property of a deployment, not of the candidate shortlist, so the
+    scope here is every upstream model the registry carries rather than the ones
+    that happen to have a score. Coupling the two hid every ``:free`` and
+    unbanked model: it was never queried, so its rows stayed empty and the pool
+    read "unmeasured" as "unlimited".
+    """
+    from .limits import observed_deployment_limits, observed_limits
+
+    roster = sorted({str(model) for model in models or () if model})
+    entries, error = fetch_logs(
+        client, days=days, max_pages=max_pages, models=roster,
+        workers=workers,
+    )
+    recent_entries = recent(entries)
+    result = {
+        "limits": observed_limits(recent_entries),
+        "deployment_limits": observed_deployment_limits(recent_entries),
+        "entries": len(entries),
+        "recent_entries": len(recent_entries),
+        "models_total": len(roster),
+        "models_measured": len({row.get("model_group") for row in recent_entries}),
+    }
+    if error:
+        result["error"] = error
+    return result
 
 
 def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,

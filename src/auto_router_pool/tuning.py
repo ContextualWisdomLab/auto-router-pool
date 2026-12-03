@@ -225,7 +225,9 @@ def propose(summary: dict, current: dict) -> dict:
             settings["cooldown_time"] = cooldown
     if p50 is not None:
         retry_after = _clamp(p50 / 1000, 1, 30)
-        if retry_after * 1000 < p50:
+        # Compare the reading to the cap itself, not to the rounded seconds:
+        # 1200ms rounds down to 1s, which is not evidence the cap was exceeded.
+        if p50 > 30_000:
             skipped_keys["retry_after"] = "cap_below_observed_p50"
         else:
             settings["retry_after"] = retry_after

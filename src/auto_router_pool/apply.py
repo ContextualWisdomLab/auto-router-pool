@@ -359,6 +359,18 @@ def _fallback_edges(settings: dict) -> dict[str, list[str]]:
     return edges
 
 
+def _reachable(edges: dict[str, list[str]], start: str) -> set[str]:
+    """Every group reachable from ``start`` by one or more fallback edges."""
+    seen, stack = set(), [start]
+    while stack:
+        node = stack.pop()
+        for target in edges.get(node) or []:
+            if target not in seen:
+                seen.add(target)
+                stack.append(target)
+    return seen
+
+
 def _reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
     """Whether ``goal`` is reachable from ``start`` (a new edge would cycle)."""
     seen, stack = set(), [start]
@@ -373,7 +385,8 @@ def _reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
     return False
 
 
-def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str]]:
+def tier_fallback_targets(rows: list[dict], catalog: dict | None = None
+                          ) -> list[tuple[str, str]]:
     """``(source, target)`` for every tier handoff.
 
     A tier is only a fallback list if LiteLLM can enter it: when every
@@ -389,60 +402,116 @@ def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str]]:
     the last member falls through to the resort chain ``live.sanitize`` already
     appends to every group.
     """
-    from .tiers import ROUTERS
+    # The planner and this pass must agree on the edge set, including which
+    # direction a pair that two tiers order differently gets: the handoff graph
+    # is acyclic, and ``live.tier_handoffs`` is where that is decided.
+    from .live import tier_handoffs
 
-    handoffs: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for row in rows:
-        if row.get("model_name") not in ROUTERS:
-            continue
-        for entries in _router_tiers(row).values():
-            names = list(dict.fromkeys(name for name in entries or [] if name))
-            if len(names) < 2:
-                continue
-            for index, source in enumerate(names):
-                for target in names[index + 1:]:
-                    if target == source or (source, target) in seen:
-                        continue
-                    seen.add((source, target))
-                    handoffs.append((source, target))
-    return handoffs
+    return [
+        (source, target)
+        for source, targets in tier_handoffs(rows, catalog).items()
+        for target in targets
+    ]
 
 
-def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict:
+def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
+                          catalog: dict | None = None) -> dict:
     """Add the tier handoffs that keep a cooling group from becoming a 429.
 
     Existing edges are preserved and only appended to, and an edge is added
     only when it cannot close a cycle, so a chain never loops and other writers
-    are not overwritten. Nothing is removed: this pass is additive by design.
+    are not overwritten. The one thing this pass removes is the reverse of a
+    handoff it owns: the wrap-around implementation left ``last -> first``
+    edges, and such an edge both closes the loop the forward-only handoff
+    avoids and makes ``_reaches`` veto the forward edge that replaces it.
     """
     state = client.get("/router/settings")
     if state.get("error_status") is not None:
         return {"error": f"router_settings_{state['error_status']}"}
     settings = state.get("current_values") or state
     edges = _fallback_edges(settings)
+    # An alias is a redirect for a retired name, not a deployment: it may not be
+    # a fallback source or a target, or the graph points at a name that only
+    # forwards elsewhere.
+    aliases = {str(name) for name in (settings.get("model_group_alias") or {})}
+    handoffs = [
+        (source, target)
+        for source, target in tier_fallback_targets(rows, catalog)
+        if source not in aliases and target not in aliases
+    ]
+    owned = set(handoffs)
+    pruned = []
+    for source, targets in list(edges.items()):
+        if source in aliases:
+            pruned.extend({"source": source, "target": target} for target in targets)
+            del edges[source]
+            continue
+        keep = [
+            target for target in targets
+            if (target, source) not in owned and target not in aliases
+        ]
+        if len(keep) == len(targets):
+            continue
+        pruned.extend(
+            {"source": source, "target": target}
+            for target in targets if target not in keep
+        )
+        if keep:
+            edges[source] = keep
+        else:
+            del edges[source]
     added = []
-    for source, target in tier_fallback_targets(rows):
+    for source, target in handoffs:
         if target in (edges.get(source) or []):
             continue
         if _reaches(edges, target, source):
             continue
         edges.setdefault(source, []).append(target)
         added.append({"source": source, "target": target})
-    if not added or not apply:
-        return {"added": added, "written": False}
+    if (not added and not pruned) or not apply:
+        return {"added": added, "pruned": pruned, "written": False}
     fallbacks = [{source: targets} for source, targets in sorted(edges.items()) if targets]
     result = client.post("/config/update", {"router_settings": {"fallbacks": fallbacks}})
     if result.get("error_status") is not None:
-        return {"added": added, "written": False,
+        return {"added": added, "pruned": pruned, "written": False,
                 "error": f"update_{result['error_status']}"}
     after = client.get("/router/settings")
+    if after.get("error_status") is not None:
+        # A failed read is not an empty graph: the prune this pass made cannot be
+        # proven, so report it rather than calling the write verified.
+        return {"added": added, "pruned": pruned, "written": False,
+                "error": f"readback_{after['error_status']}"}
     actual = _fallback_edges((after.get("current_values") or after) if isinstance(after, dict) else {})
     missing = [
         item for item in added
         if item["target"] not in (actual.get(item["source"]) or [])
     ]
-    return {"added": added, "written": not missing, "missing": missing}
+    lingering = [
+        item for item in pruned
+        if item["target"] in (actual.get(item["source"]) or [])
+    ]
+    return {"added": added, "pruned": pruned, "written": not missing and not lingering,
+            "missing": missing, "lingering": lingering}
+
+
+def auto_fallback_edges(client) -> list[str]:
+    """``auto``/``auto-*`` sources the registry still carries as fallbacks.
+
+    Such an edge retries a failed request outside the tier the complexity
+    router chose, so it has to disappear even on a tick that changes no model.
+    An unreadable registry is not proof of a clean graph, so it reports nothing
+    and the next readable tick decides; the write path re-checks anyway.
+    """
+    result = client.get("/router/settings")
+    if result.get("error_status") is not None:
+        return []
+    settings = result.get("current_values") or {}
+    return sorted(
+        source
+        for entry in settings.get("fallbacks") or []
+        for source in [next(iter(entry))]
+        if source == "auto" or source.startswith("auto-")
+    )
 
 
 def clear_auto_fallback(client) -> bool:
@@ -501,7 +570,7 @@ def _router_tiers(row: dict) -> dict:
 ROUTING_WORKERS = 4
 
 
-def _route_one(client, row: dict, names_of: dict, routes) -> dict:
+def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
     """Send the routing probe to one router and classify where it landed."""
     name = row.get("model_name")
     tiers = _router_tiers(row)
@@ -572,6 +641,19 @@ def _route_one(client, row: dict, names_of: dict, routes) -> dict:
     }
     if served in membership:
         entry.update(ok=True, reason="tier", tier=membership[served])
+    elif served and (via := next(
+        (
+            member for member in membership
+            if served in _reachable(edges or {}, member)
+        ),
+        None,
+    )):
+        # The router left its tiers along a declared fallback: a member failed
+        # and handed to a group the pool decided may take over. That is a routed
+        # answer with a recorded path, not an untracked one, so it counts and the
+        # path is named.
+        entry.update(ok=True, reason="member_fallback", via=via,
+                     tier=membership[via])
     elif default and served == default:
         entry.update(ok=True, reason="default_model")
     elif served == name:
@@ -622,6 +704,12 @@ def routing_check(client, router_names=(), routes=None) -> dict:
         row for row in rows
         if row.get("model_name") in watched and _router_tiers(row)
     ]
+    # The router's own fallback graph is what a served-but-outside-the-tiers
+    # answer has to be explained by; an unreadable graph leaves it unexplained.
+    settings = client.get("/router/settings")
+    edges = _fallback_edges(
+        (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
+    )
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.
@@ -630,10 +718,10 @@ def routing_check(client, router_names=(), routes=None) -> dict:
             max_workers=min(ROUTING_WORKERS, len(watched_rows))
         ) as pool:
             results = list(pool.map(
-                lambda row: _route_one(client, row, names_of, routes), watched_rows
+                lambda row: _route_one(client, row, names_of, routes, edges), watched_rows
             ))
     else:
-        results = [_route_one(client, row, names_of, routes) for row in watched_rows]
+        results = [_route_one(client, row, names_of, routes, edges) for row in watched_rows]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),
         "routers": results,

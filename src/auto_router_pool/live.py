@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .cli import Settings
 from .client import Client, models
-from .pool import MIN_INPUT_TOKENS
+from .pool import MIN_INPUT_TOKENS, row_kind
 from .tiers import ROUTERS
 
 FAMILIES = (("gpt-", "openai"), ("claude-", "anthropic"),
@@ -52,10 +52,31 @@ def group_facts(rows: list[dict]) -> dict[str, dict]:
     return facts
 
 
-def usable(name: str, facts: dict) -> bool:
-    """A target must be routable at all: live and above the 128k floor."""
+def group_kinds(rows: list[dict], catalog: dict | None = None) -> dict[str, str]:
+    """``group -> API family``, because a fallback may not change family.
+
+    The 128k floor is a chat requirement: an image or video group declares a
+    small or absent context and would otherwise never qualify as a target,
+    which is how chat resorts ended up behind media groups. A group is as
+    specialised as its most specialised deployment, so a chat guest row of an
+    image model cannot pull the group back into the chat graph. ``catalog`` is
+    the same reference the tier planner used, so both writers classify alike.
+    """
+    kinds: dict[str, str] = {}
+    for row in rows:
+        name = row["model_name"]
+        kind = row_kind(row, catalog)
+        if kinds.get(name, "chat") == "chat":
+            kinds[name] = kind
+    return kinds
+
+
+def usable(name: str, facts: dict, kind: str = "chat") -> bool:
+    """A target must be routable at all: live, and for chat above the floor."""
     fact = facts.get(name)
-    return bool(fact and fact["unblocked"] > 0 and fact["window"] >= MIN_INPUT_TOKENS)
+    if not fact or fact["unblocked"] <= 0:
+        return False
+    return kind != "chat" or fact["window"] >= MIN_INPUT_TOKENS
 
 
 def tier_members(rows: list[dict]) -> set[str]:
@@ -70,7 +91,7 @@ def tier_members(rows: list[dict]) -> set[str]:
     return members
 
 
-def tier_handoffs(rows: list[dict]) -> dict[str, list[str]]:
+def tier_handoffs(rows: list[dict], catalog: dict | None = None) -> dict[str, list[str]]:
     """``source -> later members of its own tier``, in the router's order.
 
     A tier list is a pool, not a chain: LiteLLM picks one entry at random, and a
@@ -83,23 +104,48 @@ def tier_handoffs(rows: list[dict]) -> dict[str, list[str]]:
     already exhausted; the last member simply drops to the resort chain instead.
     """
     out: dict[str, list[str]] = {}
+    kinds = group_kinds(rows, catalog)
     for row in rows:
         if row["model_name"] not in ROUTERS:
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
-        for names in (config.get("tiers") or {}).values():
-            order = list(dict.fromkeys(name for name in names or () if name))
-            if len(order) < 2:
-                continue
-            for index, source in enumerate(order):
-                tail = order[index + 1:]
-                if not tail:
+        tiers = config.get("tiers") or {}
+        for name in sorted(tiers):
+            order = list(dict.fromkeys(entry for entry in tiers[name] or () if entry))
+            # A tier should already be one family; grouping by family keeps a
+            # mis-built tier from creating a chat-to-image handoff anyway.
+            families: dict[str, list[str]] = {}
+            for entry in order:
+                families.setdefault(kinds.get(entry, "chat"), []).append(entry)
+            for same_kind in families.values():
+                if len(same_kind) < 2:
                     continue
-                later = out.setdefault(source, [])
-                for target in tail:
-                    if target not in later:
-                        later.append(target)
+                for index, source in enumerate(same_kind):
+                    for target in same_kind[index + 1:]:
+                        if target in (out.get(source) or ()):
+                            continue
+                        # Two tiers can order the same pair in opposite
+                        # directions. Both edges exist only if the handoff graph
+                        # itself can reach ``source`` from ``target``, and such a
+                        # pair is a cycle.
+                        if _handoff_reaches(out, target, source):
+                            continue
+                        out.setdefault(source, []).append(target)
     return out
+
+
+def _handoff_reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
+    """Whether ``goal`` is already reachable from ``start`` through handoffs."""
+    seen, stack = set(), [start]
+    while stack:
+        node = stack.pop()
+        if node == goal:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(edges.get(node) or ())
+    return False
 
 
 def blended_price(prices: dict, name: str) -> float | None:
@@ -115,17 +161,18 @@ def choose_terminal(
     prices: dict,
     solvers: set[str],
     current: str | None = None,
+    kind: str = "chat",
+    catalog: dict | None = None,
 ) -> tuple[str | None, dict]:
-    """Pick the last-resort model, returning it with the facts that justify it."""
+    """Pick the last-resort model of one family, with the facts behind it."""
     facts = group_facts(rows)
+    kinds = group_kinds(rows, catalog)
     used = {family(name) for name in solvers}
 
     def qualifies(name: str) -> bool:
-        fact = facts.get(name)
         return (
-            fact is not None
-            and fact["unblocked"] > 0
-            and fact["window"] >= MIN_INPUT_TOKENS
+            kinds.get(name, "chat") == kind
+            and usable(name, facts, kind)
             and name not in solvers
             and not name.startswith(("__", "auto"))
         )
@@ -151,100 +198,217 @@ def choose_terminal(
     return best, facts[best]
 
 
-def required(terminal: str, rows: list[dict], prices: dict,
-             extra: frozenset = frozenset()) -> dict[str, list[str]]:
+def required(terminals: dict[str, str], rows: list[dict], prices: dict,
+             extra: frozenset = frozenset(),
+             catalog: dict | None = None,
+             exclude: frozenset = frozenset()) -> dict[str, list[str]]:
     """Chains the pool has to carry, derived from the roster instead of a list.
 
-    A chain exists for every group a managed router can select, plus any source
-    that already has one: the resort hop is a property of the graph, not of four
-    model names somebody wrote down. Targets are ordered the way the terminal was
-    chosen -- same family first, then cheapest, then the liveliest -- so a hop
-    stays inside one price class, and the terminal itself is last.
+    ``terminals`` maps an API family to its last-resort group. A chain exists
+    for every group a managed router can select, plus any source that already
+    has one, and every chain stays inside its source's family: a chat resort
+    behind an image group is a 400, not a retry. Targets are ordered the way the
+    terminal was chosen -- same family first, then cheapest, then the liveliest
+    -- so a hop stays inside one price class, and the family's terminal is last.
 
-    The resort keeps no chain of its own on purpose: it is the end of the graph.
-    A tier's later members lead each chain (see ``tier_handoffs``) and the resort
-    hop closes it, so a cooling tier member hands to its sibling rather than
-    leaving the tier on the first failure.
+    ``exclude`` names groups that are redirects rather than deployments (a
+    retired model moved to an alias). They may be neither a source nor a hop:
+    the alias resolves before dispatch, so an edge through one only hides which
+    deployment served the call.
+
+    A terminal keeps no chain of its own on purpose: it is the end of its graph.
+    A tier's later members lead each chain (see ``tier_handoffs``) and the
+    terminal hop closes it, so a cooling tier member hands to its sibling rather
+    than leaving the tier on the first failure.
     """
     facts = group_facts(rows)
-    used = {family(terminal)}
+    kinds = group_kinds(rows, catalog)
+    members = tier_members(rows)
+    handoffs = tier_handoffs(rows, catalog)
+    skip = set(exclude) | set(terminals.values())
+    sources = (members | set(extra)) - skip
+    chains: dict[str, list[str]] = {}
+    for source in sorted(sources):
+        kind = kinds.get(source, "chat")
+        terminal = terminals.get(kind)
+        if not terminal or terminal == source:
+            continue
+        used = {family(terminal)}
 
-    def rank(name: str):
-        price = blended_price(prices, name)
-        return (
-            family(name) in used,
-            price is None,
-            price or 0.0,
-            -facts.get(name, {}).get("unblocked", 0),
-            name,
+        def rank(name: str, used=used):
+            price = blended_price(prices, name)
+            return (
+                family(name) in used,
+                price is None,
+                price or 0.0,
+                -facts.get(name, {}).get("unblocked", 0),
+                name,
+            )
+
+        # The resort tail is built from groups that are not sources: a tier
+        # member in it would make ``a -> [b, ...]`` and ``b -> [a, ...]`` at
+        # once, and two legacy chains could point at each other the same way.
+        # Either shape lets a fallback walk re-enter a group it just exhausted.
+        live = sorted(
+            (
+                name for name, fact in facts.items()
+                if kinds.get(name, "chat") == kind
+                and usable(name, facts, kind)
+                and name != terminal
+                and name not in skip
+                and name not in members
+                and name not in sources
+                and not name.startswith(("__", "auto"))
+            ),
+            key=rank,
         )
-
-    live = sorted(
-        (
-            name for name, fact in facts.items()
-            if usable(name, facts)
-            and name != terminal
-            and not name.startswith(("__", "auto"))
-        ),
-        key=rank,
-    )
-    handoffs = tier_handoffs(rows)
-    sources = (tier_members(rows) | set(extra)) - {terminal}
-    return {
         # The tier's later members come first so a cooling group hands over to a
-        # score-equal sibling; the resort chain still terminates every walk.
-        source: list(dict.fromkeys(
-            [name for name in handoffs.get(source, []) if name != terminal]
+        # score-equal sibling; the family's terminal still ends every walk.
+        chains[source] = list(dict.fromkeys(
+            [name for name in handoffs.get(source, []) if name != terminal and name not in skip]
             + live[:3] + [terminal]
         ))
-        for source in sorted(sources)
-    }
+    return chains
+
+
+def alias_names(settings: dict) -> set[str]:
+    """Groups that are only a redirect: a retired model moved to an alias."""
+    aliases = settings.get("model_group_alias")
+    return {str(name) for name in aliases} if isinstance(aliases, dict) else set()
 
 
 def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | None = None) -> dict:
-    """Return fallbacks with dead targets removed and every chain ending live."""
+    """Return fallbacks with dead targets removed, one family per chain."""
     facts = group_facts(rows)
+    kinds = group_kinds(rows, prices)
+    aliases = alias_names(settings)
     alive = {name: fact["unblocked"] > 0 for name, fact in facts.items()}
     edges = edges_from(settings.get("fallbacks"))
+    changes = []
+    # An alias is a redirect, not a deployment: it may not be a fallback source
+    # and no chain may point at it. The router rewrites the name before dispatch,
+    # so an edge through one hides which deployment answered. Any such edge is
+    # drift left by an earlier writer.
+    for source, targets in list(edges.items()):
+        kept = [target for target in targets if target not in aliases]
+        if source in aliases:
+            changes.append({"source": source, "before": targets, "after": [],
+                            "reason": "alias_redirect"})
+            del edges[source]
+        elif kept != targets:
+            changes.append({"source": source, "before": targets, "after": kept,
+                            "reason": "alias_redirect"})
+            edges[source] = kept
     if incumbent is None:
         counts = Counter(target for targets in edges.values() for target in targets)
-        incumbent = counts.most_common(1)[0][0] if counts else None
-    terminal, fact = choose_terminal(rows, prices, tier_members(rows), incumbent)
+        # Every chain ends on the same group, so the most common target is the
+        # incumbent -- and several groups tie when the chains are alike. Break
+        # the tie by name: insertion order follows the graph we are about to
+        # rewrite, and would flip the terminal back and forth each run.
+        top = max(counts.values()) if counts else 0
+        incumbent = min(
+            (name for name, count in counts.items() if count == top), default=None
+        )
+    terminal, fact = choose_terminal(
+        rows, prices, tier_members(rows) | aliases, incumbent, catalog=prices
+    )
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
         raise ValueError("no live model qualifies as a terminal fallback resort")
+    terminals = {"chat": terminal}
+    handoffs = tier_handoffs(rows, prices)
+    if aliases:
+        # A tier that still names a redirect must not hand a fallback to it, or
+        # through it; the planner drops aliases when it rebuilds the tier.
+        handoffs = {
+            source: [target for target in targets if target not in aliases]
+            for source, targets in handoffs.items()
+            if source not in aliases
+        }
+    # A media tier may have no group outside its own members, so its terminal is
+    # chosen from the whole family rather than only from non-solvers. It may not
+    # be a handoff source: a terminal is the end of the graph, while the tier
+    # pass keeps writing forward handoffs from a member with later siblings.
+    handoff_sources = set(handoffs)
+    families = {kinds.get(source, "chat")
+                for source in tier_members(rows) | set(edges)}
+    for kind in sorted(families - {"chat"}):
+        chosen, _ = choose_terminal(
+            rows, prices, handoff_sources | aliases, kind=kind, catalog=prices
+        )
+        if not chosen:
+            chosen, _ = choose_terminal(
+                rows, prices, aliases, kind=kind, catalog=prices
+            )
+        if chosen:
+            terminals[kind] = chosen
 
-    edges[terminal] = []
-    changes = []
-    for source, wanted in required(terminal, rows, prices, frozenset(edges)).items():
+    for source, wanted in required(
+        terminals, rows, prices, frozenset(edges),
+        catalog=prices, exclude=frozenset(aliases),
+    ).items():
+        kind = kinds.get(source, "chat")
         current = edges.get(source, [])
-        # Exact on purpose: stale resort hops and sub-floor targets do not linger.
-        filtered = [target for target in wanted if usable(target, facts) and target != source]
-        if not filtered and source != terminal:
-            filtered = [terminal]
-        # Same members in a different order is not a change: rewriting the list
-        # every tick would churn the gateway for nothing.
-        if set(filtered) == set(current) and filtered != current:
-            filtered = current
+        # Exact on purpose: stale resort hops, sub-floor targets and targets of
+        # another family do not linger.
+        filtered = [
+            target for target in wanted
+            if usable(target, facts, kind) and kinds.get(target, "chat") == kind
+            and target != source
+        ]
+        if not filtered and source not in terminals.values():
+            filtered = [terminals[kind]] if kind in terminals else []
+        if filtered != current:
+            # A resort tail reordered on its own is not a change worth a write:
+            # its order follows the inferred terminal, which can shift between
+            # runs. The sibling-first prefix is different -- it is the handoff
+            # policy, so a chain that does not lead with it is rewritten.
+            # Only *this* source's later members are siblings: the last member
+            # of a tier is nobody's handoff key, but it is still a sibling of
+            # every member before it.
+            siblings = [
+                target for target in filtered
+                if target in (handoffs.get(source) or ())
+            ]
+            if set(filtered) == set(current) and current[:len(siblings)] == siblings:
+                filtered = current
         if filtered != current:
             changes.append({"source": source, "before": current, "after": filtered})
             edges[source] = filtered
 
     for source, targets in list(edges.items()):
-        healthy = [target for target in targets if usable(target, facts) and target != source]
-        if targets and not healthy and source != terminal:
-            changes.append({"source": source, "before": targets, "after": [terminal],
+        kind = kinds.get(source, "chat")
+        fallback = terminals.get(kind)
+        if source in terminals.values():
+            # A terminal ends its family's graph. Clearing its chain is a real
+            # change, not something to assume away by emptying the edge before
+            # the diff is taken.
+            if targets:
+                changes.append({"source": source, "before": targets, "after": [],
+                                "reason": "terminal_chain_cleared"})
+                edges[source] = []
+            continue
+        healthy = [
+            target for target in targets
+            if usable(target, facts, kind) and target != source
+            and kinds.get(target, "chat") == kind
+            and target not in aliases
+        ]
+        if targets and not healthy:
+            new = [fallback] if fallback else []
+            changes.append({"source": source, "before": targets, "after": new,
                             "reason": "all_targets_blocked"})
-            edges[source] = [terminal]
+            edges[source] = new
         elif healthy != [target for target in targets if target != source]:
-            new = healthy or ([terminal] if source != terminal else [])
+            new = healthy or ([fallback] if fallback else [])
             if new != targets:
                 changes.append({"source": source, "before": targets, "after": new,
-                                "reason": "strip_blocked"})
+                                "reason": "strip_blocked_or_cross_family"})
                 edges[source] = new
 
     return {
         "terminal": terminal,
+        "terminals": terminals,
         "terminal_family": family(terminal),
         "terminal_unblocked": fact["unblocked"],
         "terminal_window": fact["window"],
@@ -256,13 +420,14 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
     }
 
 
-def verify(fallbacks: list[dict], alive: dict, terminal: str) -> None:
+def verify(fallbacks: list[dict], alive: dict, terminals: dict[str, str]) -> None:
     graph = edges_from(fallbacks)
     for source in graph:
         if not any(alive.get(target) for target in graph.get(source, [])):
             raise ValueError(f"{source} still has no alive fallback")
-    if graph.get(terminal):
-        raise ValueError("terminal resort kept its own chain")
+    for terminal in set(terminals.values()):
+        if graph.get(terminal):
+            raise ValueError("terminal resort kept its own chain")
 
 
 def seed_unblock(client, rows: list[dict], seeds: dict) -> list[str]:
@@ -317,6 +482,7 @@ def main(argv=None) -> int:
     result = sanitize(rows, state.get("current_values", state), prices)
     report = {
         "terminal": result["terminal"],
+        "terminals": result["terminals"],
         "terminal_family": result["terminal_family"],
         "terminal_unblocked": result["terminal_unblocked"],
         "terminal_window": result["terminal_window"],
@@ -332,7 +498,7 @@ def main(argv=None) -> int:
         print(json.dumps({"error": "readback failed", "status": after["error_status"]}))
         return 1
     actual = edges_from(after.get("current_values", after).get("fallbacks"))
-    verify(after.get("current_values", after).get("fallbacks"), result["alive"], result["terminal"])
+    verify(after.get("current_values", after).get("fallbacks"), result["alive"], result["terminals"])
     print(json.dumps({
         "applied": True,
         "changed": len(result["changes"]),

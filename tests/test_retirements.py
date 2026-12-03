@@ -350,6 +350,38 @@ class RedirectTest(unittest.TestCase):
         self.assertEqual(plan["aliases"], {"o3": "gpt-6-luna"})
         self.assertEqual(plan["actions"][0]["action"], "would_alias")
 
+    def test_a_saved_chain_is_followed_to_its_end(self):
+        # Both hops were recorded before their deployments were deleted, so the
+        # records are gone and only the saved decisions remain.
+        rows = [self.row("c", "3")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"a", "b"}, removed_ids={"1", "2"},
+            existing={}, saved={"a": "b", "b": "c"},
+        )
+        self.assertEqual(plan["aliases"]["a"], "c")
+
+    def test_a_saved_target_that_is_now_blocked_is_not_aliased(self):
+        rows = [{"model_name": "gpt-6-luna",
+                 "litellm_params": {"model": "openai/gpt-6-luna"},
+                 "model_info": {"id": "2", "mode": "chat", "blocked": True}}]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"o3"}, removed_ids={"1"}, existing={},
+            saved={"o3": "gpt-6-luna"},
+        )
+        self.assertEqual(plan["aliases"], {})
+        self.assertEqual(plan["actions"][0]["action"], "no_replacement")
+
+    def test_a_manual_route_sharing_an_alias_row_id_is_kept(self):
+        # The alias expansion row shares the deployment id, but the manual
+        # deployment is still a live route, so no alias may replace it.
+        rows = [self.row("old-model", "X"), self.row("legacy-old", "X"),
+                self.row("target", "2")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"old-model"}, removed_ids=set(),
+            existing={"legacy-old": "target"}, saved={"old-model": "target"},
+        )
+        self.assertNotIn("old-model", plan["aliases"])
+
     def test_a_stale_alias_is_cleared(self):
         rows = [self.row("gpt-6-luna", "2")]
         plan = retirements.redirect_plan(
@@ -544,6 +576,65 @@ class EnforcementTest(unittest.TestCase):
             )
             saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
             self.assertEqual(saved, {})
+
+    def test_a_pending_chain_resolves_past_the_hop_written_this_run(self):
+        # ``a`` still has a manual deployment, so its alias stays pending. Its
+        # saved ``a -> b`` must not outlive ``b -> c`` as a dead middle hop: the
+        # decision is re-recorded against the final live target.
+        rows = [
+            {"model_name": "a", "litellm_params": {"model": "openai/a"},
+             "model_info": {"id": "m1"}},
+            {"model_name": "b", "litellm_params": {"model": "openai/b"},
+             "model_info": {"id": "o2",
+                            "credential_auto_sync": "credential-auto-sync-v1"}},
+            {"model_name": "c", "litellm_params": {"model": "openai/c"},
+             "model_info": {"id": "o3"}},
+        ]
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            write(home, retirements.LEDGER_FILE, {"models": {
+                "a": {"model": "a", "retires_at": "2026-11-01"},
+                "b": {"model": "b", "retires_at": "2026-11-01"},
+            }})
+            write(home, retirements.REPLACEMENT_FILE, {"a": "b", "b": "c"})
+            retirements.sync(
+                FakeClient(), rows, home, apply=True, today=date(2026, 12, 1)
+            )
+            saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
+            self.assertEqual(saved, {"a": "c"})
+
+    def test_a_pending_chain_keeps_every_hop_it_still_resolves_through(self):
+        # ``a`` has a manual deployment, so its alias stays pending while
+        # ``b -> c`` and ``c -> d`` are written this run. The saved decision has
+        # to lead to the live end of the chain, not to a hop whose deployment is
+        # already gone.
+        rows = [
+            {"model_name": name, "litellm_params": {"model": f"openai/{name}"},
+             "model_info": {"id": identifier}}
+            for name, identifier in (
+                ("a", "m1"),
+                ("b", "o2"),
+                ("c", "o3"),
+                ("d", "o4"),
+            )
+        ]
+        for row in rows[1:]:
+            row["model_info"]["credential_auto_sync"] = "credential-auto-sync-v1"
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            write(home, retirements.LEDGER_FILE, {"models": {
+                name: {"model": name, "retires_at": "2026-11-01"}
+                for name in ("a", "b", "c")
+            }})
+            write(home, retirements.REPLACEMENT_FILE,
+                  {"a": "b", "b": "c", "c": "d"})
+            retirements.sync(
+                FakeClient(), rows, home, apply=True, today=date(2026, 12, 1)
+            )
+            saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
+            # Every hop the pending chain still needs is kept and the chain is
+            # collapsed onto the live target, so ``a`` reaches ``d``.
+            self.assertEqual(saved, {"a": "d"})
 
 
 if __name__ == "__main__":

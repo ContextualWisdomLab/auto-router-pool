@@ -2,8 +2,10 @@
 
 - Status: proposed; implementation and measurement validation remain open
 - Date: 2026-12-03
-- Intended to supersede: ADR 0001's scalar quality index, staged
-  lexicographic objectives, and any rules-based replacement for optimization.
+- Supersedes: ADR 0001's scalar quality index and any rules-based replacement
+  for optimization. ADR 0001 as amended already solves one cost objective with
+  per-construct floor constraints (no staging), so the remaining work here is
+  the task-construct taxonomy, the fixed-form link and the plan receipt.
   Transport, availability and supply-chain decisions remain separate.
 
 ## Decision

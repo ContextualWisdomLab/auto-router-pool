@@ -455,10 +455,14 @@ def pooled(params: dict) -> bool:
     url = urlsplit(params.get("api_base") or "")
     if url.hostname not in ("127.0.0.1", "192.168.68.3"):
         return False
-    credential = params.get("litellm_credential_name")
-    if url.port == 8317 and credential == "cliproxyapi-shared":
+    # The bridge is identified by where it listens, not by the credential name
+    # on the row. A deployment registered against this host's own bridge without
+    # the shared credential name was invisible to the cooldown pass, so the
+    # six-day cooldown a bridge 429 left behind could never be capped and the
+    # model could never re-enter the pool.
+    if url.port == 8317:
         return "gemini" not in str(params.get("model") or "").lower()
-    if url.port == 8319 and credential == "cursor-chat-bridge":
+    if url.port == 8319:
         return True
     return False
 
@@ -710,11 +714,67 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
                 record["error"] = type(error).__name__
         results.append(record)
+
+    # A cooldown longer than the policy cap is an artefact, not a measurement:
+    # a bridge answers one 429 with a Retry-After measured in days, LiteLLM
+    # stores it, and the deployment is then excluded from every plan -- which in
+    # turn excludes it from this pass, so the entry outlives the outage that
+    # created it. Shortening the key keeps the backoff (the deployment still
+    # waits the cap) without letting one bad response bench the model for a week.
+    capped = []
+    for identifier in sorted(selected):
+        cache_key = "deployment:" + identifier + ":cooldown"
+        try:
+            ttl = redis_command("TTL", cache_key, config=config)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            capped.append({"deployment_id": identifier, "error": type(error).__name__})
+            continue
+        if not isinstance(ttl, int) or ttl <= COOLDOWN_CAP:
+            continue
+        raw = redis_command("GET", cache_key, config=config)
+        try:
+            value = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            value = {}
+        if not isinstance(value, dict):
+            value = {}
+        value["cooldown_time"] = COOLDOWN_CAP
+        # Between the GET and a plain SET the gateway can write a new cooldown
+        # (its cooldown handler rewrites this very key), and the SET would then
+        # overwrite the fresh entry with a copy of the stale one. The compare and
+        # the write are one Redis script, so the cap only lands on the value that
+        # was measured; a changed key is reported instead of clobbered.
+        script = (
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+            "redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]) "
+            "return 1 else return 0 end"
+        )
+        try:
+            capped_now = redis_command(
+                "EVAL", script, 1, cache_key, raw, json.dumps(value),
+                COOLDOWN_CAP, config=config,
+            ) == 1
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            capped.append({"deployment_id": identifier, "error": type(error).__name__})
+            continue
+        if not capped_now:
+            capped.append({
+                "deployment_id": identifier,
+                "previous_ttl_seconds": ttl,
+                "skipped": "cooldown_changed_during_cap",
+            })
+            continue
+        capped.append({
+            "deployment_id": identifier,
+            "previous_ttl_seconds": ttl,
+            "capped_to": COOLDOWN_CAP,
+        })
     return {
         "pooled_deployments": len(selected),
         "changed_this_run": len(changed),
         "verified": verified,
         "cleared": sum(record["cleared"] for record in results),
+        "capped": capped,
         "results": results,
     }
 

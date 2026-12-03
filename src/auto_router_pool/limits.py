@@ -12,9 +12,9 @@ at least N. Taking the busiest such minute gives a rate the deployment has
 *already* achieved, which is the only number that cannot be wrong about the
 provider's ceiling.
 """
-
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 WINDOW_SECONDS = 60
@@ -22,6 +22,9 @@ WINDOW_SECONDS = 60
 # is the smallest sample that says the rate is repeatable.
 MIN_MINUTES = 3
 SUCCESS = ("success", "successful")
+# A rate is only written when the sample can carry it: below this many turns the
+# reading is evidence of use, not of capacity.
+MIN_TURNS = 20
 
 
 def _epoch(entry: dict) -> float | None:
@@ -41,6 +44,19 @@ def _epoch(entry: dict) -> float | None:
     return moment.timestamp()
 
 
+def _split_tokens(entry: dict) -> tuple[int, int]:
+    """``(prompt, completion)`` as the provider billed them."""
+    prompt = entry.get("prompt_tokens")
+    completion = entry.get("completion_tokens")
+    prompt = int(prompt) if isinstance(prompt, (int, float)) and not isinstance(prompt, bool) else 0
+    completion = (
+        int(completion)
+        if isinstance(completion, (int, float)) and not isinstance(completion, bool)
+        else 0
+    )
+    return max(0, prompt), max(0, completion)
+
+
 def _tokens(entry: dict) -> int:
     for key in ("total_tokens", "total_tokens_used"):
         value = entry.get(key)
@@ -53,16 +69,162 @@ def _tokens(entry: dict) -> int:
     return 0
 
 
+def _windows() -> tuple[int, ...]:
+    """Window lengths the capacity program is evaluated over, in seconds.
+
+    One minute is the billing unit, but a burst is not aligned to it: two
+    half-minutes either side of a boundary are invisible to fixed buckets. The
+    longer windows are what a provider actually enforces when it counts a minute
+    of tokens, so the same rows are read at every length and every alignment.
+    """
+    return (60, 120, 300)
+
+
+def _session(entry: dict) -> str:
+    """Identity of one conversation, so a turn can be counted inside it.
+
+    ``session_id`` is what the gateway records for a client conversation. A row
+    without one is its own session: counting it as no session would divide the
+    turns of an anonymous client by zero, and inventing a shared session would
+    merge unrelated clients into one long conversation.
+    """
+    value = entry.get("session_id") or entry.get("request_id")
+    return str(value) if value else ""
+
+
+def _ttft_ms(entry: dict) -> float | None:
+    """Time to first token, from the two timestamps the log carries."""
+    start = _epoch(entry)
+    first = _epoch({"startTime": entry.get("completionStartTime")})
+    if start is None or first is None or first < start:
+        return None
+    return (first - start) * 1000
+
+
+def _median(values: list[float]) -> float | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _window_totals(times: list[float], amounts: list[float], window: float,
+                   ends) -> list[float]:
+    """Amount served by every sliding ``window`` that ends at ``ends``."""
+    totals = []
+    start = 0
+    running = 0.0
+    for end, moment in enumerate(times):
+        running += amounts[end]
+        while times[start] <= moment - window:
+            running -= amounts[start]
+            start += 1
+        totals.append(running)
+    return totals
+
+
+def _capacity(times: list[float], tokens: list[float]) -> tuple[int, int] | None:
+    """``(tpm, rpm)`` as the solution of one integer program.
+
+    Every window the log recorded is a witness that the endpoint served at least
+    what the client asked for, so the smallest capacity that explains all of
+    them at once is::
+
+        minimise   tpm / tokens_peak + rpm / turns_peak
+        s.t.       turns(W)    <= rpm * |W| / 60     for every window W
+                   tokens(W)   <= tpm * |W| / 60     for every window W
+                   tpm, rpm  integer >= 1
+
+    TPM and RPM are counts, so they are integer variables and the program is a
+    MILP; a fractional rate is not a rate a provider would state. Every window
+    of every length contributes its own inequality against the same two
+    variables, so the rows are one simultaneous system rather than a maximum
+    read off one window at a time.
+
+    Each variable is divided by its own peak before it reaches the solver -- a
+    positive scale cannot move the optimum, and it keeps a TPM of millions from
+    swamping an RPM of tens. ``None`` when no solver is installed, so the caller
+    can report that it has no answer instead of guessing one.
+    """
+    try:
+        import numpy as np
+        from scipy.optimize import Bounds, LinearConstraint, milp
+    except ImportError:  # pragma: no cover - exercised only without the extra
+        return None
+    if not times:
+        return None
+    tokens_peak = max(tokens) if tokens else 0.0
+    if not tokens_peak:
+        return None
+    ones = [1.0] * len(times)
+    rows: list[list[float]] = []
+    rhs: list[float] = []
+    turns_peak = 1.0
+    for window in _windows():
+        # ``scale`` is the window in minutes, so the bound is the rate a window
+        # of this length demands: turns(W) / (|W|/60) <= rpm.
+        scale = window / 60
+        for total, count in zip(
+            _window_totals(times, tokens, window, times),
+            _window_totals(times, ones, window, times),
+        ):
+            # tokens(W) - tpm * |W| / 60 <= 0, and the same for the turns.
+            rows.append([-scale, 0.0])
+            rhs.append(-total)
+            rows.append([0.0, -scale])
+            rhs.append(-count)
+            turns_peak = max(turns_peak, count)
+    result = milp(
+        c=np.asarray([1.0 / tokens_peak, 1.0 / turns_peak], dtype=float),
+        constraints=LinearConstraint(
+            np.asarray(rows, dtype=float), -np.inf, np.asarray(rhs, dtype=float)
+        ),
+        integrality=np.ones(2, dtype=int),
+        bounds=Bounds(np.ones(2), np.asarray([np.inf, np.inf])),
+    )
+    if not result.success:
+        return None
+    # A count rounded up is still the smallest integer that covers every window.
+    import math
+
+    tpm = max(1, math.ceil(float(result.x[0]) - 1e-9))
+    rpm = max(1, math.ceil(float(result.x[1]) - 1e-9))
+    return tpm, rpm
+
+
 def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, dict]:
-    """Busiest successful minute per ``key(entry)``.
+    """Capacity per ``key(entry)`` as the optimum of a small program.
+
+    The measure is demand, so it is a lower bound on supply and must be read as
+    one::
+
+        minimise   tpm + rpm
+        s.t.       tokens(W)  <= tpm * |W| / 60       every window W
+                   requests(W) <= rpm * |W| / 60      every window W
+
+    Every successful window of traffic is a witness that the endpoint served at
+    least that much, so the programme's optimum is the smallest capacity that
+    explains the log -- the tightest admissible lower bound, not an average. It
+    has a closed form because the two resources have disjoint constraints: the
+    optimum is the maximum observed rate over every window and every alignment,
+    which is what this computes. Fixed minute buckets were the loose special
+    case: a burst crossing a bucket boundary read as two calm minutes.
 
     Only successful calls count. A rate limit or a 5xx is the provider saying no,
-    so including those rows would inflate the limit with traffic that was never
-    served. A name with fewer than ``min_minutes`` minutes of successful traffic
-    is left out entirely: no answer is better than a guess the router will act
-    on.
+    so including those rows would credit traffic that was never served. A name
+    with fewer than ``min_minutes`` minutes of successful traffic is left out
+    entirely: no answer is better than a guess the router will act on.
+
+    ``window_seconds`` is the bucket that evidence is counted in for the
+    ``min_minutes`` gate; it is not the capacity window. The program is solved
+    over the fixed alignments in ``_windows()`` (60/120/300 s) so that a burst
+    falling across a bucket boundary cannot lower the bound, which is why
+    passing a different ``window_seconds`` cannot change the measured rate.
     """
-    buckets: dict[str, dict[int, dict]] = {}
+    grouped: dict[str, list[tuple]] = {}
     for entry in entries or ():
         if str(entry.get("status") or "").lower() not in SUCCESS:
             continue
@@ -72,23 +234,64 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
         moment = _epoch(entry)
         if moment is None:
             continue
-        bucket = int(moment // window_seconds)
-        fact = buckets.setdefault(name, {}).setdefault(
-            bucket, {"requests": 0, "tokens": 0}
-        )
-        fact["requests"] += 1
-        fact["tokens"] += _tokens(entry)
+        duration = entry.get("request_duration_ms")
+        prompt, completion = _split_tokens(entry)
+        grouped.setdefault(name, []).append((
+            moment,
+            _tokens(entry),
+            _session(entry) or f"row:{len(grouped[name])}",
+            _ttft_ms(entry),
+            float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
+            prompt,
+            completion,
+        ))
     limits = {}
-    for name, minutes in buckets.items():
-        if len(minutes) < min_minutes:
+    for name, rows in grouped.items():
+        rows.sort(key=lambda row: row[0])
+        times = [row[0] for row in rows]
+        tokens = [float(row[1]) for row in rows]
+        ones = [1.0] * len(rows)
+        minutes = {int(moment // window_seconds) for moment in times}
+        if min_minutes and len(minutes) < min_minutes:
             continue
-        scale = 60 / window_seconds
-        rpm = max(fact["requests"] for fact in minutes.values())
-        tpm = max(fact["tokens"] for fact in minutes.values())
+        solved = _capacity(times, tokens)
+        if solved is None:
+            # No solver, so the program is evaluated in closed form: with two
+            # independent resources the optimum is the largest rate any window
+            # demands. It is the same answer, kept so a tick without scipy still
+            # measures instead of silently writing nothing.
+            rpm = max(
+                max(_window_totals(times, ones, window, times) or [0.0]) * 60 / window
+                for window in _windows()
+            )
+            tpm = max(
+                max(_window_totals(times, tokens, window, times) or [0.0]) * 60 / window
+                for window in _windows()
+            )
+            solved = (max(1, int(tpm)), max(1, int(rpm)))
+        tpm, rpm = solved
+        # The rate is a count of turns; the tokens are turns times tokens per
+        # turn. Recording the factors keeps the figure checkable: a peak that
+        # moved because the client sent longer turns is not a capacity change.
+        turns = len(rows)
+        sessions = len({row[2] for row in rows})
         limits[name] = {
-            "rpm": max(1, int(rpm * scale)),
-            "tpm": max(1, int(tpm * scale)),
+            "rpm": rpm,
+            "tpm": tpm,
             "minutes": len(minutes),
+            "turns": turns,
+            "sessions": sessions,
+            "turns_per_session": round(turns / sessions, 3) if sessions else None,
+            "tokens_per_turn": round(sum(tokens) / turns, 1) if turns else None,
+            "ttft_ms": _median([row[3] for row in rows if row[3] is not None]),
+            "response_ms": _median([row[4] for row in rows if row[4] is not None]),
+            # The largest turn this deployment actually answered, split the way
+            # the bill is: an endpoint proved it can take this much input and
+            # return this much output. Both are measured facts, not limits, so
+            # the pool uses them as tie-breaks (more room wins) and never as a
+            # ceiling to write back.
+            "in_tokens": max((row[5] for row in rows), default=0),
+            "out_tokens": max((row[6] for row in rows), default=0),
         }
     return limits
 
@@ -117,7 +320,7 @@ def observed_deployment_limits(entries, window_seconds: int = WINDOW_SECONDS,
                      window_seconds, min_minutes)
 
 
-def _is_router(row: dict) -> bool:
+def is_router(row: dict) -> bool:
     """Whether this row is a complexity router rather than a deployment.
 
     A router group logs every request it dispatches, so its "rate" is the sum of
@@ -133,14 +336,22 @@ def _is_router(row: dict) -> bool:
     )
 
 
-def unknown(rows) -> dict[str, list[dict]]:
-    """Deployments whose limits the registry does not state, by model group."""
+def unknown(rows, include_stated: bool = False) -> dict[str, list[dict]]:
+    """Deployments whose limits the registry does not state, by model group.
+
+    ``include_stated`` also lists the rows that carry a stated value. A stated
+    TPM/RPM is a key policy -- an allowance the provider enforces uniformly --
+    while the measured figure is what this deployment actually served, and the
+    measurement is the one the pool routes on. The flag is how a caller asks for
+    the measured value to replace the policy value instead of only filling the
+    blank rows.
+    """
     missing: dict[str, list[dict]] = {}
     for row in rows or ():
         info = row.get("model_info") or {}
-        if info.get("tpm") is not None and info.get("rpm") is not None:
+        if not include_stated and info.get("tpm") is not None and info.get("rpm") is not None:
             continue
-        if _is_router(row):
+        if is_router(row):
             continue
         name = row.get("model_name")
         if name and info.get("id"):
@@ -149,7 +360,8 @@ def unknown(rows) -> dict[str, list[dict]]:
 
 
 def apply_limits(client, rows, limits: dict, apply: bool = False,
-                 deployments: dict | None = None) -> dict:
+                 deployments: dict | None = None,
+                 measured_wins: bool = False) -> dict:
     """Write the measured rate onto the deployment rows that state nothing.
 
     Two rules keep a measurement from becoming a false ceiling. Only the fields
@@ -163,9 +375,32 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
     write and patch nothing.
     """
     measured_here = deployments or {}
+    # ``unknown`` lists only the deployments still missing a limit, so it cannot
+    # say how large the group is: when one member is already rated, the other
+    # would look like a lone deployment and be given the group's total.
+    group_sizes: dict[str, int] = {}
+    for row in rows or ():
+        if is_router(row):
+            continue
+        name = row.get("model_name")
+        if name:
+            group_sizes[name] = group_sizes.get(name, 0) + 1
     planned = []
-    for name, members in sorted(unknown(rows).items()):
+    for name, members in sorted(unknown(rows, include_stated=measured_wins).items()):
         group = limits.get(name) or {}
+        size = group_sizes.get(name) or 1
+        # A group's figure is the sum over its deployments, so each deployment's
+        # share is that total spread evenly. Without this, a deployment that ran
+        # less than the sample floor stayed unset forever while its siblings were
+        # rated, and "unmeasured" read as "unlimited".
+        share = {
+            field: math.ceil(group[field] / size)
+            for field in ("rpm", "tpm")
+            if isinstance(group.get(field), (int, float)) and group.get(field)
+        }
+        # Evidence is a property of the group, not a quantity to divide: the
+        # share is supported by every turn the group served.
+        share["turns"] = group.get("turns")
         items = []
         for row in members:
             info = row.get("model_info") or {}
@@ -173,15 +408,41 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
             if not identifier:
                 continue
             own = measured_here.get(identifier)
-            # A multi-deployment group's total is nobody's rate.
-            source = own if own is not None else (group if len(members) == 1 else {})
-            fields = {}
-            if info.get("rpm") is None and source.get("rpm"):
-                fields["rpm"] = source["rpm"]
-            if info.get("tpm") is None and source.get("tpm"):
-                fields["tpm"] = source["tpm"]
+            if own is not None:
+                source, basis = own, "measured"
+            elif size == 1:
+                # One deployment *is* the group, so the total is its own rate.
+                source, basis = group, "measured"
+            else:
+                source, basis = share, "group_share"
+            fields, previous = {}, {}
+            turns = source.get("turns")
+            # A rate read from one or two requests says the endpoint was called,
+            # not how fast it can go; writing that as a ceiling would throttle a
+            # model the provider never limited.
+            if not isinstance(turns, (int, float)) or turns < MIN_TURNS:
+                continue
+            for field in ("rpm", "tpm"):
+                measured = source.get(field)
+                stated = info.get(field)
+                if not measured:
+                    continue
+                # The measurement is a *lower* bound of capacity: the log proves
+                # the endpoint served at least this much, so it may raise a claim
+                # that turned out to be stale, and it fills a field the registry
+                # leaves empty. It may never cut a stated ceiling -- an endpoint
+                # that simply ran light would be throttled to its own quiet hour.
+                target = measured if stated is None else max(measured, stated)
+                if not measured_wins and stated is not None:
+                    continue
+                if target == stated or target == (info.get(field) or None):
+                    continue
+                fields[field] = target
+                if stated is not None and target != stated:
+                    previous[field] = stated
             if fields:
-                items.append({"id": identifier, "fields": fields})
+                items.append({"id": identifier, "fields": fields,
+                              "previous": previous, "basis": basis})
         if items:
             planned.append({"model": name, "deployments": items})
     if not apply or not planned:

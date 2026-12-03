@@ -1,5 +1,43 @@
 # Agent rules
 
+## A decision is a linear program, or it is not a decision
+
+"Solve it" means write the program and solve it. Every rule that picks a model,
+a rung, a tier or a fallback is expressed as linear constraints and an ordered
+objective, then answered by the solver:
+
+- A rule discovered in conversation becomes a **constraint of the same
+  program**, not a filter applied to the candidate list beforehand. A filter
+  removes the evidence of why an option disappeared, cannot be relaxed
+  explicitly, and cannot interact with another role's choice. Dominance, for
+  example, is `x[a] + x[b] <= 1` over the same binaries, not a pruned list.
+- If the program is infeasible, the failure is the finding: name which
+  constraint could not be met, drop the least important one deliberately, and
+  report it. Never fall back to a hand-picked answer without saying so.
+- An estimate is a program too. A measured rate is the optimum of the
+  inequalities the log supports, not an average and not the largest bucket.
+- If a quantity cannot be measured, it is reported as unmeasured and handled by
+  an explicit rule (the exploration slot), never filled with a zero that quietly
+  loses every tie.
+
+## Do the work honestly, and keep doing it
+
+No shortcuts, no luck, no substituting a different level of analysis for the one
+that was asked for:
+
+- Build the thing the request describes. If a measurement is wrong, fix the
+  measurement; if a constraint is missing, add the constraint; do not exchange
+  it for an easier statement that merely looks similar.
+- Verify against the live system, not against a plausible narrative. An
+  assertion about production is worth only the probe, log line or test that
+  produced it.
+- A claim without a number is not a result. Cite the measurement, the file and
+  line, or say plainly that it was not checked.
+- When the first attempt is wrong, correct the cause and say what was wrong.
+  Repeatedly restating the intent is not progress.
+- Prefer the smallest change that makes the statement true, and keep the change
+  atomic: one reason to change, one test that would fail without it.
+
 ## Every assignment is an optimisation, not a preference
 
 The pool exists to buy the required quality at the lowest cost. Any choice of a
@@ -63,6 +101,33 @@ completed task. The hosted evidence for today's skew is the spend log: the
 primary role flipped between two models every few refreshes while the scores
 moved less than the roster resolution, which is what `assign.roles(previous=)`
 now prevents.
+
+## A measurement fills a blank ceiling and raises a stale one -- never cuts it
+
+TPM and RPM are measured per deployment from the spend log. A measurement is a
+**lower bound** of capacity: it proves the endpoint served at least that much.
+So it may fill a field the registry leaves empty, and it may raise a stated value
+the log has already beaten, but it may never lower one. An endpoint that simply
+ran a quiet hour would otherwise be capped at its own quiet hour, and `tpm=12`
+on a model that can serve millions is a self-inflicted 429. The value it replaced
+is reported, so a raise is auditable and reversible.
+
+- Scope is the registry, not the scored shortlist: coupling the limit measurement
+  to the candidates that happen to have an AA score left every `:free` and
+  unbanked model unqueried, and an empty row read as "no ceiling". The scope is
+  every upstream model in `/model/info`, excluding routers, and the coverage is
+  reported (`models_measured` / `models_total`).
+- A rate is written only when the sample can carry it: at least `MIN_TURNS`
+  turns, otherwise the reading is evidence of use, not of capacity.
+- A group's figure is the sum over its deployments, so a deployment without its
+  own reading gets the group total spread evenly across the group (`group_share`,
+  rounded up). The shares still add up to what was measured, and neither sibling
+  is left saying "unlimited".
+- Capacity is a count, so the estimate solves an integer program over every
+  window of the log at 60, 120 and 300 seconds; it is never an average, and never
+  the busiest fixed bucket.
+- A model that is never selected measures low and stays unselected, which is why
+  one role is reserved for candidates with no evidence until they have some.
 
 ## Reliability settings come from the spend log
 

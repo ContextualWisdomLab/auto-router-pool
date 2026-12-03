@@ -23,14 +23,18 @@ from . import aa
 from . import jsonstore
 from . import retirements
 from .assign import (
-    RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, equated, place,
-    resolution, roles, schedule, set_reasoning_multipliers,
+    RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, place,
+    require_role_optimizer, resolution, roles, schedule,
+    set_reasoning_multipliers,
 )
+from .psychometrics import digest, link, reference_form
 from . import tuning
-from .calibrate import calibrate as calibrate_effort
+from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import apply_limits
+from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
+    auto_fallback_edges,
     backup,
     classifier_drift,
     context_drift,
@@ -104,7 +108,9 @@ from .quarantine import (
 )
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
-from .tiers import FRONTIER, ROUTERS, TIER_TASKS, policies, routers, top_effort
+from .tiers import (
+    FRONTIER, ROUTERS, TIER_DIMENSIONS, dimension_map, policies, routers,
+)
 
 
 def default_home() -> Path:
@@ -287,6 +293,13 @@ def measured_pricing(rows, observed_usage, base_models) -> dict:
     }
     scored_via = {name for name, base in base_models.items() if base != name}
     return {"free": free, "measured": measured, "scored_via": scored_via}
+
+
+def _rounded(value):
+    """Round the report's numbers, keeping a measurement vector a vector."""
+    if isinstance(value, dict):
+        return {name: round(item, 2) for name, item in value.items()}
+    return None if value is None else round(value, 2)
 
 
 def load_json(path: Path) -> dict:
@@ -545,6 +558,16 @@ def run(args) -> int:
         print(json.dumps({"error": "missing environment", "names": missing}))
         return 1
 
+    # The pool is the solution of a program. Without the solver there is no
+    # assignment, and the previous one stays live: refusing here -- before the
+    # gateway is read -- is what keeps a rule-based answer from being published
+    # under the optimizer's name.
+    try:
+        require_role_optimizer()
+    except RuntimeError as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=False))
+        return 1
+
     settings.home.mkdir(parents=True, exist_ok=True)
     lock_path = settings.home / "auto-pool-refresh.lock"
     lock_path.touch()
@@ -639,15 +662,6 @@ def run(args) -> int:
             output["tuning"] = tuning.tune(litellm, apply=args.apply)
         print(json.dumps(output, ensure_ascii=False))
         return 0
-
-    # Do not start catalog or routing mutations if optimization cannot run.
-    from .assign import RoleAssignmentFailed, RoleOptimizerUnavailable, require_role_optimizer
-
-    try:
-        require_role_optimizer()
-    except RoleOptimizerUnavailable as error:
-        print(json.dumps({"error": str(error)}))
-        return 1
 
     rows = models(litellm)
     clock.mark("models")
@@ -797,8 +811,15 @@ def run(args) -> int:
             rows = models(litellm)
         clock.mark("quarantine")
 
+        # The traffic log judges every pooled group, not only the ones a tier
+        # routes right now: a deployment a client calls by name is still one the
+        # gateway forwards to, and one answering 500 on every call is capacity
+        # that never comes back on its own.
+        pooled = set(managed) | set(
+            catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
+        )
         live_failure_quarantine = live_failure_sweep(
-            litellm, rows, managed, spend_failure_stats(),
+            litellm, rows, pooled, spend_failure_stats(),
             apply=args.apply,
         )
         if live_failure_quarantine and args.apply:
@@ -824,7 +845,7 @@ def run(args) -> int:
     tier_fallbacks: dict | None = None
     router_cooldowns: dict | None = None
     if args.apply:
-        tier_fallbacks = ensure_tier_fallbacks(litellm, rows)
+        tier_fallbacks = ensure_tier_fallbacks(litellm, rows, catalog=catalog)
         router_cooldowns = exempt_router_cooldowns(
             litellm, rows, settings.home, apply=True
         )
@@ -858,6 +879,10 @@ def run(args) -> int:
     cache_path = settings.home / "auto-pool-aa-cache.json"
     pending_path = settings.home / "auto-pool-fallback-pending"
     fallback_pending = pending_path.exists()
+    # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
+    # a failed request outside the tier the router chose, so an applied tick
+    # must remove it even when no model changed.
+    auto_fallbacks = auto_fallback_edges(litellm) if args.apply else []
     state = load_json(state_path)
     retirement_drift = bool(retired_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
@@ -866,6 +891,7 @@ def run(args) -> int:
     if (
         args.watch
         and not fallback_pending
+        and not auto_fallbacks
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, ROUTERS)
         and not classifier_drift(rows, ROUTERS, catalog)
@@ -1030,7 +1056,7 @@ def run(args) -> int:
             structural.append(name)
             status[name] = error
         elif not variants:
-            status[name] = "no_aa_entry"
+            status[name] = error or "no_aa_entry"
         else:
             candidates[name] = variants
 
@@ -1070,33 +1096,55 @@ def run(args) -> int:
     # Kept aside for the write below, not repeated in the report twice. The
     # per-deployment reading is the one a deployment row may be given: a group
     # total is the sum over its members.
-    measured_limits = effort_calibration.pop("limits", {}) or {}
-    deployment_limits = effort_calibration.pop("deployment_limits", {}) or {}
+    # A limit belongs to a deployment, not to the scored shortlist: measuring it
+    # through ``candidates`` left every ``:free`` and unbanked model with empty
+    # rows, which the pool then read as "no ceiling". The registry itself is the
+    # scope, so an endpoint is estimated even when it never earned a score.
+    limit_upstream = sorted({
+        str(model)
+        for row in rows
+        if (model := (row.get("litellm_params") or {}).get("model"))
+        and not limits_is_router(row)
+    })
+    limit_measurement = measure_limits(litellm, limit_upstream)
+    measured_limits = limit_measurement["limits"]
+    deployment_limits = limit_measurement["deployment_limits"]
     # Preview and unchanged runs report the plan too: a promised
     # ``limits.would_write`` that only appears in applied runs is not visible to
     # the operator who is deciding whether to apply.
+    # The measurement replaces a stated key policy instead of only filling the
+    # deployments that state nothing: the pool routes on what an endpoint proved,
+    # and a policy number that disagrees with the log is a stale ceiling.
     limit_plan = apply_limits(
-        litellm, rows, measured_limits, deployments=deployment_limits
+        litellm, rows, measured_limits,
+        deployments=deployment_limits, measured_wins=True,
     )
     clock.mark("effort")
 
-    # Roles are solved, not capped: the cheapest model that reaches each role's
-    # measured floor wins, so no price is written into the policy. Price alone
-    # would route to a model that fails every fifth call, so the same solver
-    # holds a reliability floor. The effort calibration already read this
-    # gateway's spend log for the same roster, so its rows answer the failure
-    # question too: asking the route again cost a second pass over the log.
+    # Roles are one program, not four rankings: the pool's expected spend per
+    # answered request is minimised with each role's measured quality vector,
+    # its capacity floor, distinctness and the reliability reading as
+    # constraints of that same program. No price is written into the policy and
+    # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
+    # A constraint the roster could not satisfy is reported here instead of
+    # being silently dropped: the summary names what the program relaxed.
+    role_gaps: list[dict] = []
     try:
         assigned = roles(
             candidates, previous=previous_pool, rates=rates,
-            # A proven TPM/RPM is a goal in its own right: the router prefers a
-            # deployment that has already carried a burst over one nobody has tested.
+            # A proven TPM/RPM is a floor of the role program: the endpoint must
+            # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
+            gaps=role_gaps,
         )
-    except RoleAssignmentFailed as error:
-        print(json.dumps({"error": str(error), "status": status}, ensure_ascii=False))
+    except RuntimeError as error:
+        # An infeasible program is a result, not a reason to hand-pick: the
+        # previous assignment stays live and the constraint is reported.
+        print(json.dumps({
+            "error": str(error), "status": status, "role_gaps": role_gaps,
+        }, ensure_ascii=False))
         return 1
     pool = {
         role: (value[0] if value else None) for role, value in assigned.items()
@@ -1142,7 +1190,6 @@ def run(args) -> int:
     pricing = measured_pricing(rows, observed_usage, base_models)
     free, measured_prices = pricing["free"], pricing["measured"]
     scored_via = pricing["scored_via"]
-    top = {name: top_effort(variants) for name, variants in candidates.items()}
     frontier = place(
         [premium[0], primary[0], runner_up], candidates, free_models=free
     )
@@ -1162,27 +1209,58 @@ def run(args) -> int:
         ]
         for kind in ("image", "video")
     }
-    # A task-specific scale is usable only when every candidate reports at
-    # least one AA task eval: otherwise the unscored majority would vanish from
-    # every tier. When it is complete, each tier floor is the equated score of
-    # the LP-selected role, not its aggregate index.
+    # Each router's tiers are defined on a MECE set of task constructs. Every
+    # eval is linked to its own percentile dimension and never averaged, so a
+    # candidate that is missing one eval lacks that dimension only and still
+    # competes on the constructs it does report. Each tier floor is the LP
+    # anchor rung's dimension vector, so it is a system of inequalities rather
+    # than a composite score.
+    #
+    # The scale is anchored to a fixed reference form: every model the score
+    # cache holds -- open-weight and currently unroutable included -- not the
+    # routing shortlist. A percentile computed on the shortlist would move the
+    # same observation whenever an unrelated model joined or left, which is why
+    # this is a link to a fixed form and not an equating.
+    population = {
+        slug: entry.get("variants") or {}
+        for slug, entry in (cache or {}).items()
+        if isinstance(entry, dict)
+    }
+    # A cold cache would otherwise leave nothing to anchor to. Every model this
+    # tick measured joins the population, so the reference form exists on the
+    # first run; it is the union of all measured models, never just the
+    # shortlist being routed.
+    for name, variants in (candidates or {}).items():
+        population.setdefault(name, variants)
     task_ladders, task_floors, task_caps = {}, {}, {}
-    for router_name, tasks in TIER_TASKS.items():
-        scaled = equated(candidates, tasks)
-        if set(scaled) != set(candidates):
+    score_link: dict = {}
+    for router_name in TIER_DIMENSIONS:
+        dimensions = dimension_map(router_name)
+        reference = reference_form(population, dimensions)
+        scaled = link(candidates, dimensions, reference)
+        score_link[router_name] = {
+            "dimensions": sorted(dimensions),
+            "reference": {name: len(scores) for name, scores in reference.items()},
+            "digest": digest(reference) if reference else None,
+        }
+        if not scaled:
             continue
         anchors, caps = {}, {}
         for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
             rung = chosen[3] if chosen else None
             entry = scaled.get(chosen[0], {}).get(rung.get("effort")) if rung else None
             if not entry:
-                break
-            anchors[role] = entry["index"]
+                continue
+            anchors[role] = dict(entry.get("dims") or {})
             caps[role] = efficiency(entry)
-        else:
-            task_ladders[router_name] = scaled
-            task_floors[router_name] = anchors
-            task_caps[router_name] = caps
+        if not anchors:
+            # No anchor rung reports a dimension of this router, so there is no
+            # task floor to set. The aggregate ladder stays in charge; that is a
+            # different measurement (AA's published index), not a template.
+            continue
+        task_ladders[router_name] = scaled
+        task_floors[router_name] = anchors
+        task_caps[router_name] = caps
     # The aggregate path is the default when task coverage is incomplete. Its
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
@@ -1207,12 +1285,11 @@ def run(args) -> int:
         if isinstance(pin, (int, float)) and isinstance(pout, (int, float)):
             group_prices[name] = (float(pin), float(pout))
 
-    # Tiers whose measured members were all filtered out keep their template;
-    # collect them so the summary says so instead of the stale list looking
-    # deliberate.
+    # Tiers the measurements could not fill are withheld; collect the reasons so
+    # an absent tier is explained instead of a template quietly standing in.
     tier_gaps: list[dict] = []
     router_map = routers(
-        primary[0], premium[0], budget[0], runner_up, micro, top,
+        primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
         windows={name: input_window(rows, name) for name in candidates},
         specialized=media_specialized,
@@ -1323,9 +1400,10 @@ def run(args) -> int:
             "budget": round(budget[2], 1),
         },
         "frontier": {
-            "target": None if frontier["target"] is None else round(frontier["target"], 2),
+            "target": _rounded(frontier["target"]),
+            "band": _rounded(frontier["band"]),
             "spread": round(frontier["spread"], 2),
-            "efforts": dict(router_map["auto"][FRONTIER]),
+            "efforts": dict(router_map["auto"].get(FRONTIER, ())),
         },
         "specialized": specialized,
         # Free groups the pool cannot route yet, so a registered-but-blocked or
@@ -1370,11 +1448,17 @@ def run(args) -> int:
         # The catalogue's own decision models: what to look for (and register)
         # when no deployed deployment can classify yet.
         "decision_catalog": decision_catalog(catalog),
+        # The reference form each linked scale was anchored to: sample size per
+        # construct and a digest, so a moved score is traced to the measurement.
+        "score_link": score_link,
         "tier_plan": {
             "tiers": len(tier_plan),
             "band": round(resolution(candidates), 2),
+            "dimensions": {
+                name: sorted(dimension_map(name)) for name in TIER_DIMENSIONS
+            },
             "task_scale": {
-                name: len(task_ladders.get(name, {})) for name in TIER_TASKS
+                name: len(task_ladders.get(name, {})) for name in TIER_DIMENSIONS
             },
             "candidates": len(candidates),
             "assignments": [
@@ -1389,6 +1473,10 @@ def run(args) -> int:
             ],
         },
         "effort_calibration": effort_calibration,
+        # A model measured under a different AA slug is named here, so "the
+        # registry name and the benchmark page differ" is visible instead of
+        # looking like a model AA never scored.
+        "aa_slugs": aa.resolved_slugs(),
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
@@ -1397,6 +1485,9 @@ def run(args) -> int:
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
+        # Constraints the role program had to relax: the roster could not meet
+        # every separation or capacity floor it asked for.
+        "role_gaps": role_gaps,
         "traffic_in_use": (
             "unknown" if in_use is None else sorted(in_use)
         ),
@@ -1424,7 +1515,12 @@ def run(args) -> int:
         }, ensure_ascii=False))
         return 0 if live["ok"] else 1
 
-    if not changes and not (args.apply and fallback_pending):
+    # A limit write is an apply action of its own: when the routers already
+    # match, a deployment that still states no rate would otherwise never be
+    # patched, and every run would report the same plan as unchanged.
+    limits_pending = bool(limit_plan.get("would_write"))
+    pending = fallback_pending or limits_pending or bool(auto_fallbacks)
+    if not changes and not (args.apply and pending):
         if not fallback_pending:
             save_state(state_path, current_fp, hashes, pool=pool)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
@@ -1432,6 +1528,9 @@ def run(args) -> int:
 
     output = {**summary, "result": "applied"}
     try:
+        # A marker left by an earlier tick means that tick patched the config and
+        # could not verify the route. It is read before this tick writes one.
+        retry_pending = pending_path.exists()
         if changes:
             validate(litellm, changes)
             output["backup"] = str(backup(changes, settings.home))
@@ -1443,14 +1542,6 @@ def run(args) -> int:
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
             apply_changes(litellm, changes)
-            # A deployment the registry leaves unrated cannot be load-balanced: the
-            # router has no ceiling to divide traffic by. The spend log already
-            # proved what this deployment sustained, so that floor is written for
-            # the groups that still state nothing.
-            output["limits"] = apply_limits(
-                litellm, rows, measured_limits,
-                apply=True, deployments=deployment_limits,
-            )
             clock.mark("apply")
             if any("config" in change for change in changes):
                 # Accepted config is not the same as working routing: send one
@@ -1458,6 +1549,25 @@ def run(args) -> int:
                 output["routing"] = routing_check(
                     litellm, routes=recent_routes(litellm)
                 )
+            elif retry_pending:
+                # The retry sees no config change to apply, so the check has to
+                # run here or the marker would be cleared unverified.
+                output["routing"] = routing_check(
+                    litellm, routes=recent_routes(litellm)
+                )
+        if args.apply and (changes or limits_pending):
+            # A deployment the registry leaves unrated cannot be load-balanced: the
+            # router has no ceiling to divide traffic by. The spend log already
+            # proved what this deployment sustained, so that floor is written for
+            # the groups that still state nothing.
+            output["limits"] = apply_limits(
+                litellm, rows, measured_limits,
+                apply=True, deployments=deployment_limits, measured_wins=True,
+            )
+            if output["limits"].get("failed"):
+                # A refused PATCH is not an applied tick: keep the pending marker
+                # so the next run retries the deployments that still lack a rate.
+                output["result"] = "limits_failed"
         clear_auto_fallback(litellm)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
@@ -1465,11 +1575,20 @@ def run(args) -> int:
 
     clock.mark("routing")
     save_state(state_path, current_fp, hashes, pool=pool)
-    pending_path.unlink()
+    # A route that was accepted but does not dispatch is not an applied tick:
+    # the marker stays so the next run retries, and the exit code says so.
+    routing = output.get("routing") or {}
+    routing_failed = "ok" in routing and not routing["ok"]
+    if routing_failed:
+        output["result"] = "routing_failed"
+    if output.get("result") in ("limits_failed", "routing_failed"):
+        pending_path.touch()
+    else:
+        pending_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))
-    return 0
+    return 1 if routing_failed else 0
 
 
 def main(argv=None) -> int:

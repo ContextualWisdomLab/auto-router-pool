@@ -8,17 +8,39 @@ def row(name, identifier="id-1", tpm=None, rpm=None):
             "model_info": {"id": identifier, "tpm": tpm, "rpm": rpm}}
 
 
-def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None):
-    return {
+def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None,
+          session=None, ttft=None, prompt=None, completion=None):
+    row = {
         "model_group": group,
         "model_id": model_id,
         "status": "success" if ok else "failure",
         "startTime": f"2026-12-02T05:{minute:02d}:{second:02d}+00:00",
         "total_tokens": tokens,
     }
+    if prompt is not None:
+        row["prompt_tokens"] = prompt
+    if completion is not None:
+        row["completion_tokens"] = completion
+    if session:
+        row["session_id"] = session
+    if ttft is not None:
+        row["completionStartTime"] = f"2026-12-02T05:{minute:02d}:{ttft:02d}+00:00"
+    return row
 
 
 class ObservedLimitsTest(unittest.TestCase):
+    def test_the_largest_answered_turn_is_measured_in_both_directions(self):
+        # The biggest prompt and the biggest answer are separate facts: a model
+        # can take long input and answer short. Both are recorded as the maximum
+        # the endpoint was proved to serve.
+        found = limits.observed_limits([
+            entry(1, prompt=9000, completion=10),
+            entry(2, prompt=200, completion=4000),
+            entry(3, prompt=100, completion=50),
+        ])["g"]
+        self.assertEqual(found["in_tokens"], 9000)
+        self.assertEqual(found["out_tokens"], 4000)
+
     def test_the_busiest_minute_is_the_rate_the_provider_allowed(self):
         found = limits.observed_limits([
             entry(1), entry(1, tokens=300), entry(1),
@@ -27,6 +49,40 @@ class ObservedLimitsTest(unittest.TestCase):
         self.assertEqual(found["g"]["rpm"], 3)
         self.assertEqual(found["g"]["tpm"], 500)
         self.assertEqual(found["g"]["minutes"], 3)
+
+    def test_a_burst_across_a_bucket_boundary_is_one_burst(self):
+        # Three requests either side of the minute boundary, 40 seconds apart in
+        # total: fixed buckets read two calm minutes, the sliding window reads
+        # the six requests per minute the endpoint actually served.
+        found = limits.observed_limits([
+            entry(0, second=40), entry(0, second=50), entry(1, second=0),
+            entry(1, second=10), entry(1, second=15), entry(1, second=20),
+            entry(5), entry(6), entry(7),
+        ])
+        self.assertEqual(found["g"]["rpm"], 6)
+        self.assertEqual(found["g"]["tpm"], 600)
+
+    def test_the_turns_behind_a_rate_are_reported(self):
+        # Two sessions of two turns each, 1200 tokens overall and one second to
+        # first token: the rate is those turns, and the factors explain it.
+        found = limits.observed_limits([
+            entry(1, tokens=300, session="a", ttft=1),
+            entry(2, tokens=300, session="a", ttft=1),
+            entry(3, tokens=300, session="b", ttft=1),
+            entry(4, tokens=300, session="b", ttft=1),
+        ])["g"]
+        self.assertEqual(found["turns"], 4)
+        self.assertEqual(found["sessions"], 2)
+        self.assertEqual(found["turns_per_session"], 2.0)
+        self.assertEqual(found["tokens_per_turn"], 300.0)
+        self.assertEqual(found["ttft_ms"], 1000.0)
+
+    def test_a_row_without_a_session_is_its_own_session(self):
+        found = limits.observed_limits([
+            entry(1), entry(2), entry(3),
+        ])["g"]
+        self.assertEqual(found["sessions"], 3)
+        self.assertEqual(found["turns_per_session"], 1.0)
 
     def test_failed_calls_do_not_count_towards_the_rate(self):
         found = limits.observed_limits([
@@ -106,7 +162,7 @@ class ApplyTest(unittest.TestCase):
     def test_a_preview_writes_nothing(self):
         client = self.Client()
         report = limits.apply_limits(
-            client, [row("a")], {"a": {"rpm": 5, "tpm": 500}}, apply=False
+            client, [row("a")], {"a": {"rpm": 5, "tpm": 500, "turns": 100}}, apply=False
         )
         self.assertEqual(client.patches, [])
         self.assertEqual(
@@ -114,41 +170,83 @@ class ApplyTest(unittest.TestCase):
             {"rpm": 5, "tpm": 500},
         )
 
-    def test_only_the_unstated_fields_are_patched(self):
-        # The operator already claimed tpm=10; the measurement is a floor and
-        # must not overwrite a stated ceiling.
+    def test_a_measurement_fills_only_the_unstated_field(self):
+        # The operator already claimed tpm=10 and the log never beat it, so that
+        # ceiling stands; the unstated rpm is the one that gets a value.
         client = self.Client()
         limits.apply_limits(
             client, [row("a", "id-1", tpm=10)],
-            {"a": {"rpm": 5, "tpm": 500}}, apply=True,
+            {"a": {"rpm": 5, "tpm": 4, "turns": 100}}, apply=True,
         )
         self.assertEqual(client.patches[0][1]["model_info"], {"id": "id-1", "rpm": 5})
 
-    def test_a_group_total_is_not_written_onto_each_deployment(self):
+    def test_a_measured_rate_above_the_stated_one_raises_it(self):
+        # Served traffic is proof the allowance is larger than the claim, so the
+        # claim is the stale number, not the measurement.
         client = self.Client()
         report = limits.apply_limits(
-            client, [row("a", "id-1"), row("a", "id-2")],
-            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
+            client, [row("a", "id-1", tpm=10)],
+            {"a": {"rpm": 5, "tpm": 500, "turns": 100}}, apply=True,
+            measured_wins=True,
+        )
+        self.assertEqual(client.patches[0][1]["model_info"],
+                         {"id": "id-1", "rpm": 5, "tpm": 500})
+        self.assertEqual(report["would_write"][0]["deployments"][0]["previous"],
+                         {"tpm": 10})
+
+    def test_a_thin_sample_is_not_written(self):
+        # Three turns say the endpoint was called, not how fast it can go.
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a")],
+            {"a": {"rpm": 1, "tpm": 12, "turns": 3}}, apply=True,
         )
         self.assertEqual(client.patches, [])
         self.assertEqual(report["would_write"], [])
+
+    def test_a_group_total_is_split_across_its_deployments(self):
+        # The group figure is the sum over members, so a member's share is the
+        # total spread evenly: the pair still adds up to what was measured, and
+        # neither endpoint is left saying "no ceiling".
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a", "id-1"), row("a", "id-2")],
+            {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
+        )
+        written = {item["id"]: item["fields"] for item in report["written"]}
+        self.assertEqual(written, {"id-1": {"rpm": 50, "tpm": 4500},
+                                   "id-2": {"rpm": 50, "tpm": 4500}})
+        self.assertEqual(report["would_write"][0]["deployments"][0]["basis"],
+                         "group_share")
+
+    def test_a_partly_rated_group_is_not_treated_as_a_lone_deployment(self):
+        # ``unknown`` lists only the unrated member, so the group would look
+        # single-deployment and the group total would be written as its rate.
+        client = self.Client()
+        report = limits.apply_limits(
+            client, [row("a", "id-1", rpm=1, tpm=10), row("a", "id-2")],
+            {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
+        )
+        written = {item["id"]: item["fields"] for item in report["written"]}
+        self.assertEqual(written, {"id-2": {"rpm": 50, "tpm": 4500}})
 
     def test_a_per_deployment_measurement_wins_over_the_group_total(self):
         client = self.Client()
         report = limits.apply_limits(
             client, [row("a", "id-1"), row("a", "id-2")],
-            {"a": {"rpm": 100, "tpm": 9000}}, apply=True,
-            deployments={"id-2": {"rpm": 50, "tpm": 4000}},
+            {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
+            deployments={"id-2": {"rpm": 50, "tpm": 4000, "turns": 80}},
         )
-        self.assertEqual(len(report["written"]), 1)
-        self.assertEqual(client.patches[0][0], "/model/id-2/update")
-        self.assertEqual(client.patches[0][1]["model_info"]["rpm"], 50)
+        written = {item["id"]: item["fields"] for item in report["written"]}
+        # id-2 has its own reading, so it is not given the group share.
+        self.assertEqual(written["id-2"], {"rpm": 50, "tpm": 4000})
+        self.assertEqual(written["id-1"], {"rpm": 50, "tpm": 4500})
 
     def test_an_applied_run_writes_every_unknown_deployment_of_a_single_group(self):
         client = self.Client()
         report = limits.apply_limits(
             client, [row("a", "id-1")],
-            {"a": {"rpm": 5, "tpm": 500}}, apply=True,
+            {"a": {"rpm": 5, "tpm": 500, "turns": 100}}, apply=True,
         )
         self.assertEqual(len(report["written"]), 1)
         self.assertEqual(client.patches[0][1]["model_info"]["tpm"], 500)

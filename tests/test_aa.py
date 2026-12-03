@@ -179,5 +179,76 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(error, "no_aa_entry")
 
 
+class SlugResolutionTest(unittest.TestCase):
+    INDEX = {
+        "nemotron-3-5-lightning",
+        "nemotron-3-5-super-vl",
+        "nemotron-3-5-bolt-e4b-4gb",
+        "nemotron-3-5-bolt-e4b-q4km",
+        "gpt-6-luna",
+    }
+
+    def test_an_exact_slug_needs_no_resolution(self):
+        self.assertEqual(
+            aa.resolve_slug("gpt-6-luna", self.INDEX), ("gpt-6-luna", None)
+        )
+
+    def test_a_provider_suffix_resolves_to_the_published_page(self):
+        # The gateway registers the provider's identifier; AA publishes one page
+        # per comparison entry.
+        self.assertEqual(
+            aa.resolve_slug("nemotron-3-5-super-vl-120b-a12b", self.INDEX),
+            ("nemotron-3-5-super-vl", "resolved"),
+        )
+        self.assertEqual(
+            aa.resolve_slug("nemotron-3-5-lightning-launch", self.INDEX),
+            ("nemotron-3-5-lightning", "resolved"),
+        )
+
+    def test_two_candidate_pages_are_ambiguous_not_guessed(self):
+        # -4gb and -q4km are different entries, not aliases.
+        self.assertEqual(
+            aa.resolve_slug("nemotron-3-5-bolt-e4b", self.INDEX),
+            (None, "ambiguous"),
+        )
+
+    def test_a_creator_index_page_is_not_a_model_page(self):
+        # The sitemap lists ``/models/nvidia`` too, and the prefix rule would read
+        # ``nvidia-nemotron-nano-3-30b`` as an extension of it. Creator pages are
+        # dropped at index time, so the name stays unresolved instead of being
+        # scored from a creator overview.
+        self.assertEqual(
+            aa.resolve_slug("nvidia-nemotron-nano-3-30b", {"nvidia"}), (None, None)
+        )
+
+    def test_a_model_aa_does_not_list_is_not_resolved(self):
+        self.assertEqual(aa.resolve_slug("toolcall", self.INDEX), (None, None))
+
+    def test_a_404_retries_the_resolved_slug(self):
+        resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        seen = []
+
+        def fetch(url):
+            seen.append(url)
+            if url.endswith("/nemotron-3-5-super-vl-120b-a12b"):
+                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
+            return resolved
+
+        original = aa.model_index
+        aa.model_index = lambda *args, **kwargs: self.INDEX
+        try:
+            variants, error = aa.get_variants("nemotron-3-5-super-vl-120b-a12b", {}, fetch=fetch)
+        finally:
+            aa.model_index = original
+        self.assertIsNone(error)
+        self.assertTrue(variants)
+        self.assertTrue(seen[-1].endswith("/nemotron-3-5-super-vl"))
+        self.assertEqual(
+            aa.resolved_slugs().get("nemotron-3-5-super-vl-120b-a12b"),
+            "nemotron-3-5-super-vl",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,44 +15,31 @@ def ladder(**rungs):
 
 class RoleLibraryTest(unittest.TestCase):
     def test_solver_unavailable_refuses_unverified_role_assignment(self):
-        # The legacy rule chose "reliable" (50) for primary below its floor (78).
+        # There is no rule-based substitute: a hand-written ranking must never
+        # be published under the optimizer's name.
         roster = {
             "premium": ladder(max=100.0),
             "primary": ladder(max=80.0),
             "reliable": {"max": {"index": 50.0, "in": 1.03, "out": 1.03}},
-        }
-        rates = {
-            "premium": {"rate": 0.999, "samples": 40},
-            "primary": {"rate": 0.92, "samples": 40},
-            "reliable": {"rate": 0.99, "samples": 40},
         }
         with mock.patch("auto_router_pool.optimize._solver", return_value=None):
-            with self.assertRaisesRegex(RuntimeError, "role_assignment_solver_unavailable"):
-                assign.roles(roster, rates=rates)
+            with self.assertRaisesRegex(
+                RuntimeError, "role_assignment_solver_unavailable"
+            ):
+                assign.roles(roster)
 
-
-    def test_unsuccessful_primary_solver_does_not_activate_legacy_choice(self):
+    def test_an_infeasible_program_is_reported_not_replaced_by_a_rule(self):
         roster = {
             "premium": ladder(max=100.0),
             "primary": ladder(max=80.0),
             "reliable": {"max": {"index": 50.0, "in": 1.03, "out": 1.03}},
         }
-        rates = {
-            "premium": {"rate": 0.999, "samples": 40},
-            "primary": {"rate": 0.92, "samples": 40},
-            "reliable": {"rate": 0.99, "samples": 40},
-        }
-        real_solver = optimize._solver()
-        milp, bounds, constraint = real_solver
-
-        def fail_primary(*args, **kwargs):
-            if 78.0 in kwargs["constraints"].lb:
-                return mock.Mock(success=False)
-            return milp(*args, **kwargs)
-
-        with mock.patch.object(optimize, "_solver", return_value=(fail_primary, bounds, constraint)):
-            with self.assertRaisesRegex(RuntimeError, "role_assignment_no_solution:primary"):
-                assign.roles(roster, rates=rates)
+        with mock.patch("auto_router_pool.assign.optimize.choose_pool",
+                        return_value=None):
+            with self.assertRaisesRegex(
+                RuntimeError, "role_assignment_no_solution"
+            ):
+                assign.roles(roster)
 
 
 class SolverAvailabilityTest(unittest.TestCase):

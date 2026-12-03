@@ -3,15 +3,18 @@ import unittest
 from auto_router_pool import live
 
 
-def row(name, blocked=False, window=500000):
-    return {"model_name": name, "model_info": {"blocked": blocked, "max_input_tokens": window}}
+def row(name, blocked=False, window=500000, mode=None):
+    info = {"blocked": blocked, "max_input_tokens": window}
+    if mode:
+        info["mode"] = mode
+    return {"model_name": name, "model_info": info}
 
 
-def router(solvers):
+def router(solvers, tier="SIMPLE"):
     return {
         "model_name": "auto",
         "model_info": {},
-        "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": list(solvers)}}},
+        "litellm_params": {"complexity_router_config": {"tiers": {tier: list(solvers)}}},
     }
 
 
@@ -88,7 +91,7 @@ class RequiredTest(unittest.TestCase):
 
     def test_every_required_chain_ends_on_the_terminal(self):
         for terminal in ("gemini-3.8-flash", "claude-sonnet-5-5"):
-            chains = live.required(terminal, self.rows(), PRICES)
+            chains = live.required({"chat": terminal}, self.rows(), PRICES)
             self.assertTrue(chains)
             for source, targets in chains.items():
                 self.assertEqual(targets[-1], terminal, source)
@@ -97,17 +100,17 @@ class RequiredTest(unittest.TestCase):
     def test_the_chains_come_from_the_roster_not_a_written_list(self):
         # A model nobody listed gets a chain because a router can select it.
         rows = self.rows() + [router(["fresh-model"]), row("fresh-model")]
-        chains = live.required("gemini-3.8-flash", rows, PRICES)
+        chains = live.required({"chat": "gemini-3.8-flash"}, rows, PRICES)
         self.assertIn("fresh-model", chains)
         self.assertIn("gpt-6.2-sol", chains)
 
     def test_a_source_outside_the_tiers_keeps_its_chain(self):
-        chains = live.required("gemini-3.8-flash", self.rows(), PRICES,
+        chains = live.required({"chat": "gemini-3.8-flash"}, self.rows(), PRICES,
                                frozenset({"legacy-source"}))
         self.assertIn("legacy-source", chains)
 
     def test_without_a_roster_there_are_no_chains(self):
-        self.assertEqual(live.required("gemini-3.8-flash", [], PRICES), {})
+        self.assertEqual(live.required({"chat": "gemini-3.8-flash"}, [], PRICES), {})
 
 
 class TierHandoffTest(unittest.TestCase):
@@ -123,6 +126,52 @@ class TierHandoffTest(unittest.TestCase):
         handoffs = live.tier_handoffs([router(["a", "b"])])
         self.assertNotIn("b", handoffs)
         self.assertNotIn("a", handoffs.get("b", []))
+
+
+class TierChainTest(unittest.TestCase):
+    def rows(self):
+        return [router(["a", "b"]), row("a"), row("b"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+
+    def test_a_tier_member_is_not_in_the_other_member_resort_tail(self):
+        # ``a -> [b, ...]`` and ``b -> [a, ...]`` would let a fallback walk
+        # re-enter the group it just exhausted.
+        chains = live.required({"chat": "gemini-3.8-flash"}, self.rows(), PRICES)
+        self.assertEqual(chains["a"][0], "b")
+        self.assertNotIn("a", chains["b"])
+
+    def test_a_pair_two_tiers_order_both_ways_gets_one_edge(self):
+        # Tier A is [x, y] and tier B is [y, x]: both directions are "later",
+        # so the handoff graph itself has to refuse the cycle.
+        tiers = {"model_name": "auto", "model_info": {},
+                 "litellm_params": {"complexity_router_config":
+                                    {"tiers": {"A": ["x", "y"], "B": ["y", "x"]}}}}
+        handoffs = live.tier_handoffs([tiers, row("x"), row("y")])
+        forward = "y" in handoffs.get("x", [])
+        backward = "x" in handoffs.get("y", [])
+        self.assertTrue(forward != backward)
+
+    def test_the_last_tier_member_is_still_a_sibling(self):
+        # In [a, b] only ``a`` is a handoff *key*, but ``b`` is still the sibling
+        # a chain has to lead with; leading with the resort must be rewritten.
+        rows = [router(["a", "b"]), row("a"), row("b"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+        settings = {"fallbacks": [{"a": ["gemini-3.8-flash", "b"]}]}
+        result = live.sanitize(rows, settings, PRICES)
+        self.assertEqual(live.edges_from(result["fallbacks"])["a"][0], "b")
+
+    def test_the_handoff_leads_the_chain(self):
+        chains = live.required({"chat": "gemini-3.8-flash"}, self.rows(), PRICES)
+        self.assertEqual(chains["a"][0], "b")
+
+    def test_a_sibling_first_reorder_is_written(self):
+        settings = {"fallbacks": [{"a": ["claude-sonnet-5-5", "b"]},
+                                  {"b": ["gemini-3.8-flash"]}]}
+        result = live.sanitize(self.rows(), settings, PRICES)
+        graph = live.edges_from(result["fallbacks"])
+        # The members are the same, but the sibling no longer leads: the order
+        # is the handoff policy, so it is not left to the gateway.
+        self.assertEqual(graph["a"][0], "b")
 
 
 class SanitizeTest(unittest.TestCase):
@@ -198,10 +247,102 @@ class SanitizeTest(unittest.TestCase):
         self.assertNotIn("claude-sonnet-5-5", chain)
         self.assertEqual(chain[-1], result["terminal"])
 
+    def test_the_inferred_incumbent_does_not_depend_on_edge_order(self):
+        # Both ends appear once, so the counts tie. Insertion order follows the
+        # graph the run is about to rewrite; the name has to break the tie or
+        # the terminal flips and the whole graph is rewritten every tick.
+        rows = [router(["a"]), row("a"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+        forwards = live.sanitize(
+            rows, {"fallbacks": [{"a": ["claude-sonnet-5-5", "gemini-3.8-flash"]}]}, PRICES
+        )
+        backwards = live.sanitize(
+            rows, {"fallbacks": [{"a": ["gemini-3.8-flash", "claude-sonnet-5-5"]}]}, PRICES
+        )
+        self.assertEqual(forwards["terminal"], "claude-sonnet-5-5")
+        self.assertEqual(backwards["terminal"], forwards["terminal"])
+
     def test_fails_closed_without_a_qualified_resort(self):
         rows = [router(["gpt-6.2-sol"]), row("gpt-6.2-sol"), row("grok-4.7", blocked=True)]
         with self.assertRaises(ValueError):
             live.sanitize(rows, {"fallbacks": [{"gpt-6.2-sol": ["grok-4.7"]}]}, PRICES)
+
+
+class CrossFamilyTest(unittest.TestCase):
+    """A fallback may not change the API family it was written for."""
+
+    def rows(self):
+        return [
+            router(["gpt-6.2-sol"], tier="CHAT"),
+            router(["img-a", "img-b"], tier="IMAGE"),
+            row("gpt-6.2-sol"), row("gemini-3.8-flash"),
+            row("img-a", window=0, mode="image_generation"),
+            row("img-b", window=0, mode="image_generation"),
+        ]
+
+    def test_a_mixed_tier_never_bridges_families(self):
+        tiers = {"model_name": "auto", "model_info": {},
+                 "litellm_params": {"complexity_router_config":
+                                    {"tiers": {"IMAGE": ["img-a", "gpt-6.2-sol"]}}}}
+        rows = [tiers, row("img-a", window=0, mode="image_generation"), row("gpt-6.2-sol")]
+        self.assertEqual(live.tier_handoffs(rows), {})
+
+    def test_an_image_chain_never_ends_on_a_chat_model(self):
+        result = live.sanitize(self.rows(), {"fallbacks": [{"img-a": ["gpt-6.2-sol"]}]}, PRICES)
+        graph = live.edges_from(result["fallbacks"])
+        # The terminal is the last member, so the tier handoff still points at
+        # it instead of the two writers disagreeing about the direction.
+        self.assertEqual(result["terminals"]["image"], "img-b")
+        self.assertEqual(graph.get("img-a"), ["img-b"])
+        self.assertNotIn("img-b", graph)
+
+    def test_a_chat_chain_does_not_point_at_a_media_group(self):
+        result = live.sanitize(self.rows(), {"fallbacks": [{"gpt-6.2-sol": ["img-a"]}]}, PRICES)
+        chain = live.edges_from(result["fallbacks"])["gpt-6.2-sol"]
+        self.assertNotIn("img-a", chain)
+        self.assertEqual(chain, ["gemini-3.8-flash"])
+
+    def test_an_alias_is_neither_a_fallback_source_nor_a_target(self):
+        # ``old-eol`` is a retired name the router redirects before dispatch, so
+        # an edge through it only hides which deployment answered.
+        rows = [router(["a"]), row("a"),
+                row("gemini-3.8-flash"), row("claude-sonnet-5-5")]
+        settings = {
+            "fallbacks": [{"old-eol": ["gemini-3.8-flash"]},
+                          {"a": ["old-eol", "claude-sonnet-5-5"]}],
+            "model_group_alias": {"old-eol": "gemini-3.8-flash"},
+        }
+        result = live.sanitize(rows, settings, PRICES)
+        graph = live.edges_from(result["fallbacks"])
+        self.assertNotIn("old-eol", graph)
+        for targets in graph.values():
+            self.assertNotIn("old-eol", targets)
+        self.assertIn("alias_redirect", {c.get("reason") for c in result["changes"]})
+
+    def test_an_alias_is_never_the_terminal(self):
+        rows = [row("gemini-3.8-flash"), row("claude-sonnet-5-5"), row("alias-model")]
+        settings = {"fallbacks": [],
+                    "model_group_alias": {"alias-model": "gemini-3.8-flash"}}
+        result = live.sanitize(rows, settings, PRICES)
+        self.assertNotEqual(result["terminal"], "alias-model")
+        self.assertNotIn("alias-model", result["terminals"].values())
+
+    def test_clearing_a_terminals_chain_is_recorded(self):
+        rows = [router(["a", "b"]), row("a"), row("b"), row("gemini-3.8-flash")]
+        settings = {"fallbacks": [{"gemini-3.8-flash": ["claude-sonnet-5-5"]}]}
+        result = live.sanitize(rows, settings, PRICES)
+        self.assertEqual(result["terminal"], "gemini-3.8-flash")
+        self.assertIn(
+            {"source": "gemini-3.8-flash", "before": ["claude-sonnet-5-5"],
+             "after": [], "reason": "terminal_chain_cleared"},
+            result["changes"],
+        )
+
+    def test_a_media_group_does_not_need_the_chat_context_floor(self):
+        rows = [row("img-a", window=0, mode="image_generation")]
+        facts = live.group_facts(rows)
+        self.assertFalse(live.usable("img-a", facts))
+        self.assertTrue(live.usable("img-a", facts, "image"))
 
 
 if __name__ == "__main__":

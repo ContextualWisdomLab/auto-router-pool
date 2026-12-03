@@ -1,121 +1,177 @@
-"""Lexicographic linear program over the six goals of the pool.
+"""The pool as one mixed-integer linear program, with money as its only objective.
 
-The pool is not scored: averaging a dollar price, an index point, a success rate
-and a request rate into one number invents units that mean nothing, and a
-weighted sum (or a Pareto front the router cannot act on) only moves the guess
-into the weights. What the router needs is one model per role, and the goals are
-ordered: cost first, then what that cost buys.
+There is exactly one quantity the pool minimises, and it has one unit:
 
-So each role is a small mixed-integer program solved *lexicographically*:
+    minimise   sum over roles of calls[role] * expected USD per answered request
 
-1. minimise input USD, with the role's quality and reliability floors as
-   constraints;
-2. among the solutions that are already optimal on (1), minimise output USD;
-3. then maximise the equipercentile equated intelligence;
-4. then maximise the measured success rate;
-5. then maximise the proven TPM;
-6. then maximise the proven RPM.
+    expected USD[r, c] = (input USD[r, c] + reasoning USD[r, c] + visible output USD[r, c])
+                         / success_rate[c]
 
-Every stage keeps the previous optimum as a constraint, so later goals only
-break ties the earlier ones left open. That is one LP per goal, not a weight
-vector, and the answer is a model, not a blend.
+A dollar is a dollar: the three bills are summed because they are the same unit,
+and dividing by the measured success rate is how a retried request is charged.
+Nothing else enters the objective, so there is no stage order, no weight vector
+and no tie-break sequence in which a quality point is traded for a price by
+being asked a second time.
 
-Scaling: each goal is divided by its own largest value before it reaches the
-solver. A per-goal positive scale cannot change which solution is optimal, and
-it keeps a TPM in the millions from swamping a dollar price in the same problem.
+Everything that is *not* money is a constraint, all at once:
+
+    sum_c x[r, c] = 1                                one candidate per role
+    sum_{c in m} x[r, c] <= 1                        a model holds only one role
+    sum_c score[c, d] * x[r, c] >= floor[r, d]       every construct of every role
+    sum_c tpm[c] * x[r, c] >= need[r, "tpm"]         capacity the role proved it used
+    sum_c rpm[c] * x[r, c] >= need[r, "rpm"]
+    x[r, c] = 0                                      measured-failing / unmeasured candidates
+    sum_{c in reserve} x[role, c] = 1                exploration slot
+
+The quality floor is a *vector*: one row per construct, each a separate
+inequality, so a model strong on coding cannot buy its way past weak reasoning,
+and no row sums or averages two coordinates. A candidate that does not report a
+construct has no column for it and is written ineligible, never as a zero: a
+measurement the roster does not have must not become one.
+
+A rule is written as a constraint of this program rather than as a filter on the
+candidate list, because a filtered list cannot say why an option disappeared and
+cannot be relaxed explicitly. The two bound-shaped rules -- a candidate the log
+proved fails, and one that reports no value for a required construct -- are
+upper bounds of zero: the program's own way of saying "this column may not be
+chosen", reported with the pool instead of removed from it.
+
+Dominance is *not* a row here. Two candidates of different models are not
+interchangeable -- the stronger one may be needed by another role -- so a
+pairwise row across roles would forbid a correct assignment. Dominance belongs
+where one choice is made over interchangeable rungs of the same model, and
+there it is applied (`assign._undominated`); the dominator is always available,
+so nothing is lost by it.
+
+If the program is infeasible the failure is the answer: the caller is told which
+constraint set was dropped, in a fixed and reported order (capacity, then
+distinctness from the weakest pair outwards), and the settled program is
+reported as relaxed. Never a hand-picked model, never a stage order, never an
+average.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# (field, "min" or "max") in priority order. The order is the policy: change it
-# here and every role follows.
-GOALS = (
-    ("in_usd", "min"),
-    ("out_usd", "min"),
-    ("intel", "max"),
-    ("success", "max"),
-    ("tpm", "max"),
-    ("rpm", "max"),
-)
-
-# Two solutions within this distance of the stage optimum count as tied, so
-# floating-point noise cannot make stage 2 chase a dollar nobody can measure.
-_TOLERANCE = 1e-9
+# Role names by priority, used only to name a relaxed separation in the report.
+ROLES = {0: "premium", 1: "primary", 2: "runner_up", 3: "budget"}
 
 
 @dataclass
 class Goal:
-    """One role: the candidates, the measure per candidate, and the floors."""
+    """One role: candidates, their measured columns, and the floors.
+
+    ``dims`` maps a construct to one score per candidate, ``floors`` maps the
+    same construct to the level every selected candidate must reach, ``banned``
+    marks a candidate the program may not choose, and ``need`` holds the
+    measured capacity a role must not fall below. Every list/column is measured;
+    nothing here is a weight or a preference.
+    """
 
     names: list = field(default_factory=list)
     in_usd: list = field(default_factory=list)
+    reason_usd: list = field(default_factory=list)
     out_usd: list = field(default_factory=list)
-    intel: list = field(default_factory=list)
     success: list = field(default_factory=list)
+    dims: dict = field(default_factory=dict)
+    floors: dict = field(default_factory=dict)
+    banned: list = field(default_factory=list)
+    need: dict = field(default_factory=dict)
     tpm: list = field(default_factory=list)
     rpm: list = field(default_factory=list)
-    floor_intel: float | None = None
-    floor_success: float | None = None
+    in_tokens: list = field(default_factory=list)
+    out_tokens: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        """Pad every measure to the candidate count.
+        """Pad every column to the candidate count.
 
-        A caller that has no TPM measurement should not have to write a zero for
-        each candidate, and an unpadded column is a shape error deep inside the
-        solver rather than a statement about the pool. A short column is padded
-        with zeros, which is exactly "no evidence": it neither wins nor loses a
-        goal on its own.
+        A caller with no capacity measurement should not have to write a zero
+        for each candidate, and an unpadded column is a shape error inside the
+        solver rather than a statement about the pool. Success defaults to 1.0
+        for an unmeasured candidate: absence of logged calls is not evidence of
+        failure, and charging an invented failure would exclude the candidate
+        the exploration slot exists to measure.
         """
         size = len(self.names)
-        for name, _ in GOALS:
-            values = list(getattr(self, name))
+        for name in ("in_usd", "reason_usd", "out_usd", "tpm", "rpm",
+                     "in_tokens", "out_tokens"):
+            values = [float(value) for value in getattr(self, name)]
             if len(values) < size:
                 values.extend([0.0] * (size - len(values)))
             setattr(self, name, values[:size])
+        success = [float(value) if value else 1.0 for value in self.success]
+        if len(success) < size:
+            success.extend([1.0] * (size - len(success)))
+        self.success = success[:size]
+        banned = [bool(value) for value in self.banned]
+        if len(banned) < size:
+            banned.extend([False] * (size - len(banned)))
+        self.banned = banned[:size]
+        reported = self.dims or {}
+        self.dims = {}
+        for name, values in reported.items():
+            column, missing = self._column(values)
+            self.dims[name] = column
+            # A candidate that does not report a construct has no column for
+            # it. It is marked ineligible instead of being read as a zero: a
+            # measurement the roster does not have must not become one, and a
+            # floor of zero would otherwise admit the unmeasured candidate.
+            self.banned = [was or missed for was, missed in zip(self.banned, missing)]
 
-    def column(self, name: str) -> list:
+    def _column(self, values):
+        size = len(self.names)
+        column = [float(value) for value in values]
+        missing = [False] * min(len(column), size)
+        if len(column) < size:
+            missing.extend([True] * (size - len(column)))
+            column.extend([0.0] * (size - len(column)))
+        return column[:size], (missing + [False] * size)[:size]
+
+    def column(self, name: str) -> list[float]:
         return list(getattr(self, name))
+
+    def run_usd(self) -> list[float]:
+        """``input + reasoning + visible output`` USD for one run of each candidate."""
+        return [
+            self.in_usd[index] + self.reason_usd[index] + self.out_usd[index]
+            for index in range(len(self.names))
+        ]
+
+    def expected(self) -> list[float]:
+        """USD per *answered* request: the run bill divided by the measured rate."""
+        return [
+            self.run_usd()[index] / self.success[index]
+            for index in range(len(self.names))
+        ]
 
     def __len__(self) -> int:
         return len(self.names)
 
 
 def _solver():
-    """The MILP entry point, or ``None`` when scipy is not installed."""
+    """The MILP entry point. ``None`` means the declared dependency is missing."""
     try:
         from scipy.optimize import Bounds, LinearConstraint, milp
-    except ImportError:  # pragma: no cover - exercised only without the extra
+    except ImportError:  # pragma: no cover - scipy is a declared dependency
         return None
     return milp, Bounds, LinearConstraint
 
 
-def _scaled(values) -> list[float]:
-    top = max((abs(value) for value in values), default=0.0)
-    if not top:
-        return [0.0 for _ in values]
-    return [value / top for value in values]
-
-
 def available() -> bool:
-    """Whether the lexicographic program can be solved here."""
+    """Whether the program can be solved here."""
     return _solver() is not None
 
 
-def choose(goal: Goal) -> int | None:
-    """Index of the candidate that wins every goal in ``GOALS`` order.
+def _constraints(goal: Goal, floors=None, capacity=True):
+    """Rows and bounds of the single program over one role's candidates.
 
-    Returns ``None`` if the program does not produce a solution. A caller must
-    not treat that as proof that any candidate satisfies the role's floors.
+    Returns ``(rows, lows, highs, upper)``. ``upper`` is the per-candidate upper
+    bound: 1 normally, 0 for a candidate the log measured below the reliability
+    floor. A bound of zero is retained in the program (rather than the candidate
+    being dropped from the list) so the report can state how many candidates the
+    reliability reading removed.
     """
-    solver = _solver()
-    if solver is None or not len(goal):
-        return None
-    milp, Bounds, LinearConstraint = solver
-
-    import numpy as np
-
     size = len(goal)
     rows: list[list[float]] = []
     lows: list[float] = []
@@ -126,44 +182,241 @@ def choose(goal: Goal) -> int | None:
         lows.append(low)
         highs.append(high)
 
-    # Exactly one model takes the role.
     constrain([1.0] * size, 1.0, 1.0)
-    if goal.floor_intel is not None:
-        constrain(goal.column("intel"), goal.floor_intel)
-    if goal.floor_success is not None:
-        constrain(goal.column("success"), goal.floor_success)
-
-    integrality = np.ones(size, dtype=int)
-    bounds = Bounds(np.zeros(size), np.ones(size))
-
-    for name, sense in GOALS:
-        coefficients = _scaled(goal.column(name))
-        # ``milp`` only minimises, so a "maximise" goal is its negation. The sign
-        # is applied to the objective only; the constraint that pins the optimum
-        # for later stages stays in the goal's own units.
-        sign = -1.0 if sense == "max" else 1.0
-        objective = sign * np.asarray(coefficients, dtype=float)
-        result = milp(
-            c=objective,
-            constraints=LinearConstraint(np.array(rows), lows, highs),
-            integrality=integrality,
-            bounds=bounds,
-        )
-        if not result.success:
-            return None
-        optimum = sign * float(result.fun)
-        # Keep this stage's optimum for every later stage: the goals after it
-        # only break ties it left open.
-        if sense == "min":
-            constrain(coefficients, high=optimum + _TOLERANCE)
-        else:
-            constrain(coefficients, low=optimum - _TOLERANCE)
-
-    weights = np.array(result.x)
-    return int(np.argmax(weights))
+    active = goal.floors if floors is None else floors
+    for name, floor in (active or {}).items():
+        column = goal.dims.get(name)
+        if column is None:
+            continue
+        constrain(column, low=float(floor))
+    if capacity:
+        for name, need in (goal.need or {}).items():
+            column = goal.column(name)
+            if not any(column):
+                continue
+            constrain(column, low=float(need))
+    upper = [0.0 if banned else 1.0 for banned in goal.banned]
+    return rows, lows, highs, upper
 
 
-def choose_model(goal: Goal) -> str | None:
+def choose(goal: Goal, floors=None) -> int | None:
+    """Index of the cheapest admissible candidate, or ``None`` if infeasible.
+
+    One program, one objective (expected USD), all floors as constraints. No
+    stage pins a score behind a stage that pins a price: a quality point never
+    enters the objective, so it can never be spent.
+    """
+    solver = _solver()
+    if solver is None or not len(goal):
+        return None
+    milp, Bounds, LinearConstraint = solver
+
+    import numpy as np
+
+    rows, lows, highs, upper = _constraints(goal, floors)
+    if not any(upper):
+        return None
+    result = milp(
+        c=np.asarray(goal.expected(), dtype=float),
+        constraints=LinearConstraint(np.array(rows), lows, highs),
+        integrality=np.ones(len(goal), dtype=int),
+        bounds=Bounds(np.zeros(len(goal)), np.asarray(upper, dtype=float)),
+    )
+    if not result.success:
+        return None
+    return int(np.argmax(result.x))
+
+
+def choose_model(goal: Goal, floors=None) -> str | None:
     """``choose`` as the model name, which is what the callers route by."""
-    index = choose(goal)
+    index = choose(goal, floors)
     return None if index is None else goal.names[index]
+
+
+def _pool_rows(goals: dict, pairs: list):
+    """Rows shared by every relaxation of the pool program."""
+    rows: list[list[float]] = []
+    lows: list[float] = []
+    highs: list[float] = []
+
+    def constrain(values, low=float("-inf"), high=float("inf")):
+        rows.append(list(values))
+        lows.append(low)
+        highs.append(high)
+
+    for role in goals:
+        constrain(
+            [1.0 if pair[0] == role else 0.0 for pair in pairs], 1.0, 1.0
+        )
+    return rows, lows, highs, constrain
+
+
+def choose_pool(goals: dict, volumes: dict | None = None,
+                reserve: tuple[str, set] | None = None,
+                detail: bool = False, relaxed: list | None = None) -> dict | None:
+    """Every role at once, minimising the pool's total expected spend.
+
+        minimise   sum_{r,c} calls[r] * expected USD[r, c] * x[r, c]
+        s.t.       one candidate per role
+                   a model holds only one role
+                   every role's quality vector
+                   every role's capacity floor
+                   the exploration slot is filled from unmeasured candidates
+
+    ``calls[r]`` is the number of requests the role's incumbent actually served,
+    so the weight is evidence rather than a parameter; a role with no log
+    evidence competes as one run, the smallest non-zero volume. Distinctness is a
+    constraint of this program instead of a model removed from the next role's
+    list, which is what lets the solver give the cheap model to the role that
+    will pay for it the most times.
+
+    A candidate is a **rung**, not a model: ``Goal.names`` may repeat a model once
+    per measured effort, so the effort is chosen by the program too. A model
+    still holds one role, which the distinctness rows enforce by grouping the
+    candidates that share a name.
+
+    Infeasibility is settled in a fixed, reported order: the capacity floors are
+    dropped first, then distinctness from the weakest role pair outwards. Anything
+    dropped is appended to ``relaxed`` so the caller can publish which constraint
+    the roster could not satisfy. With ``detail`` the return maps a role to the
+    winning candidate index rather than to its name.
+    """
+    solver = _solver()
+    if solver is None or not goals:
+        return None
+    milp, Bounds, LinearConstraint = solver
+
+    import numpy as np
+
+    pairs = [
+        (role, index)
+        for role, goal in goals.items()
+        for index in range(len(goal))
+    ]
+    if not pairs:
+        return None
+    volume = {
+        role: float((volumes or {}).get(role) or 0.0) or 1.0 for role in goals
+    }
+    cost = np.asarray(
+        [
+            volume[role] * goals[role].expected()[index]
+            for role, index in pairs
+        ],
+        dtype=float,
+    )
+    upper = [0.0 if goals[role].banned[index] else 1.0 for role, index in pairs]
+    integrality = np.ones(len(pairs), dtype=int)
+
+    rows, lows, highs, constrain = _pool_rows(goals, pairs)
+
+    # Every floor is a row of its own, per role and per construct.
+    for role, goal in goals.items():
+        for name, floor in (goal.floors or {}).items():
+            index_column = goal.dims.get(name)
+            if index_column is None:
+                continue
+            row = [0.0] * len(pairs)
+            for position, (owner, index) in enumerate(pairs):
+                if owner == role:
+                    row[position] = index_column[index]
+            constrain(row, low=float(floor))
+    capacity_rows = []
+    for role, goal in goals.items():
+        for name, need in (goal.need or {}).items():
+            column = goal.column(name)
+            if not any(column):
+                continue
+            row = [0.0] * len(pairs)
+            for position, (owner, index) in enumerate(pairs):
+                if owner == role:
+                    row[position] = column[index]
+            capacity_rows.append(len(rows))
+            constrain(row, low=float(need))
+
+    # A model holds one role. The rows are written per *pair* of roles and
+    # grouped by how important that separation is, so an infeasible roster can
+    # give up its weakest separation instead of all of them at once: a thin
+    # roster keeps premium and primary apart for as long as it can.
+    priority = {"premium": 0, "primary": 1, "runner_up": 2, "budget": 3}
+    holders: dict[str, dict[str, list[int]]] = {}
+    for position, (role, index) in enumerate(pairs):
+        by_role = holders.setdefault(goals[role].names[index], {})
+        by_role.setdefault(role, []).append(position)
+    distinct_rows: dict[int, set[int]] = {}
+    for by_role in holders.values():
+        roles_here = sorted(by_role, key=lambda role: priority.get(role, len(priority)))
+        for left in range(len(roles_here)):
+            for right in range(left + 1, len(roles_here)):
+                row = [0.0] * len(pairs)
+                for position in by_role[roles_here[left]] + by_role[roles_here[right]]:
+                    row[position] = 1.0
+                rank = priority.get(roles_here[right], len(priority))
+                distinct_rows.setdefault(rank, set()).add(len(rows))
+                constrain(row, high=1.0)
+
+    # Dominance is not a row here. Two candidates of *different* models are not
+    # interchangeable: the stronger one may be needed by another role, so
+    # forbidding the pair would forbid a correct assignment. Dominance is
+    # enforced where a single choice is made over interchangeable rungs -- the
+    # per-model rung in ``assign`` -- not across roles.
+
+    if reserve:
+        role, names = reserve
+        positions = [
+            position
+            for position, (owner, index) in enumerate(pairs)
+            if owner == role and goals[role].names[index] in names
+        ]
+        if positions:
+            row = [0.0] * len(pairs)
+            for position in positions:
+                row[position] = 1.0
+            constrain(row, 1.0, 1.0)
+
+    def solve(active_rows, active_lows, active_highs):
+        result = milp(
+            c=cost,
+            constraints=LinearConstraint(
+                np.array(active_rows), active_lows, active_highs
+            ),
+            integrality=integrality,
+            bounds=Bounds(np.zeros(len(pairs)), np.asarray(upper, dtype=float)),
+        )
+        return result if result.success else None
+
+    def without(drop):
+        keep = [index for index in range(len(rows)) if index not in drop]
+        return (
+            [rows[index] for index in keep],
+            [lows[index] for index in keep],
+            [highs[index] for index in keep],
+        )
+
+    dropped = set()
+    result = solve(rows, lows, highs)
+    if result is None and capacity_rows:
+        dropped |= set(capacity_rows)
+        result = solve(*without(dropped))
+        if result is not None and relaxed is not None:
+            relaxed.append("capacity")
+    # Distinctness is given up from the weakest separation to the strongest: a
+    # thin roster keeps premium and primary apart for as long as it can, and the
+    # role that had to share a model is named in the report.
+    for rank in sorted(distinct_rows, reverse=True):
+        if result is not None:
+            break
+        dropped |= distinct_rows[rank]
+        result = solve(*without(dropped))
+        if result is not None and relaxed is not None:
+            relaxed.append("distinctness:%s" % ROLES.get(rank, rank))
+    if result is None:
+        return None
+
+    picked = {}
+    for position, (role, index) in enumerate(pairs):
+        if result.x[position] > 0.5:
+            picked[role] = index if detail else goals[role].names[index]
+    return picked if len(picked) == len(goals) else None
+
+

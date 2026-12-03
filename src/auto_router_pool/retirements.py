@@ -608,13 +608,20 @@ def redirect_plan(
         if identifier:
             id_names.setdefault(identifier, set()).add(str(row.get("model_name") or ""))
     surviving: set[str] = set()
+    # ``alive`` is what an alias may point at: a group that still has a
+    # deployment which is neither removed nor blocked. Only alias rows are
+    # excluded by name -- a manual deployment that happens to share an id with
+    # one is still a route the operator kept.
+    alive: set[str] = set()
     for row in rows:
         name = str(row.get("model_name") or "")
         info = row.get("model_info") or {}
-        if name in alias_names or len(id_names.get(info.get("id"), ())) > 1:
+        if name in alias_names:
             continue
         if info.get("id") and info["id"] not in removed:
             surviving.add(name)
+            if not info.get("blocked"):
+                alive.add(name)
 
     by_model = {record["model"]: record for record in report.get("expired") or []}
     registered = {
@@ -638,9 +645,16 @@ def redirect_plan(
             if target in seen:
                 return None
             seen.add(target)
-            if target not in retired:
-                return target if target in registered else None
-            target = _successor(by_model.get(target) or {})
+            if target not in retired and target in alive:
+                return target
+            # A saved decision outlives the roster it came from: the group it
+            # names can be blocked or gone by the time the alias write is
+            # retried. Follow its own saved successor rather than writing an
+            # alias onto a dead group.
+            # The chain is followed through the same saved decisions: the first
+            # hop's recorded successor may itself have been recorded before its
+            # deployment was deleted.
+            target = _successor(by_model.get(target) or {"model": target}, saved)
         return None
 
     aliases = {
@@ -852,9 +866,23 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
                 if action.get("action") == "aliased"
             }
             if aliased:
-                save_replacements(
-                    home, {k: v for k, v in decisions.items() if k not in aliased}
-                )
+                remaining = {k: v for k, v in decisions.items() if k not in aliased}
+                # A hop another pending chain points at has to outlive its own
+                # successful write: dropping ``b -> c`` because ``b`` is now
+                # aliased would leave ``a -> b`` resolving to a name whose
+                # deployment is already deleted.
+                # Every hop reachable from a pending chain, not just one: an
+                # ``a -> b -> c -> d`` chain whose ``a`` was skipped keeps its
+                # tail, because ``a`` still resolves through ``b`` and ``c``.
+                kept: dict[str, str] = {}
+                pending = list(remaining.values())
+                while pending:
+                    hop = pending.pop()
+                    if hop in kept or hop not in decisions:
+                        continue
+                    kept[hop] = decisions[hop]
+                    pending.append(decisions[hop])
+                save_replacements(home, {**remaining, **kept})
     result["retired_models"] = sorted(names)
     write_atomic(home / REPORT_FILE, result)
     return result

@@ -84,6 +84,16 @@ BUDGET_WORDS = (
 )
 
 
+def explicit_limit(error) -> bool:
+    """Whether the text says *rate limited* rather than merely naming a budget.
+
+    ``"usage limit"`` is a budget signal in LiteLLM's spam message, so it is not
+    in this list; only wording that describes a temporary throttle is.
+    """
+    text = str(error or "").lower()
+    return any(phrase in text for phrase in ("rate limit", "rate_limit", "cooling down"))
+
+
 def budget_exceeded(error) -> bool:
     """Whether an upstream answer is LiteLLM's budget-exceeded error.
 
@@ -103,11 +113,23 @@ def budget_exceeded(error) -> bool:
 RATE_LIMIT_MARKERS = (
     "429", "rate limit", "rate_limit", "usage limit", "cooling down",
 )
+# The wording only. A bare ``429`` in a body can be a cost figure -- LiteLLM
+# renders ``Current cost: 4.429`` -- so a caller that already knows the status,
+# or reads a health report rather than a response, must not treat it as proof.
+RATE_LIMIT_PHRASES = tuple(marker for marker in RATE_LIMIT_MARKERS if marker != "429")
 
 
-def rate_limited(error) -> bool:
+def rate_limited(error, *, numeric: bool = True) -> bool:
+    """Whether an answer says the call was rate limited rather than refused.
+
+    ``numeric=False`` drops the bare ``429`` marker for callers that either
+    already know the status or are reading a message where a number is not a
+    status: otherwise a spent budget whose cost happens to contain 429 would be
+    read as a temporary limit and the exhausted credential would stay in use.
+    """
     text = str(error or "").lower()
-    return any(marker in text for marker in RATE_LIMIT_MARKERS)
+    markers = RATE_LIMIT_MARKERS if numeric else RATE_LIMIT_PHRASES
+    return any(marker in text for marker in markers)
 
 
 # A local inference server cannot answer a chat request for a model that has no
@@ -184,9 +206,24 @@ def deployment_health_detail(
     unhealthy = reported("unhealthy_endpoints")
     if unhealthy:
         error = str(unhealthy[0].get("error", "")).lower()
-        if budget_exceeded(error):
+        # The word order matters: "Rate limit exceeded for model budget-chat"
+        # names a budget group, and a budget verdict blocks every deployment on
+        # the credential. Only the wording counts here, so a cost figure in the
+        # text cannot turn a spent budget into a temporary limit either.
+        # A body that names a spent budget is a budget unless it says, in so
+        # many words, that the call was rate limited: "Rate limit exceeded for
+        # model budget-chat" names a budget *group* and is a limit, while
+        # "Budget has been exceeded! usage limit reached" only uses the words
+        # "usage limit". Misreading the second as a limit leaves the exhausted
+        # credential in service, so the explicit limit phrases are the only ones
+        # that outrank a budget.
+        if budget_exceeded(error) and not explicit_limit(error):
             return "budget_exceeded", error
-        if rate_limited(error):
+        if rate_limited(error, numeric=False):
+            return "rate_limited", error
+        # The report answered 429 itself: a bare ``429`` string is not a rate
+        # limit *phrase*, but the status is direct evidence and is kept.
+        if result.get("error_status") == 429:
             return "rate_limited", error
         return "unhealthy", error
     # A gateway over its key budget can answer with 400/402/422 and no health
@@ -202,14 +239,16 @@ def deployment_health_detail(
             message = body.get("message") or body.get("detail")
         text = str(message or "").lower()
         status = result.get("error_status")
-        # Read a 429 as a rate limit *before* the budget check: the message of a
-        # rate-limited call often names the group it was limited on, and a group
-        # called ``budget-chat`` would otherwise retire a whole credential over
-        # a temporary 429.
-        if status == 429 and rate_limited(text):
+        # A 429 that names a budget group is a temporary limit, so wording that
+        # describes a throttle wins -- but only the wording, not the word
+        # "usage limit", which is how LiteLLM words a spent key budget
+        # ("Budget has been exceeded! usage limit reached").
+        if status == 429 and explicit_limit(text):
             return "rate_limited", text[:400]
         if budget_exceeded(text):
             return "budget_exceeded", text[:400]
+        if status == 429 and rate_limited(text, numeric=False):
+            return "rate_limited", text[:400]
         if status == 429:
             return "rate_limited", ""
     return "unknown", ""

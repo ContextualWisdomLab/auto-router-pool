@@ -470,7 +470,18 @@ LMSTUDIO_CONTEXT_LIMITS=lmstudio-macbook=16384 \
 
 `--live-fallbacks --apply` runs the fallback sanitizer in this package
 (`live.py`): dead targets are stripped from every chain and the graph ends on a
-live model, with `--prices` and `--seed-file` as its inputs. It is a separate
+live model, with `--prices` and `--seed-file` as its inputs. A chain never
+changes model family: an image request retries an image model, a video request a
+video model, and only chat groups end on the chat resort. The 128k context floor
+is a chat rule; a media group is judged by its registered mode instead, so it
+stops receiving chat models as its last resort.
+
+A group that exists only as a `model_group_alias` -- a retired, EOL model moved
+to a successor -- is not a deployment: it is never written as a fallback
+source or target, and the planner already keeps it out of the tiers. LiteLLM
+rewrites the name before dispatch, so an edge through the alias would only hide
+which deployment answered, and the next model change would have to keep two
+redirects in sync. It is a separate
 run from tier planning because the two write different things (router settings
 vs. router tiers), and keeping them apart means one failing never half-applies
 the other.
@@ -506,7 +517,7 @@ deployments; `--tune` turns those into the smallest change that covers the
 measured behaviour:
 
 - `num_retries` and `allowed_fails` are the smallest numbers that leave a
-  `(1 - p) ** (retries + 1)` chance of surviving a failed call above 99%.
+  `1 - p ** (retries + 1)` chance of surviving a failed call above 99%.
 - `timeout` is the p99 of successful runs with a floor, and `cooldown_time`
   follows the same percentile, so a slow model is not cooled down for a
   timeout it never hit. A timeout that is already higher is never shortened:
@@ -582,18 +593,18 @@ lands on the next-cheapest model rather than a more expensive one.
 
 Price alone picks the cheapest model that reaches a role's floor, and a model
 that fails one call in five is not cheap: the retry, the fallback and the lost
-request are billed in latency and in duplicate input tokens. So the solve holds
-a reliability floor taken from this gateway's own call log (`/spend/logs/v2`,
-last day): a group whose measured success rate is below 90% with at least five
-logged calls is removed from every role, and the report lists it under
-`reliability.excluded`.
+request are billed in latency and in duplicate input tokens. So the reliability
+reading is a constraint of the role program, taken from this gateway's own call
+log (`/spend/logs/v2`, last day): a group measured below 90% success over at
+least five calls is written into the program as an upper bound of zero, so the
+solver cannot choose it, and the report lists it under `reliability.excluded`.
 
-Two guards keep the floor from being too eager. A group with fewer than five
-calls keeps competing -- no evidence is not a failure -- and if the floor would
-empty the roster the unfiltered list is used instead, so one bad day cannot
-leave a router with nothing to route to. Among admissible models the solver
-still minimises cost, but a proven-stabler option within 5% of the cheapest one
-wins, because that slack is smaller than the cost of one retried call.
+The rate also divides the objective. A candidate that answers nine calls in ten
+pays its run price ten times for every nine answered requests, so reliability
+enters the price instead of being applied as a later selection stage. Two guards
+keep the reading from being too eager: a group with fewer than five calls keeps
+competing, and the role floors are derived from the models the program may
+actually choose, so one failing model cannot leave a role with nothing.
 
 ## Unknown limits are measured, not left blank
 
@@ -611,27 +622,45 @@ that already states its limits keeps them — the registry's number is the ceili
 the router needs, the measurement is a proven floor. Applied runs write the result
 per deployment and report it under `limits`; a preview lists `would_write`.
 
-## The six goals, as a lexicographic program
+## One program, one objective: money
 
-A role is not chosen by one number. The pool has six measured goals and they do
-not share a unit, so averaging them (or building a Pareto front the router
-cannot act on) only moves the guess into the weights. `optimize.py` orders them
-and solves one mixed-integer program per goal with scipy:
+A role is not chosen by a sequence of rankings. There is exactly one quantity
+the pool minimises, and it has one unit:
 
-1. minimise input USD,
-2. minimise output USD,
-3. maximise the equipercentile equated intelligence,
-4. maximise the measured success rate,
-5. maximise the proven TPM,
-6. maximise the proven RPM.
+```
+minimise   sum over roles of calls[role] * (input + reasoning + output USD) / success
+s.t.       one candidate per role
+           a model holds only one role
+           every role's quality vector          one row per construct
+           every role's proven capacity          TPM, RPM
+           candidates the log measured failing   bound 0
+           no candidate measurably better than its incumbent
+```
 
-Each stage keeps the previous optimum as a constraint, so a later goal only
-breaks ties the earlier ones left open, and the role's quality floor stays a
-constraint — no price buys a model that misses it. Every goal is divided by its
-own maximum before it reaches the solver; a per-goal positive scale cannot change
-which solution is optimal and keeps a TPM in the millions from drowning a dollar
-price. The budget role keeps its own rule (best intelligence per run cost) and
-never reuses a model another role already holds.
+The three bills are summed because they are the same unit, and they are still
+reported separately. Quality never enters the objective, so it can never be
+spent: each AA eval is its own dimension, linked by its midrank to a fixed
+reference form (the full measured population, digested and published in
+`score_link`), and a role's floor is the k-th model's peak vector minus one
+measured resolution step -- never a tolerance written into the code. Models are ordered by their
+weakest construct (a maximin order, not a mean), and the budget role is the
+pool's measured floor (the weakest model's peak), which is also the measurement
+slot: the one role an unproven candidate can be given traffic in without asking
+the program for quality no measurement supports.
+
+If the program is infeasible, constraints are given up in a fixed, reported
+order -- per-model dominance first (a preference between interchangeable rungs),
+then the capacity floors, then distinctness from the weakest role outwards -- and
+`role_gaps` names what was dropped. The effort multipliers used to price a rung
+come from the spend log; a rung the log has not measured is priced at its
+declared price and listed under `unmeasured`, never charged a guessed 4x.
+
+A missing solver is not a reason to hand-pick a pool. The refresh stops before
+it reads the gateway and reports `role_assignment_solver_unavailable`, so the
+live assignment is untouched; a program that cannot be satisfied is reported the
+same way (`role_assignment_no_solution:<roles>`). No rule answers in the
+optimizer's place, and the summary publishes `score_link`, the reference form and
+digest every linked dimension was anchored to.
 
 ## Role stability
 

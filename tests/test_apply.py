@@ -362,12 +362,15 @@ class DecisionClassifierPlanTest(unittest.TestCase):
 
 
 class RoutingClient:
-    def __init__(self, rows, answers):
+    def __init__(self, rows, answers, settings=None):
         self.rows = rows
         self.answers = list(answers)
+        self.settings = settings
         self.posts = []
 
     def get(self, path):
+        if path == "/router/settings" and self.settings is not None:
+            return {"current_values": self.settings}
         return {"data": self.rows}
 
     def post(self, path, body, **kwargs):
@@ -406,6 +409,31 @@ class RoutingCheckTest(unittest.TestCase):
 
     def test_an_answer_outside_the_tiers_is_not_a_working_router(self):
         client = RoutingClient([live_router(self.TIERS)], [{"model": "foreign"}])
+        result = apply.routing_check(client)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "served_outside_tiers")
+
+    def test_a_declared_fallback_of_a_tier_member_is_recorded(self):
+        # A member can hand to a group the pool declared as its fallback; that is
+        # a routed answer with a path, so it counts and the path is named.
+        client = RoutingClient(
+            [live_router(self.TIERS)],
+            [{"model": "spare", "choices": [{}]}],
+            settings={"fallbacks": [{"budget": ["spare"]}]},
+        )
+        result = apply.routing_check(client)
+        entry = result["routers"][0]
+        self.assertTrue(result["ok"])
+        self.assertEqual(entry["reason"], "member_fallback")
+        self.assertEqual(entry["via"], "budget")
+        self.assertEqual(entry["tier"], "SIMPLE")
+
+    def test_a_served_model_with_no_fallback_path_stays_outside_the_tiers(self):
+        client = RoutingClient(
+            [live_router(self.TIERS)],
+            [{"model": "foreign"}],
+            settings={"fallbacks": [{"budget": ["other"]}]},
+        )
         result = apply.routing_check(client)
         self.assertFalse(result["ok"])
         self.assertEqual(result["routers"][0]["reason"], "served_outside_tiers")
@@ -539,6 +567,24 @@ class TierFallbackClient:
         return {"ok": True}
 
 
+class AutoFallbackEdgesTest(unittest.TestCase):
+    def test_reports_every_managed_router_source(self):
+        client = TierFallbackClient([
+            {"auto": ["premium"]}, {"auto-strix": ["premium"]},
+            {"leaf": ["other"]},
+        ])
+        self.assertEqual(apply.auto_fallback_edges(client), ["auto", "auto-strix"])
+
+    def test_a_clean_graph_and_an_unreadable_one_report_nothing(self):
+        self.assertEqual(apply.auto_fallback_edges(TierFallbackClient([{"leaf": ["x"]}])), [])
+
+        class Broken:
+            def get(self, path):
+                return {"error_status": 500}
+
+        self.assertEqual(apply.auto_fallback_edges(Broken()), [])
+
+
 class TierFallbackTest(unittest.TestCase):
     def rows(self, entries):
         return [live_router({"SIMPLE": entries})]
@@ -573,6 +619,34 @@ class TierFallbackTest(unittest.TestCase):
         result = apply.ensure_tier_fallbacks(client, self.rows(["only"]), apply=True)
         self.assertEqual(result["added"], [])
 
+    def test_an_alias_gets_no_handoff_and_loses_its_edge(self):
+        # A retired name redirected by ``model_group_alias`` is not a deployment.
+        client = TierFallbackClient([{"old-eol": ["cheap"]}])
+        client.settings["current_values"]["model_group_alias"] = {"old-eol": "cheap"}
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["old-eol", "cheap"]), apply=True
+        )
+        self.assertIn({"source": "old-eol", "target": "cheap"}, result["pruned"])
+        self.assertEqual(result["added"], [])
+        self.assertTrue(result["written"])
+
+    def test_a_failed_readback_is_not_reported_as_written(self):
+        class ReadbackFailing(TierFallbackClient):
+            reads = 0
+
+            def get(self, path):
+                self.reads += 1
+                if self.reads > 1:
+                    return {"error_status": 503}
+                return super().get(path)
+
+        client = ReadbackFailing([])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertFalse(result["written"])
+        self.assertEqual(result["error"], "readback_503")
+
     def test_a_cycle_that_leaves_the_tier_is_still_skipped(self):
         # ``mid`` already reaches ``cheap`` through a group outside the tier, so
         # closing it here would turn a price-equal handoff into a loop across
@@ -583,14 +657,18 @@ class TierFallbackTest(unittest.TestCase):
         )
         self.assertNotIn({"source": "cheap", "target": "mid"}, result["added"])
 
-    def test_a_loop_inside_one_tier_is_refused(self):
-        # ``mid`` already hands to ``cheap``; adding the reverse would make the
-        # fallback walk retry members it has already exhausted.
+    def test_the_old_wrap_edge_is_replaced_by_the_forward_handoff(self):
+        # The wrap-around implementation left ``mid -> cheap``. Keeping it would
+        # both close the loop and make ``_reaches`` veto ``cheap -> mid``, so the
+        # reverse edge is dropped and the forward one written in the same pass.
         client = TierFallbackClient([{"mid": ["cheap"]}])
         result = apply.ensure_tier_fallbacks(
             client, self.rows(["cheap", "mid"]), apply=True
         )
-        self.assertNotIn({"source": "cheap", "target": "mid"}, result["added"])
+        self.assertEqual(result["pruned"], [{"source": "mid", "target": "cheap"}])
+        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
+        written = client.posts[0][1]["router_settings"]["fallbacks"]
+        self.assertEqual(written, [{"cheap": ["mid"]}])
 
     def test_existing_edges_are_preserved_and_not_duplicated(self):
         client = TierFallbackClient([{"cheap": ["other"]}])

@@ -518,6 +518,50 @@ class DeploymentHealthTest(unittest.TestCase):
                 }}}
         self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
 
+    def test_a_spent_budget_beats_its_usage_limit_wording(self):
+        # "usage limit reached" is how LiteLLM words a spent key budget; reading
+        # it as a temporary limit would leave the exhausted credential serving.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"error": {
+                    "message": "Budget has been exceeded! usage limit reached",
+                }}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
+    def test_endpoint_429_naming_a_budget_group_is_a_rate_limit(self):
+        # The health report reaches the same verdict as an HTTP 429: a group
+        # whose name holds both budget words is not evidence the budget is spent.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"unhealthy_endpoints": [{
+                    "error": "Rate limit exceeded for model budget-chat"}]}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
+
+    def test_a_bare_429_in_an_endpoint_report_is_still_a_rate_limit(self):
+        # The status is direct evidence even when the snippet is only the code.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"unhealthy_endpoints": [
+                    {"error": "429"}]}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "rate_limited")
+
+    def test_an_endpoint_budget_error_with_a_cost_holding_429_is_a_budget(self):
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"unhealthy_endpoints": [{
+                    "error": "Budget has been exceeded! Current cost: 4.429"}]}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
+    def test_a_cost_containing_429_is_not_a_rate_limit(self):
+        # LiteLLM renders ``Current cost: 4.429``; the digits are not a status.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"error": {
+                    "message": "Budget has been exceeded! Current cost: 4.429, "
+                               "Max budget: 4.0",
+                }}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
     def test_plain_422_shape_error_is_not_a_dead_endpoint(self):
         class Plain:
             def get(self, path, timeout=None):
@@ -651,6 +695,18 @@ class RefreshTest(unittest.TestCase):
         if path == "/v1/chat/completions":
             name = body["model"]
             self.probes[name] += 1
+            if name.startswith("auto"):
+                # A router answers with the deployment that served the call, not
+                # with its own name: echoing the router is what the check calls
+                # ``router_name_echoed``.
+                config = (self.router.get("litellm_params") or {}).get(
+                    "complexity_router_config") or {}
+                members = sorted({
+                    member for entries in (config.get("tiers") or {}).values()
+                    for member in (entries or [])
+                })
+                if members:
+                    return {"model": members[0]}
             if name in ("pool-failed", "pool-recovered") and self.probes[name] == 1:
                 return {"error_status": 429}
             return {"model": name}
@@ -680,6 +736,37 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("structure_quarantine", output)
 
+    def test_an_unmeasured_population_claims_no_linked_scale(self):
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        links = output["score_link"]
+        self.assertTrue(links)
+        for report in links.values():
+            self.assertTrue(report["dimensions"])
+            # This roster reports no task eval, so there is no form to link to:
+            # the comparison is unavailable rather than a percentile over the
+            # two models that happen to be present.
+            self.assertEqual(report["reference"], {})
+            self.assertIsNone(report["digest"])
+
+    def test_a_measured_population_publishes_its_reference_digest(self):
+        def measured(name, *args, **kwargs):
+            score = 80 if name == "pool-primary" else 40
+            entry = {"index": score, "in": 1, "out": 3,
+                     "tasks": {"frontierCode20": float(score)}}
+            return {"max": entry}, None
+
+        # A moved score has to be traceable to the fixed form and its digest,
+        # not to whichever models happened to be routed this tick.
+        patcher = mock.patch.object(cli.aa, "get_variants", side_effect=measured)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        code_link = output["score_link"]["auto"]
+        self.assertEqual(code_link["reference"]["code"], 2)
+        self.assertTrue(code_link["digest"])
+
     def refresh(self, *flags):
         out = io.StringIO()
         with redirect_stdout(out):
@@ -690,13 +777,28 @@ class RefreshTest(unittest.TestCase):
         cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
         original_state = self.state_path.read_bytes()
 
-        with mock.patch("auto_router_pool.optimize.choose_model", return_value=None):
+        with mock.patch("auto_router_pool.assign.optimize.choose_pool",
+                        return_value=None):
             code, report = self.refresh("--apply")
 
-        self.assertEqual((code, report["error"]), (1, "role_assignment_no_solution:premium"))
+        self.assertEqual(code, 1)
+        self.assertTrue(
+            report["error"].startswith("role_assignment_no_solution:")
+        )
         self.assertEqual(self.patch_count, 0)
         self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
         self.assertEqual(self.state_path.read_bytes(), original_state)
+
+    def test_a_route_that_does_not_dispatch_is_not_an_applied_tick(self):
+        # The config was accepted; the probe landed on the router's own name, so
+        # the route is unverified. The pending marker has to survive and the exit
+        # code has to say the tick failed.
+        failed = {"ok": False, "routers": [{"router": "auto", "ok": False,
+                                            "reason": "router_name_echoed"}]}
+        with mock.patch.object(cli, "routing_check", return_value=failed):
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "routing_failed"))
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})

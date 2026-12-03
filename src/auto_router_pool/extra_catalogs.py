@@ -931,10 +931,14 @@ opener = urllib.request.build_opener(NoRedirect())
 
 
 LMSTUDIO_DISCOVERY = r"""
-import os, json, hashlib, base64, urllib.error, urllib.request
+import os, json, hashlib, base64, time, urllib.error, urllib.request
 import psycopg, nacl.secret
 """ + CATALOG_NO_REDIRECT + r"""
 from urllib.parse import urlsplit, urlunsplit
+# One budget for the whole discovery. The credential lookup and the listing
+# requests spend it too: starting the clock after them would let a slow read
+# push the probes past the subprocess timeout and lose the partial result.
+deadline = time.monotonic() + 120
 cred = os.environ.get("LMSTUDIO_CREDENTIAL", "lmstudio")
 u = urlsplit(os.environ["DATABASE_URL"])
 with psycopg.connect(urlunsplit((u.scheme, u.netloc, u.path, "", "")), connect_timeout=5,
@@ -970,9 +974,13 @@ if key:
 data = None
 last_err = None
 for url in (root + "/api/v0/models", base + "/models"):
+    remaining = deadline - time.monotonic()
+    if remaining <= 1:
+        last_err = "budget_exhausted: lm_studio"
+        break
     try:
         req = urllib.request.Request(url, headers=headers)
-        with opener.open(req, timeout=15) as response:
+        with opener.open(req, timeout=min(15, max(1, remaining))) as response:
             page = json.load(response)
         items = page.get("data") if isinstance(page, dict) else None
         if isinstance(items, list):
@@ -993,8 +1001,6 @@ if data is None:
 # The whole listing has a fixed budget, and a silent model can spend 20s of it.
 # A probe that starts after the budget is exhausted reports "unknown" -- which
 # never deletes anything -- instead of running the job past its timeout.
-import time
-deadline = time.monotonic() + 120
 
 def probe(item):
     mid = str(item.get("id") or "").strip()

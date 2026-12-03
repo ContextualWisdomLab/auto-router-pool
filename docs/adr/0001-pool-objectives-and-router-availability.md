@@ -8,11 +8,20 @@
 ## Context
 
 The pool exists to buy required quality at the lowest cost while failing as
-rarely as possible: minimise input USD, minimise output USD, maximise equated
-intelligence, maximise success rate, maximise TPM and maximise RPM. Those six
-goals do not share a unit, so every attempt to collapse them into one number
-(weighted sum, Pareto front, "quality per dollar") moved the decision into a
-weight nobody could defend and made the result unreadable after the fact.
+rarely as possible: minimise input USD, minimise reasoning USD, minimise visible
+output USD, maximise measured quality, maximise success rate, then TPM, RPM and
+the largest measured turn. Those goals do not share a unit, so every attempt to
+collapse them into one number (weighted sum, Pareto front, "quality per dollar")
+moved the decision into a weight nobody could defend and made the result
+unreadable after the fact.
+
+Quality itself is not one number. Artificial Analysis publishes per-task evals on
+incomparable scales, and a task-specific tier needs all of them that define it.
+Averaging those evals would be the same mistake in the measurement layer: a rung
+strong in code and weak in reasoning would read as "good" by the mean, and the
+tier would buy it for work it cannot do. The decision is therefore a
+**multidimensional** program: one coordinate per task construct, one inequality
+per coordinate, and no stage that sums or averages the coordinates.
 
 Two failure modes were observed live on 2026-12-02 and force the rest of this
 record:
@@ -28,25 +37,86 @@ record:
    native Gemini API. Every group probe passed, because a healthy sibling
    answered them.
 
+## Terms
+
+**LP (linear programming)** is a mathematical program with one linear objective
+and a set of linear constraints over decision variables, solved to a provable
+optimum. "Solving the LP" therefore means letting the solver pick the variable
+values that minimise the objective subject to every constraint — it is not a
+ranking, a score, or the best-looking candidate chosen by hand. Every role and
+tier decision in this record is one of these programs.
+
+- **Decision variable** — a quantity the solver chooses. Every candidate model
+  contributes one column per goal, plus a 0/1 column for "model `m` fills role
+  `r`".
+- **Objective** — the single linear quantity one LP stage minimises.
+- **Constraint** — a linear inequality every feasible solution must satisfy. The
+  quality floor (`best index − role tolerance`), one-model-per-role and the
+  reliability floor are constraints, not goals: no price buys a solution that
+  violates them.
+- **MILP (mixed-integer linear program)** — an LP whose variables include
+  integers. Role assignment is one, because the 0/1 fill variables are what make
+  "one model per role" an ordinary constraint rather than special-case code.
+- **Epsilon constraint** — a quantity optimised in one place is held fixed, as a
+  bound, everywhere else. The step a tier admits is the roster's measured
+  resolution; the price a rung may cost is the cheapest price of a rung that
+  clears the same floors; the capacity a role needs is the rate its incumbent
+  already served. A bound derived from the roster is not a weight.
+- **Dominance** — candidate `a` dominates `b` when `a` is no dearer and no
+  weaker on any construct, and strictly better somewhere. `b` leaves the choice
+  set because `a` is always available to the same role. It is a statement about
+  interchangeable options, never across models that fill different roles.
+- **Lexicographic staging is not used.** An earlier version of this record
+  ordered nine goals and solved one LP per goal. That is gone: a quality point
+  must not be traded for a price by being asked a second time.
+- **Feasibility** — whether any assignment satisfies every constraint. Infeasible
+  means the floor is unreachable, which is a reportable outcome: the floor is
+  relaxed explicitly and reported, never silently swapped for the nearest model.
+
 ## Decisions
 
-### 1. The six goals are solved as a lexicographic program (Accepted)
+### 1. Each role is one program with one objective (Accepted)
 
-`optimize.py` orders the goals and solves one MILP per goal with
-`scipy.optimize.milp`. Each stage pins its optimum as a constraint, so a later
-goal only breaks ties the earlier ones left open:
+There is one quantity the pool minimises, and it has one unit: the expected USD
+of a run, divided by the measured success rate so a retried request is charged.
 
-1. minimise input USD
-2. minimise output USD
-3. maximise equated intelligence
-4. maximise measured success rate
-5. maximise proven TPM
-6. maximise proven RPM
+```
+minimise   sum over roles of calls[role] * (input + reasoning + output USD) / success
+s.t.       sum_c x[r,c] = 1                               one candidate per role
+           sum_{c in m} x[r,c] <= 1                        a model holds one role
+           sum_c score[c,d] * x[r,c] >= floor[r,d]         every construct, every role
+           sum_c tpm[c] * x[r,c] >= need[r,tpm]            capacity the role proved it used
+           sum_c rpm[c] * x[r,c] >= need[r,rpm]
+           x[r,c] = 0                                      candidates the log measured failing
+```
 
-The role's quality floor (`best index − role tolerance`) is a *constraint*, not a
-goal: no price buys a model below it. Each column is divided by its own maximum
-before it reaches the solver — a positive scale cannot change which solution is
-optimal, and it keeps a TPM in the millions from swamping a dollar price.
+There is no stage order, no weight vector, and no tie-break sequence in which a
+quality point is traded for a price by being asked a second time. Money is
+additive, so the three bills are summed; they are still reported separately by
+`assign.split_cost`, so a saving on one side remains visible.
+
+The floors are the roster's own measurements. Models are ordered by their
+*weakest* construct (a maximin order, never a mean), the k-th model's peak vector
+sets the k-th role's floor, and the floor sits one measured resolution step below
+that peak -- the smallest difference the roster can resolve, taken per construct
+from the ladders. The former per-role tolerances (1, 2 and 6 index points) are
+deleted: they were written-down banding. `budget` is the pool's measured floor
+(the weakest model's peak), and it is also the measurement slot, because it is
+the only role an unproven candidate can be given traffic in without demanding
+quality no measurement supports.
+
+`calls[role]` is the measured number of requests the role's incumbent served, so
+the weight is evidence and not a parameter. Distinctness is a constraint of the
+program, written per pair of roles and grouped by priority, so an infeasible
+roster gives up its weakest separation (`budget` first, then `runner_up`) instead
+of all of them, and the report names the pair that had to share a model.
+
+Infeasibility is settled in a fixed, reported order: dominance, then the capacity
+floors, then distinctness from the weakest pair outwards. Every drop is appended
+to `role_gaps`; a role that still cannot be filled is `None` and the run reports
+it rather than substituting a model the program rejected. A candidate is a rung,
+not a model: every rung of every model is a column, so the effort level is a
+decision of the same program instead of a per-role constant.
 
 ### 2. Pareto fronts and weighted sums are rejected (Accepted)
 
@@ -149,16 +219,234 @@ operator's data:
 The consequence is intended: a new model joins a tier because the measurements
 put it there, and an expensive model leaves one the same way.
 
+### 11. TPM and RPM are solved per deployment, not assumed (Accepted)
+
+A provider's quoted limit is a claim; the pool routes on what an endpoint has
+proved. The figure is the optimum of a small program over the spend log, not a
+summary statistic:
+
+```
+minimise   tpm + rpm
+s.t.       tokens(W)   <= tpm * |W| / 60      for every window W
+           requests(W) <= rpm * |W| / 60      for every window W
+           W in {60s, 120s, 300s}, every alignment
+```
+
+Every successful window is a witness that the endpoint served at least that
+much, so the minimum is the tightest capacity the log explains, and one window
+of every length and alignment contributes its own row against the same two
+variables. TPM and RPM are counts, so both are **integer** variables and the
+program is a MILP (`scipy.optimize.milp`); a fractional rate is not a rate a
+provider would state. Each objective coefficient is divided by its own observed
+peak, which cannot move the optimum and keeps a TPM in the millions from
+swamping an RPM of tens. Fixed one-minute buckets were the loose special case: a
+burst crossing a bucket boundary read as two calm minutes, and the understatement
+landed on exactly the deployments with heavy traffic.
+
+The spend log is written per request, so the derived variables come out of the
+same rows: a **session** is a run of requests from one client, a **turn** is one
+request, **tokens per turn** is the column each row carries, and **turns per
+session** is requests over sessions. Only TPM and RPM enter the capacity
+program; sessions, turns, tokens per turn, turns per session and the response
+time per turn are measured separately and published beside it as the context
+that explains a moving rate. The two programs' peaks need not come from the same
+burst -- the heaviest token window and the busiest request window can be
+different windows -- and the report does not claim they are the same burst.
+
+Scope is the deployment, not the group: a spend row names the `model_id` that
+answered it, so a group whose two deployments each answered fifty requests a
+minute yields fifty for each of them, not the hundred a group total would claim.
+That is what `observed_deployment_limits` writes back, and the estimate is run
+per deployment for that reason.
+
+Two consequences of measuring demand are recorded rather than hidden. The figure
+is a **lower bound**: an endpoint that was never driven hard measures low. It is
+also a function of traffic, so it is a capacity *floor* of the role program and
+a reported measurement, never an ordering preference -- and a model that is never
+selected keeps measuring low. The pool reports the figures it used for exactly that
+reason.
+
+The same rows also answer "how large a turn has this endpoint actually
+answered", split the way the bill is: the largest `prompt_tokens` and the largest
+`completion_tokens` it served. Those are the last two goals of the program, after
+TPM and RPM, so a request that ties on price, score, reliability and rate goes to
+the endpoint with the most proven room in the direction it needs.
+
+Being a lower bound decides how the number may be written. `model_info.tpm` and
+`model_info.rpm` are ceilings the router enforces, so a measurement may fill a
+blank field and may raise a stated value the log has already beaten -- a claim
+below served traffic is the stale number -- but it may never lower one. A quiet
+hour is not a capacity limit, and writing it as one throttles the endpoint the
+pool just measured. Two guards follow: a rate is written only when the sample
+carries at least `MIN_TURNS` turns, and a deployment without its own reading is
+given the group total spread evenly across the group (`group_share`, rounded up)
+instead of nothing, so the shares still add up to what was measured and no
+sibling is left reading as unlimited. The scope is the registry, not the scored
+shortlist: measuring only the candidates that carry an AA score left every
+`:free` and unbanked model unqueried, and an empty row was indistinguishable from
+"no ceiling".
+
+## Quality is a vector of MECE task dimensions
+
+AA's task evals do not measure one thing, and several of them measure the same
+thing twice: `frontierCode` and `frontierCode20` are two versions of one coding
+benchmark, `terminalBench40`/`41`/`21`/`hard` are one agentic construct at four
+vintages, and `hle`/`hleDiamond` are nested. Summing or averaging such a set
+counts one construct several times and lets a rung's strong evals pay for its
+weak ones. `tiers.TASK_DIMENSIONS` therefore fixes a **MECE** vocabulary: one AA
+field per construct, versions collapsed to the current form, subsets not counted
+twice, and open-weight and closed models read from the same AA index (the roster
+is not filtered by creator, so open-weight models are covered by the same
+reference form).
+
+| construct | AA eval |
+|---|---|
+| code | `frontierCode20` |
+| agentic | `terminalBench41` |
+| science | `terminalBenchScience` |
+| reasoning | `hleDiamond` |
+| knowledge | `gdpval` |
+| broad | `omniscience` |
+| instruction | `ifbench` |
+| multimodal | `mmmuPro` |
+| operations | `itBenchSre` |
+
+A tier declares the constructs its work is defined on (`tiers.TIER_DIMENSIONS`).
+Its floor is the LP anchor rung's vector over exactly those dimensions, so a
+model must clear **every** coordinate: strength on coding cannot buy a seat in a
+tier that also requires hard reasoning. A dimension the anchor did not report is
+not imputed -- the constraint does not exist and the omission is reported. If no
+coordinate is left, the tier has no measured floor and is withheld.
+
+## Scores are linked to a fixed reference form, and raw values are kept
+
+Raw AA scores are on incommensurable scales (a proportion, a dollar figure, a
+net score that can be negative), so each dimension is placed on a common metric
+before anything compares two rungs. That operation is an **anchored percentile
+link to a fixed reference form**, and the code says so: `psychometrics.link`.
+
+A percentile taken over the routing shortlist would not be equating, and the
+earlier revision of this document wrongly called it that. Two defects make it
+unusable: it has no base form, so an observation's linked value changes whenever
+an unrelated model joins or leaves the roster, and it certifies nothing about
+the construct's published scale. `psychometrics.reference_form` therefore fixes
+the reference as the **full in-scope population** -- every model the score cache
+holds, open-weight and currently unroutable included -- captured once per refresh
+and identified by a digest that the summary publishes. The link is the midrank
+CDF of that reference,
+
+    link_d(x) = 100 * (#{X < x} + 0.5 * #{X = x}) / N,   X ~ reference form d
+
+so an observation's linked score depends only on the fixed form, never on the
+shortlist. Ties share their average rank; the worst observation stays above 0 and
+the best below 100. There is no smoothing (sparse rungs would be filled with
+invented information) and no chaining (a chain of pairwise links would make the
+result depend on link order).
+
+True equipercentile equating relates two forms observed in the same population,
+through `G^-1(F(x))` (Kolen & Brennan, 2014, §§1.3.4, 1.4, 2.5). AA publishes
+one form per construct, and versions of one benchmark are collapsed into a
+single construct instead of being treated as independent evidence, so there is
+no second form here to equate against. Calling the link an equating would be an
+unearned psychometric claim, so the report calls it `score_link` and publishes
+the reference sizes and digest. When no reference form is available, no linked
+score is produced: the comparison is marked unavailable and no tier floor is
+certified from it.
+
+The raw task values and the published index stay on the rung, so nothing is
+discarded: the linked vector is an additional field, not a replacement.
+
+A rung that does not report a dimension carries no key for it. Missing evidence
+is not a zero, and it is never imputed; the rung is simply ineligible for tiers
+that require that construct. Models that report a subset of the vocabulary still
+compete on that subset, which is how the same code covers open-weight and closed
+models without dropping either.
+
+## The tier program is multidimensional, in base form
+
+Placement used to be a pairwise scan plus a template. It is now the feasible set
+of a vector program whose objective is money. With `score[r,d]` the score of rung
+`r` on construct `d`, `floor[d] = max_r score[r,d] - band[d]` -- the best measured
+coordinate minus one measured resolution step -- and `c[r]` the run cost:
+
+```
+minimise   c[r]                       one variable per model
+s.t.       score[r,d] >= floor[d]     for every construct d
+           score[r,d] <= ceiling[d]   when the cell has a top
+           p[r] <= cap                when the tier is capped
+```
+
+The program separates across models, so the optimum of the joint program is the
+union of the per-model optima: each model's rung is the cheapest one that clears
+every coordinate. That is a property of the constraints, not a routing rule. A
+rung that another rung of the *same model* beats on price and on every construct
+is removed by dominance, so the cheapest survivor is the answer without a second
+objective, and a model is never throttled to a weaker rung to fit a cheaper tier.
+
+The target a tier reports is the per-coordinate minimum of its members, and its
+spread is the widest single-coordinate difference, which the floor bounds by one
+measured step. `assign.members` solves the same program with a fixed floor vector
+(the anchor rung's dimensions), and `assign.grow` reuses it with a ceiling.
+
+There is no template fallback anywhere: a tier the measurements cannot fill is
+withheld and reported with the floor vector, the anchor role, the band and the
+models it could not place. A tier the band can only hold one member is published
+with one member: a single measured fallback is an answer, three unmeasured ones
+are a fabrication. `_top` no longer rewrites the frontier to "every role at its
+peak effort" when placement fails.
+
+`assign.schedule` is a set-covering MILP rather than a sweep: each measured level
+must be covered by at least one chosen tier, and the objective is the number of
+tiers. A roster that cannot cover a level raises instead of returning a shorter
+list.
+
+## Fallbacks stay inside a model family
+
+A fallback edge is only a retry if the target can answer the request the source
+failed. `pool.row_kind` names the family (chat, image, video, audio, embedding,
+batch, decision, search) from the registered mode, and both writers use it:
+
+- `live.tier_handoffs` groups a tier by family before chaining it, so a
+  mis-built tier cannot create a chat-to-image handoff;
+- `live.required` gives each family its own resort terminal and builds every
+  chain, including the three-hop tail, from that family's groups only;
+- `live.sanitize` strips a target of another family and reports it as
+  `strip_blocked_or_cross_family`.
+
+The 128k input floor applies to chat only; image and video groups declare a
+small or absent window, and applying the chat floor to them is what made chat
+models their terminal. On the live gateway this removed 12 cross-family edges
+(every image and video chain ended on `claude-opus-5-5` and three chat models).
+
+A `model_group_alias` is a redirect for a retired name, not a deployment. Both
+writers exclude it: `ensure_tier_fallbacks` drops a handoff onto or from one and
+prunes an existing edge, and `live.sanitize` removes it as a source and as a
+target, never chooses it as a terminal or a hop, and filters it out of the tier
+handoff map. On the live gateway that removed 74 edges pointing at the EOL
+`gemini-3.1-flash-lite-preview` alias and one alias-sourced chain; the tier
+summaries carry no alias member.
+
+Media terminals are chosen from the *last* tier member rather than the first, so
+`ensure_tier_fallbacks` and the sanitizer agree on the handoff direction; and
+clearing a terminal's own chain is reported like any other change instead of
+being emptied before the diff is taken.
+
 ## Consequences
 
-- A tie in every goal is resolved by the candidate order, which is the roster
-  order — stable across ticks, so an unchanged roster produces an unchanged pool.
+- A tie on the objective is a tie: two assignments that cost exactly the same are
+  equally optimal. The solver returns a deterministic assignment for the same
+  input, so an unchanged roster produces an unchanged pool, and the report names
+  the assignment instead of inventing a preference to break it.
 - A cooling tier member hands to its later siblings and then to the resort
   chain. The walk is finite (forward-only, one hop per member), so an exhausted
   tier ends at the resort instead of looping, and it never escalates to premium.
-- `scipy` is a hard runtime dependency of role selection. `optimize.available()`
-  reports its absence and the previous heuristic stays in charge rather than
-  crashing a tick.
+- `scipy` is a hard runtime dependency of every decision. `optimize.available()`
+  reports its absence and `assign.require_role_optimizer()` raises
+  `role_assignment_solver_unavailable` before the refresh reads the gateway, so
+  the live assignment survives. A role program with no solution raises
+  `role_assignment_no_solution:<roles>` instead of returning a partial pool.
+  There is no rule-based path to fall back to: a pool computed by a hand-written
+  ranking is not a pool this record accepts.
 - Router exemptions are written as `model_info`, which survives the planner's
   own patches, so the pass is a no-op after the first write.
 
@@ -174,6 +462,28 @@ put it there, and an expensive model leaves one the same way.
   only-unstated limit fields written, per-deployment rate measurement, a
   24-hour limit window, no tunable shorter than measured latency, and an
   unreadable blocked-deployment lookup aborting the write.
+- **The 22 threads on #15/#18** were re-read on 2026-12-02 and matched against the
+  code: 21 already held. Two gaps were closed here — an `auto`/`auto-*` fallback
+  edge is now detected without a model change, so an applied tick removes it
+  instead of returning `unchanged` (the watch fast path refuses to skip while one
+  exists), and the budget role filters reliability before preferring an unused
+  model, falling back to the priced pool when the only unused candidate is free
+  or failing. The watch fast path still cannot see a pending limit plan, because
+  computing one needs the spend-log walk the skip exists to avoid; the applied
+  cron path does the write.
+- **The 12 unresolved threads on PR #27** were read on 2026-12-02 and fixed in
+  one pass: the reverse edge the wrap-around left behind is now pruned before
+  the forward handoff is planned (`_reaches` no longer vetoes it), the resort
+  tail excludes tier members so `a -> b` and `b -> a` cannot both exist, a
+  sibling-first reorder is written while a resort-tail reorder is not, a limit
+  plan is applied on its own even when no router changed, the group size for a
+  group total comes from every row rather than the unrated ones, a 429 names a
+  budget group without retiring the credential and a cost figure containing
+  429 is not a rate limit, the LM Studio budget starts before the listing, the
+  retry cap compares the reading to the cap, a saved alias target must still be
+  alive and a saved successor chain is followed to its end, and a manual route
+  sharing an id with an alias row is kept. The spend-log walk is also
+  parallelized (24 models: 47.8s -> 26.2s, same rows).
 - **A cooling router** is prevented, not recovered: if an operator sets
   `disable_cooldowns=false` and the router cools anyway, the per-deployment
   override is what lifts it on the next applied tick. There is no separate
