@@ -194,12 +194,17 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     model and the role that serves few took the cheapest. The pool-level program
     prices volume instead::
 
-        minimise   sum over roles of volume[r] * run_cost[r, m]   (total spend)
+        minimise   sum over roles of volume[r] * in_usd[r, m]    (total input)
+        then       sum over roles of volume[r] * out_usd[r, m]  (total output)
         s.t.       sum_m x[r, m] = 1                    one model per role
                    sum_r x[r, m] <= 1                   a model holds one role
                    sum_m intel[r, m] x[r, m] >= floor[r]        quality floor
                    sum_m success[r, m] x[r, m] >= floor[r]      reliability floor
                    x[r, m] in {0, 1}
+
+    The two costs are separate stages over the whole pool, never one blended
+    number: an input-heavy role and an output-heavy role are paying different
+    bills, and adding them would hide which side a saving came from.
 
     ``volume`` is the measured number of calls the role serves, so no weight is
     written down: a role with no log evidence competes as one run, which is the
@@ -300,10 +305,11 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     # Both sides are priced in the role's own run mix (``Goal.in_usd`` /
     # ``out_usd`` are already split by profile), so the comparison is run cost
     # for the role that would pay it, not a list price.
-    chips = [
-        goals[role].in_usd[index] + goals[role].out_usd[index]
-        for role, index in pairs
-    ]
+    # Input and output USD are compared separately and never added together: a
+    # blend hides which side of the bill the saving is on, and a model that is
+    # cheap to prompt but dear to think is a different offer, not a cheaper one.
+    inputs = [goals[role].in_usd[index] for role, index in pairs]
+    outputs = [goals[role].out_usd[index] for role, index in pairs]
     scores = [goals[role].intel[index] for role, index in pairs]
     # The exploration slot is exempt: its whole point is that the pool has no
     # evidence about it, so judging it dominated by a measured candidate is
@@ -324,11 +330,11 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         for b in range(len(pairs)):
             if a == b or b in reserved:
                 continue
-            cheaper = chips[b] <= chips[a] and (chips[b] < chips[a])
-            stronger = scores[b] >= scores[a] and (scores[b] > scores[a])
-            if not (chips[b] <= chips[a] and scores[b] >= scores[a]):
+            if not (inputs[b] <= inputs[a] and outputs[b] <= outputs[a]
+                    and scores[b] >= scores[a]):
                 continue
-            if not (cheaper or stronger):
+            if not (inputs[b] < inputs[a] or outputs[b] < outputs[a]
+                    or scores[b] > scores[a]):
                 continue
             row = [0.0] * size
             row[a] = 1.0
@@ -354,7 +360,10 @@ def choose_pool(goals: dict, volumes: dict | None = None,
 
     integrality = np.ones(size, dtype=int)
     bounds = Bounds(np.zeros(size), np.ones(size))
-    stages = [("total spend", None)] + [(name, sense) for name, sense in GOALS]
+    # Total spend is the two cost goals measured over the whole pool, in the
+    # order the record fixes: input USD, then output USD, each weighted by the
+    # calls its role serves. They are never summed into one number.
+    stages = [(name, sense) for name, sense in GOALS]
 
     def solve_program(active_rows, active_lows, active_highs):
         """Run the stages against one constraint set; ``None`` if infeasible."""
@@ -387,28 +396,13 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         return issued
 
     def _stage_values(label, sense):
-        if label == "total spend":
-            values = np.asarray(
-                [
-                    volume[role]
-                    * (
-                        goals[role].in_usd[index]
-                        + goals[role].out_usd[index]
-                    )
-                    for role, index in pairs
-                ] + [0.0],
-                dtype=float,
-            )
-            sense = "min"
-        else:
-            values = np.asarray(
-                [
-                    volume[role] * goals[role].column(label)[index]
-                    for role, index in pairs
-                ] + [0.0],
-                dtype=float,
-            )
-        return values
+        return np.asarray(
+            [
+                volume[role] * goals[role].column(label)[index]
+                for role, index in pairs
+            ] + [0.0],
+            dtype=float,
+        )
 
     result = solve_program(rows, lows, highs)
     if result is None and dominance_rows:

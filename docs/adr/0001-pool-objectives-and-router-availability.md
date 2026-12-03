@@ -81,7 +81,8 @@ Before those six stages, `optimize.choose_pool` solves the quality roles
 pool's **total** spend, not each role's run price:
 
 ```
-minimise   sum over roles of calls[role] * run cost[role, model]
+minimise   sum over roles of calls[role] * input USD[role, model]
+then       sum over roles of calls[role] * output USD[role, model]
 s.t.       one model per role, and a model holds only one role
            each role's quality and reliability floors
 ```
@@ -109,8 +110,8 @@ x[role_a, a] + x[role_b, b] <= 1      for every rung a dominated by b
 ```
 
 A dominated rung may be assigned only while its dominator is not in the pool at
-all. The comparison is run cost in the role's own mix (`in_usd` + `out_usd`), not
-a list price. If the rule leaves no feasible assignment -- the only strong rung is
+all. The comparison is the role's own two prices separately -- input USD and
+output USD, never added together -- not a list price. If the rule leaves no feasible assignment -- the only strong rung is
 already spoken for -- the dominance rows are dropped and that is reported,
 because an empty pool is worse than a dominated rung. The exploration slot is
 exempt: a candidate with no measured capacity is not weaker, it is unmeasured,
