@@ -44,6 +44,19 @@ def _epoch(entry: dict) -> float | None:
     return moment.timestamp()
 
 
+def _split_tokens(entry: dict) -> tuple[int, int]:
+    """``(prompt, completion)`` as the provider billed them."""
+    prompt = entry.get("prompt_tokens")
+    completion = entry.get("completion_tokens")
+    prompt = int(prompt) if isinstance(prompt, (int, float)) and not isinstance(prompt, bool) else 0
+    completion = (
+        int(completion)
+        if isinstance(completion, (int, float)) and not isinstance(completion, bool)
+        else 0
+    )
+    return max(0, prompt), max(0, completion)
+
+
 def _tokens(entry: dict) -> int:
     for key in ("total_tokens", "total_tokens_used"):
         value = entry.get(key)
@@ -205,7 +218,7 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
     with fewer than ``min_minutes`` minutes of successful traffic is left out
     entirely: no answer is better than a guess the router will act on.
     """
-    grouped: dict[str, list[tuple[float, int, str, float | None, float | None]]] = {}
+    grouped: dict[str, list[tuple]] = {}
     for entry in entries or ():
         if str(entry.get("status") or "").lower() not in SUCCESS:
             continue
@@ -216,12 +229,15 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
         if moment is None:
             continue
         duration = entry.get("request_duration_ms")
+        prompt, completion = _split_tokens(entry)
         grouped.setdefault(name, []).append((
             moment,
             _tokens(entry),
             _session(entry) or f"row:{len(grouped[name])}",
             _ttft_ms(entry),
             float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
+            prompt,
+            completion,
         ))
     limits = {}
     for name, rows in grouped.items():
@@ -263,6 +279,13 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
             "tokens_per_turn": round(sum(tokens) / turns, 1) if turns else None,
             "ttft_ms": _median([row[3] for row in rows if row[3] is not None]),
             "response_ms": _median([row[4] for row in rows if row[4] is not None]),
+            # The largest turn this deployment actually answered, split the way
+            # the bill is: an endpoint proved it can take this much input and
+            # return this much output. Both are measured facts, not limits, so
+            # the pool uses them as tie-breaks (more room wins) and never as a
+            # ceiling to write back.
+            "in_tokens": max((row[5] for row in rows), default=0),
+            "out_tokens": max((row[6] for row in rows), default=0),
         }
     return limits
 

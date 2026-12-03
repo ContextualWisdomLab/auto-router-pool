@@ -72,6 +72,8 @@ goal only breaks ties the earlier ones left open:
 5. maximise measured success rate
 6. maximise proven TPM
 7. maximise proven RPM
+8. maximise the largest measured input turn (prompt tokens)
+9. maximise the largest measured output turn (completion tokens)
 
 The role's quality floor (`best index − role tolerance`) is a *constraint*, not a
 goal: no price buys a model below it. Each column is divided by its own maximum
@@ -265,6 +267,12 @@ also a function of traffic, so in `optimize.GOALS` it is the weakest tie-break -
 behind every price and every measured score -- and a model that is never selected
 keeps measuring low. The pool reports the figures it used for exactly that
 reason.
+
+The same rows also answer "how large a turn has this endpoint actually
+answered", split the way the bill is: the largest `prompt_tokens` and the largest
+`completion_tokens` it served. Those are the last two goals of the program, after
+TPM and RPM, so a request that ties on price, score, reliability and rate goes to
+the endpoint with the most proven room in the direction it needs.
 
 Being a lower bound decides how the number may be written. `model_info.tpm` and
 `model_info.rpm` are ceilings the router enforces, so a measurement may fill a

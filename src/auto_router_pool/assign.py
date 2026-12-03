@@ -324,6 +324,11 @@ def _goal(role: str, options, rates: dict | None, capacities: dict | None):
         capacity = (capacities or {}).get(name) or {}
         columns["tpm"].append(float(capacity.get("tpm") or 0))
         columns["rpm"].append(float(capacity.get("rpm") or 0))
+        # The largest turn this endpoint was measured answering. A model with
+        # more proven room is the better tie-break: it is the same evidence the
+        # rates come from, split into the two directions a request uses.
+        columns["in_tokens"].append(float(capacity.get("in_tokens") or 0))
+        columns["out_tokens"].append(float(capacity.get("out_tokens") or 0))
     goal = Goal(names=[name for name, _ in measured], **columns)
     goal.floor_intel = max(columns["intel"]) - ROLE_TOL[role]
     goal.floor_success = None

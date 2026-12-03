@@ -9,7 +9,7 @@ def row(name, identifier="id-1", tpm=None, rpm=None):
 
 
 def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None,
-          session=None, ttft=None):
+          session=None, ttft=None, prompt=None, completion=None):
     row = {
         "model_group": group,
         "model_id": model_id,
@@ -17,6 +17,10 @@ def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None,
         "startTime": f"2026-12-02T05:{minute:02d}:{second:02d}+00:00",
         "total_tokens": tokens,
     }
+    if prompt is not None:
+        row["prompt_tokens"] = prompt
+    if completion is not None:
+        row["completion_tokens"] = completion
     if session:
         row["session_id"] = session
     if ttft is not None:
@@ -25,6 +29,18 @@ def entry(minute, ok=True, tokens=100, group="g", second=0, model_id=None,
 
 
 class ObservedLimitsTest(unittest.TestCase):
+    def test_the_largest_answered_turn_is_measured_in_both_directions(self):
+        # The biggest prompt and the biggest answer are separate facts: a model
+        # can take long input and answer short. Both are recorded as the maximum
+        # the endpoint was proved to serve.
+        found = limits.observed_limits([
+            entry(1, prompt=9000, completion=10),
+            entry(2, prompt=200, completion=4000),
+            entry(3, prompt=100, completion=50),
+        ])["g"]
+        self.assertEqual(found["in_tokens"], 9000)
+        self.assertEqual(found["out_tokens"], 4000)
+
     def test_the_busiest_minute_is_the_rate_the_provider_allowed(self):
         found = limits.observed_limits([
             entry(1), entry(1, tokens=300), entry(1),

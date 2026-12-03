@@ -7,6 +7,7 @@ def goal(**overrides):
     base = dict(
         names=["a"], in_usd=[1.0], out_usd=[1.0], intel=[50.0],
         success=[1.0], tpm=[0.0], rpm=[0.0],
+        in_tokens=[0.0], out_tokens=[0.0],
     )
     base.update(overrides)
     return optimize.Goal(**base)
@@ -53,6 +54,28 @@ class ChooseTest(unittest.TestCase):
             tpm=[1000.0, 5000.0], rpm=[99.0, 1.0],
         ))
         self.assertEqual(chosen, "wide")
+
+    def test_the_largest_measured_input_breaks_a_capacity_tie(self):
+        # Same price, score, reliability and rate: the endpoint proved it can
+        # take the longer prompt, so it wins.
+        chosen = optimize.choose_model(goal(
+            names=["short", "long"],
+            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            intel=[57.0, 57.0], success=[0.99, 0.99],
+            tpm=[5000.0, 5000.0], rpm=[50.0, 50.0],
+            in_tokens=[9000.0, 240000.0], out_tokens=[4000.0, 4000.0],
+        ))
+        self.assertEqual(chosen, "long")
+
+    def test_the_largest_measured_output_breaks_an_input_tie(self):
+        chosen = optimize.choose_model(goal(
+            names=["terse", "full"],
+            in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            intel=[57.0, 57.0], success=[0.99, 0.99],
+            tpm=[5000.0, 5000.0], rpm=[50.0, 50.0],
+            in_tokens=[240000.0, 240000.0], out_tokens=[2000.0, 64000.0],
+        ))
+        self.assertEqual(chosen, "full")
 
     def test_rpm_breaks_a_tpm_tie(self):
         chosen = optimize.choose_model(goal(

@@ -13,7 +13,9 @@ So each role is a small mixed-integer program solved *lexicographically*:
 2. among the solutions already optimal on (1), minimise reasoning USD;
 3. then minimise the visible output USD;
 4. then maximise the equipercentile equated intelligence;
-5. then maximise the measured success rate.
+5. then maximise the measured success rate;
+6. then the proven capacity (TPM, RPM) and the largest turn the endpoint was
+   measured answering (input tokens, then output tokens) -- more room wins.
 
 TPM and RPM come last, and they describe what the endpoint proved it could
 serve, solved per deployment from the spend log rather than copied from a
@@ -53,6 +55,8 @@ GOALS = (
     ("success", "max"),
     ("tpm", "max"),
     ("rpm", "max"),
+    ("in_tokens", "max"),
+    ("out_tokens", "max"),
 )
 
 # Two solutions within this distance of the stage optimum count as tied, so
@@ -72,6 +76,8 @@ class Goal:
     success: list = field(default_factory=list)
     tpm: list = field(default_factory=list)
     rpm: list = field(default_factory=list)
+    in_tokens: list = field(default_factory=list)
+    out_tokens: list = field(default_factory=list)
     floor_intel: float | None = None
     floor_success: float | None = None
 
