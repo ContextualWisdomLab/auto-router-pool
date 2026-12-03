@@ -871,8 +871,17 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
                 # successful write: dropping ``b -> c`` because ``b`` is now
                 # aliased would leave ``a -> b`` resolving to a name whose
                 # deployment is already deleted.
-                referenced = set(remaining.values())
-                kept = {k: v for k, v in decisions.items() if k in referenced}
+                # Every hop reachable from a pending chain, not just one: an
+                # ``a -> b -> c -> d`` chain whose ``a`` was skipped keeps its
+                # tail, because ``a`` still resolves through ``b`` and ``c``.
+                kept: dict[str, str] = {}
+                pending = list(remaining.values())
+                while pending:
+                    hop = pending.pop()
+                    if hop in kept or hop not in decisions:
+                        continue
+                    kept[hop] = decisions[hop]
+                    pending.append(decisions[hop])
                 save_replacements(home, {**remaining, **kept})
     result["retired_models"] = sorted(names)
     write_atomic(home / REPORT_FILE, result)

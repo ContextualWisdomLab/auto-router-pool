@@ -845,7 +845,7 @@ def run(args) -> int:
     tier_fallbacks: dict | None = None
     router_cooldowns: dict | None = None
     if args.apply:
-        tier_fallbacks = ensure_tier_fallbacks(litellm, rows)
+        tier_fallbacks = ensure_tier_fallbacks(litellm, rows, catalog=catalog)
         router_cooldowns = exempt_router_cooldowns(
             litellm, rows, settings.home, apply=True
         )
@@ -1528,6 +1528,9 @@ def run(args) -> int:
 
     output = {**summary, "result": "applied"}
     try:
+        # A marker left by an earlier tick means that tick patched the config and
+        # could not verify the route. It is read before this tick writes one.
+        retry_pending = pending_path.exists()
         if changes:
             validate(litellm, changes)
             output["backup"] = str(backup(changes, settings.home))
@@ -1543,6 +1546,12 @@ def run(args) -> int:
             if any("config" in change for change in changes):
                 # Accepted config is not the same as working routing: send one
                 # tiny request per router and confirm it lands on a tier member.
+                output["routing"] = routing_check(
+                    litellm, routes=recent_routes(litellm)
+                )
+            elif retry_pending:
+                # The retry sees no config change to apply, so the check has to
+                # run here or the marker would be cleared unverified.
                 output["routing"] = routing_check(
                     litellm, routes=recent_routes(litellm)
                 )
@@ -1566,14 +1575,20 @@ def run(args) -> int:
 
     clock.mark("routing")
     save_state(state_path, current_fp, hashes, pool=pool)
-    if output.get("result") == "limits_failed":
+    # A route that was accepted but does not dispatch is not an applied tick:
+    # the marker stays so the next run retries, and the exit code says so.
+    routing = output.get("routing") or {}
+    routing_failed = "ok" in routing and not routing["ok"]
+    if routing_failed:
+        output["result"] = "routing_failed"
+    if output.get("result") in ("limits_failed", "routing_failed"):
         pending_path.touch()
     else:
         pending_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))
-    return 0
+    return 1 if routing_failed else 0
 
 
 def main(argv=None) -> int:

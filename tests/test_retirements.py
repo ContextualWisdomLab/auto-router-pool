@@ -603,6 +603,39 @@ class EnforcementTest(unittest.TestCase):
             saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
             self.assertEqual(saved, {"a": "c"})
 
+    def test_a_pending_chain_keeps_every_hop_it_still_resolves_through(self):
+        # ``a`` has a manual deployment, so its alias stays pending while
+        # ``b -> c`` and ``c -> d`` are written this run. The saved decision has
+        # to lead to the live end of the chain, not to a hop whose deployment is
+        # already gone.
+        rows = [
+            {"model_name": name, "litellm_params": {"model": f"openai/{name}"},
+             "model_info": {"id": identifier}}
+            for name, identifier in (
+                ("a", "m1"),
+                ("b", "o2"),
+                ("c", "o3"),
+                ("d", "o4"),
+            )
+        ]
+        for row in rows[1:]:
+            row["model_info"]["credential_auto_sync"] = "credential-auto-sync-v1"
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            write(home, retirements.LEDGER_FILE, {"models": {
+                name: {"model": name, "retires_at": "2026-11-01"}
+                for name in ("a", "b", "c")
+            }})
+            write(home, retirements.REPLACEMENT_FILE,
+                  {"a": "b", "b": "c", "c": "d"})
+            retirements.sync(
+                FakeClient(), rows, home, apply=True, today=date(2026, 12, 1)
+            )
+            saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
+            # Every hop the pending chain still needs is kept and the chain is
+            # collapsed onto the live target, so ``a`` reaches ``d``.
+            self.assertEqual(saved, {"a": "d"})
+
 
 if __name__ == "__main__":
     unittest.main()

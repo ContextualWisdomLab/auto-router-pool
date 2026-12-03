@@ -518,6 +518,16 @@ class DeploymentHealthTest(unittest.TestCase):
                 }}}
         self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
 
+    def test_a_spent_budget_beats_its_usage_limit_wording(self):
+        # "usage limit reached" is how LiteLLM words a spent key budget; reading
+        # it as a temporary limit would leave the exhausted credential serving.
+        class Plain:
+            def get(self, path, timeout=None):
+                return {"error_status": 429, "error_body": {"error": {
+                    "message": "Budget has been exceeded! usage limit reached",
+                }}}
+        self.assertEqual(client.deployment_health(Plain(), "m"), "budget_exceeded")
+
     def test_endpoint_429_naming_a_budget_group_is_a_rate_limit(self):
         # The health report reaches the same verdict as an HTTP 429: a group
         # whose name holds both budget words is not evidence the budget is spent.
@@ -685,6 +695,18 @@ class RefreshTest(unittest.TestCase):
         if path == "/v1/chat/completions":
             name = body["model"]
             self.probes[name] += 1
+            if name.startswith("auto"):
+                # A router answers with the deployment that served the call, not
+                # with its own name: echoing the router is what the check calls
+                # ``router_name_echoed``.
+                config = (self.router.get("litellm_params") or {}).get(
+                    "complexity_router_config") or {}
+                members = sorted({
+                    member for entries in (config.get("tiers") or {}).values()
+                    for member in (entries or [])
+                })
+                if members:
+                    return {"model": members[0]}
             if name in ("pool-failed", "pool-recovered") and self.probes[name] == 1:
                 return {"error_status": 429}
             return {"model": name}
@@ -766,6 +788,17 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.patch_count, 0)
         self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
         self.assertEqual(self.state_path.read_bytes(), original_state)
+
+    def test_a_route_that_does_not_dispatch_is_not_an_applied_tick(self):
+        # The config was accepted; the probe landed on the router's own name, so
+        # the route is unverified. The pending marker has to survive and the exit
+        # code has to say the tick failed.
+        failed = {"ok": False, "routers": [{"router": "auto", "ok": False,
+                                            "reason": "router_name_echoed"}]}
+        with mock.patch.object(cli, "routing_check", return_value=failed):
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "routing_failed"))
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})

@@ -385,7 +385,8 @@ def _reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool:
     return False
 
 
-def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str]]:
+def tier_fallback_targets(rows: list[dict], catalog: dict | None = None
+                          ) -> list[tuple[str, str]]:
     """``(source, target)`` for every tier handoff.
 
     A tier is only a fallback list if LiteLLM can enter it: when every
@@ -408,12 +409,13 @@ def tier_fallback_targets(rows: list[dict]) -> list[tuple[str, str]]:
 
     return [
         (source, target)
-        for source, targets in tier_handoffs(rows).items()
+        for source, targets in tier_handoffs(rows, catalog).items()
         for target in targets
     ]
 
 
-def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict:
+def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
+                          catalog: dict | None = None) -> dict:
     """Add the tier handoffs that keep a cooling group from becoming a 429.
 
     Existing edges are preserved and only appended to, and an edge is added
@@ -433,7 +435,8 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False) -> dict
     # forwards elsewhere.
     aliases = {str(name) for name in (settings.get("model_group_alias") or {})}
     handoffs = [
-        (source, target) for source, target in tier_fallback_targets(rows)
+        (source, target)
+        for source, target in tier_fallback_targets(rows, catalog)
         if source not in aliases and target not in aliases
     ]
     owned = set(handoffs)
