@@ -13,19 +13,24 @@ measured task constructs. Never average benchmark scores across constructs.
 Never rank roles by an aggregate score or pin successive objective optima.
 Treat quality, reliability, capacity and eligibility as independent constraints.
 Use the expected cost in USD as the objective, with measured input, output,
-reasoning and cache usage and their corresponding prices. These are monetary
+reasoning and cache usage and their corresponding prices. Use the provider's
+billed, non-overlapping usage classes. Do not count reasoning included in billed
+output twice or add cached input on top of total billed input. These are monetary
 components of the same bill, not weights on benchmark scores.
 
-For each task category (t), model/deployment (m) and effort (e), use a
-binary variable (x_{t,m,e}). Include every measured or explicitly unavailable
-candidate in the model or decision receipt; do not silently prune a name.
+For task category `t`, assignment slot `r` (primary or fallback), deployment
+`m` and effort `e`, use binary `x[t,r,m,e]`. Use binary `y[t,r]` for slot
+activation. Require `y[t,primary] = 1`; represent optional fallbacks in the
+same program. Keep measured and unavailable candidates in the decision receipt.
 
-- Choose one eligible primary assignment for each required task. Express
-  distinctness, capacity across shared deployments and admissible fallback
-  assignments as constraints in the same program.
-- For **each** required construct (c), independently constrain
-  `Σ score[t,c,m,e] × x[t,m,e] ≥ floor[t,c]`. Apply reliability, input/output
-  limits, TPM, RPM and policy eligibility separately. A high score on one
+- Require `Σ x[t,r,m,e] = y[t,r]` for each slot. Express distinctness,
+  fallback eligibility and capacity across shared deployments as constraints
+  in the same program.
+- For **each** slot `r` and required construct `c`, constrain
+  `Σ score[t,c,m,e] × x[t,r,m,e] ≥ floor[t,c] × y[t,r]`.
+  Never add scores across slots: a strong primary cannot admit a below-floor
+  fallback. Apply reliability, input/output limits, TPM, RPM and policy
+  eligibility separately. A high score on one
   construct cannot compensate for a missing or below-floor score on another.
 - Record the evidence and version for every threshold and coefficient. Learn
   demand from recorded requests. Do not substitute a hand-picked model, a
@@ -63,10 +68,23 @@ AA coverage is incomplete. Record measurement coverage by task, benchmark,
 model and effort. A missing measure stays missing; a model may compete only on
 tasks whose required measures are comparable. Never convert missing to zero.
 
-Do not call roster-relative percentiles equipercentile equating. Before
-equating, fix the reference form and population, choose a defensible linking
-design (common items or equivalent groups), and record anchors, sample sizes,
-score direction, construct comparability, distribution and uncertainty. Test
+Evaluate the **full in-scope model population** before applying any routing
+candidate filters. Version the population and include open-weight, closed,
+currently unroutable and unmeasured models in its inventory. Publish coverage
+and missingness; the observed subset is not a census. Keep the routing roster
+separate from the measurement population. Link the population's scores to the
+fixed reference form by construct, then give those linked scores to the
+multidimensional routing program. Never recompute a scale from a routing shortlist.
+
+Do not call roster-relative percentiles equipercentile equating. For comparable
+forms X and Y, derive the X-to-Y transformation from their score distributions
+in the same target population, using the percentile rank on X and its
+corresponding score on the observed reference form Y. Before linking, fix the
+reference form and choose a defensible data-collection design: single-group,
+random/equivalent groups, or common-item nonequivalent groups as applicable.
+Record anchors, sample sizes, score direction, construct comparability,
+distribution and uncertainty. See Kolen & Brennan, *Test Equating, Scaling, and
+Linking*, 3rd ed. (2014), §§1.3.4, 1.4, 2.5. Test
 anchor stability and validate on held-out links. The same observation must
 keep its linked score when unrelated candidates enter or leave the roster.
 When these conditions fail, retain raw or within-form results and mark
@@ -77,20 +95,27 @@ to certify the routing floor.
 
 Separate ingestion, measurement/linking, optimization, plan validation and
 publication behind reusable interfaces. Keep ingestion append-only and
-publication atomic per verified plan. A stale snapshot, rejected partial
-write or mismatched readback must not replace the previous live routing state.
+publication atomic per verified plan. Stage and validate the entire plan,
+then activate it using one generation-checked compare-and-swap. A stale
+base generation or concurrent writer loses without changing live routing.
+If the gateway cannot commit the whole plan atomically, leave live routing
+unchanged. Confirm the exact active generation and content on readback.
 
 Before accepting an implementation, require tests that prove:
 
 1. A cheap candidate below one construct floor loses even if every other
-   score is high. A cheaper candidate meeting all floors wins.
+   score is high. A below-floor fallback loses even with a qualifying primary.
+   A cheaper qualifying candidate wins. Test that reasoning included in billed
+   output is not counted twice.
 2. Missing solver, infeasible floor, incomparable scores and unclassified tasks
    cannot write a new assignment or quietly switch to a rule.
-3. Adding an unrelated candidate cannot move a fixed-form linked score.
-   Open-weight rows and raw fields survive ingestion without aggregate scores.
+3. Changing routing eligibility cannot move a fixed-form linked score. Every
+   in-scope model appears in the coverage report. Open-weight rows and raw
+   fields survive ingestion without aggregate scores.
 4. Overlap and missing category coverage surface in the audit.
-5. Failed publication preserves the prior configuration. An exact successful
-   plan has a receipt and readback. Every detected leakage between components
+5. A stale or concurrent publish loses without changing the active plan. A
+   rejected partial write preserves the prior configuration. An exact successful
+   plan has a generation receipt and readback. Every detected leakage between components
    needs a regression test; do not claim 100% from a coverage number alone.
 
 Use one reviewed PR per independently testable change. Record the remote
