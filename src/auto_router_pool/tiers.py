@@ -40,7 +40,6 @@ from __future__ import annotations
 from .assign import (
     DEFAULT_PROFILE,
     EFFORT_ORDER,
-    cost,
     dimensional_resolution,
     grow,
     measured_dimensions,
@@ -678,29 +677,41 @@ def routers(
 
 
 
-def _run_price(model, effort, ladders, prices, measured, scored_via, mix, selected):
-    """One model's cost for one routed run, in the unit ``assign.cost`` uses.
+def _run_bills(model, effort, ladders, prices, measured, scored_via, mix, selected):
+    """``(input, reasoning, visible output)`` USD for one routed run.
+
+    The three bills are returned separately and never summed: the ordering of
+    a fallback list follows the ADR's priority, so the input side is compared
+    first and a cheap answer cannot be paid for with an unseen reasoning bill.
 
     The sources are tried in decreasing authority: what the gateway billed, the
     pinned list price, then the model's own benchmark ladder. Missing is
-    infinity, so an unpriced model is tried after every priced one.
+    infinity on every side, so an unpriced model is tried after every priced
+    one. A measured per-token cost carries no split, so it is applied to each
+    side at its own token volume rather than pretended to be one blended bill.
     """
     if model in measured:
-        return measured[model] * (mix["in"] + mix["out"])
+        return (
+            measured[model] * mix["in"],
+            measured[model] * mix["out"],
+            measured[model] * mix["out"],
+        )
     if model in prices:
         pin, pout = prices[model]
-        return (pin * mix["in"] + pout * mix["out"]) * 1000
+        return (pin * mix["in"] * 1000, pout * mix["out"] * 1000, pout * mix["out"] * 1000)
     if model in scored_via:
         # The ladder belongs to the base model, so its price would describe a
         # different deployment: scoring may borrow it, pricing may not.
-        return float("inf")
+        return (float("inf"),) * 3
     variants = ladders.get(model) or {}
     rung = variants.get(effort) if effort else None
     if rung is None and variants:
         rung = variants.get(top_effort(variants))
     if rung is None:
-        return float("inf")
-    return cost({**rung, "effort": effort or "medium"}, selected)
+        return (float("inf"),) * 3
+    from .assign import ordered_cost
+
+    return ordered_cost({**rung, "effort": effort or "medium"}, selected)
 
 
 def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
@@ -742,10 +753,10 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
 
         def rank(item, selected=selected, mix=mix):
             model, effort = item
-            price = _run_price(
+            bills = _run_bills(
                 model, effort, ladders, prices, measured, scored_via, mix, selected
             )
-            return (0 if model in free_models else 1, price)
+            return (0 if model in free_models else 1, bills)
 
         ordered[tier] = sorted(entries, key=rank)
     return ordered
