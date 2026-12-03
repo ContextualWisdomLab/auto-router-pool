@@ -212,6 +212,15 @@ class SlugResolutionTest(unittest.TestCase):
             (None, "ambiguous"),
         )
 
+    def test_a_creator_index_page_is_not_a_model_page(self):
+        # The sitemap lists ``/models/nvidia`` too, and the prefix rule would read
+        # ``nvidia-nemotron-nano-3-30b`` as an extension of it. Creator pages are
+        # dropped at index time, so the name stays unresolved instead of being
+        # scored from a creator overview.
+        self.assertEqual(
+            aa.resolve_slug("nvidia-nemotron-nano-3-30b", {"nvidia"}), (None, None)
+        )
+
     def test_a_model_aa_does_not_list_is_not_resolved(self):
         self.assertEqual(aa.resolve_slug("toolcall", self.INDEX), (None, None))
 

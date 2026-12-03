@@ -300,7 +300,13 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     except Exception:
         return _index_cache["slugs"] or set()
     slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
+    # The sitemap also lists creator index pages (``/models/nvidia``), and a
+    # registered name starting with the creator would match one: the prefix rule
+    # below reads ``nvidia-nemotron-nano-3-30b`` as an extension of ``nvidia``.
+    # A model page is always ``creator-model``, so a slug without a dash is a
+    # creator page and never a score page.
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
+    slugs = {slug for slug in slugs if "-" in slug}
     if slugs:
         _index_cache.update(fetched=time.time(), slugs=slugs)
     return slugs
