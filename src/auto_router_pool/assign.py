@@ -485,7 +485,11 @@ def roles(ladders: dict, previous: dict | None = None,
         # instead settles for the k-th best score the roster measured, which is
         # what the sequential rule reaches by excluding the earlier winner.
         ladder_indexes = sorted(
-            {rung["index"] for choices in rungs.values() for rung in choices},
+            {
+                rung["index"]
+                for options, _ in plans.values()
+                for _, rung in options
+            },
             reverse=True,
         )
         if ladder_indexes:
