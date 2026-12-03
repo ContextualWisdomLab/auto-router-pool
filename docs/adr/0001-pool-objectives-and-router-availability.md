@@ -306,13 +306,15 @@ program, with a continuous target ``t`` and a binary per candidate rung::
                y[k] in {0,1}, t continuous
 
 The count comes first because a tier is a fallback list -- its value is how many
-models can answer. The target comes next because a tier's contract is its score,
-and dropping a whole tier to a cheaper rung would trade quality for money that
-the role never asked to save. Only inside an equal-score band does price decide,
-which is what makes a lower rung win when it fits and `max` win when it does not:
-on the live roster the band is the measured resolution (0.43) while one rung
-apart is 0.4-3 index points, so the frontier tier keeps `max` for a stated
-reason rather than a constant.
+models can answer. The target is then raised as far as it goes, but only to set
+a *reference*: the spend stage may lower it by at most one resolution step
+(`t >= t* - band`), and that floor is the whole of the quality rule. There is
+no separate "tier contract": the band is the roster's own resolution, the
+smallest difference the measurements can distinguish, so a rung cheaper by less
+than that is not measurably weaker and is taken, while a rung cheaper by more is
+not. Whether a tier reads `max` or `high` therefore follows from the measured
+gap: on a roster where one rung apart is 0.4 and the resolution is 0.43, the
+cheaper rung wins; where the gap is 2.4 points it does not.
 
 `assign.roles` makes the same statement about the pool: candidates are rungs, not
 models, so ``premium`` is no longer pinned to ``xhigh`` by ``ROLE_EFFORT``. The

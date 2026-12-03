@@ -779,6 +779,11 @@ def _place_program(models, rungs: dict, band: float, profile=DEFAULT_PROFILE):
         ("band", -1.0, [0.0] * len(candidates) + [1.0]),
         ("spend", 1.0, [price / (max(prices) or 1.0) for price in prices] + [0.0]),
     ]
+    # How far the band may sit below the best one and still be the same score is
+    # the roster's own resolution, not a policy: it is the smallest difference
+    # the measurements can distinguish. Inside that step money decides, below it
+    # the tier is measurably weaker.
+    floor_t = None
     pinned_rows, pinned_lows, pinned_highs = list(rows), list(lows), list(highs)
     solution = None
     for label, sign, coefficients in stages:
@@ -798,9 +803,15 @@ def _place_program(models, rungs: dict, band: float, profile=DEFAULT_PROFILE):
             pinned_lows.append(optimum - 1e-6)
             pinned_highs.append(float("inf"))
         elif label == "band":
-            pinned_rows.append(list(coefficients))
-            pinned_lows.append(optimum - 1e-6)
-            pinned_highs.append(float("inf"))
+            # Only the resolution floor is pinned, not the optimum itself: the
+            # spend stage is allowed to buy a cheaper rung while the target stays
+            # inside one measurement step of the best one.
+            floor_t = optimum - band
+            row = [0.0] * size
+            row[t_index] = -1.0
+            pinned_rows.append(row)
+            pinned_lows.append(float("-inf"))
+            pinned_highs.append(-floor_t)
         elif label == "spend":
             pinned_rows.append(list(coefficients))
             pinned_lows.append(float("-inf"))

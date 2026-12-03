@@ -116,6 +116,40 @@ class ResolutionTest(unittest.TestCase):
         self.assertEqual(placed["skipped"], ["b"])
 
 
+class PlaceEffortTest(unittest.TestCase):
+    LADDERS = {
+        "a": {"max": {"index": 60.0, "in": 9, "out": 36},
+              "high": {"index": 59.6, "in": 3, "out": 12}},
+        "b": {"max": {"index": 59.8, "in": 9, "out": 36},
+              "high": {"index": 59.4, "in": 3, "out": 12}},
+    }
+
+    def test_a_cheaper_rung_wins_when_the_drop_is_within_resolution(self):
+        # Both models can drop to `high` at a cost of 0.4 index points, and the
+        # roster resolves 0.43 -- so the drop is not measurable and the cheaper
+        # rung wins.
+        placed = assign.place(["a", "b"], self.LADDERS, band=0.43)
+        self.assertEqual(
+            [(model, effort) for model, effort, _ in placed["entries"]],
+            [("a", "high"), ("b", "high")],
+        )
+
+    def test_a_drop_beyond_resolution_is_not_taken(self):
+        # A thinner band: ``a`` may still drop (its rung is 0.2 below the band
+        # floor) but ``b`` may not (0.4), so one member keeps ``max``.
+        placed = assign.place(["a", "b"], self.LADDERS, band=0.3)
+        self.assertEqual(
+            [(model, effort) for model, effort, _ in placed["entries"]],
+            [("a", "high"), ("b", "max")],
+        )
+
+    def test_a_drop_of_exactly_one_step_is_the_boundary(self):
+        # 0.4 below the floor with a 0.3 band is measurably weaker: the pair no
+        # longer fits the same band at all.
+        placed = assign.place(["a", "b"], self.LADDERS, band=0.1)
+        self.assertEqual(placed["entries"], [])
+
+
 class EffortIsADecisionTest(unittest.TestCase):
     def test_the_pool_program_picks_the_rung_not_a_role_constant(self):
         # ``a`` is cheaper at ``high`` than at ``max`` and still reaches the
