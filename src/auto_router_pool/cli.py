@@ -1515,6 +1515,7 @@ def run(args) -> int:
         "coverage": {
             "constructs": coverage_report["constructs"],
             "overlaps": coverage_report["overlaps"],
+            "population": coverage_report["population"],
             "merged": merged_constructs,
             "dimensions": sorted(distinct_dimensions),
         },

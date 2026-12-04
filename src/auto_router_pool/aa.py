@@ -21,6 +21,10 @@ DEFAULT_TTL = 7 * 24 * 3600
 # transient miss or a new release is picked up without refetching every run.
 NEGATIVE_TTL = 24 * 3600
 MARKERS = ('"initialModels":[', '"models":[')
+# Bumped when the parsed shape gains a fact a cached entry may be missing, so an
+# old cache entry is refetched instead of being read as "the fact is absent".
+# 2: ``open_weights`` / ``license``.
+CACHE_SCHEMA = 2
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -99,6 +103,15 @@ def parse_page(html: str, slug: str) -> tuple[dict[str, dict], int]:
         }
         if tasks:
             variants[effort]["tasks"] = tasks
+        # AA publishes the licence of every model it scores. It is copied
+        # verbatim and never inferred: a model whose page leaves the field out
+        # is reported as unknown rather than being filed under either side of
+        # the open-weight split.
+        if isinstance(model.get("isOpenWeights"), bool):
+            variants[effort]["open_weights"] = model["isOpenWeights"]
+        licence = model.get("licenseName")
+        if isinstance(licence, str) and licence.strip():
+            variants[effort]["license"] = licence.strip()
     return variants, listed
 
 
@@ -229,7 +242,12 @@ def get_variants(
 ):
     """Return ``(variants, error)``; cached numbers are reused inside ``ttl``."""
     entry = cache.get(slug)
-    if not force and entry and time.time() - entry["fetched"] < ttl:
+    if (
+        not force
+        and entry
+        and entry.get("schema", 1) >= CACHE_SCHEMA
+        and time.time() - entry["fetched"] < ttl
+    ):
         return entry["variants"], None
 
     try:
@@ -264,7 +282,9 @@ def get_variants(
         # not scored it, or the page carries no entry for this name at all. Only
         # the first is a published-but-unscored model.
         return {}, ("aa_unscored" if listed else "no_aa_entry")
-    cache[slug] = {"fetched": time.time(), "variants": variants}
+    cache[slug] = {
+        "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
+    }
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway
