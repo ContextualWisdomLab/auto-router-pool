@@ -583,7 +583,7 @@ class SpecializedTest(unittest.TestCase):
         ]
         found, plans = pool.media_plan(rows, scores={"video": {"measured": 1000.0}})
         self.assertEqual(found["video"], ["measured"])
-        self.assertEqual(plans["video"]["excluded"], ["unmeasured"])
+        self.assertEqual(plans["video"]["unscored"], ["unmeasured"])
         self.assertEqual(plans["video"]["basis"], "measured")
 
     def test_a_model_below_the_measured_step_is_excluded(self):
@@ -598,7 +598,38 @@ class SpecializedTest(unittest.TestCase):
         found, plans = pool.media_plan(rows, scores=scores)
         self.assertEqual(found["image"], ["same", "top"])
         self.assertEqual(plans["image"]["floor"], 1200.0)
-        self.assertEqual(plans["image"]["excluded"], ["worse"])
+        self.assertEqual(plans["image"]["below_floor"], ["worse"])
+
+    def test_a_video_family_is_priced_per_second(self):
+        # A video run bills by the second, not by the token: the token price the
+        # chat pool uses is not a price for this family at all.
+        rows = [
+            {"model_name": "slow", "litellm_params": {
+                "model": "x", "output_cost_per_second": 0.07}, "model_info": {
+                "mode": "video_generation"}},
+            {"model_name": "cheap", "litellm_params": {
+                "model": "y", "output_cost_per_second": 0.05}, "model_info": {
+                "mode": "video_generation"}},
+        ]
+        found, plans = pool.media_plan(rows)
+        self.assertEqual(found["video"], ["cheap", "slow"])
+        self.assertEqual(plans["video"]["unit"], "output_cost_per_second")
+
+    def test_a_member_billed_in_another_unit_is_not_compared(self):
+        # 0.05 per second and 0.001 per second are different units from 2e-6
+        # per token; adding them would be a made-up comparison.
+        rows = [
+            {"model_name": "per-second", "litellm_params": {
+                "model": "x", "output_cost_per_second": 0.05}, "model_info": {
+                "mode": "video_generation"}},
+            {"model_name": "per-second-2", "litellm_params": {
+                "model": "y", "output_cost_per_second": 0.07}, "model_info": {
+                "mode": "video_generation"}},
+            self.row("per-token", "video_generation", cost=1e-9),
+        ]
+        found, plans = pool.media_plan(rows)
+        self.assertEqual(found["video"], ["per-second", "per-second-2"])
+        self.assertEqual(plans["video"]["other_unit"], ["per-token"])
 
     def test_a_family_with_no_score_says_it_is_priced_only(self):
         rows = [self.row("ocr-model", "ocr", cost=1e-6)]
