@@ -231,6 +231,28 @@ def fetch_page(url: str, timeout: float = 20) -> str:
         return response.read().decode("utf-8", "replace")
 
 
+def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
+                  ttl: float = DEFAULT_TTL) -> int:
+    """Refetch cached entries whose shape predates the current parser.
+
+    A model that is blocked, retired or unroutable is never handed to
+    ``get_variants`` during a tick, so its old entry would keep answering for it
+    forever: the coverage audit would call its licence unknown when the page has
+    published one all along. The schema bump is what says "this entry cannot
+    answer", and this is where that is acted on. Only entries that cannot answer
+    are fetched, so a cache at the current schema costs no traffic.
+    """
+    stale = [
+        slug for slug, entry in (cache or {}).items()
+        if isinstance(entry, dict)
+        and "variants" in entry
+        and entry.get("schema", 1) < CACHE_SCHEMA
+    ]
+    for slug in stale:
+        get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
+    return len(stale)
+
+
 def get_variants(
     slug: str,
     cache: dict,

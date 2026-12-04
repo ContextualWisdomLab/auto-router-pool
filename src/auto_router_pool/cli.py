@@ -928,6 +928,11 @@ def run(args) -> int:
             return 0
 
     cache = load_json(cache_path)
+    # An entry written by an older parser cannot answer the questions the current
+    # one asks. Refetch those once, here, so a blocked or unroutable model does
+    # not carry a stale fact into the coverage audit just because it was never
+    # probed this tick.
+    stale_refetched = aa.refresh_stale(cache, base=settings.aa_base)
     previous_scores = state.get("scores", {})
     # Keeping an admissible incumbent in its role stops a benchmark refresh that
     # moves the top by less than the roster can resolve from re-shuffling the
@@ -1545,6 +1550,9 @@ def run(args) -> int:
         # registry name and the benchmark page differ" is visible instead of
         # looking like a model AA never scored.
         "aa_slugs": aa.resolved_slugs(),
+        # Cache entries an older parser wrote and this tick refetched, so a model
+        # that is not probed still contributes facts the current parser reads.
+        "aa_refresh": {"stale_refetched": stale_refetched},
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
