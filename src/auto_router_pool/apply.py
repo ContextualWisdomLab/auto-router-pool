@@ -439,6 +439,15 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
         for source, target in tier_fallback_targets(rows, catalog)
         if source not in aliases and target not in aliases
     ]
+    # A fallback only helps when the target can answer the request the source
+    # failed. LiteLLM does not compare the families, so an edge from an image
+    # group to the chat router is written and then tried: the retry is a 503
+    # about an endpoint the target never served, and the request has nowhere
+    # left to go. This pass owns the router's fallback graph, so it is where the
+    # family of every edge is checked -- including edges another writer left.
+    from .live import group_kinds
+
+    kinds = group_kinds(rows, catalog)
     owned = set(handoffs)
     pruned = []
     for source, targets in list(edges.items()):
@@ -449,6 +458,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
         keep = [
             target for target in targets
             if (target, source) not in owned and target not in aliases
+            and kinds.get(target, "chat") == kinds.get(source, "chat")
         ]
         if len(keep) == len(targets):
             continue

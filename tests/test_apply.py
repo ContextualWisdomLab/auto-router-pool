@@ -630,6 +630,31 @@ class TierFallbackTest(unittest.TestCase):
         self.assertEqual(result["added"], [])
         self.assertTrue(result["written"])
 
+    def test_an_edge_into_another_request_family_is_pruned(self):
+        # LiteLLM does not compare families, so an image group pointed at the
+        # chat router is written and then tried: the retry is a 503 about an
+        # endpoint the target never served. This pass owns the graph, so this is
+        # where the request family of every edge is checked.
+        rows = self.rows(["cheap", "mid"])
+        rows.append({
+            "model_name": "paint",
+            "model_info": {"id": "paint", "blocked": False,
+                           "mode": "image_generation"},
+            "litellm_params": {"model": "openai/paint"},
+        })
+        client = TierFallbackClient([{"paint": ["auto"]}])
+        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
+        self.assertIn({"source": "paint", "target": "auto"}, result["pruned"])
+        self.assertTrue(result["written"])
+        written = client.posts[0][1]["router_settings"]["fallbacks"]
+        self.assertNotIn("paint", [next(iter(entry)) for entry in written])
+
+    def test_a_same_family_edge_is_kept(self):
+        rows = self.rows(["cheap", "mid"])
+        client = TierFallbackClient([{"mid": ["solo"]}])
+        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
+        self.assertEqual(result["pruned"], [])
+
     def test_a_failed_readback_is_not_reported_as_written(self):
         class ReadbackFailing(TierFallbackClient):
             reads = 0
