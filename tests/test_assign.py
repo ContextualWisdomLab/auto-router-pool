@@ -556,6 +556,28 @@ class RolesTest(unittest.TestCase):
         full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
         self.assertIn(assign.roles(roster, capacities=full)["budget"][0], roster)
 
+    def test_a_role_with_proven_traffic_needs_a_model_whose_capacity_was_measured(self):
+        # A newly registered model has a rate of nothing, so it cannot meet the
+        # capacity the role's predecessor actually served. Letting it take the
+        # role would delete that floor for the whole pool; it enters through the
+        # measurement slot instead.
+        roster = {
+            "proven": ladder(max=58.0, high=58.0),
+            "fresh": {"max": {"index": 58.0, "in": 0.1, "out": 0.1}},
+            "other": ladder(max=50.0),
+        }
+        measured = {
+            "proven": {"tpm": 9000, "rpm": 30, "turns": 400},
+            "other": {"tpm": 9000, "rpm": 30, "turns": 400},
+        }
+        chosen = assign.roles(
+            roster, previous={"premium": "proven"}, capacities=measured
+        )
+        self.assertEqual(chosen["premium"][0], "proven")
+        # The fresh model is still eligible for the slot that exists to measure
+        # it, so it is not excluded from the pool.
+        self.assertEqual(chosen["budget"][0], "fresh")
+
     def test_the_measurement_slot_is_not_held_by_an_incumbent(self):
         roster = {
             "top": ladder(max=60.0, high=60.0),
