@@ -295,6 +295,12 @@ def redundant(tier_plan: dict, units: dict, gaps=None) -> dict:
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
+        if tier in MEDIA_TIERS:
+            # A modality tier cannot hand an image or a video request to the
+            # text fallback tier, so withholding it would turn a degraded route
+            # into a rejected request. Media tiers are kept as measured.
+            kept[tier] = entries
+            continue
         total = sum(max(1, int(units.get(model) or 0)) for model, _ in entries)
         if total >= 2:
             kept[tier] = entries

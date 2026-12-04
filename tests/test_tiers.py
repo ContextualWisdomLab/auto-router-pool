@@ -39,6 +39,15 @@ class RedundancyTest(unittest.TestCase):
         )
         self.assertEqual(kept["top"], [("one", "max"), ("two", "high")])
 
+    def test_a_media_tier_is_never_withheld(self):
+        # The text fallback tier cannot serve an image request, so withdrawing
+        # the modality tier would reject the request instead of degrading it.
+        kept = tiers.redundant(
+            {tiers.T_IMAGE: [("dalle", "max")], "top": [("only", "max")]},
+            {"dalle": 1, "only": 1},
+        )
+        self.assertEqual(list(kept), [tiers.T_IMAGE])
+
     def test_withholding_every_tier_falls_back_to_the_measured_map(self):
         # An empty router dispatches nothing at all, which is worse than the
         # risk being avoided, so the plan is published and the gap is reported.
