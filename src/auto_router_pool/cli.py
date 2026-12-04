@@ -195,10 +195,14 @@ def filtered(names, prefix: str = "", suffixes=()) -> list[str]:
     return sorted(set(found))
 
 
-def discover(client: Client, prefix: str = "", suffixes=()) -> list[str]:
+def discover(client: Client, prefix: str = "", suffixes=(), aliases=None) -> list[str]:
     """Catalogue model ids from an optional catalogue proxy."""
     payload = client.get("/v1/models")
-    return filtered([item["id"] for item in payload.get("data", [])], prefix, suffixes)
+    redirected = set(aliases or ())
+    return filtered(
+        [item["id"] for item in payload.get("data", []) if item["id"] not in redirected],
+        prefix, suffixes,
+    )
 
 
 def exploration_groups(names, candidates, reachable, stealth, free, rows,
@@ -1067,7 +1071,9 @@ def run(args) -> int:
     # explicit opt-in for setups that treat its /v1/models as authoritative.
     if args.catalogue_proxy and settings.cpkey:
         cliproxy = Client(settings.cliproxy_base, settings.cpkey, timeout=30)
-        names = discover(cliproxy, args.prefix, csv(args.suffixes))
+        names = discover(
+            cliproxy, args.prefix, csv(args.suffixes), aliases=group_aliases
+        )
         source = "cliproxy"
     else:
         names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)

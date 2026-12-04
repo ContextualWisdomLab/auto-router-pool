@@ -31,6 +31,13 @@ class DiscoverTest(unittest.TestCase):
         self.assertNotIn("vendor/brand-2-sol", found)
         self.assertEqual(len(found), 5)
 
+    def test_aliases_are_not_discovered_as_candidates(self):
+        client = FakeClient(["gpt-4.1", "gpt-4.1-alias"])
+        found = cli.discover(
+            client, aliases={"gpt-4.1-alias": "gpt-4.1"},
+        )
+        self.assertEqual(found, ["gpt-4.1"])
+
     def test_prefix(self):
         self.assertEqual(
             cli.discover(FakeClient(IDS), "brand-2"),
