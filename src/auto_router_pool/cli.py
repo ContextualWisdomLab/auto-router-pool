@@ -847,7 +847,11 @@ def run(args) -> int:
     tier_fallbacks: dict | None = None
     router_cooldowns: dict | None = None
     if args.apply:
-        tier_fallbacks = ensure_tier_fallbacks(litellm, rows, catalog=catalog)
+        # apply=True: the prune of a cross-family edge is the fix, and an applied
+        # tick that reports it without writing leaves the bad edge in place.
+        tier_fallbacks = ensure_tier_fallbacks(
+            litellm, rows, catalog=catalog, apply=True
+        )
         router_cooldowns = exempt_router_cooldowns(
             litellm, rows, settings.home, apply=True
         )
