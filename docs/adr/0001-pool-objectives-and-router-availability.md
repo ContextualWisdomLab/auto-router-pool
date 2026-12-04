@@ -116,6 +116,20 @@ program, written per pair of roles and grouped by priority, so an infeasible
 roster gives up its weakest separation (`budget` first, then `runner_up`) instead
 of all of them, and the report names the pair that had to share a model.
 
+The image and video tiers are solved by the same programme, one family at a
+time, and their order is read off it: solve, take the winner, forbid it, solve
+again. They are not ranked by a score-per-price ratio -- that is a weighted sum
+with one weight, and it trades quality for price without saying so. Quality is
+the constraint (a model one measured resolution step below the family's best is
+infeasible) and cost is the objective. A family whose scores nothing measured
+has no floor to apply, and the report says `price_only` for it instead of
+presenting the cost order as a quality ranking.
+
+A media run is not billed per token, so the family is priced in the unit its
+admissible members bill in (per image, per second, per audio second) and a
+member billed in another unit is reported, never added to that bill. A candidate
+with no price at all is infeasible rather than free.
+
 A capacity floor is only binding on candidates whose capacity was measured. A
 newly registered model has a rate of nothing, so it cannot meet the throughput
 its predecessor actually served -- and letting it hold that role would delete the

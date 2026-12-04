@@ -426,15 +426,72 @@ def row_kind(row: dict, catalog: dict | None = None) -> str:
     return "chat"
 
 
-def specialized_models(rows: list[dict], catalog: dict | None = None,
-                        scores: dict | None = None) -> dict[str, list[str]]:
-    """Rank each non-chat family by score per original input price.
+def _resolution(values) -> float:
+    """Smallest gap between adjacent measured values: the family's own step.
 
-    Image and video feed their own router tiers; audio and OCR are reported in
-    the same order, because the complexity router has no tier for them yet.
-    A model without a measured score is ordered by price and name, and a model
-    without any price source is never given a pretended one.
+    Two scores that differ by less than that step are not measurably different
+    on this family's scale, so the step is what a floor can be relaxed by. A
+    family with a single measured value has no resolution, and its floor stays
+    exact.
     """
+    ordered = sorted({float(value) for value in values})
+    gaps = [later - earlier for earlier, later in zip(ordered, ordered[1:])]
+    return min(gaps) if gaps else 0.0
+
+
+# What a non-chat family bills in, most specific first. A media run is priced
+# per image or per second, not per token, so the token price the chat pool uses
+# is not a price for these families and must not stand in for one.
+MEDIA_UNITS = {
+    "image": ("input_cost_per_image", "output_cost_per_image"),
+    "video": ("output_cost_per_second", "cost_per_second", "input_cost_per_second"),
+    "audio": ("input_cost_per_audio_per_second", "input_cost_per_audio_token"),
+    "ocr": ("ocr_cost_per_page",),
+}
+
+
+def media_cost(rows_for_model: list[dict], kind: str) -> tuple[str, float] | None:
+    """``(unit, price)`` for one group, in the family's native unit.
+
+    The cheapest deployment decides the group's price, and the unit is named so
+    the programme never adds a per-second bill to a per-image one.
+    """
+    for unit in MEDIA_UNITS.get(kind, ()):
+        prices = []
+        for row in rows_for_model:
+            for source in (row.get("litellm_params") or {}, row.get("model_info") or {}):
+                value = source.get(unit)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    prices.append(float(value))
+        if prices:
+            return unit, min(prices)
+    return None
+
+
+def media_plan(rows: list[dict], catalog: dict | None = None,
+               scores: dict | None = None) -> tuple[dict, dict]:
+    """Solve each non-chat family with the same programme as the chat pool.
+
+    A media tier used to be ranked by a score-per-price ratio: a weighted sum
+    with one weight, trading quality for price without saying so. It is now a
+    linear programme like every other roster:
+
+        minimise   expected USD per answered run
+        s.t.       score >= the family's measured floor
+                   success rate, when measured, prices the run
+
+    The floor is one measured resolution step below the family's best score, so
+    a model measurably below the top is infeasible rather than "cheaper". A
+    candidate the programme has no price or score for cannot be placed by it and
+    is reported, not ranked by a stand-in. The tier order is read off the
+    programme itself: solve, take the winner, forbid it, solve again -- each step
+    is the same programme, so no ordering rule exists outside it.
+
+    A family whose scores nothing measured has no floor to apply; the programme
+    then minimises cost alone, and the plan says ``price_only`` instead of
+    presenting that order as a quality ranking.
+    """
+    from . import optimize
     grouped: dict[str, dict[str, list[dict]]] = {}
     for row in rows:
         kind = _specialized_kind(row, catalog)
@@ -442,6 +499,7 @@ def specialized_models(rows: list[dict], catalog: dict | None = None,
             grouped.setdefault(kind, {}).setdefault(row["model_name"], []).append(row)
     scores = scores or {}
     found: dict[str, list[str]] = {}
+    plans: dict[str, dict] = {}
     for kind in SPECIALIZED_KINDS:
         families = grouped.get(kind) or {}
         names = [
@@ -450,28 +508,109 @@ def specialized_models(rows: list[dict], catalog: dict | None = None,
                    for row in deployments)
         ]
 
-        def rank(name: str, kind=kind, families=families) -> tuple:
-            deployments = families[name]
-            measured = scores.get(kind, {}).get(name)
-            if isinstance(measured, dict):
-                measured = measured.get("score")
-            prices = [model_price(row, rows, catalog) for row in deployments]
-            known = [price for price in prices if price is not None]
-            price = min(known) if known else None
-            unknown_price = price is None
-            if isinstance(measured, (int, float)) and not isinstance(measured, bool):
-                value = measured / price if price and price > 0 else measured
-                return (
-                    0, -value, -measured, unknown_price,
-                    price if price is not None else float("inf"), name,
-                )
-            return (
-                1, 0.0, 0.0, unknown_price,
-                price if price is not None else float("inf"), name,
-            )
+        measured = {}
+        for name in names:
+            score = (scores.get(kind) or {}).get(name)
+            if isinstance(score, dict):
+                score = score.get("score")
+            if isinstance(score, (int, float)) and not isinstance(score, bool):
+                measured[name] = float(score)
+        step = _resolution(measured.values())
+        floor = max(measured.values()) - step if measured else None
+        # A model with no measured score cannot claim a floor when the family has
+        # one; a family nothing scored has no quality claim to make for any of its
+        # members, which is what ``price_only`` reports.
+        admissible = [
+            name for name in names
+            if not measured or measured.get(name, float("-inf")) >= floor
+        ]
+        native = {name: media_cost(families[name], kind) for name in admissible}
+        # The comparison happens in one unit: the one most of the family's
+        # admissible members bill in. A member that only bills in another unit is
+        # reported instead of being added to a bill of a different unit.
+        units: dict[str, int] = {}
+        for priced in native.values():
+            if priced:
+                units[priced[0]] = units.get(priced[0], 0) + 1
+        unit = max(units, key=lambda name: units[name]) if units else None
+        prices: list[float] = []
+        unpriced: list[str] = []
+        other_unit: list[str] = []
+        for name in names:
+            if name not in admissible:
+                prices.append(0.0)
+                continue
+            priced = native[name]
+            if priced is None:
+                # A family with no native unit at all is priced per token, which
+                # is then the only unit its members share. With a native unit in
+                # play, a token price is a different unit, not a price here.
+                token = model_price(families[name][0], rows, catalog)
+                if token is not None and unit is not None:
+                    # It has a price, just not in the family's unit: that is a
+                    # different bill, not a cheaper one.
+                    other_unit.append(name)
+                    prices.append(0.0)
+                    continue
+                if token is None:
+                    # No price source is not a price of zero: the objective cannot
+                    # value this candidate, and inventing a cost would let it win.
+                    unpriced.append(name)
+                    prices.append(0.0)
+                    continue
+                prices.append(float(token))
+                continue
+            if priced[0] != unit:
+                other_unit.append(name)
+                prices.append(0.0)
+                continue
+            prices.append(priced[1])
 
-        found[kind] = sorted(names, key=rank)
-    return found
+        banned = [
+            name not in admissible or name in unpriced or name in other_unit
+            for name in names
+        ]
+        dims = {"score": [measured.get(name, 0.0) for name in names]} if measured else {}
+        floors = {"score": floor} if measured else {}
+        order: list[str] = []
+        relaxed: list[str] = []
+        while len(order) < len(names):
+            goal = optimize.Goal(
+                names=names, in_usd=prices, dims=dims, floors=floors,
+                banned=banned,
+            )
+            picked = optimize.choose_pool({kind: goal}, {kind: 1.0}, relaxed=relaxed)
+            if not picked or kind not in picked:
+                break
+            order.append(picked[kind])
+            banned[names.index(picked[kind])] = True
+
+        found[kind] = order
+        plans[kind] = {
+            "order": order,
+            "floor": floor,
+            "step": step if measured else None,
+            "basis": "measured" if measured else "price_only",
+            "unit": unit,
+            "unpriced": sorted(unpriced),
+            "other_unit": sorted(other_unit),
+            "unscored": (
+                sorted(set(names) - set(measured) - set(unpriced))
+                if measured else []
+            ),
+            "below_floor": sorted(
+                name for name, score in measured.items()
+                if score < floor and name not in unpriced
+            ) if measured else [],
+            "relaxed": list(relaxed),
+        }
+    return found, plans
+
+
+def specialized_models(rows: list[dict], catalog: dict | None = None,
+                       scores: dict | None = None) -> dict[str, list[str]]:
+    """The media tiers' member order, for the callers that only need the lists."""
+    return media_plan(rows, catalog, scores)[0]
 
 
 def batch_models(rows: list[dict]) -> list[str]:

@@ -90,7 +90,7 @@ from .pool import (
     decision_candidates,
     decision_catalog,
     decision_models,
-    specialized_models,
+    media_plan,
     declared_free_models,
     free_gaps,
     free_models,
@@ -1250,7 +1250,7 @@ def run(args) -> int:
     tier_plan = schedule(
         [premium[0], primary[0], budget[0], runner_up], candidates
     )
-    specialized = specialized_models(rows, catalog, modality_scores)
+    specialized, media_plans = media_plan(rows, catalog, modality_scores)
     # The complexity router has image and video tiers only; audio and OCR are
     # ranked in the summary but must not be handed to a text/media tier. A
     # redirect is served by its target, and a retired group answers no more, so
@@ -1550,6 +1550,10 @@ def run(args) -> int:
         "retirements": retirement_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
+        # How each media tier was decided: the measured quality floor it applied
+        # and the models it excluded, or ``price_only`` when the family has no
+        # measured score and therefore no quality claim to make.
+        "media": media_plans,
         "quarantine": quarantine,
         "structure_quarantine": structure_quarantine,
         "router_cooldowns": router_cooldowns,
