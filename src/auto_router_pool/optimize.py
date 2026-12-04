@@ -257,7 +257,8 @@ def _pool_rows(goals: dict, pairs: list):
 
 def choose_pool(goals: dict, volumes: dict | None = None,
                 reserve: tuple[str, set] | None = None,
-                detail: bool = False, relaxed: list | None = None) -> dict | None:
+                detail: bool = False, relaxed: list | None = None,
+                pins: dict | None = None) -> dict | None:
     """Every role at once, minimising the pool's total expected spend.
 
         minimise   sum_{r,c} calls[r] * expected USD[r, c] * x[r, c]
@@ -429,6 +430,48 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             relaxed.append("distinctness:%s" % ROLES.get(rank, rank))
     if result is None:
         return None
+
+    # Incumbency is a tie-break *inside* the optimal set, not a filter on the
+    # candidate list. The pinned solve adds ``cost <= optimum`` and one equality
+    # per role that keeps it with its incumbent, so an incumbent survives only
+    # when it is part of a minimum-cost assignment; a cheaper pool wins. Applied
+    # as a pre-filter instead, incumbency shrinks a role's candidate list before
+    # the program runs, which can leave two roles no choice but to share a model.
+    if pins:
+        best = float(result.fun)
+        base = without(dropped)
+        pinned_rows = [list(row) for row in base[0]]
+        pinned_lows = list(base[1])
+        pinned_highs = list(base[2])
+        pinned_rows.append([float(value) for value in cost])
+        pinned_lows.append(float("-inf"))
+        pinned_highs.append(best + 1e-9)
+        for role, name in pins.items():
+            if role not in goals or not isinstance(name, str):
+                continue
+            goal = goals[role]
+            positions = [
+                position
+                for position, (owner, index) in enumerate(pairs)
+                if owner == role and goal.names[index] == name
+            ]
+            if not positions:
+                continue
+            row = [0.0] * len(pairs)
+            for position in positions:
+                row[position] = 1.0
+            trial = solve(
+                pinned_rows + [row], pinned_lows + [1.0], pinned_highs + [1.0]
+            )
+            if trial is None:
+                # This incumbent is not part of any assignment at this cost, so
+                # it loses its role. The pin is not retried; the next role's pin
+                # is tested against the same optimum.
+                continue
+            result = trial
+            pinned_rows = pinned_rows + [row]
+            pinned_lows = pinned_lows + [1.0]
+            pinned_highs = pinned_highs + [1.0]
 
     picked = {}
     for position, (role, index) in enumerate(pairs):

@@ -171,6 +171,43 @@ class PoolTest(unittest.TestCase):
         # primary's floor first and then still need the runner-up's, leaving two.
         self.assertEqual(relaxed, ["capacity:runner_up:rpm"])
 
+    def test_an_incumbent_keeps_its_role_at_the_same_cost(self):
+        # Incumbency is honoured inside the optimal set: the incumbent is not
+        # measurably worse, so a tie must not churn traffic onto a newer model.
+        tied = goal(
+            names=["old", "new"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+        )
+        # Both candidates are pinned in turn, so the result has to follow the
+        # pin rather than a default solution that happens to name one of them.
+        for pinned in ("old", "new"):
+            picked = optimize.choose_pool(
+                {"primary": tied}, pins={"primary": pinned}
+            )
+            self.assertEqual(picked, {"primary": pinned})
+
+    def test_a_cheaper_pool_beats_the_incumbent_pin(self):
+        # The pin may only select within the minimum-cost set. Here keeping the
+        # incumbent costs four times as much, so it loses its role.
+        cheaper = goal(
+            names=["old", "new"], in_usd=[4.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+        )
+        picked = optimize.choose_pool(
+            {"primary": cheaper}, pins={"primary": "old"}
+        )
+        self.assertEqual(picked, {"primary": "new"})
+
+    def test_a_pin_on_a_banned_candidate_changes_nothing(self):
+        banned = goal(
+            names=["dead", "live"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]}, banned=[True, False],
+        )
+        picked = optimize.choose_pool(
+            {"primary": banned}, pins={"primary": "dead"}
+        )
+        self.assertEqual(picked, {"primary": "live"})
+
     def test_the_exploration_slot_takes_an_unmeasured_candidate(self):
         # The measured model is cheaper and better scored, so it would win the
         # objective; the reserve constraint is what sends the runner-up to the
