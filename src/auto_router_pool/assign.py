@@ -660,8 +660,24 @@ def roles(ladders: dict, previous: dict | None = None,
                     for axis in need
                 )
             ]
-            if proven:
+            # Only when a proven candidate actually clears the floor: narrowing
+            # the role to a set the program may not pick would turn a measured
+            # alternative into an infeasible program, and a measured model that
+            # cannot reach the floor is not an alternative to anything.
+            usable_proven = [
+                name for name, rung in proven
+                if name not in excluded
+                and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+            ]
+            if usable_proven:
                 candidates = proven
+            elif gaps is not None:
+                gaps.append({
+                    "program": "roles",
+                    "relaxed": "capacity_unmeasured:%s" % role,
+                    "reason": "no selectable candidate has a measured rate",
+                    "roles": sorted(anchors),
+                })
         figures = {
             name: ((capacities or {}).get(name) or {})
             for name, _ in candidates
