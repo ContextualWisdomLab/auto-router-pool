@@ -656,6 +656,49 @@ class SpecializedTest(unittest.TestCase):
             set(pool.specialized_models([])), {"image", "video", "audio", "ocr"}
         )
 
+    def test_every_mode_says_what_the_pool_does_with_it(self):
+        # A tier can only name a chat group or a media family; an embedding or a
+        # search group is registered on purpose and never in a tier.
+        rows = [
+            self.row("chat", "chat"),
+            self.row("img", "image_generation"),
+            self.row("embed", "embedding"),
+            self.row("web", "search"),
+            self.row("batch", "batch"),
+            self.row("asr", "audio_transcription"),
+        ]
+        report = pool.mode_report(rows)
+        self.assertEqual(report["chat"]["fate"], "tiered")
+        self.assertEqual(report["image"]["fate"], "media_tier")
+        self.assertEqual(report["embedding"]["fate"], "named_only:embedding")
+        self.assertEqual(report["search"]["fate"], "named_only:search")
+        self.assertEqual(report["batch"]["fate"], "named_only:batch")
+        self.assertEqual(report["audio"]["fate"], "media_report_only")
+
+    def test_a_transcription_model_registered_as_chat_is_still_audio(self):
+        # The catalogue is the reference; counting registration modes would file
+        # it under chat and hide that the family has no tier.
+        rows = [self.row("asr", "chat", upstream="openai/gpt-4o-transcribe")]
+        catalog = {"openai/gpt-4o-transcribe": {"mode": "audio_transcription"}}
+        report = pool.mode_report(rows, catalog)
+        self.assertEqual(report["audio"]["groups"], 1)
+        self.assertNotIn("chat", report)
+
+    def test_a_single_unit_group_reports_unmarked_blocks(self):
+        # One live deployment is one cooldown away from "no deployments
+        # available"; a block this pool did not write is not ours to undo.
+        rows = [
+            self.row("lonely", "chat"),
+            self.row("lonely", "chat", blocked=True),
+            self.row("ours", "chat"),
+            {"model_name": "ours", "litellm_params": {},
+             "model_info": {"mode": "chat", "blocked": True,
+                            "auto_pool_triage_blocked": True}},
+        ]
+        found = {entry["model"]: entry for entry in pool.single_unit_groups(rows)}
+        self.assertEqual(found["lonely"]["blocked_without_marker"], 1)
+        self.assertEqual(found["ours"]["blocked_without_marker"], 0)
+
     def test_a_batch_model_is_not_a_chat_candidate(self):
         rows = [{"model_name": "batch", "litellm_params": {}, "model_info": {
             "mode": "batch", "max_input_tokens": 400000,
