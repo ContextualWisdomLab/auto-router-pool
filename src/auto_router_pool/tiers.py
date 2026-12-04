@@ -276,6 +276,52 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     return kept
 
 
+def redundant(tier_plan: dict, units: dict, gaps=None) -> dict:
+    """Keep only the tiers that have a fallback unit behind them.
+
+    A tier is a fallback list: its members are tried in order for the same
+    request. A list whose whole capacity rests on one deployment is not a
+    fallback list -- when that deployment cools down, the group has nothing to
+    route to, and ``auto`` deliberately has no separate fallback group to catch
+    it. So the requirement is counting, not banding: at least two independent
+    units, where a unit is a member, or a second deployment of the same member
+    behind it. A tier that fails the count is withheld and the reason is
+    reported; the router's declared fallback tier serves those requests.
+
+    ``units`` maps a model group to its non-blocked deployment count. A group
+    the rows do not describe counts as one deployment (the member itself),
+    because an unknown count is not evidence of redundancy.
+    """
+    kept = {}
+    withheld = []
+    for tier, entries in tier_plan.items():
+        total = sum(max(1, int(units.get(model) or 0)) for model, _ in entries)
+        if total >= 2:
+            kept[tier] = entries
+            continue
+        withheld.append({
+            "tier": tier,
+            "kept": [],
+            "withheld": [model for model, _ in entries],
+            "units": total,
+            "reason": "one deployment and no fallback",
+        })
+    if kept:
+        if gaps is not None:
+            gaps.extend(withheld)
+        return kept
+    # Withholding every tier would leave the router with nothing to dispatch to,
+    # which is a worse failure than the one being avoided. The measured tiers are
+    # published and the missing guarantee is reported instead.
+    if gaps is not None and withheld:
+        gaps.append({
+            "tier": "*",
+            "kept": [],
+            "reason": "no tier has a fallback unit; publishing the measured tiers",
+        })
+    return dict(tier_plan)
+
+
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
               gaps=None, router=None):
     return _top(
@@ -563,7 +609,9 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
             examples[tier] for tier in published if tier in examples
         ),
         "classification_prompt": prompt,
-        "fallback_tier": fallback if fallback in published else published[0],
+        "fallback_tier": (
+            fallback if fallback in published else (published[0] if published else None)
+        ),
     }
 
 

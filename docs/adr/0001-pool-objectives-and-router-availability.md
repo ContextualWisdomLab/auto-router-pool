@@ -125,6 +125,18 @@ equal terms once its rate is in the log. Only when no candidate has any measured
 capacity does the role fall back to the unmeasured ones, and that drop is
 reported like any other.
 
+`auto` has no separate fallback model group (ADR: auto에는 fallback group을 따로
+지정하지 않음), so its availability has to come from the tiers themselves. A tier
+is a fallback list, and a list whose whole capacity rests on one deployment is
+not one: when that deployment cools down the group has nothing to route to, which
+is the "no healthy deployments for this group" failure. The plan therefore keeps
+a tier only when it has at least two independent units, where a unit is a member
+or a second deployment of the same member; a tier without one is withheld and
+reported, and the router's declared `fallback_tier` serves those requests. This
+is counting, not banding: the members are still exactly the models the measured
+band admitted. If no tier survives that count, the measured plan is published
+anyway with a `*` gap, because an empty router dispatches nothing at all.
+
 Infeasibility is settled in a fixed, reported order: dominance, then the capacity
 floors one axis at a time (least-supported first), then distinctness from the
 weakest pair outwards. Every drop is appended to `role_gaps`; a role that still

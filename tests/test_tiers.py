@@ -16,6 +16,38 @@ def ladder(**pairs):
     return {effort: {"index": index, "in": 1, "out": 1} for effort, index in pairs.items()}
 
 
+class RedundancyTest(unittest.TestCase):
+    def test_a_tier_with_one_member_on_one_deployment_is_withheld(self):
+        # A fallback list with nothing behind its first choice is a single point
+        # of failure: when that deployment cools down the group has no route.
+        gaps = []
+        kept = tiers.redundant(
+            {"top": [("only", "max")], "light": [("a", "low"), ("b", "low")]},
+            {"only": 1, "a": 1, "b": 1}, gaps,
+        )
+        self.assertEqual(list(kept), ["light"])
+        self.assertEqual(gaps[0]["tier"], "top")
+        self.assertEqual(gaps[0]["reason"], "one deployment and no fallback")
+
+    def test_a_second_deployment_is_a_fallback_unit(self):
+        kept = tiers.redundant({"top": [("only", "max")]}, {"only": 2})
+        self.assertEqual(kept, {"top": [("only", "max")]})
+
+    def test_a_second_member_is_a_fallback_unit(self):
+        kept = tiers.redundant(
+            {"top": [("one", "max"), ("two", "high")]}, {"one": 1, "two": 1},
+        )
+        self.assertEqual(kept["top"], [("one", "max"), ("two", "high")])
+
+    def test_withholding_every_tier_falls_back_to_the_measured_map(self):
+        # An empty router dispatches nothing at all, which is worse than the
+        # risk being avoided, so the plan is published and the gap is reported.
+        gaps = []
+        plan = {"top": [("only", "max")]}
+        self.assertEqual(tiers.redundant(plan, {"only": 1}, gaps), plan)
+        self.assertEqual(gaps[0]["tier"], "*")
+
+
 class RoutersTest(unittest.TestCase):
     def setUp(self):
         self.routers = tiers.routers(
