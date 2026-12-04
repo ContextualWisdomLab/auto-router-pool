@@ -858,11 +858,17 @@ ledger would read as "nothing was removed" (restarting the add/remove loop).
 ## Install
 
 ```bash
-python3 -m pip install -e .
-auto-router-pool --help
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+.venv/bin/auto-router-pool --help
 ```
 
-Requires Python 3.10+. No third-party runtime dependencies.
+`scripts/gateway-task.sh` (the cron entry point below) uses `.venv/bin/python`
+when it exists and the system `python3` with `src/` on the path otherwise, so a
+plain `pip install -e .` works too.
+
+Requires Python 3.10+. `scipy` (the MILP solver) is the only third-party
+dependency.
 
 ## Configuration
 

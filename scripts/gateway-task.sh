@@ -39,4 +39,13 @@ if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
     exit 0
 fi
 
-exec .venv/bin/auto-router-pool "$@"
+# The interpreter is whatever environment the install used: a virtualenv at the
+# repository root when there is one, otherwise the system interpreter with the
+# source tree on the path. Either way the code that runs is this checkout.
+if [ -x .venv/bin/python ]; then
+    python=.venv/bin/python
+else
+    python=python3
+fi
+export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$python" -m auto_router_pool.cli "$@"
