@@ -69,10 +69,14 @@ constructs. The surviving set is what a router's dimension vector may use; a
 merged construct is published under `coverage.merged` with the direction and the
 pair count that merged it.
 
-Coverage is published per construct (`measured`, `missing`). The source AA
-payload carries no open-weight flag, so the audit counts every model the score
-cache holds -- open-weight, closed and currently unroutable alike -- and reports
-`missing` rather than guessing a licence class.
+Coverage is published per construct (`measured`, `missing`) and split by
+licence: `open_weight`, `closed`, `unknown_licence`, plus the same split over the
+whole population. The split is read from AA's own page, which publishes
+`isOpenWeights` and `licenseName` per model; the parser copies both verbatim and
+the cache schema was bumped so an entry written before the parser read them is
+refetched rather than reported as "no licence". A model whose page omits the
+flag counts as `unknown_licence` -- never as closed, because the open-weight
+claim is the one being checked and guessing it would make the check vacuous.
 
 ## Preserve measurements and validate score linking
 

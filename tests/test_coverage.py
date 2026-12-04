@@ -11,6 +11,15 @@ def population(**scores):
     }
 
 
+def licenced(state, **scores):
+    """The same population with AA's open-weight flag on each model."""
+    built = population(**scores)
+    for model, flag in state.items():
+        if flag is not None:
+            built[model]["max"]["open_weights"] = flag
+    return built
+
+
 class AuditTest(unittest.TestCase):
     def test_two_fields_that_order_the_models_the_same_are_one_construct(self):
         # ``code`` and ``codeCopy`` are the same numbers under two names: the
@@ -66,6 +75,30 @@ class AuditTest(unittest.TestCase):
         # No shared observations means no pair was compared, which is not
         # agreement.
         self.assertEqual(report["overlaps"], [])
+
+    def test_the_audit_splits_every_construct_by_licence(self):
+        # A construct scored only on closed models is a coverage gap: the
+        # open-weight side of the roster says nothing about it.
+        roster = licenced(
+            {"a": True, "b": False, "c": None},
+            a={"code": 0.9, "ops": 0.2},
+            b={"code": 0.7, "ops": 0.5},
+            c={"code": 0.4},
+        )
+        report = coverage.audit(roster, {"code": "code", "ops": "ops"})
+        self.assertEqual(report["constructs"]["code"]["open_weight"], 1)
+        self.assertEqual(report["constructs"]["code"]["closed"], 1)
+        self.assertEqual(report["constructs"]["code"]["unknown_licence"], 1)
+        self.assertEqual(report["constructs"]["ops"]["open_weight"], 1)
+        self.assertEqual(report["population"], {
+            "open_weight": 1, "closed": 1, "unknown_licence": 1,
+        })
+
+    def test_a_page_without_the_flag_is_unknown_not_closed(self):
+        self.assertIsNone(coverage.open_weight({"max": {"index": 1.0}}))
+        self.assertTrue(coverage.open_weight(
+            {"max": {"open_weights": True}, "low": {"open_weights": False}}
+        ))
 
     def test_the_best_rung_of_a_model_is_the_observation(self):
         # A model measured twice is one observation: the audit must not read the

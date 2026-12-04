@@ -35,6 +35,34 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(variants["max"]["tasks"], {"livecodebench": 0.81, "tau2": 0.72})
         self.assertNotIn("tasks", variants["high"])
 
+    def test_the_licence_is_copied_from_the_page(self):
+        models = [dict(MODELS[0], isOpenWeights=True, licenseName=" Apache-2.0 ")]
+        variants = aa.parse_variants(page(models), "brand-2-sol")
+        self.assertIs(variants["max"]["open_weights"], True)
+        self.assertEqual(variants["max"]["license"], "Apache-2.0")
+
+    def test_a_page_without_a_licence_claims_nothing(self):
+        variants = aa.parse_variants(page(MODELS), "brand-2-sol")
+        self.assertNotIn("open_weights", variants["max"])
+        self.assertNotIn("license", variants["max"])
+
+    def test_a_cache_entry_from_before_the_licence_is_refetched(self):
+        # The old entry is not read as "this model has no licence": the cache
+        # schema says the entry cannot answer the question.
+        cache = {"brand-2-sol": {"fetched": 10, "variants": {
+            "max": {"index": 1, "in": 1, "out": 1}}}}
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page([dict(MODELS[0], isOpenWeights=False)])
+
+        variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e9, fetch=fetch)
+        self.assertEqual(fetched, ["https://artificialanalysis.ai/models/brand-2-sol"])
+        self.assertIsNone(error)
+        self.assertIs(variants["max"]["open_weights"], False)
+        self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
+
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
         self.assertEqual(variants, {})

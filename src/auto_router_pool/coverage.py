@@ -30,6 +30,23 @@ from __future__ import annotations
 import itertools
 
 
+def open_weight(variants) -> bool | None:
+    """Whether AA publishes this model as open-weight, or ``None`` if unstated.
+
+    The flag is copied from the model's own page; a page that omits it is
+    unknown, not closed. Only a published ``True`` may be counted as open-weight
+    because that is the claim being checked.
+    """
+    seen = [
+        entry.get("open_weights")
+        for entry in (variants or {}).values()
+        if isinstance((entry or {}).get("open_weights"), bool)
+    ]
+    if not seen:
+        return None
+    return any(seen)
+
+
 def measured(population, field: str) -> dict[str, float]:
     """``{model: best measured value}`` for one eval, across every rung."""
     out: dict[str, float] = {}
@@ -79,11 +96,18 @@ def audit(population, dimensions: dict) -> dict:
     than as agreement.
     """
     columns = {name: measured(population, field) for name, field in dimensions.items()}
+    weights = {name: open_weight(variants) for name, variants in (population or {}).items()}
     constructs = {
         name: {
             "field": dimensions[name],
             "measured": len(scores),
             "missing": max(0, len(population or {}) - len(scores)),
+            # How many of the models that report this construct are published as
+            # open-weight. A construct scored only on closed models is a coverage
+            # gap the report names, not a hole to fill with a guess.
+            "open_weight": sum(1 for model in scores if weights.get(model) is True),
+            "closed": sum(1 for model in scores if weights.get(model) is False),
+            "unknown_licence": sum(1 for model in scores if weights.get(model) is None),
         }
         for name, scores in columns.items()
     }
@@ -104,11 +128,19 @@ def audit(population, dimensions: dict) -> dict:
                 "direction": "reversed",
                 **found,
             })
-    return {"constructs": constructs, "overlaps": overlaps}
+    return {
+        "constructs": constructs,
+        "overlaps": overlaps,
+        "population": {
+            "open_weight": sum(1 for state in weights.values() if state is True),
+            "closed": sum(1 for state in weights.values() if state is False),
+            "unknown_licence": sum(1 for state in weights.values() if state is None),
+        },
+    }
 
 
-def distinct(dimensions: dict, report: dict) -> dict:
-    """The constructs that survive the audit, in the caller's order.
+def distinct(dimensions: dict, report: dict) -> tuple[dict, dict]:
+    """``(kept, merged)``: the constructs that survive, in the caller's order.
 
     A construct that duplicates one already kept is dropped; the report says
     which name it was merged into and why. Nothing is averaged and no field is
