@@ -145,6 +145,32 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(picked, {"primary": "only", "runner_up": "only"})
         self.assertTrue(any(note.startswith("distinctness") for note in relaxed))
 
+    def test_the_least_supported_capacity_floor_is_given_up_first(self):
+        # Both roles prove a rate no candidate can meet. The floor backed by
+        # fewer measured turns is the less certain reading, so it is the one
+        # dropped, and the report names the role and the axis.
+        # The primary's floor is already met by its candidate, so it must stay a
+        # constraint; only the runner-up's floor has to go. Its evidence is the
+        # thinner of the two, so it is also the one the order picks first.
+        met = goal(
+            names=["fast"], dims={"intel": [58.0]},
+            need={"tpm": 500.0}, tpm=[900.0],
+            evidence={"tpm": 4000.0},
+        )
+        unmet = goal(
+            names=["slow"], dims={"intel": [58.0]},
+            need={"rpm": 50.0}, rpm=[5.0],
+            evidence={"rpm": 3.0},
+        )
+        relaxed = []
+        picked = optimize.choose_pool(
+            {"primary": met, "runner_up": unmet}, relaxed=relaxed
+        )
+        self.assertIsNotNone(picked)
+        # Exactly one floor, the thinner one: a wrong order would drop the
+        # primary's floor first and then still need the runner-up's, leaving two.
+        self.assertEqual(relaxed, ["capacity:runner_up:rpm"])
+
     def test_the_exploration_slot_takes_an_unmeasured_candidate(self):
         # The measured model is cheaper and better scored, so it would win the
         # objective; the reserve constraint is what sends the runner-up to the

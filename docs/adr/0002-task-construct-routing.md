@@ -1,8 +1,8 @@
 # ADR 0002 — Task-construct constrained routing
 
-- Status: accepted for the taxonomy, the fixed-form link and open-weight
-  coverage; the plan release receipt remains ADR 0001's generation CAS, and the
-  held-out overlap audit remains the open measurement item
+- Status: accepted; the taxonomy, the fixed-form link, the MECE coverage audit
+  and the open-weight population are implemented. The plan release receipt is
+  ADR 0001's generation CAS
 - Date: 2026-12-03 (revised 2026-12-04)
 - Supersedes: ADR 0001's scalar quality index and any rules-based replacement
   for optimization. ADR 0001 as amended already solves one cost objective with
@@ -58,6 +58,21 @@ benchmark task categories overlap or leave gaps, reorganize the routing
 categories around the work itself. Map benchmark observations to those
 categories; different versions of one benchmark are not independent evidence.
 Do not hide unmatched requests under a default category.
+
+**Implemented** as `coverage.audit`, run before any construct becomes a routing
+coordinate. For every pair of constructs it counts the concordant and discordant
+model pairs over the observations both fields report. Because there is no
+threshold, a pair is one construct measured twice only when *every* shared pair
+agrees -- in the same direction, or in exactly the reverse direction, which is
+the same information on a reversed scale. A single discordant pair keeps both
+constructs. The surviving set is what a router's dimension vector may use; a
+merged construct is published under `coverage.merged` with the direction and the
+pair count that merged it.
+
+Coverage is published per construct (`measured`, `missing`). The source AA
+payload carries no open-weight flag, so the audit counts every model the score
+cache holds -- open-weight, closed and currently unroutable alike -- and reports
+`missing` rather than guessing a licence class.
 
 ## Preserve measurements and validate score linking
 

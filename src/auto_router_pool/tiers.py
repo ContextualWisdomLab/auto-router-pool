@@ -228,8 +228,32 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     asked = TIER_DIMENSIONS.get(router, {}).get(tier)
     # The vector is used when the ladder carries it. An aggregate ladder has no
     # task dimension to constrain, so the published index is the single
-    # dimension in play; that is a different measurement, not a template.
-    if asked and not (set(asked) & measured_dimensions(ladders)):
+    # dimension in play; that is a different measurement, not a template. A task
+    # ladder that measures some constructs but not this tier's is a different
+    # case: publishing the tier on the aggregate instead would rank the models
+    # on something the tier is not defined by, so the tier is withheld.
+    if asked and measured_dimensions(ladders):
+        absent = sorted(set(asked) - measured_dimensions(ladders))
+        if absent:
+            # The routing category is narrowed to the constructs the population
+            # measured, and the narrowing is reported: a coordinate with no
+            # measurement cannot set a floor, and publishing the tier on the
+            # aggregate instead would rank models on something the tier is not
+            # defined by.
+            kept_dims = [name for name in asked if name in measured_dimensions(ladders)]
+            if gaps is not None:
+                gaps.append({
+                    "router": router,
+                    "tier": tier,
+                    "role": "+".join(roles),
+                    "floor": None,
+                    "candidates": len(models),
+                    "kept": [],
+                    "narrowed": absent,
+                    "reason": "the task ladder does not measure: " + ",".join(absent),
+                })
+            asked = kept_dims or None
+    elif asked:
         asked = None
     placed = place(models, ladders, band, mix, free_models, dimensions=asked)
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
@@ -378,11 +402,24 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         floor = floors[role]
         dimensions = TIER_DIMENSIONS.get(name, {}).get(tier)
         if isinstance(floor, dict) and dimensions:
-            # A dimension the anchor did not report cannot set a floor. Dropping
-            # it from the vector is not imputation: the constraint simply does
-            # not exist, and the tier is reported with what the anchor did
-            # measure. With nothing left there is no measured floor at all.
-            floor = {dim: value for dim, value in floor.items() if dim in dimensions}
+            # A construct the anchor did not measure has no floor to set. It is
+            # not imputed and not silently dropped: the tier's definition is
+            # narrowed to the coordinates the population measured, and the
+            # omission is published so the routing category matches what was
+            # actually measured. With nothing measured the tier is withheld.
+            missing = [dim for dim in dimensions if dim not in floor]
+            floor = {dim: floor[dim] for dim in dimensions if dim in floor}
+            if missing and gaps is not None and floor:
+                gaps.append({
+                    "router": name,
+                    "tier": tier,
+                    "role": role,
+                    "floor": {key: round(value, 2) for key, value in floor.items()},
+                    "candidates": len(ladders),
+                    "kept": [],
+                    "narrowed": missing,
+                    "reason": "the anchor did not measure: " + ",".join(missing),
+                })
         if not floor:
             if gaps is not None:
                 gaps.append({

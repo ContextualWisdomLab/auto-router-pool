@@ -656,7 +656,10 @@ the program for quality no measurement supports.
 If the program is infeasible, constraints are given up in a fixed, reported
 order -- per-model dominance first (a preference between interchangeable rungs),
 then the capacity floors, then distinctness from the weakest role outwards -- and
-`role_gaps` names what was dropped. The effort multipliers used to price a rung
+`role_gaps` names what was dropped. Capacity floors are given up one axis at a
+time, least-supported first: the floor behind three measured turns is dropped
+before the one behind four thousand, and each drop names the role and the axis
+(`capacity:primary:tpm`). The effort multipliers used to price a rung
 come from the spend log; a rung the log has not measured is priced at its
 declared price and listed under `unmeasured`, never charged a guessed 4x. The
 token mix that weights the two prices is measured the same way: each role is
@@ -664,6 +667,20 @@ priced at the mean prompt/completion tokens per turn its own incumbent served,
 falling back to the pool-wide measured mix, and reported as `token_mix`. With
 nothing measured the run cannot be priced at all, and the refresh reports
 `token_mix_unmeasured` rather than pricing from a written-down profile.
+
+## Coverage and MECE audit
+
+Before a task construct becomes a routing coordinate, `coverage.audit` asks the
+population whether two of them are the same measurement. Over the models that
+report both fields it counts concordant and discordant pairs; with no threshold
+involved, a pair is merged only when **every** shared pair agrees -- in the same
+direction, or in exactly the reverse direction (the same information on a
+reversed scale). One discordant pair keeps both. The surviving set is published
+under `coverage`, together with the measured and missing count of every construct
+in the taxonomy, so an uncovered construct is visible instead of silently
+absent. A tier whose anchor did not measure one of its coordinates is narrowed to
+the measured ones and reported under `tier_gaps` with `narrowed`, never ranked on
+something the tier is not defined by.
 
 A missing solver is not a reason to hand-pick a pool. The refresh stops before
 it reads the gateway and reports `role_assignment_solver_unavailable`, so the

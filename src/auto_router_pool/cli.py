@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
+from . import coverage
 from . import jsonstore
 from . import retirements
 from .assign import (
@@ -30,7 +31,7 @@ from .assign import (
 from .psychometrics import link, load_base_form, scale_report
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
-from .limits import apply_limits
+from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
@@ -1241,6 +1242,15 @@ def run(args) -> int:
     # shortlist being routed.
     for name, variants in (candidates or {}).items():
         population.setdefault(name, variants)
+    # Before a construct becomes a routing coordinate, the population is asked
+    # whether two of them order the models the same way. A duplicate is not a
+    # second dimension: it would let a model's strength pay for its weakness
+    # under another name, which is the MECE failure this taxonomy exists to
+    # avoid. The audit reports what it merged and the evidence for it.
+    coverage_report = coverage.audit(population, dict(TASK_DIMENSIONS))
+    distinct_dimensions, merged_constructs = coverage.distinct(
+        dict(TASK_DIMENSIONS), coverage_report
+    )
     # The base form is captured once, from the whole in-scope population, and
     # never rewritten: a later tick equates *to* it. Every construct in the
     # taxonomy is in one form so a router's subset reads the same scale points.
@@ -1255,8 +1265,11 @@ def run(args) -> int:
     task_ladders, task_floors, task_caps = {}, {}, {}
     score_link: dict = {}
     for router_name in TIER_DIMENSIONS:
-        dimensions = dimension_map(router_name)
-        coverage = scale_report(base_form, population, dimensions)
+        dimensions = {
+            name: field for name, field in dimension_map(router_name).items()
+            if name in distinct_dimensions
+        }
+        scale = scale_report(base_form, population, dimensions)
         # A construct whose anchors reverse an order the base form resolves is
         # not comparable this tick; it is withheld from the equating instead of
         # being certified as a floor.
@@ -1265,7 +1278,7 @@ def run(args) -> int:
         # report can talk about.
         usable = {
             name: field for name, field in dimensions.items()
-            if coverage.get(name, {}).get("base", 0) > 0
+            if scale.get(name, {}).get("base", 0) > 0
         }
         scaled = link(candidates, usable, base_form, population) if usable else {}
         score_link[router_name] = {
@@ -1278,10 +1291,10 @@ def run(args) -> int:
                     "lineages": fact["anchors"],
                     "inversions": fact["inversions"],
                 }
-                for name, fact in sorted(coverage.items())
+                for name, fact in sorted(scale.items())
             },
             "population": {
-                name: fact["population"] for name, fact in sorted(coverage.items())
+                name: fact["population"] for name, fact in sorted(scale.items())
             },
         }
         if not scaled:
@@ -1496,6 +1509,15 @@ def run(args) -> int:
         # The reference form each linked scale was anchored to: sample size per
         # construct and a digest, so a moved score is traced to the measurement.
         "score_link": score_link,
+        # Measured coverage of every task construct and any pair the population
+        # cannot distinguish. A merged construct is not a routing dimension this
+        # tick, and the reason is published instead of being double-counted.
+        "coverage": {
+            "constructs": coverage_report["constructs"],
+            "overlaps": coverage_report["overlaps"],
+            "merged": merged_constructs,
+            "dimensions": sorted(distinct_dimensions),
+        },
         "tier_plan": {
             "tiers": len(tier_plan),
             "band": round(resolution(candidates), 2),
@@ -1526,6 +1548,15 @@ def run(args) -> int:
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
         "limits": limit_plan,
+        # The sample gates a capacity reading has to clear before it may be
+        # written. They are measurement conditions, not score bands, and they
+        # are published rather than left as hidden constants.
+        "limits_measurement": {
+            "min_turns": MIN_TURNS,
+            "min_minutes": MIN_MINUTES,
+            "window_seconds": WINDOW_SECONDS,
+            "groups": len(measured_limits),
+        },
         "aliases": {"source": aliases_source, "count": len(group_aliases)},
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.

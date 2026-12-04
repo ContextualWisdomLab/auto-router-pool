@@ -800,6 +800,18 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code_link["base_form"], "captured")
         self.assertIn("code", code_link["comparable"])
 
+    def test_the_coverage_audit_publishes_every_construct(self):
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        report = output["coverage"]
+        self.assertTrue(report["constructs"])
+        # The audit runs over the whole taxonomy, not only the constructs this
+        # router happens to route: an unmeasured construct is a coverage gap to
+        # publish, not an absence to hide.
+        self.assertEqual(set(report["constructs"]), set(cli.TASK_DIMENSIONS))
+        self.assertEqual(report["merged"], {})
+        self.assertTrue(report["dimensions"])
+
     def test_a_shortlist_only_population_defers_the_base_form(self):
         # With no measured cache the only population on offer is the models this
         # tick could route, so the fixed form waits instead of freezing that
