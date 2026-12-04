@@ -139,8 +139,8 @@ def audit(population, dimensions: dict) -> dict:
     }
 
 
-def distinct(dimensions: dict, report: dict) -> dict:
-    """The constructs that survive the audit, in the caller's order.
+def distinct(dimensions: dict, report: dict) -> tuple[dict, dict]:
+    """``(kept, merged)``: the constructs that survive, in the caller's order.
 
     A construct that duplicates one already kept is dropped; the report says
     which name it was merged into and why. Nothing is averaged and no field is
