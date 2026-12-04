@@ -178,8 +178,13 @@ class PoolTest(unittest.TestCase):
             names=["old", "new"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
             dims={"intel": [58.0, 58.0]},
         )
-        picked = optimize.choose_pool({"primary": tied}, pins={"primary": "old"})
-        self.assertEqual(picked, {"primary": "old"})
+        # Both candidates are pinned in turn, so the result has to follow the
+        # pin rather than a default solution that happens to name one of them.
+        for pinned in ("old", "new"):
+            picked = optimize.choose_pool(
+                {"primary": tied}, pins={"primary": pinned}
+            )
+            self.assertEqual(picked, {"primary": pinned})
 
     def test_a_cheaper_pool_beats_the_incumbent_pin(self):
         # The pin may only select within the minimum-cost set. Here keeping the
