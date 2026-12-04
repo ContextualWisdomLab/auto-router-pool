@@ -116,6 +116,15 @@ program, written per pair of roles and grouped by priority, so an infeasible
 roster gives up its weakest separation (`budget` first, then `runner_up`) instead
 of all of them, and the report names the pair that had to share a model.
 
+The same split decides the image and video tiers. They are not ranked by a
+score-per-price ratio: that is a weighted sum with one weight, and it trades
+quality for price without saying so. Quality is the constraint (a model one
+measured resolution step below the family's best is not in the tier) and cost is
+the objective (members are ordered by measured cost, an unknown price is never
+treated as cheap). A family whose scores nothing measured has no floor to apply,
+and the report says `price_only` for it instead of presenting the cost order as
+a quality ranking.
+
 A capacity floor is only binding on candidates whose capacity was measured. A
 newly registered model has a rate of nothing, so it cannot meet the throughput
 its predecessor actually served -- and letting it hold that role would delete the

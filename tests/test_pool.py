@@ -574,13 +574,38 @@ class SpecializedTest(unittest.TestCase):
         )
         self.assertEqual(found["image"], ["value", "quality"])
 
-    def test_a_measured_model_beats_an_unmeasured_one(self):
+    def test_a_model_without_a_measured_score_cannot_claim_the_floor(self):
+        # Cheaper is not better when nothing measured the quality: it is not a
+        # member of the tier, it is reported as excluded.
         rows = [
             self.row("measured", "video_generation", cost=2e-6),
             self.row("unmeasured", "video_generation", cost=1e-7),
         ]
-        found = pool.specialized_models(rows, scores={"video": {"measured": 1000.0}})
-        self.assertEqual(found["video"], ["measured", "unmeasured"])
+        found, plans = pool.media_plan(rows, scores={"video": {"measured": 1000.0}})
+        self.assertEqual(found["video"], ["measured"])
+        self.assertEqual(plans["video"]["excluded"], ["unmeasured"])
+        self.assertEqual(plans["video"]["basis"], "measured")
+
+    def test_a_model_below_the_measured_step_is_excluded(self):
+        # The step is the family's own resolution: 1200 and 1210 differ by less
+        # than nothing measurable, 1100 does not.
+        scores = {"image": {"top": 1210.0, "same": 1200.0, "worse": 1100.0}}
+        rows = [
+            self.row("top", "image_generation", cost=3e-6),
+            self.row("same", "image_generation", cost=1e-6),
+            self.row("worse", "image_generation", cost=1e-7),
+        ]
+        found, plans = pool.media_plan(rows, scores=scores)
+        self.assertEqual(found["image"], ["same", "top"])
+        self.assertEqual(plans["image"]["floor"], 1200.0)
+        self.assertEqual(plans["image"]["excluded"], ["worse"])
+
+    def test_a_family_with_no_score_says_it_is_priced_only(self):
+        rows = [self.row("ocr-model", "ocr", cost=1e-6)]
+        found, plans = pool.media_plan(rows)
+        self.assertEqual(found["ocr"], ["ocr-model"])
+        self.assertEqual(plans["ocr"]["basis"], "price_only")
+        self.assertIsNone(plans["ocr"]["floor"])
 
     def test_price_map_mode_finds_audio(self):
         rows = [self.row("asr", "chat", cost=2.5e-6,

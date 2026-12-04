@@ -426,14 +426,34 @@ def row_kind(row: dict, catalog: dict | None = None) -> str:
     return "chat"
 
 
-def specialized_models(rows: list[dict], catalog: dict | None = None,
-                        scores: dict | None = None) -> dict[str, list[str]]:
-    """Rank each non-chat family by score per original input price.
+def _resolution(values) -> float:
+    """Smallest gap between adjacent measured values: the family's own step.
 
-    Image and video feed their own router tiers; audio and OCR are reported in
-    the same order, because the complexity router has no tier for them yet.
-    A model without a measured score is ordered by price and name, and a model
-    without any price source is never given a pretended one.
+    Two scores that differ by less than that step are not measurably different
+    on this family's scale, so the step is what a floor can be relaxed by. A
+    family with a single measured value has no resolution, and its floor stays
+    exact.
+    """
+    ordered = sorted({float(value) for value in values})
+    gaps = [later - earlier for earlier, later in zip(ordered, ordered[1:])]
+    return min(gaps) if gaps else 0.0
+
+
+def media_plan(rows: list[dict], catalog: dict | None = None,
+               scores: dict | None = None) -> dict[str, dict]:
+    """Quality floor and cost order for each non-chat family.
+
+    A media tier is not ranked by a score-per-price ratio: that is a weighted
+    sum with one weight, and it silently trades quality for price instead of
+    saying so. The family is solved the same way the chat pool is -- quality is a
+    constraint, cost is the objective:
+
+    * the floor is one measured resolution step below the family's best score,
+      so a model measurably below the top is not in the tier;
+    * members are ordered by measured cost, which is the objective, and an
+      unknown price is never treated as cheap;
+    * a family with no measured score has no quality floor to apply, and the
+      result says ``price_only`` instead of pretending a ranking.
     """
     grouped: dict[str, dict[str, list[dict]]] = {}
     for row in rows:
@@ -442,6 +462,7 @@ def specialized_models(rows: list[dict], catalog: dict | None = None,
             grouped.setdefault(kind, {}).setdefault(row["model_name"], []).append(row)
     scores = scores or {}
     found: dict[str, list[str]] = {}
+    plans: dict[str, dict] = {}
     for kind in SPECIALIZED_KINDS:
         families = grouped.get(kind) or {}
         names = [
@@ -450,28 +471,44 @@ def specialized_models(rows: list[dict], catalog: dict | None = None,
                    for row in deployments)
         ]
 
-        def rank(name: str, kind=kind, families=families) -> tuple:
-            deployments = families[name]
-            measured = scores.get(kind, {}).get(name)
-            if isinstance(measured, dict):
-                measured = measured.get("score")
-            prices = [model_price(row, rows, catalog) for row in deployments]
+        measured = {}
+        for name in names:
+            score = (scores.get(kind) or {}).get(name)
+            if isinstance(score, dict):
+                score = score.get("score")
+            if isinstance(score, (int, float)) and not isinstance(score, bool):
+                measured[name] = float(score)
+        step = _resolution(measured.values())
+        floor = max(measured.values()) - step if measured else None
+        admissible = [
+            name for name in names
+            if floor is None or measured.get(name, float("-inf")) >= floor
+        ]
+
+        def cost(name: str, kind=kind, families=families) -> tuple:
+            prices = [model_price(row, rows, catalog) for row in families[name]]
             known = [price for price in prices if price is not None]
             price = min(known) if known else None
-            unknown_price = price is None
-            if isinstance(measured, (int, float)) and not isinstance(measured, bool):
-                value = measured / price if price and price > 0 else measured
-                return (
-                    0, -value, -measured, unknown_price,
-                    price if price is not None else float("inf"), name,
-                )
-            return (
-                1, 0.0, 0.0, unknown_price,
-                price if price is not None else float("inf"), name,
-            )
+            # The objective is the measured cost. A model with no price source
+            # is not "free": it sorts after every priced model, and equal costs
+            # are true ties broken by name so the order is stable.
+            return (price is None, price if price is not None else 0.0, name)
 
-        found[kind] = sorted(names, key=rank)
-    return found
+        found[kind] = sorted(admissible, key=cost)
+        plans[kind] = {
+            "order": found[kind],
+            "floor": floor,
+            "step": step if measured else None,
+            "basis": "measured" if measured else "price_only",
+            "excluded": sorted(set(names) - set(admissible)),
+        }
+    return found, plans
+
+
+def specialized_models(rows: list[dict], catalog: dict | None = None,
+                       scores: dict | None = None) -> dict[str, list[str]]:
+    """The media tiers' member order, for the callers that only need the lists."""
+    return media_plan(rows, catalog, scores)[0]
 
 
 def batch_models(rows: list[dict]) -> list[str]:
