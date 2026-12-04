@@ -772,11 +772,17 @@ schedule is 30 minutes rather than the shortest interval the lock would tolerate
 a denser cron spends the same probe traffic to reach the same decision, and a
 slot barely longer than a tick leaves the next run queued on the lock.
 
+Run both through `scripts/gateway-task.sh`. It fetches `main`, fast-forwards only,
+and refuses to run unless HEAD is `main` with a clean tracked tree, so a tick can
+never execute a branch checkout or a file that is half-saved — that is exactly
+how an in-progress edit reached the gateway log once. A skipped tick logs the
+reason and exits 0: the gateway keeps the last applied configuration.
+
 ```cron
-*/30 * * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+*/30 * * * * /path/to/auto-router-pool/scripts/gateway-task.sh --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 # Safety net: a full re-score and re-plan even when the catalogue is unchanged.
 # :10 starts after the :00 tick has released the lock and 20 minutes before :30.
-10 4,12,20 * * * cd /path/to/auto-router-pool && PYTHONPATH=src /usr/bin/python3 -m auto_router_pool.cli --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
 
 Scores are cached for 7 days (`AA_TTL`) because a released model's index barely

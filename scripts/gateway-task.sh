@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Run one gateway task from the repository's main branch, never from a tree
+# that is mid-edit.
+#
+# The cron entries used to run `.venv/bin/auto-router-pool` directly from the
+# checkout, so a tick that fired while a branch was checked out or a file was
+# half-saved executed that state. That is how an `UnboundLocalError` from an
+# in-progress edit reached the gateway log. This wrapper makes the running code
+# and the committed code the same thing:
+#
+#   * it fetches main, then fast-forwards only, so a task never runs a merge
+#     result nobody reviewed;
+#   * it refuses to run unless HEAD is main and the tracked tree is clean, so a
+#     half-edited file cannot be executed;
+#   * a skip is logged and exits 0, because the gateway keeps serving the last
+#     applied configuration and a skipped tick must not look like a failure.
+#
+# Untracked files are ignored: they are not imported.
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+cd "$root" || exit 1
+
+git fetch --quiet origin main 2>/dev/null
+
+branch="$(git branch --show-current 2>/dev/null || true)"
+if [ "$branch" != "main" ]; then
+    echo "gateway-task: skipped (checked out: ${branch:-detached}, not main)"
+    exit 0
+fi
+
+if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    echo "gateway-task: skipped (tracked files modified)"
+    exit 0
+fi
+
+if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
+    echo "gateway-task: skipped (main is not a fast-forward of origin/main)"
+    exit 0
+fi
+
+exec .venv/bin/auto-router-pool "$@"
