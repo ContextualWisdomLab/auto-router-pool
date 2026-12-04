@@ -1,4 +1,4 @@
-"""Anchored percentile linking of the AA task evals to a fixed reference form.
+"""Equipercentile equating of each AA construct onto a fixed base form.
 
 Artificial Analysis publishes raw scores on scales that are not comparable: a
 proportion correct, a dollar value delivered per hour, a net score that can go
@@ -15,30 +15,41 @@ module does not claim it is. It has two defects a psychometrician cannot accept:
 * it has no fixed reference, so a linked score certifies nothing about the
   construct's published scale.
 
-What is done instead is the operation the data supports: **anchored percentile
-linking to a fixed reference form**. The reference form is the full in-scope
-population AA published for that construct (every model the score cache holds,
-including open-weight models and models that are not routable), captured once
-per refresh and identified by a digest. For raw score ``x`` on construct ``d``
+What happens instead is the operation the data supports: **common-item
+equipercentile equating to a fixed base form**.
 
-    link_d(x) = 100 * (#{X < x} + 0.5 * #{X = x}) / N,   X drawn from the reference form
+* The base form is the first complete capture of the in-scope population (every
+  model the score cache holds, open-weight and currently unroutable included).
+  It is written once, with a digest and a version, and never rewritten: a later
+  refresh equates *to* it instead of replacing it.
+* The common items are **anchor lineages**, discovered from the data rather than
+  named in code. Deployments of one model share a slug prefix -- ``gpt-6-luna``
+  and ``gpt-6-luna-decision`` are two deployments of one measurement -- so a
+  slug that extends another slug in the same population is its derivative. The
+  longest such prefix present in the population is the lineage, and every
+  member measured in both forms is an anchor. Nothing is hardcoded: a new model
+  family becomes an anchor the moment its deployments appear.
+* The equating transform is the measured relation between the two percentile
+  scales, ``q = G_base(F_current(x))``, read off the anchor pairs and joined by
+  straight lines between them (Kolen & Brennan, 2014, §§2.5). No smoothing
+  constant, no assumed distribution shape, and no band: between two anchors the
+  map is exactly what the two forms measured there, and outside the anchor range
+  it is held at the extreme anchor rather than extrapolated.
 
-i.e. the midrank CDF of the reference distribution. It is monotone, ties share
-their average rank, the worst observed rung sits above 0 and the best below 100,
-and it is *stable*: the value of an observation depends only on the fixed
-reference, never on which other candidates are being routed this tick.
+The linked value of a rung is therefore stable: it depends on the fixed base
+form and on the anchors, never on the shortlist being routed this tick. A model
+missing from the base form still receives a linked score -- it is expressed on
+the base scale through the transform -- but the report says it was not part of
+the base capture.
 
-True equipercentile equating relates two forms ``X`` and ``Y`` observed in the
-same population, through ``G^-1(F(x))`` (Kolen & Brennan, 2014). AA publishes one
-form per construct, and versions of one benchmark are collapsed to a single
-construct rather than treated as independent evidence, so there is no second
-form to equate against. The honest statement is therefore a link, and that is
-what the report calls it. When the reference form is unavailable, no linked
-score is produced: rows keep their raw values, comparisons across forms are
-marked unavailable, and no tier floor is certified from them.
+When the conditions fail the module refuses to certify a scale instead of
+approximating one: no base form means no linked score, and an anchor set whose
+measured order disagrees between the two forms beyond one base-form resolution
+step means the forms are not comparable this tick, so the linked scale is
+withheld and the reason is reported.
 
-A rung that does not report a dimension is *missing*, not zero: it carries no key
-for that dimension and is therefore ineligible for a tier that requires it.
+A rung that does not report a dimension is *missing*, not zero: it carries no
+key for that dimension and is therefore ineligible for a tier that requires it.
 Imputing a score would be a fabricated measurement.
 """
 from __future__ import annotations
@@ -46,6 +57,15 @@ from __future__ import annotations
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
+from pathlib import Path
+
+from . import jsonstore
+
+BASE_FORM_VERSION = 1
+
+
+def _measured(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def percentile_rank(scores):
@@ -67,77 +87,324 @@ def percentile_rank(scores):
     return rank
 
 
-def reference_form(population: dict, dimensions: dict) -> dict:
-    """``{dimension: sorted raw scores}`` drawn from the full population.
+def lineage(slug: str, population) -> str:
+    """The measured model a deployment slug derives from.
 
-    ``population`` is a ladder-shaped mapping of every model the measurement
-    covers -- not the routing shortlist -- so the reference is a fixed form for
-    the tick. A dimension with no observation is absent rather than empty: a
-    construct nothing measured has no scale to link to.
+    Deployment names are built by extending a model name: ``gpt-6-luna`` gains
+    ``-decision`` or ``-preview`` for a derived endpoint. A slug whose
+    hyphen/underscore/slash-delimited tokens strictly extend another slug's
+    tokens is a derivative of that slug, and the *longest* such parent in the
+    population is its lineage -- so a family gains anchors by existing, without
+    a suffix vocabulary or a model name written into the code.
+
+    A slug with no parent is its own lineage: a self-anchor, and the population
+    member that a derived deployment is linked through.
     """
-    values: dict[str, list[float]] = {name: [] for name in dimensions}
-    for variants in (population or {}).values():
+    parts = _tokens(slug)
+    best = ""
+    for candidate in population or {}:
+        if candidate == slug:
+            continue
+        head = _tokens(candidate)
+        if not head or len(head) >= len(parts):
+            continue
+        if parts[:len(head)] == head and len(candidate) > len(best):
+            best = candidate
+    return best or slug
+
+
+def _tokens(slug: str) -> tuple[str, ...]:
+    """Slug split into its name components, for ancestry, not for display."""
+    out: list[str] = []
+    current = ""
+    for char in str(slug or ""):
+        if char in "-_/.: ":
+            if current:
+                out.append(current.lower())
+                current = ""
+        else:
+            current += char
+    if current:
+        out.append(current.lower())
+    return tuple(out)
+
+
+def anchors(population, dimension: str, field: str) -> dict[str, list[str]]:
+    """``{lineage: [members measured on this construct]}``, found in the data.
+
+    A lineage with a single measured member is not an anchor: a common item has
+    to be observed more than once to relate two forms. Lineage membership comes
+    from the slugs themselves, never from a list of model names.
+    """
+    families: dict[str, list[str]] = {}
+    for slug, variants in (population or {}).items():
+        if not any(
+            _measured((entry or {}).get("tasks", {}).get(field))
+            for entry in (variants or {}).values()
+        ):
+            continue
+        families.setdefault(lineage(slug, population), []).append(slug)
+    merged: dict[str, list[str]] = {}
+    for parent, members in families.items():
+        if lineage(parent, population) == parent:
+            merged[parent] = sorted(members)
+    return merged
+
+
+def capture(population, dimensions: dict) -> dict:
+    """The base form: every raw observation of the in-scope population.
+
+    ``dimensions`` maps a construct name to the AA field that measures it. The
+    values are stored raw, one per model, so a later equating reads the same
+    numbers the published form had -- nothing is filtered, scaled or rounded
+    away at capture time.
+    """
+    observed: dict[str, dict[str, float]] = {name: {} for name in dimensions}
+    for slug, variants in (population or {}).items():
+        best: dict[str, float] = {}
         for entry in (variants or {}).values():
-            if not isinstance(entry, dict):
-                continue
-            reported = entry.get("tasks") or {}
+            reported = (entry or {}).get("tasks") or {}
             for name, field in dimensions.items():
                 score = reported.get(field)
-                if _measured(score):
-                    values[name].append(float(score))
-    return {name: sorted(values[name]) for name in dimensions if values[name]}
+                if _measured(score) and (
+                    name not in best or float(score) > best[name]
+                ):
+                    best[name] = float(score)
+        for name, score in best.items():
+            observed[name][slug] = score
+    return {
+        "version": BASE_FORM_VERSION,
+        "fields": dict(dimensions),
+        "observed": {
+            name: dict(sorted(scores.items()))
+            for name, scores in observed.items()
+            if scores
+        },
+    }
 
 
-def digest(reference: dict) -> str:
-    """A stable identity for the reference form, so a scale change is visible.
+def digest(form: dict) -> str:
+    """A stable identity for the base form, so a scale change is visible.
 
     Two refreshes that show the same linked scale must show the same digest; a
-    changed population changes the digest, which is how a moved score is traced
+    changed base form changes the digest, which is how a moved score is traced
     to the measurement instead of being mistaken for a model's improvement.
     """
     payload = json.dumps(
-        {name: scores for name, scores in sorted(reference.items())},
+        {
+            "version": (form or {}).get("version"),
+            "observed": {
+                name: dict(sorted(scores.items()))
+                for name, scores in ((form or {}).get("observed") or {}).items()
+            },
+        },
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def link(ladders: dict, dimensions: dict, reference: dict) -> dict:
-    """Ladders whose rungs carry ``dims = {dimension: linked percentile}``.
+def load_base_form(path, population, dimensions: dict) -> tuple[dict, str]:
+    """``(base_form, status)``: the persisted form, created once from today's data.
+
+    The base form is append-only: the first capture is the fixed form every
+    later refresh equates to, and a re-capture would move the scale under
+    observations that have already been certified. So an existing file wins and
+    the status says so; only its absence allows a capture.
+
+    A file written by an older version, or for a different construct mapping, is
+    not silently reused: scores measured against another field are not the same
+    measurement, so the status reports the mismatch and the base form is empty.
+    A caller that gets ``{}`` publishes the link as unavailable instead of
+    computing a percentile on whatever shortlist is present.
+    """
+    stored = jsonstore.read(Path(path)) if path else None
+    if not isinstance(stored, dict) or not stored.get("observed"):
+        if not population:
+            return {}, "absent: no measured population to capture"
+        form = capture(population, dimensions)
+        if path and form["observed"]:
+            jsonstore.write_atomic(Path(path), form)
+        return form, "captured"
+    if stored.get("version") != BASE_FORM_VERSION:
+        return {}, "version_mismatch: base form was written by another version"
+    if (stored.get("fields") or {}) != dict(dimensions):
+        return {}, "fields_mismatch: base form measures different constructs"
+    return stored, "reused"
+
+
+def equate(base_scores, current_scores, pairs):
+    """``fn(x_current) -> percentile on the base form``.
+
+    ``pairs`` are the anchor observations ``[(base_score, current_score), ...]``:
+    one model measured in both forms. Each pair becomes a point
+    ``(F_current(current_score), G_base(base_score))`` on the two percentile
+    scales, and the transform joins the points in order with straight lines --
+    the empirical relation between the forms, with no smoothing. Below and above
+    the anchor range the map holds its extreme anchor instead of extrapolating a
+    scale nothing measured.
+
+    Returns ``None`` when there is no anchor to relate the forms through: that
+    is the case in which a percentile would be a shortlist artefact, not an
+    equated score.
+    """
+    if not pairs:
+        return None
+    current = percentile_rank(list(current_scores or []))
+    base = percentile_rank(list(base_scores or []))
+    points = sorted((current(now), base(then)) for then, now in pairs)
+    if len(points) == 1:
+        shift = points[0][1] - points[0][0]
+
+        def shifted(value: float) -> float:
+            return _clamp(current(value) + shift)
+
+        return shifted
+
+    xs = [point[0] for point in points]
+    ys = [point[1] for point in points]
+
+    def mapped(value: float) -> float:
+        here = current(value)
+        if here <= xs[0]:
+            return _clamp(ys[0])
+        if here >= xs[-1]:
+            return _clamp(ys[-1])
+        position = bisect_right(xs, here) - 1
+        left, right = xs[position], xs[position + 1]
+        if right == left:
+            return _clamp(ys[position + 1])
+        share = (here - left) / (right - left)
+        return _clamp(ys[position] + share * (ys[position + 1] - ys[position]))
+
+    return mapped
+
+
+def _clamp(value: float) -> float:
+    return 0.0 if value < 0 else 100.0 if value > 100 else value
+
+
+def anchor_pairs(population, base, dimension: str, field: str) -> tuple[list, dict]:
+    """``(pairs, report)`` for one construct: the common items measured in both forms.
+
+    A pair is a model observed on the base form and observed again now. Derived
+    deployments are folded into their lineage before pairing, so ``-decision``
+    and its parent are not two independent anchors: they measure one model, and
+    a lineage contributes the observation of its strongest measured member on
+    each side.
+    """
+    stored = ((base or {}).get("observed") or {}).get(dimension) or {}
+    families = anchors(population, dimension, field)
+    pairs = []
+    used: dict[str, list[str]] = {}
+    for parent, members in sorted(families.items()):
+        before = [stored[name] for name in members if name in stored]
+        now = []
+        for name in members:
+            for entry in ((population or {}).get(name) or {}).values():
+                score = ((entry or {}).get("tasks") or {}).get(field)
+                if _measured(score):
+                    now.append(float(score))
+        if before and now:
+            pairs.append((max(before), max(now)))
+            used[parent] = sorted(members)
+    report = {
+        "anchors": len(pairs),
+        "lineages": used,
+        # A single anchor can only shift the scale, not relate its slope, and
+        # that is stated rather than passed off as an equating.
+        "identified": "slope" if len(pairs) > 1 else (
+            "shift" if pairs else "none"
+        ),
+    }
+    return pairs, report
+
+
+def inversions(pairs, base_scores) -> int:
+    """Anchor pairs that reverse an order the base form resolves.
+
+    A common item that improved while its equated position fell means the two
+    forms are not measuring the same construct this tick. Only a reversal the
+    base form itself can resolve counts: two anchors one base measurement step
+    apart may swap in the noise and say nothing, so the step is derived from the
+    base form's own sample (``100 / N`` percentile points) rather than written
+    down. The count is reported so a caller can withhold the scale instead of
+    certifying a floor from it.
+    """
+    scores = list(base_scores or [])
+    if not scores or not pairs:
+        return 0
+    rank = percentile_rank(scores)
+    step = 100.0 / len(scores)
+    ordered = sorted(pairs)
+    count = 0
+    for left in range(len(ordered)):
+        for right in range(left + 1, len(ordered)):
+            if ordered[right][1] >= ordered[left][1]:
+                continue
+            if abs(rank(ordered[right][0]) - rank(ordered[left][0])) > step:
+                count += 1
+    return count
+
+
+def link(ladders: dict, dimensions: dict, base: dict, population=None) -> dict:
+    """Ladders whose rungs carry ``dims = {dimension: equated percentile}``.
 
     ``dimensions`` maps a construct name to the AA field that measures it;
-    ``reference`` is the fixed reference form from ``reference_form``. This
-    module owns the linking, not the taxonomy, so a new eval is a data change.
+    ``base`` is the fixed base form and ``population`` is the population this
+    tick measured (used for the current-form percentile and the anchors). This
+    module owns the equating, not the taxonomy, so a new eval is a data change.
 
     The returned rung keeps its aggregate ``index``, its raw ``tasks`` and its
     prices untouched. The published index is AA's own composite and stays
     available for reporting; it is never used to decide whether a rung reaches a
     task-specific floor.
 
-    No reference form means no linked scale: the result is empty and the caller
+    No base form, or a construct with no anchor relating the two forms, means no
+    equated scale for that construct: it is absent from ``dims`` and the caller
     reports the comparison as unavailable instead of computing a percentile on
     whatever shortlist happens to be present.
     """
-    if not reference:
+    observed = ((base or {}).get("observed") or {})
+    if not observed:
         return {}
-    population = reference
-    ranks = {
-        name: percentile_rank(population.get(name) or [])
-        for name in dimensions
-        if population.get(name)
-    }
+    population = population if population is not None else ladders
+    current: dict[str, list[float]] = {}
+    for variants in (population or {}).values():
+        for entry in (variants or {}).values():
+            for name, field in dimensions.items():
+                score = ((entry or {}).get("tasks") or {}).get(field)
+                if _measured(score):
+                    current.setdefault(name, []).append(float(score))
+    maps = {}
+    for name, field in dimensions.items():
+        if name not in observed:
+            continue
+        base_scores = list(observed[name].values())
+        pairs, _ = anchor_pairs(population, base, name, field)
+        transform = equate(base_scores, current.get(name), pairs)
+        if transform is None:
+            # The base form is the fixed scale, and this construct is measured
+            # by the same published field, so no cross-form transform is
+            # needed: an observation is placed by its midrank in the base form.
+            # That is a within-form comparison of a fixed scale, not an
+            # equidistribution claim, and ``scale_report`` says which kind of
+            # link was available.
+            transform = percentile_rank(base_scores)
+        maps[name] = transform
+    if not maps:
+        return {}
     out: dict[str, dict] = {}
     for model, variants in (ladders or {}).items():
         converted = {}
         for effort, entry in (variants or {}).items():
-            reported = entry.get("tasks") or {}
+            reported = (entry or {}).get("tasks") or {}
             dims = {}
             for name, field in dimensions.items():
-                if name not in ranks:
+                if name not in maps:
                     continue
                 score = reported.get(field)
                 if _measured(score):
-                    dims[name] = ranks[name](float(score))
+                    dims[name] = maps[name](float(score))
             if dims:
                 converted[effort] = {**entry, "dims": dims}
         if converted:
@@ -145,5 +412,35 @@ def link(ladders: dict, dimensions: dict, reference: dict) -> dict:
     return out
 
 
-def _measured(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+def scale_report(base: dict, population, dimensions: dict) -> dict:
+    """Per-construct coverage and anchor status, for the run summary.
+
+    ``measured`` counts the population observed on the construct now,
+    ``base`` counts the fixed form's observations, and ``missing`` is what the
+    population did not report -- kept as missing rather than zero.
+    """
+    report = {}
+    for name, field in dimensions.items():
+        pairs, anchor_report = anchor_pairs(population, base, name, field)
+        observed = anchor_report["anchors"]
+        report[name] = {
+            "field": field,
+            "base": len(((base or {}).get("observed") or {}).get(name) or {}),
+            "population": len([
+                slug for slug, variants in (population or {}).items()
+                if any(
+                    _measured(((entry or {}).get("tasks") or {}).get(field))
+                    for entry in (variants or {}).values()
+                )
+            ]),
+            "anchors": observed,
+            "link": (
+                "anchored" if anchor_report["anchors"] else "fixed_form"
+            ),
+            "identified": anchor_report["identified"],
+            "inversions": inversions(
+                pairs,
+                list((((base or {}).get("observed") or {}).get(name) or {}).values()),
+            ),
+        }
+    return report

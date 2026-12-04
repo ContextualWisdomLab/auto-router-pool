@@ -41,6 +41,27 @@ class ObservedLimitsTest(unittest.TestCase):
         self.assertEqual(found["in_tokens"], 9000)
         self.assertEqual(found["out_tokens"], 4000)
 
+    def test_the_measured_token_mix_is_the_mean_of_both_sides(self):
+        found = limits.observed_limits([
+            entry(1, prompt=1000, completion=100),
+            entry(2, prompt=3000, completion=300),
+            entry(3, prompt=500, completion=20),
+        ])["g"]
+        self.assertAlmostEqual(found["in_per_turn"], 1500.0)
+        self.assertAlmostEqual(found["out_per_turn"], 140.0)
+
+    def test_the_log_mix_skips_rows_that_billed_no_tokens(self):
+        # A row with no token counts says nothing about the mix; counting it as
+        # a zero-token turn would halve the measured mix.
+        mix = limits.log_mix([
+            entry(1, prompt=2000, completion=200),
+            entry(2, prompt=8000, completion=600),
+            entry(3),
+        ])
+        self.assertAlmostEqual(mix["in"], 5.0)
+        self.assertAlmostEqual(mix["out"], 0.4)
+        self.assertIsNone(limits.log_mix([entry(3)]))
+
     def test_the_busiest_minute_is_the_rate_the_provider_allowed(self):
         found = limits.observed_limits([
             entry(1), entry(1, tokens=300), entry(1),

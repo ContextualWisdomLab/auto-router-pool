@@ -37,9 +37,8 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
+from .capabilities import EFFORT_ORDER
 from .assign import (
-    DEFAULT_PROFILE,
-    EFFORT_ORDER,
     dimensional_resolution,
     grow,
     measured_dimensions,
@@ -162,31 +161,10 @@ AUTO_PROMPT = (
     "reasoning_effort를 기계적으로 일치시키지 않고 tier_model_configs의 모델별 설정을 사용합니다."
 )
 
-# Token mix each tier's requests actually send, used to price candidates from
-# their input and output prices separately.
-TIER_PROFILE = {
-    T_SIMPLE: "extract",
-    T_CHAT: "chat",
-    T_CODE: "code",
-    T_OPS: "ops",
-    FRONTIER: "deep",
-    T_VISION: "chat",
-    T_IMAGE: "media",
-    T_VIDEO: "media",
-}
-
-# The shipped tiers are priced per router: classification asks for one short
-# answer, monitoring is high-volume extraction and reproduction, security work
-# reads code and evidence on every tier.
-CLASSIFY_PROFILE = {
-    "SIMPLE": "extract", "MEDIUM": "chat", "COMPLEX": "code", "REASONING": "deep",
-}
-STRIX_PROFILE = {
-    "SIMPLE": "code", "MEDIUM": "ops", "COMPLEX": "ops", "REASONING": "deep",
-}
-ADVISOR_PROFILE = {
-    "SIMPLE": "extract", "MEDIUM": "code", "COMPLEX": "review", "REASONING": "deep",
-}
+# Tiers are priced from the pool's measured token mix, not from a per-tier
+# profile: the shape of a request is a fact about this traffic. The mix is
+# installed once per tick by ``assign.set_token_mix`` and read here, so a tier
+# no longer carries a written-down "this is a deep tier" label.
 
 
 def dimension_map(router: str) -> dict:
@@ -232,7 +210,7 @@ def _compact(tier_map: dict) -> dict:
     return cleaned
 
 
-def _top(roles, models_by_role, ladders, band, profile, free_models=(),
+def _top(roles, models_by_role, ladders, band, mix, free_models=(),
          gaps=None, router=None, tier=None):
     """Top tier: equal-score placement, or no tier at all.
 
@@ -253,7 +231,7 @@ def _top(roles, models_by_role, ladders, band, profile, free_models=(),
     # dimension in play; that is a different measurement, not a template.
     if asked and not (set(asked) & measured_dimensions(ladders)):
         asked = None
-    placed = place(models, ladders, band, profile, free_models, dimensions=asked)
+    placed = place(models, ladders, band, mix, free_models, dimensions=asked)
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
         gaps.append({
@@ -279,7 +257,7 @@ def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
-        ladders, band, "deep", free_models, gaps, router, FRONTIER,
+        ladders, band, None, free_models, gaps, router, FRONTIER,
     )
 
 
@@ -364,7 +342,7 @@ TIER_DIMENSIONS = {
 
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
-                  profiles: dict, allow, micro=(), free_models=(), caps=None,
+                  mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
@@ -426,7 +404,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         else:
             slack = assign_resolution(ladders)
         picked = members(
-            ladders, floor, profiles.get(tier, DEFAULT_PROFILE),
+            ladders, floor, mix,
             allow=lambda model, tier=tier: allow(tier, model),
             free_models=free_models,
             caps=(caps or {}).get(role),
@@ -593,6 +571,7 @@ def routers(
     measured=None,
     scored_via=None,
     gaps=None,
+    mix=None,
 ):
     """Map router name -> tier spec.
 
@@ -633,18 +612,11 @@ def routers(
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
         "auto-advisor": advisor_tiers(primary, premium, budget, runner_up, micro),
     }
-    profiles = {
-        "auto": TIER_PROFILE,
-        "auto-classify": CLASSIFY_PROFILE,
-        "auto-strix": STRIX_PROFILE,
-        "auto-advisor": ADVISOR_PROFILE,
-    }
-
     if ladders and (floors or task_floors):
         maps = {
             name: derived_tiers(
                 name, tier_map, score_map(name), task_floors.get(name, floors),
-                profiles[name], allow, micro,
+                mix, allow, micro,
                 () if name == "auto-classify" else free_models,
                 caps=task_caps.get(name) or caps,
                 gaps=gaps,
@@ -654,7 +626,7 @@ def routers(
     if ladders:
         maps = {
             name: grow(
-                tier_map, score_map(name), per_tier, band, windows, profiles[name], allow,
+                tier_map, score_map(name), per_tier, band, windows, mix, allow,
                 # The classification group keeps its order: a free model is a
                 # cost win for routed work, but the classifier needs stable,
                 # predictable labels, not the cheapest model that answers.
@@ -667,7 +639,7 @@ def routers(
         # predictable labels, and its own model is pinned by configuration.
         maps = {
             name: _cheap_first(
-                tier_map, profiles[name], score_map(name),
+                tier_map, mix, score_map(name),
                 () if name == "auto-classify" else free_models,
                 prices, measured, scored_via,
             )
@@ -678,7 +650,7 @@ def routers(
 
 
 
-def _run_cost(model, effort, ladders, prices, measured, scored_via, mix, selected):
+def _run_cost(model, effort, ladders, prices, measured, scored_via, mix):
     """USD for one routed run, from the most authoritative price source.
 
     One unit, one number: the entry the router reaches first is the one that
@@ -707,10 +679,10 @@ def _run_cost(model, effort, ladders, prices, measured, scored_via, mix, selecte
         return float("inf")
     from .assign import run_cost
 
-    return run_cost({**rung, "effort": effort or "medium"}, selected)
+    return run_cost({**rung, "effort": effort or "medium"}, mix)
 
 
-def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
+def _cheap_first(tier_map: dict, mix, ladders: dict, free_models=(),
                  prices=None, measured=None, scored_via=None) -> dict:
     """Order each tier's fallbacks cheapest-first.
 
@@ -730,11 +702,11 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
     price stay in the order the LP placed them: paying the same for both means
     the order between them is a routing preference, not a price decision.
     """
-    from .assign import PROFILES
-
     prices = prices or {}
     measured = measured or {}
     scored_via = scored_via or ()
+    from .assign import token_mix
+    mix = mix if mix is not None else token_mix()
     ordered = {}
     for tier, entries in tier_map.items():
         # Media tiers are generators, and FRONTIER is the one tier a request only
@@ -744,13 +716,10 @@ def _cheap_first(tier_map: dict, profile: dict, ladders: dict, free_models=(),
         if tier in MEDIA_TIERS or tier == FRONTIER:
             ordered[tier] = entries
             continue
-        selected = profile.get(tier, DEFAULT_PROFILE)
-        mix = PROFILES.get(selected, PROFILES[DEFAULT_PROFILE])
-
-        def rank(item, selected=selected, mix=mix):
+        def rank(item, mix=mix):
             model, effort = item
             cost = _run_cost(
-                model, effort, ladders, prices, measured, scored_via, mix, selected
+                model, effort, ladders, prices, measured, scored_via, mix
             )
             return (0 if model in free_models else 1, cost)
 

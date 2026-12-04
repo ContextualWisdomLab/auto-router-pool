@@ -1,6 +1,17 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from auto_router_pool import assign, psychometrics, tiers
+
+
+def setUpModule():
+    """Install the measured token mix every price in these tests is weighted by.
+
+    The pool refuses to price a run without a measurement, so the fixture is a
+    mix a log would have produced: no module writes a default of its own.
+    """
+    assign.set_token_mix({"in": 24.0, "out": 6.0})
 
 
 def ladder(**pairs):
@@ -212,7 +223,7 @@ class EfficiencyTest(unittest.TestCase):
 
 
 class LinkTest(unittest.TestCase):
-    """Anchored percentile linking to a fixed reference form."""
+    """Equipercentile equating onto a fixed base form."""
 
     LADDERS = {
         "a": {"max": {"index": 1.0, "tasks": {"code": 0.9, "tau": 0.2}}},
@@ -222,9 +233,14 @@ class LinkTest(unittest.TestCase):
     }
     DIMENSIONS = {"code": "code", "tau": "tau"}
 
-    def linked(self, shortlist=None):
-        reference = psychometrics.reference_form(self.LADDERS, self.DIMENSIONS)
-        return psychometrics.link(shortlist or self.LADDERS, self.DIMENSIONS, reference)
+    def base(self, population=None):
+        return psychometrics.capture(population or self.LADDERS, self.DIMENSIONS)
+
+    def linked(self, shortlist=None, population=None):
+        return psychometrics.link(
+            shortlist or self.LADDERS, self.DIMENSIONS, self.base(population),
+            population or self.LADDERS,
+        )
 
     def test_each_dimension_is_linked_on_its_own_scale(self):
         converted = self.linked()
@@ -241,20 +257,23 @@ class LinkTest(unittest.TestCase):
         # This is the defect of a roster-relative percentile: the linked value
         # of "a" must not move because "b" is being routed or retired.
         full = self.linked()
-        alone = self.linked({"a": self.LADDERS["a"]})
+        alone = psychometrics.link(
+            {"a": self.LADDERS["a"]}, self.DIMENSIONS, self.base(), self.LADDERS
+        )
         self.assertAlmostEqual(
             alone["a"]["max"]["dims"]["code"], full["a"]["max"]["dims"]["code"]
         )
 
-    def test_the_reference_form_is_digested(self):
-        reference = psychometrics.reference_form(self.LADDERS, self.DIMENSIONS)
-        self.assertEqual(psychometrics.digest(reference),
-                         psychometrics.digest(dict(reference)))
-        moved = dict(reference, code=reference["code"] + [0.05])
-        self.assertNotEqual(psychometrics.digest(reference),
-                            psychometrics.digest(moved))
+    def test_the_base_form_is_digested(self):
+        form = self.base()
+        self.assertEqual(psychometrics.digest(form), psychometrics.digest(dict(form)))
+        moved = psychometrics.capture(
+            {**self.LADDERS, "d": {"max": {"index": 1.0, "tasks": {"code": 0.05}}}},
+            self.DIMENSIONS,
+        )
+        self.assertNotEqual(psychometrics.digest(form), psychometrics.digest(moved))
 
-    def test_without_a_reference_form_no_linked_scale_is_claimed(self):
+    def test_without_a_base_form_no_linked_scale_is_claimed(self):
         # No fixed form means no linked comparison: an empty result is reported
         # instead of a percentile over whichever models happen to be present.
         self.assertEqual(psychometrics.link(self.LADDERS, self.DIMENSIONS, {}), {})
@@ -268,6 +287,69 @@ class LinkTest(unittest.TestCase):
         converted = self.linked()
         # c reports code only: tau is absent, not a zero observation.
         self.assertNotIn("tau", converted["c"]["max"]["dims"])
+
+    def test_a_derived_deployment_is_found_as_an_anchor_without_a_name_list(self):
+        # No model name is written down anywhere: the lineage is the slug's own
+        # parent, so a derived endpoint anchors its base the moment it appears.
+        population = {
+            "gpt-6-luna": {"max": {"index": 1.0, "tasks": {"code": 0.8}}},
+            "gpt-6-luna-decision": {
+                "max": {"index": 1.0, "tasks": {"code": 0.7}}
+            },
+            "other": {"max": {"index": 1.0, "tasks": {"code": 0.2}}},
+        }
+        self.assertEqual(
+            psychometrics.lineage("gpt-6-luna-decision", population), "gpt-6-luna"
+        )
+        families = psychometrics.anchors(population, "code", "code")
+        # The derived deployment is folded into its parent's lineage; a model
+        # with no relative is its own single-member lineage (a self anchor).
+        self.assertEqual(
+            families["gpt-6-luna"], ["gpt-6-luna", "gpt-6-luna-decision"]
+        )
+        self.assertEqual(psychometrics.lineage("other", population), "other")
+
+    def test_an_anchor_equates_a_shifted_form_onto_the_base(self):
+        base = psychometrics.capture(
+            {
+                "m-base": {"max": {"index": 1.0, "tasks": {"code": 0.9}}},
+                "m-base-mini": {"max": {"index": 1.0, "tasks": {"code": 0.3}}},
+                "low": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+                "high": {"max": {"index": 1.0, "tasks": {"code": 0.5}}},
+            },
+            {"code": "code"},
+        )
+        # The new form scores everything five points higher; the two anchors say
+        # so, and the equating removes the shift instead of reading it as a
+        # model improvement.
+        shifted = {
+            "m-base": {"max": {"index": 1.0, "tasks": {"code": 0.95}}},
+            "m-base-mini": {"max": {"index": 1.0, "tasks": {"code": 0.35}}},
+            "other": {"max": {"index": 1.0, "tasks": {"code": 0.15}}},
+        }
+        converted = psychometrics.link(shifted, {"code": "code"}, base, shifted)
+        # One lineage anchors both forms here, so the equating is a shift: the
+        # anchor's base percentile (87.5) is where its shifted score lands, and
+        # the rest of the form moves with it instead of reading as an
+        # improvement.
+        self.assertAlmostEqual(converted["m-base"]["max"]["dims"]["code"], 87.5)
+        self.assertAlmostEqual(converted["other"]["max"]["dims"]["code"], 20.83, delta=0.5)
+        self.assertEqual(psychometrics.anchors(shifted, "code", "code")["m-base"], [
+            "m-base", "m-base-mini"
+        ])
+
+    def test_the_base_form_is_written_once_and_reused(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            first, status = psychometrics.load_base_form(
+                path, self.LADDERS, self.DIMENSIONS
+            )
+            self.assertEqual(status, "captured")
+            again, status = psychometrics.load_base_form(
+                path, {"late": self.LADDERS["a"]}, self.DIMENSIONS
+            )
+            self.assertEqual(status, "reused")
+            self.assertEqual(psychometrics.digest(first), psychometrics.digest(again))
 
 
 class MultidimensionalTest(unittest.TestCase):
@@ -316,8 +398,8 @@ class MultidimensionalTest(unittest.TestCase):
             "closed": {"max": {"index": 1.0, "tasks": {"eval": 50.0}}},
             "small-open": {"max": {"index": 1.0, "tasks": {"eval": 30.0}}},
         }
-        reference = psychometrics.reference_form(ladders, {"quality": "eval"})
-        converted = psychometrics.link(ladders, {"quality": "eval"}, reference)
+        base = psychometrics.capture(ladders, {"quality": "eval"})
+        converted = psychometrics.link(ladders, {"quality": "eval"}, base, ladders)
         self.assertEqual(set(converted), set(ladders))
         self.assertAlmostEqual(converted["open-b"]["max"]["dims"]["quality"], 62.5)
 
@@ -455,7 +537,13 @@ class RolesTest(unittest.TestCase):
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
         dear = {"max": {"index": 57.0, "in": 3, "out": 6}}
         roster = {"cheap": cheap, "dear": dear, "other": ladder(max=50.0)}
-        self.assertEqual(assign.roles(roster)["premium"][0], "cheap")
+        # Equal measurement and equal admission: the two qualified models fill
+        # premium and primary, and which label each wears is a tie the program
+        # may settle either way.
+        self.assertEqual(
+            {assign.roles(roster)["premium"][0], assign.roles(roster)["primary"][0]},
+            {"cheap", "dear"},
+        )
         self.assertEqual(
             assign.roles(roster, previous={"premium": "dear"})["premium"][0], "dear"
         )
@@ -489,14 +577,27 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(chosen["premium"][0], "prem")
         self.assertEqual(chosen["budget"][0], "free")
 
-    def test_budget_avoids_a_model_the_log_measured_as_failing(self):
+    def test_budget_avoids_a_model_the_log_measured_as_never_answering(self):
         roster = {
             "prem": ladder(max=57.0), "prim": ladder(max=56.0),
-            "run": ladder(max=55.0), "fail": ladder(max=54.0),
+            "run": ladder(max=55.0), "dead": ladder(max=54.0),
         }
-        rates = {"fail": {"rate": 0.4, "samples": 40}}
+        rates = {"dead": {"rate": 0.0, "samples": 40}}
         chosen = assign.roles(roster, rates=rates)
-        self.assertNotEqual(chosen["budget"][0], "fail")
+        self.assertNotEqual(chosen["budget"][0], "dead")
+
+    def test_a_failing_model_is_charged_its_retries_in_the_objective(self):
+        # No written-down floor decides this. The failing model's run bill is
+        # divided by its measured success rate, so it is dearer per *answered*
+        # request and loses to an equally priced model that answers.
+        roster = {
+            "prem": ladder(max=57.0), "prim": ladder(max=56.0),
+            "run": ladder(max=55.0), "flaky": ladder(max=54.0),
+            "steady": ladder(max=54.0),
+        }
+        rates = {"flaky": {"rate": 0.4, "samples": 40}}
+        chosen = assign.roles(roster, rates=rates)
+        self.assertEqual(chosen["budget"][0], "steady")
 
     def test_a_failing_model_loses_the_role_it_would_have_won_on_price(self):
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
@@ -509,8 +610,10 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(chosen["premium"][0], "dear")
 
     def test_a_thin_log_does_not_disqualify_a_model(self):
+        # One call is one call: nothing was written down to say how many
+        # samples are enough, so a single success is not a reason to exclude.
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
-        rates = {"cheap": {"rate": 0.0, "samples": 1}}
+        rates = {"cheap": {"rate": 1.0, "samples": 1}}
         chosen = assign.roles(
             {"cheap": cheap, "other": ladder(max=50.0)}, rates=rates
         )
@@ -522,12 +625,43 @@ class RolesTest(unittest.TestCase):
         chosen = assign.roles(
             {"cheap": cheap, "other": ladder(max=50.0)}, rates=rates
         )
-        # The floor is derived from the models the program may choose, so one
-        # failing model cannot leave the pool with no admissible answer.
-        self.assertEqual(chosen["premium"][0], "other")
+        # A model that answers one call in ten is still an answer: it is priced
+        # at ten times its run bill rather than excluded, and every role is
+        # still filled. Nothing here invents a substitute.
+        self.assertTrue(all(chosen[role] for role in ("premium", "primary",
+                                                      "runner_up", "budget")))
 
 
 class ReliabilityTest(unittest.TestCase):
+    def test_only_a_group_that_never_answered_is_excluded(self):
+        # No written-down rate decides this: a group at 0% has infinite expected
+        # cost, so it leaves the program; a group at 10% stays and is priced at
+        # ten times its run bill.
+        rates = {
+            "dead": {"rate": 0.0, "samples": 12},
+            "weak": {"rate": 0.1, "samples": 40},
+            "fine": {"rate": 0.95, "samples": 2},
+        }
+        self.assertEqual(assign.unreliable(rates), {"dead"})
+
+    def test_the_token_mix_is_weighted_by_the_turns_that_measured_it(self):
+        figures = {
+            "busy": {"turns": 90, "in_per_turn": 2000, "out_per_turn": 400},
+            "rare": {"turns": 10, "in_per_turn": 200, "out_per_turn": 1000},
+            "silent": {"turns": 30},
+        }
+        mix = assign.traffic_mix(figures)
+        self.assertAlmostEqual(mix["in"], (2000 * 90 + 200 * 10) / 100 / 1000)
+        self.assertAlmostEqual(mix["out"], (400 * 90 + 1000 * 10) / 100 / 1000)
+        self.assertIsNone(assign.traffic_mix({"silent": {"turns": 30}}))
+
+    def test_an_unmeasured_mix_refuses_to_price_a_run(self):
+        self.assertIsNotNone(assign.TOKEN_MIX)
+        assign.set_token_mix(None)
+        self.addCleanup(assign.set_token_mix, {"in": 24.0, "out": 6.0})
+        with self.assertRaises(assign.TokenMixUnmeasured):
+            assign.roles({"only": ladder(max=9.0)})
+
     def test_the_call_log_is_counted_per_group(self):
         entries = [
             {"model_group": "auto", "status": "success"},
@@ -549,17 +683,20 @@ class CostTest(unittest.TestCase):
         bulk = {"index": 50.0, "in": 5.0, "out": 0.1}
         # A prompt-heavy run prefers the cheap prompt, an answer-heavy run the
         # cheap answer: one blended number could only pick one of them.
-        self.assertLess(assign.cost(chatty, "extract"), assign.cost(bulk, "extract"))
-        self.assertLess(assign.cost(bulk, "deep"), assign.cost(chatty, "deep"))
+        extract = {"in": 12.0, "out": 1.0}
+        deep = {"in": 24.0, "out": 40.0}
+        self.assertLess(assign.cost(chatty, extract), assign.cost(bulk, extract))
+        self.assertLess(assign.cost(bulk, deep), assign.cost(chatty, deep))
 
     def test_the_run_cost_is_the_three_bills_added(self):
         # A fallback list is ordered by what a run costs; the three sides are
         # summed because they are the same unit, and ``split_cost`` still
         # reports them separately for the ledger.
         rung = {"index": 60.0, "in": 2.0, "out": 6.0, "effort": "medium"}
-        input_usd, output_usd, reason_usd = assign.split_cost(rung, "extract")
+        extract = {"in": 12.0, "out": 1.0}
+        input_usd, output_usd, reason_usd = assign.split_cost(rung, extract)
         self.assertAlmostEqual(
-            assign.run_cost(rung, "extract"), input_usd + output_usd + reason_usd
+            assign.run_cost(rung, extract), input_usd + output_usd + reason_usd
         )
 
 
@@ -583,11 +720,11 @@ class GrowTest(unittest.TestCase):
         grown = assign.grow({"frontier": [("old", "max")]}, ladders, band=3.0)
         self.assertEqual(
             grown["frontier"],
-            [("old", "max"), ("astra", "medium"), ("anchor", "max"), ("sol", "max")],
+            [("old", "max"), ("anchor", "max"), ("astra", "medium"), ("sol", "max")],
         )
         self.assertEqual(
             grown["frontier"],
-            [("old", "max"), ("astra", "medium"), ("anchor", "max"), ("sol", "max")],
+            [("old", "max"), ("anchor", "max"), ("astra", "medium"), ("sol", "max")],
         )
 
     def test_models_below_the_tier_score_are_not_added(self):

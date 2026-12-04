@@ -25,18 +25,16 @@ so it can never be spent; a rule is a constraint of the program, not a filter on
 the candidate list; an infeasibility is reported, never papered over.
 
 Cost is not a blended price: a run is priced from the input and output prices
-*separately*, weighted by the token mix of the workload (``PROFILES``), and the
-three bills are summed only because they are the same unit. They are still
-reported separately, so a saving on one side stays visible after the fact.
+*separately*, weighted by the **measured** token mix of this pool's own traffic
+(``set_token_mix``), and the three bills are summed only because they are the
+same unit. They are still reported separately, so a saving on one side stays
+visible after the fact. When nothing has measured the mix, no run is priced at
+all: an invented token mix would be a written-down policy constant deciding
+which model looks cheap, so the caller gets ``TokenMixUnmeasured`` instead.
 """
 from __future__ import annotations
 
 from . import optimize
-
-# Reasoning rungs from cheapest to dearest in tokens produced. Used only to
-# break price ties: a higher rung reasons longer, so at the same per-token price
-# it costs more per request.
-EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
 
 
 def _scores(rung: dict) -> dict:
@@ -121,20 +119,52 @@ def bands_for(ladders: dict, dimensions, band=None) -> dict:
         return {name: band for name in dimensions}
     return dimensional_resolution(ladders, dimensions)
 
-# Token mix of one run, in thousands: how much context goes in and how much text
-# comes back. Prices are quoted per million tokens, so a run costs
-# ``in_price * in_k / 1000 + out_price * out_k / 1000``.
-PROFILES = {
-    "extract": {"in": 12.0, "out": 1.0},
-    "chat": {"in": 4.0, "out": 3.0},
-    "context": {"in": 16.0, "out": 2.0},
-    "code": {"in": 24.0, "out": 6.0},
-    "ops": {"in": 40.0, "out": 12.0},
-    "review": {"in": 32.0, "out": 8.0},
-    "deep": {"in": 24.0, "out": 40.0},
-    "media": {"in": 1.0, "out": 0.0},
-}
-DEFAULT_PROFILE = "code"
+# The token mix of one run, in thousands: how much context this pool's traffic
+# actually sent in and how much text the deployment returned. Prices are quoted
+# per million tokens, so a run costs
+# ``in_price * in_k / 1000 + out_price * out_k / 1000``. The mix is measured from
+# the gateway spend log by ``limits.log_mix`` / ``limits.measured_mix`` and
+# installed once per tick;
+# nothing here states a mix, because the shape of a request is a fact about the
+# workload, not a policy.
+TOKEN_MIX: dict | None = None
+
+
+class TokenMixUnmeasured(RuntimeError):
+    """The log has not measured what a run costs, so no run can be priced."""
+
+
+def set_token_mix(values) -> None:
+    """Install the mix the spend log measured: ``{"in": k, "out": k}`` per run.
+
+    ``in`` and ``out`` are mean thousands of tokens per turn, so the two prices
+    are weighted by what this pool actually spent rather than by a written-down
+    profile. A mix with no usable measurement is refused instead of defaulted.
+    """
+    global TOKEN_MIX
+    if isinstance(values, dict):
+        inside = values.get("in")
+        outside = values.get("out")
+        if (
+            isinstance(inside, (int, float))
+            and not isinstance(inside, bool)
+            and isinstance(outside, (int, float))
+            and not isinstance(outside, bool)
+            and inside >= 0
+            and outside >= 0
+            and (inside or outside)
+        ):
+            TOKEN_MIX = {"in": float(inside), "out": float(outside)}
+            return
+    TOKEN_MIX = None
+
+
+def token_mix() -> dict:
+    """The measured mix, or ``TokenMixUnmeasured`` when nothing measured one."""
+    if TOKEN_MIX is None:
+        raise TokenMixUnmeasured("token_mix_unmeasured")
+    return dict(TOKEN_MIX)
+
 
 # Reasoning tokens are billed as output tokens, so a rung that thinks longer
 # costs more even when the per-token price is identical. The multiplier is not a
@@ -143,14 +173,7 @@ DEFAULT_PROFILE = "code"
 # the log has not measured is priced at its declared price with no invented
 # premium -- the report says the effort cost is unmeasured instead of assuming
 # 2x or 4x.
-REASONING_MULTIPLIER = {effort: 1.0 for effort in EFFORT_ORDER}
-
-ROLE_PROFILE = {
-    "premium": "deep",
-    "primary": "code",
-    "runner_up": "review",
-    "budget": "extract",
-}
+REASONING_MULTIPLIER: dict[str, float] = {}
 
 
 def set_reasoning_multipliers(values) -> None:
@@ -160,19 +183,21 @@ def set_reasoning_multipliers(values) -> None:
     nothing has measured how much more output that rung produces, so charging a
     guessed premium would be a constant dressed as a measurement. ``medium``
     stays the unit the ratios were measured against.
+
+    The ladder is not written down here either: the measured rungs are the
+    vocabulary, so a provider that adds a rung needs no change in this module.
     """
     global REASONING_MULTIPLIER
-    updated = {effort: 1.0 for effort in EFFORT_ORDER}
-    for effort in EFFORT_ORDER:
-        value = (values or {}).get(effort)
+    updated: dict[str, float] = {}
+    for effort, value in (values or {}).items():
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-            updated[effort] = float(value)
+            updated[str(effort)] = float(value)
     updated["medium"] = 1.0
     REASONING_MULTIPLIER = updated
 
 
-def cost(rung: dict, profile=DEFAULT_PROFILE) -> float:
-    """Price of one run of this workload mix, in and out priced separately.
+def cost(rung: dict, mix=None) -> float:
+    """Price of one run at the given (or measured) token mix, priced separately.
 
     Output tokens carry the effort multiplier: reasoning is billed as output,
     so ``max`` can be several times the run cost of ``medium`` at the same
@@ -180,7 +205,7 @@ def cost(rung: dict, profile=DEFAULT_PROFILE) -> float:
     """
     # The scalar below is only an ordering key for sorts and tie-breaks; the
     # program itself never optimises it (see ``split_cost``).
-    return sum(split_cost(rung, profile))
+    return sum(split_cost(rung, mix))
 
 
 def efficiency(entry: dict) -> tuple[float, float]:
@@ -236,12 +261,18 @@ def _free_first(entries: list[tuple], free_models=()) -> list[tuple]:
     return sorted(entries, key=lambda entry: 0 if entry[0] in free_models else 1)
 
 
-def _effort_rank(effort: str) -> int:
-    """Position on the reasoning ladder; unknown labels rank last."""
-    return EFFORT_ORDER.index(effort) if effort in EFFORT_ORDER else len(EFFORT_ORDER)
+def _effort_rank(effort: str) -> float:
+    """How much more output this rung emits, as measured; unmeasured ranks flat.
+
+    The ladder's order is not written down: two rungs are ordered by the output
+    multiplier ``calibrate`` measured for them, so a new rung sorts where its
+    measured cost puts it. A rung nothing measured ties with every other
+    unmeasured rung, which is the honest reading.
+    """
+    return float(REASONING_MULTIPLIER.get(effort, 1.0))
 
 
-def _cell_entries(models, rungs: dict, target, band, profile=DEFAULT_PROFILE):
+def _cell_entries(models, rungs: dict, target, band, mix=None):
     """``(model, effort, index)`` for every model with a rung inside the cell.
 
     ``target`` and ``band`` are a scalar (the aggregate index) or a mapping per
@@ -269,7 +300,7 @@ def _cell_entries(models, rungs: dict, target, band, profile=DEFAULT_PROFILE):
         rung = min(
             here,
             key=lambda item: (
-                run_cost(item, profile),
+                run_cost(item, mix),
                 -min(_scores(item).values()),
                 _effort_rank(item["effort"]),
             ),
@@ -282,10 +313,6 @@ def ceiling(variants: dict) -> float | None:
     """Highest measured index of one model, or ``None`` without a ladder."""
     rungs = _rungs(variants)
     return rungs[-1]["index"] if rungs else None
-
-
-RELIABILITY_FLOOR = 0.90
-RELIABILITY_MIN_SAMPLES = 5
 
 
 def reliability(entries) -> dict[str, dict]:
@@ -317,17 +344,26 @@ def _rate(rates: dict | None, name: str) -> float | None:
 
 
 def unreliable(rates: dict | None) -> set[str]:
-    """Groups the log measured below the floor, with enough calls to say so."""
+    """Groups the log measured as never answering.
+
+    Reliability is not cut at a written-down rate. A group's expected cost is
+    already its run bill divided by its measured success rate, so a group that
+    fails half its calls is twice as dear per answered request and loses the
+    program on price -- which is the decision a floor would only approximate.
+    The one case the cost column cannot express is a group that never answered:
+    its expected cost is infinite, and an infinite coefficient is not a program.
+    So it is excluded here on the measured fact ``rate == 0``, not on a band.
+    """
     return {
         name for name, fact in (rates or {}).items()
         if isinstance(fact, dict)
-        and (fact.get("samples") or 0) >= RELIABILITY_MIN_SAMPLES
+        and (fact.get("samples") or 0) > 0
         and fact.get("rate") is not None
-        and fact["rate"] < RELIABILITY_FLOOR
+        and fact["rate"] <= 0
     }
 
 
-def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float, float]:
+def split_cost(rung: dict, mix=None) -> tuple[float, float, float]:
     """``(input USD, visible output USD, reasoning USD)`` for one run.
 
     The three bills are separate because they move independently: a model can be
@@ -341,7 +377,7 @@ def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float, float
     completion that is thinking is ``1 - 1/multiplier`` -- a ratio of measured
     amounts, not a hand-set price.
     """
-    mix = PROFILES[profile] if isinstance(profile, str) else profile
+    mix = token_mix() if mix is None else mix
     multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
     output_usd = (rung.get("out") or 0) * mix["out"] * multiplier / 1000
     share = 0.0 if multiplier <= 1 else 1 - 1 / multiplier
@@ -352,7 +388,7 @@ def split_cost(rung: dict, profile=DEFAULT_PROFILE) -> tuple[float, float, float
     )
 
 
-def run_cost(rung: dict, profile=DEFAULT_PROFILE) -> float:
+def run_cost(rung: dict, mix=None) -> float:
     """USD for one run: input, reasoning and visible output added up.
 
     One unit, so one number: a dollar spent on a prompt and a dollar spent on a
@@ -360,7 +396,7 @@ def run_cost(rung: dict, profile=DEFAULT_PROFILE) -> float:
     scores. ``split_cost`` still returns the three sides, which is what the
     report publishes, so the sum never hides where the money went.
     """
-    return sum(split_cost(rung, profile))
+    return sum(split_cost(rung, mix))
 
 
 def _peak(rungs: list[dict]) -> dict:
@@ -371,6 +407,72 @@ def _peak(rungs: list[dict]) -> dict:
             if name not in out or value > out[name]:
                 out[name] = value
     return out
+
+
+def measured_mix(figures, keys=("in_per_turn", "out_per_turn")) -> dict | None:
+    """``{"in": k, "out": k}`` per run from one group's measured traffic.
+
+    The gateway logs what a deployment was sent and what it returned, so the mix
+    is read off the traffic the role actually served. A figure measured on too
+    few turns to divide is already absent from the log (``limits`` gates it), and
+    an absent figure is ``None``, never a zero: zero output tokens is a claim
+    about the workload that nothing measured.
+    """
+    if not isinstance(figures, dict):
+        return None
+    inside = figures.get(keys[0])
+    outside = figures.get(keys[1])
+    ok = [
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        for value in (inside, outside)
+    ]
+    if not all(ok) or (not inside and not outside):
+        return None
+    return {"in": float(inside) / 1000.0, "out": float(outside) / 1000.0}
+
+
+def traffic_mix(figures: dict) -> dict | None:
+    """The pool's measured mix, weighted by the turns each group carried.
+
+    One pool-wide reading for the decisions that are not role-specific (tier
+    membership and ordering), so a model's tier does not depend on a profile
+    label. Weighting by turns keeps a group that answered twice from speaking as
+    loudly as one that answered thousands of times.
+    """
+    inside = outside = weight = 0.0
+    for fact in (figures or {}).values():
+        if not isinstance(fact, dict):
+            continue
+        turns = fact.get("turns")
+        here = measured_mix(fact)
+        if not isinstance(turns, (int, float)) or isinstance(turns, bool):
+            continue
+        if here is None or turns <= 0:
+            continue
+        inside += here["in"] * turns
+        outside += here["out"] * turns
+        weight += turns
+    if not weight:
+        return None
+    return {"in": inside / weight, "out": outside / weight}
+
+
+def _role_mix(capacities, role, held) -> dict:
+    """The measured token mix one role's traffic carries.
+
+    The incumbent's own per-turn figures first -- a role's cost is the shape of
+    its workload -- then the pool-wide measured mix, which is still a
+    measurement. Nothing measured means ``TokenMixUnmeasured``: a run cannot be
+    priced at a mix the log never saw.
+    """
+    figures = capacities or {}
+    own = measured_mix(figures.get((held or {}).get(role) or ""))
+    if own is not None:
+        return own
+    pool = traffic_mix(figures) or TOKEN_MIX
+    if pool is None:
+        raise TokenMixUnmeasured("token_mix_unmeasured")
+    return pool
 
 
 def _capacity_need(figures) -> dict:
@@ -541,7 +643,7 @@ def roles(ladders: dict, previous: dict | None = None,
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
-            for rung in _undominated(choices, ROLE_PROFILE[role])
+            for rung in _undominated(choices, _role_mix(capacities, role, held))
             if all(dimension in _scores(rung) for dimension in floors)
         ]
         if not candidates:
@@ -555,16 +657,21 @@ def roles(ladders: dict, previous: dict | None = None,
             name: ((capacities or {}).get(name) or {})
             for name, _ in candidates
         }
+        # The role is priced at the token mix its own incumbent served. A role
+        # that has never been measured falls back to the pool's measured mix,
+        # and a pool with no measurement at all cannot price a run -- that is a
+        # refusal, not a profile constant.
+        mix = _role_mix(capacities, role, held)
         goal = optimize.Goal(
             names=[name for name, _ in candidates],
             in_usd=[
-                split_cost(rung, ROLE_PROFILE[role])[0] for _, rung in candidates
+                split_cost(rung, mix)[0] for _, rung in candidates
             ],
             reason_usd=[
-                split_cost(rung, ROLE_PROFILE[role])[2] for _, rung in candidates
+                split_cost(rung, mix)[2] for _, rung in candidates
             ],
             out_usd=[
-                split_cost(rung, ROLE_PROFILE[role])[1] for _, rung in candidates
+                split_cost(rung, mix)[1] for _, rung in candidates
             ],
             success=[_rate(rates, name) for name, _ in candidates],
             dims={
@@ -641,7 +748,7 @@ def roles(ladders: dict, previous: dict | None = None,
     return plans
 
 
-def members(ladders: dict, floor, profile=DEFAULT_PROFILE, allow=None,
+def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack=0.0, ceiling=None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
@@ -697,13 +804,13 @@ def members(ladders: dict, floor, profile=DEFAULT_PROFILE, allow=None,
             continue
         keep = [
             rung for rung in eligible
-            if not any(_dominates(other, rung, profile) for other in eligible)
+            if not any(_dominates(other, rung, mix) for other in eligible)
         ]
-        drawn.append((name, min(keep, key=lambda rung: run_cost(rung, profile))))
+        drawn.append((name, min(keep, key=lambda rung: run_cost(rung, mix))))
     drawn.sort(
         key=lambda item: (
             0 if item[0] in free_models else 1,
-            run_cost(item[1], profile),
+            run_cost(item[1], mix),
             _effort_rank(item[1]["effort"]),
             item[0],
         )
@@ -711,7 +818,7 @@ def members(ladders: dict, floor, profile=DEFAULT_PROFILE, allow=None,
     return [(name, rung["effort"]) for name, rung in drawn]
 
 
-def _undominated(rungs: list[dict], profile=DEFAULT_PROFILE) -> list[dict]:
+def _undominated(rungs: list[dict], mix=None) -> list[dict]:
     """Drop a rung that another rung of the *same model* no dearer and stronger.
 
     Dominance is a statement about interchangeable rungs: the dominator belongs
@@ -720,11 +827,11 @@ def _undominated(rungs: list[dict], profile=DEFAULT_PROFILE) -> list[dict]:
     """
     return [
         rung for rung in rungs
-        if not any(_dominates(other, rung, profile) for other in rungs)
+        if not any(_dominates(other, rung, mix) for other in rungs)
     ]
 
 
-def _dominates(a: dict, b: dict, profile=DEFAULT_PROFILE) -> bool:
+def _dominates(a: dict, b: dict, mix=None) -> bool:
     """Whether rung ``a`` is no dearer and no weaker on any construct than ``b``.
 
     Compared coordinate by coordinate, never as a sum: a cheaper rung that is
@@ -732,14 +839,14 @@ def _dominates(a: dict, b: dict, profile=DEFAULT_PROFILE) -> bool:
     comparison is strict somewhere, so two identical rungs do not remove each
     other.
     """
-    if run_cost(a, profile) > run_cost(b, profile):
+    if run_cost(a, mix) > run_cost(b, mix):
         return False
     left, right = _scores(a), _scores(b)
     if any(name not in left for name in right):
         return False
     if any(left[name] < right[name] for name in right):
         return False
-    return run_cost(a, profile) < run_cost(b, profile) or any(
+    return run_cost(a, mix) < run_cost(b, mix) or any(
         left[name] > right[name] for name in right
     )
 
@@ -750,7 +857,7 @@ def _within_caps(rung: dict, caps) -> bool:
     return input_ratio <= caps[0] and output_ratio <= caps[1]
 
 
-def place(models, ladders: dict, band=None, profile=DEFAULT_PROFILE,
+def place(models, ladders: dict, band=None, mix=None,
           free_models=(), dimensions=None) -> dict:
     """Frontier placement as a vector program with the roster's own floor.
 
@@ -823,9 +930,9 @@ def place(models, ladders: dict, band=None, profile=DEFAULT_PROFILE,
             continue
         keep = [
             rung for rung in eligible
-            if not any(_dominates(other, rung, profile) for other in eligible)
+            if not any(_dominates(other, rung, mix) for other in eligible)
         ]
-        chosen[model] = min(keep, key=lambda rung: run_cost(rung, profile))
+        chosen[model] = min(keep, key=lambda rung: run_cost(rung, mix))
     if not chosen:
         return {**empty, "skipped": list(rated)}
     entries = [
@@ -860,7 +967,7 @@ def grow(
     limit: int | None = None,
     band: float | None = None,
     windows: dict | None = None,
-    profiles: dict | None = None,
+    mix=None,
     allow=None,
     free_models=(),
 ) -> dict:
@@ -880,11 +987,9 @@ def grow(
     rungs = {
         name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
     }
-    profiles = profiles or {}
     grown = {}
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
-        profile = profiles.get(tier, DEFAULT_PROFILE)
         if not rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
             continue
@@ -924,7 +1029,7 @@ def grow(
             and not (window is not None and windows and windows.get(name, 0) < window)
         }
         extra = members(
-            rest, target, profile,
+            rest, target, mix,
             allow=(lambda model: allow(tier, model)) if allow else None,
             free_models=free_models, slack=0.0,
             ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
@@ -935,7 +1040,7 @@ def grow(
 
 
 def schedule(models, ladders: dict, band: float | None = None,
-             profile=DEFAULT_PROFILE):
+             mix=None):
     """Fewest score-equal tiers covering every measured quality level.
 
     The levels are the scores this roster actually measured. A *column* is one
@@ -972,7 +1077,7 @@ def schedule(models, ladders: dict, band: float | None = None,
         return []
     columns = []
     for target in levels:
-        entries = _cell_entries(models, rungs, target, band, profile)
+        entries = _cell_entries(models, rungs, target, band, mix)
         if entries:
             columns.append((target, entries))
     if not columns:

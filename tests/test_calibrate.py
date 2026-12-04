@@ -4,6 +4,15 @@ import unittest
 from auto_router_pool import assign, calibrate
 
 
+def setUpModule():
+    """Install the measured token mix every price in these tests is weighted by.
+
+    The pool refuses to price a run without a measurement, so the fixture is a
+    mix a log would have produced: no module writes a default of its own.
+    """
+    assign.set_token_mix({"in": 24.0, "out": 6.0})
+
+
 def entry(model, effort, tokens, samples=1):
     rows = []
     for _ in range(samples):
@@ -128,9 +137,10 @@ class ApplyTest(unittest.TestCase):
 
     def test_calibrated_multipliers_change_the_run_price(self):
         rung = {"index": 50.0, "in": 0, "out": 10, "effort": "max"}
-        before = assign.cost(rung, "chat")
+        chat = {"in": 4.0, "out": 3.0}
+        before = assign.cost(rung, chat)
         assign.set_reasoning_multipliers({"max": 2.5})
-        after = assign.cost(rung, "chat")
+        after = assign.cost(rung, chat)
         self.assertAlmostEqual(after, before * 2.5)
 
 

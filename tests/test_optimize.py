@@ -3,6 +3,15 @@ import unittest
 from auto_router_pool import assign, optimize
 
 
+def setUpModule():
+    """Install the measured token mix every price in these tests is weighted by.
+
+    The pool refuses to price a run without a measurement, so the fixture is a
+    mix a log would have produced: no module writes a default of its own.
+    """
+    assign.set_token_mix({"in": 24.0, "out": 6.0})
+
+
 def goal(**overrides):
     base = dict(
         names=["a"],
@@ -188,7 +197,7 @@ class SplitCostTest(unittest.TestCase):
             {"low": 0.5, "high": 2.0, "xhigh": 3.0, "max": 4.0}
         )
         rung = {"in": 1.0, "out": 40.0, "effort": "max", "index": 50.0}
-        input_usd, output_usd, reason_usd = assign.split_cost(rung, "code")
+        input_usd, output_usd, reason_usd = assign.split_cost(rung, {"in": 24.0, "out": 6.0})
         self.assertGreater(input_usd, 0)
         self.assertGreater(output_usd, 0)
         # ``max`` emits four times the completion of ``medium``, so three
@@ -197,7 +206,7 @@ class SplitCostTest(unittest.TestCase):
 
     def test_an_unmeasured_rung_is_not_charged_a_guessed_premium(self):
         rung = {"in": 1.0, "out": 40.0, "effort": "max", "index": 50.0}
-        _, output_usd, reason_usd = assign.split_cost(rung, "code")
+        _, output_usd, reason_usd = assign.split_cost(rung, {"in": 24.0, "out": 6.0})
         self.assertEqual(reason_usd, 0.0)
         self.assertGreater(output_usd, 0)
 

@@ -682,7 +682,22 @@ class RefreshTest(unittest.TestCase):
 
     def get(self, path):
         if path.startswith("/spend/logs/v2"):
-            return {"data": []}
+            # The pool prices a run from the token mix its own traffic measured,
+            # so the fixture is a log with tokens in it: a role's cost is a fact
+            # about the workload, not a profile this test could write down.
+            return {"data": [
+                {
+                    "model_group": "pool-primary" if turn % 2 else "pool-budget",
+                    "prompt_tokens": 900 + turn,
+                    "completion_tokens": 120,
+                    "total_tokens": 1020 + turn,
+                    "status": "success",
+                    "startTime": "2026-12-01T00:%02d:%02dZ" % (
+                        turn // 8, (turn % 8) * 7
+                    ),
+                }
+                for turn in range(24)
+            ]}
         if path == self.fallback_error_at:
             return {"error_status": 503}
         if path == "/model/info":
@@ -743,11 +758,11 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue(links)
         for report in links.values():
             self.assertTrue(report["dimensions"])
-            # This roster reports no task eval, so there is no form to link to:
-            # the comparison is unavailable rather than a percentile over the
-            # two models that happen to be present.
-            self.assertEqual(report["reference"], {})
-            self.assertIsNone(report["digest"])
+            # This roster reports no task eval, so no construct has an
+            # observation to equate: the comparison is unavailable rather
+            # than a percentile over the two models that happen to be present.
+            self.assertTrue(all(size == 0 for size in report["population"].values()))
+            self.assertEqual(report["comparable"], [])
 
     def test_a_measured_population_publishes_its_reference_digest(self):
         def measured(name, *args, **kwargs):
@@ -764,8 +779,9 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
         code_link = output["score_link"]["auto"]
-        self.assertEqual(code_link["reference"]["code"], 2)
-        self.assertTrue(code_link["digest"])
+        self.assertEqual(code_link["population"]["code"], 2)
+        self.assertEqual(code_link["base_form"], "captured")
+        self.assertIn("code", code_link["comparable"])
 
     def refresh(self, *flags):
         out = io.StringIO()

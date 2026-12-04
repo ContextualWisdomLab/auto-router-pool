@@ -1,7 +1,9 @@
 # ADR 0002 — Task-construct constrained routing
 
-- Status: proposed; implementation and measurement validation remain open
-- Date: 2026-12-03
+- Status: accepted for the taxonomy, the fixed-form link and open-weight
+  coverage; the plan release receipt remains ADR 0001's generation CAS, and the
+  held-out overlap audit remains the open measurement item
+- Date: 2026-12-03 (revised 2026-12-04)
 - Supersedes: ADR 0001's scalar quality index and any rules-based replacement
   for optimization. ADR 0001 as amended already solves one cost objective with
   per-construct floor constraints (no staging), so the remaining work here is
@@ -85,7 +87,21 @@ corresponding score on the observed reference form Y. Before linking, fix the
 reference form and choose a defensible data-collection design: single-group,
 random/equivalent groups, or common-item nonequivalent groups as applicable.
 Record anchors, sample sizes, score direction, construct comparability,
-distribution and uncertainty. See Kolen & Brennan, *Test Equating, Scaling, and
+distribution and uncertainty.
+
+That design is now implemented as a **common-item nonequivalent-groups** design
+(`psychometrics`). The reference form is the first complete capture of the
+in-scope population, written once with a version and a digest and never
+rewritten. The common items are **anchor lineages discovered from the data**:
+deployments of one model share a slug lineage (`gpt-6-luna` and
+`gpt-6-luna-decision` measure one model), a slug that extends another slug is
+its derivative, and every lineage observed in both forms is an anchor. No model
+name, suffix list or CLI flag is involved, so recognition is automatic. The
+transform is the piecewise-linear relation between the two forms' percentile
+scales through the anchor points, with the identification status (`slope`,
+`shift`, `none`) and the inversion count published per construct. An inversion
+larger than one base-form step withholds the construct instead of certifying a
+floor from it. See Kolen & Brennan, *Test Equating, Scaling, and
 Linking*, 3rd ed. (2014), §§1.3.4, 1.4, 2.5. Test
 anchor stability and validate on held-out links. The same observation must
 keep its linked score when unrelated candidates enter or leave the roster.
