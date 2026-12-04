@@ -250,7 +250,13 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     ]
     for slug in stale:
         get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
-    return len(stale)
+    # Count what actually moved to the current schema: a fetch that failed leaves
+    # the entry stale and is retried next tick, and reporting it as refetched
+    # would hide that.
+    return sum(
+        1 for slug in stale
+        if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA
+    )
 
 
 def get_variants(

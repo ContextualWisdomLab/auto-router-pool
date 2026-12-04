@@ -85,6 +85,16 @@ class ParseTest(unittest.TestCase):
         self.assertIs(cache["brand-2-sol"]["variants"]["max"]["open_weights"], True)
         self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
 
+    def test_a_failed_refetch_is_not_counted_as_refetched(self):
+        cache = {"brand-2-sol": {"fetched": 10, "variants": {
+            "max": {"index": 1, "in": 1, "out": 1}}}}
+
+        def fetch(url):
+            raise OSError("offline")
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertNotIn("schema", cache["brand-2-sol"])
+
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
         self.assertEqual(variants, {})
