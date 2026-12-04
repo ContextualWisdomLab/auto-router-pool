@@ -613,6 +613,81 @@ def specialized_models(rows: list[dict], catalog: dict | None = None,
     return media_plan(rows, catalog, scores)[0]
 
 
+def mode_fate(mode: str) -> str:
+    """What this pool does with a registration mode, in one word.
+
+    A complexity-router tier can only name a group a chat turn may be handed to,
+    and the non-chat families that answer their own endpoint (image, video).
+    Everything else is registered on purpose, callable by name, and never in a
+    tier: embeddings, rerankers, search and decision schemas are different
+    request shapes, and a batch group is the same chat model on another API.
+    """
+    mode = str(mode or "chat")
+    if mode in ("chat", "completion"):
+        return "tiered"
+    if mode == "image_generation" or mode == "video_generation":
+        return "media_tier"
+    if mode in ("audio_transcription", "ocr"):
+        return "media_report_only"
+    if mode == "batch":
+        return "named_only:batch"
+    return f"named_only:{mode}"
+
+
+def mode_report(rows: list[dict]) -> dict[str, dict]:
+    """Every registered mode, its group count, and what the pool does with it."""
+    groups: dict[str, set] = {}
+    for row in rows:
+        mode = str((row.get("model_info") or {}).get("mode") or "chat")
+        groups.setdefault(mode, set()).add(row["model_name"])
+    return {
+        mode: {"groups": len(names), "fate": mode_fate(mode)}
+        for mode, names in sorted(groups.items())
+    }
+
+
+def single_unit_groups(rows: list[dict]) -> list[dict]:
+    """Groups one cooldown away from answering "no deployments available".
+
+    A group with a single live deployment has no spare unit: the provider's next
+    429 puts that deployment in a cooldown and every call to the group fails for
+    the whole window. Blocked siblings are counted, and the ones without this
+    pool's markers are called out, because those were blocked by someone else and
+    re-enabling them is not this pool's decision.
+    """
+    grouped: dict[str, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row["model_name"], []).append(row)
+    found = []
+    for name, deployments in sorted(grouped.items()):
+        live = [
+            row for row in deployments
+            if not (row.get("model_info") or {}).get("blocked")
+        ]
+        if len(live) != 1:
+            continue
+        blocked = len(deployments) - len(live)
+        unmarked = sum(
+            1 for row in deployments
+            if (row.get("model_info") or {}).get("blocked")
+            and not any(
+                (row.get("model_info") or {}).get(marker)
+                for marker in (
+                    "auto_pool_triage_blocked",
+                    "auto_pool_structure_blocked",
+                    "auto_pool_live_failure_blocked",
+                )
+            )
+        )
+        found.append({
+            "model": name,
+            "live": 1,
+            "blocked": blocked,
+            "blocked_without_marker": unmarked,
+        })
+    return found
+
+
 def batch_models(rows: list[dict]) -> list[str]:
     """Registered groups that serve the batch API rather than a chat turn."""
     return sorted(

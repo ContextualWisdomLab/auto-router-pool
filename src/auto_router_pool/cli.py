@@ -91,6 +91,8 @@ from .pool import (
     decision_catalog,
     decision_models,
     media_plan,
+    mode_report,
+    single_unit_groups,
     declared_free_models,
     free_gaps,
     free_models,
@@ -1554,6 +1556,10 @@ def run(args) -> int:
         # and the models it excluded, or ``price_only`` when the family has no
         # measured score and therefore no quality claim to make.
         "media": media_plans,
+        # What each registration mode is for, and which groups a single cooldown
+        # would empty: both answer questions the tier list cannot.
+        "modes": mode_report(rows),
+        "single_unit_groups": single_unit_groups(rows),
         "quarantine": quarantine,
         "structure_quarantine": structure_quarantine,
         "router_cooldowns": router_cooldowns,
