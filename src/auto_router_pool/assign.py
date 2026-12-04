@@ -509,40 +509,6 @@ def _capacity_need(figures) -> dict:
     }
 
 
-def _measurably_better(candidates, incumbent, floors, steps, banned=()):
-    """Drop candidates that are not measurably better than the incumbent.
-
-    Incumbency is a constraint, not a rule applied after the solve: a candidate
-    that is within one measured resolution step of the incumbent on every
-    construct cannot be shown to be better, so the program may not choose it.
-    The incumbent itself stays admissible, so the constraint never empties the
-    role -- and a candidate below the floor is out by the floor instead.
-    """
-    if not isinstance(incumbent, str) or incumbent in (banned or ()):
-        # A group the log excluded is not evidence of anything: holding the role
-        # to it would refuse every replacement because none of them beats a bar
-        # the program may not even choose.
-        return candidates
-    held = [rung for name, rung in candidates
-            if name == incumbent
-            and all(_scores(rung)[d] >= floors[d] for d in floors)]
-    if not held:
-        return candidates
-    mine = max(held, key=lambda rung: min(_scores(rung)[d] for d in floors))
-    kept = []
-    for name, rung in candidates:
-        if name == incumbent:
-            kept.append((name, rung))
-            continue
-        scores = _scores(rung)
-        if all(
-            scores[d] <= _scores(mine)[d] + steps.get(d, 0.0) for d in floors
-        ):
-            continue
-        kept.append((name, rung))
-    return kept
-
-
 class RoleOptimizerUnavailable(RuntimeError):
     """The MILP solver is missing, so no role program can be solved."""
 
@@ -576,7 +542,7 @@ def roles(ladders: dict, previous: dict | None = None,
                    every role's proven capacity          TPM, RPM
                    a model holds only one role
                    the measurement slot is an unmeasured candidate
-                   a candidate no better than the incumbent is not chosen
+                   an incumbent keeps its role only at the same minimum cost
 
     The floors are the roster's own measurements, not tolerances: models are
     ordered by their *weakest* construct (a maximin order, never a mean), the
@@ -587,10 +553,11 @@ def roles(ladders: dict, previous: dict | None = None,
     served at the cheapest rung that still reaches what the roster measured.
 
     Every rung of every model is a candidate, so the effort level is decided by
-    the same program instead of a per-role constant. A model that is not
-    measurably better than its incumbent cannot displace it, and a group the
-    spend log measured below ``RELIABILITY_FLOOR`` may not be chosen at all:
-    both are constraints, and both are reported.
+    the same program instead of a per-role constant. An incumbent is offered to
+    the program as a pin: it keeps its role only when it belongs to a
+    minimum-cost assignment, so a tie does not churn traffic and a cheaper pool
+    still wins. A group the spend log measured at a zero success rate may not be
+    chosen at all: both are constraints, and both are reported.
 
     Infeasibility is settled in a fixed, reported order by ``choose_pool``:
     dominance pairs first, then the capacity floors, then distinctness. A role
@@ -668,11 +635,12 @@ def roles(ladders: dict, previous: dict | None = None,
         ]
         if not candidates:
             continue
+        # Incumbency is not applied here. Filtering a role's candidates before
+        # the program runs removes options the program was never given the
+        # chance to price, which on a thin roster is what forces two roles to
+        # share one model. The incumbent is offered to the program as a pin
+        # instead, and it keeps its role only inside a minimum-cost assignment.
         exploring = role == "budget" and bool(unmeasured)
-        if not exploring:
-            candidates = _measurably_better(
-                candidates, held.get(role), floors, steps, excluded
-            )
         figures = {
             name: ((capacities or {}).get(name) or {})
             for name, _ in candidates
@@ -734,8 +702,13 @@ def roles(ladders: dict, previous: dict | None = None,
     programs = {role: goal for role, (_, goal) in goals.items()}
     budget_names = {name for name, _ in goals.get("budget", ([], None))[0]}
     reserve = ("budget", unmeasured & budget_names) if unmeasured & budget_names else None
+    pins = {
+        role: held.get(role)
+        for role in goals
+        if isinstance(held.get(role), str) and held.get(role) not in excluded
+    }
     picked = optimize.choose_pool(
-        programs, volumes, reserve, detail=True, relaxed=relaxed
+        programs, volumes, reserve, detail=True, relaxed=relaxed, pins=pins
     )
     if picked is None and reserve:
         # The exploration slot is the least important constraint: a roster whose
@@ -746,7 +719,7 @@ def roles(ladders: dict, previous: dict | None = None,
         hold = (capacities or {}).get(held.get("budget") or "") or {}
         programs["budget"].need = _capacity_need(hold)
         picked = optimize.choose_pool(
-            programs, volumes, None, detail=True, relaxed=relaxed
+            programs, volumes, None, detail=True, relaxed=relaxed, pins=pins
         )
         if picked is not None:
             relaxed.append("exploration")

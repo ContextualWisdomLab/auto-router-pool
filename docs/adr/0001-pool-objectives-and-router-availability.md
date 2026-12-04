@@ -191,8 +191,16 @@ that cannot be checked is documentation, not control.
 
 The pool must not drift toward the most expensive admissible model. Three things
 hold it in place: the LP's cost-first order, the budget role's distinct model
-(never a model another role already holds), and strict incumbency (an admissible
+(never a model another role already holds), and incumbency (an admissible
 incumbent keeps its role, so a tie does not churn traffic onto the newest model).
+Incumbency is enforced as a *pin inside the optimal set*: the program is solved
+for the minimum cost, then re-solved with `cost <= optimum` and one equality per
+role holding it to its incumbent. The pin succeeds only when that incumbent is
+part of a minimum-cost assignment; a cheaper pool still wins. Applied as a
+pre-filter on a role's candidates instead -- which is what this ADR originally
+described -- incumbency removes options before the program can price them, and on
+a thin roster that is enough to force two roles onto one model, which is exactly
+the distinctness relaxation the pool is supposed to avoid.
 Any change to role selection must report the per-role model and its measured run
 cost before and after. `scripts/spend-share.py` prints today's ledger split
 between the router groups and direct calls: a spike inside `auto` means the pool

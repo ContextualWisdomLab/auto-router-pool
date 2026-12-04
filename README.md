@@ -636,7 +636,8 @@ s.t.       one candidate per role
            every role's quality vector          one row per construct
            every role's proven capacity          TPM, RPM
            candidates the log measured failing   bound 0
-           no candidate measurably better than its incumbent
+           an incumbent keeps its role only at the same minimum cost
+           (a pin inside the optimal set, never a pre-filter)
 ```
 
 The three bills are summed because they are the same unit, and they are still
@@ -695,10 +696,13 @@ Role assignment is re-solved from the benchmark on every run, so a refresh that
 moves the top of the roster by less than the roster can resolve used to swap
 `premium`/`primary` and concentrate traffic on whichever model won that tie.
 The previous role table is stored in `auto-pool-state.json`, and an incumbent
-that is still within its role's tolerance of the current best index keeps the
-role. A model that drops below the floor is replaced as before; only an
-admissible incumbent is stable. This is hysteresis, not a price cap: the floor
-still decides, and the tie-break remains cost.
+keeps its role only when it belongs to a minimum-cost assignment: the program is
+solved once for the cheapest pool, then re-solved with `cost <= optimum` and the
+incumbent pinned to its role. A model that drops below the floor, or that only
+survives at a higher cost, is replaced. Pinning inside the optimal set matters on
+a thin roster -- the old pre-filter removed candidates before the program could
+price them, which left two roles no choice but to share one model and surfaced
+as a `distinctness` relaxation.
 
 ## LiteLLM Lens
 
