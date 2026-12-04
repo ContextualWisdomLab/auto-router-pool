@@ -419,10 +419,16 @@ def row_kind(row: dict, catalog: dict | None = None) -> str:
         str(endpoint).lower()
         for endpoint in (entry or {}).get("supported_endpoints") or []
     ]
-    if any("/search" in endpoint for endpoint in endpoints):
+    if mode == "search" or any("/search" in endpoint for endpoint in endpoints):
         return "search"
     if mode.startswith("embedding"):
         return "embedding"
+    # Any remaining non-chat registration mode is its own family. Calling it chat
+    # would let a reranker or a responses deployment into a tier and let a
+    # fallback edge cross into it, which is the 400 this family check exists to
+    # prevent.
+    if mode not in ("", "chat", "completion"):
+        return mode
     return "chat"
 
 
@@ -613,7 +619,7 @@ def specialized_models(rows: list[dict], catalog: dict | None = None,
     return media_plan(rows, catalog, scores)[0]
 
 
-def mode_fate(mode: str) -> str:
+def mode_fate(family: str) -> str:
     """What this pool does with a registration mode, in one word.
 
     A complexity-router tier can only name a group a chat turn may be handed to,
@@ -622,31 +628,44 @@ def mode_fate(mode: str) -> str:
     tier: embeddings, rerankers, search and decision schemas are different
     request shapes, and a batch group is the same chat model on another API.
     """
-    mode = str(mode or "chat")
-    if mode in ("chat", "completion"):
+    family = str(family or "chat")
+    if family in ("chat", "completion"):
         return "tiered"
-    if mode == "image_generation" or mode == "video_generation":
+    if family in ("image", "video"):
         return "media_tier"
-    if mode in ("audio_transcription", "ocr"):
+    if family in ("audio", "ocr"):
+        # The family is discovered and benchmarked, but the complexity router has
+        # no tier for it: audio and OCR are called by name.
         return "media_report_only"
-    if mode == "batch":
+    if family == "batch":
         return "named_only:batch"
-    return f"named_only:{mode}"
+    return f"named_only:{family}"
 
 
-def mode_report(rows: list[dict]) -> dict[str, dict]:
-    """Every registered mode, its group count, and what the pool does with it."""
+def mode_report(rows: list[dict], catalog: dict | None = None,
+                exclude=()) -> dict[str, dict]:
+    """Every *effective* family, its group count, and what the pool does with it.
+
+    The family is the one ``row_kind`` discovers, not the registered mode: a
+    transcription model registered as ``chat`` is still an audio group, and
+    counting registration modes would file it under chat and hide the fact that
+    the family has no tier. Groups the caller does not route (the routers
+    themselves and their aliases) are left out, so the counts describe capacity.
+    """
+    skip = set(exclude)
     groups: dict[str, set] = {}
     for row in rows:
-        mode = str((row.get("model_info") or {}).get("mode") or "chat")
-        groups.setdefault(mode, set()).add(row["model_name"])
+        name = row["model_name"]
+        if name in skip:
+            continue
+        groups.setdefault(row_kind(row, catalog), set()).add(name)
     return {
-        mode: {"groups": len(names), "fate": mode_fate(mode)}
-        for mode, names in sorted(groups.items())
+        family: {"groups": len(names), "fate": mode_fate(family)}
+        for family, names in sorted(groups.items())
     }
 
 
-def single_unit_groups(rows: list[dict]) -> list[dict]:
+def single_unit_groups(rows: list[dict], exclude=()) -> list[dict]:
     """Groups one cooldown away from answering "no deployments available".
 
     A group with a single live deployment has no spare unit: the provider's next
@@ -655,8 +674,11 @@ def single_unit_groups(rows: list[dict]) -> list[dict]:
     pool's markers are called out, because those were blocked by someone else and
     re-enabling them is not this pool's decision.
     """
+    skip = set(exclude)
     grouped: dict[str, list[dict]] = {}
     for row in rows:
+        if row["model_name"] in skip:
+            continue
         grouped.setdefault(row["model_name"], []).append(row)
     found = []
     for name, deployments in sorted(grouped.items()):
@@ -676,6 +698,7 @@ def single_unit_groups(rows: list[dict]) -> list[dict]:
                     "auto_pool_triage_blocked",
                     "auto_pool_structure_blocked",
                     "auto_pool_live_failure_blocked",
+                    "auto_pool_budget_blocked",
                 )
             )
         )

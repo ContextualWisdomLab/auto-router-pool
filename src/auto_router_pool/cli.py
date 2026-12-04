@@ -718,6 +718,11 @@ def run(args) -> int:
         print(json.dumps({"error": "retirements_unreadable", "detail": str(error)[:200]}))
         return 1
 
+    # Routers and their aliases are configuration, not capacity: they hold no
+    # deployment of their own, so a coverage or availability count that includes
+    # them measures the config rather than the pool.
+    not_routed = set(ROUTERS) | set(group_aliases or ())
+
     # Registration metadata is a claim; the external price catalogue is the
     # reference for which upstream models can actually answer a decision request.
     catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
@@ -1556,10 +1561,11 @@ def run(args) -> int:
         # and the models it excluded, or ``price_only`` when the family has no
         # measured score and therefore no quality claim to make.
         "media": media_plans,
-        # What each registration mode is for, and which groups a single cooldown
-        # would empty: both answer questions the tier list cannot.
-        "modes": mode_report(rows),
-        "single_unit_groups": single_unit_groups(rows),
+        # What each family is for, and which groups a single cooldown would
+        # empty: both answer questions the tier list cannot. The routers and
+        # their aliases are not capacity, so they are not counted.
+        "modes": mode_report(rows, catalog, exclude=not_routed),
+        "single_unit_groups": single_unit_groups(rows, exclude=not_routed),
         "quarantine": quarantine,
         "structure_quarantine": structure_quarantine,
         "router_cooldowns": router_cooldowns,

@@ -669,11 +669,20 @@ class SpecializedTest(unittest.TestCase):
         ]
         report = pool.mode_report(rows)
         self.assertEqual(report["chat"]["fate"], "tiered")
-        self.assertEqual(report["image_generation"]["fate"], "media_tier")
+        self.assertEqual(report["image"]["fate"], "media_tier")
         self.assertEqual(report["embedding"]["fate"], "named_only:embedding")
         self.assertEqual(report["search"]["fate"], "named_only:search")
         self.assertEqual(report["batch"]["fate"], "named_only:batch")
-        self.assertEqual(report["audio_transcription"]["fate"], "media_report_only")
+        self.assertEqual(report["audio"]["fate"], "media_report_only")
+
+    def test_a_transcription_model_registered_as_chat_is_still_audio(self):
+        # The catalogue is the reference; counting registration modes would file
+        # it under chat and hide that the family has no tier.
+        rows = [self.row("asr", "chat", upstream="openai/gpt-4o-transcribe")]
+        catalog = {"openai/gpt-4o-transcribe": {"mode": "audio_transcription"}}
+        report = pool.mode_report(rows, catalog)
+        self.assertEqual(report["audio"]["groups"], 1)
+        self.assertNotIn("chat", report)
 
     def test_a_single_unit_group_reports_unmarked_blocks(self):
         # One live deployment is one cooldown away from "no deployments
