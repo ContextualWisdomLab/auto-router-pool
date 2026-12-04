@@ -111,7 +111,7 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS, dimension_map,
-    policies, routers,
+    policies, redundant, routers,
 )
 
 
@@ -1364,6 +1364,21 @@ def run(args) -> int:
         gaps=tier_gaps,
         mix=token_mix,
     )
+    # A tier is only a fallback list when something can answer after its first
+    # choice: a member, or another deployment of that member. One model on one
+    # deployment is a single point of failure, and `auto` has no separate
+    # fallback group by design, so such a tier is withheld and its requests land
+    # on the router's declared fallback tier.
+    units: dict[str, int] = {}
+    for row in rows:
+        name = row.get("model_name")
+        if not name or (row.get("model_info") or {}).get("blocked"):
+            continue
+        units[name] = units.get(name, 0) + 1
+    router_map = {
+        router: redundant(tier_map, units, tier_gaps)
+        for router, tier_map in router_map.items()
+    }
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
     # The default path has no tier config, so it answers at the model's own
