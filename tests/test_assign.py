@@ -556,6 +556,67 @@ class RolesTest(unittest.TestCase):
         full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
         self.assertIn(assign.roles(roster, capacities=full)["budget"][0], roster)
 
+    def test_a_role_with_proven_traffic_needs_a_model_whose_capacity_was_measured(self):
+        # The incumbent proved 30 RPM and no candidate can meet it, so the
+        # program has to relax that floor. Without the rule the cheaper, freshly
+        # registered model wins the relaxed program; with it, the role stays on
+        # a model whose capacity is known and the fresh one is measured in the
+        # slot that exists for that.
+        # Two candidates have no measured rate at all. One of them is taken by
+        # the measurement slot; without the rule the other could still win the
+        # premium role on price after the capacity floor is relaxed.
+        roster = {
+            "proven": {"max": {"index": 58.0, "in": 1.0, "out": 1.0}},
+            "known": {"max": {"index": 58.0, "in": 2.0, "out": 2.0}},
+            "fresh": {"max": {"index": 58.0, "in": 0.05, "out": 0.05}},
+            "spare": {"max": {"index": 58.0, "in": 0.5, "out": 0.5}},
+            "other": ladder(max=50.0),
+        }
+        measured = {
+            "proven": {"tpm": 9000, "rpm": 30, "turns": 400},
+            "known": {"tpm": 9000, "rpm": 4, "turns": 300},
+            "other": {"tpm": 9000, "rpm": 4, "turns": 200},
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, previous={"premium": "proven"}, capacities=measured,
+            rates={"proven": {"rate": 0.0, "samples": 50}}, gaps=gaps,
+        )
+        # The excluded incumbent still defines the rate the role has to serve
+        # (30 RPM), which no candidate reaches, so that floor is relaxed; the
+        # role still goes to a model whose rate is known.
+        self.assertEqual(chosen["premium"][0], "known")
+        self.assertTrue(
+            any(note.get("relaxed", "").startswith("capacity:")
+                for note in gaps)
+        )
+        # The fresh model is still eligible for the slot that exists to measure
+        # it, so it is not excluded from the pool.
+        self.assertEqual(chosen["budget"][0], "fresh")
+
+    def test_an_unmeasured_candidate_stays_when_no_measured_one_is_selectable(self):
+        # Narrowing a role to a set the program may not choose would make the
+        # program infeasible, so the fallback is kept and the drop is reported.
+        roster = {
+            "proven": ladder(max=58.0),
+            "fresh": {"max": {"index": 58.0, "in": 0.1, "out": 0.1}},
+            "other": ladder(max=50.0),
+        }
+        measured = {
+            "proven": {"tpm": 9000, "rpm": 4, "turns": 400},
+            "other": {"tpm": 9000, "rpm": 4, "turns": 400},
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, previous={"premium": "proven"}, capacities=measured,
+            rates={"proven": {"rate": 0.0, "samples": 40}}, gaps=gaps,
+        )
+        self.assertIsNotNone(chosen["premium"])
+        self.assertTrue(
+            any(note.get("relaxed", "").startswith("capacity_unmeasured:")
+                for note in gaps)
+        )
+
     def test_the_measurement_slot_is_not_held_by_an_incumbent(self):
         roster = {
             "top": ladder(max=60.0, high=60.0),

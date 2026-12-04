@@ -641,6 +641,43 @@ def roles(ladders: dict, previous: dict | None = None,
         # share one model. The incumbent is offered to the program as a pin
         # instead, and it keeps its role only inside a minimum-cost assignment.
         exploring = role == "budget" and bool(unmeasured)
+        need = {} if exploring else _capacity_need(
+            (capacities or {}).get(held.get(role) or "")
+        )
+        # A role whose predecessor served measured traffic needs a model whose
+        # capacity was measured. A newly registered model has no rate yet, so it
+        # cannot meet a floor -- but it must not silently delete that floor for
+        # the whole pool either: it enters through the exploration slot, gets
+        # measured, and competes on equal terms next tick. Only when no candidate
+        # has any measured capacity does the role fall back, and that is
+        # reported.
+        if need:
+            proven = [
+                (name, rung)
+                for name, rung in candidates
+                if any(
+                    float(((capacities or {}).get(name) or {}).get(axis) or 0)
+                    for axis in need
+                )
+            ]
+            # Only when a proven candidate actually clears the floor: narrowing
+            # the role to a set the program may not pick would turn a measured
+            # alternative into an infeasible program, and a measured model that
+            # cannot reach the floor is not an alternative to anything.
+            usable_proven = [
+                name for name, rung in proven
+                if name not in excluded
+                and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+            ]
+            if usable_proven:
+                candidates = proven
+            elif gaps is not None:
+                gaps.append({
+                    "program": "roles",
+                    "relaxed": "capacity_unmeasured:%s" % role,
+                    "reason": "no selectable candidate has a measured rate",
+                    "roles": sorted(anchors),
+                })
         figures = {
             name: ((capacities or {}).get(name) or {})
             for name, _ in candidates
@@ -670,8 +707,7 @@ def roles(ladders: dict, previous: dict | None = None,
             banned=[name in excluded for name, _ in candidates],
             # An exploration slot is not held to the capacity its predecessor
             # proved: the point is to measure a candidate nothing has measured.
-            need={} if exploring
-            else _capacity_need((capacities or {}).get(held.get(role) or "")),
+            need=need,
             evidence={
                 name: float(
                     ((capacities or {}).get(held.get(role) or "") or {}).get("turns")

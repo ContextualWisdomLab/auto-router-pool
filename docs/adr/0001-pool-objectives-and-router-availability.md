@@ -116,10 +116,20 @@ program, written per pair of roles and grouped by priority, so an infeasible
 roster gives up its weakest separation (`budget` first, then `runner_up`) instead
 of all of them, and the report names the pair that had to share a model.
 
+A capacity floor is only binding on candidates whose capacity was measured. A
+newly registered model has a rate of nothing, so it cannot meet the throughput
+its predecessor actually served -- and letting it hold that role would delete the
+floor for the whole pool rather than just for itself. Such a model enters through
+the measurement slot (`budget`), which holds no capacity floor, and competes on
+equal terms once its rate is in the log. Only when no candidate has any measured
+capacity does the role fall back to the unmeasured ones, and that drop is
+reported like any other.
+
 Infeasibility is settled in a fixed, reported order: dominance, then the capacity
-floors, then distinctness from the weakest pair outwards. Every drop is appended
-to `role_gaps`; a role that still cannot be filled is `None` and the run reports
-it rather than substituting a model the program rejected. A candidate is a rung,
+floors one axis at a time (least-supported first), then distinctness from the
+weakest pair outwards. Every drop is appended to `role_gaps`; a role that still
+cannot be filled is `None` and the run reports it rather than substituting a
+model the program rejected. A candidate is a rung,
 not a model: every rung of every model is a column, so the effort level is a
 decision of the same program instead of a per-role constant.
 
