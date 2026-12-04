@@ -23,11 +23,11 @@ from . import aa
 from . import jsonstore
 from . import retirements
 from .assign import (
-    RELIABILITY_FLOOR, RELIABILITY_MIN_SAMPLES, efficiency, place,
+    efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
-    set_reasoning_multipliers,
+    set_reasoning_multipliers, set_token_mix, traffic_mix,
 )
-from .psychometrics import digest, link, reference_form
+from .psychometrics import link, load_base_form, scale_report
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import apply_limits
@@ -109,7 +109,8 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, ROUTERS, TIER_DIMENSIONS, dimension_map, policies, routers,
+    FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS, dimension_map,
+    policies, routers,
 )
 
 
@@ -1092,7 +1093,10 @@ def run(args) -> int:
     })
     clock.mark("aa")
     effort_calibration = calibrate_effort(litellm, models=upstream)
-    set_reasoning_multipliers(effort_calibration["multipliers"])
+    set_reasoning_multipliers(
+        effort_calibration["multipliers"],
+        effort_calibration.get("effort_baseline"),
+    )
     # Kept aside for the write below, not repeated in the report twice. The
     # per-deployment reading is the one a deployment row may be given: a group
     # total is the sum over its members.
@@ -1109,6 +1113,11 @@ def run(args) -> int:
     limit_measurement = measure_limits(litellm, limit_upstream)
     measured_limits = limit_measurement["limits"]
     deployment_limits = limit_measurement["deployment_limits"]
+    # Every price in this run is weighted by what the log measured, not by a
+    # written-down token mix. No measurement means no priced decision, and the
+    # role program reports that instead of inventing a profile.
+    token_mix = traffic_mix(measured_limits) or effort_calibration.get("token_mix")
+    set_token_mix(token_mix)
     # Preview and unchanged runs report the plan too: a promised
     # ``limits.would_write`` that only appears in applied runs is not visible to
     # the operator who is deciding whether to apply.
@@ -1232,16 +1241,48 @@ def run(args) -> int:
     # shortlist being routed.
     for name, variants in (candidates or {}).items():
         population.setdefault(name, variants)
+    # The base form is captured once, from the whole in-scope population, and
+    # never rewritten: a later tick equates *to* it. Every construct in the
+    # taxonomy is in one form so a router's subset reads the same scale points.
+    # Only a population measured independently of routing eligibility may
+    # become the base form: the shortlist leaves today's blocked and unroutable
+    # models out for good, and an in-scope population is what the score cache
+    # holds from a previous AA read.
+    base_form, base_status = load_base_form(
+        settings.home / "auto-pool-score-base-form.json", population,
+        dict(TASK_DIMENSIONS), complete=bool(cache),
+    )
     task_ladders, task_floors, task_caps = {}, {}, {}
     score_link: dict = {}
     for router_name in TIER_DIMENSIONS:
         dimensions = dimension_map(router_name)
-        reference = reference_form(population, dimensions)
-        scaled = link(candidates, dimensions, reference)
+        coverage = scale_report(base_form, population, dimensions)
+        # A construct whose anchors reverse an order the base form resolves is
+        # not comparable this tick; it is withheld from the equating instead of
+        # being certified as a floor.
+        # ``link`` itself withholds a construct with no anchor or with an
+        # inversion the base form resolves; this list is only the coverage the
+        # report can talk about.
+        usable = {
+            name: field for name, field in dimensions.items()
+            if coverage.get(name, {}).get("base", 0) > 0
+        }
+        scaled = link(candidates, usable, base_form, population) if usable else {}
         score_link[router_name] = {
             "dimensions": sorted(dimensions),
-            "reference": {name: len(scores) for name, scores in reference.items()},
-            "digest": digest(reference) if reference else None,
+            "comparable": sorted(usable),
+            "base_form": base_status,
+            "anchors": {
+                name: {
+                    "identified": fact["identified"],
+                    "lineages": fact["anchors"],
+                    "inversions": fact["inversions"],
+                }
+                for name, fact in sorted(coverage.items())
+            },
+            "population": {
+                name: fact["population"] for name, fact in sorted(coverage.items())
+            },
         }
         if not scaled:
             continue
@@ -1303,6 +1344,7 @@ def run(args) -> int:
         measured=measured_prices,
         scored_via=scored_via,
         gaps=tier_gaps,
+        mix=token_mix,
     )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
@@ -1372,22 +1414,25 @@ def run(args) -> int:
         "catalogue": source,
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
+        # No reliability floor is written down: a group's expected cost already
+        # divides its run bill by its measured success rate, so failing calls
+        # are paid for twice and the program prices them correctly. The only
+        # group excluded outright is one the log measured as never answering.
         "reliability": {
-            "floor": RELIABILITY_FLOOR,
-            "min_samples": RELIABILITY_MIN_SAMPLES,
             "measured": {
-                name: round(fact["rate"], 3)
+                name: {
+                    "rate": round(fact["rate"], 3),
+                    "samples": fact.get("samples"),
+                }
                 for name, fact in sorted(rates.items())
                 if fact.get("rate") is not None
             },
-            "excluded": sorted(
-                name for name, fact in rates.items()
-                if fact.get("samples", 0) >= RELIABILITY_MIN_SAMPLES
-                and (fact.get("rate") is not None)
-                and fact["rate"] < RELIABILITY_FLOOR
-            ),
+            "excluded": sorted(unreliable(rates)),
             "error": log_error,
         },
+        # What a run of this pool's own traffic costs, measured per turn: the
+        # weight every price in this run was multiplied by.
+        "token_mix": token_mix or {"measured": False},
         "pool": {
             "premium": premium[0],
             "primary": primary[0],
@@ -1549,12 +1594,13 @@ def run(args) -> int:
                 output["routing"] = routing_check(
                     litellm, routes=recent_routes(litellm)
                 )
-            elif retry_pending:
-                # The retry sees no config change to apply, so the check has to
-                # run here or the marker would be cleared unverified.
-                output["routing"] = routing_check(
-                    litellm, routes=recent_routes(litellm)
-                )
+        if args.apply and retry_pending and not changes:
+            # The retry sees no config change to apply, so the check has to run
+            # outside the ``changes`` branch too, or the marker would be cleared
+            # unverified by a recovery tick that wrote nothing.
+            output["routing"] = routing_check(
+                litellm, routes=recent_routes(litellm)
+            )
         if args.apply and (changes or limits_pending):
             # A deployment the registry leaves unrated cannot be load-balanced: the
             # router has no ceiling to divide traffic by. The spend log already

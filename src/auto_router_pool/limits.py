@@ -292,6 +292,12 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
             # ceiling to write back.
             "in_tokens": max((row[5] for row in rows), default=0),
             "out_tokens": max((row[6] for row in rows), default=0),
+            # The mean of each side per turn, which is what a run costs at this
+            # traffic's mix: the pool prices candidates from it instead of a
+            # written-down token profile. Both sides are kept separate so an
+            # input-heavy and an output-heavy workload never share a weight.
+            "in_per_turn": round(sum(row[5] for row in rows) / turns, 1) if turns else None,
+            "out_per_turn": round(sum(row[6] for row in rows) / turns, 1) if turns else None,
         }
     return limits
 
@@ -318,6 +324,29 @@ def observed_deployment_limits(entries, window_seconds: int = WINDOW_SECONDS,
     """
     return _observed(entries, lambda entry: entry.get("model_id"),
                      window_seconds, min_minutes)
+
+
+def log_mix(entries) -> dict | None:
+    """Mean prompt and completion tokens per logged turn, in thousands.
+
+    This is the pool-wide reading used when no per-group figure is available:
+    it is still measured, just less specific. Rows with no billed tokens are
+    not zero turns -- they are rows that say nothing about the mix, so they are
+    skipped rather than counted as a free request.
+    """
+    inside = outside = turns = 0
+    for entry in entries or ():
+        if str(entry.get("status") or "").lower() not in SUCCESS:
+            continue
+        prompt, completion = _split_tokens(entry)
+        if not prompt and not completion:
+            continue
+        inside += prompt
+        outside += completion
+        turns += 1
+    if not turns:
+        return None
+    return {"in": inside / turns / 1000.0, "out": outside / turns / 1000.0}
 
 
 def is_router(row: dict) -> bool:

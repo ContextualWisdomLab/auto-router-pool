@@ -51,9 +51,14 @@ tier decision in this record is one of these programs.
   `r`".
 - **Objective** — the single linear quantity one LP stage minimises.
 - **Constraint** — a linear inequality every feasible solution must satisfy. The
-  quality floor (`best index − role tolerance`), one-model-per-role and the
-  reliability floor are constraints, not goals: no price buys a solution that
-  violates them.
+  quality floor (the k-th model's peak vector minus one measured resolution step
+  per construct), one-model-per-role and the measured capacity floors are
+  constraints, not goals: no price buys a solution that violates them.
+- **Measured input, never a written down weight** — the token mix that weights
+  the two prices is the mean per-turn prompt/completion of this pool's own
+  traffic (`limits.log_mix`, `assign.traffic_mix`). A role is priced at its
+  incumbent's measured mix; with nothing measured the run cannot be priced and
+  the refresh reports `token_mix_unmeasured` instead of defaulting to a profile.
 - **MILP (mixed-integer linear program)** — an LP whose variables include
   integers. Role assignment is one, because the 0/1 fill variables are what make
   "one model per role" an ordinary constraint rather than special-case code.
@@ -318,40 +323,63 @@ tier that also requires hard reasoning. A dimension the anchor did not report is
 not imputed -- the constraint does not exist and the omission is reported. If no
 coordinate is left, the tier has no measured floor and is withheld.
 
-## Scores are linked to a fixed reference form, and raw values are kept
+## Scores are equated onto a fixed base form, and raw values are kept
 
 Raw AA scores are on incommensurable scales (a proportion, a dollar figure, a
 net score that can be negative), so each dimension is placed on a common metric
-before anything compares two rungs. That operation is an **anchored percentile
-link to a fixed reference form**, and the code says so: `psychometrics.link`.
+before anything compares two rungs.
 
-A percentile taken over the routing shortlist would not be equating, and the
-earlier revision of this document wrongly called it that. Two defects make it
-unusable: it has no base form, so an observation's linked value changes whenever
-an unrelated model joins or leaves the roster, and it certifies nothing about
-the construct's published scale. `psychometrics.reference_form` therefore fixes
-the reference as the **full in-scope population** -- every model the score cache
-holds, open-weight and currently unroutable included -- captured once per refresh
-and identified by a digest that the summary publishes. The link is the midrank
-CDF of that reference,
+A percentile taken over the routing shortlist is not equating and is not used.
+Two defects make it unusable: it has no base form, so an observation's linked
+value changes whenever an unrelated model joins or leaves the roster, and it
+certifies nothing about the construct's published scale.
 
-    link_d(x) = 100 * (#{X < x} + 0.5 * #{X = x}) / N,   X ~ reference form d
+What the code does (`psychometrics`) is common-item **equipercentile equating to
+a fixed base form**:
+
+* **Base form.** The first complete capture of the in-scope population -- every
+  model the score cache holds, open-weight and currently unroutable included --
+  is written once to `<home>/auto-pool-score-base-form.json`, with a version and
+  a digest, and never rewritten. Every later refresh equates *to* it. A file
+  written for another version or another construct mapping is not reused: the
+  base form is reported unavailable and no scale is certified.
+* **Anchors, found automatically.** Deployments of one model share a slug
+  lineage (`gpt-6-luna` and `gpt-6-luna-decision` are one measurement), so a
+  slug that extends another slug in the population is its derivative, and the
+  longest such parent is its lineage. Every lineage observed in both forms is a
+  common item. No model name, suffix vocabulary or CLI flag appears in the
+  code: a family becomes an anchor the moment its deployments are measured.
+* **Equating.** For construct `d` the anchors give the measured pairs
+  `(F_current(x), G_base(x))`; the transform between the two percentile scales
+  is the piecewise-linear interpolation through those points -- no smoothing
+  constant, no assumed distribution, no band. With a single anchor the
+  transform is the shift it measures, and the report says `identified: shift`
+  instead of claiming a slope. Outside the anchor range the map holds its
+  extreme anchor rather than extrapolating.
+* **Validation.** Anchors whose order reverses by more than one base-form
+  resolution step (`100 / N` percentile points, derived from the form's own
+  sample) mean the two forms do not measure the same construct this tick; that
+  construct is withheld from the equating and reported under
+  `score_link.<router>.anchors`, instead of certifying a floor from it.
+
+A construct measured by the same published field needs no cross-form transform:
+its linked value is the midrank of the fixed base form, which is a within-form
+comparison of a fixed scale and is reported as `link: fixed_form`. Where anchors
+exist the report says `link: anchored` and publishes the anchor count.
+
+`link_d(x) = 100 * (#{X < x} + 0.5 * #{X = x}) / N,   X ~ base form d`
 
 so an observation's linked score depends only on the fixed form, never on the
 shortlist. Ties share their average rank; the worst observation stays above 0 and
-the best below 100. There is no smoothing (sparse rungs would be filled with
-invented information) and no chaining (a chain of pairwise links would make the
-result depend on link order).
+the best below 100.
 
-True equipercentile equating relates two forms observed in the same population,
-through `G^-1(F(x))` (Kolen & Brennan, 2014, §§1.3.4, 1.4, 2.5). AA publishes
-one form per construct, and versions of one benchmark are collapsed into a
-single construct instead of being treated as independent evidence, so there is
-no second form here to equate against. Calling the link an equating would be an
-unearned psychometric claim, so the report calls it `score_link` and publishes
-the reference sizes and digest. When no reference form is available, no linked
-score is produced: the comparison is marked unavailable and no tier floor is
-certified from it.
+True equipercentile equating relates two forms observed in the same population
+through `G^-1(F(x))` (Kolen & Brennan, 2014, §§1.3.4, 1.4, 2.5). That is what
+the anchor pairs are for: they are the common items of a common-item
+equating design, and the transform is the measured relation between the two
+form's percentile scales. Where the anchor set is too thin to identify a slope,
+or where its order disagrees with the base form, the code says so rather than
+presenting a shortlist percentile as an equating.
 
 The raw task values and the published index stay on the rung, so nothing is
 discarded: the linked vector is an additional field, not a replacement.
@@ -462,6 +490,16 @@ being emptied before the diff is taken.
   only-unstated limit fields written, per-deployment rate measurement, a
   24-hour limit window, no tunable shorter than measured latency, and an
   unreadable blocked-deployment lookup aborting the write.
+- **The reliability floor and the token-mix profiles are gone.** A group is no
+  longer excluded by a written-down success rate: its run bill is divided by its
+  measured success rate, so failing calls are paid for in the objective, and the
+  only hard exclusion left is a group measured as never answering (`rate == 0`),
+  whose expected cost is infinite. The per-tier token profiles (`PROFILES`) are
+  replaced by the measured mix above, so no table decides that a tier is a
+  "deep" one. The inferential parameters that remain are sample gates and a
+  significance level in the *measurement* layer (`limits.MIN_TURNS`,
+  `calibrate.MIN_SAMPLES`), and they are reported with the measurements they
+  gate rather than used to band candidates.
 - **The 22 threads on #15/#18** were re-read on 2026-12-02 and matched against the
   code: 21 already held. Two gaps were closed here — an `auto`/`auto-*` fallback
   edge is now detected without a model change, so an applied tick removes it

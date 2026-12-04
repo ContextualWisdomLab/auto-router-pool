@@ -289,6 +289,26 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
                 )
                 entries.extend(scoped)
     result = multipliers(entries, min_samples=min_samples)
+    # Which rungs this traffic actually ran, and the mean multiplier of that
+    # mix. The measured token mix already contains those rungs' reasoning, so a
+    # rung is priced relative to this baseline instead of on top of it -- and
+    # the baseline is measured here rather than assumed to be ``medium``.
+    shares: dict[str, int] = {}
+    for entry in entries:
+        effort = effort_of(entry)
+        if effort:
+            shares[effort] = shares.get(effort, 0) + 1
+    total = sum(shares.values())
+    fitted = result.get("multipliers") or {}
+    result["effort_shares"] = {
+        effort: round(count / total, 4)
+        for effort, count in sorted(shares.items())
+    } if total else {}
+    result["effort_baseline"] = (
+        sum(count * (fitted.get(effort) or 1.0) for effort, count in shares.items())
+        / total
+        if total else 1.0
+    )
     result["source"] = "spend_logs"
     result["entries"] = len(entries)
     result["models_queried"] = len(chosen)
@@ -296,9 +316,12 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
     # solver needs. Summarising them here keeps the caller from asking the
     # spend-log route a second time for a page it already has.
     from .assign import reliability
-    from .limits import observed_deployment_limits, observed_limits
+    from .limits import log_mix, observed_deployment_limits, observed_limits
 
     result["groups"] = reliability(entries)
+    # What a run of this traffic costs in tokens, measured from the same rows:
+    # the pool prices candidates with it instead of a written-down mix.
+    result["token_mix"] = log_mix(entries)
     # The multiplier fit uses the whole window; a rate is only current if it is
     # measured over the last day, so the two readings do not share a slice.
     recent_entries = recent(entries)

@@ -87,9 +87,10 @@ the same model at `max`.
    floor wins, so a price change cannot silently demote a role, and a thin
    catalogue reuses the previous role instead of failing the run. Every cost
    comparison prices **one run from the input and output prices separately**,
-   weighted by the tier's token mix (`assign.PROFILES`): extraction is
+   weighted by the token mix this pool's traffic measured: extraction is
    prompt-heavy and long-horizon reasoning is answer-heavy, so averaging the two
-   prices would rank them the same.
+   prices would rank them the same. The mix comes from the spend log
+   (`token_mix` in the summary), not from a per-tier profile table.
 
    `micro` is not chosen by a floor either: it is the two cheapest candidates the
    run already proved usable, at `low`, so the light tiers need no supplied list.
@@ -593,18 +594,19 @@ lands on the next-cheapest model rather than a more expensive one.
 
 Price alone picks the cheapest model that reaches a role's floor, and a model
 that fails one call in five is not cheap: the retry, the fallback and the lost
-request are billed in latency and in duplicate input tokens. So the reliability
-reading is a constraint of the role program, taken from this gateway's own call
-log (`/spend/logs/v2`, last day): a group measured below 90% success over at
-least five calls is written into the program as an upper bound of zero, so the
-solver cannot choose it, and the report lists it under `reliability.excluded`.
+request are billed in latency and in duplicate input tokens. The rate therefore
+divides the objective, taken from this gateway's own call log
+(`/spend/logs/v2`): a candidate that answers nine calls in ten pays its run
+price ten times for every nine answered requests.
 
-The rate also divides the objective. A candidate that answers nine calls in ten
-pays its run price ten times for every nine answered requests, so reliability
-enters the price instead of being applied as a later selection stage. Two guards
-keep the reading from being too eager: a group with fewer than five calls keeps
-competing, and the role floors are derived from the models the program may
-actually choose, so one failing model cannot leave a role with nothing.
+No success threshold is written into the code. A group is excluded outright
+only when the log measured it as never answering (`rate == 0`), where the
+expected cost would be infinite and an infinite coefficient is not a program;
+that set is published as `reliability.excluded`. Every other failure is paid for
+inside the price, with the measured rate and sample count reported under
+`reliability.measured`, and the role floors are derived from the models the
+program may actually choose, so one failing model cannot leave a role with
+nothing.
 
 ## Unknown limits are measured, not left blank
 
@@ -639,9 +641,12 @@ s.t.       one candidate per role
 
 The three bills are summed because they are the same unit, and they are still
 reported separately. Quality never enters the objective, so it can never be
-spent: each AA eval is its own dimension, linked by its midrank to a fixed
-reference form (the full measured population, digested and published in
-`score_link`), and a role's floor is the k-th model's peak vector minus one
+spent: each AA eval is its own dimension, equated onto a fixed base form (the
+first complete capture of the whole measured population -- open-weight models
+included -- written once with a version and a digest and published in
+`score_link`), with the anchor lineages that relate the two forms found
+automatically from the model slugs, and a role's floor is the k-th model's peak
+vector minus one
 measured resolution step -- never a tolerance written into the code. Models are ordered by their
 weakest construct (a maximin order, not a mean), and the budget role is the
 pool's measured floor (the weakest model's peak), which is also the measurement
@@ -653,7 +658,12 @@ order -- per-model dominance first (a preference between interchangeable rungs),
 then the capacity floors, then distinctness from the weakest role outwards -- and
 `role_gaps` names what was dropped. The effort multipliers used to price a rung
 come from the spend log; a rung the log has not measured is priced at its
-declared price and listed under `unmeasured`, never charged a guessed 4x.
+declared price and listed under `unmeasured`, never charged a guessed 4x. The
+token mix that weights the two prices is measured the same way: each role is
+priced at the mean prompt/completion tokens per turn its own incumbent served,
+falling back to the pool-wide measured mix, and reported as `token_mix`. With
+nothing measured the run cannot be priced at all, and the refresh reports
+`token_mix_unmeasured` rather than pricing from a written-down profile.
 
 A missing solver is not a reason to hand-pick a pool. The refresh stops before
 it reads the gateway and reports `role_assignment_solver_unavailable`, so the

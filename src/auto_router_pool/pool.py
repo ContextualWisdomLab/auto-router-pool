@@ -763,7 +763,7 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
         if floor is not None and index < floor:
             continue
         ranked.append((
-            cost(rung, "chat"), -index, order.get(name, len(order)),
+            cost(rung), -index, order.get(name, len(order)),
             name, basis, effort, index,
         ))
     if not ranked and floor is not None:
@@ -802,7 +802,7 @@ def pick_classifier(rows: list[dict], candidates: dict[str, dict],
         if floor is not None and index < floor:
             continue
         options.append((
-            cost(rung, "extract"), 0 if name in vision else 1, -index, name
+            cost(rung), 0 if name in vision else 1, -index, name
         ))
     if not options:
         return None
@@ -826,6 +826,6 @@ def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: st
         if not result:
             continue
         index, _, entry = result
-        priced.append((name, cost(entry, "extract"), index))
+        priced.append((name, cost(entry), index))
     priced.sort(key=lambda item: (item[1], -item[2]))
     return [name for name, _, _ in priced[:limit]]

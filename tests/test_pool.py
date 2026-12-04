@@ -1,7 +1,16 @@
 import unittest
 from unittest import mock
 
-from auto_router_pool import pool
+from auto_router_pool import assign, pool
+
+
+def setUpModule():
+    """Install the measured token mix every price in these tests is weighted by.
+
+    The pool refuses to price a run without a measurement, so the fixture is a
+    mix a log would have produced: no module writes a default of its own.
+    """
+    assign.set_token_mix({"in": 24.0, "out": 6.0})
 
 VARIANTS = {
     "max": {"index": 57.3, "in": 2, "out": 10},
