@@ -63,6 +63,38 @@ class ParseTest(unittest.TestCase):
         self.assertIs(variants["max"]["open_weights"], False)
         self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
 
+    def test_a_stale_entry_is_refetched_even_when_nothing_probes_it(self):
+        # A blocked or retired model is never handed to get_variants during a
+        # tick, so its old entry would answer for it forever. refresh_stale is
+        # what applies the schema bump to the whole cache.
+        cache = {
+            "brand-2-sol": {"fetched": 10, "variants": {
+                "max": {"index": 1, "in": 1, "out": 1}}},
+            "brand-2-sol-high": {"fetched": 11, "schema": aa.CACHE_SCHEMA,
+                                 "variants": {"max": {"open_weights": False}}},
+        }
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page([dict(MODELS[0], isOpenWeights=True)])
+
+        count = aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(count, 1)
+        self.assertEqual(fetched, ["https://artificialanalysis.ai/models/brand-2-sol"])
+        self.assertIs(cache["brand-2-sol"]["variants"]["max"]["open_weights"], True)
+        self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
+
+    def test_a_failed_refetch_is_not_counted_as_refetched(self):
+        cache = {"brand-2-sol": {"fetched": 10, "variants": {
+            "max": {"index": 1, "in": 1, "out": 1}}}}
+
+        def fetch(url):
+            raise OSError("offline")
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertNotIn("schema", cache["brand-2-sol"])
+
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
         self.assertEqual(variants, {})

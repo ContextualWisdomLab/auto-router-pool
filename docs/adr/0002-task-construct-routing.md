@@ -74,7 +74,10 @@ licence: `open_weight`, `closed`, `unknown_licence`, plus the same split over th
 whole population. The split is read from AA's own page, which publishes
 `isOpenWeights` and `licenseName` per model; the parser copies both verbatim and
 the cache schema was bumped so an entry written before the parser read them is
-refetched rather than reported as "no licence". A model whose page omits the
+refetched rather than reported as "no licence". The refetch covers the whole
+cache at the start of a tick (`aa.refresh_stale`), because a blocked or retired
+model is never handed to `get_variants` and would otherwise keep answering for
+itself forever. A model whose page omits the
 flag counts as `unknown_licence` -- never as closed, because the open-weight
 claim is the one being checked and guessing it would make the check vacuous.
 
