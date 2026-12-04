@@ -800,6 +800,34 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code_link["base_form"], "captured")
         self.assertIn("code", code_link["comparable"])
 
+    def test_a_blocked_tier_member_forces_a_replan(self):
+        # The block is live the moment it is written, while a tier only changes
+        # when a tick re-plans. Waiting for an unrelated catalogue change keeps
+        # the blocked group in the tier and every request that picks it fails.
+        rows = [{
+            "model_name": "auto",
+            "model_info": {"blocked": False},
+            "litellm_params": {"complexity_router_config": {
+                "tiers": {"SIMPLE": ["dead", "alive"]}}},
+        }, {
+            "model_name": "dead",
+            "model_info": {"blocked": True},
+            "litellm_params": {"model": "openai/dead"},
+        }, {
+            "model_name": "alive",
+            "model_info": {"blocked": False},
+            "litellm_params": {"model": "openai/alive"},
+        }]
+        self.assertEqual(cli.blocked_tier_members(rows), ["dead"])
+        # A member with any unblocked deployment still serves, so it is not a
+        # reason to rebuild the tiers.
+        rows.append({
+            "model_name": "dead",
+            "model_info": {"blocked": False},
+            "litellm_params": {"model": "openai/dead"},
+        })
+        self.assertEqual(cli.blocked_tier_members(rows), [])
+
     def test_the_coverage_audit_publishes_every_construct(self):
         code, output = self.refresh("--apply")
         self.assertEqual(code, 0)

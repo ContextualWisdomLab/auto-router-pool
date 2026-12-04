@@ -254,6 +254,29 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
     return sorted(names)
 
 
+def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
+    """Tier members whose every deployment is blocked right now.
+
+    The gateway rejects a request that lands on a blocked deployment, so a tier
+    that still names one is a routing error waiting for the request that picks
+    it. Blocks are written by several jobs -- the quarantine sweeps, the
+    maintenance and cooldown repairs, the live-fallback pass -- and a block is
+    live the moment it is written while the tiers only change when a tick
+    re-plans. This is the condition that makes the next tick re-plan instead of
+    waiting for an unrelated catalogue change to hide it behind a fingerprint
+    match.
+    """
+    states: dict[str, bool] = {}
+    for row in rows:
+        name = row["model_name"]
+        alive = not (row.get("model_info") or {}).get("blocked")
+        states[name] = states.get(name, False) or alive
+    return sorted(
+        name for name in selected_models(rows, aliases)
+        if name in states and not states[name]
+    )
+
+
 def verification(litellm, rows: list[dict]) -> dict:
     """Live checks a plan cannot make: dispatch, tier integrity and settings."""
     routing = routing_check(litellm, routes=recent_routes(litellm))
@@ -920,9 +943,17 @@ def run(args) -> int:
                 )
                 quarantined.extend(blocked)
             if quarantined:
+                # The block flags live in the catalogue, and the fingerprint is
+                # what decides whether a later tick re-plans: computing it from
+                # rows read before the block records a catalogue that no longer
+                # exists, and the tier keeps naming the blocked group.
+                rows = models(litellm)
                 current_fp = fingerprint(rows, names)
                 unavailable = unavailable_chat(litellm, solvers, in_use=in_use)
-        if not unavailable and not quarantined:
+        if (
+            not unavailable and not quarantined
+            and not blocked_tier_members(rows, group_aliases)
+        ):
             print(json.dumps({
                 "skipped": "no catalogue change",
                 "fingerprint": current_fp[:12],
@@ -1073,7 +1104,10 @@ def run(args) -> int:
 
     if quarantined and args.apply:
         # The block flags are part of the fingerprint, so the state must record
-        # the catalogue as it stands after quarantine.
+        # the catalogue as it stands after quarantine. Reading it again is what
+        # makes that true: the rows in hand were read before the probes triaged
+        # anything.
+        rows = models(litellm)
         current_fp = fingerprint(rows, names)
 
     if structural:
