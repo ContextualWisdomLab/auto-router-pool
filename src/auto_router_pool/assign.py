@@ -509,7 +509,7 @@ def _capacity_need(figures) -> dict:
     }
 
 
-def _measurably_better(candidates, incumbent, floors, steps):
+def _measurably_better(candidates, incumbent, floors, steps, banned=()):
     """Drop candidates that are not measurably better than the incumbent.
 
     Incumbency is a constraint, not a rule applied after the solve: a candidate
@@ -518,7 +518,10 @@ def _measurably_better(candidates, incumbent, floors, steps):
     The incumbent itself stays admissible, so the constraint never empties the
     role -- and a candidate below the floor is out by the floor instead.
     """
-    if not isinstance(incumbent, str):
+    if not isinstance(incumbent, str) or incumbent in (banned or ()):
+        # A group the log excluded is not evidence of anything: holding the role
+        # to it would refuse every replacement because none of them beats a bar
+        # the program may not even choose.
         return candidates
     held = [rung for name, rung in candidates
             if name == incumbent
@@ -668,7 +671,7 @@ def roles(ladders: dict, previous: dict | None = None,
         exploring = role == "budget" and bool(unmeasured)
         if not exploring:
             candidates = _measurably_better(
-                candidates, held.get(role), floors, steps
+                candidates, held.get(role), floors, steps, excluded
             )
         figures = {
             name: ((capacities or {}).get(name) or {})
@@ -701,6 +704,13 @@ def roles(ladders: dict, previous: dict | None = None,
             # proved: the point is to measure a candidate nothing has measured.
             need={} if exploring
             else _capacity_need((capacities or {}).get(held.get(role) or "")),
+            evidence={
+                name: float(
+                    ((capacities or {}).get(held.get(role) or "") or {}).get("turns")
+                    or 0
+                )
+                for name in ("tpm", "rpm")
+            },
             tpm=[float(figures[name].get("tpm") or 0) for name, _ in candidates],
             rpm=[float(figures[name].get("rpm") or 0) for name, _ in candidates],
             in_tokens=[
@@ -730,6 +740,11 @@ def roles(ladders: dict, previous: dict | None = None,
     if picked is None and reserve:
         # The exploration slot is the least important constraint: a roster whose
         # only unmeasured candidate cannot reach the floor still needs a pool.
+        # Dropping it restores the budget role's measured capacity floor, which
+        # the exploration goal had to leave unconstrained -- otherwise the retry
+        # would quietly give up a guarantee it was never asked to give up.
+        hold = (capacities or {}).get(held.get("budget") or "") or {}
+        programs["budget"].need = _capacity_need(hold)
         picked = optimize.choose_pool(
             programs, volumes, None, detail=True, relaxed=relaxed
         )

@@ -82,6 +82,10 @@ class Goal:
     rpm: list = field(default_factory=list)
     in_tokens: list = field(default_factory=list)
     out_tokens: list = field(default_factory=list)
+    # How many measured turns support each capacity floor, keyed the same way as
+    # ``need``. Used only to decide which floor is given up first when the pool
+    # is infeasible: the floor with the least evidence is the least certain.
+    evidence: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Pad every column to the candidate count.
@@ -331,7 +335,10 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             for position, (owner, index) in enumerate(pairs):
                 if owner == role:
                     row[position] = column[index]
-            capacity_rows.append(len(rows))
+            capacity_rows.append((
+                len(rows), role, name,
+                float((goal.evidence or {}).get(name) or 0.0),
+            ))
             constrain(row, low=float(need))
 
     # A model holds one role. The rows are written per *pair* of roles and
@@ -395,11 +402,21 @@ def choose_pool(goals: dict, volumes: dict | None = None,
 
     dropped = set()
     result = solve(rows, lows, highs)
+    # A capacity floor is the rate the incumbent already served, and how much
+    # that reading can be trusted is measured too: the turns behind it. When the
+    # pool cannot meet every floor, the least-supported one is given up first and
+    # named, instead of dropping every capacity row at once and hiding which
+    # role lost its guarantee.
     if result is None and capacity_rows:
-        dropped |= set(capacity_rows)
-        result = solve(*without(dropped))
-        if result is not None and relaxed is not None:
-            relaxed.append("capacity")
+        for row_index, role, name, _ in sorted(
+            capacity_rows, key=lambda item: (item[3], item[1], item[2])
+        ):
+            dropped.add(row_index)
+            if relaxed is not None:
+                relaxed.append("capacity:%s:%s" % (role, name))
+            result = solve(*without(dropped))
+            if result is not None:
+                break
     # Distinctness is given up from the weakest separation to the strongest: a
     # thin roster keeps premium and primary apart for as long as it can, and the
     # role that had to share a model is named in the report.

@@ -635,6 +635,16 @@ class RolesTest(unittest.TestCase):
         chosen = assign.roles(roster, rates=rates)
         self.assertNotEqual(chosen["budget"][0], "dead")
 
+    def test_an_excluded_incumbent_does_not_block_its_replacement(self):
+        # The incumbent never answered, so it is no evidence of what the role
+        # can hold: holding the role to it would reject every equal-scored
+        # replacement and leave the role with only the excluded group.
+        cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
+        roster = {"cheap": cheap, "dead": ladder(max=57.0), "other": ladder(max=50.0)}
+        rates = {"dead": {"rate": 0.0, "samples": 40}}
+        chosen = assign.roles(roster, previous={"premium": "dead"}, rates=rates)
+        self.assertEqual(chosen["premium"][0], "cheap")
+
     def test_a_failing_model_is_charged_its_retries_in_the_objective(self):
         # No written-down floor decides this. The failing model's run bill is
         # divided by its measured success rate, so it is dearer per *answered*
