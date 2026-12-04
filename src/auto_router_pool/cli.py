@@ -31,7 +31,7 @@ from .assign import (
 from .psychometrics import link, load_base_form, scale_report
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
-from .limits import apply_limits
+from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
@@ -1548,6 +1548,15 @@ def run(args) -> int:
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
         "limits": limit_plan,
+        # The sample gates a capacity reading has to clear before it may be
+        # written. They are measurement conditions, not score bands, and they
+        # are published rather than left as hidden constants.
+        "limits_measurement": {
+            "min_turns": MIN_TURNS,
+            "min_minutes": MIN_MINUTES,
+            "window_seconds": WINDOW_SECONDS,
+            "groups": len(measured_limits),
+        },
         "aliases": {"source": aliases_source, "count": len(group_aliases)},
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
