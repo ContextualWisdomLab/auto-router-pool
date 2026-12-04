@@ -174,9 +174,13 @@ def token_mix() -> dict:
 # premium -- the report says the effort cost is unmeasured instead of assuming
 # 2x or 4x.
 REASONING_MULTIPLIER: dict[str, float] = {}
+# The mean multiplier of the effort mix this traffic actually ran. The measured
+# token mix already contains that mix's reasoning, so a rung is priced relative
+# to it rather than on top of it.
+REASONING_BASELINE: float = 1.0
 
 
-def set_reasoning_multipliers(values) -> None:
+def set_reasoning_multipliers(values, baseline=None) -> None:
     """Replace the effort multipliers with the ones the spend log measured.
 
     A rung absent from ``values``, or carrying no measurement, is priced at 1.0:
@@ -187,13 +191,19 @@ def set_reasoning_multipliers(values) -> None:
     The ladder is not written down here either: the measured rungs are the
     vocabulary, so a provider that adds a rung needs no change in this module.
     """
-    global REASONING_MULTIPLIER
+    global REASONING_MULTIPLIER, REASONING_BASELINE
     updated: dict[str, float] = {}
     for effort, value in (values or {}).items():
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
             updated[str(effort)] = float(value)
     updated["medium"] = 1.0
     REASONING_MULTIPLIER = updated
+    REASONING_BASELINE = (
+        float(baseline)
+        if isinstance(baseline, (int, float)) and not isinstance(baseline, bool)
+        and baseline > 0
+        else 1.0
+    )
 
 
 def cost(rung: dict, mix=None) -> float:
@@ -373,12 +383,19 @@ def split_cost(rung: dict, mix=None) -> tuple[float, float, float]:
     accounted for on their own line: the multiplier says how much more the rung
     emits, and the visible answer is the tokens that were asked for.
 
-    ``REASONING_MULTIPLIER`` is relative to ``medium``, so the share of the
-    completion that is thinking is ``1 - 1/multiplier`` -- a ratio of measured
-    amounts, not a hand-set price.
+    The measured mix is the completion this traffic billed, and that traffic
+    already contained whatever reasoning its rungs produced. Applying a rung's
+    whole multiplier to it would therefore count the same thinking twice, so the
+    multiplier is divided by the measured traffic's own mean (``baseline``): at
+    the effort mix the log actually ran, the computed bill equals the measured
+    bill, while a rung that reasons more than that mix still costs more. When
+    the log cannot say which rungs ran, the baseline is 1.0 and nothing is
+    rescaled.
     """
     mix = token_mix() if mix is None else mix
     multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
+    if REASONING_BASELINE and REASONING_BASELINE > 0:
+        multiplier = multiplier / REASONING_BASELINE
     output_usd = (rung.get("out") or 0) * mix["out"] * multiplier / 1000
     share = 0.0 if multiplier <= 1 else 1 - 1 / multiplier
     return (

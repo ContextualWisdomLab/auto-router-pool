@@ -132,9 +132,9 @@ def _tokens(slug: str) -> tuple[str, ...]:
 def anchors(population, dimension: str, field: str) -> dict[str, list[str]]:
     """``{lineage: [members measured on this construct]}``, found in the data.
 
-    A lineage with a single measured member is not an anchor: a common item has
-    to be observed more than once to relate two forms. Lineage membership comes
-    from the slugs themselves, never from a list of model names.
+    Membership requires only that the lineage was measured on this construct:
+    a model with no relative is its own single-member lineage, and it is an
+    anchor as soon as the base form and the current form have both observed it.
     """
     families: dict[str, list[str]] = {}
     for slug, variants in (population or {}).items():
@@ -203,7 +203,8 @@ def digest(form: dict) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def load_base_form(path, population, dimensions: dict) -> tuple[dict, str]:
+def load_base_form(path, population, dimensions: dict,
+                   complete: bool = True) -> tuple[dict, str]:
     """``(base_form, status)``: the persisted form, created once from today's data.
 
     The base form is append-only: the first capture is the fixed form every
@@ -216,14 +217,32 @@ def load_base_form(path, population, dimensions: dict) -> tuple[dict, str]:
     measurement, so the status reports the mismatch and the base form is empty.
     A caller that gets ``{}`` publishes the link as unavailable instead of
     computing a percentile on whatever shortlist is present.
+
+    ``complete`` says whether ``population`` is the pre-filter, in-scope
+    population rather than the shortlist this tick could route. A form captured
+    from the shortlist would permanently exclude the models that were blocked or
+    unroutable today, which the first capture can never repair, so the capture is
+    deferred until a population exists that was measured independently of
+    routing eligibility.
     """
-    stored = jsonstore.read(Path(path)) if path else None
+    target = Path(path) if path else None
+    stored = jsonstore.read(target) if target else None
+    if target is not None and target.exists() and (
+        not isinstance(stored, dict) or not stored.get("observed")
+    ):
+        # The file exists but cannot be read as a form. Re-capturing here would
+        # move the scale under scores that were already certified against it,
+        # so the file is left exactly as it is and the run reports the problem.
+        return {}, "unreadable: the base form exists but could not be parsed"
     if not isinstance(stored, dict) or not stored.get("observed"):
-        if not population:
-            return {}, "absent: no measured population to capture"
+        if not population or not complete:
+            return {}, (
+                "deferred: the population is still the routing shortlist, not "
+                "the measured in-scope population"
+            )
         form = capture(population, dimensions)
-        if path and form["observed"]:
-            jsonstore.write_atomic(Path(path), form)
+        if target is not None and form["observed"]:
+            jsonstore.write_atomic(target, form)
         return form, "captured"
     if stored.get("version") != BASE_FORM_VERSION:
         return {}, "version_mismatch: base form was written by another version"
@@ -383,13 +402,16 @@ def link(ladders: dict, dimensions: dict, base: dict, population=None) -> dict:
         pairs, _ = anchor_pairs(population, base, name, field)
         transform = equate(base_scores, current.get(name), pairs)
         if transform is None:
-            # The base form is the fixed scale, and this construct is measured
-            # by the same published field, so no cross-form transform is
-            # needed: an observation is placed by its midrank in the base form.
-            # That is a within-form comparison of a fixed scale, not an
-            # equidistribution claim, and ``scale_report`` says which kind of
-            # link was available.
-            transform = percentile_rank(base_scores)
+            # No common item relates the two forms, so there is no equated
+            # score to give: a midrank against the base distribution would be a
+            # shortlist percentile wearing an equating's name. The construct is
+            # left out and the caller reports it as unavailable.
+            continue
+        if inversions(pairs, base_scores):
+            # The anchors disagree with the order the base form resolved, which
+            # says the two forms do not measure the same construct this tick.
+            # No floor may be certified from a scale that moved.
+            continue
         maps[name] = transform
     if not maps:
         return {}
@@ -435,7 +457,7 @@ def scale_report(base: dict, population, dimensions: dict) -> dict:
             ]),
             "anchors": observed,
             "link": (
-                "anchored" if anchor_report["anchors"] else "fixed_form"
+                "anchored" if anchor_report["anchors"] else "withheld"
             ),
             "identified": anchor_report["identified"],
             "inversions": inversions(

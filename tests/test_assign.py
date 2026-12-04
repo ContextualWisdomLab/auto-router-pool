@@ -338,6 +338,55 @@ class LinkTest(unittest.TestCase):
             "m-base", "m-base-mini"
         ])
 
+    def test_a_construct_with_no_anchor_is_withheld_not_approximated(self):
+        # The base form and the current form share no observed model, so no
+        # common item relates their percentile scales: the construct is left
+        # out instead of being given a midrank against the base distribution.
+        base = psychometrics.capture(
+            {"gone": {"max": {"index": 1.0, "tasks": {"code": 0.9}}}},
+            {"code": "code"},
+        )
+        current = {"new": {"max": {"index": 1.0, "tasks": {"code": 0.5}}}}
+        self.assertEqual(
+            psychometrics.link(current, {"code": "code"}, base, current), {}
+        )
+
+    def test_an_anchor_inversion_withholds_the_construct(self):
+        # The two anchors swap order by more than one base-form step, so the
+        # forms do not measure the same construct this tick.
+        base = psychometrics.capture(
+            {
+                "m-base": {"max": {"index": 1.0, "tasks": {"code": 0.9}}},
+                "m-base-mini": {"max": {"index": 1.0, "tasks": {"code": 0.8}}},
+                "low": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+                "low-mini": {"max": {"index": 1.0, "tasks": {"code": 0.05}}},
+            },
+            {"code": "code"},
+        )
+        # The two anchor lineages swap places: what was the strong model now
+        # measures weak, and the weak one now measures strong.
+        inverted = {
+            "m-base": {"max": {"index": 1.0, "tasks": {"code": 0.15}}},
+            "m-base-mini": {"max": {"index": 1.0, "tasks": {"code": 0.1}}},
+            "low": {"max": {"index": 1.0, "tasks": {"code": 0.9}}},
+            "low-mini": {"max": {"index": 1.0, "tasks": {"code": 0.95}}},
+        }
+        self.assertEqual(
+            psychometrics.link(inverted, {"code": "code"}, base, inverted), {}
+        )
+
+    def test_an_unreadable_base_form_file_is_never_overwritten(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            path.write_text("not json")
+            before = path.read_bytes()
+            form, status = psychometrics.load_base_form(
+                path, self.LADDERS, self.DIMENSIONS
+            )
+            self.assertEqual(form, {})
+            self.assertTrue(status.startswith("unreadable"))
+            self.assertEqual(path.read_bytes(), before)
+
     def test_the_base_form_is_written_once_and_reused(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "base.json"

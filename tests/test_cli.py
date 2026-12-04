@@ -776,12 +776,39 @@ class RefreshTest(unittest.TestCase):
         patcher = mock.patch.object(cli.aa, "get_variants", side_effect=measured)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The cache is the measured in-scope population: it is written from an
+        # AA read, not from the shortlist this tick can route, so it may hold a
+        # model the routing filters would drop.
+        (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
+            "pool-primary": {"variants": {"max": {
+                "index": 80, "in": 1, "out": 3,
+                "tasks": {"frontierCode20": 80.0},
+            }}},
+            "pool-budget": {"variants": {"max": {
+                "index": 40, "in": 0.1, "out": 0.2,
+                "tasks": {"frontierCode20": 40.0},
+            }}},
+            "pool-blocked": {"variants": {"max": {
+                "index": 70, "in": 1, "out": 3,
+                "tasks": {"frontierCode20": 70.0},
+            }}},
+        }))
         code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
         code_link = output["score_link"]["auto"]
-        self.assertEqual(code_link["population"]["code"], 2)
+        self.assertEqual(code_link["population"]["code"], 3)
         self.assertEqual(code_link["base_form"], "captured")
         self.assertIn("code", code_link["comparable"])
+
+    def test_a_shortlist_only_population_defers_the_base_form(self):
+        # With no measured cache the only population on offer is the models this
+        # tick could route, so the fixed form waits instead of freezing that
+        # shortlist as the scale.
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            output["score_link"]["auto"]["base_form"].startswith("deferred")
+        )
 
     def refresh(self, *flags):
         out = io.StringIO()

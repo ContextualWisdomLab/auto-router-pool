@@ -1093,7 +1093,10 @@ def run(args) -> int:
     })
     clock.mark("aa")
     effort_calibration = calibrate_effort(litellm, models=upstream)
-    set_reasoning_multipliers(effort_calibration["multipliers"])
+    set_reasoning_multipliers(
+        effort_calibration["multipliers"],
+        effort_calibration.get("effort_baseline"),
+    )
     # Kept aside for the write below, not repeated in the report twice. The
     # per-deployment reading is the one a deployment row may be given: a group
     # total is the sum over its members.
@@ -1241,9 +1244,13 @@ def run(args) -> int:
     # The base form is captured once, from the whole in-scope population, and
     # never rewritten: a later tick equates *to* it. Every construct in the
     # taxonomy is in one form so a router's subset reads the same scale points.
+    # Only a population measured independently of routing eligibility may
+    # become the base form: the shortlist leaves today's blocked and unroutable
+    # models out for good, and an in-scope population is what the score cache
+    # holds from a previous AA read.
     base_form, base_status = load_base_form(
         settings.home / "auto-pool-score-base-form.json", population,
-        dict(TASK_DIMENSIONS),
+        dict(TASK_DIMENSIONS), complete=bool(cache),
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
     score_link: dict = {}
@@ -1253,10 +1260,12 @@ def run(args) -> int:
         # A construct whose anchors reverse an order the base form resolves is
         # not comparable this tick; it is withheld from the equating instead of
         # being certified as a floor.
+        # ``link`` itself withholds a construct with no anchor or with an
+        # inversion the base form resolves; this list is only the coverage the
+        # report can talk about.
         usable = {
             name: field for name, field in dimensions.items()
             if coverage.get(name, {}).get("base", 0) > 0
-            and coverage.get(name, {}).get("inversions", 0) == 0
         }
         scaled = link(candidates, usable, base_form, population) if usable else {}
         score_link[router_name] = {
@@ -1585,12 +1594,13 @@ def run(args) -> int:
                 output["routing"] = routing_check(
                     litellm, routes=recent_routes(litellm)
                 )
-            elif retry_pending:
-                # The retry sees no config change to apply, so the check has to
-                # run here or the marker would be cleared unverified.
-                output["routing"] = routing_check(
-                    litellm, routes=recent_routes(litellm)
-                )
+        if args.apply and retry_pending and not changes:
+            # The retry sees no config change to apply, so the check has to run
+            # outside the ``changes`` branch too, or the marker would be cleared
+            # unverified by a recovery tick that wrote nothing.
+            output["routing"] = routing_check(
+                litellm, routes=recent_routes(litellm)
+            )
         if args.apply and (changes or limits_pending):
             # A deployment the registry leaves unrated cannot be load-balanced: the
             # router has no ceiling to divide traffic by. The spend log already
