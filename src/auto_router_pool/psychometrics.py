@@ -387,20 +387,17 @@ def link(ladders: dict, dimensions: dict, base: dict, population=None) -> dict:
     if not observed:
         return {}
     population = population if population is not None else ladders
-    current: dict[str, list[float]] = {}
-    for variants in (population or {}).values():
-        for entry in (variants or {}).values():
-            for name, field in dimensions.items():
-                score = ((entry or {}).get("tasks") or {}).get(field)
-                if _measured(score):
-                    current.setdefault(name, []).append(float(score))
+    # Use the same model-level observation as the fixed form: the strongest
+    # measured effort per model and construct. Raw effort rows still determine
+    # their own linked scores below, but must not reweight the population CDF.
+    current = capture(population, dimensions)["observed"]
     maps = {}
     for name, field in dimensions.items():
         if name not in observed:
             continue
         base_scores = list(observed[name].values())
         pairs, _ = anchor_pairs(population, base, name, field)
-        transform = equate(base_scores, current.get(name), pairs)
+        transform = equate(base_scores, list(current.get(name, {}).values()), pairs)
         if transform is None:
             # No common item relates the two forms, so there is no equated
             # score to give: a midrank against the base distribution would be a
