@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from auto_router_pool import endpoints
 
@@ -32,6 +33,47 @@ class VerdictTest(unittest.TestCase):
         # a response without the field at all is a provider error.
         self.assertTrue(endpoints.verdict("stt", 200, {"text": ""})[0])
         self.assertFalse(endpoints.verdict("stt", 200, {"transcript": "x"})[0])
+
+    def test_a_wav_body_is_the_speech_answer(self):
+        ok, reason = endpoints.verdict("tts", 200, endpoints.silence())
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+    def test_a_json_object_is_not_speech(self):
+        # A 200 with a JSON body is a provider envelope, not audio.
+        ok, reason = endpoints.verdict("tts", 200, {})
+        self.assertFalse(ok)
+        self.assertEqual(reason, "no_audio_body")
+
+    def test_a_rate_limit_is_not_speech(self):
+        ok, reason = endpoints.verdict(
+            "tts", 429, {"error": {"message": "rate limit exceeded"}},
+        )
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("http_429"))
+
+    def test_the_http_caller_returns_audio_bytes_unchanged(self):
+        wav = endpoints.silence()
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return wav
+
+        with mock.patch.object(endpoints.urllib.request, "urlopen",
+                               return_value=Response()):
+            status, payload = endpoints.default_http("http://gateway.test", "k")(
+                "POST", "/v1/audio/speech", {"model": "m", "input": "hi"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, wav)
 
     def test_a_transport_failure_is_a_result(self):
         def broken(method, path, body):
