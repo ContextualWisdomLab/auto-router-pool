@@ -113,6 +113,7 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS, dimension_map,
+    missing_required_scores,
     policies, redundant, routers,
 )
 
@@ -876,16 +877,8 @@ def run(args) -> int:
     # tick even when the catalogue is unchanged.
     tier_fallbacks: dict | None = None
     router_cooldowns: dict | None = None
-    if args.apply:
-        # apply=True: the prune of a cross-family edge is the fix, and an applied
-        # tick that reports it without writing leaves the bad edge in place.
-        tier_fallbacks = ensure_tier_fallbacks(
-            litellm, rows, catalog=catalog, apply=True
-        )
-        router_cooldowns = exempt_router_cooldowns(
-            litellm, rows, settings.home, apply=True
-        )
-    clock.mark("tier_fallbacks")
+    # Do not mutate the fallback graph before the required task scores can
+    # certify a new assignment. The write follows that check below.
 
     # LiteLLM's registrations are the routing truth: a model the proxy lists but
     # LiteLLM does not register can never serve a request. The proxy stays an
@@ -1365,6 +1358,16 @@ def run(args) -> int:
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
+    # A security COMPLEX assignment requires both measured constructs. An
+    # aggregate or partial vector cannot certify its agentic floor; keep the
+    # existing router configuration instead of publishing a narrowed tier.
+    missing = missing_required_scores(task_floors)
+    if missing:
+        print(json.dumps({
+            "error": "required_task_scores_missing",
+            "router": "auto-strix", "tier": "COMPLEX", "missing": missing,
+        }, ensure_ascii=False))
+        return 1
     # The aggregate path is the default when task coverage is incomplete. Its
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
@@ -1485,8 +1488,16 @@ def run(args) -> int:
         }
     changes = plan(
         rows, router_map, default, classifier,
-        extras=policies(router_map),
+        extras=policies(router_map), catalog=catalog,
     )
+    if args.apply:
+        tier_fallbacks = ensure_tier_fallbacks(
+            litellm, rows, catalog=catalog, apply=True
+        )
+        router_cooldowns = exempt_router_cooldowns(
+            litellm, rows, settings.home, apply=True
+        )
+    clock.mark("tier_fallbacks")
     clock.mark("plan")
     summary = {
         "catalogue": source,

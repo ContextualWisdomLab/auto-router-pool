@@ -673,6 +673,9 @@ class RefreshTest(unittest.TestCase):
                                           return_value=cli.Settings(home=self.home, key="test")))
         contexts.enter_context(mock.patch.object(cli, "Client", return_value=self))
         contexts.enter_context(mock.patch.object(cli.aa, "get_variants", side_effect=self.variants))
+        # Most refresh fixtures model aggregate scores only; the security task
+        # floor is exercised separately below with an explicitly missing score.
+        contexts.enter_context(mock.patch.object(cli, "missing_required_scores", return_value=[]))
 
     def variants(self, name, *args, **kwargs):
         entry = {"index": 60, "in": 1, "out": 3} if name == "pool-primary" else {
@@ -855,6 +858,21 @@ class RefreshTest(unittest.TestCase):
         with redirect_stdout(out):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
+
+    def test_missing_required_agentic_score_preserves_active_router_and_state(self):
+        cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
+        previous_state = self.state_path.read_bytes()
+        previous_config = json.dumps(self.router["litellm_params"], sort_keys=True)
+        previous_fallbacks = list(self.fallbacks)
+        with mock.patch.object(cli, "missing_required_scores", return_value=["agentic"]):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["error"], "required_task_scores_missing")
+        self.assertEqual(report["missing"], ["agentic"])
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(json.dumps(self.router["litellm_params"], sort_keys=True), previous_config)
+        self.assertEqual(self.fallbacks, previous_fallbacks)
+        self.assertEqual(self.state_path.read_bytes(), previous_state)
 
     def test_role_solver_failure_preserves_active_router_and_state(self):
         cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})

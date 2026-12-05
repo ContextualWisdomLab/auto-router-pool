@@ -76,6 +76,51 @@ class ContextCapTest(unittest.TestCase):
         self.assertEqual(apply.context_drift(rows), ["auto"])
 
 
+class OutputCompatibilityTest(unittest.TestCase):
+    def test_initial_retry_and_default_never_contain_a_video_group(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("video", 200000)]
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        for tier_map, default in (
+            ({"SIMPLE": [("video", "low"), ("text", "low")]}, "text"),
+            ({"SIMPLE": [("text", "low"), ("video", "low")]}, "text"),
+            ({"SIMPLE": [("text", "low")]}, "video"),
+        ):
+            with self.subTest(tier_map=tier_map, default=default):
+                with self.assertRaisesRegex(ValueError, "incompatible"):
+                    apply.plan(rows, {"auto": tier_map}, default)
+
+    def test_catalog_video_mode_rejects_a_chat_label(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("mixed", 200000)]
+        rows[-1]["litellm_params"]["model"] = "provider/video-upstream"
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            apply.plan(
+                rows, {"auto": {"SIMPLE": [("text", "low"), ("mixed", "low")]}},
+                "text", catalog={"video-upstream": {"mode": "video_generation"}},
+            )
+
+    def test_mixed_video_and_chat_group_is_not_an_eligible_retry(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("mixed", 200000),
+                model("mixed", 200000)]
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            apply.plan(rows, {"auto": {"SIMPLE": [("text", "low"),
+                                                  ("mixed", "low")]}}, "text")
+
+    def test_rejected_plan_does_not_patch_existing_config(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("video", 200000)]
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        previous = rows[0]["litellm_params"]["complexity_router_config"].copy()
+        client = FakeClient(rows)
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            apply.plan(rows, {"auto": {"SIMPLE": [("video", "low")]}}, "text")
+        self.assertEqual(rows[0]["litellm_params"]["complexity_router_config"], previous)
+        self.assertEqual(client.patches, [])
+
+
 class PlanTest(unittest.TestCase):
     def test_cap_only_change_leaves_params_alone(self):
         rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
@@ -446,6 +491,33 @@ class RoutingCheckTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["routers"][0]["reason"], "default_model")
 
+    def test_video_result_is_not_proof_of_text_tier_default_or_fallback(self):
+        video = {"model_name": "video", "model_info": {
+            "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}
+        for tiers_map, default, settings in (
+            ({"SIMPLE": ["video"]}, None, None),
+            ({"SIMPLE": ["budget"]}, "video", None),
+            ({"SIMPLE": ["budget"]}, None, {"fallbacks": [{"budget": ["video"]}]}),
+        ):
+            with self.subTest(tiers_map=tiers_map, default=default):
+                client = RoutingClient(
+                    [live_router(tiers_map, default), video],
+                    [{"model": "video", "choices": [{}]}], settings=settings,
+                )
+                result = apply.routing_check(client)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
+
+    def test_video_spend_success_is_not_proof_of_text_dispatch(self):
+        rows = [live_router({"SIMPLE": ["video"]}),
+                {"model_name": "video", "model_info": {
+                    "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "video-id", "status": "success",
+        }])
+        self.assertFalse(result["ok"])
+
     def test_a_failed_request_reports_the_status(self):
         client = RoutingClient(
             [live_router(self.TIERS)], [{"error_status": 503}]
@@ -654,6 +726,18 @@ class TierFallbackTest(unittest.TestCase):
         client = TierFallbackClient([{"mid": ["solo"]}])
         result = apply.ensure_tier_fallbacks(client, rows, apply=True)
         self.assertEqual(result["pruned"], [])
+
+    def test_video_fallback_from_a_text_group_is_pruned_and_read_back(self):
+        rows = self.rows(["text", "spare"])
+        rows.extend((model("text", 200000), model("spare", 200000),
+                     model("video", 200000)))
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        client = TierFallbackClient([{"text": ["video"]}])
+        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
+        self.assertTrue(result["written"])
+        self.assertIn({"source": "text", "target": "video"}, result["pruned"])
+        self.assertEqual(result["lingering"], [])
+        self.assertNotIn("video", client.settings["current_values"]["fallbacks"][0]["text"])
 
     def test_a_failed_readback_is_not_reported_as_written(self):
         class ReadbackFailing(TierFallbackClient):
