@@ -264,6 +264,34 @@ class LinkTest(unittest.TestCase):
             alone["a"]["max"]["dims"]["code"], full["a"]["max"]["dims"]["code"]
         )
 
+    def test_extra_effort_observations_do_not_reweight_the_current_form(self):
+        import copy
+
+        dims = {"code": "code"}
+        def row(score):
+            return {"tasks": {"code": score}}
+
+        base = psychometrics.capture(
+            {"low": {"max": row(10)}, "old-mid": {"max": row(20)},
+             "high": {"max": row(30)}}, dims,
+        )
+        current = {
+            "low": {"max": row(10)}, "new-mid": {"max": row(20)},
+            "high": {"max": row(30)},
+        }
+        candidate = {"new-mid": current["new-mid"]}
+        before = psychometrics.link(candidate, dims, base, current)
+        self.assertAlmostEqual(before["new-mid"]["max"]["dims"]["code"], 50.0)
+
+        current["low"].update({"same": row(10), "lower": row(5)})
+        original_population, original_base = copy.deepcopy((current, base))
+        after = psychometrics.link(candidate, dims, base, current)
+        self.assertEqual(after, before)
+        full = psychometrics.link(current, dims, base, current)
+        self.assertEqual(full["low"]["lower"]["tasks"]["code"], 5)
+        self.assertEqual(current, original_population)
+        self.assertEqual(base, original_base)
+
     def test_the_base_form_is_digested(self):
         form = self.base()
         self.assertEqual(psychometrics.digest(form), psychometrics.digest(dict(form)))
