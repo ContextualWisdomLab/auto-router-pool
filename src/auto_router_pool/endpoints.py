@@ -91,10 +91,13 @@ def _is_wav(body: bytes) -> bool:
     """A RIFF container with the WAVE form type and at least one sample frame."""
     if body[:4] != b"RIFF" or body[8:12] != b"WAVE":
         return False
+    # Any container the wave module cannot parse is not a WAV, whatever it raises.
     try:
         with wave.open(io.BytesIO(body)) as handle:
-            return handle.getnframes() > 0
-    except (wave.Error, EOFError):
+            # A declared frame count is not a sample; one real frame must read back.
+            frame = handle.readframes(1)
+            return len(frame) == handle.getnchannels() * handle.getsampwidth()
+    except Exception:  # noqa: BLE001
         return False
 
 

@@ -1,7 +1,21 @@
+import io
 import unittest
+import wave
 from unittest import mock
 
 from auto_router_pool import endpoints
+
+FMT_CHUNK = (
+    b"fmt " + (16).to_bytes(4, "little")
+    + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
+    + (16000).to_bytes(4, "little") + (32000).to_bytes(4, "little")
+    + (2).to_bytes(2, "little") + (16).to_bytes(2, "little")
+)
+
+
+def riff(*chunks: bytes) -> bytes:
+    body = b"WAVE" + b"".join(chunks)
+    return b"RIFF" + len(body).to_bytes(4, "little") + body
 
 
 class VerdictTest(unittest.TestCase):
@@ -38,6 +52,36 @@ class VerdictTest(unittest.TestCase):
         ok, reason = endpoints.verdict("tts", 200, endpoints.silence())
         self.assertTrue(ok)
         self.assertEqual(reason, "ok")
+
+    def test_a_wav_with_real_samples_is_speech(self):
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(16000)
+            handle.writeframes((1000).to_bytes(2, "little", signed=True) * 16000)
+        ok, reason = endpoints.verdict("tts", 200, buffer.getvalue())
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+    def test_a_header_without_sample_frames_is_not_speech(self):
+        # 44 bytes: the data chunk declares 3200 bytes of samples and carries none.
+        header_only = riff(FMT_CHUNK, b"data" + (3200).to_bytes(4, "little"))
+        self.assertEqual(len(header_only), 44)
+        self.assertFalse(endpoints._is_wav(header_only))
+        self.assertEqual(endpoints.verdict("tts", 200, header_only),
+                         (False, "not_wav"))
+
+    def test_an_unparseable_container_is_not_speech(self):
+        # The JUNK chunk claims 2 GiB, which wave.open rejects with RuntimeError.
+        huge_junk = riff(
+            FMT_CHUNK,
+            b"JUNK" + (0x7FFFFFF0).to_bytes(4, "little"),
+            b"data" + (0).to_bytes(4, "little"),
+        )
+        self.assertFalse(endpoints._is_wav(huge_junk))
+        self.assertEqual(endpoints.verdict("tts", 200, huge_junk),
+                         (False, "not_wav"))
 
     def test_a_json_object_is_not_speech(self):
         # A 200 with a JSON body is a provider envelope, not audio.
