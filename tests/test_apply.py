@@ -2,23 +2,31 @@ import unittest
 
 from auto_router_pool import apply, tiers
 
-TIERS = {"SIMPLE": ["small", "large"]}
+TIERS = {tiers.T_SIMPLE: ["small", "large"]}
 
 
-def model(name, cap, tiers=None):
+def model(name, cap, tiers=None, mode=None, blocked=False, **info):
+    row_info = {"id": name + "-id", "max_input_tokens": cap, **info}
+    if mode:
+        row_info["mode"] = mode
+    if blocked:
+        row_info["blocked"] = True
     return {
         "model_name": name,
-        "model_info": {"id": name + "-id", "max_input_tokens": cap},
+        "model_info": row_info,
         "litellm_params": {
             "complexity_router_config": {"tiers": tiers or {}, "tier_model_configs": {}}
         },
     }
 
 
-def router(name, cap, tier_map):
+def router(name, cap, tier_map, default=None):
     tiers, configs = apply.build(tier_map)
     row = model(name, cap, tiers)
-    row["litellm_params"]["complexity_router_config"]["tier_model_configs"] = configs
+    config = row["litellm_params"]["complexity_router_config"]
+    config["tier_model_configs"] = configs
+    if default:
+        config["default_model"] = default
     return row
 
 
@@ -49,14 +57,14 @@ class MediaOnlyPlanTest(unittest.TestCase):
 
     def rows(self):
         return [
-            router("auto", 400000, {"SIMPLE": [("small", "low")]}),
+            router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}),
             model("small", 400000),
         ]
 
     def test_publishable_requires_a_text_tier_only_for_auto(self):
         self.assertFalse(tiers.publishable("auto", {tiers.T_IMAGE: []}))
         self.assertTrue(
-            tiers.publishable("auto", {tiers.T_CHAT: [], tiers.T_IMAGE: []})
+            tiers.publishable("auto", {tiers.T_CHAT: [("small", "low")], tiers.T_IMAGE: []})
         )
         self.assertTrue(tiers.publishable("auto-classify", {}))
 
@@ -103,9 +111,9 @@ class ContextCapTest(unittest.TestCase):
 
     def test_drift_lists_routers_above_their_tiers(self):
         rows = [
-            router("auto", 500000, {"SIMPLE": [("small", "low")]}),
+            router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
             model("small", 131072),
-            router("auto-advisor", 400000, {"SIMPLE": [("large", "high")]}),
+            router("auto-advisor", 400000, {tiers.T_SIMPLE: [("large", "high")]}),
             model("large", 400000),
         ]
         self.assertEqual(apply.context_drift(rows, ("auto", "auto-advisor")), ["auto"])
@@ -114,42 +122,42 @@ class ContextCapTest(unittest.TestCase):
 
 class PlanTest(unittest.TestCase):
     def test_cap_only_change_leaves_params_alone(self):
-        rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
-        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
         self.assertEqual(len(changes), 1)
         self.assertEqual(changes[0]["model_info"], {"max_input_tokens": 131072})
         self.assertNotIn("litellm_params", changes[0])
         self.assertEqual(changes[0]["previous_max_input_tokens"], 500000)
 
     def test_matching_cap_is_unchanged(self):
-        rows = [router("auto", 131072, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
-        self.assertEqual(apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small"), [])
+        rows = [router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        self.assertEqual(apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small"), [])
 
     def test_context_compaction_model_is_unpinned(self):
-        row = router("auto", 131072, {"SIMPLE": [("small", "low")]})
+        row = router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["context_compaction"] = {
             "model": "retired-model",
             "max_tokens": 4096,
             "trigger_ratio": 0.8,
         }
         rows = [row, model("small", 131072)]
-        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
         self.assertEqual(len(changes), 1)
         compaction = changes[0]["config"]["context_compaction"]
         self.assertNotIn("model", compaction)
         self.assertEqual(compaction["max_tokens"], 4096)
 
     def test_disabled_context_compaction_stays_disabled(self):
-        row = router("auto", 131072, {"SIMPLE": [("small", "low")]})
+        row = router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["context_compaction"] = False
         rows = [row, model("small", 131072)]
-        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
         self.assertEqual(len(changes), 0)
 
 
 class ClassifierTest(unittest.TestCase):
-    def row_with_classifier(self, model_name, timeout, tiers=None):
-        row = router("auto", 400000, tiers or {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]})
+    def row_with_classifier(self, model_name, timeout, tier_map=None):
+        row = router("auto", 400000, tier_map or {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]})
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": model_name,
             "timeout_ms": timeout,
@@ -158,7 +166,7 @@ class ClassifierTest(unittest.TestCase):
 
     def test_plan_pins_classifier_to_budget(self):
         rows = [self.row_with_classifier("luna", 10000), model("small", 400000), model("budget", 400000)]
-        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]}}, "small", "budget")
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}}, "small", "budget")
         self.assertEqual(len(changes), 1)
         classifier = changes[0]["config"]["classifier_llm_config"]
         self.assertEqual(classifier["model"], "budget")
@@ -168,7 +176,7 @@ class ClassifierTest(unittest.TestCase):
         rows = [self.row_with_classifier("budget", apply.CLASSIFIER_TIMEOUT_MS),
                 model("small", 400000), model("budget", 400000)]
         self.assertEqual(
-            apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]}}, "small", "budget"),
+            apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}}, "small", "budget"),
             [],
         )
 
@@ -187,7 +195,7 @@ class ClassifierTest(unittest.TestCase):
     def test_classifier_change_is_verified(self):
         rows = [self.row_with_classifier("luna", 10000), model("small", 400000), model("budget", 400000)]
         client = FakeClient(rows)
-        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]}}, "small", "budget")
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}}, "small", "budget")
         apply.apply(client, changes)
         classifier = rows[0]["litellm_params"]["complexity_router_config"]["classifier_llm_config"]
         self.assertEqual(classifier["model"], "budget")
@@ -195,17 +203,17 @@ class ClassifierTest(unittest.TestCase):
 
 class ApplyTest(unittest.TestCase):
     def test_apply_patches_cap_and_verifies(self):
-        rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FakeClient(rows)
-        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
         apply.apply(client, changes)
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 131072)
         self.assertEqual(client.patches, [{"model_info": {"max_input_tokens": 131072}}])
 
     def test_verification_failure_rolls_back(self):
-        rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)
-        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
         with self.assertRaises(RuntimeError):
             apply.apply(client, changes)
         self.assertEqual(
@@ -267,38 +275,38 @@ class AutoFallbackTest(unittest.TestCase):
 
 class ContractTest(unittest.TestCase):
     def test_contract_is_written_with_the_tiers(self):
-        rows = [router("auto", 400000, {"SIMPLE": [("small", "low")]}), model("small", 400000)]
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
         contract = {
-            "tier_definitions": [{"name": "SIMPLE", "description": "d"}],
-            "fallback_tier": "SIMPLE",
+            "tier_definitions": [{"name": tiers.T_SIMPLE, "description": "d"}],
+            "fallback_tier": tiers.T_SIMPLE,
         }
         changes = apply.plan(
-            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
             extras={"auto": contract},
         )
         self.assertTrue(changes)
-        self.assertEqual(changes[0]["config"]["fallback_tier"], "SIMPLE")
+        self.assertEqual(changes[0]["config"]["fallback_tier"], tiers.T_SIMPLE)
 
     def test_custom_tiers_drop_the_builtin_affinity_contract(self):
-        rows = [router("auto", 400000, {"SIMPLE": [("small", "low")]}), model("small", 400000)]
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
         rows[0]["litellm_params"]["complexity_router_config"].update(
             {"session_affinity": True, "classifier_fallback": "default_model"}
         )
         changes = apply.plan(
-            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
-            extras={"auto": {"tier_definitions": [{"name": "SIMPLE", "description": "d"}]}},
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+            extras={"auto": {"tier_definitions": [{"name": tiers.T_SIMPLE, "description": "d"}]}},
         )
         config = changes[0]["config"]
         self.assertFalse(config["session_affinity"])
         self.assertNotIn("classifier_fallback", config)
 
     def test_matching_contract_needs_no_write(self):
-        rows = [router("auto", 400000, {"SIMPLE": [("small", "low")]}), model("small", 400000)]
-        contract = {"tier_definitions": [{"name": "SIMPLE", "description": "d"}]}
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
+        contract = {"tier_definitions": [{"name": tiers.T_SIMPLE, "description": "d"}]}
         rows[0]["litellm_params"]["complexity_router_config"].update(contract)
         self.assertEqual(
             apply.plan(
-                rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
+                rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
                 extras={"auto": contract},
             ),
             [],
@@ -320,7 +328,7 @@ if __name__ == "__main__":
 
 class DecisionClassifierPlanTest(unittest.TestCase):
     def row(self):
-        row = router("auto", 400000, {"SIMPLE": [("small", "low")]})
+        row = router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": "small", "timeout_ms": apply.CLASSIFIER_TIMEOUT_MS,
         }
@@ -333,7 +341,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
     def test_plan_writes_the_decision_classifier(self):
         rows = [self.row(), model("small", 400000), self.decision()]
         changes = apply.plan(
-            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
             {"type": apply.DECISION_CLASSIFIER, "model": "clef"},
         )
         config = changes[0]["config"]
@@ -355,7 +363,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         })
         rows = [row, model("small", 400000)]
         changes = apply.plan(
-            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small", "small"
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small", "small"
         )
         config = changes[0]["config"]
         self.assertEqual(config["classifier_type"], "llm")
@@ -380,7 +388,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         rows = [self.row(), model("small", 400000), self.decision()]
         client = FakeClient(rows)
         changes = apply.plan(
-            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
             {"type": apply.DECISION_CLASSIFIER, "model": "clef"},
         )
         apply.apply(client, changes)

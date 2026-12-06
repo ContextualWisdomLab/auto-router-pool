@@ -506,11 +506,14 @@ def redundant(
     the rows do not describe counts as one deployment (the member itself),
     because an unknown count is not evidence of redundancy.
     """
-    measured_text = text_tiers(tier_plan)
+    measured_text = {
+        tier: entries for tier, entries in tier_plan.items()
+        if not is_media("auto", tier)
+    }
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
-        if tier in MEDIA_TIERS:
+        if is_media("auto", tier):
             # A modality tier cannot hand an image or a video request to the
             # text fallback tier, so withholding it would turn a degraded route
             # into a rejected request. Media tiers are kept as measured.
@@ -527,7 +530,10 @@ def redundant(
             "units": total,
             "reason": "one deployment and no fallback",
         })
-    kept_text = text_tiers(kept)
+    kept_text = {
+        tier: entries for tier, entries in kept.items()
+        if not is_media("auto", tier)
+    }
     required_text = min(max(1, int(min_tiers)), len(measured_text))
     if len(kept_text) >= required_text:
         if gaps is not None:
@@ -946,36 +952,73 @@ def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro
     })
 
 
-def text_tiers(tier_map: dict) -> dict:
-    """The tiers that answer a text request, in their published order."""
+def serves_text(router: str, tier: str) -> bool:
+    """Whether the tier's contract *explicitly* promises a text answer.
+
+    The contract table (docs/capability-contracts.md), not a list of tier names,
+    says what a tier outputs. A tier with no contract entry promises nothing, so
+    it is not a text tier: eligibility is a stated coefficient, never a default.
+    """
+    contract = tier_contract(router, tier)
+    return contract is not None and contract.get("output") == contracts.TEXT
+
+
+def is_media(router: str, tier: str) -> bool:
+    """Whether the tier's contract promises a non-text output (image, video)."""
+    contract = tier_contract(router, tier)
+    return contract is not None and contract.get("output") != contracts.TEXT
+
+
+def text_tiers(tier_map: dict, router: str = "auto") -> dict:
+    """Text-contract tiers that have members, in their published order.
+
+    An empty tier is withheld, not published, so it cannot hold a slot.
+    """
     return {
         tier: entries for tier, entries in tier_map.items()
-        if tier not in MEDIA_TIERS
+        if entries and serves_text(router, tier)
     }
 
 
 def publishable(router: str, tier_map: dict) -> bool:
-    """Whether a router map can be written without losing its text path.
+    """Feasibility of the router's text slot (ADR 0002: infeasible -> no new assignment).
 
     ``auto`` carries the image and video tiers, but it is still a chat router:
-    a map containing only media tiers makes every text request fail over to a
-    generator, and the declared fallback tier is then an image or video model.
-    Media tiers are additive, so such a plan is withheld and the last validated
-    text tiers stay live instead of being replaced by an unroutable map.
+    the catch-all slot ``y[t]`` has to be a text-contract tier with members.
+    With none, the program has no solution for that slot, and the router keeps
+    its last validated text tiers rather than publishing an unroutable map.
     """
-    return router != "auto" or bool(text_tiers(tier_map))
+    return router != "auto" or bool(text_tiers(tier_map, router))
 
 
-def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fallback: str) -> dict:
+def fallback_slot(router: str, tier_map: dict, declared: str | None) -> str | None:
+    """The catch-all slot ``y[t]``: ``sum_t y[t] = 1`` over text-contract tiers only.
+
+    A request the classifier cannot place can be any chat request, so a tier
+    that is not an explicit text contract, or has no member, is fixed at
+    ``y[t] = 0`` -- the same compile-to-zero rule the output contract uses for a
+    member (docs/capability-contracts.md, "How the coefficient is applied").
+    Among the eligible tiers the declared one is kept; otherwise the first
+    published, which is an equivalent feasible choice, not a ranking. No
+    eligible tier means the slot is infeasible and ``None`` is returned: never a
+    media or uncontracted tier.
+    """
+    eligible = text_tiers(tier_map, router)
+    if declared in eligible:
+        return declared
+    return next(iter(eligible), None)
+
+
+def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
+             fallback: str, router: str = "auto") -> dict:
     """Classifier contract that must travel with the tier map.
 
     LiteLLM rejects a tier map that does not cover every defined tier, so the
     definitions, examples, prompt and fallback are derived from the *published*
-    tiers and written in the same patch. The fallback is the catch-all, so a
-    classifier that errors still lands on a tier that can answer.
+    tiers and written in the same patch. The fallback is the catch-all slot
+    (:func:`fallback_slot`): a text-contract tier, or none.
     """
     published = [tier for tier in tier_map if tier in definitions]
-    text_published = [tier for tier in published if tier not in MEDIA_TIERS]
     return {
         "tier_definitions": [
             {"name": tier, "description": definitions[tier]} for tier in published
@@ -984,11 +1027,8 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
             examples[tier] for tier in published if tier in examples
         ),
         "classification_prompt": prompt,
-        "fallback_tier": (
-            fallback if fallback in published else (
-                text_published[0] if text_published
-                else (published[0] if published else None)
-            )
+        "fallback_tier": fallback_slot(
+            router, {tier: tier_map[tier] for tier in published}, fallback
         ),
     }
 

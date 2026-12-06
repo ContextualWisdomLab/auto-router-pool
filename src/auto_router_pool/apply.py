@@ -7,7 +7,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .pool import decision_classifier
+from .pool import decision_classifier, row_kind
+from . import contracts
 from .tiers import build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
@@ -157,8 +158,40 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
     return drift
 
 
+# Hard rows of the contract program for a retained incumbent: no live deployment
+# (availability = 0) or an output family other than text. An unverified
+# measurement (``output_unverified``, ``tools_*``) is a missing coefficient, not
+# a violation, and keeps its existing handling.
+_HARD_ROWS = ("no_deployment_evidence", "output_mismatch")
+_TEXT_KINDS = ("chat", "responses")
+
+
+def incumbent_violations(rows: list[dict], inventory: dict, name: str | None) -> list[str]:
+    """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
+    only if it still satisfies every constraint).
+
+    A specialised registration (audio, image, video, embedding, ...) has no chat
+    operation, so it is an output mismatch even though its contract evidence is
+    merely unverified; ``pool.row_kind`` reads the same registration and
+    modality claims the planner uses, so a media model labelled ``chat`` is
+    caught the same way.
+    """
+    if not name:
+        return ["no_default"]
+    reasons = list(contracts.verdict(contracts.text(), inventory.get(name)) or [])
+    for row in rows:
+        if row.get("model_name") != name or (row.get("model_info") or {}).get("blocked"):
+            continue
+        kind = row_kind(row)
+        if kind not in _TEXT_KINDS:
+            reasons.append(
+                "output_mismatch:%s:%s" % ((row.get("model_info") or {}).get("id") or name, kind)
+            )
+    return [r for r in dict.fromkeys(reasons) if str(r).startswith(_HARD_ROWS)]
+
+
 def plan(rows: list[dict], routers: dict, default: str, classifier=None,
-         extras: dict | None = None):
+         extras: dict | None = None, refused: list | None = None):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -169,6 +202,7 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
     classifier = _classifier_spec(classifier)
     supports = effort_supports(rows)
     by_name = {row["model_name"]: row for row in rows}
+    inventory = contracts.inventory(rows)
     changes = []
     for name, tier_map in routers.items():
         row = by_name.get(name)
@@ -178,7 +212,26 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
         # would replace the chat path with generators, so it is not a plan this
         # writer can publish; the router keeps its last validated text tiers.
         if not publishable(name, tier_map):
+            if refused is not None:
+                refused.append({"router": name, "reason": "no_text_tier"})
             continue
+        if not default:
+            # The default slot has no admissible solution this run, so the live
+            # value is retained -- but only while it still satisfies the hard
+            # rows. A default with every deployment blocked (availability 0) or
+            # of another output family is not an incumbent; no new assignment
+            # is written for the router and the reason is reported.
+            current = (row["litellm_params"]["complexity_router_config"]).get(
+                "default_model"
+            )
+            broken = incumbent_violations(rows, inventory, current)
+            if broken:
+                if refused is not None:
+                    refused.append({
+                        "router": name, "reason": "default_violates_hard_rows",
+                        "default": current, "violations": broken,
+                    })
+                continue
         tiers, configs = build(tier_map, supports)
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
         # LiteLLM picks a capable tier model for context compaction when no
@@ -801,7 +854,7 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     failure modes a routed request cannot report as cleanly as a static map.
     """
     from . import contracts
-    from .tiers import ROUTERS, enforced_contract
+    from .tiers import ROUTERS, enforced_contract, serves_text
 
     watched = set(router_names) or set(ROUTERS)
     inventory = contracts.inventory(rows)
@@ -840,6 +893,17 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
         if default and default not in live:
             issues.append(f"{name}: default model {default} is blocked")
         violations = []
+        # The catch-all slot serves any request the classifier cannot place, so
+        # its contract output must be text (capability-contracts.md).
+        fallback = config.get("fallback_tier")
+        if fallback and not serves_text(name, fallback):
+            violations.append({
+                "tier": "fallback_tier",
+                "model": fallback,
+                "contract": contracts.CONTRACT_VERSION,
+                "reasons": ["output_mismatch:fallback_tier:not_text"],
+            })
+            issues.append(f"{name}: fallback tier {fallback} is not a text tier")
         # The default path answers without a tier, so a tool-bearing request that
         # lands there needs the same proof a tool tier does. Checking only the
         # tier members let a retained default keep serving tool calls after the
