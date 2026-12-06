@@ -112,8 +112,8 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS, dimension_map,
-    policies, redundant, routers,
+    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
+    dimension_map, policies, redundant, routers,
 )
 
 
@@ -1421,7 +1421,10 @@ def run(args) -> int:
             continue
         units[name] = units.get(name, 0) + 1
     router_map = {
-        router: redundant(tier_map, units, tier_gaps)
+        router: redundant(
+            tier_map, units, tier_gaps,
+            min_tiers=MIN_TIERS if router == "auto" else 1,
+        )
         for router, tier_map in router_map.items()
     }
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map

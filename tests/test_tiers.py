@@ -43,10 +43,68 @@ class RedundancyTest(unittest.TestCase):
         # The text fallback tier cannot serve an image request, so withdrawing
         # the modality tier would reject the request instead of degrading it.
         kept = tiers.redundant(
-            {tiers.T_IMAGE: [("dalle", "max")], "top": [("only", "max")]},
-            {"dalle": 1, "only": 1},
+            {
+                tiers.T_IMAGE: [("dalle", "max")],
+                "top": [("only", "max")],
+                "light": [("a", "low"), ("b", "low")],
+            },
+            {"dalle": 1, "only": 1, "a": 1, "b": 1},
         )
-        self.assertEqual(list(kept), [tiers.T_IMAGE])
+        self.assertEqual(list(kept), [tiers.T_IMAGE, "light"])
+
+    def test_media_tiers_alone_do_not_withhold_every_text_tier(self):
+        gaps = []
+        plan = {
+            tiers.T_IMAGE: [("dalle", None)],
+            tiers.T_VIDEO: [("grok", None)],
+            "top": [("only", "max")],
+        }
+        kept = tiers.redundant(plan, {"dalle": 1, "grok": 1, "only": 1}, gaps)
+        self.assertEqual(kept, plan)
+        self.assertEqual(gaps[0]["tier"], "*")
+
+    def test_min_tiers_keeps_measured_tiers_when_withholding_drops_below_floor(self):
+        gaps = []
+        plan = {
+            tiers.T_CHAT: [("a", "high"), ("b", "high")],
+            tiers.T_CODE: [("sol", "medium")],
+            tiers.T_OPS: [("astra", "high")],
+        }
+        kept = tiers.redundant(
+            plan, {"a": 1, "b": 1, "sol": 1, "astra": 1}, gaps,
+            min_tiers=tiers.MIN_TIERS,
+        )
+        self.assertEqual(kept, plan)
+        self.assertEqual(gaps[0]["tier"], "*")
+
+    def test_min_tiers_ignores_media_tiers_when_counting_text_floor(self):
+        gaps = []
+        plan = {
+            tiers.T_CHAT: [("a", "high"), ("b", "high")],
+            tiers.T_CODE: [("sol", "medium")],
+            tiers.T_OPS: [("astra", "high")],
+            tiers.T_VIDEO: [("grok", None)],
+        }
+        kept = tiers.redundant(
+            plan, {"a": 1, "b": 1, "sol": 1, "astra": 1, "grok": 1}, gaps,
+            min_tiers=tiers.MIN_TIERS,
+        )
+        self.assertEqual(kept, plan)
+        self.assertEqual(gaps[0]["tier"], "*")
+
+    def test_min_tiers_withholds_single_unit_tiers_when_enough_text_tiers_remain(self):
+        gaps = []
+        plan = {
+            tiers.T_CHAT: [("a", "high"), ("b", "high")],
+            tiers.T_CODE: [("c", "medium"), ("d", "medium")],
+            tiers.T_OPS: [("astra", "high")],
+        }
+        kept = tiers.redundant(
+            plan, {"a": 1, "b": 1, "c": 1, "d": 1, "astra": 1}, gaps,
+            min_tiers=tiers.MIN_TIERS,
+        )
+        self.assertEqual(list(kept), [tiers.T_CHAT, tiers.T_CODE])
+        self.assertEqual([item["tier"] for item in gaps], [tiers.T_OPS])
 
     def test_withholding_every_tier_falls_back_to_the_measured_map(self):
         # An empty router dispatches nothing at all, which is worse than the
@@ -132,6 +190,14 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(defined, list(self.routers["auto"]))
         self.assertIn(built["auto"]["fallback_tier"], defined)
         self.assertTrue(built["auto"]["classification_examples"])
+
+    def test_contract_fallback_tier_prefers_text_over_media(self):
+        built = tiers.contract(
+            {tiers.T_VIDEO: [("v", None)], tiers.T_CODE: [("c", "medium")]},
+            tiers.AUTO_DEFINITIONS, tiers.AUTO_EXAMPLES,
+            tiers.AUTO_PROMPT, tiers.T_CHAT,
+        )
+        self.assertEqual(built["fallback_tier"], tiers.T_CODE)
 
     def test_focus_routers_do_not_define_their_own_tiers(self):
         # The engine registers one custom-tier router; that is ``auto``, so the
