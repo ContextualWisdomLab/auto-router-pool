@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .pool import decision_classifier
-from .tiers import build
+from .tiers import build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -173,6 +173,11 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
     for name, tier_map in routers.items():
         row = by_name.get(name)
         if not row:
+            continue
+        # The media tiers are additive to ``auto``. A map without a text tier
+        # would replace the chat path with generators, so it is not a plan this
+        # writer can publish; the router keeps its last validated text tiers.
+        if not publishable(name, tier_map):
             continue
         tiers, configs = build(tier_map, supports)
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
