@@ -799,6 +799,22 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     "model": anchor,
                     "reasons": anchor_contract,
                 }
+            advertised = [
+                model for model, _ in picked
+                if contracts.group_tool_evidence(
+                    (evidence or {}).get(model)
+                ) == contracts.ADVERTISED
+            ]
+            if advertised:
+                # These members cleared the tool row on the model card, not on
+                # a deployment round-trip. The distinction stays in the plan.
+                evidence_receipt["tool_evidence"] = {
+                    "advertised": advertised,
+                    "note": (
+                        "model card advertises function calling; "
+                        "deployment round-trip unverified"
+                    ),
+                }
             constraints.append(evidence_receipt)
         if picked:
             out[tier] = picked

@@ -407,6 +407,7 @@ def evidence(receipt: dict) -> dict:
             for operation, details in (item.get("operations") or {}).items()
         }
         state = tools.get((item.get("deployment"), contracts.CHAT))
+        advertised = (item.get("declared") or {}).get("advertised_tools")
         groups.setdefault(group, {"group": group, "deployments": []})[
             "deployments"
         ].append({
@@ -414,7 +415,13 @@ def evidence(receipt: dict) -> dict:
             "blocked": bool(item.get("blocked")),
             "operations": operations,
             "tools": state if state in (SUPPORTED, UNSUPPORTED) else UNKNOWN,
-            "advertised_tools": (item.get("declared") or {}).get("advertised_tools"),
+            "advertised_tools": advertised,
+            "tool_evidence": (
+                SUPPORTED if state == SUPPORTED
+                else UNSUPPORTED if state == UNSUPPORTED
+                else contracts.ADVERTISED if advertised is True
+                else UNKNOWN
+            ),
         })
     return groups
 

@@ -92,12 +92,22 @@ class OutputContractTest(unittest.TestCase):
 
 
 class ToolContractTest(unittest.TestCase):
-    def test_an_advertised_flag_alone_is_unknown(self):
+    def test_an_advertised_flag_is_admitted_as_weaker_evidence(self):
+        # The deployment round-trip was never observed, but the model card
+        # affirmatively advertises function calling. That resolves the row at
+        # the advertised level; it is not reported as a verified round-trip.
         inventory = contracts.inventory([
             row("flag", "chat-1", supports_function_calling=True)
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["flag"])
-        self.assertEqual(reasons, ["tools_unknown:chat-1"])
+        self.assertEqual(reasons, [])
+        self.assertEqual(
+            inventory["flag"]["deployments"][0]["tool_evidence"],
+            contracts.ADVERTISED,
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["flag"]), contracts.ADVERTISED
+        )
 
     def test_a_verified_round_trip_is_supported(self):
         inventory = contracts.inventory([
@@ -262,6 +272,53 @@ class SolverConstraintTest(unittest.TestCase):
         self.assertNotIn(tiers.T_CODE, built)
         self.assertEqual(gaps[0]["anchor"], "video")
         self.assertEqual(gaps[0]["reason"], "the anchor model violates the tier contract")
+
+    def test_a_verified_unsupported_roundtrip_beats_the_model_card(self):
+        inventory = contracts.inventory([
+            row(
+                "card", "chat-1",
+                supports_function_calling=True,
+                tool_calling=verified("unsupported"),
+            ),
+        ])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["card"])
+        self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["card"]),
+            contracts.UNSUPPORTED,
+        )
+
+    def test_an_unadvertised_unknown_tool_capability_is_still_rejected(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["plain"])
+        self.assertTrue(any(item.startswith("tools_unknown") for item in reasons))
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["plain"]), contracts.UNKNOWN
+        )
+
+    def test_a_tier_reports_a_member_admitted_on_its_model_card(self):
+        ladders = {"card": ladder(60.0)}
+        inventory = contracts.inventory([
+            row("card", "chat-1", supports_function_calling=True),
+        ])
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 55.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=[],
+            evidence=inventory,
+            constraints=constraints,
+        )
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["card"]
+        )
+        self.assertEqual(
+            constraints[0]["tool_evidence"]["advertised"], ["card"]
+        )
 
     def test_a_tool_blind_anchor_does_not_withhold_a_tool_tier(self):
         # The role anchor is a chat model whose tool round-trip was never
