@@ -263,6 +263,72 @@ class SolverConstraintTest(unittest.TestCase):
         self.assertEqual(gaps[0]["anchor"], "video")
         self.assertEqual(gaps[0]["reason"], "the anchor model violates the tier contract")
 
+    def test_a_tool_blind_anchor_does_not_withhold_a_tool_tier(self):
+        # The role anchor is a chat model whose tool round-trip was never
+        # verified. Its quality vector is still a valid floor for a tool tier;
+        # only its own membership is barred. Withholding the tier here removed
+        # every compatible, measured candidate from routing.
+        ladders = {"plain": ladder(60.0), "armed": ladder(58.0)}
+        inventory = contracts.inventory([
+            row("plain", "chat-1"),
+            row("armed", "chat-2", tool_calling=verified()),
+        ])
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 55.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=[],
+            evidence=inventory,
+            anchors={"primary": "plain"},
+            constraints=constraints,
+        )
+        # The tool-capable candidate is published, and the tool-blind anchor is
+        # rejected by the same per-candidate admission program.
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["armed"]
+        )
+        receipt = constraints[0]
+        self.assertTrue(receipt["feasible"])
+        self.assertEqual(receipt["anchor_contract"]["model"], "plain")
+        self.assertTrue(
+            receipt["anchor_contract"]["reasons"][0].startswith("tools_")
+        )
+        plain = [
+            member for member in receipt["members"]
+            if member["model"] == "plain"
+        ][0]
+        self.assertFalse(plain["admitted"])
+        self.assertEqual(plain["reason"], "contract")
+
+    def test_an_output_mismatched_anchor_still_withholds_the_tier(self):
+        # A video deployment's index is not a code measurement. The tool case
+        # above is not a licence to anchor every tier on any contract failure.
+        ladders = {"chat": ladder(60.0), "video": ladder(99.0)}
+        inventory = contracts.inventory([
+            row("chat", "chat-1", tool_calling=verified()),
+            row("video", "video-1", mode="video_generation"),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+            anchors={"primary": "video"},
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertEqual(
+            gaps[0]["reason"], "the anchor model violates the tier contract"
+        )
+
     def test_a_media_tier_never_accepts_a_chat_deployment(self):
         built = tiers._enforce_contracts(
             "auto",
