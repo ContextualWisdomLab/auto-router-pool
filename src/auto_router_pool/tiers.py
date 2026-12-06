@@ -417,6 +417,13 @@ TIER_DIMENSIONS = {
 }
 
 
+def missing_required_scores(task_floors: dict) -> list[str]:
+    """Required security constructs without an anchor cannot yield a new plan."""
+    required = set(TIER_DIMENSIONS["auto-strix"]["COMPLEX"])
+    measured = set((task_floors.get("auto-strix") or {}).get("premium") or {})
+    return sorted(required - measured)
+
+
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None) -> dict:
@@ -460,6 +467,15 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             # omission is published so the routing category matches what was
             # actually measured. With nothing measured the tier is withheld.
             missing = [dim for dim in dimensions if dim not in floor]
+            if missing and name == "auto-strix" and tier == "COMPLEX":
+                if gaps is not None:
+                    gaps.append({
+                        "router": name, "tier": tier, "role": role,
+                        "floor": None, "candidates": len(ladders),
+                        "kept": [], "missing": missing,
+                        "reason": "the anchor did not measure: " + ",".join(missing),
+                    })
+                continue
             floor = {dim: floor[dim] for dim in dimensions if dim in floor}
             if missing and gaps is not None and floor:
                 gaps.append({

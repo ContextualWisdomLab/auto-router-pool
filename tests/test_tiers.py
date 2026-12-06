@@ -286,6 +286,37 @@ class RoutersTest(unittest.TestCase):
         )
 
 
+class RequiredScoreTest(unittest.TestCase):
+    def test_strix_complex_needs_agentic_and_code(self):
+        self.assertEqual(
+            tiers.missing_required_scores({"auto-strix": {"premium": {"code": 70}}}),
+            ["agentic"],
+        )
+        self.assertEqual(
+            tiers.missing_required_scores({"auto-strix": {"premium": {"code": 70, "agentic": 65}}}),
+            [],
+        )
+
+    def test_partial_score_does_not_publish_strix_complex(self):
+        ladder_with_code = {name: {"high": {
+            "index": 80, "in": 1, "out": 1, "dims": {"code": 80},
+        }} for name in ("primary", "premium", "budget", "runner-up")}
+        gaps = []
+        built = tiers.routers(
+            "primary", "premium", "budget", "runner-up",
+            ladders=ladder_with_code,
+            floors={"budget": 40, "primary": 60, "premium": 70},
+            task_ladders={"auto-strix": ladder_with_code},
+            task_floors={"auto-strix": {
+                "budget": {"code": 40}, "primary": {"code": 60},
+                "premium": {"code": 70},
+            }},
+            gaps=gaps,
+        )
+        self.assertNotIn("COMPLEX", built["auto-strix"])
+        self.assertTrue(any(gap.get("missing") == ["agentic"] for gap in gaps))
+
+
 class MediaTierTest(unittest.TestCase):
     def routers(self, specialized):
         return tiers.routers(

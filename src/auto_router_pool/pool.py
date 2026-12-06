@@ -114,26 +114,26 @@ def chat_capable(rows: list[dict], name: str, catalog: dict | None = None) -> bo
     group = [row for row in rows if row["model_name"] == name]
     if not group:
         return False
-    for row in group:
+    # LiteLLM selects a deployment inside the group after the router selects
+    # its name. One compatible sibling cannot make a mixed group safe for text.
+    active = [row for row in group if not (row.get("model_info") or {}).get("blocked")]
+    if not active:
+        return False
+    for row in active:
         info = row.get("model_info") or {}
         mode = str(info.get("mode") or "chat").lower()
-        if mode not in CHAT_MODES:
-            continue
-        if is_batch(row) or is_decision(row):
-            continue
-        # A generator or transcriber is told apart by its modality even when its
-        # mode still says chat.
+        if mode not in CHAT_MODES or is_batch(row) or is_decision(row):
+            return False
         if _specialized_kind(row, catalog):
-            continue
+            return False
         entry = catalog_entry(
             str((row.get("litellm_params") or {}).get("model") or ""), catalog
         )
         if isinstance(entry, dict):
             upstream = str(entry.get("mode") or "").lower()
             if upstream and upstream not in CHAT_MODES:
-                continue
-        return True
-    return False
+                return False
+    return True
 
 
 def flaky_deployments(samples: dict[str, list[str]]) -> list[str]:

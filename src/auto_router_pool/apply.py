@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .pool import decision_classifier
-from .tiers import build
+from .tiers import T_IMAGE, T_VIDEO, build
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -158,7 +158,7 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
 
 
 def plan(rows: list[dict], routers: dict, default: str, classifier=None,
-         extras: dict | None = None):
+         extras: dict | None = None, catalog: dict | None = None):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -175,6 +175,15 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
         if not row:
             continue
         tiers, configs = build(tier_map, supports)
+        from .live import group_kinds
+        kinds = group_kinds(rows, catalog)
+        for tier, entries in tiers.items():
+            expected = "image" if tier == T_IMAGE else "video" if tier == T_VIDEO else "chat"
+            for member in entries:
+                if kinds.get(member) != expected:
+                    raise ValueError(f"incompatible routing family: {name}/{tier}/{member}")
+        if kinds.get(default) != "chat":
+            raise ValueError(f"incompatible default routing family: {name}/{default}")
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
         # LiteLLM picks a capable tier model for context compaction when no
         # model is pinned. A pin survives tier changes and can keep pointing at
@@ -458,6 +467,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
         keep = [
             target for target in targets
             if (target, source) not in owned and target not in aliases
+            and kinds.get(source, "chat") != "mixed"
             and kinds.get(target, "chat") == kinds.get(source, "chat")
         ]
         if len(keep) == len(targets):
@@ -580,7 +590,7 @@ def _router_tiers(row: dict) -> dict:
 ROUTING_WORKERS = 4
 
 
-def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
+def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None) -> dict:
     """Send the routing probe to one router and classify where it landed."""
     name = row.get("model_name")
     tiers = _router_tiers(row)
@@ -590,6 +600,11 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         for entry in entries or []:
             membership.setdefault(entry, tier)
     default = config.get("default_model")
+    kinds = kinds or {}
+
+    def compatible(member, tier):
+        expected = "image" if tier == T_IMAGE else "video" if tier == T_VIDEO else "chat"
+        return kinds.get(member, "chat") == expected
     sender = getattr(client, "post_with_headers", None)
     answer, headers = {}, {}
     for _ in range(2):
@@ -610,7 +625,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
                 if row.get("model_group") == name
                 and str(row.get("status") or "").lower() in ("success", "successful")
                 and any(
-                    candidate in membership
+                    candidate in membership and compatible(candidate, membership[candidate])
                     for candidate in names_of.get(row.get("model_id"), [])
                 )
             ),
@@ -619,7 +634,8 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         if evidence:
             candidates = names_of.get(evidence.get("model_id"), [])
             served = next(
-                (candidate for candidate in candidates if candidate in membership),
+                (candidate for candidate in candidates if candidate in membership
+                 and compatible(candidate, membership[candidate])),
                 candidates[0],
             )
             return {
@@ -649,12 +665,18 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         "tiers": len(tiers),
         "members": len(membership),
     }
-    if served in membership:
+    if kinds.get(served) in ("video", "image", "mixed") and (
+        served not in membership or not compatible(served, membership[served])
+    ):
+        entry.update(ok=False, reason="incompatible_output")
+    elif served in membership and compatible(served, membership[served]):
         entry.update(ok=True, reason="tier", tier=membership[served])
     elif served and (via := next(
         (
             member for member in membership
             if served in _reachable(edges or {}, member)
+            and compatible(member, membership[member])
+            and compatible(served, membership[member])
         ),
         None,
     )):
@@ -664,7 +686,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         # path is named.
         entry.update(ok=True, reason="member_fallback", via=via,
                      tier=membership[via])
-    elif default and served == default:
+    elif default and served == default and kinds.get(served, "chat") == "chat":
         entry.update(ok=True, reason="default_model")
     elif served == name:
         # The answer names the router instead of a member: routing works, but
@@ -720,6 +742,9 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     edges = _fallback_edges(
         (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
     )
+    from .live import group_kinds
+
+    kinds = group_kinds(rows)
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.
@@ -728,10 +753,10 @@ def routing_check(client, router_names=(), routes=None) -> dict:
             max_workers=min(ROUTING_WORKERS, len(watched_rows))
         ) as pool:
             results = list(pool.map(
-                lambda row: _route_one(client, row, names_of, routes, edges), watched_rows
+                lambda row: _route_one(client, row, names_of, routes, edges, kinds), watched_rows
             ))
     else:
-        results = [_route_one(client, row, names_of, routes, edges) for row in watched_rows]
+        results = [_route_one(client, row, names_of, routes, edges, kinds) for row in watched_rows]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),
         "routers": results,
