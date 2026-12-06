@@ -518,6 +518,26 @@ class RoutingCheckTest(unittest.TestCase):
         }])
         self.assertFalse(result["ok"])
 
+    def test_video_tier_is_not_proof_for_chat_probe(self):
+        rows = [live_router({apply.T_VIDEO: ["video"]}),
+                {"model_name": "video", "model_info": {
+                    "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}]
+        client = RoutingClient(rows, [{"model": "video", "choices": [{}]}])
+        result = apply.routing_check(client)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
+
+    def test_video_tier_spend_cannot_override_chat_429(self):
+        rows = [live_router({apply.T_VIDEO: ["video"]}),
+                {"model_name": "video", "model_info": {
+                    "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "video-id", "status": "success",
+        }])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "unavailable_429")
+
     def test_a_failed_request_reports_the_status(self):
         client = RoutingClient(
             [live_router(self.TIERS)], [{"error_status": 503}]
