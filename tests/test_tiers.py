@@ -353,6 +353,14 @@ class RoutersTest(unittest.TestCase):
 
 
 class MediaTierTest(unittest.TestCase):
+    """The media family is solved, but a chat router never publishes it."""
+
+    def auto_tiers(self, specialized):
+        return tiers.auto_tiers(
+            "primary", "premium", "budget", "runner-up", (), None, None,
+            specialized,
+        )
+
     def routers(self, specialized):
         return tiers.routers(
             "primary", "premium", "budget", "runner-up", (),
@@ -360,12 +368,17 @@ class MediaTierTest(unittest.TestCase):
         )["auto"]
 
     def test_media_tiers_hold_only_their_own_modality(self):
-        built = self.routers({"image": ["painter"], "video": ["filmer"]})
+        built = self.auto_tiers({"image": ["painter"], "video": ["filmer"]})
         self.assertEqual(built[tiers.T_IMAGE], [("painter", None)])
         self.assertEqual(built[tiers.T_VIDEO], [("filmer", None)])
 
-    def test_text_tiers_never_fall_back_to_a_generator(self):
+    def test_a_chat_router_does_not_publish_media_tiers(self):
         built = self.routers({"image": ["painter"], "video": ["filmer"]})
+        self.assertNotIn(tiers.T_IMAGE, built)
+        self.assertNotIn(tiers.T_VIDEO, built)
+
+    def test_text_tiers_never_fall_back_to_a_generator(self):
+        built = self.auto_tiers({"image": ["painter"], "video": ["filmer"]})
         for tier, entries in built.items():
             if tier in tiers.MEDIA_TIERS:
                 continue
@@ -373,12 +386,12 @@ class MediaTierTest(unittest.TestCase):
             self.assertNotIn("filmer", [model for model, _ in entries], tier)
 
     def test_media_tiers_disappear_without_a_deployment(self):
-        built = self.routers({"image": [], "video": []})
+        built = self.auto_tiers({"image": [], "video": []})
         self.assertNotIn(tiers.T_IMAGE, built)
         self.assertNotIn(tiers.T_VIDEO, built)
 
     def test_media_entries_carry_no_effort(self):
-        built = self.routers({"image": ["painter"], "video": []})
+        built = self.auto_tiers({"image": ["painter"], "video": []})
         _, configs = tiers.build(built)
         self.assertEqual(configs[tiers.T_IMAGE][0]["litellm_params"], {})
 

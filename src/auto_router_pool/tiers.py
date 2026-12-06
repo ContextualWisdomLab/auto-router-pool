@@ -109,6 +109,33 @@ def tier_contract(router: str, tier: str) -> dict | None:
     return (TIER_CONTRACTS.get(router) or {}).get(tier)
 
 
+# The operation every caller of a router uses. Each managed router is a
+# complexity router that the gateway reaches through chat completions or the
+# Responses API: the engine's pre-routing hook classifies ``messages`` or
+# ``input`` and nothing else, and the image-generation path hands it the literal
+# placeholder ``"prompt"`` instead of the request. So whatever tier the
+# classifier picks, the request that follows is a chat or responses request.
+ROUTER_OPERATION = {name: contracts.CHAT for name in TIER_CONTRACTS}
+
+# The engine refuses a custom ``tier_definitions`` list shorter than this.
+MIN_TIER_DEFINITIONS = 2
+
+
+def reachable(router: str, tier: str) -> bool:
+    """Whether a request to ``router`` can be served by the tier's operation.
+
+    The tier contract names the operation its members serve (chat completions,
+    images, videos). A tier is eligible only when that operation is the one the
+    router's callers use; otherwise every member is fixed at ``x <= 0`` before
+    the price program, like any other contract verdict. A tier with no contract
+    states no operation and is left to the contract rows that do apply to it.
+    """
+    contract = tier_contract(router, tier)
+    return contract is None or contract.get("operation") == ROUTER_OPERATION.get(
+        router, contracts.CHAT
+    )
+
+
 # The tier a router hands a request to when the chosen tier cannot serve it.
 # That request can be any tier's request, including a tool-bearing one, so the
 # fallback tier's members must satisfy the union of what the router's other
@@ -305,10 +332,10 @@ AUTO_EXAMPLES = {
 
 AUTO_PROMPT = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
-    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 산출물이 이미지면 "
-    "이미지 생성·편집, ② 산출물이 비디오면 비디오 생성·편집, ③ 입력의 이미지·화면 해석이나 "
-    "화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ④ 코드·데이터·도구 작업이면 범위에 "
-    "따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 업무, ⑤ 나머지 "
+    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 입력의 이미지·화면 "
+    "해석이나 화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ② 코드·데이터·도구 "
+    "작업이면 범위에 따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 "
+    "업무, ③ 나머지 "
     "텍스트는 명시 정보 추출·단순 분류·고정 규칙 처리와 대화·요약·번역·창작 텍스트를 먼저 "
     "비교하고, 검증 부담이 크면 최고난도 추론·심층 연구·복잡한 장기 작업으로 보냅니다. 어느 "
     "tier에도 확신이 없으면 대화·요약·번역·창작 텍스트로 분류합니다. 요구 품질과 완료 조건을 "
@@ -1186,6 +1213,15 @@ def routers(
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
         "auto-advisor": advisor_tiers(primary, premium, budget, runner_up, micro),
     }
+    # Compile the operation contract before any price program runs: a tier whose
+    # members serve another operation than the router's callers use is fixed at
+    # ``x <= 0`` for every member, so it never reaches ``derived_tiers`` /
+    # ``grow`` and never enters the published definitions or the classifier's
+    # label set. The media family is still solved and reported in ``specialized``.
+    maps = {
+        name: _reachable_tiers(name, tier_map, excluded)
+        for name, tier_map in maps.items()
+    }
     if ladders and (floors or task_floors):
         maps = {
             name: derived_tiers(
@@ -1249,6 +1285,29 @@ def routers(
             for tier, entries in tier_map.items():
                 _record_advertised(constraints, name, tier, entries, evidence)
     return maps
+
+
+def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
+    """Withhold every tier whose operation the router's callers cannot use."""
+    kept: dict = {}
+    for tier, entries in tier_map.items():
+        if reachable(router, tier):
+            kept[tier] = entries
+            continue
+        if excluded is not None:
+            contract = tier_contract(router, tier) or {}
+            wanted = ROUTER_OPERATION.get(router, contracts.CHAT)
+            for model, _ in entries:
+                excluded.append({
+                    "router": router,
+                    "tier": tier,
+                    "model": model,
+                    "contract": contract.get("version"),
+                    "reasons": [
+                        "operation %s is not %s" % (contract.get("operation"), wanted)
+                    ],
+                })
+    return kept
 
 
 def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None) -> dict:

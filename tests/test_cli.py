@@ -682,6 +682,11 @@ class RefreshTest(unittest.TestCase):
                                           return_value=cli.Settings(home=self.home, key="test")))
         contexts.enter_context(mock.patch.object(cli, "Client", return_value=self))
         contexts.enter_context(mock.patch.object(cli.aa, "get_variants", side_effect=self.variants))
+        # The tick reads cooldown state from Redis; a test must not reach a real
+        # one, so the lookup is a fixture the test sets: (cooled ids, answered).
+        self.cooldown = (set(), True)
+        contexts.enter_context(mock.patch.object(
+            cli, "cooldown_lookup", side_effect=lambda rows: self.cooldown))
 
     def variants(self, name, *args, **kwargs):
         entry = {"index": 60, "in": 1, "out": 3} if name == "pool-primary" else {
@@ -752,6 +757,20 @@ class RefreshTest(unittest.TestCase):
             else:
                 self.router[key] = value
         self.patch_count += 1
+
+    def test_a_tick_reports_missing_cooldown_evidence(self):
+        # Redis unreachable or malformed: the lookup fails open with no ids, and
+        # the summary must say so instead of reading as "nothing is cooling".
+        self.cooldown = (set(), False)
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(output["no_cooldown_evidence"])
+
+    def test_a_tick_with_cooldown_evidence_does_not_report_a_gap(self):
+        self.cooldown = (set(), True)
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertFalse(output["no_cooldown_evidence"])
 
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):
         # The sweep result used to be written into ``output`` before that dict
