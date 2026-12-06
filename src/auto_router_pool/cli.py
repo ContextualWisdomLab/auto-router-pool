@@ -72,7 +72,7 @@ from .maintenance import (
     provider_prefix_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
-    cooldown_ids,
+    cooldown_lookup,
 )
 from .modality_benchmarks import load as load_modality_benchmarks
 from .pool import (
@@ -1520,7 +1520,7 @@ def run(args) -> int:
     # deployment is a single point of failure, and `auto` has no separate
     # fallback group by design, so such a tier is withheld and its requests land
     # on the router's declared fallback tier.
-    cooled_ids = cooldown_ids(rows)
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     units = live_units(rows, cooled_ids)
     unavailable = unavailable_groups(rows, cooled_ids)
     router_map = {
@@ -1700,6 +1700,9 @@ def run(args) -> int:
     clock.mark("plan")
     summary = {
         "catalogue": source,
+        # False when Redis answered; True when the lookup failed open
+        # and cooldown was not compiled as availability 0 this tick.
+        "no_cooldown_evidence": not cooldown_evidence,
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already

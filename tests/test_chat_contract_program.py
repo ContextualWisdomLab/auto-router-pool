@@ -10,8 +10,17 @@ Each test below pins one constraint of the program, not a patch.
 """
 import unittest
 
-from auto_router_pool import apply, tiers
+from auto_router_pool import apply, assign, tiers
 from test_apply import model, router
+
+
+def setUpModule():
+    """Install the measured token mix pick_default prices against.
+
+    The pool refuses to price a run without a measurement, so the fixture is a
+    mix a log would have produced: no module writes a default of its own.
+    """
+    assign.set_token_mix({"in": 24.0, "out": 6.0})
 
 UNCONTRACTED = "오디오 생성"  # a tier the contract table does not list
 TEXT_PLAN = {tiers.T_CODE: [("coder", "low")], tiers.T_VIDEO: [("video", None)]}
@@ -155,11 +164,6 @@ class AppliedConfigIntegrityTest(unittest.TestCase):
         report = self.report(tiers.T_CODE)
         self.assertFalse(any("fallback tier" in issue for issue in report["issues"]))
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UnavailableCapacityTest(unittest.TestCase):
     """A cooldown or "No deployments available" group has availability 0."""
 
@@ -251,3 +255,27 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertEqual(refused, [])
         self.assertEqual(changes[0]["config"]["default_model"], "coder")
         self.assertEqual(changes[0]["config"]["fallback_tier"], tiers.T_CODE)
+
+    def test_a_focus_router_with_every_text_tier_cooled_is_not_written(self):
+        from test_apply import model, router
+        plan = {"MEDIUM": [("gpt-6-luna", "low")], "REASONING": [("gpt-6-luna", "high")]}
+        rows = [
+            router("auto-classify", 500000, plan, "gpt-6-luna"),
+            model("gpt-6-luna", 500000),
+            model("coder", 500000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto-classify": plan}, "coder",
+            extras=tiers.policies({"auto-classify": plan}, unavailable={"gpt-6-luna"}),
+            refused=refused, unavailable={"gpt-6-luna"},
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["router"], "auto-classify")
+        self.assertEqual(refused[0]["reason"], "no_text_tier")
+        self.assertFalse(tiers.publishable("auto-classify", plan, {"gpt-6-luna"}))
+        self.assertEqual(tiers.redundant(plan, units={"gpt-6-luna": 0}), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

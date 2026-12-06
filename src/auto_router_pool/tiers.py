@@ -483,6 +483,16 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     return kept
 
 
+def unit_count(units: dict, model: str) -> int:
+    """Known live-deployment count, or 1 when the roster does not describe the group.
+
+    A group present in ``units`` with count 0 is known-empty (blocked or in
+    cooldown) and contributes nothing. An unlisted group still counts as one,
+    because an unknown count is not evidence of emptiness.
+    """
+    return int(units[model]) if model in units else 1
+
+
 def redundant(
     tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1
 ) -> dict:
@@ -519,17 +529,10 @@ def redundant(
             # into a rejected request. Media tiers are kept as measured.
             kept[tier] = entries
             continue
-        # A group in ``units`` with count 0 is known-empty (blocked or in
-        # cooldown), not unknown: it contributes no unit. An unlisted group
-        # still counts as one, because an unknown count is not evidence of
-        # emptiness.
-        def _units(model):
-            return int(units[model]) if model in units else 1
-
         live_entries = [
-            (model, effort) for model, effort in entries if _units(model) > 0
+            (model, effort) for model, effort in entries if unit_count(units, model) > 0
         ]
-        total = sum(_units(model) for model, _ in live_entries)
+        total = sum(unit_count(units, model) for model, _ in live_entries)
         if total >= 2:
             kept[tier] = live_entries
             continue
@@ -561,7 +564,7 @@ def redundant(
     for tier, entries in measured_text.items():
         live = [
             (model, effort) for model, effort in entries
-            if (int(units[model]) if model in units else 1) > 0
+            if unit_count(units, model) > 0
         ]
         if live:
             measured_alive[tier] = live
@@ -1040,12 +1043,15 @@ def text_tiers(tier_map: dict, router: str = "auto", unavailable=()) -> dict:
 def publishable(router: str, tier_map: dict, unavailable=()) -> bool:
     """Feasibility of the router's text slot (ADR 0002: infeasible -> no new assignment).
 
-    ``auto`` carries the image and video tiers, but it is still a chat router:
-    the catch-all slot ``y[t]`` has to be a text-contract tier with members.
-    With none, the program has no solution for that slot, and the router keeps
-    its last validated text tiers rather than publishing an unroutable map.
+    Every managed router is a chat router. ``auto`` also carries image and video
+    tiers, but the catch-all slot ``y[t]`` still has to be a text-contract tier
+    with members. A focus router (auto-classify, auto-strix, auto-advisor)
+    whose every text tier is empty or cooled down would otherwise publish
+    ``tiers: {}``. With no live text tier the program has no solution for that
+    slot, and the router keeps its last validated text tiers rather than
+    publishing an unroutable map.
     """
-    return router != "auto" or bool(text_tiers(tier_map, router, unavailable))
+    return bool(text_tiers(tier_map, router, unavailable))
 
 
 def fallback_slot(router: str, tier_map: dict, declared: str | None,

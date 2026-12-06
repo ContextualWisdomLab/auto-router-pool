@@ -467,6 +467,11 @@ def pooled(params: dict) -> bool:
     return False
 
 
+def cooldown_key(identifier: str) -> str:
+    """LiteLLM's Redis key for one deployment's cooldown entry."""
+    return "deployment:" + identifier + ":cooldown"
+
+
 def redis_config(path: Path | None = None) -> dict:
     path = path or REDIS_CONF
     config = {}
@@ -497,32 +502,46 @@ def redis_command(*args, config: dict | None = None,
     return json.loads(lines[1])
 
 
+def cooldown_lookup(rows: list[dict], config: dict | None = None) -> tuple[set[str], bool]:
+    """Deployment ids in cooldown, plus whether Redis actually answered.
+
+    One ``MGET`` of every roster id's cooldown key. A missing, incomplete, or
+    unreadable Redis is treated as no evidence (an empty set and ``False``):
+    this function never invents a cooldown and never raises into ``cli.run``.
+    """
+    _fail = (OSError, KeyError, IndexError, ValueError, TypeError, RuntimeError,
+             subprocess.SubprocessError)
+    try:
+        config = config or redis_config(REDIS_CONF)
+        identifiers: list[str] = []
+        seen: set[str] = set()
+        for row in rows or []:
+            identifier = (row.get("model_info") or {}).get("id")
+            if not identifier or identifier in seen:
+                continue
+            seen.add(identifier)
+            identifiers.append(identifier)
+        if not identifiers:
+            return set(), True
+        raw = redis_command(
+            "MGET", *[cooldown_key(identifier) for identifier in identifiers],
+            config=config,
+        )
+    except _fail:
+        return set(), False
+    if not isinstance(raw, list) or len(raw) != len(identifiers):
+        return set(), False
+    return {identifier for identifier, value in zip(identifiers, raw) if value}, True
+
+
 def cooldown_ids(rows: list[dict], config: dict | None = None) -> set[str]:
     """Deployment ids LiteLLM is currently holding in cooldown.
 
-    Read-only: a GET of each roster id's cooldown key. A missing or unreadable
+    Read-only wrapper around :func:`cooldown_lookup`. A missing or unreadable
     Redis is treated as no evidence, so this function never invents a cooldown
     and never blocks a later probe-based check from doing the work instead.
     """
-    try:
-        config = config or redis_config(REDIS_CONF)
-    except (OSError, KeyError, IndexError, ValueError):
-        return set()
-    found: set[str] = set()
-    seen: set[str] = set()
-    for row in rows or []:
-        identifier = (row.get("model_info") or {}).get("id")
-        if not identifier or identifier in seen:
-            continue
-        seen.add(identifier)
-        try:
-            raw = redis_command(
-                "GET", "deployment:" + identifier + ":cooldown", config=config
-            )
-        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError):
-            continue
-        if raw:
-            found.add(identifier)
+    found, _ = cooldown_lookup(rows, config)
     return found
 
 
@@ -692,7 +711,7 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
             continue
         row = min(candidates, key=lambda item: (item.get("litellm_params") or {}).get("order", 1))
         identifier = row["model_info"]["id"]
-        cache_key = "deployment:" + identifier + ":cooldown"
+        cache_key = cooldown_key(identifier)
         record = {"model": name, "deployment_id": identifier, "cleared": False}
         try:
             raw = redis_command("GET", cache_key, config=config)
@@ -752,7 +771,7 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
     # waits the cap) without letting one bad response bench the model for a week.
     capped = []
     for identifier in sorted(selected):
-        cache_key = "deployment:" + identifier + ":cooldown"
+        cache_key = cooldown_key(identifier)
         try:
             ttl = redis_command("TTL", cache_key, config=config)
         except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
