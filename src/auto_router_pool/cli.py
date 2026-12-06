@@ -1685,9 +1685,10 @@ def run(args) -> int:
             "type": "llm",
             "model": pick_classifier(rows, candidates, budget[2]) or runner_up,
         }
+    refused_routers: list[dict] = []
     changes = plan(
         rows, router_map, default, classifier,
-        extras=policies(router_map),
+        extras=policies(router_map), refused=refused_routers,
     )
     clock.mark("plan")
     summary = {
@@ -1860,6 +1861,7 @@ def run(args) -> int:
             "unknown" if in_use is None else sorted(in_use)
         ),
         "status": status,
+        "refused_routers": refused_routers,
         "minimum_input_tokens": MIN_INPUT_TOKENS,
         "timings": clock.spans,
         "changed": len(changes),

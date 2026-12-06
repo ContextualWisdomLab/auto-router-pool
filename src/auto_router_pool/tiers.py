@@ -946,36 +946,63 @@ def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro
     })
 
 
-def text_tiers(tier_map: dict) -> dict:
+def serves_text(router: str, tier: str) -> bool:
+    """Whether the tier's own contract promises a text answer (docs/capability-contracts.md).
+
+    The contract table, not a list of tier names, says what a tier outputs: the
+    image and video tiers promise ``image``/``video`` on their own endpoints,
+    every other tier promises ``text`` on ``/v1/chat/completions``.
+    """
+    contract = tier_contract(router, tier)
+    return contract is None or contract.get("output") == contracts.TEXT
+
+
+def text_tiers(tier_map: dict, router: str = "auto") -> dict:
     """The tiers that answer a text request, in their published order."""
     return {
         tier: entries for tier, entries in tier_map.items()
-        if tier not in MEDIA_TIERS
+        if serves_text(router, tier)
     }
 
 
 def publishable(router: str, tier_map: dict) -> bool:
-    """Whether a router map can be written without losing its text path.
+    """Feasibility of the router's text slot (ADR 0002: infeasible -> no new assignment).
 
     ``auto`` carries the image and video tiers, but it is still a chat router:
-    a map containing only media tiers makes every text request fail over to a
-    generator, and the declared fallback tier is then an image or video model.
-    Media tiers are additive, so such a plan is withheld and the last validated
-    text tiers stay live instead of being replaced by an unroutable map.
+    the catch-all slot ``y[t]`` has to be a tier whose contract output is text.
+    With none, the program has no solution for that slot, and the router keeps
+    its last validated text tiers rather than publishing an unroutable map.
     """
-    return router != "auto" or bool(text_tiers(tier_map))
+    return router != "auto" or bool(text_tiers(tier_map, router))
 
 
-def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fallback: str) -> dict:
+def fallback_slot(router: str, published, declared: str | None) -> str | None:
+    """The catch-all slot ``y[t]``: ``sum_t y[t] = 1`` over text-contract tiers only.
+
+    A request the classifier cannot place can be any chat request, so a tier
+    whose contract output is not text is fixed at ``y[t] = 0`` -- the same
+    compile-to-zero rule the output contract uses for a member
+    (docs/capability-contracts.md, "How the coefficient is applied"). Among the
+    eligible tiers the declared one is kept; otherwise the first published,
+    which is an equivalent feasible choice, not a ranking. No eligible tier
+    means the slot is infeasible and ``None`` is returned: never a media tier.
+    """
+    eligible = [tier for tier in published if serves_text(router, tier)]
+    if declared in eligible:
+        return declared
+    return eligible[0] if eligible else None
+
+
+def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
+             fallback: str, router: str = "auto") -> dict:
     """Classifier contract that must travel with the tier map.
 
     LiteLLM rejects a tier map that does not cover every defined tier, so the
     definitions, examples, prompt and fallback are derived from the *published*
-    tiers and written in the same patch. The fallback is the catch-all, so a
-    classifier that errors still lands on a tier that can answer.
+    tiers and written in the same patch. The fallback is the catch-all slot
+    (:func:`fallback_slot`): a text-contract tier, or none.
     """
     published = [tier for tier in tier_map if tier in definitions]
-    text_published = [tier for tier in published if tier not in MEDIA_TIERS]
     return {
         "tier_definitions": [
             {"name": tier, "description": definitions[tier]} for tier in published
@@ -984,12 +1011,7 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
             examples[tier] for tier in published if tier in examples
         ),
         "classification_prompt": prompt,
-        "fallback_tier": (
-            fallback if fallback in published else (
-                text_published[0] if text_published
-                else (published[0] if published else None)
-            )
-        ),
+        "fallback_tier": fallback_slot(router, published, fallback),
     }
 
 
