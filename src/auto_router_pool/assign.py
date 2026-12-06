@@ -820,10 +820,12 @@ def members(ladders: dict, floor, mix=None, allow=None,
 
     ``admit`` is the tier's output/tool contract. It returns ``None`` when no
     contract applies or a list of exclusion reasons; a nonempty list is the
-    fixed 0/1 coefficient ``x <= 0`` for this model, compiled in before the
-    price program runs so an incompatible sibling is never the cheapest
-    feasible answer. ``excluded`` receives ``{"model", "reasons"}`` so the
-    exclusion stays auditable.
+    model-level row ``x[m] <= 0``. Each model here is its own one-variable
+    program, so fixing the model's admissible rung count at zero and skipping
+    it produce the same feasible set -- the difference is that the row keeps
+    the candidate in play and ``excluded`` receives ``{"model", "reasons"}``,
+    so the exclusion is a coefficient that can be read, relaxed and reported
+    rather than a name silently removed before the program was written.
     """
     asked = _vector(floor, fill=float("-inf"))
     room = _vector(slack)
@@ -935,9 +937,11 @@ def place(models, ladders: dict, band=None, mix=None,
     a measured member with no interchangeable fallback, and inventing siblings
     would fabricate the equality the tier rests on.
 
-    ``admit`` is the tier's output/tool contract, applied before the frontier
-    floor is taken: an incompatible deployment is not allowed to set the target
-    the compatible members are then measured against.
+    ``admit`` is the tier's output/tool contract, applied as the model-level
+    row ``x[m] <= 0`` before the frontier floor is taken: an incompatible
+    deployment is not allowed to set the target the compatible members are then
+    measured against, and every rejected model is returned in ``excluded`` with
+    the dimension that rejected it.
     """
     blocked = []
     if admit is not None:

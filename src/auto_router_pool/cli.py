@@ -1314,6 +1314,7 @@ def run(args) -> int:
         dict(TASK_DIMENSIONS), complete=bool(cache),
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
+    task_anchors: dict = {}
     score_link: dict = {}
     for router_name in TIER_DIMENSIONS:
         dimensions = {
@@ -1350,7 +1351,7 @@ def run(args) -> int:
         }
         if not scaled:
             continue
-        anchors, caps = {}, {}
+        anchors, caps, anchor_models = {}, {}, {}
         for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
             rung = chosen[3] if chosen else None
             entry = scaled.get(chosen[0], {}).get(rung.get("effort")) if rung else None
@@ -1358,6 +1359,9 @@ def run(args) -> int:
                 continue
             anchors[role] = dict(entry.get("dims") or {})
             caps[role] = efficiency(entry)
+            # The model, not only its vector: a tier may not take its floor from
+            # a model its own contract rejects.
+            anchor_models[role] = chosen[0]
         if not anchors:
             # No anchor rung reports a dimension of this router, so there is no
             # task floor to set. The aggregate ladder stays in charge; that is a
@@ -1366,6 +1370,7 @@ def run(args) -> int:
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
+        task_anchors[router_name] = anchor_models
     # The aggregate path is the default when task coverage is incomplete. Its
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
@@ -1410,6 +1415,7 @@ def run(args) -> int:
         task_ladders=task_ladders,
         task_floors=task_floors,
         task_caps=task_caps,
+        anchors=task_anchors,
         prices=group_prices,
         measured=measured_prices,
         scored_via=scored_via,
@@ -1445,10 +1451,21 @@ def run(args) -> int:
     # before the cheapest one is chosen. An incompatible group is omitted at
     # compilation time, exactly as in the tier program.
     default_contract = contracts.text(tools=True)
-    default_candidates = {
-        name: variants for name, variants in candidates.items()
-        if contracts.admitted(default_contract, capability_evidence.get(name))
-    }
+    # The whole registered chat population, not only the routed shortlist: a
+    # group the tier program did not place can still be the cheapest model that
+    # proves a tool round-trip, and leaving a stale tool-unverified default in
+    # place would be the degraded path the contract exists to prevent.
+    default_candidates: dict[str, dict] = {}
+    for row in rows:
+        name = row.get("model_name")
+        info = row.get("model_info") or {}
+        if not name or info.get("blocked") or name in default_candidates:
+            continue
+        if info.get("mode") not in (None, "chat"):
+            continue
+        if not contracts.admitted(default_contract, capability_evidence.get(name)):
+            continue
+        default_candidates[name] = candidates.get(name) or {}
     if default_candidates:
         default, default_note = pick_default(
             rows, default_candidates,
@@ -1465,6 +1482,14 @@ def run(args) -> int:
             "basis": "capability_contract_unavailable",
             "effort": None,
             "index": None,
+            # Explicit exception: the live default is retained, because no
+            # registered group can prove a tool round-trip. Every tool-bearing
+            # tier is empty for the same reason (see ``_enforce_contracts``), so
+            # no tier claims a capability the registry cannot evidence; the
+            # retained value is reported here instead of being switched to a
+            # model the contract rejects.
+            "retained": "previous_default",
+            "constraint": "text+tools",
         }
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the

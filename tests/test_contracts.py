@@ -73,6 +73,16 @@ class OutputContractTest(unittest.TestCase):
         reasons = contracts.verdict(contracts.text(), {"deployments": []})
         self.assertEqual(reasons, ["no_deployment_evidence"])
 
+    def test_an_unaudited_group_does_not_pass_an_active_contract(self):
+        # ``None`` evidence means the group has no inventory entry at all, not
+        # that no contract applies. Callers without any inventory skip the
+        # check before asking; here the inventory exists and this row is absent.
+        self.assertEqual(
+            contracts.verdict(contracts.text(), None),
+            ["no_deployment_evidence"],
+        )
+        self.assertIsNone(contracts.verdict(None, None))
+
     def test_a_blocked_deployment_does_not_veto_the_group(self):
         inventory = contracts.inventory([
             row("plain", "chat-1"),
@@ -179,8 +189,31 @@ class SolverConstraintTest(unittest.TestCase):
         )
         self.assertEqual(built[tiers.T_CODE], [("verified", "high")])
 
-    def test_a_plain_text_tier_keeps_a_text_only_model(self):
-        # The same model is eligible for T_CHAT, which does not require tools.
+    def test_a_dedicated_plain_text_tier_keeps_a_text_only_model(self):
+        # A tier that is not a fallback destination only has to answer text, so
+        # a model with no tool round-trip stays eligible. This is the tier
+        # auto-advisor's SIMPLE band serves; `auto`'s catch-all is different
+        # because every failed tool request is retried there.
+        ladders = {"plain": ladder(60.0)}
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto-advisor",
+            {"SIMPLE": [("plain", "high")]},
+            ladders,
+            {"budget": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+        )
+        self.assertEqual(built["SIMPLE"], [("plain", "high")])
+        self.assertEqual(gaps, [])
+
+    def test_the_router_fallback_tier_requires_tools(self):
+        # T_CHAT is `auto`'s fallback_tier. A tool-bearing request whose own
+        # tier failed is retried there, so a text-only model may not hold it
+        # even though it would qualify for a dedicated text tier.
         ladders = {"plain": ladder(60.0)}
         inventory = contracts.inventory([row("plain", "chat-1")])
         gaps = []
@@ -194,8 +227,41 @@ class SolverConstraintTest(unittest.TestCase):
             gaps=gaps,
             evidence=inventory,
         )
-        self.assertEqual(built[tiers.T_CHAT], [("plain", "high")])
-        self.assertEqual(gaps, [])
+        self.assertNotIn(tiers.T_CHAT, built)
+        self.assertEqual(
+            gaps[0]["reason"],
+            "no candidate satisfies output/tool contract and floor",
+        )
+        self.assertEqual(gaps[0]["contract_rejected"][0]["model"], "plain")
+
+    def test_an_incompatible_anchor_may_not_set_the_floor(self):
+        # The LP role that anchors the tier happens to be a model its own
+        # contract rejects. Its measurement must not raise the bar the
+        # compatible candidates are then measured against, so the tier is
+        # withheld with the anchor named instead of certifying a bad floor.
+        ladders = {
+            "chat": ladder(60.0),
+            "video": ladder(99.0),
+        }
+        inventory = contracts.inventory([
+            row("chat", "chat-1"),
+            row("video", "video-1", mode="video_generation"),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: [("chat", "high"), ("video", "high")]},
+            ladders,
+            {"primary": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+            anchors={"primary": "video"},
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertEqual(gaps[0]["anchor"], "video")
+        self.assertEqual(gaps[0]["reason"], "the anchor model violates the tier contract")
 
     def test_a_media_tier_never_accepts_a_chat_deployment(self):
         built = tiers._enforce_contracts(
@@ -296,6 +362,40 @@ class ToolRoundtripProbeTest(unittest.TestCase):
         record = client.probe_tool_roundtrip(server, "model")
         self.assertEqual(record["status"], "unsupported")
         self.assertEqual(record["reason"], "bad_arguments")
+
+    def test_a_key_budget_error_is_not_a_capability_verdict(self):
+        # LiteLLM returns a spent key budget as an ordinary 400/422 body. Storing
+        # "unsupported" would drop a tool-capable deployment from every tool
+        # tier, so an unattributable budget failure stays unknown.
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {
+                    "error_status": 400,
+                    "error_body": {"error": {"message": "Budget has been exceeded"}},
+                }
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["reason"], "budget_exceeded")
+
+    def test_a_malformed_message_is_unknown_not_a_crash(self):
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"choices": [{"message": "bad"}]}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["reason"], "malformed_response")
+
+    def test_a_malformed_tool_call_entry_is_unknown(self):
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"choices": [{"message": {"tool_calls": ["bad"]}}]}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["reason"], "malformed_response")
 
     def test_a_validation_error_is_a_verified_negative(self):
         class Server:

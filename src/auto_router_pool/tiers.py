@@ -109,6 +109,26 @@ def tier_contract(router: str, tier: str) -> dict | None:
     return (TIER_CONTRACTS.get(router) or {}).get(tier)
 
 
+# The tier a router hands a request to when the chosen tier cannot serve it.
+# That request can be any tier's request, including a tool-bearing one, so the
+# fallback tier's members must satisfy the union of what the router's other
+# tiers promise: text output and a verified tool round-trip. Without this the
+# catch-all is the one place a tool call can escape the contract.
+FALLBACK_TIERS = {"auto": T_CHAT}
+
+
+def enforced_contract(router: str, tier: str) -> dict | None:
+    """The contract a published tier's members must actually satisfy.
+
+    Identical to :func:`tier_contract` except for the router's fallback tier,
+    which inherits ``tools=True`` because it is the destination of a failed
+    tool-bearing request as well as a plain one.
+    """
+    if FALLBACK_TIERS.get(router) == tier:
+        return contracts.text(tools=True)
+    return tier_contract(router, tier)
+
+
 def _admits(router: str, tier: str, evidence, excluded=None):
     """A per-tier admissibility callable, or ``None`` without evidence.
 
@@ -116,7 +136,7 @@ def _admits(router: str, tier: str, evidence, excluded=None):
     inventory supplied the contract is not enforced: a caller that has not
     audited the registry cannot claim a deployment is incompatible.
     """
-    contract = tier_contract(router, tier)
+    contract = enforced_contract(router, tier)
     if contract is None or evidence is None:
         return None
 
@@ -511,7 +531,7 @@ TIER_DIMENSIONS = {
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
-                  gaps=None, evidence=None) -> dict:
+                  gaps=None, evidence=None, anchors=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -545,6 +565,31 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 })
             continue
         floor = floors[role]
+        # The floor is the anchor role's measured rung. If that model cannot
+        # satisfy this tier's output/tool contract, it may not set the bar the
+        # compatible members are then measured against -- an incompatible
+        # anchor would either withhold a fillable tier or, worse, certify it.
+        # The tier is withheld with the reason instead of re-anchoring on a
+        # model no role program chose.
+        contract = enforced_contract(name, tier)
+        anchor = (anchors or {}).get(role)
+        if anchor and contract is not None and evidence is not None:
+            reasons = contracts.verdict(contract, evidence.get(anchor))
+            if reasons:
+                if gaps is not None:
+                    gaps.append({
+                        "router": name,
+                        "tier": tier,
+                        "role": role,
+                        "floor": None,
+                        "anchor": anchor,
+                        "contract": contract["version"],
+                        "candidates": len(ladders),
+                        "kept": [],
+                        "reasons": list(reasons),
+                        "reason": "the anchor model violates the tier contract",
+                    })
+                continue
         dimensions = TIER_DIMENSIONS.get(name, {}).get(tier)
         if isinstance(floor, dict) and dimensions:
             # A construct the anchor did not measure has no floor to set. It is
@@ -765,6 +810,7 @@ def routers(
     mix=None,
     evidence=None,
     excluded=None,
+    anchors=None,
 ):
     """Map router name -> tier spec.
 
@@ -814,6 +860,7 @@ def routers(
                 caps=task_caps.get(name) or caps,
                 gaps=gaps,
                 evidence=evidence,
+                anchors=(anchors or {}).get(name),
             )
             for name, tier_map in maps.items()
         }
@@ -858,7 +905,7 @@ def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None) -> 
     """Drop tier entries whose deployment cannot satisfy the tier contract."""
     kept: dict = {}
     for tier, entries in tier_map.items():
-        contract = tier_contract(router, tier)
+        contract = enforced_contract(router, tier)
         if contract is None:
             kept[tier] = entries
             continue

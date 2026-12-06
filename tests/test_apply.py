@@ -1,6 +1,6 @@
 import unittest
 
-from auto_router_pool import apply
+from auto_router_pool import apply, tiers
 
 TIERS = {"SIMPLE": ["small", "large"]}
 
@@ -545,12 +545,34 @@ class TierIntegrityTest(unittest.TestCase):
     def test_a_healthy_map_passes(self):
         rows = [
             live_router({"SIMPLE": ["budget"]}, default="budget"),
-            {"model_name": "budget", "model_info": {"id": "b", "blocked": False},
+            # The default path answers without a tier, so it must prove the tool
+            # round-trip a tool-bearing request needs.
+            {"model_name": "budget",
+             "model_info": {"id": "b", "mode": "chat", "blocked": False,
+                            "tool_calling": {"status": "supported",
+                                             "verified": True}},
              "litellm_params": {}},
         ]
         result = apply.tier_integrity(rows)
         self.assertTrue(result["ok"])
         self.assertEqual(result["issues"], [])
+
+    def test_a_tool_unverified_default_is_a_violation(self):
+        rows = [
+            live_router({"SIMPLE": ["budget"]}, default="budget"),
+            {"model_name": "budget",
+             "model_info": {"id": "b", "mode": "chat", "blocked": False},
+             "litellm_params": {}},
+        ]
+        result = apply.tier_integrity(rows)
+        self.assertFalse(result["ok"])
+        self.assertIn(
+            "auto: default model budget violates the tool contract",
+            result["issues"],
+        )
+        violation = result["routers"]["auto"]["contract_violations"]
+        self.assertEqual(violation[0]["tier"], "default")
+        self.assertTrue(violation[0]["reasons"][0].startswith("tools_unknown"))
 
 
 class TierFallbackClient:
@@ -648,6 +670,32 @@ class TierFallbackTest(unittest.TestCase):
         self.assertTrue(result["written"])
         written = client.posts[0][1]["router_settings"]["fallbacks"]
         self.assertNotIn("paint", [next(iter(entry)) for entry in written])
+
+    def test_a_tool_chain_cannot_reach_an_unverified_deployment(self):
+        # ``toolsrc`` is a tool-tier member and ``mid`` is verified, but ``mid``
+        # hands to ``plain``, which is not. LiteLLM applies the failed target's
+        # own fallbacks next, so A -> B -> C is one request path: the edge out
+        # of B has to be pruned even though B is not itself a tool source.
+        verified = {"status": "supported", "verified": True}
+        rows = [
+            live_router({tiers.T_CODE: ["toolsrc"]}),
+            {"model_name": "toolsrc",
+             "model_info": {"id": "toolsrc-id", "mode": "chat",
+                            "blocked": False, "tool_calling": verified},
+             "litellm_params": {}},
+            {"model_name": "mid",
+             "model_info": {"id": "mid-id", "mode": "chat",
+                            "blocked": False, "tool_calling": verified},
+             "litellm_params": {}},
+            {"model_name": "plain",
+             "model_info": {"id": "plain-id", "mode": "chat", "blocked": False},
+             "litellm_params": {}},
+        ]
+        client = TierFallbackClient([{"toolsrc": ["mid"]}, {"mid": ["plain"]}])
+        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
+        self.assertIn({"source": "mid", "target": "plain"}, result["pruned"])
+        written = client.posts[0][1]["router_settings"]["fallbacks"]
+        self.assertIn({"toolsrc": ["mid"]}, written)
 
     def test_a_same_family_edge_is_kept(self):
         rows = self.rows(["cheap", "mid"])

@@ -215,8 +215,15 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
     dimension that failed, so a rejected candidate keeps the evidence of why it
     disappeared instead of being silently pruned.
     """
-    if contract is None or evidence is None:
+    if contract is None:
         return None
+    if evidence is None:
+        # An active contract with no inventory entry is a missing measurement,
+        # not a free pass: the group was never audited, so the program cannot
+        # claim it satisfies the tier. Callers that have no inventory at all
+        # skip the check before reaching here (``tiers._admits`` and friends),
+        # so this only rejects a model absent from an inventory that exists.
+        return ["no_deployment_evidence"]
     if not compatible_contract(contract):
         return ["contract_invalid"]
     if isinstance(evidence, list):

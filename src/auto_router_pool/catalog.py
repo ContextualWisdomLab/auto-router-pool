@@ -782,7 +782,32 @@ def _chat_identifier(row: dict) -> str | None:
     return model_info.get("id")
 
 
-def _measure_capabilities(client, name: str) -> dict:
+def _attributed(record: dict, identifier: str) -> bool:
+    """Whether the probe's evidence belongs to the deployment that was asked.
+
+    A model group is a routing alias: the gateway may answer it from a sibling
+    deployment or from a fallback chain. Crediting that success to this row's
+    id would mark a deployment with a round-trip it never served, and crediting
+    a fallback's 400 would mark a capable one ``unsupported``. Evidence that
+    cannot be pinned to the row is ``unknown`` and is not stored; the next tick
+    asks again because ``capabilities.missing`` still reports the key.
+
+    A client that cannot report headers (the lite fixtures) yields no ``served``
+    value, which is unattributed, never assumed.
+    """
+    fallbacks = record.get("fallbacks")
+    if str(fallbacks or "0") not in ("", "0"):
+        return False
+    served = record.get("served")
+    if not served or str(served) != str(identifier):
+        return False
+    final = record.get("final_served")
+    if final and str(final) != str(identifier):
+        return False
+    return True
+
+
+def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
         probe_tool_roundtrip,
@@ -804,13 +829,17 @@ def _measure_capabilities(client, name: str) -> dict:
     # round-trip is stored; a 429, a shape error or an advertised flag leaves
     # the deployment unknown, which a tool-required tier excludes.
     tool = probe_tool_roundtrip(client, name)
-    if tool.get("verified"):
+    if tool.get("verified") and _attributed(tool, identifier):
         measured["tool_calling"] = {
             "status": tool["status"],
             "verified": True,
             "method": tool.get("method"),
             "reason": tool.get("reason"),
         }
+    elif tool.get("verified"):
+        # The round-trip finished somewhere else in the group; that says
+        # nothing about this deployment.
+        measured["tool_attribution"] = tool.get("reason")
     return measured
 
 
@@ -829,6 +858,8 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
               "endpoints": measured["endpoints"]}
     if tool.get("verified"):
         record["tool_calling"] = tool["status"]
+    if measured.get("tool_attribution"):
+        record["tool_attribution"] = measured["tool_attribution"]
     if len(patch["model_info"]) == 1:
         record["detail"] = "no_evidence"
         return record
@@ -860,7 +891,7 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
         identifier = _chat_identifier(row)
         if not identifier:
             continue
-        measured = _measure_capabilities(client, name)
+        measured = _measure_capabilities(client, name, identifier)
         if measured.get("remove"):
             results.append(remove_deployment(client, row, "discovery_404"))
             continue

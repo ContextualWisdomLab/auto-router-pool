@@ -537,6 +537,22 @@ def supported_endpoints(client: Client, model: str):
     return found
 
 
+def _post_with_headers(client, path: str, body, timeout: float):
+    """``(payload, headers)`` from a client that may only implement ``post``.
+
+    The lite clients used by callers and fixtures predate ``request_with_headers``
+    and speak only the body, so the served-deployment headers are optional:
+    absent headers mean "could not attribute the answer", never "wrong server".
+    """
+    sender = getattr(client, "post_with_headers", None)
+    if sender is None:
+        return client.post(path, body, timeout=timeout), {}
+    result = sender(path, body, timeout=timeout)
+    if isinstance(result, tuple) and len(result) == 2:
+        return result
+    return result, {}
+
+
 TOOL_PROBE_NAME = "auto_pool_probe"
 TOOL_PROBE_NONCE = "auto-pool-tool-probe"
 TOOL_PROBE = {
@@ -567,8 +583,8 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
     The returned record is what ``model_info.tool_calling`` stores, so a later
     solve can read activation evidence instead of an advertised flag.
     """
-    first = client.post(
-        "/v1/chat/completions",
+    first, first_headers = _post_with_headers(
+        client, "/v1/chat/completions",
         {
             "model": model,
             "messages": [
@@ -586,11 +602,27 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         },
         timeout=PROBE_TIMEOUT,
     )
+    if not isinstance(first, dict):
+        first, first_headers = {}, {}
+    # Which deployment actually answered, and whether the gateway had to retry
+    # or fall back to reach it. A fallback's success says nothing about the
+    # deployment being probed, so the caller refuses to store that evidence.
+    served = {"served": first_headers.get("x-litellm-model-id"),
+              "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
+              "retries": first_headers.get("x-litellm-attempted-retries")}
     status = first.get("error_status")
     if status is not None:
         if status in (400, 422):
+            # A spent key budget is not a capability verdict: LiteLLM returns it
+            # as an ordinary 400/422 body, and storing "unsupported" would drop
+            # a tool-capable deployment from every tool tier.
+            if budget_exceeded(error_message(first.get("error_body"))):
+                return {"status": "unknown", "verified": False,
+                        "method": "tool_roundtrip", "reason": "budget_exceeded",
+                        **served}
             return {"status": "unsupported", "verified": True,
-                    "method": "tool_roundtrip", "reason": f"http_{status}"}
+                    "method": "tool_roundtrip", "reason": f"http_{status}",
+                    **served}
         return {"status": "unknown", "verified": False,
                 "method": "tool_roundtrip", "reason": f"http_{status}"}
     choices = first.get("choices")
@@ -598,30 +630,46 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         # A shape error or an empty body proves nothing about the capability.
         return {"status": "unknown", "verified": False,
                 "method": "tool_roundtrip", "reason": "malformed_response"}
-    message = choices[0].get("message") or {}
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": "malformed_response"}
     calls = message.get("tool_calls") or []
+    if not isinstance(calls, list):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": "malformed_response"}
     if not calls:
         # A text answer that merely describes a call is an imitation, not proof.
         return {"status": "unsupported", "verified": True,
-                "method": "tool_roundtrip", "reason": "no_tool_call"}
+                "method": "tool_roundtrip", "reason": "no_tool_call",
+                **served}
     call = calls[0]
-    function = call.get("function") or {}
+    if not isinstance(call, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": "malformed_response"}
+    function = call.get("function")
+    if not isinstance(function, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": "malformed_response"}
     if function.get("name") != TOOL_PROBE_NAME:
         return {"status": "unsupported", "verified": True,
-                "method": "tool_roundtrip", "reason": "wrong_function"}
+                "method": "tool_roundtrip", "reason": "wrong_function",
+                **served}
     try:
         arguments = json.loads(function.get("arguments") or "")
     except (TypeError, ValueError):
         arguments = None
     if not isinstance(arguments, dict) or arguments.get("nonce") != nonce:
         return {"status": "unsupported", "verified": True,
-                "method": "tool_roundtrip", "reason": "bad_arguments"}
+                "method": "tool_roundtrip", "reason": "bad_arguments",
+                **served}
     call_id = call.get("id")
     if not call_id:
         return {"status": "unsupported", "verified": True,
-                "method": "tool_roundtrip", "reason": "missing_call_id"}
-    second = client.post(
-        "/v1/chat/completions",
+                "method": "tool_roundtrip", "reason": "missing_call_id",
+                **served}
+    second, second_headers = _post_with_headers(
+        client, "/v1/chat/completions",
         {
             "model": model,
             "messages": [
@@ -641,20 +689,31 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         },
         timeout=PROBE_TIMEOUT,
     )
+    if not isinstance(second, dict):
+        second, second_headers = {}, {}
+    served.setdefault("final_served", second_headers.get("x-litellm-model-id"))
     status = second.get("error_status")
     if status is not None:
         return {"status": "unknown", "verified": False,
-                "method": "tool_roundtrip", "reason": f"final_http_{status}"}
+                "method": "tool_roundtrip", "reason": f"final_http_{status}",
+                **served}
     choices = second.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return {"status": "unknown", "verified": False,
-                "method": "tool_roundtrip", "reason": "malformed_final"}
-    final = (choices[0].get("message") or {}).get("content")
+                "method": "tool_roundtrip", "reason": "malformed_final",
+                **served}
+    final_message = choices[0].get("message")
+    if not isinstance(final_message, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": "malformed_final",
+                **served}
+    final = final_message.get("content")
     if not isinstance(final, str) or not final.strip():
         return {"status": "unsupported", "verified": True,
-                "method": "tool_roundtrip", "reason": "empty_final_answer"}
+                "method": "tool_roundtrip", "reason": "empty_final_answer",
+                **served}
     return {"status": "supported", "verified": True,
-            "method": "tool_roundtrip", "reason": "ok"}
+            "method": "tool_roundtrip", "reason": "ok", **served}
 
 
 def probe(client: Client, model: str):

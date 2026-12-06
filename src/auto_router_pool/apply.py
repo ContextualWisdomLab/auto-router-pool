@@ -478,29 +478,51 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     kinds = group_kinds(rows, catalog)
     owned = set(handoffs)
     pruned = []
-    for source, targets in list(edges.items()):
-        if source in aliases:
-            pruned.extend({"source": source, "target": target} for target in targets)
-            del edges[source]
-            continue
-        keep = [
-            target for target in targets
-            if (target, source) not in owned and target not in aliases
+
+    def admissible(source, target):
+        return (
+            (target, source) not in owned
+            and target not in aliases
             and kinds.get(target, "chat") == kinds.get(source, "chat")
-            and (source not in tool_sources or tool_ready(target))
-        ]
-        if len(keep) == len(targets):
-            continue
-        pruned.extend(
-            {"source": source, "target": target}
-            for target in targets if target not in keep
+            and (source not in tool_reach or tool_ready(target))
         )
-        if keep:
-            edges[source] = keep
-        else:
-            del edges[source]
+
+    # Every group a tool-bearing request can reach, not just the tier members
+    # that start the chain: LiteLLM applies the failed target's own fallbacks
+    # next, so A -> B -> C is one request path. Pruning only A's edges would
+    # leave C reachable from B, and B is not itself a tool source. The set is
+    # grown from the surviving edges and the pass repeats until it stops
+    # changing, because removing an edge can only shrink what is reachable.
+    tool_reach = set(tool_sources)
+    changed = True
+    while changed:
+        changed = False
+        for source, targets in list(edges.items()):
+            if source in aliases:
+                pruned.extend({"source": source, "target": target} for target in targets)
+                del edges[source]
+                changed = True
+                continue
+            keep = [target for target in targets if admissible(source, target)]
+            if len(keep) != len(targets):
+                pruned.extend(
+                    {"source": source, "target": target}
+                    for target in targets if target not in keep
+                )
+                if keep:
+                    edges[source] = keep
+                else:
+                    del edges[source]
+                changed = True
+            if source in tool_reach:
+                for target in keep:
+                    if target not in tool_reach:
+                        tool_reach.add(target)
+                        changed = True
     added = []
     for source, target in handoffs:
+        if source in tool_reach and not tool_ready(target):
+            continue
         if target in (edges.get(source) or []):
             continue
         if _reaches(edges, target, source):
@@ -774,7 +796,7 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     failure modes a routed request cannot report as cleanly as a static map.
     """
     from . import contracts
-    from .tiers import ROUTERS, tier_contract
+    from .tiers import ROUTERS, enforced_contract
 
     watched = set(router_names) or set(ROUTERS)
     inventory = contracts.inventory(rows)
@@ -813,8 +835,26 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
         if default and default not in live:
             issues.append(f"{name}: default model {default} is blocked")
         violations = []
+        # The default path answers without a tier, so a tool-bearing request that
+        # lands there needs the same proof a tool tier does. Checking only the
+        # tier members let a retained default keep serving tool calls after the
+        # tier map around it had been tightened.
+        if default and default in live:
+            reasons = contracts.verdict(
+                contracts.text(tools=True), inventory.get(default)
+            )
+            if reasons:
+                violations.append({
+                    "tier": "default",
+                    "model": default,
+                    "contract": contracts.text(tools=True)["version"],
+                    "reasons": reasons,
+                })
+                issues.append(
+                    f"{name}: default model {default} violates the tool contract"
+                )
         for tier, entries in tiers.items():
-            contract = tier_contract(name, tier)
+            contract = enforced_contract(name, tier)
             if contract is None:
                 continue
             for member in entries or []:
