@@ -387,7 +387,9 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     return kept
 
 
-def redundant(tier_plan: dict, units: dict, gaps=None) -> dict:
+def redundant(
+    tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1
+) -> dict:
     """Keep only the tiers that have a fallback unit behind them.
 
     A tier is a fallback list: its members are tried in order for the same
@@ -399,10 +401,19 @@ def redundant(tier_plan: dict, units: dict, gaps=None) -> dict:
     behind it. A tier that fails the count is withheld and the reason is
     reported; the router's declared fallback tier serves those requests.
 
+    Media tiers do not count toward chat survivability, and withholding must
+    not leave fewer than ``min_tiers`` text tiers when the measured plan has
+    enough text tiers to meet that floor (e.g. LiteLLM rejects custom
+    ``tier_definitions`` below ``MIN_TIERS``).
+
     ``units`` maps a model group to its non-blocked deployment count. A group
     the rows do not describe counts as one deployment (the member itself),
     because an unknown count is not evidence of redundancy.
     """
+    text_tiers = {
+        tier: entries for tier, entries in tier_plan.items()
+        if tier not in MEDIA_TIERS
+    }
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
@@ -423,18 +434,29 @@ def redundant(tier_plan: dict, units: dict, gaps=None) -> dict:
             "units": total,
             "reason": "one deployment and no fallback",
         })
-    if kept:
+    kept_text = {
+        tier: entries for tier, entries in kept.items()
+        if tier not in MEDIA_TIERS
+    }
+    required_text = min(max(1, int(min_tiers)), len(text_tiers))
+    if len(kept_text) >= required_text:
         if gaps is not None:
             gaps.extend(withheld)
         return kept
-    # Withholding every tier would leave the router with nothing to dispatch to,
-    # which is a worse failure than the one being avoided. The measured tiers are
-    # published and the missing guarantee is reported instead.
+    # Withholding down to zero text tiers (leaving only media tiers or nothing)
+    # or below ``min_tiers`` text tiers on a custom-tier router leaves the router
+    # unable to serve or rejected at load time. Publish the measured tiers and
+    # report the missing redundancy guarantee instead.
     if gaps is not None and withheld:
         gaps.append({
             "tier": "*",
-            "kept": [],
-            "reason": "no tier has a fallback unit; publishing the measured tiers",
+            "kept": list(tier_plan),
+            "withheld": [item["tier"] for item in withheld],
+            "reason": (
+                "no text tier has a fallback unit; publishing the measured tiers"
+                if not kept_text
+                else f"fewer than {required_text} redundant text tiers; publishing the measured tiers"
+            ),
         })
     return dict(tier_plan)
 
@@ -752,6 +774,7 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
     classifier that errors still lands on a tier that can answer.
     """
     published = [tier for tier in tier_map if tier in definitions]
+    text_published = [tier for tier in published if tier not in MEDIA_TIERS]
     return {
         "tier_definitions": [
             {"name": tier, "description": definitions[tier]} for tier in published
@@ -761,7 +784,10 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
         ),
         "classification_prompt": prompt,
         "fallback_tier": (
-            fallback if fallback in published else (published[0] if published else None)
+            fallback if fallback in published else (
+                text_published[0] if text_published
+                else (published[0] if published else None)
+            )
         ),
     }
 

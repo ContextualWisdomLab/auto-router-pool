@@ -981,6 +981,42 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(output["status"]["pool-embed"], "not_chat")
 
+    def test_auto_keeps_min_tiers_when_only_one_text_tier_is_redundant(self):
+        from auto_router_pool import tiers as tiers_mod
+
+        self.rows.append({
+            "model_name": "pool-budget",
+            "model_info": {"id": "pool-budget-2", "max_input_tokens": 400000},
+        })
+        measured = {
+            "auto": {
+                tiers_mod.T_CHAT: [("pool-budget", "high")],
+                tiers_mod.T_CODE: [("pool-primary", "medium")],
+                tiers_mod.T_OPS: [("pool-primary", "high")],
+            },
+            "auto-classify": {"MEDIUM": [("pool-budget", "high")]},
+            "auto-strix": {"MEDIUM": [("pool-primary", "medium")]},
+            "auto-advisor": {"MEDIUM": [("pool-budget", "high")]},
+        }
+        seen_min_tiers = []
+        real_redundant = cli.redundant
+
+        def spy(tier_map, units, gaps=None, *, min_tiers=1):
+            seen_min_tiers.append(min_tiers)
+            return real_redundant(tier_map, units, gaps, min_tiers=min_tiers)
+
+        with mock.patch.object(cli, "routers", return_value=measured),                 mock.patch.object(cli, "redundant", side_effect=spy):
+            code, output = self.refresh("--apply")
+
+        self.assertEqual(code, 0)
+        self.assertIn(cli.MIN_TIERS, seen_min_tiers)
+        definitions = self.router["litellm_params"]["complexity_router_config"]["tier_definitions"]
+        self.assertEqual(len(definitions), 3)
+        self.assertTrue(any(
+            gap.get("tier") == "*" and "fewer than" in gap.get("reason", "")
+            for gap in output["tier_gaps"]
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()
