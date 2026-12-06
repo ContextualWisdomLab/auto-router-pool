@@ -294,6 +294,41 @@ def top_effort(variants: dict) -> str:
     return max(ranked)[1] if ranked else "xhigh"
 
 
+def survivor(name: str, merged=None) -> str:
+    """The final construct a merge chain ends at.
+
+    Merges can chain (``science -> agentic -> code``) when different model
+    subsets support each relation. Following only one edge would land on a
+    construct the audit already removed, and the tier would look unmeasured.
+    The walk is followed to its end with a cycle guard, so a malformed map
+    cannot loop. The map is the audit's own same-direction output, never a
+    written-down alias.
+    """
+    seen: set[str] = set()
+    while name in (merged or {}) and name not in seen:
+        seen.add(name)
+        name = merged[name]
+    return name
+
+
+def _canonical(dimensions, merged=None) -> tuple:
+    """A tier's constructs after the coverage audit's merge, in order.
+
+    ``coverage.audit`` merges a construct that orders the population exactly
+    like another: the pair is one measurement, not two. A tier defined on the
+    merged name therefore requires the surviving construct, and asking for the
+    retired name would withhold a tier the population did measure. The map is
+    the audit's own output, never a written-down alias, and it is followed to
+    the final survivor so a chained merge does not name a retired coordinate.
+    """
+    out = []
+    for name in dimensions or ():
+        name = survivor(name, merged)
+        if name not in out:
+            out.append(name)
+    return tuple(out)
+
+
 def _compact(tier_map: dict) -> dict:
     """Drop padded, duplicate and empty entries, preserving routing order.
 
@@ -314,7 +349,8 @@ def _compact(tier_map: dict) -> dict:
 
 
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
-         gaps=None, router=None, tier=None, evidence=None, excluded=None):
+         gaps=None, router=None, tier=None, evidence=None, excluded=None,
+         merged=None):
     """Top tier: equal-score placement, or no tier at all.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -328,7 +364,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     models = [models_by_role[role] for role in roles]
     if not ladders:
         return []
-    asked = TIER_DIMENSIONS.get(router, {}).get(tier)
+    asked = _canonical(TIER_DIMENSIONS.get(router, {}).get(tier), merged)
     # The vector is used when the ladder carries it. An aggregate ladder has no
     # task dimension to constrain, so the published index is the single
     # dimension in play; that is a different measurement, not a template. A task
@@ -338,12 +374,12 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     if asked and measured_dimensions(ladders):
         absent = sorted(set(asked) - measured_dimensions(ladders))
         if absent:
-            # The routing category is narrowed to the constructs the population
-            # measured, and the narrowing is reported: a coordinate with no
-            # measurement cannot set a floor, and publishing the tier on the
-            # aggregate instead would rank models on something the tier is not
-            # defined by.
-            kept_dims = [name for name in asked if name in measured_dimensions(ladders)]
+            # The tier is defined on the whole construct vector. A ladder that
+            # did not measure one of them cannot certify a floor for the tier
+            # at all: publishing on the remaining coordinates would rank models
+            # on a different construct and admit a cheap candidate that never
+            # measured the missing one. The tier is withheld, and the missing
+            # evidence is named.
             if gaps is not None:
                 gaps.append({
                     "router": router,
@@ -352,11 +388,15 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
                     "floor": None,
                     "candidates": len(models),
                     "kept": [],
-                    "narrowed": absent,
-                    "reason": "the task ladder does not measure: " + ",".join(absent),
+                    "missing_evidence": absent,
+                    "reason": (
+                        "the task ladder does not measure: " + ",".join(absent)
+                        + "; the tier is withheld"
+                    ),
                 })
-            asked = kept_dims or None
+            return []
     elif asked:
+        # Aggregate ladder: the published index is the one measured dimension.
         asked = None
     placed = place(
         models, ladders, band, mix, free_models, dimensions=asked,
@@ -462,12 +502,13 @@ def redundant(
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
-              gaps=None, router=None, evidence=None, excluded=None):
+              gaps=None, router=None, evidence=None, excluded=None,
+              merged=None):
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
-        evidence, excluded,
+        evidence, excluded, merged,
     )
 
 
@@ -553,7 +594,8 @@ TIER_DIMENSIONS = {
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
-                  gaps=None, evidence=None, anchors=None) -> dict:
+                  gaps=None, evidence=None, anchors=None,
+                  constraints=None, merged=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -612,26 +654,74 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                         "reason": "the anchor model violates the tier contract",
                     })
                 continue
-        dimensions = TIER_DIMENSIONS.get(name, {}).get(tier)
+        dimensions = _canonical(TIER_DIMENSIONS.get(name, {}).get(tier), merged)
         if isinstance(floor, dict) and dimensions:
-            # A construct the anchor did not measure has no floor to set. It is
-            # not imputed and not silently dropped: the tier's definition is
-            # narrowed to the coordinates the population measured, and the
-            # omission is published so the routing category matches what was
-            # actually measured. With nothing measured the tier is withheld.
+            # A construct the anchor did not measure has no floor to set. The
+            # tier is defined on the whole vector, so the tier is withheld
+            # instead of being narrowed to the coordinates that happen to be
+            # present: a narrowed tier is a different construct, and it would
+            # admit a cheap candidate that never measured the missing one.
             missing = [dim for dim in dimensions if dim not in floor]
-            floor = {dim: floor[dim] for dim in dimensions if dim in floor}
-            if missing and gaps is not None and floor:
+            if missing:
+                if gaps is not None:
+                    gaps.append({
+                        "router": name,
+                        "tier": tier,
+                        "role": role,
+                        "floor": {
+                            key: round(value, 2)
+                            for key, value in floor.items()
+                        },
+                        "candidates": len(ladders),
+                        "kept": [],
+                        "missing_evidence": missing,
+                        "reason": (
+                            "the anchor did not measure: " + ",".join(missing)
+                            + "; the tier is withheld"
+                        ),
+                    })
+                if constraints is not None:
+                    constraints.append({
+                        "router": name,
+                        "tier": tier,
+                        "role": role,
+                        "feasible": False,
+                        "floor": dict(floor),
+                        "missing_evidence": missing,
+                        "members": [],
+                    })
+                continue
+            floor = {dim: floor[dim] for dim in dimensions}
+        elif dimensions and measured_dimensions(ladders):
+            # The population measures task constructs but the anchor floor is a
+            # scalar. A scalar is AA's aggregate index and is not comparable to
+            # a construct the tier requires, so the tier is withheld rather
+            # than published on an unrelated scale.
+            if gaps is not None:
                 gaps.append({
                     "router": name,
                     "tier": tier,
                     "role": role,
-                    "floor": {key: round(value, 2) for key, value in floor.items()},
+                    "floor": floor if not isinstance(floor, dict) else None,
                     "candidates": len(ladders),
                     "kept": [],
-                    "narrowed": missing,
-                    "reason": "the anchor did not measure: " + ",".join(missing),
+                    "missing_evidence": list(dimensions),
+                    "reason": (
+                        "the anchor reports no construct vector; "
+                        "the tier is withheld"
+                    ),
                 })
+            if constraints is not None:
+                constraints.append({
+                    "router": name,
+                    "tier": tier,
+                    "role": role,
+                    "feasible": False,
+                    "floor": None,
+                    "missing_evidence": list(dimensions),
+                    "members": [],
+                })
+            continue
         if not floor:
             if gaps is not None:
                 gaps.append({
@@ -652,6 +742,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             slack = dimensional_resolution(ladders, floor)
         else:
             slack = assign_resolution(ladders)
+        receipt: list[dict] = []
         picked = members(
             ladders, floor, mix,
             allow=lambda model, tier=tier: allow(tier, model),
@@ -659,7 +750,23 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             caps=(caps or {}).get(role),
             slack=slack,
             admit=_admits(name, tier, evidence, rejected),
+            report=receipt,
         )
+        if constraints is not None:
+            constraints.append({
+                "router": name,
+                "tier": tier,
+                "role": role,
+                "feasible": bool(picked),
+                "floor": (
+                    dict(floor) if isinstance(floor, dict) else floor
+                ),
+                "slack": (
+                    dict(slack) if isinstance(slack, dict) else slack
+                ),
+                "kept": [model for model, _ in picked],
+                "members": receipt,
+            })
         if picked:
             out[tier] = picked
             continue
@@ -702,6 +809,7 @@ def auto_tiers(
     free_models=(),
     gaps=None,
     evidence=None,
+    merged=None,
 ):
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     specialized = specialized or {}
@@ -713,7 +821,7 @@ def auto_tiers(
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
-            evidence,
+            evidence, None, merged,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -837,6 +945,8 @@ def routers(
     evidence=None,
     excluded=None,
     anchors=None,
+    constraints=None,
+    merged=None,
 ):
     """Map router name -> tier spec.
 
@@ -871,7 +981,7 @@ def routers(
         # on the published aggregate.
         "auto": auto_tiers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
-            specialized, free_models, gaps, evidence,
+            specialized, free_models, gaps, evidence, merged,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -887,6 +997,8 @@ def routers(
                 gaps=gaps,
                 evidence=evidence,
                 anchors=(anchors or {}).get(name),
+                constraints=constraints,
+                merged=merged,
             )
             for name, tier_map in maps.items()
         }
@@ -899,6 +1011,13 @@ def routers(
                 # predictable labels, not the cheapest model that answers.
                 () if name == "auto-classify" else free_models,
                 admit=_grow_admit(name, evidence, excluded),
+                caps=(
+                    lambda tier, plan=TIER_FLOORS.get(name, {}),
+                    here=task_caps.get(name) or caps or {}:
+                    here.get(plan.get(tier))
+                ),
+                router=name,
+                constraints=constraints,
             )
             for name, tier_map in maps.items()
         }

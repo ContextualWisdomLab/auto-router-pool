@@ -30,6 +30,7 @@ from .assign import (
     set_reasoning_multipliers, set_token_mix, traffic_mix,
 )
 from .psychometrics import link, load_base_form, scale_report
+from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
@@ -114,7 +115,7 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    dimension_map, policies, redundant, routers,
+    dimension_map, policies, redundant, routers, survivor,
 )
 
 
@@ -337,7 +338,7 @@ def load_json(path: Path) -> dict:
 
 def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
-    pool: dict | None = None,
+    pool: dict | None = None, tiers: dict | None = None,
 ):
     state = {
         "fingerprint": fingerprint_value,
@@ -346,9 +347,59 @@ def save_state(
     }
     if pool:
         state["pool"] = pool
+    if tiers:
+        # The compiled tier map is kept so the next run can publish a field-by-
+        # field diff instead of inferring what moved from its own member lists.
+        state["tiers"] = {
+            router: {
+                tier: [[model, effort] for model, effort in entries]
+                for tier, entries in tier_map.items()
+            }
+            for router, tier_map in tiers.items()
+        }
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
     jsonstore.write_atomic(path, state)
+
+
+def merge_survivors(merged_constructs: dict) -> dict:
+    """``{merged: final survivor}`` for same-direction merges only.
+
+    A *reversed* overlap is the same information on an inverted scale, so
+    replacing the merged name with the survivor would turn a lower bound into
+    the opposite inequality. Those names are not substituted: the tier keeps
+    its original coordinate and is withheld if nothing measured it. A chain of
+    same-direction merges is followed to its final survivor, because an
+    intermediate name is already retired.
+    """
+    raw = {
+        name: fact["into"]
+        for name, fact in (merged_constructs or {}).items()
+        if isinstance(fact, dict)
+        and fact.get("into")
+        and fact.get("direction") == "same"
+    }
+    return {name: survivor(name, raw) for name in raw}
+
+
+def linked_dimensions(router_name: str, distinct, survivors: dict) -> dict:
+    """One router's constructs, normalized to survivors before linking.
+
+    A tier can require a survivor its own ``dimension_map`` never listed (for
+    example ``broad`` merged into ``agentic`` for ``auto-advisor``). Building
+    the per-router ladder from the original names would leave that requirement
+    unlinked and withhold the tier even though the population measured it, so
+    the requirement is normalized to the survivor first and then checked
+    against the audit's distinct set.
+    """
+    names = {
+        (survivors or {}).get(name, name) for name in dimension_map(router_name)
+    }
+    return {
+        name: TASK_DIMENSIONS[name]
+        for name in sorted(names)
+        if name in distinct
+    }
 
 
 def csv(value) -> tuple[str, ...]:
@@ -1008,6 +1059,7 @@ def run(args) -> int:
     # moves the top by less than the roster can resolve from re-shuffling the
     # pool (and concentrating traffic on the model that won the last tie).
     previous_pool = state.get("pool") or {}
+    previous_tiers = state.get("tiers") or {}
 
     status: dict[str, str] = {}
     probe_failures: dict[str, str] = {}
@@ -1343,11 +1395,14 @@ def run(args) -> int:
     task_ladders, task_floors, task_caps = {}, {}, {}
     task_anchors: dict = {}
     score_link: dict = {}
+    merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
-        dimensions = {
-            name: field for name, field in dimension_map(router_name).items()
-            if name in distinct_dimensions
-        }
+        # A merged construct is linked under its survivor, before the ladder is
+        # built: otherwise a tier requiring the survivor is withheld even when
+        # the population measured it.
+        dimensions = linked_dimensions(
+            router_name, distinct_dimensions, merged_survivors
+        )
         scale = scale_report(base_form, population, dimensions)
         # A construct whose anchors reverse an order the base form resolves is
         # not comparable this tick; it is withheld from the equating instead of
@@ -1425,6 +1480,10 @@ def run(args) -> int:
     # Tiers the measurements could not fill are withheld; collect the reasons so
     # an absent tier is explained instead of a template quietly standing in.
     tier_gaps: list[dict] = []
+    # One receipt per tier: the floor, the measured resolution (slack), every
+    # candidate's admission or the reason it lost, and the absence of a
+    # required measurement. It is deterministic, so two runs can be diffed.
+    tier_constraints: list[dict] = []
     # The output/tool contract is a hard coefficient of the membership program:
     # a deployment with no proof for the tier's operation and output family is
     # compiled out before the price program sees it, and every rejection keeps
@@ -1450,6 +1509,8 @@ def run(args) -> int:
         mix=token_mix,
         evidence=capability_evidence,
         excluded=contract_excluded,
+        constraints=tier_constraints,
+        merged=merged_survivors,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
@@ -1469,6 +1530,45 @@ def run(args) -> int:
         )
         for router, tier_map in router_map.items()
     }
+    # A deterministic comparison against the plan the previous tick compiled:
+    # membership, rung and fallback-order changes, with no inference from the
+    # candidate list. The first run has no predecessor and reports no change.
+    plan_diff = tier_diff(
+        {
+            router: {
+                tier: [(model, effort) for model, effort in entries]
+                for tier, entries in tier_map.items()
+            }
+            for router, tier_map in previous_tiers.items()
+        },
+        router_map,
+    )
+    # The price authority behind every placed member, so a plan differing only
+    # in provenance (billed vs pinned vs ladder) is visible as such.
+    price_sources = {
+        model: price_source(
+            model, effort, candidates, group_prices,
+            measured_prices, scored_via,
+        )
+        for tier_map in router_map.values()
+        for entries in tier_map.values()
+        for model, effort in entries
+    }
+    # Per-role feasibility and slack on the same floors the tiers used. The
+    # task vector wins when it exists; the aggregate index is the one dimension
+    # of a roster that has no task ladder, and is named as such.
+    # The role receipts use the same linked ladder the tier floors came from;
+    # comparing a raw task score to a percentile floor would report a
+    # measurement mismatch that is really a unit mismatch.
+    linked = task_ladders.get("auto")
+    role_floors = task_floors.get("auto") if linked else anchor_floors
+    role_report = role_feasibility(
+        assigned, role_floors, capacities=measured_limits, rates=rates,
+        # The role program priced its rungs from the benchmark ladder, not
+        # from the gateway probe or the pinned list; the receipt names that
+        # source. Tier ordering keeps its own measured > pinned > ladder order.
+        ladders=candidates, linked=linked,
+    )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
     # The default path has no tier config, so it answers at the model's own
@@ -1733,6 +1833,13 @@ def run(args) -> int:
         # Constraints the role program had to relax: the roster could not meet
         # every separation or capacity floor it asked for.
         "role_gaps": role_gaps,
+        # Deterministic receipts: the plan diff against the previous compiled
+        # tick, per-role slack and feasibility, each tier's admission reasons,
+        # and the authority behind every price in the plan.
+        "plan_diff": plan_diff,
+        "role_feasibility": role_report,
+        "tier_constraints": tier_constraints,
+        "price_sources": price_sources,
         "traffic_in_use": (
             "unknown" if in_use is None else sorted(in_use)
         ),
@@ -1767,7 +1874,9 @@ def run(args) -> int:
     pending = fallback_pending or limits_pending or bool(auto_fallbacks)
     if not changes and not (args.apply and pending):
         if not fallback_pending:
-            save_state(state_path, current_fp, hashes, pool=pool)
+            save_state(
+                state_path, current_fp, hashes, pool=pool, tiers=router_map
+            )
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
         return 0
 
@@ -1820,7 +1929,7 @@ def run(args) -> int:
         return 1
 
     clock.mark("routing")
-    save_state(state_path, current_fp, hashes, pool=pool)
+    save_state(state_path, current_fp, hashes, pool=pool, tiers=router_map)
     # A route that was accepted but does not dispatch is not an applied tick:
     # the marker stays so the next run retries, and the exit code says so.
     routing = output.get("routing") or {}
