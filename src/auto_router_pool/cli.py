@@ -540,6 +540,14 @@ def parse_args(argv=None):
         help="tune retries, cooldowns, timeouts and routing from recent spend logs",
     )
     parser.add_argument(
+        "--audit", action="store_true",
+        help="inventory and probe every registered deployment endpoint, then exit",
+    )
+    parser.add_argument(
+        "--audit-receipt", type=Path, default=None,
+        help="read verified tool evidence from this audit receipt before solving",
+    )
+    parser.add_argument(
         "--prices", type=Path, default=None,
         help="pinned LiteLLM price map for --live-fallbacks",
     )
@@ -706,6 +714,25 @@ def run(args) -> int:
         group_aliases = retirements.derived_aliases(rows)
         aliases_source = "registry"
     clock.mark("aliases")
+
+    if args.audit:
+        # The audit is a receipt over every row, not a candidate shortlist. It
+        # exits before any planning so an inspection run never writes a tier.
+        from .audit import run as audit_run
+
+        receipt = audit_run(rows, litellm, aliases=set(group_aliases or ()))
+        print(json.dumps({"audit": receipt}, ensure_ascii=False))
+        return 0 if receipt["totals"]["accounted"] else 1
+
+    audit_applied = 0
+    if args.audit_receipt:
+        # A receipt is only evidence for the deployments it measured; applying
+        # it writes verified tool records into these rows, which is what the
+        # contract program compiles. Declared metadata is never promoted.
+        from .audit import apply as audit_apply
+        from .audit import load as audit_load
+
+        rows, audit_applied = audit_apply(rows, audit_load(args.audit_receipt))
 
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
@@ -1698,6 +1725,7 @@ def run(args) -> int:
         "capability_contracts": {
             "version": contracts.CONTRACT_VERSION,
             "excluded": contract_excluded,
+            "audit_receipt": {"applied": audit_applied},
         },
         # Constraints the role program had to relax: the roster could not meet
         # every separation or capacity floor it asked for.
