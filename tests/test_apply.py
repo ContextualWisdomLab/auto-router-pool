@@ -53,7 +53,7 @@ class FrozenClient(FakeClient):
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
-    """``auto`` is a chat router; media tiers are additive."""
+    """``auto`` is a chat router; a media tier never makes a map publishable."""
 
     def rows(self):
         return [
@@ -283,11 +283,16 @@ class ContractTest(unittest.TestCase):
     def test_contract_is_written_with_the_tiers(self):
         rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
         contract = {
-            "tier_definitions": [{"name": tiers.T_SIMPLE, "description": "d"}],
+            "tier_definitions": [
+                {"name": tiers.T_SIMPLE, "description": "d"},
+                {"name": tiers.T_CHAT, "description": "d"},
+            ],
             "fallback_tier": tiers.T_SIMPLE,
         }
         changes = apply.plan(
-            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+            rows,
+            {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("small", "low")]}},
+            "small",
             extras={"auto": contract},
         )
         self.assertTrue(changes)
@@ -299,12 +304,35 @@ class ContractTest(unittest.TestCase):
             {"session_affinity": True, "classifier_fallback": "default_model"}
         )
         changes = apply.plan(
-            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
-            extras={"auto": {"tier_definitions": [{"name": tiers.T_SIMPLE, "description": "d"}]}},
+            rows,
+            {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("small", "low")]}},
+            "small",
+            extras={"auto": {"tier_definitions": [
+                {"name": tiers.T_SIMPLE, "description": "d"},
+                {"name": tiers.T_CHAT, "description": "d"},
+            ]}},
         )
         config = changes[0]["config"]
         self.assertFalse(config["session_affinity"])
         self.assertNotIn("classifier_fallback", config)
+
+    def test_a_single_tier_definition_is_refused_not_written(self):
+        # The engine rejects fewer than two custom definitions. With media tiers
+        # withheld from a chat router, one live text tier is a state this writer
+        # must report and keep the live map for, not pad or push at the server.
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CHAT: [("small", "low")]}}, "small",
+            extras={"auto": {"tier_definitions": [
+                {"name": tiers.T_CHAT, "description": "d"},
+            ]}},
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["router"], "auto")
+        self.assertEqual(refused[0]["reason"], "too_few_tier_definitions")
+        self.assertEqual(refused[0]["definitions"], 1)
 
     def test_matching_contract_needs_no_write(self):
         rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]

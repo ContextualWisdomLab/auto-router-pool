@@ -117,8 +117,10 @@ the same model at `max`.
    does not score falls back to original input price and name.
 
    Image, video, audio/transcription and OCR groups use the same comparison.
-   Image and video feed their own router tiers; audio and OCR are ranked and
-   reported in `specialized` but have no complexity-router tier yet. Scores are
+   Image, video, audio and OCR are ranked and reported in `specialized`; none
+   has a complexity-router tier, because every managed router is called through
+   chat completions or responses and a media tier cannot serve such a request
+   (see `docs/capability-contracts.md`, "Router caller operation"). Scores are
    pinned from the Artificial Analysis Image, Video and Speech-to-Text
    leaderboards (audio is `100 - AA-WER`) and can be overridden in
    `<home>/auto-pool-modality-benchmarks.json`. OCR has no public benchmark, so
@@ -401,11 +403,14 @@ cannot answer a text request at all.
 | `복잡한 코딩·시스템 설계·기업 지식 업무` | several systems, trade-offs, design or root cause |
 | `최고난도 추론·심층 연구·복잡한 장기 작업` | no known path, long verification, competing hypotheses |
 | `이미지·화면 해석·화면 조작` | image or screen *input*, text answer |
-| `이미지 생성·편집` | image *output* |
-| `비디오 생성·편집` | video *output* |
 
-Precedence is fixed so nearly every request lands in exactly one tier: output
-modality, then media input with a text answer, then code/tools, then text shape,
+The image-output and video-output tiers are not in this list: `auto` is reached
+through chat completions or responses, and a request that arrives there can only
+be answered with text (see `docs/capability-contracts.md`). Their generators are
+reported in `specialized`.
+
+Precedence is fixed so nearly every request lands in exactly one tier: media
+input with a text answer, then code/tools, then text shape,
 with `대화·요약·번역·창작 텍스트` as the catch-all. A tier with no model is dropped
 instead of published empty, which is the failure mode that makes classification
 fall through; the catch-all is also the `fallback_tier`, so a classifier that

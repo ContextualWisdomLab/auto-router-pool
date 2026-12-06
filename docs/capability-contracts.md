@@ -38,6 +38,39 @@ until that inventory exists.
 An image or screen **input** is not an image-output contract: the vision tier
 still promises a text answer.
 
+## Router caller operation (endpoint eligibility)
+
+Every managed router is called through chat completions or the Responses API
+(`tiers.ROUTER_OPERATION`). LiteLLM's complexity router classifies only
+`messages` (or Responses `input`): its pre-routing hook never sees the endpoint,
+and `/v1/images/generations` reaches it with the literal placeholder
+`messages=[{"role": "user", "content": "prompt"}]`, so the real generation
+request cannot be classified at all. Whatever tier the classifier picks, the
+request that follows is a chat or responses request.
+
+A tier is therefore eligible for a router only when its contract `operation`
+equals the router's caller operation (`tiers.reachable`). The rows marked
+`/v1/images/generations` and `/v1/videos/generations` above stay in the table as
+the contract a *generator* must satisfy, but they fail that test on every
+managed router, so for each of their members `x <= 0` is fixed before the price
+program (`tiers._reachable_tiers` in `routers()`): the tier is not placed, not
+defined, not exemplified, and the classifier prompt does not name it. Live on
+2026-12-07 03:12 and 03:20 KST the classifier sent plain chat and `/v1/responses`
+requests, with tools and reasoning, to those tiers and the gateway answered 400
+("This model does not serve chat", "not available on this endpoint",
+`reasoning_effort` unsupported).
+
+* The media family is still solved and reported as `specialized`; it is only not
+  compiled into a chat router. A router whose callers use an image or video
+  endpoint would be the place to publish it.
+* `apply.tier_integrity` reports a live tier that fails the test as
+  `unreachable_tiers` and an issue, so a map written before this rule shows up
+  until the next apply replaces it.
+* The engine needs at least two custom `tier_definitions`
+  (`tiers.MIN_TIER_DEFINITIONS`). With the media tiers gone, `auto` with fewer
+  than two live text tiers is refused (`too_few_tier_definitions`) and the live
+  map is retained; it is not padded and no fallback chain is added.
+
 ## How the coefficient is applied
 
 `contracts.inventory(rows)` records one entry per registered deployment row.

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .pool import decision_classifier, row_kind
 from . import contracts
-from .tiers import build, publishable
+from .tiers import MIN_TIER_DEFINITIONS, build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -213,9 +213,11 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
         row = by_name.get(name)
         if not row:
             continue
-        # The media tiers are additive to ``auto``. A map without a text tier
-        # would replace the chat path with generators, so it is not a plan this
-        # writer can publish; the router keeps its last validated text tiers.
+        # A map without a text tier is not a plan this writer can publish: the
+        # router keeps its last validated text tiers. (Media tiers never reach
+        # this point on a chat router -- ``routers()`` withholds them -- but a
+        # caller that passes one directly is still refused when nothing else
+        # is published.)
         if not publishable(name, tier_map, unavailable):
             if refused is not None:
                 refused.append({"router": name, "reason": "no_text_tier"})
@@ -237,6 +239,17 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                         "default": current, "violations": broken,
                     })
                 continue
+        definitions = (extras or {}).get(name, {}).get("tier_definitions")
+        if definitions is not None and len(definitions) < MIN_TIER_DEFINITIONS:
+            # The engine rejects a custom definition list shorter than this, and
+            # a router whose callers all send text must not be padded with a tier
+            # that cannot serve them. The live map is kept, and the gap reported.
+            if refused is not None:
+                refused.append({
+                    "router": name, "reason": "too_few_tier_definitions",
+                    "definitions": len(definitions),
+                })
+            continue
         tiers, configs = build(tier_map, supports)
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
         # LiteLLM picks a capable tier model for context compaction when no
@@ -859,7 +872,10 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     failure modes a routed request cannot report as cleanly as a static map.
     """
     from . import contracts
-    from .tiers import ROUTERS, enforced_contract, serves_text
+    from .tiers import (
+        ROUTER_OPERATION, ROUTERS, enforced_contract, reachable, serves_text,
+        tier_contract,
+    )
 
     watched = set(router_names) or set(ROUTERS)
     inventory = contracts.inventory(rows)
@@ -927,7 +943,23 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
                 issues.append(
                     f"{name}: default model {default} violates the tool contract"
                 )
+        unreachable = []
         for tier, entries in tiers.items():
+            if not reachable(name, tier):
+                # A live tier that serves another operation than the router's
+                # callers use is a tier a classifier can pick and nothing can
+                # answer: the request that follows is a chat or responses call.
+                operation = (tier_contract(name, tier) or {}).get("operation")
+                unreachable.append({
+                    "tier": tier,
+                    "operation": operation,
+                    "router_operation": ROUTER_OPERATION.get(name),
+                })
+                issues.append(
+                    f"{name}: tier {tier} serves {operation}, "
+                    f"not {ROUTER_OPERATION.get(name)}"
+                )
+                continue
             contract = enforced_contract(name, tier)
             if contract is None:
                 continue
@@ -953,6 +985,7 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
             "missing": missing,
             "blocked": dead,
             "contract_violations": violations,
+            "unreachable_tiers": unreachable,
         }
     return {"ok": not issues and bool(routers), "issues": issues, "routers": routers}
 
