@@ -525,3 +525,26 @@ class MeasuredPriceOrderTest(unittest.TestCase):
             tier_map, None, ladders, scored_via={"alias"}
         )
         self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["own", "alias"])
+
+
+class ZeroUnitTextTierTest(unittest.TestCase):
+    def test_a_known_empty_text_tier_is_never_published(self):
+        plan = {
+            "대화·요약·번역·창작 텍스트": [("gpt-6-luna", "low")],
+            "복잡한 코딩·시스템 설계·기업 지식 업무": [("a", "low"), ("b", "low")],
+            "이미지 생성·편집": [("image", None)],
+        }
+        kept = tiers.redundant(plan, {"gpt-6-luna": 0, "a": 1, "b": 1})
+        self.assertNotIn("대화·요약·번역·창작 텍스트", kept)
+        self.assertIn("복잡한 코딩·시스템 설계·기업 지식 업무", kept)
+        self.assertIn("이미지 생성·편집", kept)
+
+    def test_zero_live_text_tiers_leave_only_media(self):
+        plan = {
+            "대화·요약·번역·창작 텍스트": [("gpt-6-luna", "low")],
+            "이미지 생성·편집": [("image", None)],
+        }
+        kept = tiers.redundant(plan, {"gpt-6-luna": 0, "image": 2})
+        self.assertNotIn("대화·요약·번역·창작 텍스트", kept)
+        self.assertIn("이미지 생성·편집", kept)
+        self.assertFalse(tiers.publishable("auto", kept))

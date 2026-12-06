@@ -61,12 +61,18 @@ class MediaOnlyPlanTest(unittest.TestCase):
             model("small", 400000),
         ]
 
-    def test_publishable_requires_a_text_tier_only_for_auto(self):
+    def test_publishable_requires_a_live_text_tier_for_every_router(self):
         self.assertFalse(tiers.publishable("auto", {tiers.T_IMAGE: []}))
         self.assertTrue(
             tiers.publishable("auto", {tiers.T_CHAT: [("small", "low")], tiers.T_IMAGE: []})
         )
-        self.assertTrue(tiers.publishable("auto-classify", {}))
+        self.assertFalse(tiers.publishable("auto-classify", {}))
+        self.assertTrue(
+            tiers.publishable("auto-classify", {"MEDIUM": [("small", "low")]})
+        )
+        self.assertFalse(
+            tiers.publishable("auto-classify", {"MEDIUM": [("small", "low")]}, {"small"})
+        )
 
     def test_a_media_only_auto_map_is_not_written(self):
         changes = apply.plan(

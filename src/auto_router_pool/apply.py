@@ -166,7 +166,8 @@ _HARD_ROWS = ("no_deployment_evidence", "output_mismatch")
 _TEXT_KINDS = ("chat", "responses")
 
 
-def incumbent_violations(rows: list[dict], inventory: dict, name: str | None) -> list[str]:
+def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
+                         unavailable=()) -> list[str]:
     """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
     only if it still satisfies every constraint).
 
@@ -174,11 +175,14 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None) ->
     operation, so it is an output mismatch even though its contract evidence is
     merely unverified; ``pool.row_kind`` reads the same registration and
     modality claims the planner uses, so a media model labelled ``chat`` is
-    caught the same way.
+    caught the same way. A group in cooldown or with no live deployment has
+    availability 0, which is the same hard row as a block.
     """
     if not name:
         return ["no_default"]
     reasons = list(contracts.verdict(contracts.text(), inventory.get(name)) or [])
+    if name in set(unavailable or ()):
+        reasons.append("no_deployment_evidence")
     for row in rows:
         if row.get("model_name") != name or (row.get("model_info") or {}).get("blocked"):
             continue
@@ -191,7 +195,8 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None) ->
 
 
 def plan(rows: list[dict], routers: dict, default: str, classifier=None,
-         extras: dict | None = None, refused: list | None = None):
+         extras: dict | None = None, refused: list | None = None,
+         unavailable=()):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -211,7 +216,7 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
         # The media tiers are additive to ``auto``. A map without a text tier
         # would replace the chat path with generators, so it is not a plan this
         # writer can publish; the router keeps its last validated text tiers.
-        if not publishable(name, tier_map):
+        if not publishable(name, tier_map, unavailable):
             if refused is not None:
                 refused.append({"router": name, "reason": "no_text_tier"})
             continue
@@ -224,7 +229,7 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
             current = (row["litellm_params"]["complexity_router_config"]).get(
                 "default_model"
             )
-            broken = incumbent_violations(rows, inventory, current)
+            broken = incumbent_violations(rows, inventory, current, unavailable)
             if broken:
                 if refused is not None:
                     refused.append({

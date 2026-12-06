@@ -72,6 +72,7 @@ from .maintenance import (
     provider_prefix_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
+    cooldown_lookup,
 )
 from .modality_benchmarks import load as load_modality_benchmarks
 from .pool import (
@@ -85,6 +86,8 @@ from .pool import (
     pick_classifier,
     pick_default,
     pick_micro,
+    live_units,
+    unavailable_groups,
     score_hashes,
     stable_deployments,
     batch_models,
@@ -1517,12 +1520,9 @@ def run(args) -> int:
     # deployment is a single point of failure, and `auto` has no separate
     # fallback group by design, so such a tier is withheld and its requests land
     # on the router's declared fallback tier.
-    units: dict[str, int] = {}
-    for row in rows:
-        name = row.get("model_name")
-        if not name or (row.get("model_info") or {}).get("blocked"):
-            continue
-        units[name] = units.get(name, 0) + 1
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
+    units = live_units(rows, cooled_ids)
+    unavailable = unavailable_groups(rows, cooled_ids)
     router_map = {
         router: redundant(
             tier_map, units, tier_gaps,
@@ -1535,7 +1535,7 @@ def run(args) -> int:
     # patch would replace every chat tier with an image or video generator, and
     # the declared fallback tier would be one of them. The writer refuses it,
     # and the reason is reported here rather than left as a silent no-op.
-    if not publishable("auto", router_map.get("auto", {})):
+    if not publishable("auto", router_map.get("auto", {}), unavailable):
         tier_gaps.append({
             "router": "auto",
             "tier": None,
@@ -1616,8 +1616,14 @@ def run(args) -> int:
         default, default_note = pick_default(
             rows, default_candidates,
             [primary[0], premium[0], runner_up, budget[0]],
-            floor=budget[2],
+            floor=budget[2], unavailable=unavailable,
         )
+        if not default:
+            default = None
+            default_note = {
+                "basis": default_note.get("basis") or "unavailable",
+                "effort": None, "index": None,
+            }
     else:
         # Nothing proved text output and a tool round-trip, so there is no
         # admissible default. Leave the live value untouched and report it;
@@ -1688,11 +1694,15 @@ def run(args) -> int:
     refused_routers: list[dict] = []
     changes = plan(
         rows, router_map, default, classifier,
-        extras=policies(router_map), refused=refused_routers,
+        extras=policies(router_map, unavailable=unavailable),
+        refused=refused_routers, unavailable=unavailable,
     )
     clock.mark("plan")
     summary = {
         "catalogue": source,
+        # False when Redis answered; True when the lookup failed open
+        # and cooldown was not compiled as availability 0 this tick.
+        "no_cooldown_evidence": not cooldown_evidence,
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already
