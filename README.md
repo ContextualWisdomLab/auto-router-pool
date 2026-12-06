@@ -575,6 +575,18 @@ fallbacks, or budgets. With that evidence split and the read-back check, a cron
 entry can carry `--apply`; a preview (`--tune` without `--apply`) still prints
 the same proposal when a change is worth reviewing first.
 
+### Per-attempt traces and task cost
+
+The spend log answers what a row cost, not what a task cost. `python3 -m
+auto_router_pool.ledger --ledger traces.jsonl --export --report report.json`
+keeps one redacted record per attempt (hashed task, request, parent and
+deployment; fixed stage and reason slugs; no payloads), then reconciles it per
+task: ordered definition→judge→escalation chains, invoice and price-estimate
+costs summed separately, paid and unbilled failures counted apart, and cache
+reads/writes kept disjoint from uncached input. A partial export writes
+`complete=false` plus a resumable page cursor instead of reporting its own sum
+as the total. See [docs/attempt-ledger.md](docs/attempt-ledger.md).
+
 ## Cost order inside a tier
 
 A tier is a fallback list, so its order is a price decision: LiteLLM tries the
