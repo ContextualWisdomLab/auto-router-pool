@@ -519,16 +519,30 @@ def redundant(
             # into a rejected request. Media tiers are kept as measured.
             kept[tier] = entries
             continue
-        total = sum(max(1, int(units.get(model) or 0)) for model, _ in entries)
+        # A group in ``units`` with count 0 is known-empty (blocked or in
+        # cooldown), not unknown: it contributes no unit. An unlisted group
+        # still counts as one, because an unknown count is not evidence of
+        # emptiness.
+        def _units(model):
+            return int(units[model]) if model in units else 1
+
+        live_entries = [
+            (model, effort) for model, effort in entries if _units(model) > 0
+        ]
+        total = sum(_units(model) for model, _ in live_entries)
         if total >= 2:
-            kept[tier] = entries
+            kept[tier] = live_entries
             continue
         withheld.append({
             "tier": tier,
             "kept": [],
             "withheld": [model for model, _ in entries],
             "units": total,
-            "reason": "one deployment and no fallback",
+            "reason": (
+                "no live deployment"
+                if total <= 0
+                else "one deployment and no fallback"
+            ),
         })
     kept_text = {
         tier: entries for tier, entries in kept.items()
@@ -539,22 +553,47 @@ def redundant(
         if gaps is not None:
             gaps.extend(withheld)
         return kept
-    # Withholding down to zero text tiers (leaving only media tiers or nothing)
-    # or below ``min_tiers`` text tiers on a custom-tier router leaves the router
-    # unable to serve or rejected at load time. Publish the measured tiers and
-    # report the missing redundancy guarantee instead.
+    # A text tier with availability 0 is never published just to meet the
+    # floor: that would put a group LiteLLM will refuse ("No deployments
+    # available") in the catch-all slot. Fragile (1-unit) measured text tiers
+    # may still be published when withholding would drop below ``min_tiers``.
+    measured_alive = {}
+    for tier, entries in measured_text.items():
+        live = [
+            (model, effort) for model, effort in entries
+            if (int(units[model]) if model in units else 1) > 0
+        ]
+        if live:
+            measured_alive[tier] = live
+    published = dict(kept)
+    for tier, entries in measured_alive.items():
+        if tier not in published:
+            published[tier] = entries
+    published_text = {
+        tier: entries for tier, entries in published.items()
+        if not is_media("auto", tier)
+    }
     if gaps is not None and withheld:
         gaps.append({
             "tier": "*",
-            "kept": list(tier_plan),
+            "kept": list(published),
             "withheld": [item["tier"] for item in withheld],
             "reason": (
-                "no text tier has a fallback unit; publishing the measured tiers"
-                if not kept_text
-                else f"fewer than {required_text} redundant text tiers; publishing the measured tiers"
+                "no text tier has a live unit"
+                if not published_text
+                else f"fewer than {required_text} redundant text tiers; publishing live text tiers"
             ),
         })
-    return dict(tier_plan)
+    if published_text:
+        # Keep media tiers as measured: a modality request cannot use a text
+        # catch-all. Dead text tiers stay out.
+        for tier, entries in kept.items():
+            if is_media("auto", tier):
+                published[tier] = entries
+        return published
+    # No live text tier at all: refuse by returning no text tiers (media only
+    # or empty). publishable() then blocks the write.
+    return {tier: entries for tier, entries in kept.items() if is_media("auto", tier)}
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
@@ -969,18 +1008,36 @@ def is_media(router: str, tier: str) -> bool:
     return contract is not None and contract.get("output") != contracts.TEXT
 
 
-def text_tiers(tier_map: dict, router: str = "auto") -> dict:
+def member_name(entry) -> str | None:
+    """The group name of a tier member, however the map spells the entry."""
+    if isinstance(entry, str):
+        return entry or None
+    if isinstance(entry, (list, tuple)) and entry:
+        return entry[0] or None
+    if isinstance(entry, dict):
+        return entry.get("model_name") or entry.get("model")
+    return None
+
+
+def text_tiers(tier_map: dict, router: str = "auto", unavailable=()) -> dict:
     """Text-contract tiers that have members, in their published order.
 
     An empty tier is withheld, not published, so it cannot hold a slot.
+    Members that are unavailable this tick (blocked or in cooldown) are dropped
+    first: a tier whose only member cannot answer is empty, not a catch-all.
     """
-    return {
-        tier: entries for tier, entries in tier_map.items()
-        if entries and serves_text(router, tier)
-    }
+    skip = set(unavailable or ())
+    out = {}
+    for tier, entries in (tier_map or {}).items():
+        if not serves_text(router, tier):
+            continue
+        kept = [entry for entry in (entries or []) if member_name(entry) not in skip]
+        if kept:
+            out[tier] = kept
+    return out
 
 
-def publishable(router: str, tier_map: dict) -> bool:
+def publishable(router: str, tier_map: dict, unavailable=()) -> bool:
     """Feasibility of the router's text slot (ADR 0002: infeasible -> no new assignment).
 
     ``auto`` carries the image and video tiers, but it is still a chat router:
@@ -988,10 +1045,11 @@ def publishable(router: str, tier_map: dict) -> bool:
     With none, the program has no solution for that slot, and the router keeps
     its last validated text tiers rather than publishing an unroutable map.
     """
-    return router != "auto" or bool(text_tiers(tier_map, router))
+    return router != "auto" or bool(text_tiers(tier_map, router, unavailable))
 
 
-def fallback_slot(router: str, tier_map: dict, declared: str | None) -> str | None:
+def fallback_slot(router: str, tier_map: dict, declared: str | None,
+                  unavailable=()) -> str | None:
     """The catch-all slot ``y[t]``: ``sum_t y[t] = 1`` over text-contract tiers only.
 
     A request the classifier cannot place can be any chat request, so a tier
@@ -1003,14 +1061,14 @@ def fallback_slot(router: str, tier_map: dict, declared: str | None) -> str | No
     eligible tier means the slot is infeasible and ``None`` is returned: never a
     media or uncontracted tier.
     """
-    eligible = text_tiers(tier_map, router)
+    eligible = text_tiers(tier_map, router, unavailable)
     if declared in eligible:
         return declared
     return next(iter(eligible), None)
 
 
 def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
-             fallback: str, router: str = "auto") -> dict:
+             fallback: str, router: str = "auto", unavailable=()) -> dict:
     """Classifier contract that must travel with the tier map.
 
     LiteLLM rejects a tier map that does not cover every defined tier, so the
@@ -1028,12 +1086,13 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
         ),
         "classification_prompt": prompt,
         "fallback_tier": fallback_slot(
-            router, {tier: tier_map[tier] for tier in published}, fallback
+            router, {tier: tier_map[tier] for tier in published}, fallback,
+            unavailable=unavailable,
         ),
     }
 
 
-def policies(maps: dict) -> dict:
+def policies(maps: dict, unavailable=()) -> dict:
     """Per-router settings written in the same patch as the tiers.
 
     Only ``auto`` carries operator-defined tiers and its own classifier prompt:
@@ -1043,7 +1102,8 @@ def policies(maps: dict) -> dict:
     out = {}
     if "auto" in maps:
         out["auto"] = contract(
-            maps["auto"], AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT
+            maps["auto"], AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT,
+            unavailable=unavailable,
         )
     for name in ("auto-strix", "auto-advisor"):
         if name in maps:

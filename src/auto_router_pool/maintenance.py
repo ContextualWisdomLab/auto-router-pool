@@ -497,6 +497,35 @@ def redis_command(*args, config: dict | None = None,
     return json.loads(lines[1])
 
 
+def cooldown_ids(rows: list[dict], config: dict | None = None) -> set[str]:
+    """Deployment ids LiteLLM is currently holding in cooldown.
+
+    Read-only: a GET of each roster id's cooldown key. A missing or unreadable
+    Redis is treated as no evidence, so this function never invents a cooldown
+    and never blocks a later probe-based check from doing the work instead.
+    """
+    try:
+        config = config or redis_config(REDIS_CONF)
+    except (OSError, KeyError, IndexError, ValueError):
+        return set()
+    found: set[str] = set()
+    seen: set[str] = set()
+    for row in rows or []:
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier or identifier in seen:
+            continue
+        seen.add(identifier)
+        try:
+            raw = redis_command(
+                "GET", "deployment:" + identifier + ":cooldown", config=config
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError):
+            continue
+        if raw:
+            found.add(identifier)
+    return found
+
+
 def _probe_fixture(client, model: str, prompt: str, expected: str) -> dict:
     result = client.post(
         "/v1/chat/completions",

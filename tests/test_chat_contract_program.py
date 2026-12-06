@@ -158,3 +158,96 @@ class AppliedConfigIntegrityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnavailableCapacityTest(unittest.TestCase):
+    """A cooldown or "No deployments available" group has availability 0."""
+
+    def test_unavailable_group_is_not_the_default(self):
+        from auto_router_pool import pool
+        strong = {"low": {"index": 20, "input": 1, "output": 1}}
+        weak = {"low": {"index": 12, "input": 0.1, "output": 0.1}}
+        picked, note = pool.pick_default(
+            [], {"gpt-6-luna": weak, "gemini-3.5-flash-lite": strong},
+            ["gpt-6-luna", "gemini-3.5-flash-lite"],
+            unavailable={"gpt-6-luna"},
+        )
+        self.assertEqual(picked, "gemini-3.5-flash-lite")
+        self.assertNotEqual(note.get("basis"), "unavailable")
+
+    def test_all_unavailable_makes_the_default_slot_infeasible(self):
+        from auto_router_pool import pool
+        variants = {"low": {"index": 20, "input": 1, "output": 1}}
+        picked, note = pool.pick_default(
+            [], {"gpt-6-luna": variants, "other": variants},
+            ["gpt-6-luna"],
+            unavailable={"gpt-6-luna", "other"},
+        )
+        self.assertEqual(picked, "")
+        self.assertEqual(note["basis"], "unavailable")
+
+    def test_cooled_deployments_make_the_group_unavailable(self):
+        from auto_router_pool import pool
+        rows = [
+            model("gpt-6-luna", 100000, blocked=False),
+        ]
+        rows[0]["model_info"]["id"] = "luna-1"
+        rows.append(model("gpt-6-luna", 100000, blocked=False))
+        rows[1]["model_info"]["id"] = "luna-2"
+        self.assertEqual(pool.unavailable_groups(rows, {"luna-1", "luna-2"}), {"gpt-6-luna"})
+        self.assertEqual(pool.live_units(rows, {"luna-1", "luna-2"})["gpt-6-luna"], 0)
+        self.assertEqual(pool.unavailable_groups(rows, {"luna-1"}), set())
+
+    def test_catch_all_skips_a_text_tier_whose_only_member_is_unavailable(self):
+        plan = {
+            tiers.T_CHAT: [("gpt-6-luna", "low")],
+            tiers.T_CODE: [("grok-4.7", "low")],
+            tiers.T_IMAGE: [("image", None)],
+        }
+        self.assertEqual(
+            tiers.fallback_slot("auto", plan, tiers.T_CHAT, unavailable={"gpt-6-luna"}),
+            tiers.T_CODE,
+        )
+        self.assertTrue(tiers.publishable("auto", plan, {"gpt-6-luna"}))
+        self.assertNotIn(tiers.T_CHAT, tiers.text_tiers(plan, "auto", {"gpt-6-luna"}))
+
+    def test_media_only_plus_unavailable_text_is_not_publishable(self):
+        plan = {tiers.T_CHAT: [("gpt-6-luna", "low")], tiers.T_IMAGE: [("image", None)]}
+        self.assertFalse(tiers.publishable("auto", plan, {"gpt-6-luna"}))
+        self.assertIsNone(
+            tiers.fallback_slot("auto", plan, tiers.T_CHAT, {"gpt-6-luna"})
+        )
+
+    def test_plan_refuses_an_unavailable_incumbent_when_no_default_is_solved(self):
+        from test_apply import model, router
+        rows = [
+            router("auto", 500000, {tiers.T_CHAT: [("coder", "low")]}, "gpt-6-luna"),
+            model("coder", 500000),
+            model("gpt-6-luna", 500000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CHAT: [("coder", "low")], tiers.T_CODE: [("coder", "low")]}},
+            None, refused=refused, unavailable={"gpt-6-luna"},
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "default_violates_hard_rows")
+        self.assertIn("no_deployment_evidence", refused[0]["violations"])
+
+    def test_solved_default_replaces_an_unavailable_incumbent(self):
+        from test_apply import model, router
+        plan = {tiers.T_CODE: [("coder", "low")], tiers.T_CHAT: [("gpt-6-luna", "low")]}
+        rows = [
+            router("auto", 500000, plan, "gpt-6-luna"),
+            model("coder", 500000),
+            model("gpt-6-luna", 500000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": plan}, "coder",
+            extras=tiers.policies({"auto": plan}, unavailable={"gpt-6-luna"}),
+            refused=refused, unavailable={"gpt-6-luna"},
+        )
+        self.assertEqual(refused, [])
+        self.assertEqual(changes[0]["config"]["default_model"], "coder")
+        self.assertEqual(changes[0]["config"]["fallback_tier"], tiers.T_CODE)
