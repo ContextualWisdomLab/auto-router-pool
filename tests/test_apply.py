@@ -44,6 +44,42 @@ class FrozenClient(FakeClient):
         self.patches.append(body)
 
 
+class MediaOnlyPlanTest(unittest.TestCase):
+    """``auto`` is a chat router; media tiers are additive."""
+
+    def rows(self):
+        return [
+            router("auto", 400000, {"SIMPLE": [("small", "low")]}),
+            model("small", 400000),
+        ]
+
+    def test_publishable_requires_a_text_tier_only_for_auto(self):
+        self.assertFalse(tiers.publishable("auto", {tiers.T_IMAGE: []}))
+        self.assertTrue(
+            tiers.publishable("auto", {tiers.T_CHAT: [], tiers.T_IMAGE: []})
+        )
+        self.assertTrue(tiers.publishable("auto-classify", {}))
+
+    def test_a_media_only_auto_map_is_not_written(self):
+        changes = apply.plan(
+            self.rows(),
+            {"auto": {tiers.T_IMAGE: [("image", "")]}},
+            "small",
+        )
+        self.assertEqual(changes, [])
+
+    def test_a_text_tier_keeps_the_map_publishable(self):
+        changes = apply.plan(
+            self.rows(),
+            {"auto": {
+                tiers.T_CHAT: [("small", "low")],
+                tiers.T_IMAGE: [("image", "")],
+            }},
+            "small",
+        )
+        self.assertEqual(len(changes), 1)
+
+
 class ContextCapTest(unittest.TestCase):
     def test_smallest_solver_window_wins(self):
         rows = [model("router", 500000, TIERS), model("small", 131072), model("large", 400000)]
