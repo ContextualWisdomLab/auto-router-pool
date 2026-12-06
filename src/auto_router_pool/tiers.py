@@ -970,11 +970,12 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
             examples[tier] for tier in published if tier in examples
         ),
         "classification_prompt": prompt,
+        # The catch-all must be able to answer a chat request. A media tier is
+        # never one: with no text tier published there is no fallback at all,
+        # and the caller refuses to publish such a router (``apply.plan``).
         "fallback_tier": (
-            fallback if fallback in published else (
-                text_published[0] if text_published
-                else (published[0] if published else None)
-            )
+            fallback if fallback in text_published
+            else (text_published[0] if text_published else None)
         ),
     }
 
