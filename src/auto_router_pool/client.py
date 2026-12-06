@@ -537,6 +537,126 @@ def supported_endpoints(client: Client, model: str):
     return found
 
 
+TOOL_PROBE_NAME = "auto_pool_probe"
+TOOL_PROBE_NONCE = "auto-pool-tool-probe"
+TOOL_PROBE = {
+    "type": "function",
+    "function": {
+        "name": TOOL_PROBE_NAME,
+        "description": "Return the nonce this probe supplied.",
+        "parameters": {
+            "type": "object",
+            "properties": {"nonce": {"type": "string"}},
+            "required": ["nonce"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NONCE):
+    """Prove this deployment completes a real tool round-trip.
+
+    A 200, a plain-text imitation of a call, or a silently ignored ``tools``
+    field is not a pass. The call must name the probe function, carry the
+    nonce in a parseable argument object, supply the result under the same
+    ``tool_call_id``, and receive a non-empty final answer. A 400/422 is a
+    verified negative (this endpoint does not take tools); a 429/5xx is
+    ``unknown`` because it says nothing about the capability.
+
+    The returned record is what ``model_info.tool_calling`` stores, so a later
+    solve can read activation evidence instead of an advertised flag.
+    """
+    first = client.post(
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}.",
+                }
+            ],
+            "tools": [TOOL_PROBE],
+            "tool_choice": {
+                "type": "function",
+                "function": {"name": TOOL_PROBE_NAME},
+            },
+            "cache": dict(NO_CACHE),
+        },
+        timeout=PROBE_TIMEOUT,
+    )
+    status = first.get("error_status")
+    if status is not None:
+        if status in (400, 422):
+            return {"status": "unsupported", "verified": True,
+                    "method": "tool_roundtrip", "reason": f"http_{status}"}
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": f"http_{status}"}
+    choices = first.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        # A shape error or an empty body proves nothing about the capability.
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": "malformed_response"}
+    message = choices[0].get("message") or {}
+    calls = message.get("tool_calls") or []
+    if not calls:
+        # A text answer that merely describes a call is an imitation, not proof.
+        return {"status": "unsupported", "verified": True,
+                "method": "tool_roundtrip", "reason": "no_tool_call"}
+    call = calls[0]
+    function = call.get("function") or {}
+    if function.get("name") != TOOL_PROBE_NAME:
+        return {"status": "unsupported", "verified": True,
+                "method": "tool_roundtrip", "reason": "wrong_function"}
+    try:
+        arguments = json.loads(function.get("arguments") or "")
+    except (TypeError, ValueError):
+        arguments = None
+    if not isinstance(arguments, dict) or arguments.get("nonce") != nonce:
+        return {"status": "unsupported", "verified": True,
+                "method": "tool_roundtrip", "reason": "bad_arguments"}
+    call_id = call.get("id")
+    if not call_id:
+        return {"status": "unsupported", "verified": True,
+                "method": "tool_roundtrip", "reason": "missing_call_id"}
+    second = client.post(
+        "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}.",
+                },
+                message,
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps({"nonce": nonce, "ok": True}),
+                },
+            ],
+            "tools": [TOOL_PROBE],
+            "cache": dict(NO_CACHE),
+        },
+        timeout=PROBE_TIMEOUT,
+    )
+    status = second.get("error_status")
+    if status is not None:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": f"final_http_{status}"}
+    choices = second.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "reason": "malformed_final"}
+    final = (choices[0].get("message") or {}).get("content")
+    if not isinstance(final, str) or not final.strip():
+        return {"status": "unsupported", "verified": True,
+                "method": "tool_roundtrip", "reason": "empty_final_answer"}
+    return {"status": "supported", "verified": True,
+            "method": "tool_roundtrip", "reason": "ok"}
+
+
 def probe(client: Client, model: str):
     """One-token round trip that must be served by ``model`` itself.
 

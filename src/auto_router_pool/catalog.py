@@ -784,17 +784,34 @@ def _chat_identifier(row: dict) -> str | None:
 
 def _measure_capabilities(client, name: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
-    from .client import probe_with_usage, supported_endpoints, supported_efforts
+    from .client import (
+        probe_tool_roundtrip,
+        probe_with_usage,
+        supported_endpoints,
+        supported_efforts,
+    )
 
     ok, reason, _ = probe_with_usage(client, name)
     if not ok:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
         return {"remove": reason == "unavailable_404", "reason": reason}
-    return {
+    measured = {
         "levels": supported_efforts(client, name),
         "endpoints": supported_endpoints(client, name),
     }
+    # Text output and tool calling are independent dimensions. Only a verified
+    # round-trip is stored; a 429, a shape error or an advertised flag leaves
+    # the deployment unknown, which a tool-required tier excludes.
+    tool = probe_tool_roundtrip(client, name)
+    if tool.get("verified"):
+        measured["tool_calling"] = {
+            "status": tool["status"],
+            "verified": True,
+            "method": tool.get("method"),
+            "reason": tool.get("reason"),
+        }
+    return measured
 
 
 def _store_capabilities(client, name: str, identifier: str, measured: dict) -> dict:
@@ -804,9 +821,14 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
         patch["model_info"]["reasoning_effort_levels"] = measured["levels"]
     if measured["endpoints"]:
         patch["model_info"]["supported_endpoints"] = measured["endpoints"]
+    tool = measured.get("tool_calling") or {}
+    if tool.get("verified"):
+        patch["model_info"]["tool_calling"] = tool
     record = {"model": name, "action": "capabilities",
               "effort_levels": measured["levels"],
               "endpoints": measured["endpoints"]}
+    if tool.get("verified"):
+        record["tool_calling"] = tool["status"]
     if len(patch["model_info"]) == 1:
         record["detail"] = "no_evidence"
         return record

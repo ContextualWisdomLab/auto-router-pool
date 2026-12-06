@@ -790,7 +790,8 @@ def roles(ladders: dict, previous: dict | None = None,
 
 
 def members(ladders: dict, floor, mix=None, allow=None,
-            free_models=(), caps=None, slack=0.0, ceiling=None) -> list[tuple]:
+            free_models=(), caps=None, slack=0.0, ceiling=None,
+            admit=None, excluded=None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -816,6 +817,13 @@ def members(ladders: dict, floor, mix=None, allow=None,
     A model that does not report a required coordinate is ineligible. Missing
     evidence is not a zero and is never imputed: imputation would fabricate the
     measurement the tier is supposed to rest on.
+
+    ``admit`` is the tier's output/tool contract. It returns ``None`` when no
+    contract applies or a list of exclusion reasons; a nonempty list is the
+    fixed 0/1 coefficient ``x <= 0`` for this model, compiled in before the
+    price program runs so an incompatible sibling is never the cheapest
+    feasible answer. ``excluded`` receives ``{"model", "reasons"}`` so the
+    exclusion stays auditable.
     """
     asked = _vector(floor, fill=float("-inf"))
     room = _vector(slack)
@@ -824,6 +832,12 @@ def members(ladders: dict, floor, mix=None, allow=None,
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
             continue
+        if admit is not None:
+            reasons = admit(name)
+            if reasons:
+                if excluded is not None:
+                    excluded.append({"model": name, "reasons": list(reasons)})
+                continue
         eligible = []
         for rung in _rungs(variants or {}):
             scores = _scores(rung)
@@ -899,7 +913,7 @@ def _within_caps(rung: dict, caps) -> bool:
 
 
 def place(models, ladders: dict, band=None, mix=None,
-          free_models=(), dimensions=None) -> dict:
+          free_models=(), dimensions=None, admit=None, excluded=None) -> dict:
     """Frontier placement as a vector program with the roster's own floor.
 
     The tier's floor is the best measured coordinate minus one measured
@@ -920,7 +934,23 @@ def place(models, ladders: dict, band=None, mix=None,
     measured ladder at all. A single member is a valid answer: a tier of one is
     a measured member with no interchangeable fallback, and inventing siblings
     would fabricate the equality the tier rests on.
+
+    ``admit`` is the tier's output/tool contract, applied before the frontier
+    floor is taken: an incompatible deployment is not allowed to set the target
+    the compatible members are then measured against.
     """
+    blocked = []
+    if admit is not None:
+        allowed = []
+        for model in models:
+            reasons = admit(model)
+            if reasons:
+                blocked.append({"model": model, "reasons": list(reasons)})
+                if excluded is not None:
+                    excluded.append({"model": model, "reasons": list(reasons)})
+            else:
+                allowed.append(model)
+        models = allowed
     rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
     rated = [model for model in models if rungs[model]]
     unrated = [model for model in models if not rungs[model]]
@@ -944,6 +974,7 @@ def place(models, ladders: dict, band=None, mix=None,
         "spread": 0.0,
         "skipped": [],
         "unrated": unrated,
+        "excluded": blocked,
     }
     if not rated:
         return empty
@@ -999,6 +1030,7 @@ def place(models, ladders: dict, band=None, mix=None,
         "spread": spread,
         "skipped": [model for model in rated if model not in chosen],
         "unrated": unrated,
+        "excluded": blocked,
     }
 
 
@@ -1011,6 +1043,7 @@ def grow(
     mix=None,
     allow=None,
     free_models=(),
+    admit=None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -1029,8 +1062,15 @@ def grow(
         name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
     }
     grown = {}
+    # ``admit`` is called as ``admit(tier, model)``; a contract is per tier.
+    per_tier_admit = admit
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
+        if per_tier_admit is not None:
+            kept = [
+                (model, effort) for model, effort in kept
+                if not per_tier_admit(tier, model)
+            ]
         if not rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
             continue
@@ -1074,6 +1114,10 @@ def grow(
             allow=(lambda model: allow(tier, model)) if allow else None,
             free_models=free_models, slack=0.0,
             ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
+            admit=(
+                (lambda model, t=tier: per_tier_admit(t, model))
+                if per_tier_admit else None
+            ),
         )
         room = len(extra) if limit is None else min(limit - len(kept), len(extra))
         grown[tier] = _free_first(kept + extra[:room], free_models)

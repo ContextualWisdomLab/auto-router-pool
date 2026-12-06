@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
+from . import contracts
 from . import coverage
 from . import jsonstore
 from . import retirements
@@ -1392,6 +1393,12 @@ def run(args) -> int:
     # Tiers the measurements could not fill are withheld; collect the reasons so
     # an absent tier is explained instead of a template quietly standing in.
     tier_gaps: list[dict] = []
+    # The output/tool contract is a hard coefficient of the membership program:
+    # a deployment with no proof for the tier's operation and output family is
+    # compiled out before the price program sees it, and every rejection keeps
+    # its reason for the report.
+    contract_excluded: list[dict] = []
+    capability_evidence = contracts.inventory(rows)
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1408,6 +1415,8 @@ def run(args) -> int:
         scored_via=scored_via,
         gaps=tier_gaps,
         mix=token_mix,
+        evidence=capability_evidence,
+        excluded=contract_excluded,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
@@ -1431,10 +1440,32 @@ def run(args) -> int:
     # Cheapest model that still meets the budget tier's measured index. The
     # default path must be good enough, not the frontier: ranking by index here
     # made every classifier miss a premium call.
-    default, default_note = pick_default(
-        rows, candidates, [primary[0], premium[0], runner_up, budget[0]],
-        floor=budget[2],
-    )
+    # The default path answers without a tier, so a tool-bearing request can
+    # land on it: its candidates must prove text output and a tool round-trip
+    # before the cheapest one is chosen. An incompatible group is omitted at
+    # compilation time, exactly as in the tier program.
+    default_contract = contracts.text(tools=True)
+    default_candidates = {
+        name: variants for name, variants in candidates.items()
+        if contracts.admitted(default_contract, capability_evidence.get(name))
+    }
+    if default_candidates:
+        default, default_note = pick_default(
+            rows, default_candidates,
+            [primary[0], premium[0], runner_up, budget[0]],
+            floor=budget[2],
+        )
+    else:
+        # Nothing proved text output and a tool round-trip, so there is no
+        # admissible default. Leave the live value untouched and report it;
+        # selecting the old one anyway would be the degraded no-tool path the
+        # contract exists to prevent.
+        default = None
+        default_note = {
+            "basis": "capability_contract_unavailable",
+            "effort": None,
+            "index": None,
+        }
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the
     # fallback, not the default.
@@ -1639,6 +1670,10 @@ def run(args) -> int:
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
+        "capability_contracts": {
+            "version": contracts.CONTRACT_VERSION,
+            "excluded": contract_excluded,
+        },
         # Constraints the role program had to relax: the roster could not meet
         # every separation or capacity floor it asked for.
         "role_gaps": role_gaps,
