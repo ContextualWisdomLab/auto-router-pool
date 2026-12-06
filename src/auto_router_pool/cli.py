@@ -115,7 +115,7 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    dimension_map, policies, redundant, routers, survivor,
+    dimension_map, policies, publishable, redundant, routers, survivor,
 )
 
 
@@ -1530,6 +1530,22 @@ def run(args) -> int:
         )
         for router, tier_map in router_map.items()
     }
+    # ``auto`` is the chat router even though it carries the media tiers. A
+    # measured plan that filled no text tier at all must not be written: the
+    # patch would replace every chat tier with an image or video generator, and
+    # the declared fallback tier would be one of them. The writer refuses it,
+    # and the reason is reported here rather than left as a silent no-op.
+    if not publishable("auto", router_map.get("auto", {})):
+        tier_gaps.append({
+            "router": "auto",
+            "tier": None,
+            "kept": [],
+            "reason": (
+                "no text tier measured; a media-only auto map would send every "
+                "text request to a generator, so the last validated text tiers "
+                "stay live"
+            ),
+        })
     # A deterministic comparison against the plan the previous tick compiled:
     # membership, rung and fallback-order changes, with no inference from the
     # candidate list. The first run has no predecessor and reports no change.
@@ -1669,10 +1685,9 @@ def run(args) -> int:
             "type": "llm",
             "model": pick_classifier(rows, candidates, budget[2]) or runner_up,
         }
-    refused_routers: list[dict] = []
     changes = plan(
         rows, router_map, default, classifier,
-        extras=policies(router_map), refused=refused_routers,
+        extras=policies(router_map),
     )
     clock.mark("plan")
     summary = {
@@ -1845,7 +1860,6 @@ def run(args) -> int:
             "unknown" if in_use is None else sorted(in_use)
         ),
         "status": status,
-        "refused_routers": refused_routers,
         "minimum_input_tokens": MIN_INPUT_TOKENS,
         "timings": clock.spans,
         "changed": len(changes),

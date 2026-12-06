@@ -506,10 +506,7 @@ def redundant(
     the rows do not describe counts as one deployment (the member itself),
     because an unknown count is not evidence of redundancy.
     """
-    text_tiers = {
-        tier: entries for tier, entries in tier_plan.items()
-        if tier not in MEDIA_TIERS
-    }
+    measured_text = text_tiers(tier_plan)
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
@@ -530,11 +527,8 @@ def redundant(
             "units": total,
             "reason": "one deployment and no fallback",
         })
-    kept_text = {
-        tier: entries for tier, entries in kept.items()
-        if tier not in MEDIA_TIERS
-    }
-    required_text = min(max(1, int(min_tiers)), len(text_tiers))
+    kept_text = text_tiers(kept)
+    required_text = min(max(1, int(min_tiers)), len(measured_text))
     if len(kept_text) >= required_text:
         if gaps is not None:
             gaps.extend(withheld)
@@ -952,6 +946,26 @@ def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro
     })
 
 
+def text_tiers(tier_map: dict) -> dict:
+    """The tiers that answer a text request, in their published order."""
+    return {
+        tier: entries for tier, entries in tier_map.items()
+        if tier not in MEDIA_TIERS
+    }
+
+
+def publishable(router: str, tier_map: dict) -> bool:
+    """Whether a router map can be written without losing its text path.
+
+    ``auto`` carries the image and video tiers, but it is still a chat router:
+    a map containing only media tiers makes every text request fail over to a
+    generator, and the declared fallback tier is then an image or video model.
+    Media tiers are additive, so such a plan is withheld and the last validated
+    text tiers stay live instead of being replaced by an unroutable map.
+    """
+    return router != "auto" or bool(text_tiers(tier_map))
+
+
 def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fallback: str) -> dict:
     """Classifier contract that must travel with the tier map.
 
@@ -970,12 +984,11 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
             examples[tier] for tier in published if tier in examples
         ),
         "classification_prompt": prompt,
-        # The catch-all must be able to answer a chat request. A media tier is
-        # never one: with no text tier published there is no fallback at all,
-        # and the caller refuses to publish such a router (``apply.plan``).
         "fallback_tier": (
-            fallback if fallback in text_published
-            else (text_published[0] if text_published else None)
+            fallback if fallback in published else (
+                text_published[0] if text_published
+                else (published[0] if published else None)
+            )
         ),
     }
 

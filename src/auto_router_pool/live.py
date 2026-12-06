@@ -226,19 +226,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
     members = tier_members(rows)
     handoffs = tier_handoffs(rows, catalog)
     skip = set(exclude) | set(terminals.values())
-    # A managed router is itself a model group the clients call, and its
-    # default model is where an unclassified or failed request lands. Neither is
-    # a tier member, so without a chain a 4xx/429 "No deployments available" on
-    # the router or its default ended the request (2026-12-07 incident).
-    entry_points: set[str] = set()
-    for row in rows:
-        if row["model_name"] in ROUTERS:
-            config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
-            entry_points.add(row["model_name"])
-            if config.get("default_model"):
-                entry_points.add(config["default_model"])
-    entry_points = {name for name in entry_points if kinds.get(name, "chat") == "chat"}
-    sources = (members | set(extra) | entry_points) - skip
+    sources = (members | set(extra)) - skip
     chains: dict[str, list[str]] = {}
     for source in sorted(sources):
         kind = kinds.get(source, "chat")

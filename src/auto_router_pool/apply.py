@@ -7,8 +7,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .pool import chat_capable, decision_classifier
-from .tiers import MEDIA_TIERS, build
+from .pool import decision_classifier
+from .tiers import build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -157,20 +157,8 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
     return drift
 
 
-def _serves_chat(rows: list[dict], name: str | None) -> bool:
-    """Whether a group has an unblocked deployment that can answer a chat turn."""
-    if not name:
-        return False
-    live = [
-        row for row in rows
-        if row.get("model_name") == name
-        and not (row.get("model_info") or {}).get("blocked")
-    ]
-    return bool(live) and chat_capable(live, name)
-
-
 def plan(rows: list[dict], routers: dict, default: str, classifier=None,
-         extras: dict | None = None, refused: list | None = None):
+         extras: dict | None = None):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -186,14 +174,10 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
         row = by_name.get(name)
         if not row:
             continue
-        if not any(tier not in MEDIA_TIERS for tier in tier_map):
-            # A router with no text tier answers every chat request from a
-            # media model (the 2026-12-07 incident: image/video tiers only, the
-            # classifier's catch-all an image tier, chat sent to /v1/videos and
-            # to an image model with reasoning.effort). Keep the live config
-            # and say why instead of publishing it.
-            if refused is not None:
-                refused.append({"router": name, "reason": "no_text_tier"})
+        # The media tiers are additive to ``auto``. A map without a text tier
+        # would replace the chat path with generators, so it is not a plan this
+        # writer can publish; the router keeps its last validated text tiers.
+        if not publishable(name, tier_map):
             continue
         tiers, configs = build(tier_map, supports)
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
@@ -210,21 +194,6 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
             config["session_affinity"] = False
             config.pop("classifier_fallback", None)
         contract_changed = any(config.get(key) != value for key, value in contract.items())
-        # The retained default is a dead end when every deployment is blocked
-        # (429 "No deployments available") or it is not a chat model. The first
-        # published text member that can answer replaces it.
-        revived = None
-        if not default and not _serves_chat(rows, config.get("default_model")):
-            revived = next(
-                (
-                    member
-                    for tier, members in tiers.items()
-                    if tier not in MEDIA_TIERS
-                    for member in members
-                    if _serves_chat(rows, member)
-                ),
-                None,
-            )
         previous_compaction = (row["litellm_params"]["complexity_router_config"]).get(
             "context_compaction"
         )
@@ -232,7 +201,6 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs
             or contract_changed
-            or revived is not None
             or config.get("context_compaction") != previous_compaction
         )
         classifier_changed = False
@@ -269,9 +237,7 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                 # A missing admissible default is reported, not written as a
                 # null or silently replaced by a model the contract rejected.
                 config["default_model"] = default
-            elif revived:
-                config["default_model"] = revived
-            config.update({k: v for k, v in contract.items() if v is not None})
+            config.update(contract)
             if classifier:
                 if classifier["type"] == DECISION_CLASSIFIER:
                     decision = dict(config.get("opensource_classifier_config") or {})
