@@ -791,7 +791,7 @@ def roles(ladders: dict, previous: dict | None = None,
 
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack=0.0, ceiling=None,
-            admit=None, excluded=None) -> list[tuple]:
+            admit=None, excluded=None, report=None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -826,6 +826,12 @@ def members(ladders: dict, floor, mix=None, allow=None,
     the candidate in play and ``excluded`` receives ``{"model", "reasons"}``,
     so the exclusion is a coefficient that can be read, relaxed and reported
     rather than a name silently removed before the program was written.
+
+    ``report`` receives one receipt per model: the rung, the measured slack
+    above every floor coordinate, and, for a rejected candidate, whether the
+    cause was a missing measurement or a below-floor score. A receipt is a
+    deterministic function of the ladder and the floor, so two plans can be
+    compared field by field instead of inferred from their member lists.
     """
     asked = _vector(floor, fill=float("-inf"))
     room = _vector(slack)
@@ -834,20 +840,41 @@ def members(ladders: dict, floor, mix=None, allow=None,
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
             continue
+        rungs = _rungs(variants or {})
         if admit is not None:
             reasons = admit(name)
             if reasons:
                 if excluded is not None:
                     excluded.append({"model": name, "reasons": list(reasons)})
+                if report is not None:
+                    report.append({
+                        "model": name,
+                        "admitted": False,
+                        "reason": "contract",
+                        "reasons": list(reasons),
+                    })
                 continue
         eligible = []
-        for rung in _rungs(variants or {}):
+        missing: set[str] = set()
+        below: dict[str, float] = {}
+        capped = False
+        for rung in rungs:
             scores = _scores(rung)
-            if any(
-                dimension not in scores
-                or scores[dimension] < asked[dimension] - room.get(dimension, 0.0)
+            absent = [dimension for dimension in asked if dimension not in scores]
+            if absent:
+                missing.update(absent)
+                continue
+            short = {
+                dimension: scores[dimension]
+                - (asked[dimension] - room.get(dimension, 0.0))
                 for dimension in asked
-            ):
+                if scores[dimension] < asked[dimension] - room.get(dimension, 0.0)
+            }
+            if short:
+                below[rung["effort"]] = {
+                    dimension: round(value, 3)
+                    for dimension, value in short.items()
+                }
                 continue
             if ceil is not None and any(
                 dimension in scores and scores[dimension] > ceil[dimension]
@@ -855,15 +882,53 @@ def members(ladders: dict, floor, mix=None, allow=None,
             ):
                 continue
             if caps and not _within_caps(rung, caps):
+                capped = True
                 continue
             eligible.append(rung)
         if not eligible:
+            if report is not None:
+                if not rungs:
+                    reason = "unrated"
+                elif below:
+                    reason = "below_floor"
+                elif missing:
+                    reason = "missing_measure"
+                elif capped:
+                    reason = "price_cap"
+                else:
+                    reason = "ceiling"
+                report.append({
+                    "model": name,
+                    "admitted": False,
+                    "reason": reason,
+                    "missing": sorted(missing),
+                    "below": sorted(
+                        {name for short in below.values() for name in short}
+                    ),
+                    "shortfall": below,
+                })
             continue
         keep = [
             rung for rung in eligible
             if not any(_dominates(other, rung, mix) for other in eligible)
         ]
-        drawn.append((name, min(keep, key=lambda rung: run_cost(rung, mix))))
+        chosen = min(keep, key=lambda rung: run_cost(rung, mix))
+        if report is not None:
+            scores = _scores(chosen)
+            report.append({
+                "model": name,
+                "admitted": True,
+                "effort": chosen["effort"],
+                "slack": {
+                    dimension: round(
+                        scores[dimension]
+                        - (asked[dimension] - room.get(dimension, 0.0)), 3
+                    )
+                    for dimension in asked
+                },
+                "price_usd": round(run_cost(chosen, mix), 10),
+            })
+        drawn.append((name, chosen))
     drawn.sort(
         key=lambda item: (
             0 if item[0] in free_models else 1,

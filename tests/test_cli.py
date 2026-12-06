@@ -777,7 +777,8 @@ class RefreshTest(unittest.TestCase):
         def measured(name, *args, **kwargs):
             score = 80 if name == "pool-primary" else 40
             entry = {"index": score, "in": 1, "out": 3,
-                     "tasks": {"frontierCode20": float(score)}}
+                     "tasks": {"frontierCode20": float(score),
+                               "terminalBench41": float(score)}}
             return {"max": entry}, None
 
         # A moved score has to be traceable to the fixed form and its digest,
@@ -791,15 +792,18 @@ class RefreshTest(unittest.TestCase):
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
             "pool-primary": {"variants": {"max": {
                 "index": 80, "in": 1, "out": 3,
-                "tasks": {"frontierCode20": 80.0},
+                "tasks": {"frontierCode20": 80.0,
+                              "terminalBench41": 80.0},
             }}},
             "pool-budget": {"variants": {"max": {
                 "index": 40, "in": 0.1, "out": 0.2,
-                "tasks": {"frontierCode20": 40.0},
+                "tasks": {"frontierCode20": 40.0,
+                              "terminalBench41": 40.0},
             }}},
             "pool-blocked": {"variants": {"max": {
                 "index": 70, "in": 1, "out": 3,
-                "tasks": {"frontierCode20": 70.0},
+                "tasks": {"frontierCode20": 70.0,
+                              "terminalBench41": 70.0},
             }}},
         }))
         code, output = self.refresh("--apply")

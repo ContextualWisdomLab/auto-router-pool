@@ -1,0 +1,128 @@
+import unittest
+
+from auto_router_pool import assign, tiers
+
+
+def setUpModule():
+    assign.set_token_mix({"in": 20.0, "out": 5.0})
+
+
+def rung(index, **dims):
+    return {"index": index, "in": 1.0, "out": 2.0, "dims": dims}
+
+
+class ConstructFloorTest(unittest.TestCase):
+    """#51: every required construct is a row of the admission program."""
+
+    def test_a_cheap_candidate_that_never_measured_agentic_is_not_admitted(self):
+        # The anchor's rung reports code only. The old tier narrowed itself to
+        # code and admitted the cheapest candidate, which had measured code but
+        # no agentic score at all. T_CODE requires both, so the incomplete
+        # floor withholds the tier instead of changing what it is defined on.
+        ladders = {
+            "anchor": {"max": rung(60.0, code=75.0)},
+            "cheap": {"max": rung(55.0, code=90.0)},
+            "good": {"max": rung(62.0, code=76.0, agentic=74.0)},
+        }
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CODE: []}, ladders,
+            {"primary": {"code": 75.0}}, {"in": 20.0, "out": 5.0},
+            lambda tier, model: True, gaps=gaps,
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        gap = [item for item in gaps if item["tier"] == tiers.T_CODE][0]
+        self.assertEqual(gap["missing_evidence"], ["agentic"])
+        self.assertEqual(gap["kept"], [])
+
+    def test_a_below_floor_fallback_loses_even_with_a_qualifying_primary(self):
+        # The primary clears both coordinates; the cheaper fallback is strong on
+        # code and below the floor on agentic. A strong primary may not carry a
+        # below-floor fallback into the same tier.
+        ladders = {
+            "anchor": {"max": rung(60.0, code=76.0, agentic=75.0)},
+            "cheap": {"max": rung(55.0, code=99.0, agentic=40.0)},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CODE: []}, ladders,
+            {"primary": {"code": 75.0, "agentic": 70.0}},
+            {"in": 20.0, "out": 5.0}, lambda tier, model: True,
+            constraints=constraints,
+        )
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["anchor"]
+        )
+        receipt = constraints[0]
+        self.assertTrue(receipt["feasible"])
+        cheap = [
+            item for item in receipt["members"] if item["model"] == "cheap"
+        ][0]
+        self.assertFalse(cheap["admitted"])
+        self.assertEqual(cheap["reason"], "below_floor")
+        self.assertEqual(cheap["below"], ["agentic"])
+
+    def test_an_infeasible_construct_floor_withholds_without_reassignment(self):
+        # Nothing reaches the floor. The tier is absent and the receipt says
+        # which constraint could not be met; no model is promoted by hand.
+        ladders = {
+            "anchor": {"max": rung(60.0, code=60.0, agentic=60.0)},
+            "cheap": {"max": rung(55.0, code=61.0, agentic=61.0)},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CODE: []}, ladders,
+            {"primary": {"code": 95.0, "agentic": 95.0}},
+            {"in": 20.0, "out": 5.0}, lambda tier, model: True,
+            constraints=constraints,
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertFalse(constraints[0]["feasible"])
+        self.assertEqual(constraints[0]["kept"], [])
+
+    def test_a_missing_construct_is_not_reported_as_an_empty_keep(self):
+        # The admission receipt names every candidate: admitted ones with their
+        # slack, rejected ones with the coordinate they did not measure.
+        ladders = {
+            "anchor": {"max": rung(60.0, code=76.0, agentic=75.0)},
+            "blind": {"max": rung(50.0, code=80.0)},
+        }
+        constraints = []
+        tiers.derived_tiers(
+            "auto", {tiers.T_CODE: []}, ladders,
+            {"primary": {"code": 75.0, "agentic": 70.0}},
+            {"in": 20.0, "out": 5.0}, lambda tier, model: True,
+            constraints=constraints,
+        )
+        receipt = constraints[0]
+        blind = [item for item in receipt["members"] if item["model"] == "blind"][0]
+        self.assertEqual(blind["reason"], "missing_measure")
+        self.assertEqual(blind["missing"], ["agentic"])
+        anchor = [
+            item for item in receipt["members"] if item["model"] == "anchor"
+        ][0]
+        self.assertEqual(anchor["slack"], {"code": 1.0, "agentic": 5.0})
+
+    def test_the_top_tier_is_withheld_when_a_construct_is_unmeasured(self):
+        # The frontier requires reasoning, science and agentic. A ladder that
+        # measures only reasoning cannot certify the vector, so the tier is
+        # withheld instead of being narrowed to the one available coordinate.
+        ladders = {
+            "p": {"max": rung(70.0, reasoning=90.0)},
+            "m": {"max": rung(72.0, reasoning=91.0)},
+            "b": {"max": rung(40.0, reasoning=50.0)},
+            "r": {"max": rung(60.0, reasoning=70.0)},
+        }
+        gaps = []
+        built = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders,
+            floors={"budget": 40.0, "primary": 70.0, "premium": 72.0},
+            gaps=gaps,
+        )
+        self.assertNotIn(tiers.FRONTIER, built["auto"])
+        gap = [item for item in gaps if item["tier"] == tiers.FRONTIER][0]
+        self.assertIn("agentic", gap["missing_evidence"])
+
+
+if __name__ == "__main__":
+    unittest.main()
