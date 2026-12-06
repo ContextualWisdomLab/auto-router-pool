@@ -155,6 +155,62 @@ def _admits(router: str, tier: str, evidence, excluded=None):
     return admit
 
 
+def _anchor_blocking(reasons) -> list[str]:
+    """Reasons that make an anchor's measurement unusable as a tier floor.
+
+    A tool-capability gap is not one of them. The floor is a quality vector;
+    whether the anchor deployment can perform the tier's tool round-trip is a
+    membership question that ``members(admit=...)`` already decides for every
+    candidate. Withholding the whole tier because the *anchor* lacks a verified
+    tool call removed every compatible, measured candidate from routing.
+
+    An output-family mismatch or missing deployment evidence is different: the
+    anchor's score then belongs to a different scale (a video model's index
+    cannot set a code tier's bar), so the tier has no sound anchor.
+    """
+    return [
+        reason for reason in (reasons or [])
+        if not str(reason).startswith("tools_")
+    ]
+
+
+def _record_advertised(constraints, router: str, tier: str, entries,
+                       evidence) -> None:
+    """Name the members a published tier admitted on a model card alone.
+
+    The pass runs over the final tier map, not only the floor-derived tiers:
+    ``FRONTIER`` is placed by ``_top`` and media tiers are template lists, so a
+    receipt written only inside ``derived_tiers`` would miss them. An existing
+    receipt for the tier is updated in place instead of duplicated.
+    """
+    if constraints is None or evidence is None:
+        return
+    advertised = [
+        model for model, _ in entries
+        if contracts.group_tool_evidence(evidence.get(model)) == contracts.ADVERTISED
+    ]
+    if not advertised:
+        return
+    note = {
+        "advertised": advertised,
+        "note": (
+            "model card advertises function calling; "
+            "deployment round-trip unverified"
+        ),
+    }
+    for item in constraints:
+        if item.get("router") == router and item.get("tier") == tier:
+            item["tool_evidence"] = note
+            return
+    constraints.append({
+        "router": router,
+        "tier": tier,
+        "feasible": True,
+        "members": [],
+        "tool_evidence": note,
+    })
+
+
 def _grow_admit(router: str, evidence, excluded=None):
     """``admit(tier, model)`` for ``assign.grow`` when evidence exists."""
     if evidence is None:
@@ -630,16 +686,20 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             continue
         floor = floors[role]
         # The floor is the anchor role's measured rung. If that model cannot
-        # satisfy this tier's output/tool contract, it may not set the bar the
-        # compatible members are then measured against -- an incompatible
-        # anchor would either withhold a fillable tier or, worse, certify it.
-        # The tier is withheld with the reason instead of re-anchoring on a
-        # model no role program chose.
+        # satisfy this tier's *output family*, its score belongs to a different
+        # scale and may not set the bar the compatible members are measured
+        # against; the tier is withheld with the reason instead of re-anchoring
+        # on a model no role program chose. A tool-capability gap alone is not
+        # such a mismatch: the vector is still comparable, so it anchors the
+        # floor and every candidate -- the anchor included -- is judged against
+        # the tool contract in ``members(admit=...)``.
         contract = enforced_contract(name, tier)
         anchor = (anchors or {}).get(role)
+        anchor_contract: list[str] = []
         if anchor and contract is not None and evidence is not None:
             reasons = contracts.verdict(contract, evidence.get(anchor))
-            if reasons:
+            blocking = _anchor_blocking(reasons)
+            if blocking:
                 if gaps is not None:
                     gaps.append({
                         "router": name,
@@ -654,6 +714,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                         "reason": "the anchor model violates the tier contract",
                     })
                 continue
+            anchor_contract = list(reasons or [])
         dimensions = _canonical(TIER_DIMENSIONS.get(name, {}).get(tier), merged)
         if isinstance(floor, dict) and dimensions:
             # A construct the anchor did not measure has no floor to set. The
@@ -753,7 +814,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             report=receipt,
         )
         if constraints is not None:
-            constraints.append({
+            evidence_receipt = {
                 "router": name,
                 "tier": tier,
                 "role": role,
@@ -766,7 +827,20 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 ),
                 "kept": [model for model, _ in picked],
                 "members": receipt,
-            })
+            }
+            if anchor_contract:
+                # The anchor's vector set the floor, but the anchor itself is
+                # not a member of this tier: keep the per-candidate evidence
+                # in the same receipt instead of dropping it silently.
+                evidence_receipt["anchor_contract"] = {
+                    "model": anchor,
+                    "reasons": anchor_contract,
+                }
+            constraints.append(evidence_receipt)
+            # These members may have cleared the tool row on the model card,
+            # not on a deployment round-trip. The distinction stays in the
+            # plan; the final pass in ``routers`` covers placed tiers too.
+            _record_advertised(constraints, name, tier, picked, evidence)
         if picked:
             out[tier] = picked
             continue
@@ -787,6 +861,11 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             if rejected:
                 gap["reason"] = "no candidate satisfies output/tool contract and floor"
                 gap["contract_rejected"] = list(rejected)
+            if anchor_contract:
+                gap["anchor_contract"] = {
+                    "model": anchor,
+                    "reasons": anchor_contract,
+                }
             gaps.append(gap)
     # ``--micro`` is an operator override, not a template: keep the named light
     # models in front even when the roster has not measured them yet.
@@ -1043,6 +1122,12 @@ def routers(
             name: _enforce_contracts(name, tier_map, evidence, excluded)
             for name, tier_map in maps.items()
         }
+        # The final map is the one written, so it is also the one whose
+        # advertised evidence must be recorded -- including ``FRONTIER`` and
+        # the template paths that never enter ``derived_tiers``.
+        for name, tier_map in maps.items():
+            for tier, entries in tier_map.items():
+                _record_advertised(constraints, name, tier, entries, evidence)
     return maps
 
 

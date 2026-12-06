@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from auto_router_pool import assign, client, contracts, tiers
+from auto_router_pool import assign, audit, client, contracts, tiers
 from auto_router_pool import apply
 from auto_router_pool.apply import tier_integrity
 
@@ -92,12 +92,22 @@ class OutputContractTest(unittest.TestCase):
 
 
 class ToolContractTest(unittest.TestCase):
-    def test_an_advertised_flag_alone_is_unknown(self):
+    def test_an_advertised_flag_is_admitted_as_weaker_evidence(self):
+        # The deployment round-trip was never observed, but the model card
+        # affirmatively advertises function calling. That resolves the row at
+        # the advertised level; it is not reported as a verified round-trip.
         inventory = contracts.inventory([
             row("flag", "chat-1", supports_function_calling=True)
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["flag"])
-        self.assertEqual(reasons, ["tools_unknown:chat-1"])
+        self.assertEqual(reasons, [])
+        self.assertEqual(
+            inventory["flag"]["deployments"][0]["tool_evidence"],
+            contracts.ADVERTISED,
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["flag"]), contracts.ADVERTISED
+        )
 
     def test_a_verified_round_trip_is_supported(self):
         inventory = contracts.inventory([
@@ -262,6 +272,166 @@ class SolverConstraintTest(unittest.TestCase):
         self.assertNotIn(tiers.T_CODE, built)
         self.assertEqual(gaps[0]["anchor"], "video")
         self.assertEqual(gaps[0]["reason"], "the anchor model violates the tier contract")
+
+    def test_a_verified_unsupported_roundtrip_beats_the_model_card(self):
+        inventory = contracts.inventory([
+            row(
+                "card", "chat-1",
+                supports_function_calling=True,
+                tool_calling=verified("unsupported"),
+            ),
+        ])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["card"])
+        self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["card"]),
+            contracts.UNSUPPORTED,
+        )
+
+    def test_an_unadvertised_unknown_tool_capability_is_still_rejected(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["plain"])
+        self.assertTrue(any(item.startswith("tools_unknown") for item in reasons))
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["plain"]), contracts.UNKNOWN
+        )
+
+    def test_a_declared_only_receipt_keeps_a_verified_unsupported_record(self):
+        # A declared-only audit has no new cell evidence, but the row's earlier
+        # verified record is still stronger than the model card. The card must
+        # not turn an unsupported deployment back on in the projection.
+        receipt = audit.run(
+            [
+                row(
+                    "card", "chat-1",
+                    supports_function_calling=True,
+                    tool_calling=verified("unsupported"),
+                ),
+            ],
+            declared_only=True,
+        )
+        evidence = audit.evidence(receipt)
+        deployment = evidence["card"]["deployments"][0]
+        self.assertEqual(deployment["tool_evidence"], contracts.UNSUPPORTED)
+        reasons = contracts.verdict(contracts.text(tools=True), evidence["card"])
+        self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
+
+    def test_a_tier_reports_a_member_admitted_on_its_model_card(self):
+        ladders = {"card": ladder(60.0)}
+        inventory = contracts.inventory([
+            row("card", "chat-1", supports_function_calling=True),
+        ])
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 55.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=[],
+            evidence=inventory,
+            constraints=constraints,
+        )
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["card"]
+        )
+        self.assertEqual(
+            constraints[0]["tool_evidence"]["advertised"], ["card"]
+        )
+
+    def test_a_placed_frontier_reports_advertised_tool_evidence(self):
+        # FRONTIER is placed by ``_top`` and never enters ``derived_tiers``, so
+        # the receipt pass must read the final tier map, not only floored tiers.
+        ladders = {
+            "premium": ladder(90.0),
+            "primary": ladder(80.0),
+            "runner_up": ladder(70.0),
+            "budget": ladder(60.0),
+        }
+        inventory = contracts.inventory([
+            row(name, name + "-1", supports_function_calling=True)
+            for name in ladders
+        ])
+        constraints = []
+        tiers.routers(
+            "primary", "premium", "budget", "runner_up", (),
+            ladders=ladders,
+            gaps=[],
+            evidence=inventory,
+            constraints=constraints,
+        )
+        frontier = [
+            item for item in constraints
+            if item.get("router") == "auto" and item.get("tier") == tiers.FRONTIER
+        ][0]
+        self.assertTrue(frontier["tool_evidence"]["advertised"])
+
+    def test_a_tool_blind_anchor_does_not_withhold_a_tool_tier(self):
+        # The role anchor is a chat model whose tool round-trip was never
+        # verified. Its quality vector is still a valid floor for a tool tier;
+        # only its own membership is barred. Withholding the tier here removed
+        # every compatible, measured candidate from routing.
+        ladders = {"plain": ladder(60.0), "armed": ladder(58.0)}
+        inventory = contracts.inventory([
+            row("plain", "chat-1"),
+            row("armed", "chat-2", tool_calling=verified()),
+        ])
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 55.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=[],
+            evidence=inventory,
+            anchors={"primary": "plain"},
+            constraints=constraints,
+        )
+        # The tool-capable candidate is published, and the tool-blind anchor is
+        # rejected by the same per-candidate admission program.
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["armed"]
+        )
+        receipt = constraints[0]
+        self.assertTrue(receipt["feasible"])
+        self.assertEqual(receipt["anchor_contract"]["model"], "plain")
+        self.assertTrue(
+            receipt["anchor_contract"]["reasons"][0].startswith("tools_")
+        )
+        plain = [
+            member for member in receipt["members"]
+            if member["model"] == "plain"
+        ][0]
+        self.assertFalse(plain["admitted"])
+        self.assertEqual(plain["reason"], "contract")
+
+    def test_an_output_mismatched_anchor_still_withholds_the_tier(self):
+        # A video deployment's index is not a code measurement. The tool case
+        # above is not a licence to anchor every tier on any contract failure.
+        ladders = {"chat": ladder(60.0), "video": ladder(99.0)}
+        inventory = contracts.inventory([
+            row("chat", "chat-1", tool_calling=verified()),
+            row("video", "video-1", mode="video_generation"),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+            anchors={"primary": "video"},
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertEqual(
+            gaps[0]["reason"], "the anchor model violates the tier contract"
+        )
 
     def test_a_media_tier_never_accepts_a_chat_deployment(self):
         built = tiers._enforce_contracts(

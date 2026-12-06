@@ -18,8 +18,12 @@ tool support. The verified record is ``model_info.tool_calling``::
     {"tool_calling": {"status": "supported", "verified": true,
                       "method": "tool_roundtrip", "checked_at": "..."}}
 
-An advertised flag without that record stays ``unknown`` and a tool-required
-tier may not select the deployment.
+An advertised flag without that record is weaker evidence, not verified proof:
+when the deployment is unverified and its model card affirmatively advertises
+function calling, a tool-required tier may admit it and the receipt names it as
+``advertised``. A verified ``unsupported`` result always wins, and a deployment
+with neither a verified record nor an affirmative card claim stays ``unknown``
+and is excluded.
 
 Reference (checked 2026-12-06, context for the current pinned engine):
 
@@ -67,6 +71,11 @@ TOOLS_NOT_REQUIRED = "not_required"
 SUPPORTED = "supported"
 UNSUPPORTED = "unsupported"
 UNKNOWN = "unknown"
+# A model card that affirmatively advertises function calling is weaker
+# evidence than a deployment round-trip: it says the model can, not that this
+# adapter and version did. It is accepted only when no verified record exists,
+# and a verified ``unsupported`` result still wins.
+ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
@@ -180,12 +189,20 @@ def deployment(row: dict) -> dict:
             elif TEXT in claimed and len(claimed) > 1:
                 conflict = True
         operations[operation] = {"output": family, "conflict": conflict}
+    tools = tool_status(info)
+    advertised = info.get("supports_function_calling")
     return {
         "deployment": identifier,
         "blocked": blocked,
         "operations": operations,
-        "tools": tool_status(info),
-        "advertised_tools": info.get("supports_function_calling"),
+        "tools": tools,
+        "advertised_tools": advertised,
+        "tool_evidence": (
+            SUPPORTED if tools == SUPPORTED
+            else UNSUPPORTED if tools == UNSUPPORTED
+            else ADVERTISED if advertised is True
+            else UNKNOWN
+        ),
     }
 
 
@@ -248,9 +265,40 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
-        if contract["tools"] == TOOLS_REQUIRED and item.get("tools") != SUPPORTED:
+        if (
+            contract["tools"] == TOOLS_REQUIRED
+            and item.get("tools") != SUPPORTED
+            and item.get("tool_evidence") != ADVERTISED
+        ):
+            # Verified > advertised > unknown. A model card that says the model
+            # supports function calling resolves an unverified deployment; a
+            # verified ``unsupported`` result (or no card claim) does not.
             reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
     return reasons
+
+
+def group_tool_evidence(entry: dict | None) -> str:
+    """The weakest tool evidence behind a group's unblocked deployments.
+
+    ``supported`` means every live deployment proved a round-trip; ``advertised``
+    means at least one was admitted on its model card alone. A caller can use
+    this to say which admitted members rest on the weaker evidence.
+    """
+    deployments = (
+        entry if isinstance(entry, list)
+        else (entry or {}).get("deployments") or []
+    )
+    live = [item for item in deployments if not item.get("blocked")]
+    if not live:
+        return UNKNOWN
+    kinds = [item.get("tool_evidence") for item in live]
+    if any(kind == UNSUPPORTED for kind in kinds):
+        return UNSUPPORTED
+    if any(kind == UNKNOWN for kind in kinds):
+        return UNKNOWN
+    if any(kind == ADVERTISED for kind in kinds):
+        return ADVERTISED
+    return SUPPORTED
 
 
 def admitted(contract: dict | None, evidence: dict | None) -> bool:
