@@ -126,3 +126,64 @@ class ConstructFloorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeDirectionTest(unittest.TestCase):
+    """The audit's merge direction decides whether a name may be substituted."""
+
+    def test_a_reversed_merge_is_not_treated_as_a_lower_bound(self):
+        from auto_router_pool import cli
+
+        merged = {"agentic": {"into": "code", "direction": "reversed"}}
+        # A reversed overlap says high agentic is low code. Substituting code
+        # would invert the inequality, so no substitution is made and the tier
+        # keeps its original coordinate (withheld if unmeasured).
+        self.assertEqual(cli.merge_survivors(merged), {})
+
+    def test_a_same_direction_chain_resolves_to_its_final_survivor(self):
+        from auto_router_pool import cli
+
+        merged = {
+            "agentic": {"into": "code", "direction": "same"},
+            "science": {"into": "agentic", "direction": "same"},
+        }
+        survivors = cli.merge_survivors(merged)
+        self.assertEqual(
+            survivors, {"agentic": "code", "science": "code"}
+        )
+        self.assertEqual(
+            tiers._canonical(("science", "agentic"), survivors), ("code",)
+        )
+
+    def test_a_router_links_a_survivor_its_own_map_never_listed(self):
+        from auto_router_pool import cli
+
+        # auto-advisor asks for broad; the audit merged broad into code. The
+        # ladder must still link code, not withhold the tier as unmeasured.
+        self.assertEqual(
+            cli.linked_dimensions(
+                "auto-advisor", {"code"}, {"broad": "code"}
+            ),
+            {"code": tiers.TASK_DIMENSIONS["code"]},
+        )
+
+
+class GrowCapTest(unittest.TestCase):
+    def test_growth_carries_the_tier_price_cap(self):
+        ladders = {
+            "anchor": {"max": {"index": 50, "in": 1, "out": 1}},
+            "cheap": {"max": {"index": 50, "in": 0.01, "out": 0.01}},
+            "dear": {"max": {"index": 50, "in": 100, "out": 100}},
+        }
+        plan = {"SIMPLE": [("anchor", "max")]}
+        uncapped = assign.grow(plan, ladders, band=1.0)
+        self.assertEqual(
+            set(uncapped["SIMPLE"]), {("anchor", "max"), ("cheap", "max"),
+                                     ("dear", "max")}
+        )
+        capped = assign.grow(
+            plan, ladders, band=1.0, caps=lambda tier: (0.1, 0.1)
+        )
+        names = {model for model, _ in capped["SIMPLE"]}
+        self.assertIn("cheap", names)
+        self.assertNotIn("dear", names)

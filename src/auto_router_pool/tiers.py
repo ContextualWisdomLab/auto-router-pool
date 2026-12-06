@@ -294,6 +294,23 @@ def top_effort(variants: dict) -> str:
     return max(ranked)[1] if ranked else "xhigh"
 
 
+def survivor(name: str, merged=None) -> str:
+    """The final construct a merge chain ends at.
+
+    Merges can chain (``science -> agentic -> code``) when different model
+    subsets support each relation. Following only one edge would land on a
+    construct the audit already removed, and the tier would look unmeasured.
+    The walk is followed to its end with a cycle guard, so a malformed map
+    cannot loop. The map is the audit's own same-direction output, never a
+    written-down alias.
+    """
+    seen: set[str] = set()
+    while name in (merged or {}) and name not in seen:
+        seen.add(name)
+        name = merged[name]
+    return name
+
+
 def _canonical(dimensions, merged=None) -> tuple:
     """A tier's constructs after the coverage audit's merge, in order.
 
@@ -301,11 +318,12 @@ def _canonical(dimensions, merged=None) -> tuple:
     like another: the pair is one measurement, not two. A tier defined on the
     merged name therefore requires the surviving construct, and asking for the
     retired name would withhold a tier the population did measure. The map is
-    the audit's own output, never a written-down alias.
+    the audit's own output, never a written-down alias, and it is followed to
+    the final survivor so a chained merge does not name a retired coordinate.
     """
     out = []
     for name in dimensions or ():
-        name = (merged or {}).get(name, name)
+        name = survivor(name, merged)
         if name not in out:
             out.append(name)
     return tuple(out)
@@ -993,6 +1011,13 @@ def routers(
                 # predictable labels, not the cheapest model that answers.
                 () if name == "auto-classify" else free_models,
                 admit=_grow_admit(name, evidence, excluded),
+                caps=(
+                    lambda tier, plan=TIER_FLOORS.get(name, {}),
+                    here=task_caps.get(name) or caps or {}:
+                    here.get(plan.get(tier))
+                ),
+                router=name,
+                constraints=constraints,
             )
             for name, tier_map in maps.items()
         }

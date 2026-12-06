@@ -119,6 +119,46 @@ class RoleFeasibilityTest(unittest.TestCase):
             {"feasible": False, "reason": "no admissible candidate"},
         )
 
+    def test_a_role_with_no_floor_is_not_reported_feasible(self):
+        # runner_up has no anchor floor, and an empty coordinate list is not a
+        # pass: the receipt says why it could not verify the role.
+        assigned = {
+            "runner_up": ("m", None, 50.0, {"effort": "max", "dims": {}})
+        }
+        report = plandiff.role_feasibility(assigned, {})
+        self.assertFalse(report["runner_up"]["feasible"])
+        self.assertEqual(report["runner_up"]["reason"], "no floor for role")
+
+    def test_feasibility_uses_the_unrounded_shortfall(self):
+        # -0.0004 displays as -0.0 but is still below the floor; only a value at
+        # or above the floor is feasible.
+        assigned = {
+            "primary": (
+                "m", None, 50.0,
+                {"effort": "max", "dims": {"code": 74.9996}},
+            )
+        }
+        report = plandiff.role_feasibility(
+            assigned, {"primary": {"code": 75.0}}
+        )
+        self.assertFalse(report["primary"]["feasible"])
+        self.assertEqual(report["primary"]["slack"], {"code": -0.0})
+
+    def test_the_linked_rung_supplies_the_measurement(self):
+        # The assignment keeps the pre-link rung (no dims); the receipt reads
+        # the linked rung for the same model and effort instead of calling every
+        # coordinate missing.
+        assigned = {
+            "primary": ("m", None, 50.0, {"effort": "max", "index": 50.0})
+        }
+        report = plandiff.role_feasibility(
+            assigned,
+            {"primary": {"code": 75.0}},
+            linked={"m": {"max": {"effort": "max", "dims": {"code": 76.0}}}},
+        )
+        self.assertTrue(report["primary"]["feasible"])
+        self.assertEqual(report["primary"]["slack"], {"code": 1.0})
+
 
 if __name__ == "__main__":
     unittest.main()

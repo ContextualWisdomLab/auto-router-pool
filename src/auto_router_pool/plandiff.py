@@ -41,14 +41,23 @@ def price_source(model, effort=None, ladders=None, prices=None,
 
 def role_feasibility(assigned, floors, capacities=None, rates=None,
                      prices=None, ladders=None, measured=None,
-                     scored_via=()) -> dict:
+                     scored_via=(), linked=None) -> dict:
     """``{role: receipt}`` for every role of a solved assignment.
 
     ``assigned`` is :func:`assign.roles`'s return value. ``floors`` maps a role
     to its floor: a construct vector when the task scale exists, otherwise the
     serving index. A negative slack or a missing construct is reported as
     ``feasible: False``; nothing is clamped to zero, because a below-floor value
-    rounded up would hide the very constraint that rejected a candidate.
+    rounded up would hide the very constraint that rejected a candidate. A role
+    with no floor has no verified coordinate, so it is also ``False`` rather
+    than being reported feasible by default.
+
+    ``linked`` is the linked ladder (``{model: {effort: rung}}``). The
+    assignment stores the rung chosen before linking, whose ``dims`` are empty;
+    the receipt reads the linked rung for the same model and effort when one
+    exists, and keeps the missing report when it does not. ``ladders`` is only
+    used to name the price authority, so it stays the ladder the role program
+    actually priced from.
     """
     report = {}
     for role in sorted(assigned or {}):
@@ -60,25 +69,37 @@ def role_feasibility(assigned, floors, capacities=None, rates=None,
             }
             continue
         model, _, index, rung = value
-        dims = (rung or {}).get("dims") or {}
+        effort = (rung or {}).get("effort")
+        measured_rung = rung
+        if linked:
+            variants = (linked or {}).get(model) or {}
+            measured_rung = variants.get(effort) or rung
+        dims = (measured_rung or {}).get("dims") or {}
         floor = (floors or {}).get(role)
         missing: list[str] = []
-        slack: dict[str, float] = {}
+        raw: dict[str, float] = {}
         if isinstance(floor, dict):
             missing = sorted(name for name in floor if name not in dims)
-            slack = {
-                name: round(dims[name] - floor[name], 3)
+            raw = {
+                name: dims[name] - floor[name]
                 for name in sorted(floor)
                 if name in dims
             }
         elif isinstance(floor, (int, float)) and index is not None:
-            slack = {"intel": round(index - float(floor), 3)}
+            raw = {"intel": index - float(floor)}
+        # Feasibility is decided on the measured difference, before the display
+        # rounding: a shortfall of -0.0004 is still below the floor, and a value
+        # exactly at the floor is still feasible.
+        feasible = bool(floor is not None) and not missing and all(
+            value >= 0 for value in raw.values()
+        )
+        slack = {name: round(value, 3) for name, value in raw.items()}
         capacity = (capacities or {}).get(model) or {}
         rate = (rates or {}).get(model) or {}
-        report[role] = {
+        receipt = {
             "model": model,
-            "effort": (rung or {}).get("effort"),
-            "feasible": not missing and all(value >= 0 for value in slack.values()),
+            "effort": effort,
+            "feasible": feasible,
             "index": None if index is None else round(index, 3),
             "floor": floor,
             "slack": slack,
@@ -92,10 +113,12 @@ def role_feasibility(assigned, floors, capacities=None, rates=None,
                 None if rate.get("rate") is None else round(float(rate["rate"]), 3)
             ),
             "price_source": price_source(
-                model, (rung or {}).get("effort"), ladders, prices,
-                measured, scored_via,
+                model, effort, ladders, prices, measured, scored_via,
             ),
         }
+        if floor is None:
+            receipt["reason"] = "no floor for role"
+        report[role] = receipt
     return report
 
 

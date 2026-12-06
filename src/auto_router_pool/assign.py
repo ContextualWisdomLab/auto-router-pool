@@ -1113,6 +1113,9 @@ def grow(
     allow=None,
     free_models=(),
     admit=None,
+    caps=None,
+    router=None,
+    constraints=None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -1178,11 +1181,16 @@ def grow(
             if name not in have
             and not (window is not None and windows and windows.get(name, 0) < window)
         }
+        # Growth is the same membership program and must carry the same price
+        # cap as the initial admission: without it, a candidate the cap excluded
+        # could re-enter here because it meets the score cell.
+        cap = caps(tier) if callable(caps) else None
         extra = members(
             rest, target, mix,
             allow=(lambda model: allow(tier, model)) if allow else None,
             free_models=free_models, slack=0.0,
             ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
+            caps=cap,
             admit=(
                 (lambda model, t=tier: per_tier_admit(t, model))
                 if per_tier_admit else None
@@ -1190,6 +1198,37 @@ def grow(
         )
         room = len(extra) if limit is None else min(limit - len(kept), len(extra))
         grown[tier] = _free_first(kept + extra[:room], free_models)
+        if constraints is not None:
+            # A grown member is a published member, so the receipt is closed
+            # over the final order instead of describing only the first pass.
+            for item in constraints:
+                if item.get("router") != router or item.get("tier") != tier:
+                    continue
+                item["kept"] = [model for model, _ in grown[tier]]
+                known = {member.get("model") for member in item["members"]}
+                for model, effort in grown[tier]:
+                    if model in known:
+                        continue
+                    rung = next(
+                        (
+                            entry for entry in rungs.get(model, [])
+                            if entry["effort"] == effort
+                        ),
+                        None,
+                    )
+                    if rung is None:
+                        continue
+                    scores = _scores(rung)
+                    item["members"].append({
+                        "model": model,
+                        "admitted": True,
+                        "effort": effort,
+                        "grown": True,
+                        "slack": {
+                            name: round(scores[name] - target[name], 3)
+                            for name in target if name in scores
+                        },
+                    })
     return grown
 
 

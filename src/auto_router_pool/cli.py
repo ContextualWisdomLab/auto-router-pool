@@ -115,7 +115,7 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    dimension_map, policies, redundant, routers,
+    dimension_map, policies, redundant, routers, survivor,
 )
 
 
@@ -360,6 +360,46 @@ def save_state(
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
     jsonstore.write_atomic(path, state)
+
+
+def merge_survivors(merged_constructs: dict) -> dict:
+    """``{merged: final survivor}`` for same-direction merges only.
+
+    A *reversed* overlap is the same information on an inverted scale, so
+    replacing the merged name with the survivor would turn a lower bound into
+    the opposite inequality. Those names are not substituted: the tier keeps
+    its original coordinate and is withheld if nothing measured it. A chain of
+    same-direction merges is followed to its final survivor, because an
+    intermediate name is already retired.
+    """
+    raw = {
+        name: fact["into"]
+        for name, fact in (merged_constructs or {}).items()
+        if isinstance(fact, dict)
+        and fact.get("into")
+        and fact.get("direction") == "same"
+    }
+    return {name: survivor(name, raw) for name in raw}
+
+
+def linked_dimensions(router_name: str, distinct, survivors: dict) -> dict:
+    """One router's constructs, normalized to survivors before linking.
+
+    A tier can require a survivor its own ``dimension_map`` never listed (for
+    example ``broad`` merged into ``agentic`` for ``auto-advisor``). Building
+    the per-router ladder from the original names would leave that requirement
+    unlinked and withhold the tier even though the population measured it, so
+    the requirement is normalized to the survivor first and then checked
+    against the audit's distinct set.
+    """
+    names = {
+        (survivors or {}).get(name, name) for name in dimension_map(router_name)
+    }
+    return {
+        name: TASK_DIMENSIONS[name]
+        for name in sorted(names)
+        if name in distinct
+    }
 
 
 def csv(value) -> tuple[str, ...]:
@@ -1355,11 +1395,14 @@ def run(args) -> int:
     task_ladders, task_floors, task_caps = {}, {}, {}
     task_anchors: dict = {}
     score_link: dict = {}
+    merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
-        dimensions = {
-            name: field for name, field in dimension_map(router_name).items()
-            if name in distinct_dimensions
-        }
+        # A merged construct is linked under its survivor, before the ladder is
+        # built: otherwise a tier requiring the survivor is withheld even when
+        # the population measured it.
+        dimensions = linked_dimensions(
+            router_name, distinct_dimensions, merged_survivors
+        )
         scale = scale_report(base_form, population, dimensions)
         # A construct whose anchors reverse an order the base form resolves is
         # not comparable this tick; it is withheld from the equating instead of
@@ -1447,14 +1490,6 @@ def run(args) -> int:
     # its reason for the report.
     contract_excluded: list[dict] = []
     capability_evidence = contracts.inventory(rows)
-    # A construct the coverage audit merged orders the population exactly like
-    # its survivor, so a tier defined on the retired name requires the survivor
-    # rather than a coordinate that is no longer measured separately.
-    merged_dimensions = {
-        name: fact["into"]
-        for name, fact in merged_constructs.items()
-        if isinstance(fact, dict) and fact.get("into")
-    }
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1475,7 +1510,7 @@ def run(args) -> int:
         evidence=capability_evidence,
         excluded=contract_excluded,
         constraints=tier_constraints,
-        merged=merged_dimensions,
+        merged=merged_survivors,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
@@ -1529,8 +1564,10 @@ def run(args) -> int:
     role_floors = task_floors.get("auto") if linked else anchor_floors
     role_report = role_feasibility(
         assigned, role_floors, capacities=measured_limits, rates=rates,
-        prices=group_prices, ladders=linked or candidates,
-        measured=measured_prices, scored_via=scored_via,
+        # The role program priced its rungs from the benchmark ladder, not
+        # from the gateway probe or the pinned list; the receipt names that
+        # source. Tier ordering keeps its own measured > pinned > ladder order.
+        ladders=candidates, linked=linked,
     )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
