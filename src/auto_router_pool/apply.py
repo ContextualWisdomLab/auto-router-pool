@@ -603,8 +603,9 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
     kinds = kinds or {}
 
     def compatible(member, tier):
-        expected = "image" if tier == T_IMAGE else "video" if tier == T_VIDEO else "chat"
-        return kinds.get(member, "chat") == expected
+        # This verifier only calls chat/completions. Tier membership does not
+        # change the operation performed by the probe.
+        return tier not in (T_IMAGE, T_VIDEO) and kinds.get(member, "chat") == "chat"
     sender = getattr(client, "post_with_headers", None)
     answer, headers = {}, {}
     for _ in range(2):
