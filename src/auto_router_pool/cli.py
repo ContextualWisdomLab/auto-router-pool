@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
+from . import contracts
 from . import coverage
 from . import jsonstore
 from . import retirements
@@ -1313,6 +1314,7 @@ def run(args) -> int:
         dict(TASK_DIMENSIONS), complete=bool(cache),
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
+    task_anchors: dict = {}
     score_link: dict = {}
     for router_name in TIER_DIMENSIONS:
         dimensions = {
@@ -1349,7 +1351,7 @@ def run(args) -> int:
         }
         if not scaled:
             continue
-        anchors, caps = {}, {}
+        anchors, caps, anchor_models = {}, {}, {}
         for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
             rung = chosen[3] if chosen else None
             entry = scaled.get(chosen[0], {}).get(rung.get("effort")) if rung else None
@@ -1357,6 +1359,9 @@ def run(args) -> int:
                 continue
             anchors[role] = dict(entry.get("dims") or {})
             caps[role] = efficiency(entry)
+            # The model, not only its vector: a tier may not take its floor from
+            # a model its own contract rejects.
+            anchor_models[role] = chosen[0]
         if not anchors:
             # No anchor rung reports a dimension of this router, so there is no
             # task floor to set. The aggregate ladder stays in charge; that is a
@@ -1365,6 +1370,7 @@ def run(args) -> int:
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
+        task_anchors[router_name] = anchor_models
     # The aggregate path is the default when task coverage is incomplete. Its
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
@@ -1392,6 +1398,12 @@ def run(args) -> int:
     # Tiers the measurements could not fill are withheld; collect the reasons so
     # an absent tier is explained instead of a template quietly standing in.
     tier_gaps: list[dict] = []
+    # The output/tool contract is a hard coefficient of the membership program:
+    # a deployment with no proof for the tier's operation and output family is
+    # compiled out before the price program sees it, and every rejection keeps
+    # its reason for the report.
+    contract_excluded: list[dict] = []
+    capability_evidence = contracts.inventory(rows)
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1403,11 +1415,14 @@ def run(args) -> int:
         task_ladders=task_ladders,
         task_floors=task_floors,
         task_caps=task_caps,
+        anchors=task_anchors,
         prices=group_prices,
         measured=measured_prices,
         scored_via=scored_via,
         gaps=tier_gaps,
         mix=token_mix,
+        evidence=capability_evidence,
+        excluded=contract_excluded,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
@@ -1431,10 +1446,51 @@ def run(args) -> int:
     # Cheapest model that still meets the budget tier's measured index. The
     # default path must be good enough, not the frontier: ranking by index here
     # made every classifier miss a premium call.
-    default, default_note = pick_default(
-        rows, candidates, [primary[0], premium[0], runner_up, budget[0]],
-        floor=budget[2],
-    )
+    # The default path answers without a tier, so a tool-bearing request can
+    # land on it: its candidates must prove text output and a tool round-trip
+    # before the cheapest one is chosen. An incompatible group is omitted at
+    # compilation time, exactly as in the tier program.
+    default_contract = contracts.text(tools=True)
+    # The whole registered chat population, not only the routed shortlist: a
+    # group the tier program did not place can still be the cheapest model that
+    # proves a tool round-trip, and leaving a stale tool-unverified default in
+    # place would be the degraded path the contract exists to prevent.
+    default_candidates: dict[str, dict] = {}
+    for row in rows:
+        name = row.get("model_name")
+        info = row.get("model_info") or {}
+        if not name or info.get("blocked") or name in default_candidates:
+            continue
+        if info.get("mode") not in (None, "chat"):
+            continue
+        if not contracts.admitted(default_contract, capability_evidence.get(name)):
+            continue
+        default_candidates[name] = candidates.get(name) or {}
+    if default_candidates:
+        default, default_note = pick_default(
+            rows, default_candidates,
+            [primary[0], premium[0], runner_up, budget[0]],
+            floor=budget[2],
+        )
+    else:
+        # Nothing proved text output and a tool round-trip, so there is no
+        # admissible default. Leave the live value untouched and report it;
+        # selecting the old one anyway would be the degraded no-tool path the
+        # contract exists to prevent.
+        default = None
+        default_note = {
+            "basis": "capability_contract_unavailable",
+            "effort": None,
+            "index": None,
+            # Explicit exception: the live default is retained, because no
+            # registered group can prove a tool round-trip. Every tool-bearing
+            # tier is empty for the same reason (see ``_enforce_contracts``), so
+            # no tier claims a capability the registry cannot evidence; the
+            # retained value is reported here instead of being switched to a
+            # model the contract rejects.
+            "retained": "previous_default",
+            "constraint": "text+tools",
+        }
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the
     # fallback, not the default.
@@ -1639,6 +1695,10 @@ def run(args) -> int:
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
+        "capability_contracts": {
+            "version": contracts.CONTRACT_VERSION,
+            "excluded": contract_excluded,
+        },
         # Constraints the role program had to relax: the roster could not meet
         # every separation or capacity floor it asked for.
         "role_gaps": role_gaps,

@@ -117,9 +117,20 @@ def from_catalogues(entry: dict | None, price_entry: dict | None = None) -> dict
 
 
 def missing(info: dict) -> list[str]:
-    """Which capability keys a registered row still has no answer for."""
-    return [
+    """Which capability keys a registered row still has no answer for.
+
+    ``tool_calling`` is a key like the other two: a deployment whose probe was
+    rate-limited or timed out stores nothing, so treating "stored" as "measured"
+    would skip it forever and leave it out of every tool tier. Only a verified
+    record counts, which also re-asks a deployment whose stored verdict is
+    ``unknown``.
+    """
+    absent = [
         key
         for key in ("reasoning_effort_levels", "supported_endpoints")
         if not info.get(key)
     ]
+    tool = info.get("tool_calling")
+    if not (isinstance(tool, dict) and tool.get("verified") is True):
+        absent.append("tool_calling")
+    return absent

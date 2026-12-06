@@ -37,6 +37,7 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
+from . import contracts
 from .capabilities import EFFORT_ORDER
 from .assign import (
     dimensional_resolution,
@@ -63,6 +64,108 @@ T_IMAGE = "이미지 생성·편집"
 T_VIDEO = "비디오 생성·편집"
 
 MEDIA_TIERS = (T_IMAGE, T_VIDEO)
+
+# Every tier's output contract, versioned with the table it came from. A text
+# completion tier can never select a video generator, a generator tier can never
+# fall back to a chat model, and a code/tool tier may not select a deployment
+# whose tool round-trip was not verified on that exact endpoint. The value is a
+# fixed 0/1 coefficient in the membership program, not a post-solve filter.
+TIER_CONTRACTS = {
+    "auto": {
+        T_SIMPLE: contracts.text(),
+        T_CHAT: contracts.text(),
+        T_CODE: contracts.text(tools=True),
+        T_OPS: contracts.text(tools=True),
+        FRONTIER: contracts.text(tools=True),
+        # An image or screen *input* still answers with text: the contract is
+        # the output family, never the input modality.
+        T_VISION: contracts.text(),
+        T_IMAGE: contracts.media(contracts.IMAGE, contracts.IMAGES),
+        T_VIDEO: contracts.media(contracts.VIDEO, contracts.VIDEOS),
+    },
+    "auto-classify": {
+        "SIMPLE": contracts.text(),
+        "MEDIUM": contracts.text(),
+        "COMPLEX": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True),
+    },
+    "auto-strix": {
+        "SIMPLE": contracts.text(tools=True),
+        "MEDIUM": contracts.text(tools=True),
+        "COMPLEX": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True),
+    },
+    "auto-advisor": {
+        "SIMPLE": contracts.text(),
+        "MEDIUM": contracts.text(tools=True),
+        "COMPLEX": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True),
+    },
+}
+
+
+def tier_contract(router: str, tier: str) -> dict | None:
+    """The versioned contract one published tier routes under."""
+    return (TIER_CONTRACTS.get(router) or {}).get(tier)
+
+
+# The tier a router hands a request to when the chosen tier cannot serve it.
+# That request can be any tier's request, including a tool-bearing one, so the
+# fallback tier's members must satisfy the union of what the router's other
+# tiers promise: text output and a verified tool round-trip. Without this the
+# catch-all is the one place a tool call can escape the contract.
+FALLBACK_TIERS = {"auto": T_CHAT}
+
+
+def enforced_contract(router: str, tier: str) -> dict | None:
+    """The contract a published tier's members must actually satisfy.
+
+    Identical to :func:`tier_contract` except for the router's fallback tier,
+    which inherits ``tools=True`` because it is the destination of a failed
+    tool-bearing request as well as a plain one.
+    """
+    if FALLBACK_TIERS.get(router) == tier:
+        return contracts.text(tools=True)
+    return tier_contract(router, tier)
+
+
+def _admits(router: str, tier: str, evidence, excluded=None):
+    """A per-tier admissibility callable, or ``None`` without evidence.
+
+    ``evidence`` is the deployment inventory from :mod:`contracts`. With no
+    inventory supplied the contract is not enforced: a caller that has not
+    audited the registry cannot claim a deployment is incompatible.
+    """
+    contract = enforced_contract(router, tier)
+    if contract is None or evidence is None:
+        return None
+
+    def admit(model):
+        reasons = contracts.verdict(contract, evidence.get(model))
+        if reasons and excluded is not None:
+            excluded.append({
+                "router": router,
+                "tier": tier,
+                "model": model,
+                "contract": contract["version"],
+                "reasons": list(reasons),
+            })
+        return reasons
+
+    return admit
+
+
+def _grow_admit(router: str, evidence, excluded=None):
+    """``admit(tier, model)`` for ``assign.grow`` when evidence exists."""
+    if evidence is None:
+        return None
+
+    def admit(tier, model):
+        check = _admits(router, tier, evidence, excluded)
+        return None if check is None else check(model)
+
+    return admit
+
 
 # The shipped tiers, used by the routers that may not define their own.
 SHIPPED = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
@@ -211,7 +314,7 @@ def _compact(tier_map: dict) -> dict:
 
 
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
-         gaps=None, router=None, tier=None):
+         gaps=None, router=None, tier=None, evidence=None, excluded=None):
     """Top tier: equal-score placement, or no tier at all.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -255,10 +358,13 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
             asked = kept_dims or None
     elif asked:
         asked = None
-    placed = place(models, ladders, band, mix, free_models, dimensions=asked)
+    placed = place(
+        models, ladders, band, mix, free_models, dimensions=asked,
+        admit=_admits(router, tier, evidence, excluded),
+    )
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
-        gaps.append({
+        gap = {
             "router": router,
             "tier": tier,
             "role": "+".join(roles),
@@ -272,7 +378,12 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
                 "no measured band holds every fallback" if kept
                 else "no measured band holds any fallback"
             ),
-        })
+        }
+        if placed.get("excluded"):
+            gap["contract_rejected"] = list(placed["excluded"])
+            if not kept:
+                gap["reason"] = "no candidate satisfies output/tool contract and floor"
+        gaps.append(gap)
     return kept
 
 
@@ -329,11 +440,12 @@ def redundant(tier_plan: dict, units: dict, gaps=None) -> dict:
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
-              gaps=None, router=None):
+              gaps=None, router=None, evidence=None, excluded=None):
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
+        evidence, excluded,
     )
 
 
@@ -419,7 +531,7 @@ TIER_DIMENSIONS = {
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
-                  gaps=None) -> dict:
+                  gaps=None, evidence=None, anchors=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -431,6 +543,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     plan = TIER_FLOORS.get(name, {})
     out = {}
     for tier, entries in tier_map.items():
+        rejected: list[dict] = []
         role = plan.get(tier)
         if tier in MEDIA_TIERS or role is None:
             # Media tiers are chosen by modality and the top tier is a
@@ -452,6 +565,31 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 })
             continue
         floor = floors[role]
+        # The floor is the anchor role's measured rung. If that model cannot
+        # satisfy this tier's output/tool contract, it may not set the bar the
+        # compatible members are then measured against -- an incompatible
+        # anchor would either withhold a fillable tier or, worse, certify it.
+        # The tier is withheld with the reason instead of re-anchoring on a
+        # model no role program chose.
+        contract = enforced_contract(name, tier)
+        anchor = (anchors or {}).get(role)
+        if anchor and contract is not None and evidence is not None:
+            reasons = contracts.verdict(contract, evidence.get(anchor))
+            if reasons:
+                if gaps is not None:
+                    gaps.append({
+                        "router": name,
+                        "tier": tier,
+                        "role": role,
+                        "floor": None,
+                        "anchor": anchor,
+                        "contract": contract["version"],
+                        "candidates": len(ladders),
+                        "kept": [],
+                        "reasons": list(reasons),
+                        "reason": "the anchor model violates the tier contract",
+                    })
+                continue
         dimensions = TIER_DIMENSIONS.get(name, {}).get(tier)
         if isinstance(floor, dict) and dimensions:
             # A construct the anchor did not measure has no floor to set. It is
@@ -498,6 +636,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             free_models=free_models,
             caps=(caps or {}).get(role),
             slack=slack,
+            admit=_admits(name, tier, evidence, rejected),
         )
         if picked:
             out[tier] = picked
@@ -507,7 +646,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 {key: round(value, 2) for key, value in floor.items()}
                 if isinstance(floor, dict) else round(floor, 2)
             )
-            gaps.append({
+            gap = {
                 "router": name,
                 "tier": tier,
                 "role": role,
@@ -515,7 +654,11 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 "candidates": len(ladders),
                 "kept": [],
                 "reason": "no measured model reaches every dimension of the floor",
-            })
+            }
+            if rejected:
+                gap["reason"] = "no candidate satisfies output/tool contract and floor"
+                gap["contract_rejected"] = list(rejected)
+            gaps.append(gap)
     # ``--micro`` is an operator override, not a template: keep the named light
     # models in front even when the roster has not measured them yet.
     light = T_SIMPLE if name == "auto" else "SIMPLE"
@@ -536,6 +679,7 @@ def auto_tiers(
     specialized=None,
     free_models=(),
     gaps=None,
+    evidence=None,
 ):
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     specialized = specialized or {}
@@ -546,7 +690,8 @@ def auto_tiers(
         T_CODE: [(primary, "medium"), (runner_up, "medium"), (premium, "medium")],
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
-            premium, primary, runner_up, ladders, band, free_models, gaps, "auto"
+            premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
+            evidence,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -663,6 +808,9 @@ def routers(
     scored_via=None,
     gaps=None,
     mix=None,
+    evidence=None,
+    excluded=None,
+    anchors=None,
 ):
     """Map router name -> tier spec.
 
@@ -697,7 +845,7 @@ def routers(
         # on the published aggregate.
         "auto": auto_tiers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
-            specialized, free_models, gaps,
+            specialized, free_models, gaps, evidence,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -711,6 +859,8 @@ def routers(
                 () if name == "auto-classify" else free_models,
                 caps=task_caps.get(name) or caps,
                 gaps=gaps,
+                evidence=evidence,
+                anchors=(anchors or {}).get(name),
             )
             for name, tier_map in maps.items()
         }
@@ -722,6 +872,7 @@ def routers(
                 # cost win for routed work, but the classifier needs stable,
                 # predictable labels, not the cheapest model that answers.
                 () if name == "auto-classify" else free_models,
+                admit=_grow_admit(name, evidence, excluded),
             )
             for name, tier_map in maps.items()
         }
@@ -737,7 +888,44 @@ def routers(
             if name != "auto-classify" else tier_map
             for name, tier_map in maps.items()
         }
+    if evidence is not None:
+        # Compile-time safety net for the paths above that publish a template
+        # instead of a solved membership (the media lists and a router with no
+        # ladder yet). A deployment that cannot satisfy the tier's output or
+        # tool contract is removed here too, and an emptied tier is withheld
+        # rather than published with a fallback that would violate it.
+        maps = {
+            name: _enforce_contracts(name, tier_map, evidence, excluded)
+            for name, tier_map in maps.items()
+        }
     return maps
+
+
+def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None) -> dict:
+    """Drop tier entries whose deployment cannot satisfy the tier contract."""
+    kept: dict = {}
+    for tier, entries in tier_map.items():
+        contract = enforced_contract(router, tier)
+        if contract is None:
+            kept[tier] = entries
+            continue
+        survivors = []
+        for model, effort in entries:
+            reasons = contracts.verdict(contract, evidence.get(model))
+            if reasons:
+                if excluded is not None:
+                    excluded.append({
+                        "router": router,
+                        "tier": tier,
+                        "model": model,
+                        "contract": contract["version"],
+                        "reasons": list(reasons),
+                    })
+                continue
+            survivors.append((model, effort))
+        if survivors:
+            kept[tier] = survivors
+    return kept
 
 
 

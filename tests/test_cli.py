@@ -651,8 +651,17 @@ class RefreshTest(unittest.TestCase):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
         self.home = Path(contexts.enter_context(TemporaryDirectory()))
+        # A routable pool states its operation and carries the tool evidence the
+        # capability probe writes; a row with neither is unverified, and the
+        # contract withholds every tier rather than assuming chat.
         self.rows = [
-            {"model_name": name, "model_info": {"id": name, "max_input_tokens": 400000}}
+            {"model_name": name, "model_info": {
+                "id": name, "max_input_tokens": 400000, "mode": "chat",
+                "tool_calling": {
+                    "status": "supported", "verified": True,
+                    "method": "tool_roundtrip",
+                },
+            }}
             for name in ("pool-primary", "pool-budget")
         ]
         self.router = {
@@ -906,7 +915,13 @@ class RefreshTest(unittest.TestCase):
 
     def test_micro_reuses_candidate_failure_and_keeps_recovered_and_standalone_models(self):
         for name in ("pool-failed", "pool-recovered", "standalone"):
-            self.rows.append({"model_name": name, "model_info": {"max_input_tokens": 400000}})
+            self.rows.append({"model_name": name, "model_info": {
+                "max_input_tokens": 400000, "mode": "chat",
+                "tool_calling": {
+                    "status": "supported", "verified": True,
+                    "method": "tool_roundtrip",
+                },
+            }})
 
         with mock.patch.object(cli, "triage_deployments",
                                side_effect=lambda _, rows, name, **kw: (

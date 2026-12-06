@@ -215,6 +215,33 @@ Capability metadata is filled in three passes, cheapest source first:
    generating one -- that bills a real asset -- so they keep the catalogue's
    declared modality.
 
+### Tier output and tool contracts
+
+Every tier carries a versioned output contract (task operation, required
+output family, forbidden families) and, for code/tool tiers, a mandatory tool
+row. The contract is a fixed 0/1 coefficient compiled into the membership and
+placement programs, not a filter applied after the solve: a group is admissible
+only when **every unblocked deployment** the runtime can choose proves the
+tier's operation and output family, and a tool-required tier admits only a
+deployment whose tool round-trip was verified on that exact endpoint. A mixed
+chat+video alias is therefore neither a text nor a video deployment, and a
+cheaper, higher-scoring model with unverified tools never enters a tool tier.
+
+A newly registered deployment is asked the question directly: the capability
+pass runs one harmless deterministic function, validates the structured call
+and its arguments, supplies the result under the same call ID and requires a
+non-empty final answer. The verified outcome is stored as
+`model_info.tool_calling` with
+`{"status": "supported"|"unsupported", "verified": true}`; an advertised
+`supports_function_calling` flag is recorded as advisory and never satisfies the
+row, because LiteLLM's `supported_endpoints`/`mode` are informational and the
+model-level helper does not prove this deployment's adapter executes a tool
+loop. A tier with no admissible candidate is withheld with its reasons, and
+`--verify` re-reads the applied tier map and reports every member that violates
+the table (`contract_violations`). See
+[`docs/capability-contracts.md`](docs/capability-contracts.md) for the table,
+the research record and the outstanding inventory gap.
+
 ### A 404 is a withdrawal, not a failure
 
 On OpenRouter a provider that stops serving a model leaves the catalogue row

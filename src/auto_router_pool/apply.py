@@ -228,7 +228,10 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
         if params_changed or classifier_changed:
             config["tiers"] = tiers
             config["tier_model_configs"] = configs
-            config["default_model"] = default
+            if default:
+                # A missing admissible default is reported, not written as a
+                # null or silently replaced by a model the contract rejected.
+                config["default_model"] = default
             config.update(contract)
             if classifier:
                 if classifier["type"] == DECISION_CLASSIFIER:
@@ -258,7 +261,10 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
             change["litellm_params"] = {
                 **row["litellm_params"],
                 "complexity_router_config": config,
-                "complexity_router_default_model": default,
+                **(
+                    {"complexity_router_default_model": default}
+                    if default else {}
+                ),
             }
         if cap_changed:
             change["model_info"] = {"max_input_tokens": cap}
@@ -434,10 +440,32 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     # a fallback source or a target, or the graph points at a name that only
     # forwards elsewhere.
     aliases = {str(name) for name in (settings.get("model_group_alias") or {})}
+    # A tool-bearing request must never be retried on a deployment whose tool
+    # round-trip is unverified. A router-level edge carries no request shape, so
+    # a source that appears in a tool-required tier may only hand to a
+    # tool-compatible target; every other edge keeps its family-only rule.
+    from . import contracts
+    from .tiers import tier_contract
+
+    inventory = contracts.inventory(rows)
+    tool_sources: set[str] = set()
+    for row in rows:
+        router = row.get("model_name")
+        for tier, members in _router_tiers(row).items():
+            contract = tier_contract(router, tier)
+            if contract and contract.get("tools") == contracts.TOOLS_REQUIRED:
+                tool_sources.update(members or [])
+
+    def tool_ready(model: str) -> bool:
+        return contracts.admitted(
+            contracts.text(tools=True), inventory.get(model)
+        )
+
     handoffs = [
         (source, target)
         for source, target in tier_fallback_targets(rows, catalog)
         if source not in aliases and target not in aliases
+        and (source not in tool_sources or tool_ready(target))
     ]
     # A fallback only helps when the target can answer the request the source
     # failed. LiteLLM does not compare the families, so an edge from an image
@@ -450,28 +478,51 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     kinds = group_kinds(rows, catalog)
     owned = set(handoffs)
     pruned = []
-    for source, targets in list(edges.items()):
-        if source in aliases:
-            pruned.extend({"source": source, "target": target} for target in targets)
-            del edges[source]
-            continue
-        keep = [
-            target for target in targets
-            if (target, source) not in owned and target not in aliases
+
+    def admissible(source, target):
+        return (
+            (target, source) not in owned
+            and target not in aliases
             and kinds.get(target, "chat") == kinds.get(source, "chat")
-        ]
-        if len(keep) == len(targets):
-            continue
-        pruned.extend(
-            {"source": source, "target": target}
-            for target in targets if target not in keep
+            and (source not in tool_reach or tool_ready(target))
         )
-        if keep:
-            edges[source] = keep
-        else:
-            del edges[source]
+
+    # Every group a tool-bearing request can reach, not just the tier members
+    # that start the chain: LiteLLM applies the failed target's own fallbacks
+    # next, so A -> B -> C is one request path. Pruning only A's edges would
+    # leave C reachable from B, and B is not itself a tool source. The set is
+    # grown from the surviving edges and the pass repeats until it stops
+    # changing, because removing an edge can only shrink what is reachable.
+    tool_reach = set(tool_sources)
+    changed = True
+    while changed:
+        changed = False
+        for source, targets in list(edges.items()):
+            if source in aliases:
+                pruned.extend({"source": source, "target": target} for target in targets)
+                del edges[source]
+                changed = True
+                continue
+            keep = [target for target in targets if admissible(source, target)]
+            if len(keep) != len(targets):
+                pruned.extend(
+                    {"source": source, "target": target}
+                    for target in targets if target not in keep
+                )
+                if keep:
+                    edges[source] = keep
+                else:
+                    del edges[source]
+                changed = True
+            if source in tool_reach:
+                for target in keep:
+                    if target not in tool_reach:
+                        tool_reach.add(target)
+                        changed = True
     added = []
     for source, target in handoffs:
+        if source in tool_reach and not tool_ready(target):
+            continue
         if target in (edges.get(source) or []):
             continue
         if _reaches(edges, target, source):
@@ -744,9 +795,11 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     Missing members, fully blocked members and a missing classifier are the
     failure modes a routed request cannot report as cleanly as a static map.
     """
-    from .tiers import ROUTERS
+    from . import contracts
+    from .tiers import ROUTERS, enforced_contract
 
     watched = set(router_names) or set(ROUTERS)
+    inventory = contracts.inventory(rows)
     live: set[str] = set()
     registered: set[str] = set()
     for row in rows:
@@ -781,6 +834,43 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
             issues.append(f"{name}: default model {default} is not registered")
         if default and default not in live:
             issues.append(f"{name}: default model {default} is blocked")
+        violations = []
+        # The default path answers without a tier, so a tool-bearing request that
+        # lands there needs the same proof a tool tier does. Checking only the
+        # tier members let a retained default keep serving tool calls after the
+        # tier map around it had been tightened.
+        if default and default in live:
+            reasons = contracts.verdict(
+                contracts.text(tools=True), inventory.get(default)
+            )
+            if reasons:
+                violations.append({
+                    "tier": "default",
+                    "model": default,
+                    "contract": contracts.text(tools=True)["version"],
+                    "reasons": reasons,
+                })
+                issues.append(
+                    f"{name}: default model {default} violates the tool contract"
+                )
+        for tier, entries in tiers.items():
+            contract = enforced_contract(name, tier)
+            if contract is None:
+                continue
+            for member in entries or []:
+                reasons = contracts.verdict(contract, inventory.get(member))
+                if reasons:
+                    violations.append({
+                        "tier": tier,
+                        "model": member,
+                        "contract": contract["version"],
+                        "reasons": reasons,
+                    })
+        broken = sorted({item["model"] for item in violations})
+        if broken:
+            issues.append(
+                f"{name}: tier members violate output/tool contract {broken}"
+            )
         routers[name] = {
             "tiers": len(tiers),
             "members": len(members),
@@ -788,6 +878,7 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
             "default": default,
             "missing": missing,
             "blocked": dead,
+            "contract_violations": violations,
         }
     return {"ok": not issues and bool(routers), "issues": issues, "routers": routers}
 

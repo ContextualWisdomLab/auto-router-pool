@@ -1,0 +1,258 @@
+"""Versioned output/tool contracts and deployment-level capability evidence.
+
+A tier's output is a contract, not a property of a model name. A deployment is
+eligible for a tier only when the *exact operation* the tier routes to proves
+the required output family and, when the tier needs tools, proves a tool
+round-trip on that deployment. The contract version travels with the tier map,
+so a coefficient can always be traced to the table it came from.
+
+Evidence is deliberately deployment-scoped. A group may hold a chat deployment
+and a video deployment under one name, and LiteLLM may pick either; a group is
+compatible only when every unblocked deployment the runtime can choose is
+compatible. ``model_info.supported_endpoints`` and ``mode`` are informational
+in the pinned engine (v1.109.0 only enforces them for chat when
+``enforce_supported_endpoints`` is set), and ``supports_function_calling`` is a
+model-level helper claim, so neither is accepted as proof of a deployment's
+tool support. The verified record is ``model_info.tool_calling``::
+
+    {"tool_calling": {"status": "supported", "verified": true,
+                      "method": "tool_roundtrip", "checked_at": "..."}}
+
+An advertised flag without that record stays ``unknown`` and a tool-required
+tier may not select the deployment.
+
+Reference (checked 2026-12-06, context for the current pinned engine):
+
+* LiteLLM Model Management -- ``supported_endpoints``/``mode`` are informational
+  by default; ``enforce_supported_endpoints`` (v1.109.0) only filters chat.
+  https://docs.litellm.ai/docs/proxy/model_management
+* LiteLLM Function Calling -- ``supports_function_calling`` is a model lookup.
+  https://docs.litellm.ai/docs/completion/function_call
+* LiteLLM Responses API tool loop -- the tool result is returned under the same
+  ``call_id`` as the ``function_call``.
+  https://docs.litellm.ai/docs/providers/openai/responses_api
+"""
+
+from __future__ import annotations
+
+from .capabilities import CHAT, EMBEDDINGS, IMAGES, VIDEOS
+
+CONTRACT_VERSION = 1
+
+TEXT = "text"
+IMAGE = "image"
+VIDEO = "video"
+EMBEDDING = "embedding"
+
+OP_OUTPUT = {
+    CHAT: TEXT,
+    EMBEDDINGS: EMBEDDING,
+    IMAGES: IMAGE,
+    VIDEOS: VIDEO,
+}
+
+MODE_ENDPOINTS = {
+    "chat": CHAT,
+    "embedding": EMBEDDINGS,
+    "embeddings": EMBEDDINGS,
+    "image_generation": IMAGES,
+    "image": IMAGES,
+    "video_generation": VIDEOS,
+    "video": VIDEOS,
+}
+
+TOOLS_REQUIRED = "required"
+TOOLS_NOT_REQUIRED = "not_required"
+
+SUPPORTED = "supported"
+UNSUPPORTED = "unsupported"
+UNKNOWN = "unknown"
+
+
+def text(tools: bool = False, operation: str = CHAT,
+         version: int = CONTRACT_VERSION) -> dict:
+    """A text-output contract; ``tools`` makes tool calling a hard row."""
+    return {
+        "version": version,
+        "operation": operation,
+        "output": TEXT,
+        "forbidden": (IMAGE, VIDEO, EMBEDDING),
+        "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
+    }
+
+
+def media(family: str, operation: str, version: int = CONTRACT_VERSION) -> dict:
+    """A generator contract: the request must return that media family."""
+    return {
+        "version": version,
+        "operation": operation,
+        "output": family,
+        "forbidden": tuple(
+            name for name in (TEXT, IMAGE, VIDEO, EMBEDDING) if name != family
+        ),
+        "tools": TOOLS_NOT_REQUIRED,
+    }
+
+
+def compatible_contract(contract: dict | None) -> bool:
+    """Whether a contract names one operation and one output family."""
+    return (
+        isinstance(contract, dict)
+        and contract.get("operation") in OP_OUTPUT
+        and contract.get("output") in OP_OUTPUT.values()
+        and contract.get("tools") in (TOOLS_REQUIRED, TOOLS_NOT_REQUIRED)
+    )
+
+
+def _endpoints(info: dict) -> list[str]:
+    """Operations this deployment names, from an explicit list or its mode."""
+    stated = info.get("supported_endpoints")
+    if isinstance(stated, list):
+        found = [str(item) for item in stated if str(item) in OP_OUTPUT]
+        if found:
+            return found
+    mode = str(info.get("mode") or "").strip().lower()
+    operation = MODE_ENDPOINTS.get(mode)
+    if operation:
+        return [operation]
+    # A row with no mode and no endpoint list may still declare what it emits.
+    # Text wins because a chat operation is the one a complexity router routes;
+    # a mixed set is flagged as conflicting by ``deployment``.
+    modalities = _modalities(info)
+    if "text" in modalities:
+        return [CHAT]
+    for family, endpoint in (
+        ("image", IMAGES), ("video", VIDEOS), ("embedding", EMBEDDINGS)
+    ):
+        if family in modalities:
+            return [endpoint]
+    return []
+
+
+def _modalities(info: dict) -> set[str]:
+    values = []
+    for key in ("output_modalities", "supported_output_modalities"):
+        stated = info.get(key)
+        if isinstance(stated, str):
+            values.append(stated)
+        elif isinstance(stated, (list, tuple, set)):
+            values.extend(str(item) for item in stated if item)
+    return {value.strip().lower() for value in values}
+
+
+def tool_status(info: dict) -> str:
+    """Verified tool-calling status of one deployment.
+
+    Only a record that explicitly says it was verified counts. An advertised
+    ``supports_function_calling`` flag is a claim about the model, not a
+    measurement of this adapter and version, so it never becomes ``supported``
+    on its own.
+    """
+    record = info.get("tool_calling")
+    if isinstance(record, dict):
+        status = str(record.get("status") or "").strip().lower()
+        if status in (SUPPORTED, UNSUPPORTED) and record.get("verified") is True:
+            return status
+    return UNKNOWN
+
+
+def deployment(row: dict) -> dict:
+    """Output and tool evidence for one registered deployment row.
+
+    ``operations`` maps each operation the row names to the output family it
+    promises there. A chat row whose output modalities mix text with another
+    family is recorded as conflicting: the operation cannot guarantee which
+    family the caller receives, so it is not a text deployment for that
+    contract.
+    """
+    info = row.get("model_info") or {}
+    identifier = info.get("id") or row.get("model_name") or "?"
+    blocked = bool(info.get("blocked"))
+    operations: dict[str, dict] = {}
+    modalities = _modalities(info)
+    for operation in _endpoints(info):
+        family = OP_OUTPUT[operation]
+        conflict = False
+        if operation == CHAT and modalities:
+            claimed = modalities & {TEXT, IMAGE, VIDEO, EMBEDDING}
+            if claimed and TEXT not in claimed:
+                family = sorted(claimed)[0]
+            elif TEXT in claimed and len(claimed) > 1:
+                conflict = True
+        operations[operation] = {"output": family, "conflict": conflict}
+    return {
+        "deployment": identifier,
+        "blocked": blocked,
+        "operations": operations,
+        "tools": tool_status(info),
+        "advertised_tools": info.get("supports_function_calling"),
+    }
+
+
+def inventory(rows: list[dict]) -> dict[str, dict]:
+    """``{model_group: {"deployments": [...]}}`` for every registered group.
+
+    Every row is kept, including blocked and duplicate rows, because a group's
+    contract is only as strong as the weakest deployment the runtime can still
+    choose. Blocked rows are marked and skipped by ``verdict`` instead of
+    deleted, so the inventory denominator stays auditable.
+    """
+    groups: dict[str, dict] = {}
+    for row in rows or ():
+        name = row.get("model_name")
+        if not name:
+            continue
+        groups.setdefault(name, {"group": name, "deployments": []})[
+            "deployments"
+        ].append(deployment(row))
+    return groups
+
+
+def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
+    """Exclusion reasons for one group, or ``None`` when no contract applies.
+
+    An empty list is admissible. Each reason names the deployment and the
+    dimension that failed, so a rejected candidate keeps the evidence of why it
+    disappeared instead of being silently pruned.
+    """
+    if contract is None:
+        return None
+    if evidence is None:
+        # An active contract with no inventory entry is a missing measurement,
+        # not a free pass: the group was never audited, so the program cannot
+        # claim it satisfies the tier. Callers that have no inventory at all
+        # skip the check before reaching here (``tiers._admits`` and friends),
+        # so this only rejects a model absent from an inventory that exists.
+        return ["no_deployment_evidence"]
+    if not compatible_contract(contract):
+        return ["contract_invalid"]
+    if isinstance(evidence, list):
+        deployments = evidence
+    else:
+        deployments = evidence.get("deployments") or []
+    live = [item for item in deployments if not item.get("blocked")]
+    if not live:
+        return ["no_deployment_evidence"]
+    reasons: list[str] = []
+    for item in live:
+        identifier = item.get("deployment") or "?"
+        declared = (item.get("operations") or {}).get(contract["operation"])
+        if declared is None:
+            if item.get("operations"):
+                # The deployment names other operations, so it provably cannot
+                # serve this one -- a stronger fact than "not measured yet".
+                reasons.append(f"output_mismatch:{identifier}:operation_unsupported")
+            else:
+                reasons.append(f"output_unverified:{identifier}")
+        elif declared.get("conflict") or declared.get("output") != contract["output"]:
+            reasons.append(
+                "output_mismatch:%s:%s" % (identifier, declared.get("output"))
+            )
+        if contract["tools"] == TOOLS_REQUIRED and item.get("tools") != SUPPORTED:
+            reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
+    return reasons
+
+
+def admitted(contract: dict | None, evidence: dict | None) -> bool:
+    """Whether the program may select this group for the contract."""
+    return not verdict(contract, evidence)

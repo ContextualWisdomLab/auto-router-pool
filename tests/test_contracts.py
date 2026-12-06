@@ -1,0 +1,460 @@
+import json
+import unittest
+
+from auto_router_pool import assign, client, contracts, tiers
+from auto_router_pool import apply
+from auto_router_pool.apply import tier_integrity
+
+
+def setUpModule():
+    """The pool refuses to price a run without a measured mix."""
+    assign.set_token_mix({"in": 24.0, "out": 6.0})
+
+
+def row(name, identifier, mode="chat", **info):
+    payload = {"id": identifier, "mode": mode}
+    payload.update(info)
+    return {"model_name": name, "model_info": payload}
+
+
+def verified(status="supported"):
+    return {"status": status, "verified": True, "method": "tool_roundtrip"}
+
+
+def ladder(index=50.0):
+    return {"high": {"index": index, "in": 1, "out": 1}}
+
+
+class OutputContractTest(unittest.TestCase):
+    def test_a_mixed_alias_is_not_a_text_deployment(self):
+        # One group name, two deployments: the runtime can pick the video
+        # deployment for a chat request, so the group cannot promise text.
+        inventory = contracts.inventory([
+            row("mixed", "chat-1"),
+            row("mixed", "video-1", mode="video_generation"),
+        ])
+        reasons = contracts.verdict(contracts.text(), inventory["mixed"])
+        self.assertTrue(reasons)
+        self.assertTrue(any(item.startswith("output_mismatch:video-1") for item in reasons))
+
+    def test_a_mixed_alias_is_not_a_video_deployment_either(self):
+        inventory = contracts.inventory([
+            row("mixed", "chat-1"),
+            row("mixed", "video-1", mode="video_generation"),
+        ])
+        reasons = contracts.verdict(
+            contracts.media(contracts.VIDEO, contracts.VIDEOS), inventory["mixed"]
+        )
+        self.assertTrue(any(item.startswith("output_mismatch:chat-1") for item in reasons))
+
+    def test_a_chat_deployment_is_a_text_deployment(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["plain"]), [])
+
+    def test_image_input_with_text_output_is_a_text_deployment(self):
+        inventory = contracts.inventory([
+            row(
+                "vision", "chat-1",
+                supported_endpoints=["/v1/chat/completions"],
+                output_modalities=["text"],
+                input_modalities=["image", "text"],
+            )
+        ])
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["vision"]), [])
+
+    def test_an_ambiguous_chat_output_is_not_a_text_deployment(self):
+        inventory = contracts.inventory([
+            row("ambiguous", "chat-1", output_modalities=["text", "image"])
+        ])
+        reasons = contracts.verdict(contracts.text(), inventory["ambiguous"])
+        self.assertTrue(any("output_mismatch" in item for item in reasons))
+
+    def test_a_group_with_no_deployment_evidence_is_unknown(self):
+        reasons = contracts.verdict(contracts.text(), {"deployments": []})
+        self.assertEqual(reasons, ["no_deployment_evidence"])
+
+    def test_an_unaudited_group_does_not_pass_an_active_contract(self):
+        # ``None`` evidence means the group has no inventory entry at all, not
+        # that no contract applies. Callers without any inventory skip the
+        # check before asking; here the inventory exists and this row is absent.
+        self.assertEqual(
+            contracts.verdict(contracts.text(), None),
+            ["no_deployment_evidence"],
+        )
+        self.assertIsNone(contracts.verdict(None, None))
+
+    def test_a_blocked_deployment_does_not_veto_the_group(self):
+        inventory = contracts.inventory([
+            row("plain", "chat-1"),
+            row("plain", "video-1", mode="video_generation", blocked=True),
+        ])
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["plain"]), [])
+
+
+class ToolContractTest(unittest.TestCase):
+    def test_an_advertised_flag_alone_is_unknown(self):
+        inventory = contracts.inventory([
+            row("flag", "chat-1", supports_function_calling=True)
+        ])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["flag"])
+        self.assertEqual(reasons, ["tools_unknown:chat-1"])
+
+    def test_a_verified_round_trip_is_supported(self):
+        inventory = contracts.inventory([
+            row("tools", "chat-1", tool_calling=verified())
+        ])
+        self.assertEqual(
+            contracts.verdict(contracts.text(tools=True), inventory["tools"]), []
+        )
+
+    def test_an_unsupported_verification_is_excluded(self):
+        inventory = contracts.inventory([
+            row("no-tools", "chat-1", tool_calling=verified("unsupported"))
+        ])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["no-tools"])
+        self.assertEqual(reasons, ["tools_unsupported:chat-1"])
+
+    def test_plain_text_tier_does_not_require_tools(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["plain"]), [])
+
+    def test_one_unverified_sibling_vetoes_the_group(self):
+        inventory = contracts.inventory([
+            row("mixed", "good", tool_calling=verified()),
+            row("mixed", "bad"),
+        ])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["mixed"])
+        self.assertEqual(reasons, ["tools_unknown:bad"])
+
+
+class SolverConstraintTest(unittest.TestCase):
+    def test_an_incompatible_cheaper_higher_scoring_model_is_not_placed(self):
+        # The video deployment is cheaper and scores higher, but it cannot
+        # return text. It must not set the frontier floor either.
+        ladders = {"chat": ladder(10.0), "video": ladder(99.0)}
+        inventory = contracts.inventory([
+            row("chat", "chat-1"),
+            row("video", "video-1", mode="video_generation"),
+        ])
+        contract = contracts.text()
+        admit = lambda model: contracts.verdict(contract, inventory.get(model))
+        placed = assign.place(["chat", "video"], ladders, admit=admit)
+        self.assertEqual([model for model, _, _ in placed["entries"]], ["chat"])
+        self.assertEqual(placed["target"], 10.0)
+        self.assertEqual([item["model"] for item in placed["excluded"]], ["video"])
+
+    def test_no_compatible_candidate_leaves_an_explicit_gap(self):
+        # Every deployment requires a tool round-trip that no one verified, so
+        # the tool tier is withheld with the reasons instead of publishing a
+        # degraded no-tool answer.
+        ladders = {"plain": ladder(60.0)}
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: [("plain", "high")]},
+            ladders,
+            {"primary": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertEqual(gaps[0]["reason"], "no candidate satisfies output/tool contract and floor")
+        self.assertEqual(gaps[0]["contract_rejected"][0]["model"], "plain")
+        self.assertTrue(
+            gaps[0]["contract_rejected"][0]["reasons"][0].startswith("tools_unknown")
+        )
+
+    def test_an_unverified_cheaper_higher_scoring_model_loses_a_tool_tier(self):
+        # The cheap model is cheaper and scores 49 points higher, but its tool
+        # support is unknown. Cost and score cannot buy the tool row.
+        ladders = {
+            "verified": {"high": {"index": 50.0, "in": 10, "out": 10}},
+            "cheap": {"high": {"index": 99.0, "in": 1, "out": 1}},
+        }
+        inventory = contracts.inventory([
+            row("verified", "v-1", tool_calling=verified()),
+            row("cheap", "c-1"),
+        ])
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: [("cheap", "high"), ("verified", "high")]},
+            ladders,
+            {"primary": 40.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            evidence=inventory,
+        )
+        self.assertEqual(built[tiers.T_CODE], [("verified", "high")])
+
+    def test_a_dedicated_plain_text_tier_keeps_a_text_only_model(self):
+        # A tier that is not a fallback destination only has to answer text, so
+        # a model with no tool round-trip stays eligible. This is the tier
+        # auto-advisor's SIMPLE band serves; `auto`'s catch-all is different
+        # because every failed tool request is retried there.
+        ladders = {"plain": ladder(60.0)}
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto-advisor",
+            {"SIMPLE": [("plain", "high")]},
+            ladders,
+            {"budget": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+        )
+        self.assertEqual(built["SIMPLE"], [("plain", "high")])
+        self.assertEqual(gaps, [])
+
+    def test_the_router_fallback_tier_requires_tools(self):
+        # T_CHAT is `auto`'s fallback_tier. A tool-bearing request whose own
+        # tier failed is retried there, so a text-only model may not hold it
+        # even though it would qualify for a dedicated text tier.
+        ladders = {"plain": ladder(60.0)}
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CHAT: [("plain", "high")]},
+            ladders,
+            {"budget": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+        self.assertEqual(
+            gaps[0]["reason"],
+            "no candidate satisfies output/tool contract and floor",
+        )
+        self.assertEqual(gaps[0]["contract_rejected"][0]["model"], "plain")
+
+    def test_an_incompatible_anchor_may_not_set_the_floor(self):
+        # The LP role that anchors the tier happens to be a model its own
+        # contract rejects. Its measurement must not raise the bar the
+        # compatible candidates are then measured against, so the tier is
+        # withheld with the anchor named instead of certifying a bad floor.
+        ladders = {
+            "chat": ladder(60.0),
+            "video": ladder(99.0),
+        }
+        inventory = contracts.inventory([
+            row("chat", "chat-1"),
+            row("video", "video-1", mode="video_generation"),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: [("chat", "high"), ("video", "high")]},
+            ladders,
+            {"primary": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+            anchors={"primary": "video"},
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertEqual(gaps[0]["anchor"], "video")
+        self.assertEqual(gaps[0]["reason"], "the anchor model violates the tier contract")
+
+    def test_a_media_tier_never_accepts_a_chat_deployment(self):
+        built = tiers._enforce_contracts(
+            "auto",
+            {tiers.T_IMAGE: [("chat", "high"), ("painter", None)]},
+            contracts.inventory([
+                row("chat", "chat-1"),
+                row("painter", "image-1", mode="image_generation"),
+            ]),
+        )
+        self.assertEqual(built[tiers.T_IMAGE], [("painter", None)])
+
+    def test_tier_integrity_flags_a_live_contract_violation(self):
+        rows = [
+            row("mixed", "chat-1"),
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "complexity_router_config": {
+                        "tiers": {tiers.T_CODE: ["mixed"]},
+                    }
+                },
+                "model_info": {"mode": "chat"},
+            },
+        ]
+        report = tier_integrity(rows, ("auto",))
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("output/tool contract" in issue for issue in report["issues"])
+        )
+        self.assertEqual(
+            report["routers"]["auto"]["contract_violations"][0]["model"], "mixed"
+        )
+
+
+
+class ToolRoundtripProbeTest(unittest.TestCase):
+    class Server:
+        """A deterministic stub of chat completions with one tool."""
+
+        def __init__(self, first=None, final=None):
+            self.first = first or {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {
+                                "name": client.TOOL_PROBE_NAME,
+                                "arguments": json.dumps(
+                                    {"nonce": client.TOOL_PROBE_NONCE}
+                                ),
+                            },
+                        }],
+                    }
+                }]
+            }
+            self.final = final or {
+                "choices": [{"message": {"role": "assistant", "content": "done"}}]
+            }
+            self.posts = []
+
+        def post(self, path, body, timeout=None):
+            self.posts.append(body)
+            return self.first if len(self.posts) == 1 else self.final
+
+    def test_a_full_roundtrip_is_verified_supported(self):
+        server = self.Server()
+        record = client.probe_tool_roundtrip(server, "model")
+        self.assertEqual(record["status"], "supported")
+        self.assertTrue(record["verified"])
+        # The result is supplied under the same call identity the model used.
+        tool_message = server.posts[1]["messages"][-1]
+        self.assertEqual(tool_message["tool_call_id"], "call-1")
+        self.assertEqual(tool_message["role"], "tool")
+
+    def test_a_plain_text_answer_is_not_a_tool_call(self):
+        server = self.Server(first={
+            "choices": [{"message": {"role": "assistant", "content": "I would call it."}}]
+        })
+        record = client.probe_tool_roundtrip(server, "model")
+        self.assertEqual(record["status"], "unsupported")
+        self.assertTrue(record["verified"])
+        self.assertEqual(record["reason"], "no_tool_call")
+
+    def test_a_wrong_argument_is_not_a_pass(self):
+        server = self.Server(first={
+            "choices": [{"message": {"tool_calls": [{
+                "id": "call-1",
+                "function": {
+                    "name": client.TOOL_PROBE_NAME,
+                    "arguments": json.dumps({"nonce": "wrong"}),
+                },
+            }]}}]
+        })
+        record = client.probe_tool_roundtrip(server, "model")
+        self.assertEqual(record["status"], "unsupported")
+        self.assertEqual(record["reason"], "bad_arguments")
+
+    def test_a_key_budget_error_is_not_a_capability_verdict(self):
+        # LiteLLM returns a spent key budget as an ordinary 400/422 body. Storing
+        # "unsupported" would drop a tool-capable deployment from every tool
+        # tier, so an unattributable budget failure stays unknown.
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {
+                    "error_status": 400,
+                    "error_body": {"error": {"message": "Budget has been exceeded"}},
+                }
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["reason"], "budget_exceeded")
+
+    def test_a_malformed_message_is_unknown_not_a_crash(self):
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"choices": [{"message": "bad"}]}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["reason"], "malformed_response")
+
+    def test_a_malformed_tool_call_entry_is_unknown(self):
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"choices": [{"message": {"tool_calls": ["bad"]}}]}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["reason"], "malformed_response")
+
+    def test_a_validation_error_is_a_verified_negative(self):
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"error_status": 400}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unsupported")
+        self.assertTrue(record["verified"])
+
+    def test_a_rate_limit_leaves_the_status_unknown(self):
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"error_status": 429}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+
+
+class FallbackContractTest(unittest.TestCase):
+    class Client:
+        def __init__(self):
+            self.settings = {"current_values": {"fallbacks": []}}
+            self.posts = []
+
+        def get(self, path):
+            return self.settings
+
+        def post(self, path, body):
+            self.posts.append((path, body))
+            self.settings = {"current_values": body["router_settings"]}
+            return {"ok": True}
+
+    def rows(self):
+        return [
+            {
+                "model_name": "auto",
+                "model_info": {"id": "auto", "blocked": False},
+                "litellm_params": {
+                    "complexity_router_config": {
+                        "tiers": {tiers.T_CODE: ["tool", "plain", "tool2"]},
+                        "classifier_type": "llm",
+                    }
+                },
+            },
+            row("tool", "tool-1", tool_calling=verified()),
+            row("plain", "plain-1"),
+            row("tool2", "tool2-1", tool_calling=verified()),
+        ]
+
+    def test_a_tool_required_source_does_not_hand_to_an_unverified_target(self):
+        client = self.Client()
+        result = apply.ensure_tier_fallbacks(client, self.rows(), apply=True)
+        pairs = [(item["source"], item["target"]) for item in result["added"]]
+        self.assertIn(("tool", "tool2"), pairs)
+        self.assertNotIn(("tool", "plain"), pairs)
+        self.assertNotIn(("tool2", "plain"), pairs)
+
+
+if __name__ == "__main__":
+    unittest.main()
