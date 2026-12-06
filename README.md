@@ -242,6 +242,18 @@ the table (`contract_violations`). See
 [`docs/capability-contracts.md`](docs/capability-contracts.md) for the table,
 the research record and the outstanding inventory gap.
 
+### Auditing every deployment endpoint
+
+A group name can resolve to rows that answer differently, so capability evidence
+is collected per deployment: `python -m auto_router_pool.audit` inventories every
+`/model/info` row, keys it by `model_info.id`, and probes each operation's own
+payload shape. Tools count only after a round-trip on that exact deployment; an
+empty `200`, a declaration or an advertised flag stays unknown. The receipt
+accounts for every row and every cell (`accounted`), lists the unknown worklist,
+and bounds paid media probes behind `--allow-paid-media`. Feed it back with
+`--audit-receipt` so #49 compiles verified tool evidence. See
+[`docs/deployment-audit.md`](docs/deployment-audit.md).
+
 ### A 404 is a withdrawal, not a failure
 
 On OpenRouter a provider that stops serving a model leaves the catalogue row
