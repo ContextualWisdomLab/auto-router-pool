@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from auto_router_pool import assign, client, contracts, tiers
+from auto_router_pool import assign, audit, client, contracts, tiers
 from auto_router_pool import apply
 from auto_router_pool.apply import tier_integrity
 
@@ -296,6 +296,26 @@ class SolverConstraintTest(unittest.TestCase):
             contracts.group_tool_evidence(inventory["plain"]), contracts.UNKNOWN
         )
 
+    def test_a_declared_only_receipt_keeps_a_verified_unsupported_record(self):
+        # A declared-only audit has no new cell evidence, but the row's earlier
+        # verified record is still stronger than the model card. The card must
+        # not turn an unsupported deployment back on in the projection.
+        receipt = audit.run(
+            [
+                row(
+                    "card", "chat-1",
+                    supports_function_calling=True,
+                    tool_calling=verified("unsupported"),
+                ),
+            ],
+            declared_only=True,
+        )
+        evidence = audit.evidence(receipt)
+        deployment = evidence["card"]["deployments"][0]
+        self.assertEqual(deployment["tool_evidence"], contracts.UNSUPPORTED)
+        reasons = contracts.verdict(contracts.text(tools=True), evidence["card"])
+        self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
+
     def test_a_tier_reports_a_member_admitted_on_its_model_card(self):
         ladders = {"card": ladder(60.0)}
         inventory = contracts.inventory([
@@ -319,6 +339,33 @@ class SolverConstraintTest(unittest.TestCase):
         self.assertEqual(
             constraints[0]["tool_evidence"]["advertised"], ["card"]
         )
+
+    def test_a_placed_frontier_reports_advertised_tool_evidence(self):
+        # FRONTIER is placed by ``_top`` and never enters ``derived_tiers``, so
+        # the receipt pass must read the final tier map, not only floored tiers.
+        ladders = {
+            "premium": ladder(90.0),
+            "primary": ladder(80.0),
+            "runner_up": ladder(70.0),
+            "budget": ladder(60.0),
+        }
+        inventory = contracts.inventory([
+            row(name, name + "-1", supports_function_calling=True)
+            for name in ladders
+        ])
+        constraints = []
+        tiers.routers(
+            "primary", "premium", "budget", "runner_up", (),
+            ladders=ladders,
+            gaps=[],
+            evidence=inventory,
+            constraints=constraints,
+        )
+        frontier = [
+            item for item in constraints
+            if item.get("router") == "auto" and item.get("tier") == tiers.FRONTIER
+        ][0]
+        self.assertTrue(frontier["tool_evidence"]["advertised"])
 
     def test_a_tool_blind_anchor_does_not_withhold_a_tool_tier(self):
         # The role anchor is a chat model whose tool round-trip was never

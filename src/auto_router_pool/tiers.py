@@ -174,6 +174,43 @@ def _anchor_blocking(reasons) -> list[str]:
     ]
 
 
+def _record_advertised(constraints, router: str, tier: str, entries,
+                       evidence) -> None:
+    """Name the members a published tier admitted on a model card alone.
+
+    The pass runs over the final tier map, not only the floor-derived tiers:
+    ``FRONTIER`` is placed by ``_top`` and media tiers are template lists, so a
+    receipt written only inside ``derived_tiers`` would miss them. An existing
+    receipt for the tier is updated in place instead of duplicated.
+    """
+    if constraints is None or evidence is None:
+        return
+    advertised = [
+        model for model, _ in entries
+        if contracts.group_tool_evidence(evidence.get(model)) == contracts.ADVERTISED
+    ]
+    if not advertised:
+        return
+    note = {
+        "advertised": advertised,
+        "note": (
+            "model card advertises function calling; "
+            "deployment round-trip unverified"
+        ),
+    }
+    for item in constraints:
+        if item.get("router") == router and item.get("tier") == tier:
+            item["tool_evidence"] = note
+            return
+    constraints.append({
+        "router": router,
+        "tier": tier,
+        "feasible": True,
+        "members": [],
+        "tool_evidence": note,
+    })
+
+
 def _grow_admit(router: str, evidence, excluded=None):
     """``admit(tier, model)`` for ``assign.grow`` when evidence exists."""
     if evidence is None:
@@ -799,23 +836,11 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     "model": anchor,
                     "reasons": anchor_contract,
                 }
-            advertised = [
-                model for model, _ in picked
-                if contracts.group_tool_evidence(
-                    (evidence or {}).get(model)
-                ) == contracts.ADVERTISED
-            ]
-            if advertised:
-                # These members cleared the tool row on the model card, not on
-                # a deployment round-trip. The distinction stays in the plan.
-                evidence_receipt["tool_evidence"] = {
-                    "advertised": advertised,
-                    "note": (
-                        "model card advertises function calling; "
-                        "deployment round-trip unverified"
-                    ),
-                }
             constraints.append(evidence_receipt)
+            # These members may have cleared the tool row on the model card,
+            # not on a deployment round-trip. The distinction stays in the
+            # plan; the final pass in ``routers`` covers placed tiers too.
+            _record_advertised(constraints, name, tier, picked, evidence)
         if picked:
             out[tier] = picked
             continue
@@ -1097,6 +1122,12 @@ def routers(
             name: _enforce_contracts(name, tier_map, evidence, excluded)
             for name, tier_map in maps.items()
         }
+        # The final map is the one written, so it is also the one whose
+        # advertised evidence must be recorded -- including ``FRONTIER`` and
+        # the template paths that never enter ``derived_tiers``.
+        for name, tier_map in maps.items():
+            for tier, entries in tier_map.items():
+                _record_advertised(constraints, name, tier, entries, evidence)
     return maps
 
 

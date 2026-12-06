@@ -407,18 +407,29 @@ def evidence(receipt: dict) -> dict:
             for operation, details in (item.get("operations") or {}).items()
         }
         state = tools.get((item.get("deployment"), contracts.CHAT))
-        advertised = (item.get("declared") or {}).get("advertised_tools")
+        declared = item.get("declared") or {}
+        advertised = declared.get("advertised_tools")
+        # A declared-only receipt has no new cell evidence, but the row may
+        # still carry a verified ``tool_calling`` record from an earlier probe.
+        # That record is stronger than the card, so it survives the projection:
+        # an advertised flag may not turn a verified ``unsupported`` back on.
+        declared_tools = declared.get("tools")
+        resolved = (
+            state if state in (SUPPORTED, UNSUPPORTED)
+            else declared_tools if declared_tools in (SUPPORTED, UNSUPPORTED)
+            else UNKNOWN
+        )
         groups.setdefault(group, {"group": group, "deployments": []})[
             "deployments"
         ].append({
             "deployment": item.get("deployment"),
             "blocked": bool(item.get("blocked")),
             "operations": operations,
-            "tools": state if state in (SUPPORTED, UNSUPPORTED) else UNKNOWN,
+            "tools": resolved,
             "advertised_tools": advertised,
             "tool_evidence": (
-                SUPPORTED if state == SUPPORTED
-                else UNSUPPORTED if state == UNSUPPORTED
+                SUPPORTED if resolved == SUPPORTED
+                else UNSUPPORTED if resolved == UNSUPPORTED
                 else contracts.ADVERTISED if advertised is True
                 else UNKNOWN
             ),
