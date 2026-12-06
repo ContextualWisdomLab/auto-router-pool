@@ -203,7 +203,7 @@ def _anchor_blocking(reasons) -> list[str]:
 
 def _record_advertised(constraints, router: str, tier: str, entries,
                        evidence) -> None:
-    """Name the members a published tier admitted on a model card alone.
+    """Report card-only evidence for members of a tool-optional published tier.
 
     The pass runs over the final tier map, not only the floor-derived tiers:
     ``FRONTIER`` is placed by ``_top`` and media tiers are template lists, so a

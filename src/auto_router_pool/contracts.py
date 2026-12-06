@@ -265,15 +265,13 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
-        if (
-            contract["tools"] == TOOLS_REQUIRED
-            and item.get("tools") != SUPPORTED
-            and item.get("tool_evidence") != ADVERTISED
-        ):
-            # Verified > advertised > unknown. A model card that says the model
-            # supports function calling resolves an unverified deployment; a
-            # verified ``unsupported`` result (or no card claim) does not.
-            reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
+        if contract["tools"] == TOOLS_REQUIRED and item.get("tools") != SUPPORTED:
+            # A group can be retried on any live sibling. A model card is
+            # discovery evidence, not a verified round-trip for that sibling.
+            status = item.get("tools") or UNKNOWN
+            if status == UNKNOWN and item.get("tool_evidence") == ADVERTISED:
+                status = ADVERTISED
+            reasons.append(f"tools_{status}:{identifier}")
     return reasons
 
 
@@ -281,8 +279,8 @@ def group_tool_evidence(entry: dict | None) -> str:
     """The weakest tool evidence behind a group's unblocked deployments.
 
     ``supported`` means every live deployment proved a round-trip; ``advertised``
-    means at least one was admitted on its model card alone. A caller can use
-    this to say which admitted members rest on the weaker evidence.
+    means at least one has only a model-card claim. That can be reported
+    without making the group eligible for a tool-required contract.
     """
     deployments = (
         entry if isinstance(entry, list)
