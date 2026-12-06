@@ -785,6 +785,39 @@ reason and exits 0: the gateway keeps the last applied configuration.
 10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
 
+The task wrapper pulls only as a side effect of running a task: a tick that is
+skipped (another branch checked out, tracked files modified, `--watch` found
+nothing to do) leaves the checkout where it was, so a day of no-op ticks leaves
+`main` behind by however many commits landed meanwhile. `scripts/git-pull.sh`
+is the same fast-forward on its own schedule, aimed at `main` and nothing else,
+and it holds the same `flock` the task wrapper holds for its whole run so a pull
+can never rewrite files under a task that is importing them:
+
+```cron
+# :07 avoids the :12/:13/:42/:43 task ticks.
+7 * * * * /path/to/auto-router-pool/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
+```
+
+An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
+minutes but a 2.7-day maximum, and only 7% of 15-minute windows held one), so
+polling every 15 minutes instead of hourly moved the median age of `HEAD` from
+857 to 834 minutes -- 23 minutes, for four times the fetches. The task wrapper
+pulls immediately before it runs anything, so that is the pull the gateway
+depends on; this tick only keeps the checkout itself current.
+
+It is fast-forward only, runs only on `main` with a clean tracked tree, exits 0
+when there was nothing to do (`up to date`, another branch, modified files,
+lock held) and 1 when a fetch failed or `main` has diverged from `origin/main`,
+so the log names the tick that needs a person.
+
+An ordinary pull needs no reinstall: the editable install is a `.pth` pointing at
+`src/`, so the pulled code is what the next `import` loads. A pull that touches
+`pyproject.toml` is the exception -- it can add a dependency or an entry point
+that was never installed -- so only that diff runs `uv pip install -e .` (or
+`python -m pip install -e .` when uv is absent). It is not `uv sync`: the lock
+pins `scipy` 1.15.3 while this venv has 1.18.1, and synchronising to the lock
+would downgrade the environment.
+
 Scores are cached for 7 days (`AA_TTL`) because a released model's index barely
 moves; a newly registered model has no cache entry and is fetched on first sight.
 Use `--refresh-scores` to re-read everything on demand.
