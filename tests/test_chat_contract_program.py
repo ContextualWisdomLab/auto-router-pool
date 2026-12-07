@@ -8,6 +8,7 @@ Observed: ``auto`` was applied with image/video tiers only; its catch-all
 model with ``reasoning.effort``, and a group with "No deployments available".
 Each test below pins one constraint of the program, not a patch.
 """
+import json
 import unittest
 
 from auto_router_pool import apply, assign, tiers
@@ -300,8 +301,11 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertEqual(names, ["nemotron-3.5-lightning"])
         self.assertTrue(constraints[0]["feasible"])
         self.assertEqual(constraints[0]["relaxed"], "availability_floor")
+        self.assertEqual(constraints[0]["relaxed_floor"], 14.0)
         self.assertNotIn("gpt-6-luna", names)
         self.assertNotIn("minimax-m3.1-flash", names)
+        json.dumps(constraints[0])
+        json.dumps(gaps)
         # After redundant() the published text tier still has a live unit.
         kept = tiers.redundant(
             built,
@@ -340,6 +344,48 @@ class UnavailableCapacityTest(unittest.TestCase):
         )
         self.assertNotIn(tiers.T_CHAT, built)
         self.assertFalse(tiers.publishable("auto", built, dead))
+
+    def test_a_dead_below_floor_model_does_not_relax_the_floor(self):
+        # floor 18, a live model at 14, a dead model at 15: nobody reached
+        # the floor. The dead model's availability 0 must not open the
+        # tier to the live 14 sibling (the previous trigger fired on any
+        # no_deployment_evidence receipt).
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead-below": {"low": {"index": 15.0, "in": 0.5, "out": 0.5}},
+            "live-weaker": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            constraints=constraints, unavailable={"dead-below"},
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+        self.assertFalse(constraints[0]["feasible"])
+        self.assertNotIn("relaxed", constraints[0])
+        self.assertFalse(tiers.publishable("auto", built, {"dead-below"}))
+
+    def test_relaxed_floor_is_the_best_live_score_not_the_cheapest(self):
+        # After relaxation the bar is the strongest live candidate, so a
+        # cheaper weaker model does not lead a hard tier.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-strong": {"low": {"index": 16.0, "in": 0.8, "out": 0.8}},
+            "live-cheap": {"low": {"index": 10.0, "in": 0.01, "out": 0.01}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            constraints=constraints, unavailable={"gpt-6-luna"},
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["live-strong"])
+        self.assertEqual(constraints[0]["relaxed"], "availability_floor")
+        self.assertEqual(constraints[0]["relaxed_floor"], 16.0)
+        json.dumps(constraints[0])
 
     def test_template_path_refills_a_dead_text_tier_with_a_live_sibling(self):
         # auto_tiers / a focus template can name only unavailable members
