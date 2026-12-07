@@ -556,6 +556,38 @@ class RolesTest(unittest.TestCase):
         names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
+    def test_a_tool_role_rejects_a_cheaper_unmeasured_model(self):
+        roster = {
+            "cheap-unverified": ladder(max=60.0),
+            "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "filler-a": ladder(max=40.0),
+            "filler-b": ladder(max=30.0),
+        }
+        tools = {
+            "cheap-unverified": None,
+            "dear-verified": 1.0,
+            "filler-a": 1.0,
+            "filler-b": 1.0,
+        }
+        without = assign.roles(roster, tools=tools)
+        with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
+        self.assertIsNotNone(without["primary"])
+        self.assertIsNotNone(with_tools["primary"])
+        self.assertEqual(without["primary"][0], "cheap-unverified")
+        self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
+
+    def test_a_role_that_does_not_need_tools_keeps_the_cheaper_model(self):
+        chosen = assign.roles(
+            {
+                "cheap-unverified": ladder(max=60.0),
+                "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
+                "filler-a": ladder(max=40.0),
+                "filler-b": ladder(max=30.0),
+            },
+        )
+        self.assertIsNotNone(chosen["primary"])
+        self.assertEqual(chosen["primary"][0], "cheap-unverified")
+
     def test_a_thin_roster_reports_the_separation_it_gave_up(self):
         chosen = assign.roles(
             {"free": {"max": {"index": 57.0, "in": 0, "out": 0}},

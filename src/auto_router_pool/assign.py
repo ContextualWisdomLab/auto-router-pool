@@ -531,6 +531,7 @@ def require_role_optimizer() -> None:
 
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
+          tools: dict | None = None, require_tools: dict | None = None,
           gaps: list | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
@@ -543,6 +544,7 @@ def roles(ladders: dict, previous: dict | None = None,
                    a model holds only one role
                    the measurement slot is an unmeasured candidate
                    an incumbent keeps its role only at the same minimum cost
+                   a tool-required role selects a verified tool rung
 
     The floors are the roster's own measurements, not tolerances: models are
     ordered by their *weakest* construct (a maximin order, never a mean), the
@@ -725,6 +727,11 @@ def roles(ladders: dict, previous: dict | None = None,
                 float(figures[name].get("out_tokens") or 0)
                 for name, _ in candidates
             ],
+            tools=[
+                None if (tools or {}).get(name) is None else float((tools or {})[name])
+                for name, _ in candidates
+            ],
+            require_tools=bool((require_tools or {}).get(role)),
         )
         goals[role] = (candidates, goal)
 
