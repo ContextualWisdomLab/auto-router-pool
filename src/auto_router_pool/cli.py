@@ -1495,6 +1495,13 @@ def run(args) -> int:
     # its reason for the report.
     contract_excluded: list[dict] = []
     capability_evidence = contracts.inventory(rows)
+    # Availability is a coefficient of the membership program, so the cooldown
+    # and block state is compiled before ``routers`` runs. A later lookup
+    # would only be able to withhold an already-empty text tier and leave the
+    # last dead map live.
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
+    units = live_units(rows, cooled_ids)
+    unavailable = unavailable_groups(rows, cooled_ids)
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1516,15 +1523,13 @@ def run(args) -> int:
         excluded=contract_excluded,
         constraints=tier_constraints,
         merged=merged_survivors,
+        unavailable=unavailable,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
     # deployment is a single point of failure, and `auto` has no separate
     # fallback group by design, so such a tier is withheld and its requests land
     # on the router's declared fallback tier.
-    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
-    units = live_units(rows, cooled_ids)
-    unavailable = unavailable_groups(rows, cooled_ids)
     router_map = {
         router: redundant(
             tier_map, units, tier_gaps,
