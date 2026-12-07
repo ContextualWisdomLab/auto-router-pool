@@ -673,5 +673,41 @@ class ToolAttributionTest(unittest.TestCase):
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
 
 
+class FillAllTest(unittest.TestCase):
+    def test_the_default_pass_selects_every_unmeasured_chat_model(self):
+        rows = [
+            {"model_name": "m%02d" % index, "model_info": {"id": "id-%02d" % index, "mode": "chat"}}
+            for index in range(11)
+        ]
+        rows.append({"model_name": "done", "model_info": {
+            "id": "id-done", "mode": "chat",
+            "reasoning_effort_levels": ["medium"],
+            "supported_endpoints": ["/v1/chat/completions"],
+            "tool_calling": {"status": "supported", "verified": True},
+        }})
+        rows.append({"model_name": "image", "model_info": {"id": "id-image", "mode": "image"}})
+        seen = []
+
+        def measure(client, name, identifier):
+            seen.append(name)
+            return {"levels": ["medium"], "endpoints": ["/v1/chat/completions"]}
+
+        def store(client, name, identifier, measured):
+            return {"model": name, "action": "capabilities"}
+
+        class Listing:
+            def get(self, path, timeout=None):
+                return {"data": rows}
+
+        original = (catalog._measure_capabilities, catalog._store_capabilities)
+        catalog._measure_capabilities = measure
+        catalog._store_capabilities = store
+        try:
+            catalog.probe_missing_capabilities(Listing(), rows)
+        finally:
+            catalog._measure_capabilities, catalog._store_capabilities = original
+        self.assertEqual(seen, ["m%02d" % index for index in range(11)])
+
+
 if __name__ == "__main__":
     unittest.main()

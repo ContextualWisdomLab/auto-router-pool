@@ -904,14 +904,15 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     return results
 
 
-def probe_missing_capabilities(client, rows: list[dict], limit: int = 10) -> list[dict]:
-    """Probe registered chat models that still have no capability answer.
+def probe_missing_capabilities(client, rows: list[dict], limit: int | None = None) -> list[dict]:
+    """Probe every registered chat model that still has no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
     left is a model neither catalogue describes, so the only remaining source
     is the deployment itself; it is asked when it can answer, and a run that
     finds it unreachable leaves the keys absent for the next run instead of
-    writing a guess. ``limit`` keeps one tick from probing the whole registry.
+    writing a guess. The default pass covers every such model. ``limit`` is
+    only a caller-supplied cap, never a hidden batch size.
     """
     pending = []
     for row in rows:
@@ -1028,8 +1029,6 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
     }
     if apply:
         actions = apply_plan(client, changes)
-        # Registered rows no catalogue could describe are asked directly, a
-        # bounded number per run so one tick cannot probe the whole registry.
         actions.extend(probe_missing_capabilities(client, rows))
         gone = sorted(
             {item["model"] for item in actions
