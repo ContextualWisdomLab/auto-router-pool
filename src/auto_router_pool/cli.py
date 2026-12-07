@@ -1281,6 +1281,8 @@ def run(args) -> int:
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
             gaps=role_gaps,
+            # A group scored from another's ladder is the same evidence.
+            sources=base_models,
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
