@@ -1009,6 +1009,34 @@ class CloneAndSampleTest(unittest.TestCase):
         fresh = assign.roles(roster, capacities=measured)
         self.assertNotIn("thin", (fresh["premium"][0], fresh["primary"][0]))
 
+    def test_borrowed_ladder_names_are_compared_the_way_the_ladder_is_looked_up(self):
+        roster = {
+            "big-1-5": self.priced(60.0, 2.0),
+            "big-fast": self.priced(60.0, 2.0),
+            "mid": self.priced(50.0, 1.0),
+            "low": self.priced(40.0, 0.5),
+        }
+        linked = assign.roles(roster, sources={"big-fast": "provider/big-1.5"})
+        self.assertEqual(linked["primary"][0], "mid")
+
+    def test_a_three_turn_incumbent_does_not_set_the_capacity_demand(self):
+        roster = {
+            "top": self.priced(60.0, 2.0),
+            "mid": self.priced(50.0, 1.0),
+            "next": self.priced(45.0, 0.8),
+            "low": self.priced(40.0, 0.5),
+        }
+        measured = {name: {"tpm": 9000, "rpm": 30, "turns": 300} for name in roster}
+        measured["next"] = {"tpm": 90000, "rpm": 300, "turns": 3}
+        gaps = []
+        assign.roles(
+            roster, previous={"runner_up": "next"}, capacities=measured, gaps=gaps,
+        )
+        self.assertFalse(
+            any(str(note.get("relaxed", "")).startswith("capacity:runner_up")
+                for note in gaps)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

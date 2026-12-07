@@ -539,8 +539,10 @@ def _capacity_measured(fact) -> bool:
 
 def _score_source(name: str, sources: dict | None) -> str:
     """The ladder a model is scored from: its own, or the one it borrows."""
-    base = (sources or {}).get(name)
-    return str(base).removesuffix(":free").rsplit("/", 1)[-1] if base else name
+    base = (sources or {}).get(name) or name
+    # The same spelling the ladder lookup uses (``cli``: ``fetch_variants``), so
+    # ``provider/big-1.5`` and ``big-1-5`` are one source.
+    return str(base).removesuffix(":free").rsplit("/", 1)[-1].replace(".", "-")
 
 
 def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
@@ -548,14 +550,15 @@ def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
 
     Two groups that borrow the same ladder carry the same measurement, so they
     are one point of evidence. Ranking both would let a clone set the second
-    role's floor at the first role's level. The group named like the source
-    represents it; otherwise the first in rank order does.
+    role's floor at the first role's level. The group that borrows nothing
+    represents the source; otherwise the first in rank order does.
     """
     groups: dict[str, list[str]] = {}
     for name in ranked:
         groups.setdefault(_score_source(name, sources), []).append(name)
     kept = [
-        source if source in names else names[0] for source, names in groups.items()
+        next((name for name in names if name not in (sources or {})), names[0])
+        for names in groups.values()
     ]
     return sorted(kept, key=ranked.index)
 
@@ -684,9 +687,13 @@ def roles(ladders: dict, previous: dict | None = None,
         # share one model. The incumbent is offered to the program as a pin
         # instead, and it keeps its role only inside a minimum-cost assignment.
         exploring = role == "budget" and bool(unmeasured)
-        need = {} if exploring else _capacity_need(
-            (capacities or {}).get(held.get(role) or "")
+        # An incumbent's rate is a demand only when enough turns support it; a
+        # three-turn reading is a sample, not what the role needs.
+        incumbent = (capacities or {}).get(held.get(role) or "")
+        need = {} if exploring or not _capacity_measured(incumbent) else (
+            _capacity_need(incumbent)
         )
+        barred: set[str] = set()
         # A role whose predecessor served measured traffic needs a model whose
         # capacity was measured. A newly registered model has no rate yet, so it
         # cannot meet a floor -- but it must not silently delete that floor for
@@ -714,7 +721,10 @@ def roles(ladders: dict, previous: dict | None = None,
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
             ]
             if usable_proven:
-                candidates = proven
+                # A column the program may not pick, not a shorter list: the
+                # exclusion stays a constraint of the same program.
+                kept = {name for name, _ in proven}
+                barred = {name for name, _ in candidates} - kept
             elif gaps is not None:
                 gaps.append({
                     "program": "roles",
@@ -730,7 +740,7 @@ def roles(ladders: dict, previous: dict | None = None,
         # model whose capacity was measured. The bar is a ``banned`` column of
         # the same program, and it is lifted (and reported) when no measured
         # candidate reaches the floor, so it can never make the roster infeasible.
-        unproven = set()
+        unproven = set(barred)
         if role in ("premium", "primary"):
             measured_ok = {
                 name for name, rung in candidates
@@ -739,7 +749,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
             }
             if measured_ok:
-                unproven = {name for name, _ in candidates} - measured_ok
+                unproven |= {name for name, _ in candidates} - measured_ok
             elif gaps is not None:
                 gaps.append({
                     "program": "roles",
