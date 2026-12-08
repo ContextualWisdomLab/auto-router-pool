@@ -634,6 +634,93 @@ class ContainerDiscoveryTest(unittest.TestCase):
         self.assertEqual(result["models"][0]["probe"], "unknown")
 
 
+class OpenRouterStealthTest(unittest.TestCase):
+    PAYLOAD = {"data": [
+        {
+            "id": "stealth/tinsel-alpha", "name": "Tinsel Alpha",
+            "description": "Small model for tool use.",
+            "context_length": 131072,
+            "top_provider": {"max_completion_tokens": 8192},
+            "architecture": {"input_modalities": ["text", "image"]},
+            "supported_parameters": ["tools", "temperature"],
+            "pricing": {"prompt": "0", "completion": "0"},
+            "expiration_date": "2026-12-20",
+        },
+        {
+            "id": "stealth/old-alpha", "name": "Old Alpha",
+            "expiration_date": "2026-12-01",
+        },
+        {
+            "id": "openai/gpt-5", "name": "GPT-5",
+            "supported_parameters": ["tools"],
+        },
+    ]}
+
+    def owned(self, mid, identifier, **info):
+        return {
+            "model_name": mid.rsplit("/", 1)[-1],
+            "litellm_params": {"model": "openrouter/" + mid},
+            "model_info": {"id": identifier, "openrouter_stealth_id": mid, **info},
+        }
+
+    def test_the_card_adds_refreshes_and_removes(self):
+        rows = [
+            self.owned("stealth/gone-alpha", "dep-gone"),
+            self.owned("stealth/old-alpha", "dep-old"),
+        ]
+        actions = extra.plan_openrouter_stealth(
+            self.PAYLOAD, rows, today="2026-12-08")
+        kinds = {action for action, _ in actions}
+        self.assertIn("create", kinds)
+        self.assertIn("remove", kinds)
+        created = [body for action, body in actions if action == "create"][0]
+        info = created["model_info"]
+        self.assertEqual(created["model_name"], "tinsel-alpha")
+        self.assertEqual(info["max_input_tokens"], 131072)
+        self.assertEqual(info["max_output_tokens"], 8192)
+        self.assertTrue(info["supports_vision"])
+        self.assertTrue(info["supports_function_calling"])
+        self.assertEqual(info["openrouter_expiration_date"], "2026-12-20")
+        self.assertEqual(created["litellm_params"]["input_cost_per_token"], 0.0)
+        removed = {
+            (body.get("model_info") or {}).get("id")
+            for action, body in actions if action == "remove"
+        }
+        self.assertEqual(removed, {"dep-gone", "dep-old"})
+
+    def test_a_malformed_catalogue_is_rejected_not_read_as_withdrawal(self):
+        # {data: [{}]} is non-empty but proves nothing; treating it as "no
+        # stealth models remain" would delete every owned stealth row.
+        with self.assertRaises(ValueError):
+            extra.plan_openrouter_stealth(
+                {"data": [{}]}, [self.owned("stealth/gone-alpha", "dep-gone")],
+                today="2026-12-08")
+
+    def test_a_non_stealth_row_is_never_touched(self):
+        rows = [{
+            "model_name": "gpt-5",
+            "litellm_params": {"model": "openrouter/openai/gpt-5"},
+            "model_info": {"id": "dep-gpt"},
+        }]
+        actions = extra.plan_openrouter_stealth(
+            self.PAYLOAD, rows, today="2026-12-08")
+        self.assertFalse(any(action == "remove" for action, _ in actions))
+
+    def test_apply_adds_and_removes_through_the_gateway(self):
+        rows = [self.owned("stealth/gone-alpha", "dep-gone")]
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_openrouter_stealth(
+                client, Path(home), rows, apply=True,
+                fetch=lambda url: self.PAYLOAD, now="2026-12-08",
+            )
+        self.assertEqual(report["created"], 1)
+        self.assertEqual(report["removed"], 1)
+        posts = [call for call in client.calls if call[0] == "POST"]
+        self.assertEqual(posts[0][1], "/model/new")
+        self.assertEqual(posts[1], ("POST", "/model/delete", {"id": "dep-gone"}))
+
+
 class UnusedCredentialsTest(unittest.TestCase):
     def test_collisions_and_catalog_changes_preserve_owned_names(self):
         plan = extra.plan_credential_models
@@ -720,12 +807,17 @@ class UnusedCredentialsTest(unittest.TestCase):
         self.assertEqual(body["model_info"]["mode"], "search")
         self.assertEqual(body["model_info"]["supported_endpoints"], ["/v1/search"])
 
-    def test_openrouter_free_filter_and_provider_price_matching(self):
+    def test_openrouter_models_are_not_selected_by_suffix(self):
+        # A name suffix is not an identity or a capability. The old ":free"
+        # filter dropped every non-free OpenRouter model.
         plan = extra.plan_credential_models
         rows = plan("cred", "openrouter", "", [{"id": "org/model:free"},
-                                                 {"id": "org/model:free-preview"}], [])
+                                                 {"id": "org/model:free-preview"},
+                                                 {"id": "lgai/exaone-4.0"}], [])
         self.assertEqual([body["litellm_params"]["model"] for _, body in rows],
-                         ["openrouter/org/model:free"])
+                         ["openrouter/lgai/exaone-4.0",
+                          "openrouter/org/model:free",
+                          "openrouter/org/model:free-preview"])
 
         prices = {
             "openai/org/model": {**PRICE, "litellm_provider": "openrouter"},
@@ -1077,6 +1169,33 @@ class UnusedCredentialsTest(unittest.TestCase):
             models, existing,
         )
         self.assertEqual([b["model_name"] for _, b in planned], ["nemotron-3.5-bolt-e4b"])
+
+class StealthRefreshTest(unittest.TestCase):
+    def test_apply_plans_against_the_live_registry(self):
+        live = [{
+            "model_name": "tinsel-alpha",
+            "litellm_params": {"model": "openrouter/local/tinsel-alpha"},
+            "model_info": {"id": "dep-local"},
+        }]
+        client = FakeClient(info=live)
+        seen = {}
+
+        def capture(client, home, rows, apply=False):
+            seen["rows"] = rows
+            return {}
+
+        noop = lambda *args, **kwargs: {}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(extra, "sync_openrouter_stealth", capture), \
+                mock.patch.object(extra, "sync_cursor_cloud", noop), \
+                mock.patch.object(extra, "sync_cursor_chat", noop), \
+                mock.patch.object(extra, "sync_anthropic", noop), \
+                mock.patch.object(extra, "sync_argon", noop), \
+                mock.patch.object(extra, "sync_lmstudio", noop), \
+                mock.patch.object(extra, "sync_unused_credentials", noop):
+            extra.sync_all(client, Path(home), [{"model_name": "stale"}], {}, apply=True)
+        self.assertEqual(seen["rows"], live)
+
 
 if __name__ == "__main__":
     unittest.main()

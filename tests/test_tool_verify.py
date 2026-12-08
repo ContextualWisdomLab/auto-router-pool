@@ -56,13 +56,17 @@ class VerifyTest(unittest.TestCase):
             )
         self.assertEqual(report["chat_deployments"], 3)
         self.assertEqual(report["already_verified"], 1)
-        self.assertEqual(report["probed"], 2)
+        # dep-b carries a card claim, so the probe answers a gap instead of
+        # re-measuring an answered question.
+        self.assertEqual(report["probed"], 1)
         self.assertEqual(report["probe_supported"], 1)
-        self.assertEqual(report["probe_unsupported"], 1)
+        self.assertEqual(report["probe_unsupported"], 0)
+        self.assertEqual(report["unverified_with_claim"], 1)
         self.assertEqual(report["written"], 0)
         self.assertEqual(report["coverage"]["verified_deployments"], 1)
-        self.assertEqual(report["coverage"]["projected_verified"], 3)
-        self.assertTrue(report["coverage"]["projected_complete"])
+        self.assertEqual(report["coverage"]["projected_verified"], 2)
+        self.assertFalse(report["coverage"]["projected_complete"])
+        self.assertTrue(report["coverage"]["info_complete"])
         self.assertFalse(report["coverage"]["complete"])
         client.patch.assert_not_called()
 
@@ -109,6 +113,57 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["written"], 0)
         self.assertFalse(report["coverage"]["complete"])
         client.patch.assert_not_called()
+
+    def test_an_unreachable_probe_keeps_its_cause_on_the_worklist(self):
+        rows = [row("a", "dep-a")]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_503",
+                    "cause": "auth_unavailable",
+                }}),
+            )
+        self.assertEqual(report["unresolved"][0]["reason"], "http_503")
+        self.assertEqual(report["unresolved"][0]["cause"], "auth_unavailable")
+
+    def test_a_stale_behavioural_verdict_is_re_probed(self):
+        # The old single-method probe stored a behavioural miss as a verified
+        # unsupported. That record is evidence of the old method, not of the
+        # endpoint, so the gap pass must revisit it.
+        rows = [row("a", "dep-a", tool_calling={
+            "status": "unsupported", "verified": True,
+            "reason": "empty_final_answer",
+        })]
+        client = FakeClient([row("a", "dep-a", **verified("supported"))])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {"status": "supported", "reason": "ok"}}),
+            )
+        self.assertEqual(report["stale_behavioural"], 1)
+        self.assertEqual(report["already_verified"], 0)
+        self.assertEqual(report["written"], 1)
+        self.assertTrue(report["coverage"]["complete"])
+
+    def test_a_follow_up_failure_is_stored_as_diagnostic(self):
+        # A valid first turn is the proof; the failed follow-up must still be
+        # visible in the stored record instead of being dropped.
+        rows = [row("a", "dep-a")]
+        client = FakeClient([row("a", "dep-a", **verified("supported"))])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "supported", "reason": "ok",
+                    "roundtrip": False, "followup": "empty_final_answer",
+                }}),
+            )
+        self.assertEqual(report["written"], 1)
+        record = client.patch.call_args.args[1]["model_info"]["tool_calling"]
+        self.assertEqual(record["status"], "supported")
+        self.assertFalse(record["roundtrip"])
+        self.assertEqual(record["followup"], "empty_final_answer")
 
     def test_a_failed_readback_is_unverified_not_counted(self):
         rows = [row("a", "dep-a")]

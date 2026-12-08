@@ -160,9 +160,9 @@ a host schedules one entry point instead of a directory of scripts:
 |---|---|
 | `--sync-catalog` | register missing Experiential models (inside the pool run) |
 | `--sync-batch` | register public batch models as `mode: batch` |
-| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, and blank tool-calling flags |
+| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, OpenRouter stealth lifecycle, and blank tool-calling flags |
 | `--tool-calling` | fill blank tool-calling flags from models.dev, OpenRouter and provider catalogues, then exit |
-| `--verify-tool-calling` | probe every unverified chat deployment's tool round-trip and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
+| `--verify-tool-calling` | probe every chat deployment that has no tool information at all and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
@@ -197,17 +197,39 @@ writes `<home>/tool-calling-report.json` with the per-row source and any patch o
 readback error.
 
 A catalogue claim is still a claim, so `--verify-tool-calling` proves the tool
-dimension on the deployment itself: every unverified chat deployment is sent one
-real tool round-trip pinned by `model_info.id`, and only a verified
-`supported`/`unsupported` answer is written to `model_info.tool_calling` (then
-read back). Coverage is denominator-first: the report names every chat
+dimension on the deployment itself: every chat deployment with **no tool
+information** (no verified record and no card claim) is sent a real round-trip
+pinned by `model_info.id`, and only a verified `supported`/`unsupported` answer
+is written to `model_info.tool_calling` (then read back). The probe tries four
+methods in order — a named `tool_choice`, `required`, `auto`, and tools with no
+choice — because an adapter can refuse one shape and accept another. Only an
+explicit `400/422` is a verified negative; a prose answer, wrong function, bad
+arguments or empty follow-up is `unknown` (`behaviour_unproven`), never a
+capability denial, and a valid first-turn call proves support. Tool specialists
+such as ScaleDown `toolcall` (`scaledown/toolcall`) are identified by their
+documented contract. Coverage is denominator-first: the report names every chat
 deployment and puts each one in verified-supported, verified-unsupported, or
 `unresolved` with the probe's own reason (`http_429`, `unreachable`, fallback,
-timeout). Aliases, routers, blocked rows and non-chat operations are counted in
-`excluded` with their own reason, so no row disappears. A 429/5xx is never
-counted as unsupported. `--tool-probe-limit` bounds one run's round-trips (the
-rest stay on the worklist) and `--tool-probe-workers` bounds concurrency; the
-result is written to `<home>/tool-calling-verification.json`.
+timeout) and, when the body says why, a `cause` an operator can act on
+(`auth_unavailable`, `credits_exhausted`, `usage_limit`, `model_not_found`).
+Aliases, routers, blocked rows and non-chat operations are counted in
+`excluded` with their own reason, so no row disappears. `missing_tool_info` and
+`unverified_with_claim` split the remaining gap, and `info_complete` is true
+when every deployment has either a measurement or a card claim. A verified
+`unsupported` carrying an old behavioural reason (`empty_final_answer`,
+`no_tool_call`, `wrong_function`, `bad_arguments`, `missing_call_id`) is stale
+evidence from the single-method probe and is re-probed. A 429/5xx is
+never counted as unsupported. `--tool-probe-limit` bounds one run's round-trips
+(the rest stay on the worklist) and `--tool-probe-workers` bounds concurrency;
+the result is written to `<home>/tool-calling-verification.json`.
+
+`--sync-catalogs` follows OpenRouter's stealth listings as a lifecycle: a
+model that appears under `stealth/` is registered, its card refreshes
+description, context, max completion, vision, token prices, tool capability and
+expiry, and it is removed when the catalogue withdraws it or the expiry date
+passes. Only rows the pass created (`model_info.openrouter_stealth_id`) can be
+removed, so an operator route is never deleted. An empty catalogue is treated as
+an outage, not a withdrawal.
 
 `--sync-catalogs` also registers every model of any LiteLLM credential no
 dedicated syncer owns. The target list is derived from the registry on each run

@@ -154,6 +154,35 @@ class PlanTest(unittest.TestCase):
         )
         self.assertEqual(planned["actions"], [])
 
+    def test_a_tool_specialist_is_identified_by_its_contract(self):
+        planned = tool_sources.plan(
+            [row("toolcall", "openrouter/scaledown/toolcall")],
+            {}, "2026-12-06T00:00:00+00:00",
+        )
+        self.assertEqual(len(planned["actions"]), 1)
+        action = planned["actions"][0]
+        self.assertEqual(action["source"], "tool_specialist")
+        self.assertEqual(action["method"], "tool_specialist")
+        self.assertEqual(
+            action["doc"],
+            "https://docs.scaledown.ai/api-reference/toolcall-overview",
+        )
+
+    def test_a_display_group_name_is_not_a_specialist_identity(self):
+        # The group name "toolcall" says nothing about the route it serves.
+        planned = tool_sources.plan(
+            [row("toolcall", "openai/gpt-5")],
+            {}, "2026-12-06T00:00:00+00:00",
+        )
+        self.assertEqual(planned["actions"], [])
+
+    def test_a_name_that_only_looks_like_a_specialist_is_not_one(self):
+        planned = tool_sources.plan(
+            [row("not-specialist", "openrouter/scaledown/toolcall-preview")],
+            {}, "2026-12-06T00:00:00+00:00",
+        )
+        self.assertEqual(planned["actions"], [])
+
     def test_a_mistral_catalogue_fills_a_blank_route(self):
         planned = tool_sources.plan(
             [row("large", "mistral/mistral-large-3")],

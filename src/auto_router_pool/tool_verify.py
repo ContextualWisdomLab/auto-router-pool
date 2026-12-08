@@ -42,6 +42,17 @@ def _now_iso(now: float | None = None) -> str:
     ).isoformat()
 
 
+# A verified ``unsupported`` written by the old single-method probe from a
+# behavioural miss is not a capability verdict: the endpoint accepted ``tools``
+# and the model merely did not produce the expected call. Those records are
+# re-probed so a tool specialist such as ``toolcall`` (stored as
+# ``empty_final_answer``) can be corrected in place.
+STALE_BEHAVIOUR_REASONS = frozenset({
+    "no_tool_call", "wrong_function", "bad_arguments", "missing_call_id",
+    "empty_final_answer",
+})
+
+
 def _tool_items(rows: list[dict], aliases=()) -> tuple[list[dict], dict]:
     """Every chat deployment with a tool cell, plus why other rows are out.
 
@@ -60,11 +71,20 @@ def _tool_items(rows: list[dict], aliases=()) -> tuple[list[dict], dict]:
             excluded[reason or "unknown"] = excluded.get(reason or "unknown", 0) + 1
             continue
         info = row.get("model_info") or {}
+        declared = info.get("supports_function_calling")
+        status = contracts.tool_status(info)
+        stored = info.get("tool_calling") or {}
+        stale = (
+            status == contracts.UNSUPPORTED
+            and str(stored.get("reason") or "") in STALE_BEHAVIOUR_REASONS
+        )
         items.append({
             "group": record["group"],
             "deployment": record["binding"],
-            "verified": contracts.tool_status(info),
-            "advertised": info.get("supports_function_calling") is True,
+            "verified": status,
+            "advertised": declared is True,
+            "declared": declared is not None,
+            "stale": stale,
             "item": record,
         })
     return items, excluded
@@ -82,7 +102,16 @@ def _answer(probe, client, item: dict) -> dict:
     status = str(answer.get("status") or "").strip().lower()
     if status not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
         status = contracts.UNKNOWN
-    return {"status": status, "reason": str(answer.get("reason") or "unknown")[:80]}
+    result = {"status": status, "reason": str(answer.get("reason") or "unknown")[:80]}
+    cause = answer.get("cause")
+    if cause and status == contracts.UNKNOWN:
+        result["cause"] = str(cause)[:60]
+    # A supported verdict can still carry the follow-up's diagnosis; dropping
+    # it here hid why a round-trip was incomplete.
+    for key in ("roundtrip", "followup"):
+        if key in answer:
+            result[key] = answer[key]
+    return result
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
@@ -90,20 +119,22 @@ def _patches(answers: list[dict], checked_at: str) -> list[dict]:
     for entry in answers:
         if entry["status"] not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
             continue
+        record = {
+            "status": entry["status"],
+            "verified": True,
+            "method": "tool_roundtrip",
+            "reason": entry["reason"],
+            "checked_at": checked_at,
+        }
+        for key in ("roundtrip", "followup"):
+            if key in entry:
+                record[key] = entry[key]
         patches.append({
             "group": entry["group"],
             "deployment": entry["deployment"],
             "status": entry["status"],
             "reason": entry["reason"],
-            "model_info": {
-                "tool_calling": {
-                    "status": entry["status"],
-                    "verified": True,
-                    "method": "tool_roundtrip",
-                    "reason": entry["reason"],
-                    "checked_at": checked_at,
-                },
-            },
+            "model_info": {"tool_calling": record},
         })
     return patches
 
@@ -161,8 +192,26 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     probe = probe or audit.probe_tools
     checked_at = _now_iso(now)
     items, excluded = _tool_items(rows, aliases)
-    already = sum(1 for item in items if item["verified"] != contracts.UNKNOWN)
-    todo = [item for item in items if item["verified"] == contracts.UNKNOWN]
+    already = sum(
+        1 for item in items
+        if item["verified"] != contracts.UNKNOWN and not item["stale"]
+    )
+    # A probe answers a gap, not an answered question. A deployment whose card
+    # already declares a tool capability (true or false) carries information;
+    # only the row with no claim and no measurement needs a round-trip. This is
+    # also what the registry means by "tool information is missing": the free
+    # models that were dropped had neither a record nor a card flag.
+    missing = [
+        item for item in items
+        if item["stale"]
+        or (item["verified"] == contracts.UNKNOWN and not item["declared"])
+    ]
+    with_claim = sum(
+        1 for item in items
+        if item["verified"] == contracts.UNKNOWN and item["declared"]
+    )
+    stale = sum(1 for item in items if item["stale"])
+    todo = missing
     if isinstance(limit, int) and limit >= 0:
         todo = todo[:limit]
 
@@ -203,6 +252,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             "deployment": answer["deployment"],
             "advertised": answer["advertised"],
             "reason": answer["reason"],
+            **({"cause": answer["cause"]} if answer.get("cause") else {}),
         }
         for answer in answers
         if answer["status"] == contracts.UNKNOWN
@@ -221,6 +271,9 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         "probe_unknown": len(unresolved),
         "written": written,
         "not_probed_this_run": not_probed,
+        "unverified_with_claim": with_claim,
+        "missing_tool_info": len(missing),
+        "stale_behavioural": stale,
         "unresolved": unresolved,
         "excluded": excluded,
         "patches": patches,
@@ -229,6 +282,12 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             "verified_deployments": verified_after,
             "unverified": len(items) - verified_after,
             "complete": verified_after == len(items),
+            # Every deployment now has *some* tool information: a verified
+            # record, or a card claim. The stricter ``complete`` still asks
+            # every one of them to be measured.
+            "info_complete": (
+                (verified_after if apply else projected) + with_claim == len(items)
+            ),
             "projected_verified": projected,
             "projected_complete": projected == len(items),
         },

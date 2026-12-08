@@ -270,8 +270,17 @@ def probe_tools(client, item: dict) -> dict:
 
     answer = probe_tool_roundtrip(client, item["binding"])
     if answer.get("verified"):
-        return {"status": answer["status"], "reason": answer.get("reason")}
-    return {"status": UNKNOWN, "reason": answer.get("reason") or "unknown"}
+        result = {"status": answer["status"], "reason": answer.get("reason")}
+        # The follow-up is diagnostic, not part of the verdict: a supported
+        # first turn stays supported when the second call fails.
+        for key in ("roundtrip", "followup"):
+            if key in answer:
+                result[key] = answer[key]
+        return result
+    result = {"status": UNKNOWN, "reason": answer.get("reason") or "unknown"}
+    if answer.get("cause"):
+        result["cause"] = answer["cause"]
+    return result
 
 
 def probe(client, item: dict, paid_media: bool = False) -> list[dict]:
