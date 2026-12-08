@@ -717,6 +717,60 @@ TIER_DIMENSIONS = {
 }
 
 
+# An unmeasured model may still be worth routing: a stealth listing, a free
+# tier, or a freshly registered route has no Artificial Analysis page yet. It
+# cannot satisfy a measured floor, so it enters through an explicit exploration
+# slot instead of a fabricated score. The slot is bounded per tier and appended
+# last; the membership receipt names it so a plan never pretends the model is
+# score-equal to the measured members.
+EXPLORATION_PER_TIER = 2
+
+
+def add_exploration(router: str, tier_map: dict, models, evidence=None,
+                    constraints=None) -> dict:
+    """Append unmeasured models to text tiers through the exploration slot.
+
+    A model is admitted only when it passes the tier's output/tool contract
+    (``contracts.verdict`` empty). A tier with a contract and no evidence for
+    the model is left alone: an unproven tool route may not enter a tool tier.
+    Media tiers are never touched, and ``EXPLORATION_PER_TIER`` bounds the slot.
+    """
+    if not models:
+        return tier_map
+    for tier, entries in (tier_map or {}).items():
+        if tier in MEDIA_TIERS or not entries:
+            continue
+        contract = enforced_contract(router, tier)
+        have = {member_name(entry) for entry in entries}
+        added = []
+        for model in models:
+            if len(added) >= EXPLORATION_PER_TIER:
+                break
+            if not model or model in have:
+                continue
+            if contract is not None:
+                if evidence is None:
+                    continue
+                if contracts.verdict(contract, evidence.get(model)):
+                    continue
+            entries.append((model, None))
+            have.add(model)
+            added.append(model)
+        if added and constraints is not None:
+            constraints.append({
+                "router": router,
+                "tier": tier,
+                "feasible": True,
+                "members": [],
+                "exploration": list(added),
+                "reason": (
+                    "unmeasured model admitted through the exploration slot; "
+                    "not a score-equal member"
+                ),
+            })
+    return tier_map
+
+
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
@@ -1173,6 +1227,7 @@ def routers(
     anchors=None,
     constraints=None,
     merged=None,
+    exploration=(),
 ):
     """Map router name -> tier spec.
 
@@ -1266,6 +1321,13 @@ def routers(
                 prices, measured, scored_via,
             )
             if name != "auto-classify" else tier_map
+            for name, tier_map in maps.items()
+        }
+    if exploration:
+        maps = {
+            name: add_exploration(
+                name, tier_map, exploration, evidence, constraints,
+            )
             for name, tier_map in maps.items()
         }
     if evidence is not None:

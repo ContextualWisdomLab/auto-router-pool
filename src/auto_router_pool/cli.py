@@ -581,7 +581,10 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--verify-tool-calling", action="store_true",
-        help="probe every chat deployment with no tool information and exit",
+        help=(
+            "probe every chat deployment with no tool information and exit; "
+            "--apply removes a confirmed 404 deployment"
+        ),
     )
     parser.add_argument(
         "--tool-probe-limit", type=int, default=None,
@@ -1545,6 +1548,20 @@ def run(args) -> int:
     # its reason for the report.
     contract_excluded: list[dict] = []
     capability_evidence = contracts.inventory(rows)
+    # A stealth listing or an unmeasured free route has no AA page yet, so it
+    # never becomes a score-equal member. It is still part of the pool: the
+    # exploration slot carries it into each text tier, where traffic measures
+    # it and the next plan can compare it on real scores.
+    stealth = {
+        row.get("model_name") for row in rows
+        if (row.get("model_info") or {}).get("openrouter_stealth_id")
+    }
+    exploration = sorted(
+        name for name in names
+        if name not in candidates
+        and (name in stealth or name in free)
+        and chat_capable(rows, name, catalog)
+    )
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1566,6 +1583,7 @@ def run(args) -> int:
         excluded=contract_excluded,
         constraints=tier_constraints,
         merged=merged_survivors,
+        exploration=exploration,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one

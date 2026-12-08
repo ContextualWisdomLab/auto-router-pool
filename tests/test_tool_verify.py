@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
-from auto_router_pool import cli, tool_verify
+from auto_router_pool import catalog, cli, tool_verify
 
 
 def row(name, identifier, route="openai/gpt", mode="chat", **info):
@@ -22,8 +22,11 @@ def verified(status):
 
 
 class FakeClient:
-    def __init__(self, after=None):
+    def __init__(self, after=None, delete_status=None):
         self.patch = mock.Mock(return_value={})
+        self.post = mock.Mock(return_value=(
+            {} if delete_status is None else {"error_status": delete_status}
+        ))
         self.get = mock.Mock(return_value={
             "data": after or [], "error_status": None,
         })
@@ -176,6 +179,73 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["written"], 0)
         self.assertEqual(report["errors"][0]["error"], "readback_missing")
         self.assertFalse(report["coverage"]["complete"])
+
+    def test_a_confirmed_404_deletes_the_deployment(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_404",
+                    "cause": "model_not_found",
+                }}),
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(len(report["would_remove"]), 1)
+        self.assertEqual(len(report["removed"]), 1)
+        self.assertEqual(report["unresolved"], [])
+        client.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
+        self.assertIn("a", ledger)
+        self.assertEqual(ledger["a"]["reason"], "tool_probe_404")
+        self.assertTrue(report["coverage"]["complete"])
+
+    def test_a_404_that_recovers_on_confirmation_is_not_deleted(self):
+        calls = {"n": 0}
+
+        def probe(client, item):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"status": "unknown", "reason": "http_404"}
+            return {"status": "supported", "reason": "ok"}
+
+        rows = [row("a", "dep-a")]
+        client = FakeClient([row("a", "dep-a", **verified("supported"))])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1, probe=probe,
+            )
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(report["written"], 1)
+        client.post.assert_not_called()
+
+    def test_a_transient_failure_is_not_removed(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_503",
+                }}),
+            )
+        self.assertEqual(report["would_remove"], [])
+        self.assertEqual(report["removed"], [])
+        client.post.assert_not_called()
+
+    def test_a_preview_lists_404_without_deleting(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=False, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_404",
+                }}),
+            )
+        self.assertEqual(len(report["would_remove"]), 1)
+        self.assertEqual(report["removed"], [])
+        client.post.assert_not_called()
 
     def test_a_probe_exception_becomes_unknown_not_lost(self):
         rows = [row("a", "dep-a")]

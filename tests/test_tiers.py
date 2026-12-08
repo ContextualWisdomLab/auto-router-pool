@@ -1,6 +1,6 @@
 import unittest
 
-from auto_router_pool import assign, tiers
+from auto_router_pool import assign, contracts, tiers
 
 
 def setUpModule():
@@ -561,3 +561,82 @@ class ZeroUnitTextTierTest(unittest.TestCase):
         self.assertNotIn("대화·요약·번역·창작 텍스트", kept)
         self.assertIn("이미지 생성·편집", kept)
         self.assertFalse(tiers.publishable("auto", kept))
+
+
+def chat_row(name, tools=True):
+    return {
+        "model_name": name,
+        "model_info": {
+            "id": name,
+            "mode": "chat",
+            "supports_function_calling": tools,
+        },
+    }
+
+
+class ExplorationSlotTest(unittest.TestCase):
+    """An unmeasured model joins the pool through an explicit slot.
+
+    A stealth listing or a free route has no AA page, so it cannot satisfy a
+    measured floor. It is not given a fabricated score: it enters last, is
+    bounded per tier, and a tool tier still requires the tool contract.
+    """
+
+    def evidence(self, *rows):
+        return contracts.inventory(list(rows))
+
+    def test_two_unmeasured_models_join_each_text_tier_last(self):
+        tier_map = {
+            tiers.T_SIMPLE: [("measured", "high")],
+            tiers.T_CODE: [("measured", "high")],
+            tiers.T_IMAGE: [("image", "high")],
+        }
+        receipts = []
+        tiers.add_exploration(
+            "auto", tier_map, ["stealth-a", "stealth-b", "stealth-c"],
+            self.evidence(
+                chat_row("stealth-a"), chat_row("stealth-b"), chat_row("stealth-c"),
+            ),
+            receipts,
+        )
+        self.assertEqual(
+            tier_map[tiers.T_SIMPLE],
+            [("measured", "high"), ("stealth-a", None), ("stealth-b", None)],
+        )
+        # Media tiers are never an exploration target.
+        self.assertEqual(tier_map[tiers.T_IMAGE], [("image", "high")])
+        self.assertEqual(
+            [receipt["exploration"] for receipt in receipts],
+            [["stealth-a", "stealth-b"], ["stealth-a", "stealth-b"]],
+        )
+
+    def test_a_tool_tier_rejects_a_model_without_tool_evidence(self):
+        tier_map = {tiers.T_CODE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["no-tools"],
+            self.evidence(chat_row("no-tools", tools=False)),
+        )
+        self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
+
+    def test_a_plain_tier_admits_the_same_model(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["no-tools"],
+            self.evidence(chat_row("no-tools", tools=False)),
+        )
+        self.assertEqual(
+            tier_map[tiers.T_SIMPLE], [("measured", "high"), ("no-tools", None)],
+        )
+
+    def test_no_inventory_cannot_prove_a_contracted_tier(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration("auto", tier_map, ["stealth-a"], None)
+        self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])
+
+    def test_an_existing_member_is_not_duplicated(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["measured"],
+            self.evidence(chat_row("measured")),
+        )
+        self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])
