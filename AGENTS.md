@@ -156,6 +156,37 @@ admitted it, and records an `exploration` receipt. The slot is a membership, not
 a score: `grow` still maximises measured membership inside the tier's score cell,
 and widening the band is never how a tier gets bigger.
 
+The slot is also a reachability decision: only a group that answered this run's
+chat probe may take it (`cli.exploration_groups`). The live plan had filled the
+slot with a withdrawn stealth listing (`tinsel-alpha`, 401) and free routes whose
+keys were exhausted (`ergo-1.0:free` 403, and an `ernie-5.5` group served only by
+another model's fallback), so a tier carried a model no request could reach.
+
+## Tool evidence is measured before the contract is compiled
+
+`contracts.verdict` admits a group to a tool-bearing tier only when every live
+deployment carries a verified `tool_calling` record; a card claim is information,
+not proof. One unverified deployment therefore removes the whole group from
+`CODE`, `OPS`, `FRONTIER`, `COMPLEX` and `REASONING` -- which is exactly how a
+reachable model disappears from the pool. The tick measures that gap before the
+contract inventory exists:
+
+- the plan calls `tool_verify.verify(groups=scored, include_claims=True)` after
+the availability probe and re-reads the rows when a record was written, so the
+membership program judges the catalogue it just measured;
+- the scope is the groups this run can route, not the whole registry: a probe of
+an unreachable model only records the outage again;
+- `--verify-tool-calling` keeps the ADR 0003 rule (`no claim -> probe`) for the
+whole-registry coverage pass, and only that pass writes
+`tool-calling-verification.json`;
+- a 429/5xx or a behavioural miss stays `unknown` and is reported as unresolved;
+it is never written as a verdict, and never blocks the group by itself.
+
+A group still excluded after the pass is a measurement or capacity fact (the
+live registry returned `http_429 / credits_exhausted` for both remaining
+unverified deployments), and the plan report names it instead of looking like a
+model the roster does not carry.
+
 ## A group alias is a redirect, not a model
 
 `/model/info` lists every `model_group_alias` source as a row that repeats its

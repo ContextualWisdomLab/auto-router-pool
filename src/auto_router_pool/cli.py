@@ -196,6 +196,25 @@ def discover(client: Client, prefix: str = "", suffixes=()) -> list[str]:
     return filtered([item["id"] for item in payload.get("data", [])], prefix, suffixes)
 
 
+def exploration_groups(names, candidates, reachable, stealth, free, rows,
+                       catalog=None) -> list[str]:
+    """Groups an exploration slot may carry, in deterministic order.
+
+    An exploration slot is a routing decision, so it asks the same availability
+    question every measured member answers: the group must have replied to this
+    run's chat probe (``reachable``). Without that, a withdrawn stealth listing
+    or a free route whose key is exhausted filled the slot, and the tier carried
+    a model no request could reach. A measured candidate never needs the slot.
+    """
+    return sorted(
+        name for name in names
+        if name not in candidates
+        and name in reachable
+        and (name in stealth or name in free)
+        and chat_capable(rows, name, catalog)
+    )
+
+
 def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
               aliases=None) -> list[str]:
     """Candidate ids from LiteLLM's own catalogue, used when no proxy is set.
@@ -1255,6 +1274,35 @@ def run(args) -> int:
         rows = models(litellm)
         current_fp = fingerprint(rows, names)
 
+    # Tool evidence is a coefficient of the membership program: a group reaches
+    # a tool-bearing tier only when every live deployment proves a round-trip,
+    # and a card flag is not proof. So one unverified deployment drops the whole
+    # group -- which is exactly how a reachable free model disappears from every
+    # tool tier. Probe the groups this run can route, here, before the contract
+    # inventory is compiled, so a missing cell is measured instead of planned
+    # around. This is the tick-level invocation of the same pass that
+    # ``--verify-tool-calling`` runs over the whole registry.
+    tool_evidence = None
+    if scored:
+        tool_evidence = tool_verify.verify(
+            litellm, rows, settings.home,
+            aliases=set(group_aliases or ()),
+            apply=args.apply,
+            limit=args.tool_probe_limit,
+            workers=args.tool_probe_workers,
+            groups=set(scored),
+            include_claims=True,
+            # The plan carries the summary; the whole-registry coverage receipt
+            # written by ``--verify-tool-calling`` must not be narrowed to this
+            # tick's routed groups.
+            write_report=False,
+        )
+        if args.apply and (tool_evidence["written"] or tool_evidence["removed"]):
+            # The contract below reads these rows; a written record the rows do
+            # not carry yet would keep the group excluded for one more tick.
+            rows = models(litellm)
+            current_fp = fingerprint(rows, names)
+
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
         # pinning a fingerprint that would hide the broken model forever.
@@ -1556,11 +1604,8 @@ def run(args) -> int:
         row.get("model_name") for row in rows
         if (row.get("model_info") or {}).get("openrouter_stealth_id")
     }
-    exploration = sorted(
-        name for name in names
-        if name not in candidates
-        and (name in stealth or name in free)
-        and chat_capable(rows, name, catalog)
+    exploration = exploration_groups(
+        names, candidates, set(scored), stealth, free, rows, catalog,
     )
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
@@ -1812,6 +1857,20 @@ def run(args) -> int:
             "efforts": dict(router_map["auto"].get(FRONTIER, ())),
         },
         "specialized": specialized,
+        # The tool evidence the tiers were compiled from: how many of the routed
+        # groups' deployments were measured this tick and what the probe could
+        # not answer. A group dropped for ``tools_unknown`` is explained here
+        # rather than looking like a model the roster does not carry.
+        "tool_evidence": (
+            {
+                key: tool_evidence[key]
+                for key in (
+                    "probed", "probe_supported", "probe_unsupported",
+                    "probe_unknown", "written", "removed", "unresolved",
+                    "coverage",
+                )
+            } if tool_evidence is not None else None
+        ),
         # Free groups the pool cannot route yet, so a registered-but-blocked or
         # still-unmeasured free model is visible instead of silently absent.
         "free_gaps": free_gaps(rows, candidates, observed_usage),
