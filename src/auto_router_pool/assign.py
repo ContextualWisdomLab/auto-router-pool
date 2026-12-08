@@ -35,6 +35,7 @@ which model looks cheap, so the caller gets ``TokenMixUnmeasured`` instead.
 from __future__ import annotations
 
 from . import optimize
+from .limits import MIN_TURNS
 
 
 def _scores(rung: dict) -> dict:
@@ -517,6 +518,51 @@ class RoleAssignmentFailed(RuntimeError):
     """A nonempty role program did not yield a valid assignment."""
 
 
+def _capacity_measured(fact) -> bool:
+    """Whether a group's TPM/RPM reading rests on enough turns to be a floor.
+
+    A rate read from three turns is a sample, not a capacity: ``limits`` itself
+    refuses to publish one under ``MIN_TURNS``. A figure with no turn count is
+    taken as measured, because callers that predate the count never supplied
+    one.
+    """
+    if not isinstance(fact, dict) or not (fact.get("tpm") or fact.get("rpm")):
+        return False
+    turns = fact.get("turns")
+    if turns is None:
+        return True
+    return (
+        isinstance(turns, (int, float)) and not isinstance(turns, bool)
+        and turns >= MIN_TURNS
+    )
+
+
+def _score_source(name: str, sources: dict | None) -> str:
+    """The ladder a model is scored from: its own, or the one it borrows."""
+    base = (sources or {}).get(name) or name
+    # The same spelling the ladder lookup uses (``cli``: ``fetch_variants``), so
+    # ``provider/big-1.5`` and ``big-1-5`` are one source.
+    return str(base).removesuffix(":free").rsplit("/", 1)[-1].replace(".", "-")
+
+
+def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
+    """One entry per score source, in rank order.
+
+    Two groups that borrow the same ladder carry the same measurement, so they
+    are one point of evidence. Ranking both would let a clone set the second
+    role's floor at the first role's level. The group that borrows nothing
+    represents the source; otherwise the first in rank order does.
+    """
+    groups: dict[str, list[str]] = {}
+    for name in ranked:
+        groups.setdefault(_score_source(name, sources), []).append(name)
+    kept = [
+        next((name for name in names if name not in (sources or {})), names[0])
+        for names in groups.values()
+    ]
+    return sorted(kept, key=ranked.index)
+
+
 def require_role_optimizer() -> None:
     """Refuse to plan roles when the solver is not installed.
 
@@ -532,7 +578,8 @@ def require_role_optimizer() -> None:
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
           tools: dict | None = None, require_tools: dict | None = None,
-          gaps: list | None = None) -> dict[str, tuple | None]:
+          gaps: list | None = None,
+          sources: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -544,7 +591,6 @@ def roles(ladders: dict, previous: dict | None = None,
                    a model holds only one role
                    the measurement slot is an unmeasured candidate
                    an incumbent keeps its role only at the same minimum cost
-                   a tool-required role selects a verified tool rung
 
     The floors are the roster's own measurements, not tolerances: models are
     ordered by their *weakest* construct (a maximin order, never a mean), the
@@ -590,6 +636,9 @@ def roles(ladders: dict, previous: dict | None = None,
     # the roster for quality nothing admissible can deliver. The ranking is
     # taken over the models the program may actually choose.
     ranked = [name for name in ranked if name not in excluded] or ranked
+    # A group that borrows another's ladder (``base_model``) is the same
+    # measurement, so the two take one rank between them.
+    ranked = _distinct_sources(ranked, sources)
     anchors = {
         "premium": 0,
         "primary": 1,
@@ -608,11 +657,7 @@ def roles(ladders: dict, previous: dict | None = None,
         for name, choices in rungs.items()
         if name not in excluded
         and choices
-        and not (
-            isinstance((capacities or {}).get(name), dict)
-            and ((capacities or {}).get(name).get("tpm")
-                 or (capacities or {}).get(name).get("rpm"))
-        )
+        and not _capacity_measured((capacities or {}).get(name))
     }
     goals = {}
     for role, rank in anchors.items():
@@ -632,6 +677,7 @@ def roles(ladders: dict, previous: dict | None = None,
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
+            if name not in (sources or {})
             for rung in _undominated(choices, _role_mix(capacities, role, held))
             if all(dimension in _scores(rung) for dimension in floors)
         ]
@@ -643,9 +689,13 @@ def roles(ladders: dict, previous: dict | None = None,
         # share one model. The incumbent is offered to the program as a pin
         # instead, and it keeps its role only inside a minimum-cost assignment.
         exploring = role == "budget" and bool(unmeasured)
-        need = {} if exploring else _capacity_need(
-            (capacities or {}).get(held.get(role) or "")
+        # An incumbent's rate is a demand only when enough turns support it; a
+        # three-turn reading is a sample, not what the role needs.
+        incumbent = (capacities or {}).get(held.get(role) or "")
+        need = {} if exploring or not _capacity_measured(incumbent) else (
+            _capacity_need(incumbent)
         )
+        barred: set[str] = set()
         # A role whose predecessor served measured traffic needs a model whose
         # capacity was measured. A newly registered model has no rate yet, so it
         # cannot meet a floor -- but it must not silently delete that floor for
@@ -657,7 +707,8 @@ def roles(ladders: dict, previous: dict | None = None,
             proven = [
                 (name, rung)
                 for name, rung in candidates
-                if any(
+                if _capacity_measured((capacities or {}).get(name))
+                and any(
                     float(((capacities or {}).get(name) or {}).get(axis) or 0)
                     for axis in need
                 )
@@ -672,7 +723,10 @@ def roles(ladders: dict, previous: dict | None = None,
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
             ]
             if usable_proven:
-                candidates = proven
+                # A column the program may not pick, not a shorter list: the
+                # exclusion stays a constraint of the same program.
+                kept = {name for name, _ in proven}
+                barred = {name for name, _ in candidates} - kept
             elif gaps is not None:
                 gaps.append({
                     "program": "roles",
@@ -684,6 +738,27 @@ def roles(ladders: dict, previous: dict | None = None,
             name: ((capacities or {}).get(name) or {})
             for name, _ in candidates
         }
+        # The two roles that carry the pool's hardest traffic are held only by a
+        # model whose capacity was measured. The bar is a ``banned`` column of
+        # the same program, and it is lifted (and reported) when no measured
+        # candidate reaches the floor, so it can never make the roster infeasible.
+        unproven = set(barred)
+        if role in ("premium", "primary"):
+            measured_ok = {
+                name for name, rung in candidates
+                if name not in excluded
+                and _capacity_measured((capacities or {}).get(name))
+                and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+            }
+            if measured_ok:
+                unproven |= {name for name, _ in candidates} - measured_ok
+            elif gaps is not None:
+                gaps.append({
+                    "program": "roles",
+                    "relaxed": "capacity_unproven:%s" % role,
+                    "reason": "no measured candidate reaches the floor",
+                    "roles": sorted(anchors),
+                })
         # The role is priced at the token mix its own incumbent served. A role
         # that has never been measured falls back to the pool's measured mix,
         # and a pool with no measurement at all cannot price a run -- that is a
@@ -706,7 +781,9 @@ def roles(ladders: dict, previous: dict | None = None,
                 for dimension in floors
             },
             floors=floors,
-            banned=[name in excluded for name, _ in candidates],
+            banned=[
+                name in excluded or name in unproven for name, _ in candidates
+            ],
             # An exploration slot is not held to the capacity its predecessor
             # proved: the point is to measure a candidate nothing has measured.
             need=need,
@@ -728,7 +805,8 @@ def roles(ladders: dict, previous: dict | None = None,
                 for name, _ in candidates
             ],
             tools=[
-                None if (tools or {}).get(name) is None else float((tools or {})[name])
+                None if (tools or {}).get(name) is None
+                else float((tools or {})[name])
                 for name, _ in candidates
             ],
             require_tools=bool((require_tools or {}).get(role)),
