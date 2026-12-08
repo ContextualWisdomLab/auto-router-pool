@@ -731,5 +731,22 @@ class ProbeWindowTest(unittest.TestCase):
         self.assertEqual(seen, ["m%02d" % index for index in range(10)])
 
 
+
+
+class StripSuffixPropertyTest(unittest.TestCase):
+    def test_strip_is_idempotent(self):
+        from auto_router_pool import catalog
+        for name in ("gpt-4o-openrouter", "llama-nim", "gpt-4o", "foo-openrouter-nim", ""):
+            once = catalog.strip_routing_suffix(name)
+            twice = catalog.strip_routing_suffix(once)
+            self.assertEqual(once, twice)
+
+    def test_strip_never_grows(self):
+        from auto_router_pool import catalog
+        for name in ("gpt-4o-openrouter", "llama-nim", "gpt-4o"):
+            self.assertLessEqual(len(catalog.strip_routing_suffix(name)), len(name))
+
+
+
 if __name__ == "__main__":
     unittest.main()
