@@ -681,24 +681,29 @@ class ProbeWindowTest(unittest.TestCase):
             for index in range(count)
         ]
 
-    def asked(self, rotation):
+    def asked(self, limit=None):
         seen = []
         original = catalog.probe_new_deployments
-        catalog.probe_new_deployments = lambda client, names, limit=None: seen.extend(names) or []
+        catalog.probe_new_deployments = (
+            lambda client, names, limit=None: seen.extend(
+                names if limit is None else names[:limit]
+            ) or []
+        )
         try:
-            catalog.probe_missing_capabilities(None, self.rows(25), limit=10, rotation=rotation)
+            catalog.probe_missing_capabilities(None, self.rows(25), limit=limit)
         finally:
             catalog.probe_new_deployments = original
         return seen
 
-    def test_the_window_moves_so_unreachable_models_cannot_hold_it(self):
-        first = self.asked(0)
-        second = self.asked(1)
-        self.assertEqual(first, ["m%02d" % index for index in range(10)])
-        self.assertEqual(second, ["m%02d" % index for index in range(10, 20)])
-        # It wraps, so every pending model is reached within a full cycle.
-        wrapped = self.asked(2) + self.asked(3)
-        self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
+    def test_every_pending_model_is_probed_by_default(self):
+        seen = self.asked()
+        self.assertEqual(
+            seen, ["m%02d" % index for index in range(25)]
+        )
+
+    def test_an_explicit_limit_still_caps_the_pass(self):
+        seen = self.asked(limit=10)
+        self.assertEqual(seen, ["m%02d" % index for index in range(10)])
 
 
 if __name__ == "__main__":

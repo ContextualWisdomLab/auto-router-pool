@@ -908,21 +908,15 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
 PROBE_ROTATION_SECONDS = 1800
 
 
-def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
-                               rotation: int | None = None) -> list[dict]:
-    """Probe registered chat models that still have no capability answer.
+def probe_missing_capabilities(client, rows: list[dict], limit: int | None = None) -> list[dict]:
+    """Probe every registered chat model that still has no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
     left is a model neither catalogue describes, so the only remaining source
     is the deployment itself; it is asked when it can answer, and a run that
     finds it unreachable leaves the keys absent for the next run instead of
-    writing a guess. ``limit`` keeps one tick from probing the whole registry.
-
-    The window moves one ``limit`` per ``PROBE_ROTATION_SECONDS``. A model that
-    cannot answer (a spent credit, a withdrawn route) stays pending by design, so
-    a window that always started at the first pending name would be filled by
-    the same unreachable models every tick and never reach the healthy ones
-    behind them; their tool-calling record would stay unmeasured forever.
+    writing a guess. The default pass covers every such model. ``limit`` is
+    only a caller-supplied cap, never a hidden batch size.
     """
     pending = []
     for row in rows:
@@ -932,15 +926,9 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
         if not capabilities.missing(model_info):
             continue
         name = row.get("model_name")
-        if name and name not in pending:
+        if name:
             pending.append(name)
-    if not pending:
-        return []
-    if rotation is None:
-        rotation = int(time.time() // PROBE_ROTATION_SECONDS)
-    start = (rotation * limit) % len(pending)
-    window = (pending[start:] + pending[:start])[:limit]
-    return probe_new_deployments(client, window, limit=limit)
+    return probe_new_deployments(client, pending, limit=limit)
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
