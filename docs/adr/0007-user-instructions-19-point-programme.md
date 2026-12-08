@@ -1,4 +1,4 @@
-# 0007. User's 17-point instruction programme (2026-12-08)
+# 0007. User's 19-point instruction programme (2026-12-08)
 
 - Status: accepted
 - Date: 2026-12-08
@@ -6,7 +6,7 @@
 
 ## Context
 
-The user issued a 17-point programme for `auto-router-pool`. Points 1-7 were
+The user issued a 19-point programme for `auto-router-pool`. Points 1-7 were
 largely addressed by PRs #76-#80 (tool evidence, stealth sync, exploration
 slot, 404 removal). Points 8-17 are open and tracked here. This ADR records
 them so every later change can be traced to an explicit user instruction.
@@ -34,7 +34,9 @@ them so every later change can be traced to an explicit user instruction.
 14. Find all implicit invariants, prove formally or find counterexamples.
 15. 100x performance.
 16. Commit, push, PR, review, merge always.
-17. Record instructions as ADR; reference in AGENTS.md.
+17. Unmerged PRs: reflect any review items still pending.
+18. Never expose credentials (master API key, etc.) in plaintext.
+19. Record instructions as ADR; reference in AGENTS.md.
 
 ## First action taken under this ADR
 
