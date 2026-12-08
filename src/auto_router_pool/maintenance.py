@@ -512,7 +512,13 @@ def cooldown_lookup(rows: list[dict], config: dict | None = None) -> tuple[set[s
     _fail = (OSError, KeyError, IndexError, ValueError, TypeError, RuntimeError,
              subprocess.SubprocessError)
     try:
-        config = config or redis_config(REDIS_CONF)
+        if config is None:
+            config = redis_config(REDIS_CONF)
+        # An explicitly supplied (or file-derived) config that cannot
+        # authenticate is incomplete: treat it as no evidence instead of
+        # letting redis_command fall back to a different config.
+        if not (isinstance(config, dict) and config.get("requirepass")):
+            return set(), False
         identifiers: list[str] = []
         seen: set[str] = set()
         for row in rows or []:
