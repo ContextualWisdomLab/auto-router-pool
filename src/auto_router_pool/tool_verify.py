@@ -54,15 +54,20 @@ STALE_BEHAVIOUR_REASONS = frozenset({
 })
 
 
-def _tool_items(rows: list[dict], aliases=()) -> tuple[list[dict], dict]:
+def _tool_items(rows: list[dict], aliases=(),
+                groups: set[str] | None = None) -> tuple[list[dict], dict]:
     """Every chat deployment with a tool cell, plus why other rows are out.
 
     ``audit.record`` owns the router/alias/blocked/no-id rules; this pass only
-    keeps the rows that actually have a ``tools`` dimension to answer.
+    keeps the rows that actually have a ``tools`` dimension to answer. ``groups``
+    scopes the worklist to the groups a caller is about to route, so the plan
+    measures the candidates it is about to judge instead of the whole registry.
     """
     items: list[dict] = []
     excluded: dict[str, int] = {}
     for row in rows:
+        if groups is not None and row.get("model_name") not in groups:
+            continue
         record = audit.record(row, aliases)
         cells = record.get("cells") or []
         if not any(cell["dimension"] == audit.DIMENSION_TOOLS for cell in cells):
@@ -192,7 +197,10 @@ def _readback(client, patches: list[dict], errors: list[dict]) -> None:
 
 def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = False,
            limit: int | None = None, workers: int = 4, probe=None,
-           now: float | None = None, remove_missing: bool = True) -> dict:
+           now: float | None = None, remove_missing: bool = True,
+           groups: set[str] | None = None,
+           include_claims: bool = False,
+           write_report: bool = True) -> dict:
     """Probe every unverified chat deployment and report exact coverage.
 
     ``limit`` bounds this run's round-trips (the rest stay on the worklist);
@@ -200,10 +208,19 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     ``remove_missing`` turns a confirmed 404 into a deletion: the route is
     re-probed once, then deleted and read back, and the group is recorded in
     the removal ledger. Only a 404 can remove; every transient cause stays.
+
+    ``groups`` limits the worklist to those model groups. ``include_claims``
+    widens the gap rule for a caller that needs a measurement: ``contracts``
+    accepts only a verified record, so a card claim is information for coverage
+    but not proof for admission. Without the flag a claim keeps the row off the
+    worklist (ADR 0003); the plan passes the flag because it is about to
+    compile the contract and must not read an unmeasured claim as a missing
+    capability. ``write_report`` is off for a scoped in-tick pass, so a plan
+    does not overwrite the whole-registry coverage receipt with a subset.
     """
     probe = probe or audit.probe_tools
     checked_at = _now_iso(now)
-    items, excluded = _tool_items(rows, aliases)
+    items, excluded = _tool_items(rows, aliases, groups)
     already = sum(
         1 for item in items
         if item["verified"] != contracts.UNKNOWN and not item["stale"]
@@ -213,10 +230,22 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     # only the row with no claim and no measurement needs a round-trip. This is
     # also what the registry means by "tool information is missing": the free
     # models that were dropped had neither a record nor a card flag.
-    missing = [
+    no_info = [
         item for item in items
         if item["stale"]
         or (item["verified"] == contracts.UNKNOWN and not item["declared"])
+    ]
+    # The worklist is that gap, plus -- for a caller compiling the contract --
+    # the positive card claims that are not proof: a group is dropped whole when
+    # one live deployment has no verified record, so the claim must be measured
+    # before the plan can admit it.
+    missing = [
+        item for item in items
+        if item["stale"]
+        or (
+            item["verified"] == contracts.UNKNOWN
+            and (not item["declared"] or (include_claims and item["advertised"]))
+        )
     ]
     with_claim = sum(
         1 for item in items
@@ -347,7 +376,8 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         "written": written,
         "not_probed_this_run": not_probed,
         "unverified_with_claim": with_claim,
-        "missing_tool_info": len(missing),
+        "missing_tool_info": len(no_info),
+        "worklist": len(missing),
         "stale_behavioural": stale,
         "would_remove": would_remove,
         "removed": removed,
@@ -371,5 +401,6 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             "projected_complete": projected == len(items),
         },
     }
-    _atomic(Path(home) / "tool-calling-verification.json", report)
+    if write_report:
+        _atomic(Path(home) / "tool-calling-verification.json", report)
     return report

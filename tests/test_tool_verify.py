@@ -291,6 +291,51 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["not_probed_this_run"], 2)
         self.assertFalse(report["coverage"]["projected_complete"])
 
+    def test_a_claim_is_measured_when_the_caller_needs_admission(self):
+        # ``contracts`` accepts only a verified record, so a group whose live
+        # deployment merely advertises tools is dropped whole. The plan passes
+        # ``include_claims`` and the round-trip turns the claim into evidence.
+        rows = [row("a", "dep-a", supports_function_calling=True)]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1, include_claims=True,
+                probe=respond({
+                    "dep-a": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        self.assertEqual(report["probed"], 1)
+        self.assertEqual(report["probe_supported"], 1)
+        self.assertEqual(report["unverified_with_claim"], 1)
+        # The ADR 0003 denominator is unchanged: this deployment still has tool
+        # information (the claim), so it is not a missing-information row.
+        self.assertEqual(report["missing_tool_info"], 0)
+        self.assertEqual(report["worklist"], 1)
+
+    def test_a_negative_claim_is_not_re_probed_for_admission(self):
+        rows = [row("a", "dep-a", supports_function_calling=False)]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1, include_claims=True,
+                probe=respond({}),
+            )
+        self.assertEqual(report["probed"], 0)
+        self.assertEqual(report["worklist"], 0)
+
+    def test_the_worklist_can_be_scoped_to_the_routed_groups(self):
+        rows = [row("a", "dep-a"), row("b", "dep-b")]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1, groups={"a"},
+                probe=respond({
+                    "dep-a": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        self.assertEqual(report["chat_deployments"], 1)
+        self.assertEqual(report["probed"], 1)
+        self.assertEqual(
+            [answer["deployment"] for answer in report["unresolved"]], [],
+        )
+
 
 class CliTest(unittest.TestCase):
     def test_the_mode_is_available(self):
