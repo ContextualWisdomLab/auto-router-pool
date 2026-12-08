@@ -737,9 +737,12 @@ def add_exploration(router: str, tier_map: dict, models, evidence=None,
     """
     if not models:
         return tier_map
-    for tier, entries in (tier_map or {}).items():
-        if tier in MEDIA_TIERS or not entries:
+    for tier, entries in list((tier_map or {}).items()):
+        if tier in MEDIA_TIERS:
             continue
+        if entries is None:
+            entries = []
+            tier_map[tier] = entries
         contract = enforced_contract(router, tier)
         have = {member_name(entry) for entry in entries}
         added = []
@@ -766,6 +769,55 @@ def add_exploration(router: str, tier_map: dict, models, evidence=None,
                 "reason": (
                     "unmeasured model admitted through the exploration slot; "
                     "not a score-equal member"
+                ),
+            })
+    return tier_map
+
+
+def seed_missing_tiers(router: str, tier_map: dict, models, evidence=None,
+                       constraints=None) -> dict:
+    """Seed text tiers the roster could not fill with contract-safe exploration.
+
+    A tier withheld for missing measurements leaves the router with no route for
+    that class of request. Unmeasured models (stealth/free) cannot satisfy a
+    measured floor, but they may still be usable; when a model passes the tier's
+    output/tool contract it is admitted through the same bounded exploration
+    slot so the tier is not empty. No score is fabricated and the receipt names
+    the slot as exploration, not a score-equal member.
+    """
+    if not models:
+        return tier_map
+    for tier in (TIER_FLOORS.get(router) or {}):
+        if tier in MEDIA_TIERS or not reachable(router, tier):
+            continue
+        if (tier_map or {}).get(tier):
+            continue
+        contract = enforced_contract(router, tier)
+        added: list[str] = []
+        for model in models:
+            if len(added) >= EXPLORATION_PER_TIER:
+                break
+            if not model:
+                continue
+            if contract is not None:
+                if evidence is None:
+                    continue
+                if contracts.verdict(contract, evidence.get(model)):
+                    continue
+            added.append(model)
+        if not added:
+            continue
+        tier_map[tier] = [(model, None) for model in added]
+        if constraints is not None:
+            constraints.append({
+                "router": router,
+                "tier": tier,
+                "feasible": True,
+                "members": [],
+                "exploration": list(added),
+                "reason": (
+                    "unmeasured model admitted through the exploration slot; "
+                    "seeded an empty tier, not a score-equal member"
                 ),
             })
     return tier_map
@@ -1326,6 +1378,12 @@ def routers(
     if exploration:
         maps = {
             name: add_exploration(
+                name, tier_map, exploration, evidence, constraints,
+            )
+            for name, tier_map in maps.items()
+        }
+        maps = {
+            name: seed_missing_tiers(
                 name, tier_map, exploration, evidence, constraints,
             )
             for name, tier_map in maps.items()
