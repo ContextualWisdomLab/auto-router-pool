@@ -811,6 +811,7 @@ def _attributed(record: dict, identifier: str) -> bool:
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
+        probe_tool_optional,
         probe_tool_roundtrip,
         probe_with_usage,
         supported_endpoints,
@@ -836,6 +837,17 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
     # round-trip is stored; a 429, a shape error or an advertised flag leaves
     # the deployment unknown, which a tool-required tier excludes.
     tool = probe_tool_roundtrip(client, name)
+    # A second, lighter probe (optional tool_choice) recovers deployments that
+    # reject a forced tool_choice but still emit tool calls when the choice is
+    # left to the model. It is only consulted after a verified negative from
+    # the strict probe, so a verified "supported" from the strict probe is never
+    # downgraded.
+    if (tool.get("verified") and tool.get("status") == "unsupported"
+            and _attributed(tool, identifier)):
+        optional = probe_tool_optional(client, name)
+        if (optional.get("verified") and optional.get("status") == "supported"
+                and _attributed(optional, identifier)):
+            tool = optional
     if tool.get("verified") and _attributed(tool, identifier):
         measured["tool_calling"] = {
             "status": tool["status"],
