@@ -164,6 +164,12 @@ Rules:
 - Aliases stay the retirement redirect mechanism; deleting the deployment behind
   one is still governed by ownership markers.
 
+## Operator directive programme (ADR 0007)
+
+The 22-point instruction programme of 2026-12-08 is recorded in
+`docs/adr/0007.md`. Points are delivered as separate PRs with their own ADR
+extensions and tests.
+
 ## The auto router carries no group-level fallback
 
 LiteLLM's `fallbacks` is a static map from one model group to another. An edge
