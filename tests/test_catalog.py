@@ -673,5 +673,33 @@ class ToolAttributionTest(unittest.TestCase):
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
 
 
+class ProbeWindowTest(unittest.TestCase):
+    def rows(self, count):
+        return [
+            {"model_name": "m%02d" % index,
+             "model_info": {"mode": "chat", "id": "id%02d" % index}}
+            for index in range(count)
+        ]
+
+    def asked(self, rotation):
+        seen = []
+        original = catalog.probe_new_deployments
+        catalog.probe_new_deployments = lambda client, names, limit=None: seen.extend(names) or []
+        try:
+            catalog.probe_missing_capabilities(None, self.rows(25), limit=10, rotation=rotation)
+        finally:
+            catalog.probe_new_deployments = original
+        return seen
+
+    def test_the_window_moves_so_unreachable_models_cannot_hold_it(self):
+        first = self.asked(0)
+        second = self.asked(1)
+        self.assertEqual(first, ["m%02d" % index for index in range(10)])
+        self.assertEqual(second, ["m%02d" % index for index in range(10, 20)])
+        # It wraps, so every pending model is reached within a full cycle.
+        wrapped = self.asked(2) + self.asked(3)
+        self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
+
+
 if __name__ == "__main__":
     unittest.main()

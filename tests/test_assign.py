@@ -964,5 +964,79 @@ class ScheduleTest(unittest.TestCase):
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])
 
 
+class CloneAndSampleTest(unittest.TestCase):
+    """A borrowed ladder is one measurement, and a three-turn rate is not a capacity."""
+
+    def priced(self, index, price):
+        return {"max": {"index": index, "in": price, "out": price}}
+
+    def test_a_group_borrowing_a_ladder_cannot_set_the_second_floor(self):
+        roster = {
+            "big": self.priced(60.0, 2.0),
+            "big-fast": self.priced(60.0, 2.0),
+            "mid": self.priced(50.0, 1.0),
+            "low": self.priced(40.0, 0.5),
+        }
+        # Same ladder, two names: without the link the clone is the second best
+        # model, so primary must clear the first role's level and only the clone
+        # can.
+        unlinked = assign.roles(roster)
+        self.assertEqual({unlinked["premium"][0], unlinked["primary"][0]},
+                         {"big", "big-fast"})
+        linked = assign.roles(roster, sources={"big-fast": "xai/big"})
+        self.assertIn(linked["premium"][0], ("big", "big-fast"))
+        self.assertEqual(linked["primary"][0], "mid")
+
+    def test_a_rate_from_a_few_turns_cannot_take_premium_or_primary(self):
+        roster = {
+            "top": self.priced(60.0, 2.0),
+            "proven": self.priced(55.0, 1.5),
+            "thin": self.priced(58.0, 0.1),
+            "low": self.priced(40.0, 0.5),
+        }
+        measured = {
+            "top": {"tpm": 9000, "rpm": 30, "turns": 400},
+            "proven": {"tpm": 9000, "rpm": 30, "turns": 300},
+            "thin": {"tpm": 9000, "rpm": 30, "turns": 3},
+            "low": {"tpm": 9000, "rpm": 30, "turns": 200},
+        }
+        chosen = assign.roles(
+            roster, previous={"premium": "top", "primary": "proven"},
+            capacities=measured,
+        )
+        self.assertNotIn("thin", (chosen["premium"][0], chosen["primary"][0]))
+        # The bar does not depend on an incumbent having set a floor.
+        fresh = assign.roles(roster, capacities=measured)
+        self.assertNotIn("thin", (fresh["premium"][0], fresh["primary"][0]))
+
+    def test_borrowed_ladder_names_are_compared_the_way_the_ladder_is_looked_up(self):
+        roster = {
+            "big-1-5": self.priced(60.0, 2.0),
+            "big-fast": self.priced(60.0, 2.0),
+            "mid": self.priced(50.0, 1.0),
+            "low": self.priced(40.0, 0.5),
+        }
+        linked = assign.roles(roster, sources={"big-fast": "provider/big-1.5"})
+        self.assertEqual(linked["primary"][0], "mid")
+
+    def test_a_three_turn_incumbent_does_not_set_the_capacity_demand(self):
+        roster = {
+            "top": self.priced(60.0, 2.0),
+            "mid": self.priced(50.0, 1.0),
+            "next": self.priced(45.0, 0.8),
+            "low": self.priced(40.0, 0.5),
+        }
+        measured = {name: {"tpm": 9000, "rpm": 30, "turns": 300} for name in roster}
+        measured["next"] = {"tpm": 90000, "rpm": 300, "turns": 3}
+        gaps = []
+        assign.roles(
+            roster, previous={"runner_up": "next"}, capacities=measured, gaps=gaps,
+        )
+        self.assertFalse(
+            any(str(note.get("relaxed", "")).startswith("capacity:runner_up")
+                for note in gaps)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
