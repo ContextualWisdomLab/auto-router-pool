@@ -24,6 +24,8 @@ from . import contracts
 from . import coverage
 from . import jsonstore
 from . import retirements
+from . import tool_sources
+from . import tool_verify
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -570,6 +572,26 @@ def parse_args(argv=None):
         help="sync the Cursor, Anthropic and CLIProxy catalogues and exit",
     )
     parser.add_argument(
+        "--tool-calling", action="store_true",
+        help="fill missing tool-calling flags from public and provider catalogues, then exit",
+    )
+    parser.add_argument(
+        "--refresh-tool-sources", action="store_true",
+        help="ignore the cached public tool-calling catalogues",
+    )
+    parser.add_argument(
+        "--verify-tool-calling", action="store_true",
+        help="probe every unverified chat deployment's tool round-trip and exit",
+    )
+    parser.add_argument(
+        "--tool-probe-limit", type=int, default=None,
+        help="probe at most this many deployments this run",
+    )
+    parser.add_argument(
+        "--tool-probe-workers", type=int, default=4,
+        help="concurrent tool round-trips (default 4)",
+    )
+    parser.add_argument(
         "--sync-batch", action="store_true",
         help="register public batch models as mode=batch and exit",
     )
@@ -675,7 +697,7 @@ def run(args) -> int:
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune):
+            or args.tune or args.tool_calling or args.verify_tool_calling):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -750,6 +772,36 @@ def run(args) -> int:
                 return 1
         if args.tune:
             output["tuning"] = tuning.tune(litellm, apply=args.apply)
+        if args.sync_catalogs or args.tool_calling:
+            # A catalogue sync is already a network maintenance pass; filling
+            # the blank tool flags here keeps the hourly job the only schedule
+            # an operator needs. A failed source is reported, never raised.
+            if args.apply:
+                # The provider syncs above may have registered deployments
+                # after ``rows`` was read; enrich the registry they produced.
+                fresh = litellm.get("/model/info")
+                if fresh.get("error_status") is None and isinstance(
+                    fresh.get("data"), list
+                ):
+                    rows = fresh["data"]
+            output["tool_calling"] = tool_sources.enrich(
+                litellm, rows, settings.home, apply=args.apply,
+                refresh=args.refresh_tool_sources,
+            )
+        if args.verify_tool_calling:
+            # Every chat deployment is probed, not only the ones a catalogue
+            # happened to name. The report keeps the unresolved ones on a
+            # worklist with the probe's own reason instead of counting silence
+            # as coverage.
+            verify_aliases = retirements.current_aliases(litellm)
+            if verify_aliases is None:
+                verify_aliases = retirements.derived_aliases(rows)
+            output["tool_verification"] = tool_verify.verify(
+                litellm, rows, settings.home,
+                aliases=set(verify_aliases or ()), apply=args.apply,
+                limit=args.tool_probe_limit,
+                workers=args.tool_probe_workers,
+            )
         print(json.dumps(output, ensure_ascii=False))
         return 0
 

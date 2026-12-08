@@ -1,0 +1,182 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+from auto_router_pool import cli, tool_verify
+
+
+def row(name, identifier, route="openai/gpt", mode="chat", **info):
+    payload = {"id": identifier, "mode": mode}
+    payload.update(info)
+    return {
+        "model_name": name,
+        "litellm_params": {"model": route},
+        "model_info": payload,
+    }
+
+
+def verified(status):
+    return {"tool_calling": {"status": status, "verified": True}}
+
+
+class FakeClient:
+    def __init__(self, after=None):
+        self.patch = mock.Mock(return_value={})
+        self.get = mock.Mock(return_value={
+            "data": after or [], "error_status": None,
+        })
+
+
+def respond(mapping):
+    def probe(client, item):
+        answer = mapping[item["binding"]]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    return probe
+
+
+class VerifyTest(unittest.TestCase):
+    def test_only_unverified_deployments_are_probed(self):
+        rows = [
+            row("a", "dep-a"),
+            row("b", "dep-b", supports_function_calling=True),
+            row("c", "dep-c", **verified("supported")),
+        ]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=False, workers=1,
+                probe=respond({
+                    "dep-a": {"status": "supported", "reason": "ok"},
+                    "dep-b": {"status": "unsupported", "reason": "http_400"},
+                }),
+            )
+        self.assertEqual(report["chat_deployments"], 3)
+        self.assertEqual(report["already_verified"], 1)
+        self.assertEqual(report["probed"], 2)
+        self.assertEqual(report["probe_supported"], 1)
+        self.assertEqual(report["probe_unsupported"], 1)
+        self.assertEqual(report["written"], 0)
+        self.assertEqual(report["coverage"]["verified_deployments"], 1)
+        self.assertEqual(report["coverage"]["projected_verified"], 3)
+        self.assertTrue(report["coverage"]["projected_complete"])
+        self.assertFalse(report["coverage"]["complete"])
+        client.patch.assert_not_called()
+
+    def test_apply_writes_only_verified_answers_and_reads_them_back(self):
+        rows = [row("a", "dep-a"), row("b", "dep-b")]
+        after = [
+            row("a", "dep-a", **verified("supported")),
+            row("b", "dep-b", **verified("unsupported")),
+        ]
+        client = FakeClient(after)
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({
+                    "dep-a": {"status": "supported", "reason": "ok"},
+                    "dep-b": {"status": "unsupported", "reason": "http_400"},
+                }),
+            )
+            stored = json.loads(
+                (Path(home) / "tool-calling-verification.json").read_text()
+            )
+        self.assertEqual(report["written"], 2)
+        self.assertTrue(report["coverage"]["complete"])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(stored["written"], 2)
+        first = client.patch.call_args_list[0]
+        self.assertEqual(first.args[0], "/model/dep-a/update")
+        self.assertEqual(
+            first.args[1]["model_info"]["tool_calling"]["status"], "supported",
+        )
+
+    def test_an_unknown_probe_is_reported_not_written(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({
+                    "dep-a": {"status": "unknown", "reason": "http_429"},
+                }),
+            )
+        self.assertEqual(report["probe_unknown"], 1)
+        self.assertEqual(report["unresolved"][0]["reason"], "http_429")
+        self.assertEqual(report["written"], 0)
+        self.assertFalse(report["coverage"]["complete"])
+        client.patch.assert_not_called()
+
+    def test_a_failed_readback_is_unverified_not_counted(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient(after=[])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {"status": "supported", "reason": "ok"}}),
+            )
+        self.assertEqual(report["written"], 0)
+        self.assertEqual(report["errors"][0]["error"], "readback_missing")
+        self.assertFalse(report["coverage"]["complete"])
+
+    def test_a_probe_exception_becomes_unknown_not_lost(self):
+        rows = [row("a", "dep-a")]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({"dep-a": RuntimeError("boom")}),
+            )
+        self.assertEqual(report["probe_unknown"], 1)
+        self.assertIn("probe_error_RuntimeError",
+                      report["unresolved"][0]["reason"])
+
+    def test_routers_aliases_blocked_and_non_chat_rows_are_accounted_for(self):
+        rows = [
+            row("a", "dep-a"),
+            row("alias", "dep-alias"),
+            row("blocked", "dep-blocked", blocked=True),
+            row("embed", "dep-embed", mode="embedding"),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1, aliases={"alias"},
+                probe=respond({"dep-a": {"status": "supported", "reason": "ok"}}),
+            )
+        self.assertEqual(report["chat_deployments"], 1)
+        self.assertEqual(report["probed"], 1)
+        self.assertEqual(report["excluded"], {
+            "alias": 1, "blocked": 1, "not_tool_operation": 1,
+        })
+
+    def test_the_limit_bounds_one_runs_round_trips(self):
+        rows = [row("a", "dep-a"), row("b", "dep-b"), row("c", "dep-c")]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1, limit=1,
+                probe=respond({
+                    "dep-a": {"status": "supported", "reason": "ok"},
+                    "dep-b": {"status": "supported", "reason": "ok"},
+                    "dep-c": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        self.assertEqual(report["probed"], 1)
+        self.assertEqual(report["not_probed_this_run"], 2)
+        self.assertFalse(report["coverage"]["projected_complete"])
+
+
+class CliTest(unittest.TestCase):
+    def test_the_mode_is_available(self):
+        args = cli.parse_args([
+            "--verify-tool-calling", "--tool-probe-limit", "5",
+            "--tool-probe-workers", "2",
+        ])
+        self.assertTrue(args.verify_tool_calling)
+        self.assertEqual(args.tool_probe_limit, 5)
+        self.assertEqual(args.tool_probe_workers, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

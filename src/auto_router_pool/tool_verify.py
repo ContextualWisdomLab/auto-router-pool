@@ -1,0 +1,237 @@
+"""Prove tool-calling support for every chat deployment in the registry.
+
+A catalogue claim is evidence, not a measurement: ``supports_function_calling``
+is a model-card boolean, and a deployment with no card at all carries no claim.
+The only statement that holds for a deployment is a tool round-trip against
+that deployment, pinned by ``model_info.id``. This pass probes every chat
+deployment that has no verified ``tool_calling`` record yet and records the
+verified answer, so the tool dimension can reach full coverage instead of
+stopping at "advertised".
+
+Coverage is denominator-first, not a success count. Every chat row ends in one
+of three buckets -- verified supported, verified unsupported, or unresolved
+with the reason the probe gave (budget, 429, unreachable, fallback, timeout).
+Aliases, routers, blocked rows and non-chat operations are excluded with their
+own reason, so no row can disappear from the report. A 429 or 5xx is
+``unknown``, never a zero: the deployment stays on the worklist and the next
+run retries it.
+
+``apply`` is the only write path. Each verified answer is patched into
+``model_info.tool_calling`` and read back; a patch the gateway accepts but does
+not persist is reported as unverified rather than counted.
+
+Reference (checked 2026-12-08): ``client.probe_tool_roundtrip`` and
+``audit.probe_tools`` already define the round-trip and the deployment pin.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime
+from pathlib import Path
+import time
+import urllib.parse
+
+from . import audit
+from . import contracts
+from .tool_sources import _atomic
+
+
+def _now_iso(now: float | None = None) -> str:
+    return datetime.datetime.fromtimestamp(
+        time.time() if now is None else now, datetime.timezone.utc
+    ).isoformat()
+
+
+def _tool_items(rows: list[dict], aliases=()) -> tuple[list[dict], dict]:
+    """Every chat deployment with a tool cell, plus why other rows are out.
+
+    ``audit.record`` owns the router/alias/blocked/no-id rules; this pass only
+    keeps the rows that actually have a ``tools`` dimension to answer.
+    """
+    items: list[dict] = []
+    excluded: dict[str, int] = {}
+    for row in rows:
+        record = audit.record(row, aliases)
+        cells = record.get("cells") or []
+        if not any(cell["dimension"] == audit.DIMENSION_TOOLS for cell in cells):
+            reason = record.get("skip") if not record.get("eligible") else (
+                "not_tool_operation"
+            )
+            excluded[reason or "unknown"] = excluded.get(reason or "unknown", 0) + 1
+            continue
+        info = row.get("model_info") or {}
+        items.append({
+            "group": record["group"],
+            "deployment": record["binding"],
+            "verified": contracts.tool_status(info),
+            "advertised": info.get("supports_function_calling") is True,
+            "item": record,
+        })
+    return items, excluded
+
+
+def _answer(probe, client, item: dict) -> dict:
+    """One deployment's answer, with a crash treated as unknown."""
+    try:
+        answer = probe(client, item)
+    except Exception as error:  # a probe failure must not lose the ledger
+        return {"status": contracts.UNKNOWN,
+                "reason": f"probe_error_{type(error).__name__}"}
+    if not isinstance(answer, dict):
+        return {"status": contracts.UNKNOWN, "reason": "probe_unreadable"}
+    status = str(answer.get("status") or "").strip().lower()
+    if status not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
+        status = contracts.UNKNOWN
+    return {"status": status, "reason": str(answer.get("reason") or "unknown")[:80]}
+
+
+def _patches(answers: list[dict], checked_at: str) -> list[dict]:
+    patches = []
+    for entry in answers:
+        if entry["status"] not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
+            continue
+        patches.append({
+            "group": entry["group"],
+            "deployment": entry["deployment"],
+            "status": entry["status"],
+            "reason": entry["reason"],
+            "model_info": {
+                "tool_calling": {
+                    "status": entry["status"],
+                    "verified": True,
+                    "method": "tool_roundtrip",
+                    "reason": entry["reason"],
+                    "checked_at": checked_at,
+                },
+            },
+        })
+    return patches
+
+
+def _write(client, patch: dict) -> bool:
+    identifier = patch.get("deployment")
+    if not identifier:
+        return False
+    response = client.patch(
+        f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+        {"model_info": patch["model_info"]},
+    )
+    if isinstance(response, dict) and response.get("error_status") is not None:
+        patch["error"] = f"patch_{response['error_status']}"
+        return False
+    return True
+
+
+def _readback(client, patches: list[dict], errors: list[dict]) -> None:
+    """Mark each patch verified only when the registry now says so."""
+    after = client.get("/model/info")
+    if not isinstance(after, dict) or after.get("error_status") is not None:
+        errors.append({"error": "readback_failed"})
+        for patch in patches:
+            patch["stored"] = False
+        return
+    by_id = {
+        str((row.get("model_info") or {}).get("id")): row
+        for row in after.get("data") or []
+    }
+    for patch in patches:
+        row = by_id.get(str(patch["deployment"]))
+        record = ((row or {}).get("model_info") or {}).get("tool_calling") or {}
+        stored = (
+            record.get("status") == patch["status"]
+            and record.get("verified") is True
+        )
+        patch["stored"] = stored
+        if not stored:
+            errors.append({
+                "group": patch["group"],
+                "deployment": patch["deployment"],
+                "error": "readback_missing",
+            })
+
+
+def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = False,
+           limit: int | None = None, workers: int = 4, probe=None,
+           now: float | None = None) -> dict:
+    """Probe every unverified chat deployment and report exact coverage.
+
+    ``limit`` bounds this run's round-trips (the rest stay on the worklist);
+    ``workers`` bounds concurrency, because each probe is two provider calls.
+    """
+    probe = probe or audit.probe_tools
+    checked_at = _now_iso(now)
+    items, excluded = _tool_items(rows, aliases)
+    already = sum(1 for item in items if item["verified"] != contracts.UNKNOWN)
+    todo = [item for item in items if item["verified"] == contracts.UNKNOWN]
+    if isinstance(limit, int) and limit >= 0:
+        todo = todo[:limit]
+
+    answers: list[dict] = []
+    if todo:
+        if workers > 1 and len(todo) > 1:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, int(workers))
+            ) as pool:
+                results = list(pool.map(
+                    lambda entry: _answer(probe, client, entry["item"]), todo
+                ))
+        else:
+            results = [_answer(probe, client, item["item"]) for item in todo]
+        for entry, result in zip(todo, results):
+            answers.append({
+                "group": entry["group"],
+                "deployment": entry["deployment"],
+                "advertised": entry["advertised"],
+                **result,
+            })
+
+    errors: list[dict] = []
+    patches = _patches(answers, checked_at)
+    if apply and patches:
+        patches = [patch for patch in patches if _write(client, patch)]
+        if patches:
+            _readback(client, patches, errors)
+    written = sum(1 for patch in patches if patch.get("stored"))
+
+    supported = sum(1 for answer in answers
+                    if answer["status"] == contracts.SUPPORTED)
+    unsupported = sum(1 for answer in answers
+                      if answer["status"] == contracts.UNSUPPORTED)
+    unresolved = [
+        {
+            "group": answer["group"],
+            "deployment": answer["deployment"],
+            "advertised": answer["advertised"],
+            "reason": answer["reason"],
+        }
+        for answer in answers
+        if answer["status"] == contracts.UNKNOWN
+    ]
+    not_probed = len(items) - already - len(todo)
+    verified_after = already + (written if apply else 0)
+    projected = already + supported + unsupported
+    report = {
+        "checked_at": checked_at,
+        "rows": len(rows),
+        "chat_deployments": len(items),
+        "already_verified": already,
+        "probed": len(answers),
+        "probe_supported": supported,
+        "probe_unsupported": unsupported,
+        "probe_unknown": len(unresolved),
+        "written": written,
+        "not_probed_this_run": not_probed,
+        "unresolved": unresolved,
+        "excluded": excluded,
+        "patches": patches,
+        "errors": errors,
+        "coverage": {
+            "verified_deployments": verified_after,
+            "unverified": len(items) - verified_after,
+            "complete": verified_after == len(items),
+            "projected_verified": projected,
+            "projected_complete": projected == len(items),
+        },
+    }
+    _atomic(Path(home) / "tool-calling-verification.json", report)
+    return report

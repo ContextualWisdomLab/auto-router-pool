@@ -160,7 +160,9 @@ a host schedules one entry point instead of a directory of scripts:
 |---|---|
 | `--sync-catalog` | register missing Experiential models (inside the pool run) |
 | `--sync-batch` | register public batch models as `mode: batch` |
-| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon` |
+| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, and blank tool-calling flags |
+| `--tool-calling` | fill blank tool-calling flags from models.dev, OpenRouter and provider catalogues, then exit |
+| `--verify-tool-calling` | probe every unverified chat deployment's tool round-trip and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
@@ -172,6 +174,40 @@ Each mode honours `--apply`; without it they preview. A missing credential, an
 unreachable catalogue or a failed discovery is reported in the JSON summary and
 skipped, so one provider never hides the others. None of these modes changes a
 block flag: `--quarantine` owns those.
+
+`--sync-catalogs` also fills a deployment's blank `supports_function_calling`
+from public model metadata. `--tool-calling` runs only that pass. models.dev's
+`tool_call`, OpenRouter's `supported_parameters: ["tools"]`, Mistral's
+`capabilities.function_calling` and Cohere's `features: ["tools"]` are
+affirmative claims; an explicit `false` or a conflict between the sources writes
+nothing. Mistral and Cohere are read from their own model-list APIs only when
+`MISTRAL_API_KEY` / `COHERE_API_KEY` is configured; without the key the source is
+reported as `skipped` (`no_key`) and the other sources still run. A provider that
+agrees with an aggregator is recorded as the source of the patch, because its
+own catalogue speaks for the route. Other providers do not expose a client-tool
+capability in their model list, so they are not used as sources. A
+stored boolean is never overwritten, no fuzzy name matching is used, and
+`aa_base_model`/`benchmark_base` are not identity (they are scoring hints). Each
+filled row records `supports_function_calling_source` with the source, catalogue
+model id and check time, so the weaker evidence behind an admitted tool tier can
+be audited. The source payloads are cached for 24 hours under
+`<home>/tool-calling-sources/`; `--refresh-tool-sources` forces a refetch, and a
+failed fetch falls back to a stale cache rather than blocking the run. Each run
+writes `<home>/tool-calling-report.json` with the per-row source and any patch or
+readback error.
+
+A catalogue claim is still a claim, so `--verify-tool-calling` proves the tool
+dimension on the deployment itself: every unverified chat deployment is sent one
+real tool round-trip pinned by `model_info.id`, and only a verified
+`supported`/`unsupported` answer is written to `model_info.tool_calling` (then
+read back). Coverage is denominator-first: the report names every chat
+deployment and puts each one in verified-supported, verified-unsupported, or
+`unresolved` with the probe's own reason (`http_429`, `unreachable`, fallback,
+timeout). Aliases, routers, blocked rows and non-chat operations are counted in
+`excluded` with their own reason, so no row disappears. A 429/5xx is never
+counted as unsupported. `--tool-probe-limit` bounds one run's round-trips (the
+rest stay on the worklist) and `--tool-probe-workers` bounds concurrency; the
+result is written to `<home>/tool-calling-verification.json`.
 
 `--sync-catalogs` also registers every model of any LiteLLM credential no
 dedicated syncer owns. The target list is derived from the registry on each run
@@ -974,7 +1010,8 @@ dependency.
 
 Flags: `--apply`, `--watch`, `--refresh-scores`, `--smoke`, `--verify`,
 `--prefix`, `--suffixes`, `--micro`, `--catalogue-proxy`, `--home`,
-`--env-file`.
+`--env-file`, `--tool-calling`, `--refresh-tool-sources`,
+`--verify-tool-calling`, `--tool-probe-limit`, `--tool-probe-workers`.
 `--micro` stays as an override, but no list is required: the light tiers are
 filled from the cheapest candidates the run already proved usable.
 
