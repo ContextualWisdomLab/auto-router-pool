@@ -129,6 +129,7 @@ def build(home: Path | None = None, components: list[Component] | None = None) -
 
 
 def _project_version(root: Path) -> str:
+    """ project version."""
     try:
         return str(tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"])
     except (OSError, KeyError, tomllib.TOMLDecodeError):

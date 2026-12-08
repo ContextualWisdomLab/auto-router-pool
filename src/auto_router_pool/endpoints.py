@@ -45,6 +45,7 @@ def _multipart(name: str, audio: bytes) -> tuple[bytes, str]:
 
 
 def silence(seconds: float = 1.0, rate: int = 16000) -> bytes:
+    """silence."""
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as handle:
         handle.setnchannels(1)
@@ -133,6 +134,7 @@ def default_http(base: str | None = None, key: str | None = None, timeout: float
     token = key or os.environ.get("LITELLM_MASTER_KEY") or ""
 
     def call(method: str, path: str, body=None) -> tuple[int, object]:
+        """call."""
         data = None
         headers = {"Authorization": f"Bearer {token}"}
         if body is not None:
@@ -177,6 +179,7 @@ def report(http, name: str, families=FAMILIES) -> dict:
 
 
 def main(argv=None) -> int:
+    """main."""
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)

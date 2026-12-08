@@ -41,6 +41,7 @@ TUNED_KEYS = (
 
 
 def _percentile(values: list[float], fraction: float) -> float | None:
+    """ percentile."""
     if not values:
         return None
     ordered = sorted(values)
@@ -77,6 +78,7 @@ PERMANENT_WORDS = (
 
 
 def _error_information(entry: dict) -> dict:
+    """ error information."""
     metadata = entry.get("metadata")
     if isinstance(metadata, str):
         try:
@@ -159,6 +161,7 @@ def summarise(entries: list[dict]) -> dict:
 
 
 def _retries(p: float) -> int:
+    """ retries."""
     if p <= 0:
         return 0
     for retries in range(0, 4):
@@ -168,6 +171,7 @@ def _retries(p: float) -> int:
 
 
 def _clamp(value: float, low: float, high: float) -> int:
+    """ clamp."""
     return int(min(high, max(low, round(value))))
 
 

@@ -143,6 +143,7 @@ def recent(entries, hours: float = LIMIT_HOURS, now: float | None = None) -> lis
 
 
 def _page(client, days: int, page_size: int, page: int, model: str | None):
+    """ page."""
     end = datetime.now(timezone.utc).date()
     start = end - timedelta(days=days)
     params = {
@@ -164,6 +165,7 @@ def _page(client, days: int, page_size: int, page: int, model: str | None):
 
 def _pages(client, days: int, page_size: int, max_pages: int, model: str | None = None,
            spread: bool = False):
+    """ pages."""
     payload, error = _page(client, days, page_size, 1, model)
     if error:
         return [], error

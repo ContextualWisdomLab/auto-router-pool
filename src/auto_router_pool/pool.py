@@ -31,6 +31,7 @@ def score_hashes(cache: dict) -> dict[str, str]:
 
 
 def changed_scores(hashes: dict[str, str], previous: dict[str, str]) -> list[str]:
+    """changed scores."""
     return sorted(
         slug for slug, digest in hashes.items() if previous.get(slug) != digest
     )
@@ -261,6 +262,7 @@ def is_decision(row: dict) -> bool:
 
 
 def _input_price(source: dict) -> float | None:
+    """ input price."""
     value = source.get("input_cost_per_token")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -268,6 +270,7 @@ def _input_price(source: dict) -> float | None:
 
 
 def _total_price(source: dict) -> float | None:
+    """ total price."""
     values = [
         source.get("input_cost_per_token"),
         source.get("output_cost_per_token"),
@@ -865,6 +868,7 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
     ]
 
     def rank(name: str):
+        """rank."""
         group = groups[name]
         exclusive = name not in only
         measured = decision_index(name, scores)

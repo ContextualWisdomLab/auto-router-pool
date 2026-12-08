@@ -83,6 +83,7 @@ _DEPRECATED_STAGES = frozenset({"deprecated", "deprecating", "legacy", "sunset"}
 
 
 def _first(mapping: dict, keys) -> object:
+    """ first."""
     for key in keys:
         value = mapping.get(key)
         if value not in (None, "", []):
@@ -222,6 +223,7 @@ def load_declared(path: Path) -> list[dict]:
 
 
 def load_ledger(path: Path) -> dict:
+    """load ledger."""
     if not path.exists():
         return {"models": {}}
     payload = json.loads(path.read_text() or "{}")
@@ -235,6 +237,7 @@ def load_ledger(path: Path) -> dict:
 
 
 def write_atomic(path: Path, payload) -> None:
+    """write atomic."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")
     try:
@@ -312,6 +315,7 @@ def effective_stage(entry: dict, today: datetime.date) -> str:
 
 
 def today_utc() -> datetime.date:
+    """today utc."""
     return datetime.datetime.now(datetime.timezone.utc).date()
 
 
@@ -379,10 +383,12 @@ def retired_now(home: Path, today: datetime.date | None = None) -> set[str]:
 
 def _tokens(name: str) -> set[str]:
     # Family words only: a version number in the name is not a family signal.
+    """ tokens."""
     return {part for part in re.split(r"[^a-z]+", name.lower()) if part}
 
 
 def _version_key(name: str) -> tuple[int, ...]:
+    """ version key."""
     return tuple(int(part) for part in re.findall(r"\d+", name))
 
 
@@ -506,6 +512,7 @@ def load_replacements(home: Path) -> dict[str, str]:
 
 
 def save_replacements(home: Path, decisions: dict[str, str]) -> None:
+    """save replacements."""
     write_atomic(home / REPLACEMENT_FILE, dict(sorted(decisions.items())))
 
 
@@ -639,6 +646,7 @@ def redirect_plan(
     }
 
     def resolve(name: str) -> str | None:
+        """resolve."""
         seen = {name}
         target = _successor(by_model.get(name) or {"model": name}, saved)
         while target:

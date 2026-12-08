@@ -138,6 +138,7 @@ class Goal:
             ]
 
     def _column(self, values):
+        """ column."""
         size = len(self.names)
         column = [float(value) for value in values]
         missing = [False] * min(len(column), size)
@@ -165,6 +166,7 @@ class Goal:
         return column, missing
 
     def column(self, name: str) -> list[float]:
+        """column."""
         return list(getattr(self, name))
 
     def run_usd(self) -> list[float]:
@@ -182,6 +184,7 @@ class Goal:
         ]
 
     def __len__(self) -> int:
+        """  len  ."""
         return len(self.names)
 
 
@@ -214,6 +217,7 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
+        """constrain."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -281,6 +285,7 @@ def _pool_rows(goals: dict, pairs: list):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
+        """constrain."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -420,6 +425,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             constrain(row, 1.0, 1.0)
 
     def solve(active_rows, active_lows, active_highs):
+        """solve."""
         result = milp(
             c=cost,
             constraints=LinearConstraint(
@@ -431,6 +437,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         return result if result.success else None
 
     def without(drop):
+        """without."""
         keep = [index for index in range(len(rows)) if index not in drop]
         return (
             [rows[index] for index in keep],

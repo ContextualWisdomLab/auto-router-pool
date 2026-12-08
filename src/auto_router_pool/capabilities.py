@@ -41,6 +41,7 @@ MODE_ENDPOINTS = {
 
 
 def _strings(value) -> list[str]:
+    """ strings."""
     if isinstance(value, str):
         return [value]
     if isinstance(value, (list, tuple, set)):

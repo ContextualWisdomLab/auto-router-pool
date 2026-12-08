@@ -123,6 +123,7 @@ from .tiers import (
 
 
 def default_home() -> Path:
+    """default home."""
     override = os.environ.get("AUTO_POOL_HOME")
     if override:
         return Path(override)
@@ -142,6 +143,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, env_file: Path | None = None):
+        """from env."""
         load_env(env_file)
         return cls(
             litellm_base=os.environ.get("LITELLM_BASE", cls.litellm_base),
@@ -335,6 +337,7 @@ def _rounded(value):
 
 
 def load_json(path: Path) -> dict:
+    """load json."""
     data = jsonstore.read(path, {})
     return data if isinstance(data, dict) else {}
 
@@ -343,6 +346,7 @@ def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
 ):
+    """save state."""
     state = {
         "fingerprint": fingerprint_value,
         "scores": hashes,
@@ -406,6 +410,7 @@ def linked_dimensions(router_name: str, distinct, survivors: dict) -> dict:
 
 
 def csv(value) -> tuple[str, ...]:
+    """csv."""
     return tuple(part.strip() for part in (value or "").split(",") if part.strip())
 
 
@@ -433,10 +438,12 @@ class _Clock:
     """
 
     def __init__(self):
+        """  init  ."""
         self._last = time.monotonic()
         self.spans: dict[str, float] = {}
 
     def mark(self, phase: str) -> None:
+        """mark."""
         now = time.monotonic()
         self.spans[phase] = round(now - self._last, 1)
         self._last = now
@@ -536,6 +543,7 @@ def usable_micro(litellm, rows, candidates, requested, *, probe_failures=None,
 
 
 def parse_args(argv=None):
+    """parse args."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="write changes (default: preview)")
     parser.add_argument("--watch", action="store_true", help="skip refresh when catalogue and policy match")
@@ -622,6 +630,7 @@ def parse_args(argv=None):
 
 
 def run(args) -> int:
+    """run."""
     settings = Settings.from_env(args.env_file)
     if args.home:
         settings.home = args.home
@@ -1110,6 +1119,7 @@ def run(args) -> int:
     # Verdicts are consumed in catalogue order below, so the report keeps its
     # ordering and the first failure still stops nothing that came before it.
     def probe_group(name: str):
+        """probe group."""
         return name, probe_with_usage(litellm, name)
 
     eligible: list[str] = []
@@ -1134,6 +1144,7 @@ def run(args) -> int:
             probes.update(pool.map(probe_group, eligible))
 
     def fetch_variants(name: str):
+        """fetch variants."""
         base = base_models.get(name, name)
         slug = base.removesuffix(":free").split("/")[-1].replace(".", "-")
         variants, error = aa.get_variants(
@@ -2018,6 +2029,7 @@ def run(args) -> int:
 
 
 def main(argv=None) -> int:
+    """main."""
     return run(parse_args(argv))
 
 

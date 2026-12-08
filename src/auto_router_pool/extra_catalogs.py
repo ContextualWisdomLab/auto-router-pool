@@ -94,6 +94,7 @@ def atomic(path: Path, value) -> None:
 
 
 def sync_cursor_cloud(client, home: Path) -> dict:
+    """sync cursor cloud."""
     payload = client.get(CURSOR_CLOUD_PATH)
     if payload.get("error_status") is not None:
         return {"error": f"http_{payload['error_status']}"}
@@ -124,10 +125,12 @@ def sync_cursor_cloud(client, home: Path) -> dict:
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Never forward a loopback bearer to a redirected host.
+        """redirect request."""
         raise RuntimeError("unexpected HTTP redirect")
 
 
 def request(url: str, token: str | None = None, body=None, method=None, timeout=60):
+    """request."""
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -152,6 +155,7 @@ def request(url: str, token: str | None = None, body=None, method=None, timeout=
 
 
 def rows_from(catalog_payload) -> list[dict]:
+    """rows from."""
     if not isinstance(catalog_payload, dict) or not isinstance(catalog_payload.get("data"), list):
         raise ValueError("expected an OpenAI model list with a data array")
     rows = catalog_payload["data"]
@@ -253,10 +257,12 @@ def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = Non
 
 
 def cursor_identity(match: dict) -> str:
+    """cursor identity."""
     return match["upstream"] + "|" + match["public"]
 
 
 def cursor_payload(match: dict, prices: dict) -> dict:
+    """cursor payload."""
     provider = match["publisher"]
     endpoint = {"anthropic": CURSOR_BRIDGE, "gemini": CURSOR_BRIDGE + "/v1beta"}.get(
         provider, CURSOR_BRIDGE + "/v1"
@@ -382,6 +388,7 @@ def cursor_family(identifier: str):
 
 
 def authoritative_observation(evidence, now=None):
+    """authoritative observation."""
     now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now is None else now
     if not isinstance(evidence, dict) or evidence.get("authoritative") is not True:
         return None
@@ -466,6 +473,7 @@ def cursor_retirement(catalog_payload, existing, state, api, save, evidence=None
 
 def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
                      evidence=None) -> dict:
+    """sync cursor chat."""
     key_path = Path(os.environ.get(
         "CURSOR_BRIDGE_KEY", home.parent / "cursor-chat-bridge" / "downstream.key"
     ))
@@ -496,9 +504,11 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
             raise ValueError("invalid ownership state")
 
         def save(value):
+            """save."""
             atomic(state_path, value)
 
         def api(path, body=None, method=None):
+            """api."""
             if method == "POST":
                 return client.post(path, body)
             if method == "PATCH":
@@ -517,6 +527,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
 
 
 def litellm_container() -> str:
+    """litellm container."""
     configured = os.environ.get("LITELLM_CONTAINER")
     if configured:
         return configured
@@ -572,6 +583,7 @@ print(json.dumps(pages))
 
 
 def anthropic_catalog() -> list[dict]:
+    """anthropic catalog."""
     completed = subprocess.run(
         ["docker", "exec", "-i", litellm_container(), "python", "-"],
         input=ANTHROPIC_DISCOVERY, text=True, capture_output=True, timeout=60,
@@ -585,6 +597,7 @@ def anthropic_catalog() -> list[dict]:
 
 
 def plan_anthropic(models, existing, prices, retired):
+    """plan anthropic."""
     if not isinstance(existing, list) or len(existing) > ANTHROPIC_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     seen, planned, creates = set(), [], 0
@@ -662,6 +675,7 @@ def plan_anthropic(models, existing, prices, retired):
 
 
 def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False) -> dict:
+    """sync anthropic."""
     models = anthropic_catalog()
     # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
     # is recorded here even though a non-active model is never registered.
@@ -719,6 +733,7 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
 
 
 def proxy_models(base: str) -> list[str]:
+    """proxy models."""
     config_path = Path(os.environ.get("CLIPROXY_CONFIG", Path.home() / ".config/agent-gateway" / "core-config.yaml"))
     keys = config_api_keys(config_path.read_text())
     if not keys:
@@ -779,6 +794,7 @@ def _yaml_api_keys(text: str) -> list[str]:
 
 
 def choose_argon(found) -> str | None:
+    """choose argon."""
     present = set(found)
     for identifier in ARGON_UPSTREAMS:
         if identifier in present:
@@ -787,6 +803,7 @@ def choose_argon(found) -> str | None:
 
 
 def argon_sibling_info(existing):
+    """argon sibling info."""
     rows = [
         row for row in existing
         if row.get("model_name") == ARGON_PUBLIC
@@ -802,6 +819,7 @@ def argon_sibling_info(existing):
 
 
 def plan_argon(existing, upstream):
+    """plan argon."""
     if not isinstance(existing, list) or len(existing) > ARGON_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     same = [row for row in existing if row.get("model_name") == ARGON_PUBLIC]
@@ -871,6 +889,7 @@ def plan_argon(existing, upstream):
 
 
 def sync_argon(client, home: Path, rows: list[dict], apply: bool = False) -> dict:
+    """sync argon."""
     if not ARGON_PUBLIC:
         # No published name configured: this route is the operator's to declare,
         # and guessing one would register a model nobody asked for.
@@ -2042,6 +2061,7 @@ def credential_model_eligible(
 
 
 def _finite_cost(value) -> float | None:
+    """ finite cost."""
     if isinstance(value, bool) or value is None:
         return None
     try:
@@ -2402,6 +2422,7 @@ def sync_unused_credentials(
     pending_cleanup: dict[str, dict] = dict(state.get("pending_cleanup") or {})
 
     def save_sync_state():
+        """save sync state."""
         atomic(state_path, {
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "failed_models": failed_models,
@@ -2422,6 +2443,7 @@ def sync_unused_credentials(
     working_rows = list(rows)
 
     def finish_cleanup(deployment):
+        """finish cleanup."""
         result = client.post("/model/delete", {"id": deployment})
         status = result.get("error_status")
         if status is not None:
@@ -2599,6 +2621,7 @@ SCALEDOWN_TOOLCALL = "scaledown/toolcall"
 
 
 def _is_stealth_model(model: dict) -> bool:
+    """ is stealth model."""
     mid = str(model.get("id") or "")
     name = str(model.get("name") or "").lower()
     low = mid.lower()
@@ -2842,6 +2865,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
     prices = prices or {}
 
     def sync_general():
+        """sync general."""
         current_rows = rows
         if apply:
             # Earlier syncs can register deployments even if they then fail.
@@ -2852,6 +2876,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
         return sync_unused_credentials(client, home, current_rows, prices, apply)
 
     def stealth_sync():
+        """stealth sync."""
         current = rows
         if apply:
             response = client.get("/model/info")

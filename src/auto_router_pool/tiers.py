@@ -172,6 +172,7 @@ def _admits(router: str, tier: str, evidence, excluded=None):
         return None
 
     def admit(model):
+        """admit."""
         reasons = contracts.verdict(contract, evidence.get(model))
         if reasons and excluded is not None:
             excluded.append({
@@ -199,6 +200,7 @@ def _availability_admit(base, unavailable):
         return None
 
     def admit(*args):
+        """admit."""
         model = args[-1] if args else None
         if model in skip:
             return ["no_deployment_evidence"]
@@ -389,6 +391,7 @@ def _grow_admit(router: str, evidence, excluded=None):
         return None
 
     def admit(tier, model):
+        """admit."""
         check = _admits(router, tier, evidence, excluded)
         return None if check is None else check(model)
 
@@ -774,6 +777,7 @@ def redundant(
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
               gaps=None, router=None, evidence=None, excluded=None,
               merged=None):
+    """ frontier."""
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
@@ -1178,6 +1182,7 @@ def auto_tiers(
     evidence=None,
     merged=None,
 ):
+    """auto tiers."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     specialized = specialized or {}
     return _compact({
@@ -1199,6 +1204,7 @@ def auto_tiers(
 
 
 def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
+    """classify tiers."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     return _compact({
         "SIMPLE": [(budget, "medium"), (micro[0], "low"), (micro[1], "low"), (primary, "low")],
@@ -1412,6 +1418,7 @@ def routers(
     def allow(tier, name):
         # A text chain must never fall back to an image generator, and a media
         # tier must never fall back to a chat model.
+        """allow."""
         return name in media if tier in MEDIA_TIERS else name not in media
 
     task_ladders = task_ladders or {}
@@ -1423,6 +1430,7 @@ def routers(
         # aggregate index is a single published dimension, not a composite of
         # task scores; a dimension a model did not report is missing, never
         # averaged in as a zero.
+        """score map."""
         return task_ladders.get(name) if name in task_ladders else ladders
 
     maps = {
@@ -1694,6 +1702,7 @@ def _cheap_first(tier_map: dict, mix, ladders: dict, free_models=(),
             ordered[tier] = entries
             continue
         def rank(item, mix=mix):
+            """rank."""
             model, effort = item
             cost = _run_cost(
                 model, effort, ladders, prices, measured, scored_via, mix

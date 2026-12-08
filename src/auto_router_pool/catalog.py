@@ -118,6 +118,7 @@ def strip_routing_suffix(name: str) -> str:
 
 
 def _maker_key(maker) -> str:
+    """ maker key."""
     value = maker.strip() if isinstance(maker, str) else ""
     if value.casefold() in {"", "null", "none", "unknown"}:
         return ""
@@ -125,6 +126,7 @@ def _maker_key(maker) -> str:
 
 
 def _publisher(value: str) -> str | None:
+    """ publisher."""
     key = _maker_key(value)
     if not key:
         return None
@@ -135,6 +137,7 @@ def _publisher(value: str) -> str | None:
 
 
 def _family_publisher(*names: str) -> str | None:
+    """ family publisher."""
     for name in names:
         low = str(name or "").casefold().rsplit("/", 1)[-1]
         if not low:
@@ -190,6 +193,7 @@ def load_key(home: Path, environ=None) -> str | None:
 
 
 def _get_json(url: str, key: str | None = None, timeout: float = 60):
+    """ get json."""
     headers = {"Authorization": "Bearer " + key} if key else {}
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -207,6 +211,7 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
     ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
 
     def page_at(offset: int) -> dict:
+        """page at."""
         page = _get_json(
             api + "/api/models?" + urllib.parse.urlencode({"limit": 500, "offset": offset}),
             timeout=timeout,
@@ -416,6 +421,7 @@ def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict
 
 
 def _same(previous: dict | None, body: dict) -> bool:
+    """ same."""
     if not previous:
         return False
     params = previous.get("litellm_params") or {}
