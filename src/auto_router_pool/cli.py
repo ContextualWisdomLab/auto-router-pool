@@ -1271,6 +1271,22 @@ def run(args) -> int:
     # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
+    # Verified tool support is a 0/1 row of the role program, not a pre-filter:
+    # a cheaper model that failed (or never ran) the round-trip cannot take a
+    # tool-required role. ``None`` marks an unmeasured group so it is banned
+    # only when the role requires tools, preserving the exploration slot.
+    from . import contracts as _contracts
+    _inventory = _contracts.inventory(rows)
+    tools: dict[str, float | None] = {}
+    for name in {row["model_name"] for row in rows if row.get("model_name")}:
+        evidence = _inventory.get(name)
+        tool_state = _contracts.group_tool_evidence(evidence)
+        if tool_state in (_contracts.SUPPORTED, _contracts.ADVERTISED):
+            tools[name] = 1.0
+        elif tool_state == _contracts.UNSUPPORTED:
+            tools[name] = 0.0
+        else:
+            tools[name] = None
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []
@@ -1280,6 +1296,10 @@ def run(args) -> int:
             # A proven TPM/RPM is a floor of the role program: the endpoint must
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
+            tools=tools,
+            require_tools={
+                "premium": True, "primary": True, "runner_up": True,
+            },
             gaps=role_gaps,
             # A group scored from another's ladder is the same evidence.
             sources=base_models,
