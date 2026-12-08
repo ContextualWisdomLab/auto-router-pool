@@ -182,3 +182,26 @@ Rules:
   edge; the refresh calls it so an existing registry heals.
 - Leaf groups keep their own fallbacks (`live.py`'s terminal resort). A group an
   operator pinned to one model is a separate contract and is not rewritten.
+
+## Tool evidence, identity, and shipping
+
+Three standing rules from the operator (ADR 0003):
+
+- **A probe answers a gap.** `--verify-tool-calling` measures only deployments
+  with no tool information. The probe tries `forced`, `required`, `auto` and
+  `declared` in order; only an explicit `400/422` is `unsupported`. A
+  behavioural miss (`no_tool_call`, `wrong_function`, `bad_arguments`,
+  `empty_final_answer`) is `unknown`, never a denial, and a valid first-turn
+  call proves support. A specialist such as `scaledown/toolcall` is identified
+  by its documented contract.
+- **A suffix is not an identity.** Never include, exclude, merge, price or
+  judge a model by a name suffix (`:free`, `-openrouter`, a date). Use the
+  canonical id and the model card.
+- **A catalogue lifecycle is two-way.** OpenRouter stealth listings are added,
+  refreshed from their card, and removed when withdrawn or expired, with
+  explicit ownership so an operator route is never deleted. An empty catalogue
+  is an outage, not a withdrawal.
+
+Every change is committed, pushed, opened as a PR, reviewed and merged; a
+branch that is not merged is unfinished work. Operator directives are recorded
+as an ADR before the implementation is called done.
