@@ -146,6 +146,16 @@ Rules:
 - A changed routing strategy must be reversible from the report: keep the
   previous value in the proposal and verify the readback.
 
+## An unmeasured model enters through an exploration slot
+
+A stealth listing or a free route with no AA page has no measured index, so it
+cannot satisfy `index[m,e] >= floor`. It is never dropped silently and never
+given a fabricated score. `tiers.add_exploration` appends it to text tiers last,
+bounded by `EXPLORATION_PER_TIER`, after the tier's output/tool contract has
+admitted it, and records an `exploration` receipt. The slot is a membership, not
+a score: `grow` still maximises measured membership inside the tier's score cell,
+and widening the band is never how a tier gets bigger.
+
 ## A group alias is a redirect, not a model
 
 `/model/info` lists every `model_group_alias` source as a row that repeats its
