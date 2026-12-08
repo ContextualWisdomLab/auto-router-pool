@@ -206,3 +206,14 @@ Three standing rules from the operator (ADR 0003):
 Every change is committed, pushed, opened as a PR, reviewed and merged; a
 branch that is not merged is unfinished work. Operator directives are recorded
 as an ADR before the implementation is called done.
+
+## A 404 withdraws the deployment (ADR 0004)
+
+A confirmed `404` from a pinned probe means the upstream no longer serves the
+model, so `--verify-tool-calling --apply` removes the deployment, reads the
+registry back, and records the group in the removal ledger
+(`tool_probe_404`). Confirm with a second pinned probe first; a confirmation
+that recovers becomes the record and is not deleted. `429`, `5xx`,
+`unreachable`, `timeout`, budget errors and behavioural misses never remove a
+deployment. A failed delete is reported, never raised. Without `--apply` the
+404 is listed in `would_remove` only.

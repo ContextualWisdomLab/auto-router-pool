@@ -32,6 +32,7 @@ import time
 import urllib.parse
 
 from . import audit
+from . import catalog
 from . import contracts
 from .tool_sources import _atomic
 
@@ -114,6 +115,14 @@ def _answer(probe, client, item: dict) -> dict:
     return result
 
 
+def _missing(answer: dict) -> bool:
+    """Whether this answer is a withdrawal: the upstream has no such model."""
+    return (
+        answer.get("status") == contracts.UNKNOWN
+        and str(answer.get("reason") or "") == "http_404"
+    )
+
+
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
     patches = []
     for entry in answers:
@@ -183,11 +192,14 @@ def _readback(client, patches: list[dict], errors: list[dict]) -> None:
 
 def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = False,
            limit: int | None = None, workers: int = 4, probe=None,
-           now: float | None = None) -> dict:
+           now: float | None = None, remove_missing: bool = True) -> dict:
     """Probe every unverified chat deployment and report exact coverage.
 
     ``limit`` bounds this run's round-trips (the rest stay on the worklist);
     ``workers`` bounds concurrency, because each probe is two provider calls.
+    ``remove_missing`` turns a confirmed 404 into a deletion: the route is
+    re-probed once, then deleted and read back, and the group is recorded in
+    the removal ledger. Only a 404 can remove; every transient cause stays.
     """
     probe = probe or audit.probe_tools
     checked_at = _now_iso(now)
@@ -234,6 +246,68 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 **result,
             })
 
+    # A 404 is a withdrawal: the deployment id this probe pinned no longer
+    # resolves upstream. Confirm once before deleting, and never remove on a
+    # 429/5xx, an unreachable transport or a behavioural miss.
+    by_binding = {item["deployment"]: item for item in todo}
+    would_remove = [
+        {
+            "group": answer["group"],
+            "deployment": answer["deployment"],
+            "reason": answer["reason"],
+        }
+        for answer in answers if remove_missing and _missing(answer)
+    ]
+    removed: list[dict] = []
+    remove_errors: list[dict] = []
+    if apply and would_remove:
+        confirmed = []
+        for entry in would_remove:
+            item = by_binding.get(entry["deployment"])
+            if item is None:
+                continue
+            again = _answer(probe, client, item["item"])
+            match = next(
+                answer for answer in answers
+                if answer["deployment"] == entry["deployment"]
+            )
+            match["first_reason"] = match["reason"]
+            if _missing(again):
+                confirmed.append(entry)
+            else:
+                # The second answer is the current one: a transient path can
+                # recover, and the row must not be deleted on the first 404.
+                match.update(again)
+        for entry in confirmed:
+            response = client.post("/model/delete", {"id": entry["deployment"]})
+            status = response.get("error_status") if isinstance(response, dict) else None
+            if status not in (None, 404):
+                remove_errors.append({
+                    "group": entry["group"],
+                    "deployment": entry["deployment"],
+                    "error": f"delete_{status}",
+                })
+                continue
+            removed.append(entry)
+        if removed:
+            catalog.record_removed(
+                Path(home), [entry["group"] for entry in removed],
+                "tool_probe_404",
+            )
+            after = client.get("/model/info")
+            if isinstance(after, dict) and after.get("error_status") is None:
+                live = {
+                    str((row.get("model_info") or {}).get("id"))
+                    for row in after.get("data") or []
+                }
+                removed = [
+                    entry for entry in removed
+                    if entry["deployment"] not in live
+                ]
+            else:
+                remove_errors.append({"error": "remove_readback_failed"})
+
+    gone = {entry["deployment"] for entry in removed}
     errors: list[dict] = []
     patches = _patches(answers, checked_at)
     if apply and patches:
@@ -256,6 +330,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         }
         for answer in answers
         if answer["status"] == contracts.UNKNOWN
+        and answer["deployment"] not in gone
     ]
     not_probed = len(items) - already - len(todo)
     verified_after = already + (written if apply else 0)
@@ -274,6 +349,9 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         "unverified_with_claim": with_claim,
         "missing_tool_info": len(missing),
         "stale_behavioural": stale,
+        "would_remove": would_remove,
+        "removed": removed,
+        "remove_errors": remove_errors,
         "unresolved": unresolved,
         "excluded": excluded,
         "patches": patches,
@@ -281,12 +359,13 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         "coverage": {
             "verified_deployments": verified_after,
             "unverified": len(items) - verified_after,
-            "complete": verified_after == len(items),
+            "complete": verified_after == len(items) - len(removed),
             # Every deployment now has *some* tool information: a verified
             # record, or a card claim. The stricter ``complete`` still asks
             # every one of them to be measured.
             "info_complete": (
-                (verified_after if apply else projected) + with_claim == len(items)
+                (verified_after if apply else projected) + with_claim
+                == len(items) - len(removed)
             ),
             "projected_verified": projected,
             "projected_complete": projected == len(items),

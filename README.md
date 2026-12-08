@@ -218,7 +218,12 @@ Aliases, routers, blocked rows and non-chat operations are counted in
 when every deployment has either a measurement or a card claim. A verified
 `unsupported` carrying an old behavioural reason (`empty_final_answer`,
 `no_tool_call`, `wrong_function`, `bad_arguments`, `missing_call_id`) is stale
-evidence from the single-method probe and is re-probed. A 429/5xx is
+evidence from the single-method probe and is re-probed. A confirmed `404`
+(two pinned probes) is a withdrawal: with `--apply` the deployment is deleted,
+read back, and recorded in the removal ledger as `tool_probe_404`, so discovery
+does not re-add it. A `429`, `5xx`, unreachable transport or behavioural miss
+never deletes a deployment; without `--apply` the 404 is listed in
+`would_remove` only. A 429/5xx is
 never counted as unsupported. `--tool-probe-limit` bounds one run's round-trips
 (the rest stay on the worklist) and `--tool-probe-workers` bounds concurrency;
 the result is written to `<home>/tool-calling-verification.json`.

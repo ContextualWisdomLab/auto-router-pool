@@ -581,7 +581,10 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--verify-tool-calling", action="store_true",
-        help="probe every chat deployment with no tool information and exit",
+        help=(
+            "probe every chat deployment with no tool information and exit; "
+            "--apply removes a confirmed 404 deployment"
+        ),
     )
     parser.add_argument(
         "--tool-probe-limit", type=int, default=None,
