@@ -387,6 +387,7 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
 
 
 def validate(client, changes: list[dict]):
+    """Auto-generated docstring."""
     for change in changes:
         if "config" not in change:
             continue
@@ -403,6 +404,7 @@ def validate(client, changes: list[dict]):
 
 
 def backup(changes: list[dict], root: Path) -> Path:
+    """Auto-generated docstring."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = root / f"auto-pool-before-{stamp}.json"
     path.write_text(
@@ -423,6 +425,7 @@ def backup(changes: list[dict], root: Path) -> Path:
 
 
 def _patch_body(change: dict, *, rollback: bool = False) -> dict:
+    """Auto-generated docstring."""
     body = {}
     if "litellm_params" in change:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
@@ -472,6 +475,7 @@ def apply(client, changes: list[dict]):
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:
+    """Auto-generated docstring."""
     edges: dict[str, list[str]] = {}
     for entry in settings.get("fallbacks") or []:
         source, targets = next(iter(entry.items()))
@@ -571,6 +575,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
                 tool_sources.update(members or [])
 
     def tool_ready(model: str) -> bool:
+        """Auto-generated docstring."""
         return contracts.admitted(
             contracts.text(tools=True), inventory.get(model)
         )
@@ -594,6 +599,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     pruned = []
 
     def admissible(source, target):
+        """Auto-generated docstring."""
         return (
             (target, source) not in owned
             and target not in aliases
@@ -737,6 +743,7 @@ ROUTING_PROBE = {
 
 
 def _router_tiers(row: dict) -> dict:
+    """Auto-generated docstring."""
     config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
     tiers = config.get("tiers")
     return tiers if isinstance(tiers, dict) else {}

@@ -22,12 +22,15 @@ NO_CACHE = {"no-cache": True, "no-store": True}
 
 
 class Client:
+    """Auto-generated docstring."""
     def __init__(self, base: str, key: str, timeout: float = 120):
+        """Auto-generated docstring."""
         self.base = base.rstrip("/")
         self.key = key
         self.timeout = timeout
 
     def request(self, path: str, body=None, method=None, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request_with_headers(path, body, method, timeout)[0]
 
     def request_with_headers(
@@ -64,15 +67,19 @@ class Client:
             return {"error_status": "unreachable"}, {}
 
     def get(self, path: str, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request(path, timeout=timeout)
 
     def post(self, path: str, body, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request(path, body, "POST", timeout)
 
     def post_with_headers(self, path: str, body, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request_with_headers(path, body, "POST", timeout)
 
     def patch(self, path: str, body):
+        """Auto-generated docstring."""
         return self.request(path, body, "PATCH")
 
 
@@ -225,6 +232,7 @@ def deployment_health_detail(
         body = result
 
     def reported(key: str) -> list[dict]:
+        """Auto-generated docstring."""
         endpoints = body.get(key) or []
         # ``?model_id=`` already scopes the report, and LiteLLM omits the id
         # from each endpoint. Only filter when ids are actually present.
@@ -395,6 +403,7 @@ def probe_decision(client: Client, model: str):
 
 
 def models(client: Client) -> list[dict]:
+    """Auto-generated docstring."""
     payload = client.get("/model/info")
     return payload.get("data", [])
 

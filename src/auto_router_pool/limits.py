@@ -58,6 +58,7 @@ def _split_tokens(entry: dict) -> tuple[int, int]:
 
 
 def _tokens(entry: dict) -> int:
+    """Auto-generated docstring."""
     for key in ("total_tokens", "total_tokens_used"):
         value = entry.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -102,6 +103,7 @@ def _ttft_ms(entry: dict) -> float | None:
 
 
 def _median(values: list[float]) -> float | None:
+    """Auto-generated docstring."""
     ordered = sorted(values)
     if not ordered:
         return None

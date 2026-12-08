@@ -109,12 +109,14 @@ ROW_ID_FIELDS = (
 
 
 def _now_iso(now: float | None = None) -> str:
+    """Auto-generated docstring."""
     return datetime.datetime.fromtimestamp(
         time.time() if now is None else now, datetime.timezone.utc
     ).isoformat()
 
 
 def _atomic(path: Path, value) -> None:
+    """Auto-generated docstring."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
@@ -128,6 +130,7 @@ def _atomic(path: Path, value) -> None:
 
 
 def _get_json(url: str, headers: dict | None = None) -> dict:
+    """Auto-generated docstring."""
     request = urllib.request.Request(
         url, headers={"User-Agent": "auto-router-pool/tool-calling", **(headers or {})}
     )
@@ -142,6 +145,7 @@ def _get_json(url: str, headers: dict | None = None) -> dict:
 
 
 def _cache_path(home: Path, name: str) -> Path:
+    """Auto-generated docstring."""
     return Path(home) / "tool-calling-sources" / f"{name}.json"
 
 
@@ -182,6 +186,7 @@ def load_sources(home: Path, *, refresh: bool = False, fetch=None,
 def _load_one(name: str, url: str, headers: dict | None, home: Path,
               payloads: dict, status: dict, fetch, timestamp: float,
               refresh: bool, kind: str) -> None:
+    """Auto-generated docstring."""
     path = _cache_path(home, name)
     cached = None
     cached_at = 0.0
@@ -241,6 +246,7 @@ def _fetch_payload(fetch, url: str, headers: dict | None, kind: str) -> dict:
 
 
 def _size(name: str, payload: dict) -> int:
+    """Auto-generated docstring."""
     if name == "models_dev":
         return sum(
             len((entry or {}).get("models") or {})
@@ -272,6 +278,7 @@ def _variants(*values) -> set[str]:
 
 def _add(index: dict, keys: set[str], truth: bool, source: str,
          model_id: str) -> None:
+    """Auto-generated docstring."""
     for key in keys:
         index.setdefault(key, []).append((truth, source, model_id))
 
@@ -379,6 +386,7 @@ def _lookup(index: dict, keys: set[str]) -> tuple[bool, str, str] | None:
 
 
 def row_keys(row: dict) -> set[str]:
+    """Auto-generated docstring."""
     info = row.get("model_info") or {}
     params = row.get("litellm_params") or {}
     values = [info.get(name) for name in ROW_ID_FIELDS]
@@ -527,6 +535,7 @@ def plan(rows: list[dict], payloads: dict, checked_at: str) -> dict:
 
 
 def _patch(row_action: dict) -> dict:
+    """Auto-generated docstring."""
     record = {
         "source": row_action["source"],
         "model": row_action["source_model"],
