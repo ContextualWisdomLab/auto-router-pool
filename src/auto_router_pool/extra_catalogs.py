@@ -2606,6 +2606,24 @@ def _is_stealth_model(model: dict) -> bool:
     return low.startswith("stealth/") or "/stealth/" in low or "stealth" in name
 
 
+def _openrouter_credential(rows: list[dict]) -> str | None:
+    """Reuse an existing OpenRouter LiteLLM credential instead of a manual key.
+
+    Stealth rows are ordinary OpenRouter routes, so the credential an operator
+    already stored for OpenRouter is the one they must carry: re-deriving it
+    from the registry (rather than hard-coding a name) keeps a renamed or
+    replaced credential working and never invents one that does not exist.
+    """
+    for row in rows or ():
+        params = row.get("litellm_params") or {}
+        if str(params.get("custom_llm_provider") or "").strip().lower() != "openrouter":
+            continue
+        name = params.get("litellm_credential_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return None
+
+
 def plan_openrouter_stealth(payload, rows: list[dict],
                             today: str | None = None) -> list[tuple[str, dict | None]]:
     """Plan add/update/remove for OpenRouter's anonymous model listings.
@@ -2632,6 +2650,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         # entire owned set into removal candidates. Reject the whole catalogue.
         raise ValueError("malformed OpenRouter catalogue")
     today = today or datetime.date.today().isoformat()
+    credential = _openrouter_credential(rows)
     stealth = {
         str(model.get("id")).strip(): model for model in data
         if isinstance(model, dict) and str(model.get("id") or "").strip()
@@ -2664,19 +2683,27 @@ def plan_openrouter_stealth(payload, rows: list[dict],
                 public = f"{base}-{number}"
                 number += 1
             taken.add(public)
+            create_params = {
+                "model": f"openrouter/{mid}",
+                "custom_llm_provider": "openrouter",
+                **costs,
+            }
+            if credential:
+                create_params["litellm_credential_name"] = credential
             actions.append(("create", {
                 "model_name": public,
-                "litellm_params": {
-                    "model": f"openrouter/{mid}",
-                    "custom_llm_provider": "openrouter",
-                    **costs,
-                },
+                "litellm_params": create_params,
                 "model_info": info,
             }))
             continue
         merged = dict(previous.get("model_info") or {})
         params = dict(previous.get("litellm_params") or {})
         changed = False
+        # Heal rows created before credential reuse: carry the operator's
+        # stored OpenRouter credential instead of a hand-entered key.
+        if credential and not params.get("litellm_credential_name"):
+            params["litellm_credential_name"] = credential
+            changed = True
         for key, value in info.items():
             if key == "supports_function_calling" and merged.get(key) is not None:
                 continue
