@@ -14,7 +14,7 @@ left it on the worklist forever. Every later run paid for the same dead
 round-trip, a group kept a member that can never answer, and the coverage
 denominator never closed. The live registry held six such deployments
 (`cosmos-reason2-8b` twice, `dots-3-note-preview-openrouter`,
-`flint-v1.0-openrouter`, `pplx-decider-v1.3`, and one more) on 2026-12-08.
+`flint-v1.0-openrouter`, `pplx-decider-v1.3` twice) on 2026-12-08.
 
 A 404 is not an outage. A 429, a 5xx, a timeout or an unreachable transport
 says the model might answer later; a 404 says this route does not exist.
