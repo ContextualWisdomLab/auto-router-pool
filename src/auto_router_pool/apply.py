@@ -104,6 +104,36 @@ def context_cap(rows: list[dict], tiers: dict) -> int | None:
     return min(capacities[name] for name in names)
 
 
+def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
+    """Smallest declared output window among the models a router can select.
+
+    The router must not advertise more output context than the weakest solver a
+    tier can hand a request to, mirroring :func:`context_cap` for the output
+    side.  An undeclared output window is unknown, so no safe floor can be
+    proven: return ``None`` instead of guessing a larger number.
+    """
+    capacities: dict[str, int] = {}
+    interactive: set[str] = set()
+    for row in rows:
+        info = row.get("model_info") or {}
+        if info.get("blocked"):
+            continue
+        name = row["model_name"]
+        if info.get("mode") not in (None, "chat", "completion"):
+            continue
+        interactive.add(name)
+        value = info.get("max_output_tokens")
+        if type(value) is int and value > 0:
+            capacities[name] = min(capacities.get(name, value), value)
+    names = {
+        model for models in tiers.values() for model in models
+        if model and model in interactive
+    }
+    if not names or any(name not in capacities for name in names):
+        return None
+    return min(capacities[name] for name in names)
+
+
 def context_drift(rows: list[dict], names=()) -> list[str]:
     """Routers advertising more input than their own configured tiers allow.
 
@@ -285,9 +315,12 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                     current.get("timeout_ms") or 0
                 ) < CLASSIFIER_TIMEOUT_MS
         cap = context_cap(rows, tiers)
+        out_cap = context_output_cap(rows, tiers)
         cap_changed = (
-            cap is not None
-            and (row.get("model_info") or {}).get("max_input_tokens") != cap
+            (cap is not None
+             and (row.get("model_info") or {}).get("max_input_tokens") != cap)
+            or (out_cap is not None
+                and (row.get("model_info") or {}).get("max_output_tokens") != out_cap)
         )
         if not params_changed and not cap_changed and not classifier_changed:
             continue
@@ -343,7 +376,12 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                 ),
             }
         if cap_changed:
-            change["model_info"] = {"max_input_tokens": cap}
+            info = {}
+            if cap is not None:
+                info["max_input_tokens"] = cap
+            if out_cap is not None:
+                info["max_output_tokens"] = out_cap
+            change["model_info"] = info
         changes.append(change)
     return changes
 
