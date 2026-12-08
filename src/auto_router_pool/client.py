@@ -160,6 +160,41 @@ def error_message(body) -> str:
     return str(message or "").lower()
 
 
+# Why an unreachable deployment could not answer, in terms the worklist can act
+# on. Ordered: a body can name both a throttle and a dead credential, and the
+# credential is the blocker an operator has to fix first.
+CAUSE_RULES = (
+    ("auth_unavailable",
+     ("auth_unavailable", "no auth available", "unauthorized", "authentication")),
+    ("credits_exhausted",
+     ("insufficient_credits", "no credits", "no available platform credits",
+      "credit balance", "out of credits", "payment required")),
+    ("model_not_found",
+     ("model_not_found", "does not exist", "not found")),
+    ("usage_limit",
+     ("usage_limit", "usage limit", "cooling down")),
+    ("rate_limited",
+     ("rate limit", "rate_limit", "too many requests")),
+)
+
+
+def failure_cause(status, error) -> str:
+    """Classify an unreachable probe's error body for the coverage worklist.
+
+    The HTTP status alone cannot say whether a model is out of credits, behind
+    an expired credential, or merely throttled, and those need different fixes.
+    Classification only reads the message; an unreadable body keeps ``http_<n>``
+    so a row is never left without a reason.
+    """
+    text = error_message(error)
+    if int(status or 0) == 402:
+        return "credits_exhausted"
+    for cause, markers in CAUSE_RULES:
+        if any(marker in text for marker in markers):
+            return cause
+    return f"http_{status}"
+
+
 def not_a_chat_model(result: dict) -> bool:
     """Whether an upstream answer proves the group is not a chat model at all.
 
@@ -619,12 +654,13 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
             if budget_exceeded(error_message(first.get("error_body"))):
                 return {"status": "unknown", "verified": False,
                         "method": "tool_roundtrip", "reason": "budget_exceeded",
-                        **served}
+                        "cause": "credits_exhausted", **served}
             return {"status": "unsupported", "verified": True,
                     "method": "tool_roundtrip", "reason": f"http_{status}",
                     **served}
         return {"status": "unknown", "verified": False,
-                "method": "tool_roundtrip", "reason": f"http_{status}"}
+                "method": "tool_roundtrip", "reason": f"http_{status}",
+                "cause": failure_cause(status, first.get("error_body"))}
     choices = first.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         # A shape error or an empty body proves nothing about the capability.
@@ -696,6 +732,7 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
     if status is not None:
         return {"status": "unknown", "verified": False,
                 "method": "tool_roundtrip", "reason": f"final_http_{status}",
+                "cause": failure_cause(status, second.get("error_body")),
                 **served}
     choices = second.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):

@@ -271,7 +271,10 @@ def probe_tools(client, item: dict) -> dict:
     answer = probe_tool_roundtrip(client, item["binding"])
     if answer.get("verified"):
         return {"status": answer["status"], "reason": answer.get("reason")}
-    return {"status": UNKNOWN, "reason": answer.get("reason") or "unknown"}
+    result = {"status": UNKNOWN, "reason": answer.get("reason") or "unknown"}
+    if answer.get("cause"):
+        result["cause"] = answer["cause"]
+    return result
 
 
 def probe(client, item: dict, paid_media: bool = False) -> list[dict]:
