@@ -56,13 +56,17 @@ class VerifyTest(unittest.TestCase):
             )
         self.assertEqual(report["chat_deployments"], 3)
         self.assertEqual(report["already_verified"], 1)
-        self.assertEqual(report["probed"], 2)
+        # dep-b carries a card claim, so the probe answers a gap instead of
+        # re-measuring an answered question.
+        self.assertEqual(report["probed"], 1)
         self.assertEqual(report["probe_supported"], 1)
-        self.assertEqual(report["probe_unsupported"], 1)
+        self.assertEqual(report["probe_unsupported"], 0)
+        self.assertEqual(report["unverified_with_claim"], 1)
         self.assertEqual(report["written"], 0)
         self.assertEqual(report["coverage"]["verified_deployments"], 1)
-        self.assertEqual(report["coverage"]["projected_verified"], 3)
-        self.assertTrue(report["coverage"]["projected_complete"])
+        self.assertEqual(report["coverage"]["projected_verified"], 2)
+        self.assertFalse(report["coverage"]["projected_complete"])
+        self.assertTrue(report["coverage"]["info_complete"])
         self.assertFalse(report["coverage"]["complete"])
         client.patch.assert_not_called()
 
@@ -109,6 +113,19 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["written"], 0)
         self.assertFalse(report["coverage"]["complete"])
         client.patch.assert_not_called()
+
+    def test_an_unreachable_probe_keeps_its_cause_on_the_worklist(self):
+        rows = [row("a", "dep-a")]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_503",
+                    "cause": "auth_unavailable",
+                }}),
+            )
+        self.assertEqual(report["unresolved"][0]["reason"], "http_503")
+        self.assertEqual(report["unresolved"][0]["cause"], "auth_unavailable")
 
     def test_a_failed_readback_is_unverified_not_counted(self):
         rows = [row("a", "dep-a")]

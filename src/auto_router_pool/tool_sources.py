@@ -386,6 +386,30 @@ def row_keys(row: dict) -> set[str]:
     return _variants(*values)
 
 
+# Models whose *product contract* is a tool call rather than chat prose. They
+# need no round-trip to know they take tools, and an ordinary probe's "final
+# answer" rule can misread them: ScaleDown's ``toolcall`` is a constrained
+# decoder that always returns exactly one schema-valid call and may leave the
+# follow-up empty (https://docs.scaledown.ai/api-reference/toolcall-overview).
+TOOL_SPECIALISTS = {
+    "scaledown/toolcall": "https://docs.scaledown.ai/api-reference/toolcall-overview",
+    "toolcall": "https://docs.scaledown.ai/api-reference/toolcall-overview",
+}
+
+
+def specialist_model(row: dict) -> str | None:
+    """The specialist id this row serves exactly, or ``None``.
+
+    Exact keys only, after a transport prefix is removed. A suffix is never
+    read as evidence: a model whose name merely ends in a tool-ish word is not
+    a specialist.
+    """
+    for key in sorted(row_keys(row)):
+        if key in TOOL_SPECIALISTS:
+            return key
+    return None
+
+
 # A route prefix that names the provider whose own catalogue can speak for it.
 # The provider's claim is preferred when it agrees with the aggregators.
 ROUTE_SOURCES = {
@@ -453,10 +477,20 @@ def plan(rows: list[dict], payloads: dict, checked_at: str) -> dict:
             already += 1
             continue
         item = evidence(row, indexes)
+        method = "public_catalogue"
+        doc = None
         if item is None:
-            if len(unmatched) < 100:
-                unmatched.append(row.get("model_name"))
-            continue
+            # A specialist's contract is the tool call itself; its own product
+            # documentation is the evidence, not a round-trip that expects prose
+            # the model never produces.
+            key = specialist_model(row)
+            if key is None:
+                if len(unmatched) < 100:
+                    unmatched.append(row.get("model_name"))
+                continue
+            item = (True, "tool_specialist", key)
+            method = "tool_specialist"
+            doc = TOOL_SPECIALISTS[key]
         _, source, model_id = item
         identifier = info.get("id")
         if identifier and str(identifier) in seen_ids:
@@ -465,13 +499,17 @@ def plan(rows: list[dict], payloads: dict, checked_at: str) -> dict:
             continue
         if identifier:
             seen_ids.add(str(identifier))
-        actions.append({
+        action = {
             "group": row.get("model_name"),
             "deployment": info.get("id"),
             "source": source,
             "source_model": model_id,
             "checked_at": checked_at,
-        })
+            "method": method,
+        }
+        if doc:
+            action["doc"] = doc
+        actions.append(action)
     return {
         "indexes": indexes,
         "actions": actions,
@@ -482,15 +520,18 @@ def plan(rows: list[dict], payloads: dict, checked_at: str) -> dict:
 
 
 def _patch(row_action: dict) -> dict:
+    record = {
+        "source": row_action["source"],
+        "model": row_action["source_model"],
+        "checked_at": row_action["checked_at"],
+        "method": row_action.get("method") or "public_catalogue",
+    }
+    if row_action.get("doc"):
+        record["doc"] = row_action["doc"]
     return {
         "model_info": {
             "supports_function_calling": True,
-            "supports_function_calling_source": {
-                "source": row_action["source"],
-                "model": row_action["source_model"],
-                "checked_at": row_action["checked_at"],
-                "method": "public_catalogue",
-            },
+            "supports_function_calling_source": record,
         }
     }
 

@@ -60,11 +60,13 @@ def _tool_items(rows: list[dict], aliases=()) -> tuple[list[dict], dict]:
             excluded[reason or "unknown"] = excluded.get(reason or "unknown", 0) + 1
             continue
         info = row.get("model_info") or {}
+        declared = info.get("supports_function_calling")
         items.append({
             "group": record["group"],
             "deployment": record["binding"],
             "verified": contracts.tool_status(info),
-            "advertised": info.get("supports_function_calling") is True,
+            "advertised": declared is True,
+            "declared": declared is not None,
             "item": record,
         })
     return items, excluded
@@ -82,7 +84,11 @@ def _answer(probe, client, item: dict) -> dict:
     status = str(answer.get("status") or "").strip().lower()
     if status not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
         status = contracts.UNKNOWN
-    return {"status": status, "reason": str(answer.get("reason") or "unknown")[:80]}
+    result = {"status": status, "reason": str(answer.get("reason") or "unknown")[:80]}
+    cause = answer.get("cause")
+    if cause and status == contracts.UNKNOWN:
+        result["cause"] = str(cause)[:60]
+    return result
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
@@ -162,7 +168,20 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     checked_at = _now_iso(now)
     items, excluded = _tool_items(rows, aliases)
     already = sum(1 for item in items if item["verified"] != contracts.UNKNOWN)
-    todo = [item for item in items if item["verified"] == contracts.UNKNOWN]
+    # A probe answers a gap, not an answered question. A deployment whose card
+    # already declares a tool capability (true or false) carries information;
+    # only the row with no claim and no measurement needs a round-trip. This is
+    # also what the registry means by "tool information is missing": the free
+    # models that were dropped had neither a record nor a card flag.
+    missing = [
+        item for item in items
+        if item["verified"] == contracts.UNKNOWN and not item["declared"]
+    ]
+    with_claim = sum(
+        1 for item in items
+        if item["verified"] == contracts.UNKNOWN and item["declared"]
+    )
+    todo = missing
     if isinstance(limit, int) and limit >= 0:
         todo = todo[:limit]
 
@@ -203,6 +222,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             "deployment": answer["deployment"],
             "advertised": answer["advertised"],
             "reason": answer["reason"],
+            **({"cause": answer["cause"]} if answer.get("cause") else {}),
         }
         for answer in answers
         if answer["status"] == contracts.UNKNOWN
@@ -221,6 +241,8 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         "probe_unknown": len(unresolved),
         "written": written,
         "not_probed_this_run": not_probed,
+        "unverified_with_claim": with_claim,
+        "missing_tool_info": len(missing),
         "unresolved": unresolved,
         "excluded": excluded,
         "patches": patches,
@@ -229,6 +251,12 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             "verified_deployments": verified_after,
             "unverified": len(items) - verified_after,
             "complete": verified_after == len(items),
+            # Every deployment now has *some* tool information: a verified
+            # record, or a card claim. The stricter ``complete`` still asks
+            # every one of them to be measured.
+            "info_complete": (
+                (verified_after if apply else projected) + with_claim == len(items)
+            ),
             "projected_verified": projected,
             "projected_complete": projected == len(items),
         },
