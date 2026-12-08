@@ -127,6 +127,25 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["unresolved"][0]["reason"], "http_503")
         self.assertEqual(report["unresolved"][0]["cause"], "auth_unavailable")
 
+    def test_a_stale_behavioural_verdict_is_re_probed(self):
+        # The old single-method probe stored a behavioural miss as a verified
+        # unsupported. That record is evidence of the old method, not of the
+        # endpoint, so the gap pass must revisit it.
+        rows = [row("a", "dep-a", tool_calling={
+            "status": "unsupported", "verified": True,
+            "reason": "empty_final_answer",
+        })]
+        client = FakeClient([row("a", "dep-a", **verified("supported"))])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {"status": "supported", "reason": "ok"}}),
+            )
+        self.assertEqual(report["stale_behavioural"], 1)
+        self.assertEqual(report["already_verified"], 0)
+        self.assertEqual(report["written"], 1)
+        self.assertTrue(report["coverage"]["complete"])
+
     def test_a_failed_readback_is_unverified_not_counted(self):
         rows = [row("a", "dep-a")]
         client = FakeClient(after=[])

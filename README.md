@@ -215,7 +215,10 @@ timeout) and, when the body says why, a `cause` an operator can act on
 Aliases, routers, blocked rows and non-chat operations are counted in
 `excluded` with their own reason, so no row disappears. `missing_tool_info` and
 `unverified_with_claim` split the remaining gap, and `info_complete` is true
-when every deployment has either a measurement or a card claim. A 429/5xx is
+when every deployment has either a measurement or a card claim. A verified
+`unsupported` carrying an old behavioural reason (`empty_final_answer`,
+`no_tool_call`, `wrong_function`, `bad_arguments`, `missing_call_id`) is stale
+evidence from the single-method probe and is re-probed. A 429/5xx is
 never counted as unsupported. `--tool-probe-limit` bounds one run's round-trips
 (the rest stay on the worklist) and `--tool-probe-workers` bounds concurrency;
 the result is written to `<home>/tool-calling-verification.json`.

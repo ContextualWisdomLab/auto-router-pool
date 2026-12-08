@@ -13,8 +13,12 @@ Three defects were visible in the live pool on 2026-12-08.
    recorded a behavioural miss (`no_tool_call`, `wrong_function`,
    `bad_arguments`, `empty_final_answer`) as a verified `unsupported`. That is a
    statement about one generation, not about the endpoint: the adapter had
-   accepted the `tools` field. EXAONE and other free models were excluded from
-   `CODE`, `OPS`, `FRONTIER`, `COMPLEX` and `REASONING` on that evidence.
+   accepted the `tools` field. The live registry held 21 rows that declare
+   themselves free; two carried an `unsupported` record, and one of those
+   (`toolcall`) was `empty_final_answer` -- a behavioural false negative on a
+   tool specialist. Seven more free rows had no tool information at all. Any of
+   them is excluded from `CODE`, `OPS`, `FRONTIER`, `COMPLEX` and `REASONING`
+   by that evidence.
 2. **A name suffix decided what got registered.** The OpenRouter planner only
    admitted ids ending in `:free`, so every non-free OpenRouter model —
    including models an operator actually wanted — was never registered. A
@@ -34,7 +38,11 @@ Three defects were visible in the live pool on 2026-12-08.
 no verified `tool_calling` record and no `supports_function_calling` claim
 (true or false). A row with a card claim is information; a row with a measured
 record is evidence. `info_complete` in the report requires every chat
-deployment to have one or the other.
+deployment to have one or the other. A verified `unsupported` whose stored
+reason is one of the old behavioural strings is a stale record of the old
+method, not a verdict: the gap pass re-probes it. The live registry held three
+such records, including the `toolcall` specialist stored as
+`empty_final_answer`.
 
 ### 2. Only an explicit rejection is a negative
 

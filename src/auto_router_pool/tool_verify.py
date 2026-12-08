@@ -42,6 +42,17 @@ def _now_iso(now: float | None = None) -> str:
     ).isoformat()
 
 
+# A verified ``unsupported`` written by the old single-method probe from a
+# behavioural miss is not a capability verdict: the endpoint accepted ``tools``
+# and the model merely did not produce the expected call. Those records are
+# re-probed so a tool specialist such as ``toolcall`` (stored as
+# ``empty_final_answer``) can be corrected in place.
+STALE_BEHAVIOUR_REASONS = frozenset({
+    "no_tool_call", "wrong_function", "bad_arguments", "missing_call_id",
+    "empty_final_answer",
+})
+
+
 def _tool_items(rows: list[dict], aliases=()) -> tuple[list[dict], dict]:
     """Every chat deployment with a tool cell, plus why other rows are out.
 
@@ -61,12 +72,19 @@ def _tool_items(rows: list[dict], aliases=()) -> tuple[list[dict], dict]:
             continue
         info = row.get("model_info") or {}
         declared = info.get("supports_function_calling")
+        status = contracts.tool_status(info)
+        stored = info.get("tool_calling") or {}
+        stale = (
+            status == contracts.UNSUPPORTED
+            and str(stored.get("reason") or "") in STALE_BEHAVIOUR_REASONS
+        )
         items.append({
             "group": record["group"],
             "deployment": record["binding"],
-            "verified": contracts.tool_status(info),
+            "verified": status,
             "advertised": declared is True,
             "declared": declared is not None,
+            "stale": stale,
             "item": record,
         })
     return items, excluded
@@ -167,7 +185,10 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     probe = probe or audit.probe_tools
     checked_at = _now_iso(now)
     items, excluded = _tool_items(rows, aliases)
-    already = sum(1 for item in items if item["verified"] != contracts.UNKNOWN)
+    already = sum(
+        1 for item in items
+        if item["verified"] != contracts.UNKNOWN and not item["stale"]
+    )
     # A probe answers a gap, not an answered question. A deployment whose card
     # already declares a tool capability (true or false) carries information;
     # only the row with no claim and no measurement needs a round-trip. This is
@@ -175,12 +196,14 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     # models that were dropped had neither a record nor a card flag.
     missing = [
         item for item in items
-        if item["verified"] == contracts.UNKNOWN and not item["declared"]
+        if item["stale"]
+        or (item["verified"] == contracts.UNKNOWN and not item["declared"])
     ]
     with_claim = sum(
         1 for item in items
         if item["verified"] == contracts.UNKNOWN and item["declared"]
     )
+    stale = sum(1 for item in items if item["stale"])
     todo = missing
     if isinstance(limit, int) and limit >= 0:
         todo = todo[:limit]
@@ -243,6 +266,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         "not_probed_this_run": not_probed,
         "unverified_with_claim": with_claim,
         "missing_tool_info": len(missing),
+        "stale_behavioural": stale,
         "unresolved": unresolved,
         "excluded": excluded,
         "patches": patches,

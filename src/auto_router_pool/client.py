@@ -673,8 +673,9 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
     rejection is a verified negative; a 200 that answers in prose, a wrong
     function, bad arguments or an empty follow-up are *unproven*, never
     ``unsupported``. That distinction matters: recording a behavioural miss as
-    a capability denial removed free models (EXAONE included) from every
-    tool-bearing tier even though their endpoint accepts tools.
+    a capability denial removed free models from every tool-bearing tier even
+    though their endpoint accepts tools, and the live registry held a tool
+    specialist (``toolcall``) as ``empty_final_answer``.
 
     A valid first-turn call is enough for a tool specialist such as
     ``scaledown/toolcall``; for every other model the follow-up is attempted and

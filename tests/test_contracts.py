@@ -512,8 +512,8 @@ class ToolRoundtripProbeTest(unittest.TestCase):
 
     def test_a_plain_text_answer_is_unproven_not_unsupported(self):
         # The adapter accepted the tools field; the model simply did not emit a
-        # call. Calling that "unsupported" dropped free models (EXAONE) from
-        # every tool tier on a behavioural miss, not an API rejection.
+        # call. Calling that "unsupported" dropped free models from every tool
+        # tier on a behavioural miss, not an API rejection.
         server = self.Server(first={
             "choices": [{"message": {"role": "assistant", "content": "I would call it."}}]
         })

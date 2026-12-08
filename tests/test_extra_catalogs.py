@@ -801,7 +801,7 @@ class UnusedCredentialsTest(unittest.TestCase):
 
     def test_openrouter_models_are_not_selected_by_suffix(self):
         # A name suffix is not an identity or a capability. The old ":free"
-        # filter dropped every non-free OpenRouter model, EXAONE included.
+        # filter dropped every non-free OpenRouter model.
         plan = extra.plan_credential_models
         rows = plan("cred", "openrouter", "", [{"id": "org/model:free"},
                                                  {"id": "org/model:free-preview"},
