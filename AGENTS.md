@@ -190,9 +190,10 @@ Three standing rules from the operator (ADR 0003):
 - **A probe answers a gap.** `--verify-tool-calling` measures only deployments
   with no tool information. The probe tries `forced`, `required`, `auto` and
   `declared` in order; only an explicit `400/422` is `unsupported`. A
-  behavioural miss (`no_tool_call`, `wrong_function`, `bad_arguments`,
-  `empty_final_answer`) is `unknown`, never a denial, and a valid first-turn
-  call proves support. A specialist such as `scaledown/toolcall` is identified
+  first-turn behavioural miss (`no_tool_call`, `wrong_function`,
+  `bad_arguments`) is `unknown`, never a denial. A valid first-turn call proves
+  support and stays `supported` when the follow-up is empty or fails (the
+  follow-up is stored as `roundtrip`/`followup` diagnostics). A specialist such as `scaledown/toolcall` is identified
   by its documented contract.
 - **A suffix is not an identity.** Never include, exclude, merge, price or
   judge a model by a name suffix (`:free`, `-openrouter`, a date). Use the

@@ -187,12 +187,15 @@ def failure_cause(status, error) -> str:
     so a row is never left without a reason.
     """
     text = error_message(error)
-    if int(status or 0) == 402:
+    code = str(status if status is not None else "unknown").strip().lower()
+    # ``error_status`` is an int for HTTP answers but the string sentinel
+    # ``unreachable`` for a transport failure, so it is never coerced.
+    if code.isdigit() and int(code) == 402:
         return "credits_exhausted"
     for cause, markers in CAUSE_RULES:
         if any(marker in text for marker in markers):
             return cause
-    return f"http_{status}"
+    return f"http_{code}"
 
 
 def not_a_chat_model(result: dict) -> bool:
@@ -670,8 +673,8 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
 
     A call is valid when it names the probe function, carries the nonce in a
     parseable argument object and has a call id. Only an explicit 400/422
-    rejection is a verified negative; a 200 that answers in prose, a wrong
-    function, bad arguments or an empty follow-up are *unproven*, never
+    rejection is a verified negative; a first-turn 200 that answers in prose,
+    calls the wrong function or supplies bad arguments is *unproven*, never
     ``unsupported``. That distinction matters: recording a behavioural miss as
     a capability denial removed free models from every tool-bearing tier even
     though their endpoint accepts tools, and the live registry held a tool
@@ -679,8 +682,8 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
 
     A valid first-turn call is enough for a tool specialist such as
     ``scaledown/toolcall``; for every other model the follow-up is attempted and
-    recorded as ``roundtrip``, but a follow-up failure does not revoke the
-    proof. A 429/5xx is ``unknown`` with a cause, never a zero.
+    recorded as ``roundtrip``/``followup``, but a failed or empty follow-up
+    keeps the record ``supported`` and does not revoke the proof. A 429/5xx is ``unknown`` with a cause, never a zero.
 
     The returned record is what ``model_info.tool_calling`` stores, so a later
     solve can read activation evidence instead of an advertised flag.

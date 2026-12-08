@@ -50,15 +50,16 @@ The probe tries the documented methods in order —
 `forced` (named function), `required`, `auto`, `declared` (tools without a
 `tool_choice`) — and keeps the first valid call. A call is valid when it names
 the probe function, carries the nonce in a parseable argument object, and has a
-call id. Only a `400/422` rejection is a verified `unsupported`. A `200` that
-answers in prose, a wrong function, bad arguments or an empty follow-up is
+call id. Only a `400/422` rejection is a verified `unsupported`. A first-turn `200`
+that answers in prose, calls the wrong function or supplies bad arguments is
 `unknown` with `cause: behaviour_unproven`; it stays on the worklist and never
 demotes the deployment. A `429/5xx` is `unknown` with its cause
 (`auth_unavailable`, `credits_exhausted`, `usage_limit`, `model_not_found`,
 `rate_limited`).
 
 A valid first-turn call is proof of tool support. The follow-up is attempted
-and recorded as `roundtrip`, but its failure does not revoke the proof.
+and recorded as `roundtrip` with a `followup` diagnosis, but a failed or empty
+follow-up keeps the record `supported` and does not revoke the proof.
 
 ### 3. A tool specialist is identified by its contract
 

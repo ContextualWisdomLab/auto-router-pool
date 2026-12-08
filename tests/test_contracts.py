@@ -592,6 +592,19 @@ class ToolRoundtripProbeTest(unittest.TestCase):
         self.assertEqual(record["status"], "unknown")
         self.assertFalse(record["verified"])
 
+    def test_a_transport_failure_does_not_crash_the_classifier(self):
+        # The transport reports a connection failure as the string sentinel
+        # "unreachable"; coercing it with int() raised ValueError and lost the
+        # probe's evidence.
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"error_status": "unreachable"}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["cause"], "http_unreachable")
+
     def test_a_rejected_method_falls_through_to_the_next(self):
         # A provider can refuse a named tool_choice and still accept
         # ``tool_choice: "required"``. One rejected shape is not a denial.

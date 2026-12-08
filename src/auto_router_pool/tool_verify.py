@@ -106,6 +106,11 @@ def _answer(probe, client, item: dict) -> dict:
     cause = answer.get("cause")
     if cause and status == contracts.UNKNOWN:
         result["cause"] = str(cause)[:60]
+    # A supported verdict can still carry the follow-up's diagnosis; dropping
+    # it here hid why a round-trip was incomplete.
+    for key in ("roundtrip", "followup"):
+        if key in answer:
+            result[key] = answer[key]
     return result
 
 
@@ -114,20 +119,22 @@ def _patches(answers: list[dict], checked_at: str) -> list[dict]:
     for entry in answers:
         if entry["status"] not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
             continue
+        record = {
+            "status": entry["status"],
+            "verified": True,
+            "method": "tool_roundtrip",
+            "reason": entry["reason"],
+            "checked_at": checked_at,
+        }
+        for key in ("roundtrip", "followup"):
+            if key in entry:
+                record[key] = entry[key]
         patches.append({
             "group": entry["group"],
             "deployment": entry["deployment"],
             "status": entry["status"],
             "reason": entry["reason"],
-            "model_info": {
-                "tool_calling": {
-                    "status": entry["status"],
-                    "verified": True,
-                    "method": "tool_roundtrip",
-                    "reason": entry["reason"],
-                    "checked_at": checked_at,
-                },
-            },
+            "model_info": {"tool_calling": record},
         })
     return patches
 

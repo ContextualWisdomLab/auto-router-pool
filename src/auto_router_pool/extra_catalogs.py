@@ -2624,6 +2624,13 @@ def plan_openrouter_stealth(payload, rows: list[dict],
     if not isinstance(data, list) or not data:
         # An empty or unreadable catalogue is an outage, not a withdrawal.
         raise ValueError("empty OpenRouter catalogue")
+    if any(
+        not isinstance(item, dict) or not str(item.get("id") or "").strip()
+        for item in data
+    ):
+        # A malformed row would silently vanish from ``stealth`` and turn the
+        # entire owned set into removal candidates. Reject the whole catalogue.
+        raise ValueError("malformed OpenRouter catalogue")
     today = today or datetime.date.today().isoformat()
     stealth = {
         str(model.get("id")).strip(): model for model in data
@@ -2809,6 +2816,17 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
     """Run every provider catalogue, keeping one failure from hiding the rest."""
     prices = prices or {}
 
+    def stealth_sync():
+        # A preceding LM Studio sync can register a name that this planner would
+        # otherwise assign again, so apply mode plans against the live registry.
+        current = rows
+        if apply:
+            response = client.get("/model/info")
+            current = response.get("data")
+            if response.get("error_status") is not None or not isinstance(current, list):
+                raise RuntimeError("could not refresh registry before stealth sync")
+        return sync_openrouter_stealth(client, home, current, apply)
+
     def sync_general():
         current_rows = rows
         if apply:
@@ -2826,8 +2844,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
         ("anthropic", lambda: sync_anthropic(client, home, rows, prices, apply)),
         ("argon", lambda: sync_argon(client, home, rows, apply)),
         ("lmstudio", lambda: sync_lmstudio(client, home, rows, prices, apply)),
-        ("openrouter_stealth", lambda: sync_openrouter_stealth(
-            client, home, rows, apply)),
+        ("openrouter_stealth", stealth_sync),
         ("unused_credentials", sync_general),
     ):
         try:

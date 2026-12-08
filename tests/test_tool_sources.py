@@ -168,6 +168,14 @@ class PlanTest(unittest.TestCase):
             "https://docs.scaledown.ai/api-reference/toolcall-overview",
         )
 
+    def test_a_display_group_name_is_not_a_specialist_identity(self):
+        # The group name "toolcall" says nothing about the route it serves.
+        planned = tool_sources.plan(
+            [row("toolcall", "openai/gpt-5")],
+            {}, "2026-12-06T00:00:00+00:00",
+        )
+        self.assertEqual(planned["actions"], [])
+
     def test_a_name_that_only_looks_like_a_specialist_is_not_one(self):
         planned = tool_sources.plan(
             [row("not-specialist", "openrouter/scaledown/toolcall-preview")],

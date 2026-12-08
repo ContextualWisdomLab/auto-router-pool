@@ -404,7 +404,14 @@ def specialist_model(row: dict) -> str | None:
     read as evidence: a model whose name merely ends in a tool-ish word is not
     a specialist.
     """
-    for key in sorted(row_keys(row)):
+    # The display group name is not an identity: a route registered under the
+    # group "toolcall" may serve gpt-5. Only the deployment's own model id and
+    # the catalogue hints count.
+    info = row.get("model_info") or {}
+    params = row.get("litellm_params") or {}
+    values = [info.get(name) for name in ROW_ID_FIELDS]
+    values.append(params.get("model"))
+    for key in sorted(_variants(*values)):
         if key in TOOL_SPECIALISTS:
             return key
     return None

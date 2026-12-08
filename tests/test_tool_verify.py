@@ -146,6 +146,25 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["written"], 1)
         self.assertTrue(report["coverage"]["complete"])
 
+    def test_a_follow_up_failure_is_stored_as_diagnostic(self):
+        # A valid first turn is the proof; the failed follow-up must still be
+        # visible in the stored record instead of being dropped.
+        rows = [row("a", "dep-a")]
+        client = FakeClient([row("a", "dep-a", **verified("supported"))])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "supported", "reason": "ok",
+                    "roundtrip": False, "followup": "empty_final_answer",
+                }}),
+            )
+        self.assertEqual(report["written"], 1)
+        record = client.patch.call_args.args[1]["model_info"]["tool_calling"]
+        self.assertEqual(record["status"], "supported")
+        self.assertFalse(record["roundtrip"])
+        self.assertEqual(record["followup"], "empty_final_answer")
+
     def test_a_failed_readback_is_unverified_not_counted(self):
         rows = [row("a", "dep-a")]
         client = FakeClient(after=[])

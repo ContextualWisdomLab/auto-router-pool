@@ -688,6 +688,14 @@ class OpenRouterStealthTest(unittest.TestCase):
         }
         self.assertEqual(removed, {"dep-gone", "dep-old"})
 
+    def test_a_malformed_catalogue_is_rejected_not_read_as_withdrawal(self):
+        # {data: [{}]} is non-empty but proves nothing; treating it as "no
+        # stealth models remain" would delete every owned stealth row.
+        with self.assertRaises(ValueError):
+            extra.plan_openrouter_stealth(
+                {"data": [{}]}, [self.owned("stealth/gone-alpha", "dep-gone")],
+                today="2026-12-08")
+
     def test_a_non_stealth_row_is_never_touched(self):
         rows = [{
             "model_name": "gpt-5",
@@ -1161,6 +1169,33 @@ class UnusedCredentialsTest(unittest.TestCase):
             models, existing,
         )
         self.assertEqual([b["model_name"] for _, b in planned], ["nemotron-3.5-bolt-e4b"])
+
+class StealthRefreshTest(unittest.TestCase):
+    def test_apply_plans_against_the_live_registry(self):
+        live = [{
+            "model_name": "tinsel-alpha",
+            "litellm_params": {"model": "openrouter/local/tinsel-alpha"},
+            "model_info": {"id": "dep-local"},
+        }]
+        client = FakeClient(info=live)
+        seen = {}
+
+        def capture(client, home, rows, apply=False):
+            seen["rows"] = rows
+            return {}
+
+        noop = lambda *args, **kwargs: {}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(extra, "sync_openrouter_stealth", capture), \
+                mock.patch.object(extra, "sync_cursor_cloud", noop), \
+                mock.patch.object(extra, "sync_cursor_chat", noop), \
+                mock.patch.object(extra, "sync_anthropic", noop), \
+                mock.patch.object(extra, "sync_argon", noop), \
+                mock.patch.object(extra, "sync_lmstudio", noop), \
+                mock.patch.object(extra, "sync_unused_credentials", noop):
+            extra.sync_all(client, Path(home), [{"model_name": "stale"}], {}, apply=True)
+        self.assertEqual(seen["rows"], live)
+
 
 if __name__ == "__main__":
     unittest.main()
