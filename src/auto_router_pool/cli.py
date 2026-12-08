@@ -800,6 +800,16 @@ def run(args) -> int:
         print(json.dumps({"error": "retirements_unreadable", "detail": str(error)[:200]}))
         return 1
 
+    # A model the upstream answered 404 for is recorded in the removal ledger.
+    # It may still be registered in the pool (a prior run added it before the
+    # 404), so detect it here and keep it out of discovery and routing, the
+    # same way a retired model is handled.
+    try:
+        from . import catalog as _catalog
+        removed_models = _catalog.active_removed(_catalog.load_removed(settings.home))
+    except (OSError, ValueError):
+        removed_models = set()
+
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes
     # them measures the config rather than the pool.
@@ -980,8 +990,9 @@ def run(args) -> int:
         names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         source = "litellm"
     clock.mark("names")
-    if retired_models:
-        kept = [name for name in names if name not in retired_models]
+    excluded_models = set(retired_models) | set(removed_models)
+    if excluded_models:
+        kept = [name for name in names if name not in excluded_models]
         if len(kept) != len(names):
             retirement_report["excluded_from_pool"] = sorted(
                 set(names) - set(kept)
@@ -1002,7 +1013,7 @@ def run(args) -> int:
     # must remove it even when no model changed.
     auto_fallbacks = auto_fallback_edges(litellm) if args.apply else []
     state = load_json(state_path)
-    retirement_drift = bool(retired_models & set(selected_models(rows)))
+    retirement_drift = bool(excluded_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
@@ -1340,7 +1351,7 @@ def run(args) -> int:
     if settings.micro:
         micro, micro_status = usable_micro(
             litellm, rows, candidates, settings.micro, probe_failures=probe_failures,
-            retired=retired_models,
+            retired=excluded_models,
         )
         status.update(micro_status)
     else:
@@ -1370,7 +1381,7 @@ def run(args) -> int:
     media_specialized = {
         kind: [
             name for name in specialized.get(kind, [])
-            if name not in group_aliases and name not in retired_models
+            if name not in group_aliases and name not in excluded_models
         ]
         for kind in ("image", "video")
     }
