@@ -24,6 +24,7 @@ from . import contracts
 from . import coverage
 from . import jsonstore
 from . import retirements
+from . import tool_sources
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -570,6 +571,14 @@ def parse_args(argv=None):
         help="sync the Cursor, Anthropic and CLIProxy catalogues and exit",
     )
     parser.add_argument(
+        "--tool-calling", action="store_true",
+        help="fill missing tool-calling flags from public and provider catalogues, then exit",
+    )
+    parser.add_argument(
+        "--refresh-tool-sources", action="store_true",
+        help="ignore the cached public tool-calling catalogues",
+    )
+    parser.add_argument(
         "--sync-batch", action="store_true",
         help="register public batch models as mode=batch and exit",
     )
@@ -675,7 +684,7 @@ def run(args) -> int:
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune):
+            or args.tune or args.tool_calling):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -750,6 +759,22 @@ def run(args) -> int:
                 return 1
         if args.tune:
             output["tuning"] = tuning.tune(litellm, apply=args.apply)
+        if args.sync_catalogs or args.tool_calling:
+            # A catalogue sync is already a network maintenance pass; filling
+            # the blank tool flags here keeps the hourly job the only schedule
+            # an operator needs. A failed source is reported, never raised.
+            if args.apply:
+                # The provider syncs above may have registered deployments
+                # after ``rows`` was read; enrich the registry they produced.
+                fresh = litellm.get("/model/info")
+                if fresh.get("error_status") is None and isinstance(
+                    fresh.get("data"), list
+                ):
+                    rows = fresh["data"]
+            output["tool_calling"] = tool_sources.enrich(
+                litellm, rows, settings.home, apply=args.apply,
+                refresh=args.refresh_tool_sources,
+            )
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
