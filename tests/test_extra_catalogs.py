@@ -1078,5 +1078,34 @@ class UnusedCredentialsTest(unittest.TestCase):
         )
         self.assertEqual([b["model_name"] for _, b in planned], ["nemotron-3.5-bolt-e4b"])
 
+class StealthRefreshTest(unittest.TestCase):
+    def test_apply_plans_against_the_live_registry(self):
+        live = [{
+            "model_name": "tinsel-alpha",
+            "litellm_params": {"model": "openrouter/local/tinsel-alpha"},
+            "model_info": {"id": "dep-local"},
+        }]
+        client = FakeClient(info=live)
+        seen = {}
+
+        def capture(client, home, rows, apply=False):
+            seen["rows"] = rows
+            return {}
+
+        noop = lambda *args, **kwargs: {}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(extra, "sync_openrouter_stealth", capture), \
+                mock.patch.object(extra, "sync_cursor_cloud", noop), \
+                mock.patch.object(extra, "sync_cursor_chat", noop), \
+                mock.patch.object(extra, "sync_anthropic", noop), \
+                mock.patch.object(extra, "sync_argon", noop), \
+                mock.patch.object(extra, "sync_lmstudio", noop), \
+                mock.patch.object(extra, "sync_unused_credentials", noop):
+            extra.sync_all(client, Path(home), [{"model_name": "stale"}], {}, apply=True)
+        self.assertEqual(seen["rows"], live)
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
