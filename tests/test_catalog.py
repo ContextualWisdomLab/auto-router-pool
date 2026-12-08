@@ -449,7 +449,32 @@ class FakeClient:
         return {"data": []}
 
 
-class ApplyTest(unittest.TestCase):
+class BlockedModelProbeTest(unittest.TestCase):
+    def _probe(self, message):
+        class C(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 400, "error_body": {"error": {"message": message}}}
+                return {"model_id": "new-id"}
+        return C()
+
+    def test_blocked_message_is_not_removed(self):
+        from auto_router_pool import catalog
+        client = self._probe("Model is blocked")
+        result = catalog._measure_capabilities(client, "m", "id-m")
+        self.assertFalse(result.get("remove"))
+        self.assertEqual(result.get("reason"), "unavailable_400_blocked")
+
+    def test_plain_bad_request_is_removed(self):
+        from auto_router_pool import catalog
+        client = self._probe("bad request")
+        result = catalog._measure_capabilities(client, "m", "id-m")
+        self.assertTrue(result.get("remove"))
+        self.assertEqual(result.get("reason"), "unavailable_400")
+
+
+
     def test_create_and_update_hit_the_right_routes(self):
         client = FakeClient()
         planned = [
