@@ -7,8 +7,8 @@ Contract table version: `1` (`contracts.CONTRACT_VERSION`).
 | query | first-party source | observed | design consequence |
 |---|---|---|---|
 | `LiteLLM supports_function_calling model_info supported_endpoints tool calling` | https://docs.litellm.ai/docs/proxy/model_management | `model_info.mode` and `model_info.supported_endpoints` are informational; `enforce_supported_endpoints: true` (v1.109.0) only filters **chat** requests, and only when the list is present | A declared mode/endpoint list is evidence about the operation, not proof that the deployment is callable: a generator and a chat deployment under one group name stay distinct rows |
-| same | https://docs.litellm.ai/docs/completion/function_call | `litellm.supports_function_calling(model=...)` is a model-level lookup | The advertised flag is recorded as advisory only; it never satisfies a tool-required row |
-| same | https://docs.litellm.ai/docs/providers/openai/responses_api | a `function_call` is answered by `function_call_output` under the same `call_id` | The only accepted tool evidence is a verified deployment-scoped round-trip record (`model_info.tool_calling.verified`) |
+| same | https://docs.litellm.ai/docs/completion/function_call | `litellm.supports_function_calling(model=...)` is a model-level lookup | The advertised flag is lower-authority evidence: it satisfies a tool-required row only when no verified record exists, and a verified `unsupported` result wins |
+| same | https://docs.litellm.ai/docs/providers/openai/responses_api | a `function_call` is answered by `function_call_output` under the same `call_id` | Verified deployment-scoped round-trip evidence is preferred; an unverified deployment may fall back to an affirmative model-card claim and is reported as `advertised` |
 | same | https://github.com/BerriAI/litellm/blob/main/litellm/rust/crates/model-catalog/src/model_info.rs | `supports_function_calling`, `supports_tool_choice`, `supports_parallel_function_calling`, `supported_endpoints` exist as optional model metadata | Tool sub-dimensions are not assumed from basic support; the current contract stores one verified status per deployment |
 
 The pinned engine version was not visible from the documentation pages; the
@@ -38,6 +38,39 @@ until that inventory exists.
 An image or screen **input** is not an image-output contract: the vision tier
 still promises a text answer.
 
+## Router caller operation (endpoint eligibility)
+
+Every managed router is called through chat completions or the Responses API
+(`tiers.ROUTER_OPERATION`). LiteLLM's complexity router classifies only
+`messages` (or Responses `input`): its pre-routing hook never sees the endpoint,
+and `/v1/images/generations` reaches it with the literal placeholder
+`messages=[{"role": "user", "content": "prompt"}]`, so the real generation
+request cannot be classified at all. Whatever tier the classifier picks, the
+request that follows is a chat or responses request.
+
+A tier is therefore eligible for a router only when its contract `operation`
+equals the router's caller operation (`tiers.reachable`). The rows marked
+`/v1/images/generations` and `/v1/videos/generations` above stay in the table as
+the contract a *generator* must satisfy, but they fail that test on every
+managed router, so for each of their members `x <= 0` is fixed before the price
+program (`tiers._reachable_tiers` in `routers()`): the tier is not placed, not
+defined, not exemplified, and the classifier prompt does not name it. Live on
+2026-12-07 03:12 and 03:20 KST the classifier sent plain chat and `/v1/responses`
+requests, with tools and reasoning, to those tiers and the gateway answered 400
+("This model does not serve chat", "not available on this endpoint",
+`reasoning_effort` unsupported).
+
+* The media family is still solved and reported as `specialized`; it is only not
+  compiled into a chat router. A router whose callers use an image or video
+  endpoint would be the place to publish it.
+* `apply.tier_integrity` reports a live tier that fails the test as
+  `unreachable_tiers` and an issue, so a map written before this rule shows up
+  until the next apply replaces it.
+* The engine needs at least two custom `tier_definitions`
+  (`tiers.MIN_TIER_DEFINITIONS`). With the media tiers gone, `auto` with fewer
+  than two live text tiers is refused (`too_few_tier_definitions`) and the live
+  map is retained; it is not padded and no fallback chain is added.
+
 ## How the coefficient is applied
 
 `contracts.inventory(rows)` records one entry per registered deployment row.
@@ -57,16 +90,29 @@ take that verdict as an `admit` callable and compile a nonempty verdict to
   configuration is re-read and checked against the same table
   (`apply.tier_integrity` reports `contract_violations`).
 
-Tool evidence is read only from `model_info.tool_calling`:
+Tool evidence has three levels, strongest first:
 
-```json
-{"tool_calling": {"status": "supported", "verified": true,
-                  "method": "tool_roundtrip", "checked_at": "..."}}
-```
+1. **verified** -- `model_info.tool_calling` carries a deployment-scoped
+   round-trip:
 
-`status` may be `supported` or `unsupported`; anything else, or a record without
-`verified: true`, is `unknown`, and a tool-required tier excludes it. No model
-name, alias or `supports_function_calling` flag is used to infer capability.
+   ```json
+   {"tool_calling": {"status": "supported", "verified": true,
+                     "method": "tool_roundtrip", "checked_at": "..."}}
+   ```
+
+   `status` may be `supported` or `unsupported`; anything else, or a record
+   without `verified: true`, is unverified.
+2. **advertised** -- the deployment is unverified, but its model card (`model_info.supports_function_calling`,
+   sourced from the pinned price/catalogue import) affirmatively advertises
+   function calling. The deployment is admitted and the tier receipt names it
+   under `tool_evidence.advertised`, so a plan never confuses the weaker
+   source with a round-trip.
+3. **unknown** -- no verified record and no affirmative card claim. A
+   tool-required tier excludes it.
+
+A verified `unsupported` result always beats a card claim. The card says the
+model can call tools; only the round-trip says this adapter and version did, so
+the verified level is preferred whenever it exists.
 
 ## Remaining gaps (owned by work items 00 and 02)
 
@@ -74,9 +120,9 @@ name, alias or `supports_function_calling` flag is used to infer capability.
   registered deployment is probed during capability measurement, so new routes
   acquire verified evidence. The full inventory of **already registered**
   deployments is still work item 00; until it has run, those existing routes
-  stay `tools_unknown:<deployment>` and tool-required tiers exclude them
-  rather than routing on an unverified claim. A verification is never inferred
-  from another deployment of the same group.
+  fall back to an affirmative model card (`advertised`) and are otherwise
+  `tools_unknown:<deployment>`, which a tool-required tier excludes. A
+  verification is never inferred from another deployment of the same group.
 * Named/required tool selection, parallel calls, strict schema and streaming are
   separate sub-dimensions; this table records only the basic verified round-trip
   and must be extended when a tier requires those variants.

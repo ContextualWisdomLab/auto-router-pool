@@ -270,7 +270,13 @@ def probe_tools(client, item: dict) -> dict:
 
     answer = probe_tool_roundtrip(client, item["binding"])
     if answer.get("verified"):
-        return {"status": answer["status"], "reason": answer.get("reason")}
+        result = {"status": answer["status"], "reason": answer.get("reason")}
+        # The follow-up is diagnostic, not part of the verdict: a supported
+        # first turn stays supported when the second call fails.
+        for key in ("roundtrip", "followup"):
+            if key in answer:
+                result[key] = answer[key]
+        return result
     result = {"status": UNKNOWN, "reason": answer.get("reason") or "unknown"}
     if answer.get("cause"):
         result["cause"] = answer["cause"]
@@ -410,14 +416,32 @@ def evidence(receipt: dict) -> dict:
             for operation, details in (item.get("operations") or {}).items()
         }
         state = tools.get((item.get("deployment"), contracts.CHAT))
+        declared = item.get("declared") or {}
+        advertised = declared.get("advertised_tools")
+        # A declared-only receipt has no new cell evidence, but the row may
+        # still carry a verified ``tool_calling`` record from an earlier probe.
+        # That record is stronger than the card, so it survives the projection:
+        # an advertised flag may not turn a verified ``unsupported`` back on.
+        declared_tools = declared.get("tools")
+        resolved = (
+            state if state in (SUPPORTED, UNSUPPORTED)
+            else declared_tools if declared_tools in (SUPPORTED, UNSUPPORTED)
+            else UNKNOWN
+        )
         groups.setdefault(group, {"group": group, "deployments": []})[
             "deployments"
         ].append({
             "deployment": item.get("deployment"),
             "blocked": bool(item.get("blocked")),
             "operations": operations,
-            "tools": state if state in (SUPPORTED, UNSUPPORTED) else UNKNOWN,
-            "advertised_tools": (item.get("declared") or {}).get("advertised_tools"),
+            "tools": resolved,
+            "advertised_tools": advertised,
+            "tool_evidence": (
+                SUPPORTED if resolved == SUPPORTED
+                else UNSUPPORTED if resolved == UNSUPPORTED
+                else contracts.ADVERTISED if advertised is True
+                else UNKNOWN
+            ),
         })
     return groups
 

@@ -109,6 +109,33 @@ def tier_contract(router: str, tier: str) -> dict | None:
     return (TIER_CONTRACTS.get(router) or {}).get(tier)
 
 
+# The operation every caller of a router uses. Each managed router is a
+# complexity router that the gateway reaches through chat completions or the
+# Responses API: the engine's pre-routing hook classifies ``messages`` or
+# ``input`` and nothing else, and the image-generation path hands it the literal
+# placeholder ``"prompt"`` instead of the request. So whatever tier the
+# classifier picks, the request that follows is a chat or responses request.
+ROUTER_OPERATION = {name: contracts.CHAT for name in TIER_CONTRACTS}
+
+# The engine refuses a custom ``tier_definitions`` list shorter than this.
+MIN_TIER_DEFINITIONS = 2
+
+
+def reachable(router: str, tier: str) -> bool:
+    """Whether a request to ``router`` can be served by the tier's operation.
+
+    The tier contract names the operation its members serve (chat completions,
+    images, videos). A tier is eligible only when that operation is the one the
+    router's callers use; otherwise every member is fixed at ``x <= 0`` before
+    the price program, like any other contract verdict. A tier with no contract
+    states no operation and is left to the contract rows that do apply to it.
+    """
+    contract = tier_contract(router, tier)
+    return contract is None or contract.get("operation") == ROUTER_OPERATION.get(
+        router, contracts.CHAT
+    )
+
+
 # The tier a router hands a request to when the chosen tier cannot serve it.
 # That request can be any tier's request, including a tool-bearing one, so the
 # fallback tier's members must satisfy the union of what the router's other
@@ -153,6 +180,62 @@ def _admits(router: str, tier: str, evidence, excluded=None):
         return reasons
 
     return admit
+
+
+def _anchor_blocking(reasons) -> list[str]:
+    """Reasons that make an anchor's measurement unusable as a tier floor.
+
+    A tool-capability gap is not one of them. The floor is a quality vector;
+    whether the anchor deployment can perform the tier's tool round-trip is a
+    membership question that ``members(admit=...)`` already decides for every
+    candidate. Withholding the whole tier because the *anchor* lacks a verified
+    tool call removed every compatible, measured candidate from routing.
+
+    An output-family mismatch or missing deployment evidence is different: the
+    anchor's score then belongs to a different scale (a video model's index
+    cannot set a code tier's bar), so the tier has no sound anchor.
+    """
+    return [
+        reason for reason in (reasons or [])
+        if not str(reason).startswith("tools_")
+    ]
+
+
+def _record_advertised(constraints, router: str, tier: str, entries,
+                       evidence) -> None:
+    """Name the members a published tier admitted on a model card alone.
+
+    The pass runs over the final tier map, not only the floor-derived tiers:
+    ``FRONTIER`` is placed by ``_top`` and media tiers are template lists, so a
+    receipt written only inside ``derived_tiers`` would miss them. An existing
+    receipt for the tier is updated in place instead of duplicated.
+    """
+    if constraints is None or evidence is None:
+        return
+    advertised = [
+        model for model, _ in entries
+        if contracts.group_tool_evidence(evidence.get(model)) == contracts.ADVERTISED
+    ]
+    if not advertised:
+        return
+    note = {
+        "advertised": advertised,
+        "note": (
+            "model card advertises function calling; "
+            "deployment round-trip unverified"
+        ),
+    }
+    for item in constraints:
+        if item.get("router") == router and item.get("tier") == tier:
+            item["tool_evidence"] = note
+            return
+    constraints.append({
+        "router": router,
+        "tier": tier,
+        "feasible": True,
+        "members": [],
+        "tool_evidence": note,
+    })
 
 
 def _grow_admit(router: str, evidence, excluded=None):
@@ -249,10 +332,10 @@ AUTO_EXAMPLES = {
 
 AUTO_PROMPT = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
-    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 산출물이 이미지면 "
-    "이미지 생성·편집, ② 산출물이 비디오면 비디오 생성·편집, ③ 입력의 이미지·화면 해석이나 "
-    "화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ④ 코드·데이터·도구 작업이면 범위에 "
-    "따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 업무, ⑤ 나머지 "
+    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 입력의 이미지·화면 "
+    "해석이나 화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ② 코드·데이터·도구 "
+    "작업이면 범위에 따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 "
+    "업무, ③ 나머지 "
     "텍스트는 명시 정보 추출·단순 분류·고정 규칙 처리와 대화·요약·번역·창작 텍스트를 먼저 "
     "비교하고, 검증 부담이 크면 최고난도 추론·심층 연구·복잡한 장기 작업으로 보냅니다. 어느 "
     "tier에도 확신이 없으면 대화·요약·번역·창작 텍스트로 분류합니다. 요구 품질과 완료 조건을 "
@@ -427,6 +510,16 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     return kept
 
 
+def unit_count(units: dict, model: str) -> int:
+    """Known live-deployment count, or 1 when the roster does not describe the group.
+
+    A group present in ``units`` with count 0 is known-empty (blocked or in
+    cooldown) and contributes nothing. An unlisted group still counts as one,
+    because an unknown count is not evidence of emptiness.
+    """
+    return int(units[model]) if model in units else 1
+
+
 def redundant(
     tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1
 ) -> dict:
@@ -450,55 +543,87 @@ def redundant(
     the rows do not describe counts as one deployment (the member itself),
     because an unknown count is not evidence of redundancy.
     """
-    text_tiers = {
+    measured_text = {
         tier: entries for tier, entries in tier_plan.items()
-        if tier not in MEDIA_TIERS
+        if not is_media("auto", tier)
     }
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
-        if tier in MEDIA_TIERS:
+        if is_media("auto", tier):
             # A modality tier cannot hand an image or a video request to the
             # text fallback tier, so withholding it would turn a degraded route
             # into a rejected request. Media tiers are kept as measured.
             kept[tier] = entries
             continue
-        total = sum(max(1, int(units.get(model) or 0)) for model, _ in entries)
+        live_entries = [
+            (model, effort) for model, effort in entries if unit_count(units, model) > 0
+        ]
+        total = sum(unit_count(units, model) for model, _ in live_entries)
         if total >= 2:
-            kept[tier] = entries
+            kept[tier] = live_entries
             continue
         withheld.append({
             "tier": tier,
             "kept": [],
             "withheld": [model for model, _ in entries],
             "units": total,
-            "reason": "one deployment and no fallback",
+            "reason": (
+                "no live deployment"
+                if total <= 0
+                else "one deployment and no fallback"
+            ),
         })
     kept_text = {
         tier: entries for tier, entries in kept.items()
-        if tier not in MEDIA_TIERS
+        if not is_media("auto", tier)
     }
-    required_text = min(max(1, int(min_tiers)), len(text_tiers))
+    required_text = min(max(1, int(min_tiers)), len(measured_text))
     if len(kept_text) >= required_text:
         if gaps is not None:
             gaps.extend(withheld)
         return kept
-    # Withholding down to zero text tiers (leaving only media tiers or nothing)
-    # or below ``min_tiers`` text tiers on a custom-tier router leaves the router
-    # unable to serve or rejected at load time. Publish the measured tiers and
-    # report the missing redundancy guarantee instead.
+    # A text tier with availability 0 is never published just to meet the
+    # floor: that would put a group LiteLLM will refuse ("No deployments
+    # available") in the catch-all slot. Fragile (1-unit) measured text tiers
+    # may still be published when withholding would drop below ``min_tiers``.
+    measured_alive = {}
+    for tier, entries in measured_text.items():
+        live = [
+            (model, effort) for model, effort in entries
+            if unit_count(units, model) > 0
+        ]
+        if live:
+            measured_alive[tier] = live
+    published = dict(kept)
+    for tier, entries in measured_alive.items():
+        if tier not in published:
+            published[tier] = entries
+    published_text = {
+        tier: entries for tier, entries in published.items()
+        if not is_media("auto", tier)
+    }
     if gaps is not None and withheld:
         gaps.append({
             "tier": "*",
-            "kept": list(tier_plan),
+            "kept": list(published),
             "withheld": [item["tier"] for item in withheld],
             "reason": (
-                "no text tier has a fallback unit; publishing the measured tiers"
-                if not kept_text
-                else f"fewer than {required_text} redundant text tiers; publishing the measured tiers"
+                "no text tier has a live unit"
+                if not published_text
+                else f"fewer than {required_text} redundant text tiers; publishing live text tiers"
             ),
         })
-    return dict(tier_plan)
+    if published_text:
+        # Keep media tiers as measured: a modality request cannot use a text
+        # catch-all. Dead text tiers stay out.
+        for tier, entries in kept.items():
+            if is_media("auto", tier):
+                published[tier] = entries
+        return published
+    # No live text tier at all: refuse by returning no text tiers (media only
+    # or empty). publishable() then blocks the write.
+    return {tier: entries for tier, entries in kept.items() if is_media("auto", tier)}
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
@@ -592,6 +717,60 @@ TIER_DIMENSIONS = {
 }
 
 
+# An unmeasured model may still be worth routing: a stealth listing, a free
+# tier, or a freshly registered route has no Artificial Analysis page yet. It
+# cannot satisfy a measured floor, so it enters through an explicit exploration
+# slot instead of a fabricated score. The slot is bounded per tier and appended
+# last; the membership receipt names it so a plan never pretends the model is
+# score-equal to the measured members.
+EXPLORATION_PER_TIER = 2
+
+
+def add_exploration(router: str, tier_map: dict, models, evidence=None,
+                    constraints=None) -> dict:
+    """Append unmeasured models to text tiers through the exploration slot.
+
+    A model is admitted only when it passes the tier's output/tool contract
+    (``contracts.verdict`` empty). A tier with a contract and no evidence for
+    the model is left alone: an unproven tool route may not enter a tool tier.
+    Media tiers are never touched, and ``EXPLORATION_PER_TIER`` bounds the slot.
+    """
+    if not models:
+        return tier_map
+    for tier, entries in (tier_map or {}).items():
+        if tier in MEDIA_TIERS or not entries:
+            continue
+        contract = enforced_contract(router, tier)
+        have = {member_name(entry) for entry in entries}
+        added = []
+        for model in models:
+            if len(added) >= EXPLORATION_PER_TIER:
+                break
+            if not model or model in have:
+                continue
+            if contract is not None:
+                if evidence is None:
+                    continue
+                if contracts.verdict(contract, evidence.get(model)):
+                    continue
+            entries.append((model, None))
+            have.add(model)
+            added.append(model)
+        if added and constraints is not None:
+            constraints.append({
+                "router": router,
+                "tier": tier,
+                "feasible": True,
+                "members": [],
+                "exploration": list(added),
+                "reason": (
+                    "unmeasured model admitted through the exploration slot; "
+                    "not a score-equal member"
+                ),
+            })
+    return tier_map
+
+
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
@@ -630,16 +809,20 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             continue
         floor = floors[role]
         # The floor is the anchor role's measured rung. If that model cannot
-        # satisfy this tier's output/tool contract, it may not set the bar the
-        # compatible members are then measured against -- an incompatible
-        # anchor would either withhold a fillable tier or, worse, certify it.
-        # The tier is withheld with the reason instead of re-anchoring on a
-        # model no role program chose.
+        # satisfy this tier's *output family*, its score belongs to a different
+        # scale and may not set the bar the compatible members are measured
+        # against; the tier is withheld with the reason instead of re-anchoring
+        # on a model no role program chose. A tool-capability gap alone is not
+        # such a mismatch: the vector is still comparable, so it anchors the
+        # floor and every candidate -- the anchor included -- is judged against
+        # the tool contract in ``members(admit=...)``.
         contract = enforced_contract(name, tier)
         anchor = (anchors or {}).get(role)
+        anchor_contract: list[str] = []
         if anchor and contract is not None and evidence is not None:
             reasons = contracts.verdict(contract, evidence.get(anchor))
-            if reasons:
+            blocking = _anchor_blocking(reasons)
+            if blocking:
                 if gaps is not None:
                     gaps.append({
                         "router": name,
@@ -654,6 +837,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                         "reason": "the anchor model violates the tier contract",
                     })
                 continue
+            anchor_contract = list(reasons or [])
         dimensions = _canonical(TIER_DIMENSIONS.get(name, {}).get(tier), merged)
         if isinstance(floor, dict) and dimensions:
             # A construct the anchor did not measure has no floor to set. The
@@ -753,7 +937,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             report=receipt,
         )
         if constraints is not None:
-            constraints.append({
+            evidence_receipt = {
                 "router": name,
                 "tier": tier,
                 "role": role,
@@ -766,7 +950,20 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 ),
                 "kept": [model for model, _ in picked],
                 "members": receipt,
-            })
+            }
+            if anchor_contract:
+                # The anchor's vector set the floor, but the anchor itself is
+                # not a member of this tier: keep the per-candidate evidence
+                # in the same receipt instead of dropping it silently.
+                evidence_receipt["anchor_contract"] = {
+                    "model": anchor,
+                    "reasons": anchor_contract,
+                }
+            constraints.append(evidence_receipt)
+            # These members may have cleared the tool row on the model card,
+            # not on a deployment round-trip. The distinction stays in the
+            # plan; the final pass in ``routers`` covers placed tiers too.
+            _record_advertised(constraints, name, tier, picked, evidence)
         if picked:
             out[tier] = picked
             continue
@@ -787,6 +984,11 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             if rejected:
                 gap["reason"] = "no candidate satisfies output/tool contract and floor"
                 gap["contract_rejected"] = list(rejected)
+            if anchor_contract:
+                gap["anchor_contract"] = {
+                    "model": anchor,
+                    "reasons": anchor_contract,
+                }
             gaps.append(gap)
     # ``--micro`` is an operator override, not a template: keep the named light
     # models in front even when the roster has not measured them yet.
@@ -873,16 +1075,95 @@ def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro
     })
 
 
-def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fallback: str) -> dict:
+def serves_text(router: str, tier: str) -> bool:
+    """Whether the tier's contract *explicitly* promises a text answer.
+
+    The contract table (docs/capability-contracts.md), not a list of tier names,
+    says what a tier outputs. A tier with no contract entry promises nothing, so
+    it is not a text tier: eligibility is a stated coefficient, never a default.
+    """
+    contract = tier_contract(router, tier)
+    return contract is not None and contract.get("output") == contracts.TEXT
+
+
+def is_media(router: str, tier: str) -> bool:
+    """Whether the tier's contract promises a non-text output (image, video)."""
+    contract = tier_contract(router, tier)
+    return contract is not None and contract.get("output") != contracts.TEXT
+
+
+def member_name(entry) -> str | None:
+    """The group name of a tier member, however the map spells the entry."""
+    if isinstance(entry, str):
+        return entry or None
+    if isinstance(entry, (list, tuple)) and entry:
+        return entry[0] or None
+    if isinstance(entry, dict):
+        return entry.get("model_name") or entry.get("model")
+    return None
+
+
+def text_tiers(tier_map: dict, router: str = "auto", unavailable=()) -> dict:
+    """Text-contract tiers that have members, in their published order.
+
+    An empty tier is withheld, not published, so it cannot hold a slot.
+    Members that are unavailable this tick (blocked or in cooldown) are dropped
+    first: a tier whose only member cannot answer is empty, not a catch-all.
+    """
+    skip = set(unavailable or ())
+    out = {}
+    for tier, entries in (tier_map or {}).items():
+        if not serves_text(router, tier):
+            continue
+        kept = [entry for entry in (entries or []) if member_name(entry) not in skip]
+        if kept:
+            out[tier] = kept
+    return out
+
+
+def publishable(router: str, tier_map: dict, unavailable=()) -> bool:
+    """Feasibility of the router's text slot (ADR 0002: infeasible -> no new assignment).
+
+    Every managed router is a chat router. ``auto`` also carries image and video
+    tiers, but the catch-all slot ``y[t]`` still has to be a text-contract tier
+    with members. A focus router (auto-classify, auto-strix, auto-advisor)
+    whose every text tier is empty or cooled down would otherwise publish
+    ``tiers: {}``. With no live text tier the program has no solution for that
+    slot, and the router keeps its last validated text tiers rather than
+    publishing an unroutable map.
+    """
+    return bool(text_tiers(tier_map, router, unavailable))
+
+
+def fallback_slot(router: str, tier_map: dict, declared: str | None,
+                  unavailable=()) -> str | None:
+    """The catch-all slot ``y[t]``: ``sum_t y[t] = 1`` over text-contract tiers only.
+
+    A request the classifier cannot place can be any chat request, so a tier
+    that is not an explicit text contract, or has no member, is fixed at
+    ``y[t] = 0`` -- the same compile-to-zero rule the output contract uses for a
+    member (docs/capability-contracts.md, "How the coefficient is applied").
+    Among the eligible tiers the declared one is kept; otherwise the first
+    published, which is an equivalent feasible choice, not a ranking. No
+    eligible tier means the slot is infeasible and ``None`` is returned: never a
+    media or uncontracted tier.
+    """
+    eligible = text_tiers(tier_map, router, unavailable)
+    if declared in eligible:
+        return declared
+    return next(iter(eligible), None)
+
+
+def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
+             fallback: str, router: str = "auto", unavailable=()) -> dict:
     """Classifier contract that must travel with the tier map.
 
     LiteLLM rejects a tier map that does not cover every defined tier, so the
     definitions, examples, prompt and fallback are derived from the *published*
-    tiers and written in the same patch. The fallback is the catch-all, so a
-    classifier that errors still lands on a tier that can answer.
+    tiers and written in the same patch. The fallback is the catch-all slot
+    (:func:`fallback_slot`): a text-contract tier, or none.
     """
     published = [tier for tier in tier_map if tier in definitions]
-    text_published = [tier for tier in published if tier not in MEDIA_TIERS]
     return {
         "tier_definitions": [
             {"name": tier, "description": definitions[tier]} for tier in published
@@ -891,16 +1172,14 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fal
             examples[tier] for tier in published if tier in examples
         ),
         "classification_prompt": prompt,
-        "fallback_tier": (
-            fallback if fallback in published else (
-                text_published[0] if text_published
-                else (published[0] if published else None)
-            )
+        "fallback_tier": fallback_slot(
+            router, {tier: tier_map[tier] for tier in published}, fallback,
+            unavailable=unavailable,
         ),
     }
 
 
-def policies(maps: dict) -> dict:
+def policies(maps: dict, unavailable=()) -> dict:
     """Per-router settings written in the same patch as the tiers.
 
     Only ``auto`` carries operator-defined tiers and its own classifier prompt:
@@ -910,7 +1189,8 @@ def policies(maps: dict) -> dict:
     out = {}
     if "auto" in maps:
         out["auto"] = contract(
-            maps["auto"], AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT
+            maps["auto"], AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT,
+            unavailable=unavailable,
         )
     for name in ("auto-strix", "auto-advisor"):
         if name in maps:
@@ -947,6 +1227,7 @@ def routers(
     anchors=None,
     constraints=None,
     merged=None,
+    exploration=(),
 ):
     """Map router name -> tier spec.
 
@@ -986,6 +1267,15 @@ def routers(
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
         "auto-advisor": advisor_tiers(primary, premium, budget, runner_up, micro),
+    }
+    # Compile the operation contract before any price program runs: a tier whose
+    # members serve another operation than the router's callers use is fixed at
+    # ``x <= 0`` for every member, so it never reaches ``derived_tiers`` /
+    # ``grow`` and never enters the published definitions or the classifier's
+    # label set. The media family is still solved and reported in ``specialized``.
+    maps = {
+        name: _reachable_tiers(name, tier_map, excluded)
+        for name, tier_map in maps.items()
     }
     if ladders and (floors or task_floors):
         maps = {
@@ -1033,6 +1323,13 @@ def routers(
             if name != "auto-classify" else tier_map
             for name, tier_map in maps.items()
         }
+    if exploration:
+        maps = {
+            name: add_exploration(
+                name, tier_map, exploration, evidence, constraints,
+            )
+            for name, tier_map in maps.items()
+        }
     if evidence is not None:
         # Compile-time safety net for the paths above that publish a template
         # instead of a solved membership (the media lists and a router with no
@@ -1043,7 +1340,36 @@ def routers(
             name: _enforce_contracts(name, tier_map, evidence, excluded)
             for name, tier_map in maps.items()
         }
+        # The final map is the one written, so it is also the one whose
+        # advertised evidence must be recorded -- including ``FRONTIER`` and
+        # the template paths that never enter ``derived_tiers``.
+        for name, tier_map in maps.items():
+            for tier, entries in tier_map.items():
+                _record_advertised(constraints, name, tier, entries, evidence)
     return maps
+
+
+def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
+    """Withhold every tier whose operation the router's callers cannot use."""
+    kept: dict = {}
+    for tier, entries in tier_map.items():
+        if reachable(router, tier):
+            kept[tier] = entries
+            continue
+        if excluded is not None:
+            contract = tier_contract(router, tier) or {}
+            wanted = ROUTER_OPERATION.get(router, contracts.CHAT)
+            for model, _ in entries:
+                excluded.append({
+                    "router": router,
+                    "tier": tier,
+                    "model": model,
+                    "contract": contract.get("version"),
+                    "reasons": [
+                        "operation %s is not %s" % (contract.get("operation"), wanted)
+                    ],
+                })
+    return kept
 
 
 def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None) -> dict:

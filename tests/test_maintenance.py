@@ -120,6 +120,93 @@ class CooldownTest(unittest.TestCase):
         self.assertTrue(backups)
 
 
+class CooldownIdsTest(unittest.TestCase):
+    """cooldown_ids never raises into cli.run, even with an incomplete Redis conf."""
+
+    def rows(self):
+        return [row("gpt-6-luna", "d1"), row("other", "d2"), row("dup", "d1")]
+
+    def test_incomplete_conf_fails_open_without_raising(self):
+        self.assertEqual(maintenance.cooldown_ids(self.rows(), config={}), set())
+        self.assertEqual(
+            maintenance.cooldown_ids(self.rows(), config={"requirepass": []}),
+            set(),
+        )
+        found, ok = maintenance.cooldown_lookup(self.rows(), config={})
+        self.assertEqual(found, set())
+        self.assertFalse(ok)
+
+    def test_reads_every_id_in_one_mget(self):
+        calls = []
+
+        def fake(*args, config=None, **kwargs):
+            calls.append(args)
+            return [None, {"cooldown_time": 30}]
+
+        with mock.patch.object(maintenance, "redis_command", side_effect=fake):
+            found, ok = maintenance.cooldown_lookup(
+                self.rows(), config={"requirepass": ["x"]},
+            )
+        self.assertTrue(ok)
+        self.assertEqual(found, {"d2"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "MGET")
+        self.assertEqual(
+            calls[0][1:],
+            (maintenance.cooldown_key("d1"), maintenance.cooldown_key("d2")),
+        )
+        with mock.patch.object(maintenance, "redis_command", side_effect=fake):
+            self.assertEqual(
+                maintenance.cooldown_ids(self.rows(), config={"requirepass": ["x"]}),
+                {"d2"},
+            )
+        self.assertEqual(len(calls), 2)
+
+    def test_a_failed_mget_is_no_evidence(self):
+        with mock.patch.object(
+            maintenance, "redis_command", side_effect=RuntimeError("redis down"),
+        ):
+            found, ok = maintenance.cooldown_lookup(
+                self.rows(), config={"requirepass": ["x"]},
+            )
+        self.assertEqual(found, set())
+        self.assertFalse(ok)
+
+    def test_an_mget_reply_of_the_wrong_length_is_no_evidence(self):
+        # Pairing a short or long reply with the id list would attribute a
+        # cooldown to the wrong deployment, so a length mismatch is rejected.
+        for reply in ([None], [None, {"cooldown_time": 30}, None]):
+            with mock.patch.object(maintenance, "redis_command", return_value=reply):
+                found, ok = maintenance.cooldown_lookup(
+                    self.rows(), config={"requirepass": ["x"]},
+                )
+            self.assertEqual(found, set(), reply)
+            self.assertFalse(ok, reply)
+            with mock.patch.object(maintenance, "redis_command", return_value=reply):
+                self.assertEqual(
+                    maintenance.cooldown_ids(self.rows(), config={"requirepass": ["x"]}),
+                    set(),
+                )
+
+    def test_an_mget_reply_that_is_not_a_list_is_no_evidence(self):
+        for reply in ("OK", {"d1": 1}, None, 3):
+            with mock.patch.object(maintenance, "redis_command", return_value=reply):
+                found, ok = maintenance.cooldown_lookup(
+                    self.rows(), config={"requirepass": ["x"]},
+                )
+            self.assertEqual(found, set(), reply)
+            self.assertFalse(ok, reply)
+
+    def test_a_roster_without_ids_needs_no_redis_call(self):
+        with mock.patch.object(maintenance, "redis_command") as command:
+            found, ok = maintenance.cooldown_lookup(
+                [{"model_name": "x", "model_info": {}}], config={"requirepass": ["x"]},
+            )
+        command.assert_not_called()
+        self.assertEqual(found, set())
+        self.assertTrue(ok)
+
+
 class HealthTest(unittest.TestCase):
     def test_summary_separates_restrictions_and_skips_media(self):
         rows = [

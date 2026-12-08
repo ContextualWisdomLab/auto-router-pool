@@ -7,8 +7,9 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .pool import decision_classifier
-from .tiers import build
+from .pool import decision_classifier, row_kind
+from . import contracts
+from .tiers import MIN_TIER_DEFINITIONS, build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -187,8 +188,45 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
     return drift
 
 
+# Hard rows of the contract program for a retained incumbent: no live deployment
+# (availability = 0) or an output family other than text. An unverified
+# measurement (``output_unverified``, ``tools_*``) is a missing coefficient, not
+# a violation, and keeps its existing handling.
+_HARD_ROWS = ("no_deployment_evidence", "output_mismatch")
+_TEXT_KINDS = ("chat", "responses")
+
+
+def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
+                         unavailable=()) -> list[str]:
+    """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
+    only if it still satisfies every constraint).
+
+    A specialised registration (audio, image, video, embedding, ...) has no chat
+    operation, so it is an output mismatch even though its contract evidence is
+    merely unverified; ``pool.row_kind`` reads the same registration and
+    modality claims the planner uses, so a media model labelled ``chat`` is
+    caught the same way. A group in cooldown or with no live deployment has
+    availability 0, which is the same hard row as a block.
+    """
+    if not name:
+        return ["no_default"]
+    reasons = list(contracts.verdict(contracts.text(), inventory.get(name)) or [])
+    if name in set(unavailable or ()):
+        reasons.append("no_deployment_evidence")
+    for row in rows:
+        if row.get("model_name") != name or (row.get("model_info") or {}).get("blocked"):
+            continue
+        kind = row_kind(row)
+        if kind not in _TEXT_KINDS:
+            reasons.append(
+                "output_mismatch:%s:%s" % ((row.get("model_info") or {}).get("id") or name, kind)
+            )
+    return [r for r in dict.fromkeys(reasons) if str(r).startswith(_HARD_ROWS)]
+
+
 def plan(rows: list[dict], routers: dict, default: str, classifier=None,
-         extras: dict | None = None):
+         extras: dict | None = None, refused: list | None = None,
+         unavailable=()):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -199,10 +237,48 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
     classifier = _classifier_spec(classifier)
     supports = effort_supports(rows)
     by_name = {row["model_name"]: row for row in rows}
+    inventory = contracts.inventory(rows)
     changes = []
     for name, tier_map in routers.items():
         row = by_name.get(name)
         if not row:
+            continue
+        # A map without a text tier is not a plan this writer can publish: the
+        # router keeps its last validated text tiers. (Media tiers never reach
+        # this point on a chat router -- ``routers()`` withholds them -- but a
+        # caller that passes one directly is still refused when nothing else
+        # is published.)
+        if not publishable(name, tier_map, unavailable):
+            if refused is not None:
+                refused.append({"router": name, "reason": "no_text_tier"})
+            continue
+        if not default:
+            # The default slot has no admissible solution this run, so the live
+            # value is retained -- but only while it still satisfies the hard
+            # rows. A default with every deployment blocked (availability 0) or
+            # of another output family is not an incumbent; no new assignment
+            # is written for the router and the reason is reported.
+            current = (row["litellm_params"]["complexity_router_config"]).get(
+                "default_model"
+            )
+            broken = incumbent_violations(rows, inventory, current, unavailable)
+            if broken:
+                if refused is not None:
+                    refused.append({
+                        "router": name, "reason": "default_violates_hard_rows",
+                        "default": current, "violations": broken,
+                    })
+                continue
+        definitions = (extras or {}).get(name, {}).get("tier_definitions")
+        if definitions is not None and len(definitions) < MIN_TIER_DEFINITIONS:
+            # The engine rejects a custom definition list shorter than this, and
+            # a router whose callers all send text must not be padded with a tier
+            # that cannot serve them. The live map is kept, and the gap reported.
+            if refused is not None:
+                refused.append({
+                    "router": name, "reason": "too_few_tier_definitions",
+                    "definitions": len(definitions),
+                })
             continue
         tiers, configs = build(tier_map, supports)
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
@@ -834,7 +910,10 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     failure modes a routed request cannot report as cleanly as a static map.
     """
     from . import contracts
-    from .tiers import ROUTERS, enforced_contract
+    from .tiers import (
+        ROUTER_OPERATION, ROUTERS, enforced_contract, reachable, serves_text,
+        tier_contract,
+    )
 
     watched = set(router_names) or set(ROUTERS)
     inventory = contracts.inventory(rows)
@@ -873,6 +952,17 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
         if default and default not in live:
             issues.append(f"{name}: default model {default} is blocked")
         violations = []
+        # The catch-all slot serves any request the classifier cannot place, so
+        # its contract output must be text (capability-contracts.md).
+        fallback = config.get("fallback_tier")
+        if fallback and not serves_text(name, fallback):
+            violations.append({
+                "tier": "fallback_tier",
+                "model": fallback,
+                "contract": contracts.CONTRACT_VERSION,
+                "reasons": ["output_mismatch:fallback_tier:not_text"],
+            })
+            issues.append(f"{name}: fallback tier {fallback} is not a text tier")
         # The default path answers without a tier, so a tool-bearing request that
         # lands there needs the same proof a tool tier does. Checking only the
         # tier members let a retained default keep serving tool calls after the
@@ -891,7 +981,23 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
                 issues.append(
                     f"{name}: default model {default} violates the tool contract"
                 )
+        unreachable = []
         for tier, entries in tiers.items():
+            if not reachable(name, tier):
+                # A live tier that serves another operation than the router's
+                # callers use is a tier a classifier can pick and nothing can
+                # answer: the request that follows is a chat or responses call.
+                operation = (tier_contract(name, tier) or {}).get("operation")
+                unreachable.append({
+                    "tier": tier,
+                    "operation": operation,
+                    "router_operation": ROUTER_OPERATION.get(name),
+                })
+                issues.append(
+                    f"{name}: tier {tier} serves {operation}, "
+                    f"not {ROUTER_OPERATION.get(name)}"
+                )
+                continue
             contract = enforced_contract(name, tier)
             if contract is None:
                 continue
@@ -917,6 +1023,7 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
             "missing": missing,
             "blocked": dead,
             "contract_violations": violations,
+            "unreachable_tiers": unreachable,
         }
     return {"ok": not issues and bool(routers), "issues": issues, "routers": routers}
 

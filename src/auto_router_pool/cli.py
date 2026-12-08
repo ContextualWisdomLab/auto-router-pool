@@ -24,6 +24,8 @@ from . import contracts
 from . import coverage
 from . import jsonstore
 from . import retirements
+from . import tool_sources
+from . import tool_verify
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -72,6 +74,7 @@ from .maintenance import (
     provider_prefix_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
+    cooldown_lookup,
 )
 from .modality_benchmarks import load as load_modality_benchmarks
 from .pool import (
@@ -85,6 +88,8 @@ from .pool import (
     pick_classifier,
     pick_default,
     pick_micro,
+    live_units,
+    unavailable_groups,
     score_hashes,
     stable_deployments,
     batch_models,
@@ -115,7 +120,7 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    dimension_map, policies, redundant, routers, survivor,
+    dimension_map, policies, publishable, redundant, routers, survivor,
 )
 
 
@@ -189,6 +194,25 @@ def discover(client: Client, prefix: str = "", suffixes=()) -> list[str]:
     """Catalogue model ids from an optional catalogue proxy."""
     payload = client.get("/v1/models")
     return filtered([item["id"] for item in payload.get("data", [])], prefix, suffixes)
+
+
+def exploration_groups(names, candidates, reachable, stealth, free, rows,
+                       catalog=None) -> list[str]:
+    """Groups an exploration slot may carry, in deterministic order.
+
+    An exploration slot is a routing decision, so it asks the same availability
+    question every measured member answers: the group must have replied to this
+    run's chat probe (``reachable``). Without that, a withdrawn stealth listing
+    or a free route whose key is exhausted filled the slot, and the tier carried
+    a model no request could reach. A measured candidate never needs the slot.
+    """
+    return sorted(
+        name for name in names
+        if name not in candidates
+        and name in reachable
+        and (name in stealth or name in free)
+        and chat_capable(rows, name, catalog)
+    )
 
 
 def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
@@ -567,6 +591,29 @@ def parse_args(argv=None):
         help="sync the Cursor, Anthropic and CLIProxy catalogues and exit",
     )
     parser.add_argument(
+        "--tool-calling", action="store_true",
+        help="fill missing tool-calling flags from public and provider catalogues, then exit",
+    )
+    parser.add_argument(
+        "--refresh-tool-sources", action="store_true",
+        help="ignore the cached public tool-calling catalogues",
+    )
+    parser.add_argument(
+        "--verify-tool-calling", action="store_true",
+        help=(
+            "probe every chat deployment with no tool information and exit; "
+            "--apply removes a confirmed 404 deployment"
+        ),
+    )
+    parser.add_argument(
+        "--tool-probe-limit", type=int, default=None,
+        help="probe at most this many deployments this run",
+    )
+    parser.add_argument(
+        "--tool-probe-workers", type=int, default=4,
+        help="concurrent tool round-trips (default 4)",
+    )
+    parser.add_argument(
         "--sync-batch", action="store_true",
         help="register public batch models as mode=batch and exit",
     )
@@ -672,7 +719,7 @@ def run(args) -> int:
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune):
+            or args.tune or args.tool_calling or args.verify_tool_calling):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -747,6 +794,36 @@ def run(args) -> int:
                 return 1
         if args.tune:
             output["tuning"] = tuning.tune(litellm, apply=args.apply)
+        if args.sync_catalogs or args.tool_calling:
+            # A catalogue sync is already a network maintenance pass; filling
+            # the blank tool flags here keeps the hourly job the only schedule
+            # an operator needs. A failed source is reported, never raised.
+            if args.apply:
+                # The provider syncs above may have registered deployments
+                # after ``rows`` was read; enrich the registry they produced.
+                fresh = litellm.get("/model/info")
+                if fresh.get("error_status") is None and isinstance(
+                    fresh.get("data"), list
+                ):
+                    rows = fresh["data"]
+            output["tool_calling"] = tool_sources.enrich(
+                litellm, rows, settings.home, apply=args.apply,
+                refresh=args.refresh_tool_sources,
+            )
+        if args.verify_tool_calling:
+            # Every chat deployment is probed, not only the ones a catalogue
+            # happened to name. The report keeps the unresolved ones on a
+            # worklist with the probe's own reason instead of counting silence
+            # as coverage.
+            verify_aliases = retirements.current_aliases(litellm)
+            if verify_aliases is None:
+                verify_aliases = retirements.derived_aliases(rows)
+            output["tool_verification"] = tool_verify.verify(
+                litellm, rows, settings.home,
+                aliases=set(verify_aliases or ()), apply=args.apply,
+                limit=args.tool_probe_limit,
+                workers=args.tool_probe_workers,
+            )
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
@@ -1197,6 +1274,35 @@ def run(args) -> int:
         rows = models(litellm)
         current_fp = fingerprint(rows, names)
 
+    # Tool evidence is a coefficient of the membership program: a group reaches
+    # a tool-bearing tier only when every live deployment proves a round-trip,
+    # and a card flag is not proof. So one unverified deployment drops the whole
+    # group -- which is exactly how a reachable free model disappears from every
+    # tool tier. Probe the groups this run can route, here, before the contract
+    # inventory is compiled, so a missing cell is measured instead of planned
+    # around. This is the tick-level invocation of the same pass that
+    # ``--verify-tool-calling`` runs over the whole registry.
+    tool_evidence = None
+    if scored:
+        tool_evidence = tool_verify.verify(
+            litellm, rows, settings.home,
+            aliases=set(group_aliases or ()),
+            apply=args.apply,
+            limit=args.tool_probe_limit,
+            workers=args.tool_probe_workers,
+            groups=set(scored),
+            include_claims=True,
+            # The plan carries the summary; the whole-registry coverage receipt
+            # written by ``--verify-tool-calling`` must not be narrowed to this
+            # tick's routed groups.
+            write_report=False,
+        )
+        if args.apply and (tool_evidence["written"] or tool_evidence["removed"]):
+            # The contract below reads these rows; a written record the rows do
+            # not carry yet would keep the group excluded for one more tick.
+            rows = models(litellm)
+            current_fp = fingerprint(rows, names)
+
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
         # pinning a fingerprint that would hide the broken model forever.
@@ -1490,6 +1596,17 @@ def run(args) -> int:
     # its reason for the report.
     contract_excluded: list[dict] = []
     capability_evidence = contracts.inventory(rows)
+    # A stealth listing or an unmeasured free route has no AA page yet, so it
+    # never becomes a score-equal member. It is still part of the pool: the
+    # exploration slot carries it into each text tier, where traffic measures
+    # it and the next plan can compare it on real scores.
+    stealth = {
+        row.get("model_name") for row in rows
+        if (row.get("model_info") or {}).get("openrouter_stealth_id")
+    }
+    exploration = exploration_groups(
+        names, candidates, set(scored), stealth, free, rows, catalog,
+    )
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1511,18 +1628,16 @@ def run(args) -> int:
         excluded=contract_excluded,
         constraints=tier_constraints,
         merged=merged_survivors,
+        exploration=exploration,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
     # deployment is a single point of failure, and `auto` has no separate
     # fallback group by design, so such a tier is withheld and its requests land
     # on the router's declared fallback tier.
-    units: dict[str, int] = {}
-    for row in rows:
-        name = row.get("model_name")
-        if not name or (row.get("model_info") or {}).get("blocked"):
-            continue
-        units[name] = units.get(name, 0) + 1
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
+    units = live_units(rows, cooled_ids)
+    unavailable = unavailable_groups(rows, cooled_ids)
     router_map = {
         router: redundant(
             tier_map, units, tier_gaps,
@@ -1530,6 +1645,22 @@ def run(args) -> int:
         )
         for router, tier_map in router_map.items()
     }
+    # ``auto`` is the chat router even though it carries the media tiers. A
+    # measured plan that filled no text tier at all must not be written: the
+    # patch would replace every chat tier with an image or video generator, and
+    # the declared fallback tier would be one of them. The writer refuses it,
+    # and the reason is reported here rather than left as a silent no-op.
+    if not publishable("auto", router_map.get("auto", {}), unavailable):
+        tier_gaps.append({
+            "router": "auto",
+            "tier": None,
+            "kept": [],
+            "reason": (
+                "no text tier measured; a media-only auto map would send every "
+                "text request to a generator, so the last validated text tiers "
+                "stay live"
+            ),
+        })
     # A deterministic comparison against the plan the previous tick compiled:
     # membership, rung and fallback-order changes, with no inference from the
     # candidate list. The first run has no predecessor and reports no change.
@@ -1600,8 +1731,14 @@ def run(args) -> int:
         default, default_note = pick_default(
             rows, default_candidates,
             [primary[0], premium[0], runner_up, budget[0]],
-            floor=budget[2],
+            floor=budget[2], unavailable=unavailable,
         )
+        if not default:
+            default = None
+            default_note = {
+                "basis": default_note.get("basis") or "unavailable",
+                "effort": None, "index": None,
+            }
     else:
         # Nothing proved text output and a tool round-trip, so there is no
         # admissible default. Leave the live value untouched and report it;
@@ -1669,13 +1806,18 @@ def run(args) -> int:
             "type": "llm",
             "model": pick_classifier(rows, candidates, budget[2]) or runner_up,
         }
+    refused_routers: list[dict] = []
     changes = plan(
         rows, router_map, default, classifier,
-        extras=policies(router_map),
+        extras=policies(router_map, unavailable=unavailable),
+        refused=refused_routers, unavailable=unavailable,
     )
     clock.mark("plan")
     summary = {
         "catalogue": source,
+        # False when Redis answered; True when the lookup failed open
+        # and cooldown was not compiled as availability 0 this tick.
+        "no_cooldown_evidence": not cooldown_evidence,
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already
@@ -1715,6 +1857,20 @@ def run(args) -> int:
             "efforts": dict(router_map["auto"].get(FRONTIER, ())),
         },
         "specialized": specialized,
+        # The tool evidence the tiers were compiled from: how many of the routed
+        # groups' deployments were measured this tick and what the probe could
+        # not answer. A group dropped for ``tools_unknown`` is explained here
+        # rather than looking like a model the roster does not carry.
+        "tool_evidence": (
+            {
+                key: tool_evidence[key]
+                for key in (
+                    "probed", "probe_supported", "probe_unsupported",
+                    "probe_unknown", "written", "removed", "unresolved",
+                    "coverage",
+                )
+            } if tool_evidence is not None else None
+        ),
         # Free groups the pool cannot route yet, so a registered-but-blocked or
         # still-unmeasured free model is visible instead of silently absent.
         "free_gaps": free_gaps(rows, candidates, observed_usage),
@@ -1844,6 +2000,7 @@ def run(args) -> int:
             "unknown" if in_use is None else sorted(in_use)
         ),
         "status": status,
+        "refused_routers": refused_routers,
         "minimum_input_tokens": MIN_INPUT_TOKENS,
         "timings": clock.spans,
         "changed": len(changes),

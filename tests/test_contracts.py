@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from auto_router_pool import assign, client, contracts, tiers
+from auto_router_pool import assign, audit, client, contracts, tiers
 from auto_router_pool import apply
 from auto_router_pool.apply import tier_integrity
 
@@ -92,12 +92,22 @@ class OutputContractTest(unittest.TestCase):
 
 
 class ToolContractTest(unittest.TestCase):
-    def test_an_advertised_flag_alone_is_unknown(self):
+    def test_an_advertised_flag_is_admitted_as_weaker_evidence(self):
+        # The deployment round-trip was never observed, but the model card
+        # affirmatively advertises function calling. That resolves the row at
+        # the advertised level; it is not reported as a verified round-trip.
         inventory = contracts.inventory([
             row("flag", "chat-1", supports_function_calling=True)
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["flag"])
-        self.assertEqual(reasons, ["tools_unknown:chat-1"])
+        self.assertEqual(reasons, [])
+        self.assertEqual(
+            inventory["flag"]["deployments"][0]["tool_evidence"],
+            contracts.ADVERTISED,
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["flag"]), contracts.ADVERTISED
+        )
 
     def test_a_verified_round_trip_is_supported(self):
         inventory = contracts.inventory([
@@ -263,6 +273,166 @@ class SolverConstraintTest(unittest.TestCase):
         self.assertEqual(gaps[0]["anchor"], "video")
         self.assertEqual(gaps[0]["reason"], "the anchor model violates the tier contract")
 
+    def test_a_verified_unsupported_roundtrip_beats_the_model_card(self):
+        inventory = contracts.inventory([
+            row(
+                "card", "chat-1",
+                supports_function_calling=True,
+                tool_calling=verified("unsupported"),
+            ),
+        ])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["card"])
+        self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["card"]),
+            contracts.UNSUPPORTED,
+        )
+
+    def test_an_unadvertised_unknown_tool_capability_is_still_rejected(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["plain"])
+        self.assertTrue(any(item.startswith("tools_unknown") for item in reasons))
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["plain"]), contracts.UNKNOWN
+        )
+
+    def test_a_declared_only_receipt_keeps_a_verified_unsupported_record(self):
+        # A declared-only audit has no new cell evidence, but the row's earlier
+        # verified record is still stronger than the model card. The card must
+        # not turn an unsupported deployment back on in the projection.
+        receipt = audit.run(
+            [
+                row(
+                    "card", "chat-1",
+                    supports_function_calling=True,
+                    tool_calling=verified("unsupported"),
+                ),
+            ],
+            declared_only=True,
+        )
+        evidence = audit.evidence(receipt)
+        deployment = evidence["card"]["deployments"][0]
+        self.assertEqual(deployment["tool_evidence"], contracts.UNSUPPORTED)
+        reasons = contracts.verdict(contracts.text(tools=True), evidence["card"])
+        self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
+
+    def test_a_tier_reports_a_member_admitted_on_its_model_card(self):
+        ladders = {"card": ladder(60.0)}
+        inventory = contracts.inventory([
+            row("card", "chat-1", supports_function_calling=True),
+        ])
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 55.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=[],
+            evidence=inventory,
+            constraints=constraints,
+        )
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["card"]
+        )
+        self.assertEqual(
+            constraints[0]["tool_evidence"]["advertised"], ["card"]
+        )
+
+    def test_a_placed_frontier_reports_advertised_tool_evidence(self):
+        # FRONTIER is placed by ``_top`` and never enters ``derived_tiers``, so
+        # the receipt pass must read the final tier map, not only floored tiers.
+        ladders = {
+            "premium": ladder(90.0),
+            "primary": ladder(80.0),
+            "runner_up": ladder(70.0),
+            "budget": ladder(60.0),
+        }
+        inventory = contracts.inventory([
+            row(name, name + "-1", supports_function_calling=True)
+            for name in ladders
+        ])
+        constraints = []
+        tiers.routers(
+            "primary", "premium", "budget", "runner_up", (),
+            ladders=ladders,
+            gaps=[],
+            evidence=inventory,
+            constraints=constraints,
+        )
+        frontier = [
+            item for item in constraints
+            if item.get("router") == "auto" and item.get("tier") == tiers.FRONTIER
+        ][0]
+        self.assertTrue(frontier["tool_evidence"]["advertised"])
+
+    def test_a_tool_blind_anchor_does_not_withhold_a_tool_tier(self):
+        # The role anchor is a chat model whose tool round-trip was never
+        # verified. Its quality vector is still a valid floor for a tool tier;
+        # only its own membership is barred. Withholding the tier here removed
+        # every compatible, measured candidate from routing.
+        ladders = {"plain": ladder(60.0), "armed": ladder(58.0)}
+        inventory = contracts.inventory([
+            row("plain", "chat-1"),
+            row("armed", "chat-2", tool_calling=verified()),
+        ])
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 55.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=[],
+            evidence=inventory,
+            anchors={"primary": "plain"},
+            constraints=constraints,
+        )
+        # The tool-capable candidate is published, and the tool-blind anchor is
+        # rejected by the same per-candidate admission program.
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["armed"]
+        )
+        receipt = constraints[0]
+        self.assertTrue(receipt["feasible"])
+        self.assertEqual(receipt["anchor_contract"]["model"], "plain")
+        self.assertTrue(
+            receipt["anchor_contract"]["reasons"][0].startswith("tools_")
+        )
+        plain = [
+            member for member in receipt["members"]
+            if member["model"] == "plain"
+        ][0]
+        self.assertFalse(plain["admitted"])
+        self.assertEqual(plain["reason"], "contract")
+
+    def test_an_output_mismatched_anchor_still_withholds_the_tier(self):
+        # A video deployment's index is not a code measurement. The tool case
+        # above is not a licence to anchor every tier on any contract failure.
+        ladders = {"chat": ladder(60.0), "video": ladder(99.0)}
+        inventory = contracts.inventory([
+            row("chat", "chat-1", tool_calling=verified()),
+            row("video", "video-1", mode="video_generation"),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 50.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=gaps,
+            evidence=inventory,
+            anchors={"primary": "video"},
+        )
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertEqual(
+            gaps[0]["reason"], "the anchor model violates the tier contract"
+        )
+
     def test_a_media_tier_never_accepts_a_chat_deployment(self):
         built = tiers._enforce_contracts(
             "auto",
@@ -340,16 +510,22 @@ class ToolRoundtripProbeTest(unittest.TestCase):
         self.assertEqual(tool_message["tool_call_id"], "call-1")
         self.assertEqual(tool_message["role"], "tool")
 
-    def test_a_plain_text_answer_is_not_a_tool_call(self):
+    def test_a_plain_text_answer_is_unproven_not_unsupported(self):
+        # The adapter accepted the tools field; the model simply did not emit a
+        # call. Calling that "unsupported" dropped free models from every tool
+        # tier on a behavioural miss, not an API rejection.
         server = self.Server(first={
             "choices": [{"message": {"role": "assistant", "content": "I would call it."}}]
         })
         record = client.probe_tool_roundtrip(server, "model")
-        self.assertEqual(record["status"], "unsupported")
-        self.assertTrue(record["verified"])
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
         self.assertEqual(record["reason"], "no_tool_call")
+        self.assertEqual(record["cause"], "behaviour_unproven")
+        self.assertEqual(record["attempts"],
+                         list(client.TOOL_PROBE_METHODS))
 
-    def test_a_wrong_argument_is_not_a_pass(self):
+    def test_a_wrong_argument_is_unproven_not_a_denial(self):
         server = self.Server(first={
             "choices": [{"message": {"tool_calls": [{
                 "id": "call-1",
@@ -360,7 +536,8 @@ class ToolRoundtripProbeTest(unittest.TestCase):
             }]}}]
         })
         record = client.probe_tool_roundtrip(server, "model")
-        self.assertEqual(record["status"], "unsupported")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
         self.assertEqual(record["reason"], "bad_arguments")
 
     def test_a_key_budget_error_is_not_a_capability_verdict(self):
@@ -414,6 +591,96 @@ class ToolRoundtripProbeTest(unittest.TestCase):
         record = client.probe_tool_roundtrip(Server(), "model")
         self.assertEqual(record["status"], "unknown")
         self.assertFalse(record["verified"])
+
+    def test_a_transport_failure_does_not_crash_the_classifier(self):
+        # The transport reports a connection failure as the string sentinel
+        # "unreachable"; coercing it with int() raised ValueError and lost the
+        # probe's evidence.
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"error_status": "unreachable"}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["cause"], "http_unreachable")
+
+    def test_a_rejected_method_falls_through_to_the_next(self):
+        # A provider can refuse a named tool_choice and still accept
+        # ``tool_choice: "required"``. One rejected shape is not a denial.
+        class Server:
+            def __init__(self):
+                self.posts = []
+
+            def post(self, path, body, timeout=None):
+                self.posts.append(body)
+                if len(self.posts) == 1:
+                    return {"error_status": 400, "error_body": {"error": {
+                        "message": "tool_choice function is not supported"}}}
+                if len(self.posts) == 2:
+                    return {"choices": [{"message": {"tool_calls": [{
+                        "id": "call-1",
+                        "function": {
+                            "name": client.TOOL_PROBE_NAME,
+                            "arguments": json.dumps(
+                                {"nonce": client.TOOL_PROBE_NONCE}),
+                        },
+                    }]}}]}
+                return {"choices": [{"message": {"content": "done"}}]}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "supported")
+        self.assertTrue(record["verified"])
+        self.assertEqual(record["probe_method"], "required")
+        self.assertEqual(record["attempts"], ["forced", "required"])
+
+    def test_a_tool_specialist_proves_itself_on_the_call(self):
+        # scaledown/toolcall is a constrained decoder: it always returns a call
+        # and may leave the follow-up empty. Requiring prose would reverse its
+        # documented contract.
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"choices": [{"message": {"tool_calls": [{
+                    "id": "call-1",
+                    "function": {
+                        "name": client.TOOL_PROBE_NAME,
+                        "arguments": json.dumps(
+                            {"nonce": client.TOOL_PROBE_NONCE}),
+                    },
+                }], "content": None}}]}
+
+        record = client.probe_tool_roundtrip(
+            Server(), "openrouter/scaledown/toolcall")
+        self.assertEqual(record["status"], "supported")
+        self.assertTrue(record["verified"])
+        self.assertEqual(record["reason"], "tool_specialist")
+        self.assertFalse(record["roundtrip"])
+
+    def test_an_unreachable_probe_carries_the_blocker(self):
+        # A status alone cannot tell an operator what to fix: an expired
+        # credential and a spent balance both answer 5xx/429.
+        cases = {
+            "auth_unavailable: no auth available (providers=cursor)":
+                ("http_503", "auth_unavailable"),
+            "insufficient_credits: no available platform credits":
+                ("http_429", "credits_exhausted"),
+            "usage_limit_reached: the usage limit has been reached":
+                ("http_429", "usage_limit"),
+            "rate limit exceeded, try again":
+                ("http_429", "rate_limited"),
+            "upstream exploded":
+                ("http_500", "http_500"),
+        }
+        for message, (reason, cause) in cases.items():
+            server = type("Server", (), {"post":
+                lambda self, path, body, timeout=None, _m=message: {
+                    "error_status": int(reason.split("_")[-1]),
+                    "error_body": {"error": {"message": _m}},
+                },
+            })()
+            record = client.probe_tool_roundtrip(server, "model")
+            self.assertEqual(record["reason"], reason, message)
+            self.assertEqual(record["cause"], cause, message)
 
 
 class FallbackContractTest(unittest.TestCase):
