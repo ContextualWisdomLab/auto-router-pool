@@ -715,10 +715,10 @@ def apply_plan(client, planned) -> list[dict]:
             continue
         if status is not None:
             record["detail"] = f"error_{status}"
-            # An update that answers 404 names a deployment the gateway no
-            # longer has. Nothing to delete, but re-planning it every tick is
-            # the loop this ledger exists to break.
-            if status == 404:
+            # An update that answers 404 or 400 names a deployment the gateway
+            # can no longer serve. Nothing to delete, but re-planning it every
+            # tick is the loop this ledger exists to break.
+            if action == "update" and status in (400, 404):
                 record["removed"] = name
         results.append(record)
     results.extend(probe_new_deployments(client, created))
@@ -819,9 +819,15 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
     ok, reason, _ = probe_with_usage(client, name)
     if not ok:
-        # A 404 is a withdrawal (the provider stopped serving it); anything else
-        # is a rate limit or an outage, which says nothing about capabilities.
-        return {"remove": reason == "unavailable_404", "reason": reason}
+        # A 404 is a withdrawal (the provider stopped serving it) and a 400 is
+        # a request the provider rejects for this model (wrong transport, missing
+        # capability, withdrawn route): neither can be served, so the deployment
+        # is removed instead of retried forever. Other statuses are a rate limit
+        # or an outage and say nothing about the model.
+        return {
+            "remove": reason in ("unavailable_404", "unavailable_400"),
+            "reason": reason,
+        }
     measured = {
         "levels": supported_efforts(client, name),
         "endpoints": supported_endpoints(client, name),
