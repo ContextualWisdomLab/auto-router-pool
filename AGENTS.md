@@ -258,3 +258,10 @@ that recovers becomes the record and is not deleted. `429`, `5xx`,
 `unreachable`, `timeout`, budget errors and behavioural misses never remove a
 deployment. A failed delete is reported, never raised. Without `--apply` the
 404 is listed in `would_remove` only.
+
+## Operator directive programme (ADR 0007)
+
+The 17-point instruction programme of 2026-12-08 is recorded in
+`docs/adr/0007-user-instructions-17-point-programme.md`. Points 1-7 are
+implemented; points 8-15 are tracked there as open work items, each to be
+delivered as a separate PR with its own ADR extension and tests.
