@@ -350,6 +350,7 @@ def reliability(entries) -> dict[str, dict]:
 
 
 def _rate(rates: dict | None, name: str) -> float | None:
+    """Auto-generated docstring."""
     fact = (rates or {}).get(name)
     return fact.get("rate") if isinstance(fact, dict) else None
 

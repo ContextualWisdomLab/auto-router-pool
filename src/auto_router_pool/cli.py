@@ -125,6 +125,7 @@ from .tiers import (
 
 
 def default_home() -> Path:
+    """Auto-generated docstring."""
     override = os.environ.get("AUTO_POOL_HOME")
     if override:
         return Path(override)
@@ -133,6 +134,7 @@ def default_home() -> Path:
 
 @dataclass
 class Settings:
+    """Auto-generated docstring."""
     litellm_base: str = "http://127.0.0.1:4000"
     cliproxy_base: str = "http://127.0.0.1:8317"
     aa_base: str = aa.DEFAULT_BASE
@@ -144,6 +146,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, env_file: Path | None = None):
+        """Auto-generated docstring."""
         load_env(env_file)
         return cls(
             litellm_base=os.environ.get("LITELLM_BASE", cls.litellm_base),
@@ -356,6 +359,7 @@ def _rounded(value):
 
 
 def load_json(path: Path) -> dict:
+    """Auto-generated docstring."""
     data = jsonstore.read(path, {})
     return data if isinstance(data, dict) else {}
 
@@ -364,6 +368,7 @@ def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
 ):
+    """Auto-generated docstring."""
     state = {
         "fingerprint": fingerprint_value,
         "scores": hashes,
@@ -427,6 +432,7 @@ def linked_dimensions(router_name: str, distinct, survivors: dict) -> dict:
 
 
 def csv(value) -> tuple[str, ...]:
+    """Auto-generated docstring."""
     return tuple(part.strip() for part in (value or "").split(",") if part.strip())
 
 
@@ -454,10 +460,12 @@ class _Clock:
     """
 
     def __init__(self):
+        """Auto-generated docstring."""
         self._last = time.monotonic()
         self.spans: dict[str, float] = {}
 
     def mark(self, phase: str) -> None:
+        """Auto-generated docstring."""
         now = time.monotonic()
         self.spans[phase] = round(now - self._last, 1)
         self._last = now
@@ -557,6 +565,7 @@ def usable_micro(litellm, rows, candidates, requested, *, probe_failures=None,
 
 
 def parse_args(argv=None):
+    """Auto-generated docstring."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="write changes (default: preview)")
     parser.add_argument("--watch", action="store_true", help="skip refresh when catalogue and policy match")
@@ -666,6 +675,7 @@ def parse_args(argv=None):
 
 
 def run(args) -> int:
+    """Auto-generated docstring."""
     settings = Settings.from_env(args.env_file)
     if args.home:
         settings.home = args.home
@@ -1173,6 +1183,7 @@ def run(args) -> int:
     # Verdicts are consumed in catalogue order below, so the report keeps its
     # ordering and the first failure still stops nothing that came before it.
     def probe_group(name: str):
+        """Auto-generated docstring."""
         return name, probe_with_usage(litellm, name)
 
     eligible: list[str] = []
@@ -1197,6 +1208,7 @@ def run(args) -> int:
             probes.update(pool.map(probe_group, eligible))
 
     def fetch_variants(name: str):
+        """Auto-generated docstring."""
         base = base_models.get(name, name)
         slug = base.removesuffix(":free").split("/")[-1].replace(".", "-")
         variants, error = aa.get_variants(
@@ -2111,6 +2123,7 @@ def run(args) -> int:
 
 
 def main(argv=None) -> int:
+    """Auto-generated docstring."""
     return run(parse_args(argv))
 
 

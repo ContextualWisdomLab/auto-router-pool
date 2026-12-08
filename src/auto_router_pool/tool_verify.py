@@ -38,6 +38,7 @@ from .tool_sources import _atomic
 
 
 def _now_iso(now: float | None = None) -> str:
+    """Auto-generated docstring."""
     return datetime.datetime.fromtimestamp(
         time.time() if now is None else now, datetime.timezone.utc
     ).isoformat()
@@ -129,6 +130,7 @@ def _missing(answer: dict) -> bool:
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
+    """Auto-generated docstring."""
     patches = []
     for entry in answers:
         if entry["status"] not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
@@ -154,6 +156,7 @@ def _patches(answers: list[dict], checked_at: str) -> list[dict]:
 
 
 def _write(client, patch: dict) -> bool:
+    """Auto-generated docstring."""
     identifier = patch.get("deployment")
     if not identifier:
         return False

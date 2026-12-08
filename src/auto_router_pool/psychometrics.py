@@ -65,6 +65,7 @@ BASE_FORM_VERSION = 1
 
 
 def _measured(value) -> bool:
+    """Auto-generated docstring."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -80,6 +81,7 @@ def percentile_rank(scores):
         return lambda value: 0.0
 
     def rank(value: float) -> float:
+        """Auto-generated docstring."""
         low = bisect_left(ordered, value)
         high = bisect_right(ordered, value)
         return 100.0 * (low + 0.5 * (high - low)) / size
@@ -275,6 +277,7 @@ def equate(base_scores, current_scores, pairs):
         shift = points[0][1] - points[0][0]
 
         def shifted(value: float) -> float:
+            """Auto-generated docstring."""
             return _clamp(current(value) + shift)
 
         return shifted
@@ -283,6 +286,7 @@ def equate(base_scores, current_scores, pairs):
     ys = [point[1] for point in points]
 
     def mapped(value: float) -> float:
+        """Auto-generated docstring."""
         here = current(value)
         if here <= xs[0]:
             return _clamp(ys[0])
@@ -299,6 +303,7 @@ def equate(base_scores, current_scores, pairs):
 
 
 def _clamp(value: float) -> float:
+    """Auto-generated docstring."""
     return 0.0 if value < 0 else 100.0 if value > 100 else value
 
 
