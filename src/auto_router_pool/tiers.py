@@ -1059,6 +1059,36 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 picked = retry
                 receipt = retry_receipt
                 relaxed = True
+        # A tier with a single live member has no fallback inside the tier.
+        # Lower the floor by one more measured resolution step (the roster's
+        # own smallest gap) and re-solve, keeping the original members.
+        if len(picked) < 2 and not relaxed:
+            wider = slack
+            if isinstance(slack, dict):
+                wider = {k: (v or 0) + (v or assign_resolution(ladders) or 0) for k, v in slack.items()}
+            elif isinstance(slack, (int, float)):
+                step = assign_resolution(ladders) or 0
+                wider = float(slack) + float(step)
+            retry = members(
+                ladders, floor, mix,
+                allow=allow_model,
+                free_models=free_models,
+                caps=(caps or {}).get(role),
+                slack=wider,
+                admit=avail_admit,
+                report=None,
+            )
+            merged = []
+            seen = set()
+            for model, effort in list(picked) + list(retry):
+                if model in seen or model in skip:
+                    continue
+                seen.add(model)
+                merged.append((model, effort))
+            if len(merged) > len(picked):
+                picked = merged
+                relaxed = True
+                relaxed_floor = floor
         if constraints is not None:
             evidence_receipt = {
                 "router": name,
