@@ -162,6 +162,7 @@ a host schedules one entry point instead of a directory of scripts:
 | `--sync-batch` | register public batch models as `mode: batch` |
 | `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, and blank tool-calling flags |
 | `--tool-calling` | fill blank tool-calling flags from models.dev, OpenRouter and provider catalogues, then exit |
+| `--verify-tool-calling` | probe every unverified chat deployment's tool round-trip and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
@@ -194,6 +195,19 @@ be audited. The source payloads are cached for 24 hours under
 failed fetch falls back to a stale cache rather than blocking the run. Each run
 writes `<home>/tool-calling-report.json` with the per-row source and any patch or
 readback error.
+
+A catalogue claim is still a claim, so `--verify-tool-calling` proves the tool
+dimension on the deployment itself: every unverified chat deployment is sent one
+real tool round-trip pinned by `model_info.id`, and only a verified
+`supported`/`unsupported` answer is written to `model_info.tool_calling` (then
+read back). Coverage is denominator-first: the report names every chat
+deployment and puts each one in verified-supported, verified-unsupported, or
+`unresolved` with the probe's own reason (`http_429`, `unreachable`, fallback,
+timeout). Aliases, routers, blocked rows and non-chat operations are counted in
+`excluded` with their own reason, so no row disappears. A 429/5xx is never
+counted as unsupported. `--tool-probe-limit` bounds one run's round-trips (the
+rest stay on the worklist) and `--tool-probe-workers` bounds concurrency; the
+result is written to `<home>/tool-calling-verification.json`.
 
 `--sync-catalogs` also registers every model of any LiteLLM credential no
 dedicated syncer owns. The target list is derived from the registry on each run
@@ -996,7 +1010,8 @@ dependency.
 
 Flags: `--apply`, `--watch`, `--refresh-scores`, `--smoke`, `--verify`,
 `--prefix`, `--suffixes`, `--micro`, `--catalogue-proxy`, `--home`,
-`--env-file`, `--tool-calling`, `--refresh-tool-sources`.
+`--env-file`, `--tool-calling`, `--refresh-tool-sources`,
+`--verify-tool-calling`, `--tool-probe-limit`, `--tool-probe-workers`.
 `--micro` stays as an override, but no list is required: the light tiers are
 filled from the cheapest candidates the run already proved usable.
 
