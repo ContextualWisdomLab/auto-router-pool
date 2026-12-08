@@ -485,7 +485,8 @@ def redis_config(path: Path | None = None) -> dict:
 def redis_command(*args, config: dict | None = None,
                   container: str = REDIS_CONTAINER, timeout: int = 15):
     """One Redis command through the same TLS container the gateway uses."""
-    config = config or redis_config(REDIS_CONF)
+    if config is None:
+        config = redis_config(REDIS_CONF)
     commands = "AUTH " + json.dumps(config["requirepass"][0]) + "\n"
     commands += " ".join(json.dumps(str(arg)) for arg in args) + "\n"
     proc = subprocess.run(
@@ -512,7 +513,8 @@ def cooldown_lookup(rows: list[dict], config: dict | None = None) -> tuple[set[s
     _fail = (OSError, KeyError, IndexError, ValueError, TypeError, RuntimeError,
              subprocess.SubprocessError)
     try:
-        config = config or redis_config(REDIS_CONF)
+        if config is None:
+            config = redis_config(REDIS_CONF)
         identifiers: list[str] = []
         seen: set[str] = set()
         for row in rows or []:

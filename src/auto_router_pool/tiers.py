@@ -227,7 +227,8 @@ def _jsonable(value):
     return value
 
 
-def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None):
+def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
+                     caps=None):
     """The original coordinates, set to the strongest live candidate's scores.
 
     Availability is never relaxed. After every floor-qualified member has
@@ -235,6 +236,13 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None):
     model — not dropped unbounded, which would fill a hard tier with the
     cheapest weak model (ADR 0001: the floor is relaxed explicitly and
     reported, never silently swapped for the nearest model).
+
+    ``caps`` (an ``(input_ratio, output_ratio)`` ceiling tuple or ``None``)
+    is honoured: a candidate that cannot clear the price-per-index ceiling is
+    not allowed to set the relaxed floor, so the members solve that follows
+    can actually admit it. A ``None`` floor keeps the rung's full score
+    vector instead of collapsing it to the ``intel`` scalar, so task-dimension
+    ladders stay on their measured coordinates (PR 73 review).
     """
     skip = set(unavailable or ())
     asked = list(floor) if isinstance(floor, dict) else None
@@ -250,15 +258,27 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None):
             if reasons:
                 continue
         for rung in _rungs(variants or {}):
+            if caps is not None:
+                try:
+                    if not _within_caps(rung, caps):
+                        continue
+                except (TypeError, IndexError, KeyError):
+                    pass
             scores = _scores(rung)
             if asked:
                 if any(dimension not in scores for dimension in asked):
                     continue
                 candidate = {dimension: scores[dimension] for dimension in asked}
-                key = (rung["index"],)
+                key = (rung.get("index", 0),)
             else:
-                candidate = scores.get("intel", rung["index"])
-                key = (candidate,)
+                # Keep the measured vector for task-dimension ladders so they
+                # do not collapse to the aggregate ``intel`` scalar (which they
+                # may not carry); aggregate ladders keep the scalar index.
+                if scores and "intel" not in scores:
+                    candidate = dict(scores)
+                else:
+                    candidate = scores.get("intel", rung.get("index"))
+                key = (rung.get("index", 0),)
             if best_key is None or key > best_key:
                 best_key = key
                 best_floor = candidate
@@ -275,7 +295,7 @@ def _fill_live_siblings(
     live roster returns no fill; the caller withholds the tier.
     """
     relaxed_floor = _best_live_floor(
-        ladders, floor, unavailable, allow=allow, admit=admit,
+        ladders, floor, unavailable, allow=allow, admit=admit, caps=caps,
     )
     if relaxed_floor is None:
         return [], [], None
