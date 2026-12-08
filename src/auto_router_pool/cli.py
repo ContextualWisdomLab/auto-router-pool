@@ -1850,7 +1850,12 @@ def run(args) -> int:
         "max_input_tokens": {
             change["model_name"]: change["model_info"]["max_input_tokens"]
             for change in changes
-            if change.get("model_info")
+            if change.get("model_info") and "max_input_tokens" in change["model_info"]
+        },
+        "max_output_tokens": {
+            change["model_name"]: change["model_info"]["max_output_tokens"]
+            for change in changes
+            if change.get("model_info") and "max_output_tokens" in change["model_info"]
         },
     }
 
