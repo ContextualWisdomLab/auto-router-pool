@@ -223,7 +223,7 @@ def _record_advertised(constraints, router: str, tier: str, entries,
     note = {
         "advertised": advertised,
         "note": (
-            "model card advertises function calling; "
+            "model card or third-party directory advertises function calling; "
             "deployment round-trip unverified"
         ),
     }
