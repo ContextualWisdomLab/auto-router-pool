@@ -759,7 +759,12 @@ def add_exploration(router: str, tier_map: dict, models, evidence=None,
                     continue
                 if contracts.verdict(contract, evidence.get(model)):
                     continue
-            entries.append((model, None))
+            # Inherit the tier's reasoning effort instead of dropping it:
+            # an exploration model that lands in a tier whose members run at
+            # "max" must not silently lose that effort (and an empty
+            # litellm_params for it would let the gateway default take over).
+            tier_effort = next((eff for _, eff in entries if eff), None)
+            entries.append((model, tier_effort))
             have.add(model)
             added.append(model)
         if added and constraints is not None:

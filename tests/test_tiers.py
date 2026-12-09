@@ -601,7 +601,7 @@ class ExplorationSlotTest(unittest.TestCase):
         )
         self.assertEqual(
             tier_map[tiers.T_SIMPLE],
-            [("measured", "high"), ("stealth-a", None), ("stealth-b", None)],
+            [("measured", "high"), ("stealth-a", "high"), ("stealth-b", "high")],
         )
         # Media tiers are never an exploration target.
         self.assertEqual(tier_map[tiers.T_IMAGE], [("image", "high")])
@@ -625,7 +625,7 @@ class ExplorationSlotTest(unittest.TestCase):
             self.evidence(chat_row("no-tools", tools=False)),
         )
         self.assertEqual(
-            tier_map[tiers.T_SIMPLE], [("measured", "high"), ("no-tools", None)],
+            tier_map[tiers.T_SIMPLE], [("measured", "high"), ("no-tools", "high")],
         )
 
     def test_no_inventory_cannot_prove_a_contracted_tier(self):
