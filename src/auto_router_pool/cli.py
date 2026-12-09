@@ -574,6 +574,11 @@ def parse_args(argv=None):
         help="register public batch models as mode=batch and exit",
     )
     parser.add_argument(
+        "--sync-tool-claims", action="store_true",
+        help=("refresh tool-calling claims from public model directories and "
+              "record them on unverified deployments, then exit"),
+    )
+    parser.add_argument(
         "--maintenance", action="store_true",
         help="apply missing prompt_cache_key drops and exit",
     )
@@ -675,7 +680,7 @@ def run(args) -> int:
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune):
+            or args.tune or args.sync_tool_claims):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -685,6 +690,17 @@ def run(args) -> int:
         except (OSError, ValueError):
             prices = {}
         output = {}
+        if args.sync_catalogs or args.sync_tool_claims:
+            # Public directories describe the model, not the deployment, and
+            # their positive tool-calling claims are the only evidence many
+            # routes ever get. The fetch keeps its own cadence: the frequent
+            # refresh consumes this cache instead of calling the directories.
+            from . import tool_claims
+
+            output["tool_claims"] = tool_claims.sync(
+                litellm, rows, settings.home, prices=prices,
+                apply=args.apply, force=args.sync_tool_claims,
+            )
         if args.sync_catalogs:
             output["catalogs"] = sync_provider_catalogs(
                 litellm, settings.home, rows, prices, apply=args.apply
@@ -854,6 +870,20 @@ def run(args) -> int:
                 }
                 for guest in guests
             ]
+
+    # A model whose tool support no probe has measured can still enter a tool
+    # tier when a public directory describes it. The directory fetch runs on
+    # the slow catalogue cadence; here the cache is recorded on the deployment,
+    # so every later stage -- including the applied-config integrity re-check --
+    # reads the same weaker evidence. A verified record is never rewritten.
+    from . import tool_claims
+
+    tool_claim_report = tool_claims.record(
+        litellm, rows, settings.home, apply=args.apply
+    )
+    if args.apply and tool_claim_report.get("patched"):
+        rows = models(litellm)
+    clock.mark("tool_claims")
 
     # A one-token probe is a sample, not the truth about a busy model. Read the
     # real traffic log once per run so a model that is answering requests right
@@ -1767,6 +1797,7 @@ def run(args) -> int:
         "batch_models": batch_models(rows),
         "guests": guest_results,
         "catalog_sync": catalog_sync,
+        "tool_claims": tool_claim_report,
         "retirements": retirement_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,

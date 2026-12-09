@@ -18,12 +18,13 @@ tool support. The verified record is ``model_info.tool_calling``::
     {"tool_calling": {"status": "supported", "verified": true,
                       "method": "tool_roundtrip", "checked_at": "..."}}
 
-An advertised flag without that record is weaker evidence, not verified proof:
+An advertised claim without that record is weaker evidence, not verified proof:
 when the deployment is unverified and its model card affirmatively advertises
-function calling, a tool-required tier may admit it and the receipt names it as
-``advertised``. A verified ``unsupported`` result always wins, and a deployment
-with neither a verified record nor an affirmative card claim stays ``unknown``
-and is excluded.
+function calling -- or a public model directory records a positive claim in
+``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- a tool-required
+tier may admit it and the receipt names it as ``advertised``. A verified
+``unsupported`` result always wins, and a deployment with neither a verified
+record nor an affirmative claim stays ``unknown`` and is excluded.
 
 Reference (checked 2026-12-06, context for the current pinned engine):
 
@@ -153,9 +154,9 @@ def tool_status(info: dict) -> str:
     """Verified tool-calling status of one deployment.
 
     Only a record that explicitly says it was verified counts. An advertised
-    ``supports_function_calling`` flag is a claim about the model, not a
-    measurement of this adapter and version, so it never becomes ``supported``
-    on its own.
+    ``supports_function_calling`` flag or a third-party directory claim is a
+    claim about the model, not a measurement of this adapter and version, so it
+    never becomes ``supported`` on its own.
     """
     record = info.get("tool_calling")
     if isinstance(record, dict):
@@ -163,6 +164,22 @@ def tool_status(info: dict) -> str:
         if status in (SUPPORTED, UNSUPPORTED) and record.get("verified") is True:
             return status
     return UNKNOWN
+
+
+def advertised_claim(info: dict) -> dict | None:
+    """The third-party directory claim stored on an unverified deployment.
+
+    ``tool_claims`` writes positive claims from public directories into
+    ``model_info.tool_calling_advertised``. Only a positive claim counts, and
+    it is deliberately not a verified record: a deployment round-trip still
+    outranks it, and the sources travel with the claim so a receipt can name
+    the weaker evidence that admitted the member.
+    """
+    record = info.get("tool_calling_advertised")
+    if isinstance(record, dict) and record.get("verified") is not True:
+        if str(record.get("status") or "").strip().lower() == SUPPORTED:
+            return record
+    return None
 
 
 def deployment(row: dict) -> dict:
@@ -191,16 +208,29 @@ def deployment(row: dict) -> dict:
         operations[operation] = {"output": family, "conflict": conflict}
     tools = tool_status(info)
     advertised = info.get("supports_function_calling")
+    claim = advertised_claim(info)
     return {
         "deployment": identifier,
         "blocked": blocked,
         "operations": operations,
         "tools": tools,
         "advertised_tools": advertised,
+        # The directory claim, when one exists, so the tier receipt and the
+        # audit can say which weaker evidence admitted the member.
+        "tool_claim": (
+            {
+                "sources": sorted(claim.get("sources") or []) or [
+                    str(claim.get("source") or "third_party")
+                ],
+                "matched": claim.get("matched") or {},
+                "checked_at": claim.get("checked_at"),
+            }
+            if claim is not None else None
+        ),
         "tool_evidence": (
             SUPPORTED if tools == SUPPORTED
             else UNSUPPORTED if tools == UNSUPPORTED
-            else ADVERTISED if advertised is True
+            else ADVERTISED if advertised is True or claim is not None
             else UNKNOWN
         ),
     }
@@ -270,9 +300,10 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             and item.get("tools") != SUPPORTED
             and item.get("tool_evidence") != ADVERTISED
         ):
-            # Verified > advertised > unknown. A model card that says the model
-            # supports function calling resolves an unverified deployment; a
-            # verified ``unsupported`` result (or no card claim) does not.
+            # Verified > advertised > unknown. A model card or a public model
+            # directory that says the model supports function calling resolves
+            # an unverified deployment; a verified ``unsupported`` result (or
+            # no affirmative claim) does not.
             reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
     return reasons
 

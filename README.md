@@ -238,7 +238,28 @@ non-empty final answer. The verified outcome is stored as
 `supports_function_calling` flag is recorded as advisory and never satisfies the
 row, because LiteLLM's `supported_endpoints`/`mode` are informational and the
 model-level helper does not prove this deployment's adapter executes a tool
-loop. A tier with no admissible candidate is withheld with its reasons, and
+loop.
+
+Most routes never get that round-trip: the probe is rate-limited, the route is
+new, or the catalogue describes only the model. A tool-required tier then
+excludes a capable model, which is a selection loss rather than a safety gain.
+So a deployment with no verified record can be admitted on a **third-party
+directory claim** instead: `models.dev` (`tool_call`), OpenRouter's
+`/api/v1/models` (`tools` in `supported_parameters`) and the pinned LiteLLM
+price map (`supports_function_calling`) are fetched by
+`--sync-tool-claims` (also part of `--sync-catalogs`), matched by normalised
+model name — publisher prefix, routing/effort suffix and punctuation removed,
+never fuzzy — and stored on the deployment as
+`model_info.tool_calling_advertised`. The claim keeps its sources, matched
+ids and fetch time, never overwrites a verified record, and is withdrawn
+(`status: unknown`) when no source lists the model any more. It is advertised
+evidence like a model card: `contracts.tool_status` still reports the
+round-trip only, a verified `unsupported` result always wins, and the tier
+receipt names the weaker evidence that admitted the member. The frequent
+refresh consumes the cached claims rather than calling the directories, which
+keep a 24-hour TTL.
+
+A tier with no admissible candidate is withheld with its reasons, and
 `--verify` re-reads the applied tier map and reports every member that violates
 the table (`contract_violations`). See
 [`docs/capability-contracts.md`](docs/capability-contracts.md) for the table,
