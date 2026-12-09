@@ -124,6 +124,7 @@ class Goal:
             self.banned = [was or missed for was, missed in zip(self.banned, missing)]
 
     def _column(self, values):
+        """Auto-generated docstring."""
         size = len(self.names)
         column = [float(value) for value in values]
         missing = [False] * min(len(column), size)
@@ -133,6 +134,7 @@ class Goal:
         return column[:size], (missing + [False] * size)[:size]
 
     def column(self, name: str) -> list[float]:
+        """Auto-generated docstring."""
         return list(getattr(self, name))
 
     def run_usd(self) -> list[float]:
@@ -150,6 +152,7 @@ class Goal:
         ]
 
     def __len__(self) -> int:
+        """Auto-generated docstring."""
         return len(self.names)
 
 
@@ -182,6 +185,7 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
+        """Auto-generated docstring."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -244,6 +248,7 @@ def _pool_rows(goals: dict, pairs: list):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
+        """Auto-generated docstring."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -258,7 +263,8 @@ def _pool_rows(goals: dict, pairs: list):
 def choose_pool(goals: dict, volumes: dict | None = None,
                 reserve: tuple[str, set] | None = None,
                 detail: bool = False, relaxed: list | None = None,
-                pins: dict | None = None) -> dict | None:
+                pins: dict | None = None,
+                families: dict | None = None) -> dict | None:
     """Every role at once, minimising the pool's total expected spend.
 
         minimise   sum_{r,c} calls[r] * expected USD[r, c] * x[r, c]
@@ -349,7 +355,9 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     priority = {"premium": 0, "primary": 1, "runner_up": 2, "budget": 3}
     holders: dict[str, dict[str, list[int]]] = {}
     for position, (role, index) in enumerate(pairs):
-        by_role = holders.setdefault(goals[role].names[index], {})
+        model = goals[role].names[index]
+        family = (families or {}).get(model, model)
+        by_role = holders.setdefault(family, {})
         by_role.setdefault(role, []).append(position)
     distinct_rows: dict[int, set[int]] = {}
     for by_role in holders.values():
@@ -383,6 +391,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             constrain(row, 1.0, 1.0)
 
     def solve(active_rows, active_lows, active_highs):
+        """Auto-generated docstring."""
         result = milp(
             c=cost,
             constraints=LinearConstraint(
@@ -394,6 +403,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         return result if result.success else None
 
     def without(drop):
+        """Auto-generated docstring."""
         keep = [index for index in range(len(rows)) if index not in drop]
         return (
             [rows[index] for index in keep],

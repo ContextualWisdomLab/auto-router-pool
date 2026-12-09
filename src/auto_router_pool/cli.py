@@ -24,6 +24,8 @@ from . import contracts
 from . import coverage
 from . import jsonstore
 from . import retirements
+from . import tool_sources
+from . import tool_verify
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -41,6 +43,7 @@ from .apply import (
     backup,
     classifier_drift,
     context_drift,
+    suffix_drift,
     clear_auto_fallback,
     ensure_tier_fallbacks,
     plan,
@@ -70,6 +73,7 @@ from .maintenance import (
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
+    routing_suffix_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
     cooldown_lookup,
@@ -123,6 +127,7 @@ from .tiers import (
 
 
 def default_home() -> Path:
+    """Auto-generated docstring."""
     override = os.environ.get("AUTO_POOL_HOME")
     if override:
         return Path(override)
@@ -131,6 +136,7 @@ def default_home() -> Path:
 
 @dataclass
 class Settings:
+    """Auto-generated docstring."""
     litellm_base: str = "http://127.0.0.1:4000"
     cliproxy_base: str = "http://127.0.0.1:8317"
     aa_base: str = aa.DEFAULT_BASE
@@ -142,6 +148,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, env_file: Path | None = None):
+        """Auto-generated docstring."""
         load_env(env_file)
         return cls(
             litellm_base=os.environ.get("LITELLM_BASE", cls.litellm_base),
@@ -192,6 +199,25 @@ def discover(client: Client, prefix: str = "", suffixes=()) -> list[str]:
     """Catalogue model ids from an optional catalogue proxy."""
     payload = client.get("/v1/models")
     return filtered([item["id"] for item in payload.get("data", [])], prefix, suffixes)
+
+
+def exploration_groups(names, candidates, reachable, stealth, free, rows,
+                       catalog=None) -> list[str]:
+    """Groups an exploration slot may carry, in deterministic order.
+
+    An exploration slot is a routing decision, so it asks the same availability
+    question every measured member answers: the group must have replied to this
+    run's chat probe (``reachable``). Without that, a withdrawn stealth listing
+    or a free route whose key is exhausted filled the slot, and the tier carried
+    a model no request could reach. A measured candidate never needs the slot.
+    """
+    return sorted(
+        name for name in names
+        if name not in candidates
+        and name in reachable
+        and (name in stealth or name in free)
+        and chat_capable(rows, name, catalog)
+    )
 
 
 def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
@@ -335,6 +361,7 @@ def _rounded(value):
 
 
 def load_json(path: Path) -> dict:
+    """Auto-generated docstring."""
     data = jsonstore.read(path, {})
     return data if isinstance(data, dict) else {}
 
@@ -343,6 +370,7 @@ def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
 ):
+    """Auto-generated docstring."""
     state = {
         "fingerprint": fingerprint_value,
         "scores": hashes,
@@ -406,6 +434,7 @@ def linked_dimensions(router_name: str, distinct, survivors: dict) -> dict:
 
 
 def csv(value) -> tuple[str, ...]:
+    """Auto-generated docstring."""
     return tuple(part.strip() for part in (value or "").split(",") if part.strip())
 
 
@@ -433,10 +462,12 @@ class _Clock:
     """
 
     def __init__(self):
+        """Auto-generated docstring."""
         self._last = time.monotonic()
         self.spans: dict[str, float] = {}
 
     def mark(self, phase: str) -> None:
+        """Auto-generated docstring."""
         now = time.monotonic()
         self.spans[phase] = round(now - self._last, 1)
         self._last = now
@@ -536,6 +567,7 @@ def usable_micro(litellm, rows, candidates, requested, *, probe_failures=None,
 
 
 def parse_args(argv=None):
+    """Auto-generated docstring."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="write changes (default: preview)")
     parser.add_argument("--watch", action="store_true", help="skip refresh when catalogue and policy match")
@@ -568,6 +600,29 @@ def parse_args(argv=None):
     parser.add_argument(
         "--sync-catalogs", action="store_true",
         help="sync the Cursor, Anthropic and CLIProxy catalogues and exit",
+    )
+    parser.add_argument(
+        "--tool-calling", action="store_true",
+        help="fill missing tool-calling flags from public and provider catalogues, then exit",
+    )
+    parser.add_argument(
+        "--refresh-tool-sources", action="store_true",
+        help="ignore the cached public tool-calling catalogues",
+    )
+    parser.add_argument(
+        "--verify-tool-calling", action="store_true",
+        help=(
+            "probe every chat deployment with no tool information and exit; "
+            "--apply removes a confirmed 404 deployment"
+        ),
+    )
+    parser.add_argument(
+        "--tool-probe-limit", type=int, default=None,
+        help="probe at most this many deployments this run",
+    )
+    parser.add_argument(
+        "--tool-probe-workers", type=int, default=4,
+        help="concurrent tool round-trips (default 4)",
     )
     parser.add_argument(
         "--sync-batch", action="store_true",
@@ -627,6 +682,7 @@ def parse_args(argv=None):
 
 
 def run(args) -> int:
+    """Auto-generated docstring."""
     settings = Settings.from_env(args.env_file)
     if args.home:
         settings.home = args.home
@@ -680,7 +736,8 @@ def run(args) -> int:
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune or args.sync_tool_claims):
+            or args.tune or args.sync_tool_claims or args.tool_calling
+            or args.verify_tool_calling):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -725,6 +782,13 @@ def run(args) -> int:
             output["provider_prefix"] = provider_prefix_pass(
                 litellm, rows, apply=args.apply
             )
+            output["routing_suffix"] = routing_suffix_pass(
+                litellm, rows, apply=args.apply
+            )
+            if args.apply and any(
+                change["action"] == "updated" for change in output["routing_suffix"]
+            ):
+                rows = models(litellm)
             output["context_sync"] = context_sync_pass(
                 litellm, rows, prices, apply=args.apply
             )
@@ -766,6 +830,36 @@ def run(args) -> int:
                 return 1
         if args.tune:
             output["tuning"] = tuning.tune(litellm, apply=args.apply)
+        if args.sync_catalogs or args.tool_calling:
+            # A catalogue sync is already a network maintenance pass; filling
+            # the blank tool flags here keeps the hourly job the only schedule
+            # an operator needs. A failed source is reported, never raised.
+            if args.apply:
+                # The provider syncs above may have registered deployments
+                # after ``rows`` was read; enrich the registry they produced.
+                fresh = litellm.get("/model/info")
+                if fresh.get("error_status") is None and isinstance(
+                    fresh.get("data"), list
+                ):
+                    rows = fresh["data"]
+            output["tool_calling"] = tool_sources.enrich(
+                litellm, rows, settings.home, apply=args.apply,
+                refresh=args.refresh_tool_sources,
+            )
+        if args.verify_tool_calling:
+            # Every chat deployment is probed, not only the ones a catalogue
+            # happened to name. The report keeps the unresolved ones on a
+            # worklist with the probe's own reason instead of counting silence
+            # as coverage.
+            verify_aliases = retirements.current_aliases(litellm)
+            if verify_aliases is None:
+                verify_aliases = retirements.derived_aliases(rows)
+            output["tool_verification"] = tool_verify.verify(
+                litellm, rows, settings.home,
+                aliases=set(verify_aliases or ()), apply=args.apply,
+                limit=args.tool_probe_limit,
+                workers=args.tool_probe_workers,
+            )
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
@@ -1036,6 +1130,9 @@ def run(args) -> int:
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
+    # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
+    # cannot see either: rebuild it under the canonical name (ADR 0008).
+    routing_suffix_drift = bool(suffix_drift(rows, ROUTERS))
     if (
         args.watch
         and not fallback_pending
@@ -1045,6 +1142,7 @@ def run(args) -> int:
         and not classifier_drift(rows, ROUTERS, catalog)
         and not retirement_drift
         and not alias_drift
+        and not routing_suffix_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
@@ -1129,6 +1227,7 @@ def run(args) -> int:
     # Verdicts are consumed in catalogue order below, so the report keeps its
     # ordering and the first failure still stops nothing that came before it.
     def probe_group(name: str):
+        """Auto-generated docstring."""
         return name, probe_with_usage(litellm, name)
 
     eligible: list[str] = []
@@ -1153,6 +1252,7 @@ def run(args) -> int:
             probes.update(pool.map(probe_group, eligible))
 
     def fetch_variants(name: str):
+        """Auto-generated docstring."""
         base = base_models.get(name, name)
         slug = base.removesuffix(":free").split("/")[-1].replace(".", "-")
         variants, error = aa.get_variants(
@@ -1229,6 +1329,35 @@ def run(args) -> int:
         # anything.
         rows = models(litellm)
         current_fp = fingerprint(rows, names)
+
+    # Tool evidence is a coefficient of the membership program: a group reaches
+    # a tool-bearing tier only when every live deployment proves a round-trip,
+    # and a card flag is not proof. So one unverified deployment drops the whole
+    # group -- which is exactly how a reachable free model disappears from every
+    # tool tier. Probe the groups this run can route, here, before the contract
+    # inventory is compiled, so a missing cell is measured instead of planned
+    # around. This is the tick-level invocation of the same pass that
+    # ``--verify-tool-calling`` runs over the whole registry.
+    tool_evidence = None
+    if scored:
+        tool_evidence = tool_verify.verify(
+            litellm, rows, settings.home,
+            aliases=set(group_aliases or ()),
+            apply=args.apply,
+            limit=args.tool_probe_limit,
+            workers=args.tool_probe_workers,
+            groups=set(scored),
+            include_claims=True,
+            # The plan carries the summary; the whole-registry coverage receipt
+            # written by ``--verify-tool-calling`` must not be narrowed to this
+            # tick's routed groups.
+            write_report=False,
+        )
+        if args.apply and (tool_evidence["written"] or tool_evidence["removed"]):
+            # The contract below reads these rows; a written record the rows do
+            # not carry yet would keep the group excluded for one more tick.
+            rows = models(litellm)
+            current_fp = fingerprint(rows, names)
 
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
@@ -1311,6 +1440,8 @@ def run(args) -> int:
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
             gaps=role_gaps,
+            # A group scored from another's ladder is the same evidence.
+            sources=base_models,
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
@@ -1523,6 +1654,17 @@ def run(args) -> int:
     # its reason for the report.
     contract_excluded: list[dict] = []
     capability_evidence = contracts.inventory(rows)
+    # A stealth listing or an unmeasured free route has no AA page yet, so it
+    # never becomes a score-equal member. It is still part of the pool: the
+    # exploration slot carries it into each text tier, where traffic measures
+    # it and the next plan can compare it on real scores.
+    stealth = {
+        row.get("model_name") for row in rows
+        if (row.get("model_info") or {}).get("openrouter_stealth_id")
+    }
+    exploration = exploration_groups(
+        names, candidates, set(scored), stealth, free, rows, catalog,
+    )
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1544,6 +1686,7 @@ def run(args) -> int:
         excluded=contract_excluded,
         constraints=tier_constraints,
         merged=merged_survivors,
+        exploration=exploration,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
@@ -1772,6 +1915,20 @@ def run(args) -> int:
             "efforts": dict(router_map["auto"].get(FRONTIER, ())),
         },
         "specialized": specialized,
+        # The tool evidence the tiers were compiled from: how many of the routed
+        # groups' deployments were measured this tick and what the probe could
+        # not answer. A group dropped for ``tools_unknown`` is explained here
+        # rather than looking like a model the roster does not carry.
+        "tool_evidence": (
+            {
+                key: tool_evidence[key]
+                for key in (
+                    "probed", "probe_supported", "probe_unsupported",
+                    "probe_unknown", "written", "removed", "unresolved",
+                    "coverage",
+                )
+            } if tool_evidence is not None else None
+        ),
         # Free groups the pool cannot route yet, so a registered-but-blocked or
         # still-unmeasured free model is visible instead of silently absent.
         "free_gaps": free_gaps(rows, candidates, observed_usage),
@@ -1909,7 +2066,12 @@ def run(args) -> int:
         "max_input_tokens": {
             change["model_name"]: change["model_info"]["max_input_tokens"]
             for change in changes
-            if change.get("model_info")
+            if change.get("model_info") and "max_input_tokens" in change["model_info"]
+        },
+        "max_output_tokens": {
+            change["model_name"]: change["model_info"]["max_output_tokens"]
+            for change in changes
+            if change.get("model_info") and "max_output_tokens" in change["model_info"]
         },
     }
 
@@ -2006,6 +2168,7 @@ def run(args) -> int:
 
 
 def main(argv=None) -> int:
+    """Auto-generated docstring."""
     return run(parse_args(argv))
 
 

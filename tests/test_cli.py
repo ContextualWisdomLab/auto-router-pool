@@ -90,6 +90,43 @@ class CatalogueTest(unittest.TestCase):
                          ["brand-2-sol"])
 
 
+class ExplorationTest(unittest.TestCase):
+    @staticmethod
+    def chat(name):
+        return {
+            "model_name": name,
+            "litellm_params": {"model": "openrouter/" + name},
+            "model_info": {"mode": "chat", "max_input_tokens": 200000},
+        }
+
+    def test_an_unreachable_free_route_does_not_take_the_slot(self):
+        # The live plan filled the slot with a withdrawn free route and a
+        # stealth listing whose upstream answered 403; the tier then carried a
+        # model no request could reach. Reachability is the same evidence a
+        # measured member needs.
+        rows = [self.chat("flint-latest"), self.chat("ergo-1.0:free"),
+                self.chat("tinsel-alpha"), self.chat("k-exaone_v2.5")]
+        found = cli.exploration_groups(
+            names=["k-exaone_v2.5", "flint-latest", "ergo-1.0:free",
+                   "tinsel-alpha"],
+            candidates={"k-exaone_v2.5"},
+            reachable={"k-exaone_v2.5", "flint-latest"},
+            stealth={"tinsel-alpha"},
+            free={"flint-latest", "ergo-1.0:free", "tinsel-alpha"},
+            rows=rows,
+        )
+        self.assertEqual(found, ["flint-latest"])
+
+    def test_a_measured_candidate_never_needs_the_slot(self):
+        rows = [self.chat("flint-latest")]
+        found = cli.exploration_groups(
+            names=["flint-latest"], candidates={"flint-latest"},
+            reachable={"flint-latest"}, stealth=set(),
+            free={"flint-latest"}, rows=rows,
+        )
+        self.assertEqual(found, [])
+
+
 class SettingsTest(unittest.TestCase):
     def test_home_honours_environment(self):
         with mock.patch.dict(os.environ, {"AUTO_POOL_HOME": "/tmp/arp"}):
