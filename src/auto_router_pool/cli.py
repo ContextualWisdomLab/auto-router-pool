@@ -1464,7 +1464,7 @@ def run(args) -> int:
     # Router maintenance writes only after the role program has produced a
     # complete assignment; a rejected plan must leave the live router untouched.
     if args.apply:
-        tier_fallbacks = ensure_tier_fallbacks(litellm, rows, catalog=catalog)
+        tier_fallbacks = ensure_tier_fallbacks(litellm, rows, catalog=catalog, apply=True)
         router_cooldowns = exempt_router_cooldowns(
             litellm, rows, settings.home, apply=True
         )
