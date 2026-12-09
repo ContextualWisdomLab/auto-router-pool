@@ -875,9 +875,15 @@ def roles(ladders: dict, previous: dict | None = None,
         raise RoleAssignmentFailed(
             "role_assignment_no_solution:" + "+".join(sorted(goals))
         )
-    for role, (candidates, _) in goals.items():
-        found = candidates[picked[role]]
-        plans[role] = (found[0], None, found[1]["index"], found[1])
+    for role, (candidates, goal) in goals.items():
+        index = picked.get(role)
+        if not isinstance(index, int) or not 0 <= index < len(candidates):
+            raise RoleAssignmentFailed(f"role_assignment_invalid_solution:{role}")
+        name, rung = candidates[index]
+        if any(_scores(rung).get(dimension, float("-inf")) < floor
+               for dimension, floor in goal.floors.items()):
+            raise RoleAssignmentFailed(f"role_assignment_quality_floor:{role}")
+        plans[role] = (name, None, rung["index"], rung)
     return plans
 
 
