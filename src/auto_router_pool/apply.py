@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .catalog import strip_routing_suffix
 from .pool import decision_classifier, row_kind
 from . import contracts
 from .tiers import MIN_TIER_DEFINITIONS, build, publishable
@@ -151,6 +152,40 @@ def context_drift(rows: list[dict], names=()) -> list[str]:
             continue
         cap = context_cap(rows, tiers)
         if cap is not None and (row.get("model_info") or {}).get("max_input_tokens") != cap:
+            drift.append(row["model_name"])
+    return drift
+
+
+def suffix_drift(rows: list[dict], names=()) -> list[str]:
+    """Routers still publishing a provider-routing suffix in their tiers.
+
+    ``build`` strips ``-openrouter``/``-nim`` on every write from now on, but a
+    registry written before that rule still names e.g. ``lfm-3-1.7b-openrouter``
+    in ``tiers``/``tier_model_configs``. That is drift, not a preference: the
+    live map must be rebuilt even when the catalogue fingerprint is unchanged,
+    so ``--watch`` cannot sleep through it (ADR 0008).
+    """
+    watched = set(names)
+    drift = []
+    for row in rows:
+        if watched and row["model_name"] not in watched:
+            continue
+        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+        names_seen = [
+            model
+            for entries in (config.get("tiers") or {}).values()
+            for model in entries or []
+            if model
+        ]
+        names_seen += [
+            str(entry.get("model_name") or "")
+            for entries in (config.get("tier_model_configs") or {}).values()
+            for entry in entries or []
+            if isinstance(entry, dict)
+        ]
+        if config.get("default_model"):
+            names_seen.append(str(config["default_model"]))
+        if any(strip_routing_suffix(name) != name for name in names_seen):
             drift.append(row["model_name"])
     return drift
 

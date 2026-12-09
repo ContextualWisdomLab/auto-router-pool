@@ -1251,7 +1251,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         is_embedding = mode == "embedding"
 
         if previous:
-            public = previous["model_name"]
+            public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if "lm_studio/" + upstream_id in manual_routes:
                 continue
@@ -2298,7 +2298,7 @@ def plan_credential_models(
             raise ValueError(f"ambiguous auto-synced route for {credential}/{uid}")
         previous = owned[0] if owned else None
         if previous:
-            public = previous["model_name"]
+            public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if any(
                 (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
@@ -2739,7 +2739,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
                 params[key] = value
                 changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": previous.get("model_name"),
+                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):

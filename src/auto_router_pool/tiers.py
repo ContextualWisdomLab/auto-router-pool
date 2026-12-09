@@ -47,6 +47,7 @@ from .assign import (
     place,
     resolution as assign_resolution,
 )
+from .catalog import strip_routing_suffix
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
@@ -759,7 +760,12 @@ def add_exploration(router: str, tier_map: dict, models, evidence=None,
                     continue
                 if contracts.verdict(contract, evidence.get(model)):
                     continue
-            entries.append((model, None))
+            # Inherit the tier's reasoning effort instead of dropping it:
+            # an exploration model that lands in a tier whose members run at
+            # "max" must not silently lose that effort (and an empty
+            # litellm_params for it would let the gateway default take over).
+            tier_effort = next((eff for _, eff in entries if eff), None)
+            entries.append((model, tier_effort))
             have.add(model)
             added.append(model)
         if added and constraints is not None:
@@ -810,7 +816,20 @@ def seed_missing_tiers(router: str, tier_map: dict, models, evidence=None,
             added.append(model)
         if not added:
             continue
-        tier_map[tier] = [(model, None) for model in added]
+        # An empty tier has no members to inherit an effort from, so take
+        # the router's dominant effort over its populated text tiers. A
+        # seeded model must never publish with {} litellm_params while its
+        # siblings carry a tier effort (the same class of bug as an
+        # exploration slot that dropped the tier effort).
+        seeded_effort = None
+        counts: dict[str, int] = {}
+        for entries in (tier_map or {}).values():
+            for _, eff in entries or []:
+                if eff:
+                    counts[eff] = counts.get(eff, 0) + 1
+        if counts:
+            seeded_effort = max(sorted(counts), key=counts.__getitem__)
+        tier_map[tier] = [(model, seeded_effort) for model in added]
         if constraints is not None:
             constraints.append({
                 "router": router,
@@ -1570,21 +1589,32 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
     """``(tiers, tier_model_configs)`` exactly as LiteLLM stores them.
 
     ``supports`` maps a model to the efforts it declares; an entry with no
-    declaration keeps the tier's effort unchanged.
+    declaration keeps the tier's effort unchanged. A provider-routing suffix
+    (``-openrouter``/``-nim``) is never published: a tier is written under the
+    canonical group name, so ``lfm-3-1.7b-openrouter`` reaches LiteLLM only as
+    ``lfm-3-1.7b`` (ADR 0008).
     """
     supports = supports or {}
-    tiers = {name: [model for model, _ in entries] for name, entries in tier_map.items()}
-    configs = {
-        name: [
-            {
-                "model_name": model,
+    tiers = {}
+    configs = {}
+    for name, entries in tier_map.items():
+        published_names: list[str] = []
+        published_configs: list[dict] = []
+        seen: set[str] = set()
+        for model, effort in entries:
+            public = strip_routing_suffix(model)
+            if not public or public in seen:
+                continue
+            seen.add(public)
+            published_names.append(public)
+            published_configs.append({
+                "model_name": public,
                 "litellm_params": (
-                    {"reasoning_effort": clamp_effort(effort, supports.get(model))}
+                    {"reasoning_effort": clamp_effort(
+                        effort, supports.get(model) or supports.get(public))}
                     if effort else {}
                 ),
-            }
-            for model, effort in entries
-        ]
-        for name, entries in tier_map.items()
-    }
+            })
+        tiers[name] = published_names
+        configs[name] = published_configs
     return tiers, configs

@@ -421,6 +421,29 @@ class BuildTest(unittest.TestCase):
             {"model_name": "b", "litellm_params": {"reasoning_effort": "medium"}},
         )
 
+    def test_build_strips_routing_suffix_from_existing_tier_entries(self):
+        tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "max"),
+                               ("lfm-3-1.7b", "max"),
+                               ("llama-nim", "high")]}
+        built, configs = tiers.build(tier_map)
+        self.assertEqual(built, {"SIMPLE": ["lfm-3-1.7b", "llama"]})
+        self.assertEqual(
+            configs["SIMPLE"][0],
+            {"model_name": "lfm-3-1.7b",
+             "litellm_params": {"reasoning_effort": "max"}},
+        )
+        self.assertEqual(
+            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "high"}
+        )
+
+    def test_build_supports_fall_back_to_canonical_name(self):
+        tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "medium")]}
+        _, configs = tiers.build(
+            tier_map, {"lfm-3-1.7b": {"low", "high", "max"}})
+        self.assertEqual(
+            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
+        )
+
     def test_effort_is_clamped_to_a_model_declared_ladder(self):
         tier_map = {"SIMPLE": [("k-exaone", "medium"), ("other", "medium")]}
         _, configs = tiers.build(tier_map, {"k-exaone": {"low", "high", "max"}})
@@ -438,6 +461,28 @@ class BuildTest(unittest.TestCase):
         routers = tiers.routers("p", "m", "b", "r", ("only-one",))
         for entries in routers["auto"].values():
             self.assertTrue(all(name for name, _ in entries))
+
+
+
+
+class ClampEffortPropertyTest(unittest.TestCase):
+    def test_supported_effort_unchanged(self):
+        from auto_router_pool.tiers import clamp_effort
+        for eff in ("low", "medium", "high", "max"):
+            self.assertEqual(clamp_effort(eff, {eff}), eff)
+
+    def test_empty_allowed_returns_input(self):
+        from auto_router_pool.tiers import clamp_effort
+        self.assertEqual(clamp_effort("high", None), "high")
+        self.assertEqual(clamp_effort("high", set()), "high")
+
+    def test_result_in_allowed(self):
+        from auto_router_pool.tiers import clamp_effort
+        allowed = {"low", "high", "max"}
+        for eff in ("medium", "xhigh", "low"):
+            r = clamp_effort(eff, allowed)
+            self.assertIn(r, allowed)
+
 
 
 if __name__ == "__main__":
@@ -601,7 +646,7 @@ class ExplorationSlotTest(unittest.TestCase):
         )
         self.assertEqual(
             tier_map[tiers.T_SIMPLE],
-            [("measured", "high"), ("stealth-a", None), ("stealth-b", None)],
+            [("measured", "high"), ("stealth-a", "high"), ("stealth-b", "high")],
         )
         # Media tiers are never an exploration target.
         self.assertEqual(tier_map[tiers.T_IMAGE], [("image", "high")])
@@ -625,7 +670,7 @@ class ExplorationSlotTest(unittest.TestCase):
             self.evidence(chat_row("no-tools", tools=False)),
         )
         self.assertEqual(
-            tier_map[tiers.T_SIMPLE], [("measured", "high"), ("no-tools", None)],
+            tier_map[tiers.T_SIMPLE], [("measured", "high"), ("no-tools", "high")],
         )
 
     def test_no_inventory_cannot_prove_a_contracted_tier(self):
