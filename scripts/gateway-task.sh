@@ -22,6 +22,12 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 cd "$root" || exit 1
 
 gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || gitdir="$root/.git"
+record_tick=false
+if [[ "${1:-}" == --read-receipt || "${1:-}" == --record-receipt ]]; then
+    source "$root/scripts/tick-receipt.sh" || exit 1
+    tick_option "$gitdir/auto-router-pool-gateway.receipt" "$@"
+    shift
+fi
 
 # Hold the repository lock from the fetch until this process exits (fd 9
 # survives the exec below), so `scripts/git-pull.sh` can never fast-forward the
@@ -34,7 +40,14 @@ if ! flock -w 120 9; then
     exit 0
 fi
 
-git fetch --quiet origin main 2>/dev/null
+if "$record_tick"; then
+    tick_begin || { echo "tick receipt: could not observe checkout" >&2; exit 1; }
+fi
+
+if ! git fetch --quiet origin main 2>/dev/null && "$record_tick"; then
+    echo "gateway-task: failed (git fetch origin main)" >&2
+    exit 1
+fi
 
 branch="$(git branch --show-current 2>/dev/null || true)"
 if [ "$branch" != "main" ]; then
@@ -47,7 +60,12 @@ if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     exit 0
 fi
 
-if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
+tick_target=origin/main
+if "$record_tick" && ! tick_pin_fetch; then
+    echo "gateway-task: failed (checkout is not an ancestor of fetched main)" >&2
+    exit 1
+fi
+if ! git merge --ff-only --quiet "$tick_target" 2>/dev/null; then
     echo "gateway-task: skipped (main is not a fast-forward of origin/main)"
     exit 0
 fi
@@ -61,4 +79,9 @@ else
     python=python3
 fi
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
+if "$record_tick"; then
+    tick_before="$(git rev-parse --verify HEAD 2>/dev/null)" || exit 1
+    tick_run "$python" -m auto_router_pool.cli "$@"
+    exit $?
+fi
 exec "$python" -m auto_router_pool.cli "$@"

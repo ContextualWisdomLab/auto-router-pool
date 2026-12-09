@@ -938,6 +938,34 @@ can never rewrite files under a task that is importing them:
 7 * * * * /path/to/auto-router-pool/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
 ```
 
+### Read a scheduled tick without its raw log
+
+On Linux, put `--record-receipt` **first** on the chosen existing cron command
+to record completed invocations without changing its arguments or cadence.
+The pull and gateway wrappers keep separate, owner-only receipts in the Git
+directory. Each wrapper replaces its receipt atomically under the existing
+repository lock. Neither the CLI arguments nor its output are copied.
+
+```bash
+scripts/git-pull.sh --read-receipt
+scripts/gateway-task.sh --read-receipt
+```
+
+These reads do not fetch, pull, install or run a gateway task. Compare
+`started_utc`, `finished_utc`, full `before` and `after` commit IDs, and
+`status`/`exit_code` with the expected tick. For gateway runs `before` is
+the checkout at CLI launch, after its fast-forward; for pull runs it is
+the checkout before the fetch. A lock timeout or abrupt stop can leave the
+prior receipt, so check timestamps, not just the file's existence.
+`completed` means the wrapper exited normally. It does not establish
+which scheduler launched it, a changed routing map, or deployment success.
+For that, require [scheduled configuration readback](docs/promotion-runbook.md).
+Removing the opt-in flag leaves the original cron behavior unchanged.
+Recording mode refuses a local-only revision and stops before starting the
+gateway CLI if its Git fetch failed. A successful pull receipt describes the
+checkout and exit for that tick, not installed dependency health. Check an
+earlier install failure separately even when a later no-op pull succeeds.
+
 An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
 minutes but a 2.7-day maximum, and only 7% of 15-minute windows held one), so
 polling every 15 minutes instead of hourly moved the median age of `HEAD` from
