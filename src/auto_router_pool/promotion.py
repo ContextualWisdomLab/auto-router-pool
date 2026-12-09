@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class PromotionError(ValueError):
@@ -145,9 +145,15 @@ def promote(client, plan: dict, read, write, restore) -> dict:
     }
 
 
-def _utc(value: str) -> datetime:
-    """Auto-generated docstring."""
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _utc(value: str | None) -> datetime:
+    """Parse an unambiguous instant and normalize it to UTC."""
+    if not isinstance(value, str):
+        raise ValueError("timestamp_missing")
+    parsed = datetime.fromisoformat(value.removesuffix("Z") + "+00:00"
+                                    if value.endswith("Z") else value)
+    if parsed.utcoffset() is None:
+        raise ValueError("timestamp_missing_timezone")
+    return parsed.astimezone(timezone.utc)
 
 
 def scheduled_receipt(receipts, plan: dict) -> dict:
@@ -159,16 +165,22 @@ def scheduled_receipt(receipts, plan: dict) -> dict:
     scheduler to manufacture evidence.
     """
     validate_plan(plan)
-    promoted = _utc(plan["promoted_at"])
-    ordered = sorted(
-        (item for item in receipts or () if item.get("trigger") == "schedule"),
-        key=lambda item: item.get("started_at") or "",
-    )
-    for item in ordered:
-        if not item.get("started_at"):
+    try:
+        promoted = _utc(plan["promoted_at"])
+    except (ValueError, OverflowError):
+        raise PromotionError("promotion_start_invalid") from None
+    ordered = []
+    for item in receipts or ():
+        if item.get("trigger") != "schedule":
             continue
-        if _utc(item["started_at"]) < promoted:
-            continue
+        try:
+            started = _utc(item.get("started_at"))
+        except (ValueError, OverflowError):
+            return {"verified": False, "reason": "scheduled_start_invalid",
+                    "receipt": None}
+        if started >= promoted:
+            ordered.append((started, item))
+    for _, item in sorted(ordered, key=lambda pair: pair[0]):
         problems = []
         if item.get("exit_status") != 0:
             problems.append("exit_status")
