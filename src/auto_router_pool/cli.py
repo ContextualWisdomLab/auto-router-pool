@@ -200,7 +200,8 @@ def discover(client: Client, prefix: str = "", suffixes=(), aliases=None) -> lis
     payload = client.get("/v1/models")
     redirected = set(aliases or ())
     return filtered(
-        [item["id"] for item in payload.get("data", []) if item["id"] not in redirected],
+        [name for item in payload.get("data", [])
+         if (name := item.get("id")) and name not in redirected],
         prefix, suffixes,
     )
 
@@ -222,6 +223,34 @@ def exploration_groups(names, candidates, reachable, stealth, free, rows,
         and (name in stealth or name in free)
         and chat_capable(rows, name, catalog)
     )
+
+
+def _aa_slug(name: str, base_models: dict | None = None) -> str:
+    base = (base_models or {}).get(name, name)
+    return str(base).removesuffix(":free").split("/")[-1].replace(".", "-")
+
+
+def reference_population(cache, candidates, aliases=None, base_models=None) -> dict:
+    """Model-level union of cached and measured ladders, excluding redirects."""
+    redirected = set(aliases or ())
+    alias_slugs = {
+        _aa_slug(name): _aa_slug(str(target))
+        for name, target in (aliases or {}).items() if target
+    }
+    redirected_slugs = {_aa_slug(name) for name in redirected}
+    population = {}
+    for slug, entry in (cache or {}).items():
+        if not isinstance(entry, dict) or slug in redirected_slugs:
+            continue
+        canonical = alias_slugs.get(slug, slug)
+        population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
+    for name, variants in (candidates or {}).items():
+        if name in redirected:
+            continue
+        population.setdefault(
+            aa.resolved_slug(_aa_slug(name, base_models)), variants
+        )
+    return population
 
 
 def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
@@ -1049,22 +1078,8 @@ def run(args) -> int:
             rows = models(litellm)
         clock.mark("structure_quarantine")
 
-    # A selected group whose deployments are all cooling down answers 429 before
-    # LiteLLM can try the next tier entry, so the handoff has to exist as a
-    # router-level fallback. Additive and idempotent, so it runs every applied
-    # tick even when the catalogue is unchanged.
     tier_fallbacks: dict | None = None
     router_cooldowns: dict | None = None
-    if args.apply:
-        # apply=True: the prune of a cross-family edge is the fix, and an applied
-        # tick that reports it without writing leaves the bad edge in place.
-        tier_fallbacks = ensure_tier_fallbacks(
-            litellm, rows, catalog=catalog, apply=True
-        )
-        router_cooldowns = exempt_router_cooldowns(
-            litellm, rows, settings.home, apply=True
-        )
-    clock.mark("tier_fallbacks")
 
     # LiteLLM's registrations are the routing truth: a model the proxy lists but
     # LiteLLM does not register can never serve a request. The proxy stays an
@@ -1446,6 +1461,15 @@ def run(args) -> int:
         return 1
     runner_up = runner_up[0]
 
+    # Router maintenance writes only after the role program has produced a
+    # complete assignment; a rejected plan must leave the live router untouched.
+    if args.apply:
+        tier_fallbacks = ensure_tier_fallbacks(litellm, rows, catalog=catalog)
+        router_cooldowns = exempt_router_cooldowns(
+            litellm, rows, settings.home, apply=True
+        )
+    clock.mark("tier_fallbacks")
+
     # Light tiers need small models; by default they come from the pool itself,
     # so nothing has to be named on the command line. ``--micro`` stays as an
     # explicit override, and a model that cannot serve this run is dropped from
@@ -1500,17 +1524,9 @@ def run(args) -> int:
     # routing shortlist. A percentile computed on the shortlist would move the
     # same observation whenever an unrelated model joined or left, which is why
     # this is a link to a fixed form and not an equating.
-    population = {
-        slug: entry.get("variants") or {}
-        for slug, entry in (cache or {}).items()
-        if isinstance(entry, dict)
-    }
-    # A cold cache would otherwise leave nothing to anchor to. Every model this
-    # tick measured joins the population, so the reference form exists on the
-    # first run; it is the union of all measured models, never just the
-    # shortlist being routed.
-    for name, variants in (candidates or {}).items():
-        population.setdefault(name, variants)
+    population = reference_population(
+        cache, candidates, aliases=group_aliases, base_models=base_models
+    )
     # Before a construct becomes a routing coordinate, the population is asked
     # whether two of them order the models the same way. A duplicate is not a
     # second dimension: it would let a model's strength pay for its weakness

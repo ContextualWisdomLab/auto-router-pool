@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from auto_router_pool import assign, psychometrics, tiers
 
@@ -555,6 +556,20 @@ class RolesTest(unittest.TestCase):
         chosen = assign.roles(self.ladders)
         names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
+
+    def test_a_solver_result_below_the_primary_floor_fails_closed(self):
+        roster = {
+            "top": ladder(max=100.0),
+            "below-floor": ladder(max=11.656),
+            "primary-floor": ladder(max=52.9),
+            "budget": ladder(max=10.0),
+        }
+        invalid = {"premium": 0, "primary": 1, "runner_up": 2, "budget": 3}
+        with mock.patch.object(assign.optimize, "choose_pool", return_value=invalid):
+            with self.assertRaisesRegex(
+                assign.RoleAssignmentFailed, "role_assignment_quality_floor:primary"
+            ):
+                assign.roles(roster)
 
     def test_a_thin_roster_reports_the_separation_it_gave_up(self):
         chosen = assign.roles(

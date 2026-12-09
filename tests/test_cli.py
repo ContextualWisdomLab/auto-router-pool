@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import cli, client, maintenance
+from auto_router_pool import cli, client, maintenance, psychometrics
 
 
 class FakeClient:
@@ -836,6 +836,46 @@ class RefreshTest(unittest.TestCase):
             self.assertTrue(all(size == 0 for size in report["population"].values()))
             self.assertEqual(report["comparable"], [])
 
+    def test_reference_population_deduplicates_aa_slug_and_gateway_name(self):
+        cache = {
+            "gpt-4-1": {"variants": {"max": {"tasks": {"frontierCode20": 75}}}},
+        }
+        candidates = {
+            "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
+            "other": {"max": {"tasks": {"frontierCode20": 50}}},
+        }
+        with mock.patch.object(cli.aa, "resolved_slug", side_effect=lambda slug: {
+            "gpt-4-1": "gpt-4-1", "gpt-4.1": "gpt-4-1", "other": "other",
+        }[slug]):
+            population = cli.reference_population(cache, candidates)
+        reference = psychometrics.reference_form(
+            population, {"code": "frontierCode20"}
+        )
+        self.assertEqual(reference["code"], [50.0, 75.0])
+
+    def test_same_model_alias_does_not_move_other_candidates_scores(self):
+        candidates = {
+            "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
+            "other": {"max": {"tasks": {"frontierCode20": 50}}},
+        }
+        dimensions = {"code": "frontierCode20"}
+        no_alias = cli.reference_population({}, candidates)
+        aliased_candidates = {
+            **candidates,
+            "gpt-4.1-alias": candidates["gpt-4.1"],
+        }
+        with_alias = cli.reference_population(
+            {}, aliased_candidates, aliases={"gpt-4.1-alias": "gpt-4.1"}
+        )
+        before = psychometrics.link(candidates, dimensions,
+                                    psychometrics.reference_form(no_alias, dimensions))
+        after = psychometrics.link(candidates, dimensions,
+                                   psychometrics.reference_form(with_alias, dimensions))
+        self.assertEqual(
+            before["other"]["max"]["dims"]["code"],
+            after["other"]["max"]["dims"]["code"],
+        )
+
     def test_a_measured_population_publishes_its_reference_digest(self):
         def measured(name, *args, **kwargs):
             score = 80 if name == "pool-primary" else 40
@@ -931,6 +971,20 @@ class RefreshTest(unittest.TestCase):
         with redirect_stdout(out):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
+
+    def test_subfloor_solver_result_preserves_router_and_state(self):
+        cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
+        original_state = self.state_path.read_bytes()
+        with mock.patch(
+            "auto_router_pool.cli.roles",
+            side_effect=RuntimeError("role_assignment_quality_floor:primary"),
+        ):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["error"], "role_assignment_quality_floor:primary")
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+        self.assertEqual(self.state_path.read_bytes(), original_state)
 
     def test_role_solver_failure_preserves_active_router_and_state(self):
         cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
