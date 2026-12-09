@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import cli, client, maintenance
+from auto_router_pool import cli, client, maintenance, psychometrics
 
 
 class FakeClient:
@@ -30,6 +30,13 @@ class DiscoverTest(unittest.TestCase):
         found = cli.discover(FakeClient(IDS))
         self.assertNotIn("vendor/brand-2-sol", found)
         self.assertEqual(len(found), 5)
+
+    def test_aliases_are_not_discovered_as_candidates(self):
+        client = FakeClient(["gpt-4.1", "gpt-4.1-alias"])
+        found = cli.discover(
+            client, aliases={"gpt-4.1-alias": "gpt-4.1"},
+        )
+        self.assertEqual(found, ["gpt-4.1"])
 
     def test_prefix(self):
         self.assertEqual(
@@ -88,6 +95,43 @@ class CatalogueTest(unittest.TestCase):
                          ["brand-2-astra"])
         self.assertEqual(cli.discover(FakeClient(["auto", "brand-2-sol"]), suffixes=("sol",)),
                          ["brand-2-sol"])
+
+
+class ExplorationTest(unittest.TestCase):
+    @staticmethod
+    def chat(name):
+        return {
+            "model_name": name,
+            "litellm_params": {"model": "openrouter/" + name},
+            "model_info": {"mode": "chat", "max_input_tokens": 200000},
+        }
+
+    def test_an_unreachable_free_route_does_not_take_the_slot(self):
+        # The live plan filled the slot with a withdrawn free route and a
+        # stealth listing whose upstream answered 403; the tier then carried a
+        # model no request could reach. Reachability is the same evidence a
+        # measured member needs.
+        rows = [self.chat("flint-latest"), self.chat("ergo-1.0:free"),
+                self.chat("tinsel-alpha"), self.chat("k-exaone_v2.5")]
+        found = cli.exploration_groups(
+            names=["k-exaone_v2.5", "flint-latest", "ergo-1.0:free",
+                   "tinsel-alpha"],
+            candidates={"k-exaone_v2.5"},
+            reachable={"k-exaone_v2.5", "flint-latest"},
+            stealth={"tinsel-alpha"},
+            free={"flint-latest", "ergo-1.0:free", "tinsel-alpha"},
+            rows=rows,
+        )
+        self.assertEqual(found, ["flint-latest"])
+
+    def test_a_measured_candidate_never_needs_the_slot(self):
+        rows = [self.chat("flint-latest")]
+        found = cli.exploration_groups(
+            names=["flint-latest"], candidates={"flint-latest"},
+            reachable={"flint-latest"}, stealth=set(),
+            free={"flint-latest"}, rows=rows,
+        )
+        self.assertEqual(found, [])
 
 
 class SettingsTest(unittest.TestCase):
@@ -792,6 +836,50 @@ class RefreshTest(unittest.TestCase):
             self.assertTrue(all(size == 0 for size in report["population"].values()))
             self.assertEqual(report["comparable"], [])
 
+    def test_reference_population_deduplicates_aa_slug_and_gateway_name(self):
+        cache = {
+            "gpt-4-1": {"variants": {"max": {"tasks": {"frontierCode20": 75}}}},
+        }
+        candidates = {
+            "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
+            "other": {"max": {"tasks": {"frontierCode20": 50}}},
+        }
+        with mock.patch.object(cli.aa, "resolved_slug", side_effect=lambda slug: {
+            "gpt-4-1": "gpt-4-1", "gpt-4.1": "gpt-4-1", "other": "other",
+        }[slug]):
+            population = cli.reference_population(cache, candidates)
+        observed = psychometrics.capture(
+            population, {"code": "frontierCode20"}
+        )["observed"]["code"]
+        self.assertEqual(sorted(observed.values()), [50.0, 75.0])
+
+    def test_same_model_alias_does_not_move_other_candidates_scores(self):
+        candidates = {
+            "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
+            "other": {"max": {"tasks": {"frontierCode20": 50}}},
+        }
+        dimensions = {"code": "frontierCode20"}
+        no_alias = cli.reference_population({}, candidates)
+        aliased_candidates = {
+            **candidates,
+            "gpt-4.1-alias": candidates["gpt-4.1"],
+        }
+        with_alias = cli.reference_population(
+            {}, aliased_candidates, aliases={"gpt-4.1-alias": "gpt-4.1"}
+        )
+        before = psychometrics.link(
+            candidates, dimensions,
+            psychometrics.capture(no_alias, dimensions), no_alias,
+        )
+        after = psychometrics.link(
+            candidates, dimensions,
+            psychometrics.capture(with_alias, dimensions), with_alias,
+        )
+        self.assertEqual(
+            before["other"]["max"]["dims"]["code"],
+            after["other"]["max"]["dims"]["code"],
+        )
+
     def test_a_measured_population_publishes_its_reference_digest(self):
         def measured(name, *args, **kwargs):
             score = 80 if name == "pool-primary" else 40
@@ -887,6 +975,20 @@ class RefreshTest(unittest.TestCase):
         with redirect_stdout(out):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
+
+    def test_subfloor_solver_result_preserves_router_and_state(self):
+        cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
+        original_state = self.state_path.read_bytes()
+        with mock.patch(
+            "auto_router_pool.cli.roles",
+            side_effect=RuntimeError("role_assignment_quality_floor:primary"),
+        ):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["error"], "role_assignment_quality_floor:primary")
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+        self.assertEqual(self.state_path.read_bytes(), original_state)
 
     def test_role_solver_failure_preserves_active_router_and_state(self):
         cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})

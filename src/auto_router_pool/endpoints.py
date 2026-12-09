@@ -45,6 +45,7 @@ def _multipart(name: str, audio: bytes) -> tuple[bytes, str]:
 
 
 def silence(seconds: float = 1.0, rate: int = 16000) -> bytes:
+    """Auto-generated docstring."""
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as handle:
         handle.setnchannels(1)
@@ -72,8 +73,11 @@ def request(name: str, family: str) -> tuple[str, str, bytes | dict | None]:
         body, content_type = _multipart(name, silence())
         return "POST", "/v1/audio/transcriptions", (body, content_type)  # type: ignore[return-value]
     if family == "tts":
+        # Named WAV so the verdict can check a RIFF body; the default format
+        # is provider-chosen and is often not WAV.
         return "POST", "/v1/audio/speech", {
             "model": name, "input": "hello", "voice": "alloy",
+            "response_format": "wav",
         }
     if family == "ocr":
         return "POST", "/v1/ocr", {
@@ -82,6 +86,20 @@ def request(name: str, family: str) -> tuple[str, str, bytes | dict | None]:
                          "document_url": "https://example.com/probe.pdf"},
         }
     raise ValueError(f"unknown endpoint family: {family}")
+
+
+def _is_wav(body: bytes) -> bool:
+    """A RIFF container with the WAVE form type and at least one sample frame."""
+    if body[:4] != b"RIFF" or body[8:12] != b"WAVE":
+        return False
+    # Any container the wave module cannot parse is not a WAV, whatever it raises.
+    try:
+        with wave.open(io.BytesIO(body)) as handle:
+            # A declared frame count is not a sample; one real frame must read back.
+            frame = handle.readframes(1)
+            return len(frame) == handle.getnchannels() * handle.getsampwidth()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def verdict(family: str, status: int, payload) -> tuple[bool, str]:
@@ -96,6 +114,11 @@ def verdict(family: str, status: int, payload) -> tuple[bool, str]:
         if isinstance(payload, dict):
             detail = (payload.get("error") or {}).get("message") or payload.get("detail")
         return False, f"http_{status}: {str(detail)[:160]}"
+    if family == "tts":
+        # Speech is raw audio, not JSON, so it is judged before the dict guard.
+        if not isinstance(payload, bytes):
+            return False, "no_audio_body"
+        return (True, "ok") if _is_wav(payload) else (False, "not_wav")
     if not isinstance(payload, dict):
         return False, "unparseable_payload"
     if family == "chat":
@@ -118,8 +141,6 @@ def verdict(family: str, status: int, payload) -> tuple[bool, str]:
         if not (payload.get("id") or payload.get("data") or payload.get("status")):
             return False, "empty_video_job"
         return True, "ok"
-    if family == "tts":
-        return True, "ok"
     if family == "ocr":
         if not (payload.get("pages") or payload.get("text") or payload.get("markdown")):
             return False, "empty_ocr_payload"
@@ -133,6 +154,7 @@ def default_http(base: str | None = None, key: str | None = None, timeout: float
     token = key or os.environ.get("LITELLM_MASTER_KEY") or ""
 
     def call(method: str, path: str, body=None) -> tuple[int, object]:
+        """Auto-generated docstring."""
         data = None
         headers = {"Authorization": f"Bearer {token}"}
         if body is not None:
@@ -149,7 +171,8 @@ def default_http(base: str | None = None, key: str | None = None, timeout: float
                 try:
                     return response.status, json.loads(raw)
                 except ValueError:
-                    return response.status, raw[:200].decode("utf-8", "replace")
+                    # Audio is returned whole; decoding it would destroy the RIFF body.
+                    return response.status, raw
         except urllib.error.HTTPError as error:
             raw = error.read()
             try:
@@ -177,6 +200,7 @@ def report(http, name: str, families=FAMILIES) -> dict:
 
 
 def main(argv=None) -> int:
+    """Auto-generated docstring."""
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)

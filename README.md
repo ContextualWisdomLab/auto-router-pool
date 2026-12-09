@@ -160,7 +160,9 @@ a host schedules one entry point instead of a directory of scripts:
 |---|---|
 | `--sync-catalog` | register missing Experiential models (inside the pool run) |
 | `--sync-batch` | register public batch models as `mode: batch` |
-| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon` |
+| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, OpenRouter stealth lifecycle, and blank tool-calling flags |
+| `--tool-calling` | fill blank tool-calling flags from models.dev, OpenRouter and provider catalogues, then exit |
+| `--verify-tool-calling` | probe every chat deployment that has no tool information at all and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
@@ -172,6 +174,66 @@ Each mode honours `--apply`; without it they preview. A missing credential, an
 unreachable catalogue or a failed discovery is reported in the JSON summary and
 skipped, so one provider never hides the others. None of these modes changes a
 block flag: `--quarantine` owns those.
+
+`--sync-catalogs` also fills a deployment's blank `supports_function_calling`
+from public model metadata. `--tool-calling` runs only that pass. models.dev's
+`tool_call`, OpenRouter's `supported_parameters: ["tools"]`, Mistral's
+`capabilities.function_calling` and Cohere's `features: ["tools"]` are
+affirmative claims; an explicit `false` or a conflict between the sources writes
+nothing. Mistral and Cohere are read from their own model-list APIs only when
+`MISTRAL_API_KEY` / `COHERE_API_KEY` is configured; without the key the source is
+reported as `skipped` (`no_key`) and the other sources still run. A provider that
+agrees with an aggregator is recorded as the source of the patch, because its
+own catalogue speaks for the route. Other providers do not expose a client-tool
+capability in their model list, so they are not used as sources. A
+stored boolean is never overwritten, no fuzzy name matching is used, and
+`aa_base_model`/`benchmark_base` are not identity (they are scoring hints). Each
+filled row records `supports_function_calling_source` with the source, catalogue
+model id and check time, so discovery evidence can be audited. The source payloads are cached for 24 hours under
+`<home>/tool-calling-sources/`; `--refresh-tool-sources` forces a refetch, and a
+failed fetch falls back to a stale cache rather than blocking the run. Each run
+writes `<home>/tool-calling-report.json` with the per-row source and any patch or
+readback error.
+
+A catalogue claim is still a claim, so `--verify-tool-calling` proves the tool
+dimension on the deployment itself: every chat deployment with **no tool
+information** (no verified record and no card claim) is sent a real round-trip
+pinned by `model_info.id`, and only a verified `supported`/`unsupported` answer
+is written to `model_info.tool_calling` (then read back). The probe tries four
+methods in order — a named `tool_choice`, `required`, `auto`, and tools with no
+choice — because an adapter can refuse one shape and accept another. Only an
+explicit `400/422` is a verified negative; a prose answer, wrong function, bad
+arguments or empty follow-up is `unknown` (`behaviour_unproven`), never a
+capability denial, and a valid first-turn call proves support. Tool specialists
+such as ScaleDown `toolcall` (`scaledown/toolcall`) are identified by their
+documented contract. Coverage is denominator-first: the report names every chat
+deployment and puts each one in verified-supported, verified-unsupported, or
+`unresolved` with the probe's own reason (`http_429`, `unreachable`, fallback,
+timeout) and, when the body says why, a `cause` an operator can act on
+(`auth_unavailable`, `credits_exhausted`, `usage_limit`, `model_not_found`).
+Aliases, routers, blocked rows and non-chat operations are counted in
+`excluded` with their own reason, so no row disappears. `missing_tool_info` and
+`unverified_with_claim` split the remaining gap, and `info_complete` is true
+when every deployment has either a measurement or a card claim. A verified
+`unsupported` carrying an old behavioural reason (`empty_final_answer`,
+`no_tool_call`, `wrong_function`, `bad_arguments`, `missing_call_id`) is stale
+evidence from the single-method probe and is re-probed. A confirmed `404`
+(two pinned probes) is a withdrawal: with `--apply` the deployment is deleted,
+read back, and recorded in the removal ledger as `tool_probe_404`, so discovery
+does not re-add it. A `429`, `5xx`, unreachable transport or behavioural miss
+never deletes a deployment; without `--apply` the 404 is listed in
+`would_remove` only. A 429/5xx is
+never counted as unsupported. `--tool-probe-limit` bounds one run's round-trips
+(the rest stay on the worklist) and `--tool-probe-workers` bounds concurrency;
+the result is written to `<home>/tool-calling-verification.json`.
+
+`--sync-catalogs` follows OpenRouter's stealth listings as a lifecycle: a
+model that appears under `stealth/` is registered, its card refreshes
+description, context, max completion, vision, token prices, tool capability and
+expiry, and it is removed when the catalogue withdraws it or the expiry date
+passes. Only rows the pass created (`model_info.openrouter_stealth_id`) can be
+removed, so an operator route is never deleted. An empty catalogue is treated as
+an outage, not a withdrawal.
 
 `--sync-catalogs` also registers every model of any LiteLLM credential no
 dedicated syncer owns. The target list is derived from the registry on each run
@@ -238,7 +300,25 @@ non-empty final answer. The verified outcome is stored as
 `supports_function_calling` flag is recorded as advisory and never satisfies the
 row, because LiteLLM's `supported_endpoints`/`mode` are informational and the
 model-level helper does not prove this deployment's adapter executes a tool
-loop. A tier with no admissible candidate is withheld with its reasons, and
+loop.
+
+A deployment without that round-trip cannot enter a tool-required tier.
+**Third-party directory claims** help prioritise what to probe:
+`models.dev` (`tool_call`), OpenRouter's
+`/api/v1/models` (`tools` in `supported_parameters`) and the pinned LiteLLM
+price map (`supports_function_calling`) are fetched by
+`--sync-tool-claims` (also part of `--sync-catalogs`), matched by normalised
+model name — publisher prefix, routing/effort suffix and punctuation removed,
+never fuzzy — and stored on the deployment as
+`model_info.tool_calling_advertised`. The claim keeps its sources, matched
+ids and fetch time, never overwrites a verified record, and is withdrawn
+(`status: unknown`) when no source lists the model any more. Like a model
+card, the claim is advertised evidence, not routing eligibility. A
+verified `unsupported` result always wins. The frequent
+refresh consumes the cached claims rather than calling the directories, which
+keep a 24-hour TTL.
+
+A tier with no admissible candidate is withheld with its reasons, and
 `--verify` re-reads the applied tier map and reports every member that violates
 the table (`contract_violations`). See
 [`docs/capability-contracts.md`](docs/capability-contracts.md) for the table,
@@ -974,7 +1054,8 @@ dependency.
 
 Flags: `--apply`, `--watch`, `--refresh-scores`, `--smoke`, `--verify`,
 `--prefix`, `--suffixes`, `--micro`, `--catalogue-proxy`, `--home`,
-`--env-file`.
+`--env-file`, `--tool-calling`, `--refresh-tool-sources`,
+`--verify-tool-calling`, `--tool-probe-limit`, `--tool-probe-workers`.
 `--micro` stays as an override, but no list is required: the light tiers are
 filled from the cheapest candidates the run already proved usable.
 

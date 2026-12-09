@@ -7,9 +7,10 @@ Contract table version: `1` (`contracts.CONTRACT_VERSION`).
 | query | first-party source | observed | design consequence |
 |---|---|---|---|
 | `LiteLLM supports_function_calling model_info supported_endpoints tool calling` | https://docs.litellm.ai/docs/proxy/model_management | `model_info.mode` and `model_info.supported_endpoints` are informational; `enforce_supported_endpoints: true` (v1.109.0) only filters **chat** requests, and only when the list is present | A declared mode/endpoint list is evidence about the operation, not proof that the deployment is callable: a generator and a chat deployment under one group name stay distinct rows |
-| same | https://docs.litellm.ai/docs/completion/function_call | `litellm.supports_function_calling(model=...)` is a model-level lookup | The advertised flag is discovery evidence only and never satisfies a tool-required row |
-| same | https://docs.litellm.ai/docs/providers/openai/responses_api | a `function_call` is answered by `function_call_output` under the same `call_id` | Verified deployment-scoped round-trip evidence is required; a card-only deployment is reported as `advertised` |
+| same | https://docs.litellm.ai/docs/completion/function_call | `litellm.supports_function_calling(model=...)` is a model-level lookup | The advertised flag helps identify what to probe; it never satisfies a tool-required row |
+| same | https://docs.litellm.ai/docs/providers/openai/responses_api | a `function_call` is answered by `function_call_output` under the same `call_id` | A tool-required row needs a verified deployment-scoped round-trip; an affirmative card claim is reported as `advertised`, not verified |
 | same | https://github.com/BerriAI/litellm/blob/main/litellm/rust/crates/model-catalog/src/model_info.rs | `supports_function_calling`, `supports_tool_choice`, `supports_parallel_function_calling`, `supported_endpoints` exist as optional model metadata | Tool sub-dimensions are not assumed from basic support; the current contract stores one verified status per deployment |
+| `models.dev api.json tool_call OpenRouter supported_parameters tools` | https://models.dev/api.json, https://openrouter.ai/api/v1/models (checked 2026-12-08) | models.dev carries `tool_call` per model (1813 distinct normalised names positive on that date); OpenRouter lists `tools`/`tool_choice` in `supported_parameters` (414 of 470 routes) | A positive model-level claim fills the `advertised` level without granting tool eligibility; absence is silence, not a verified negative |
 
 The pinned engine version was not visible from the documentation pages; the
 version-specific claims above are the v1.109.0 release note for endpoint
@@ -102,28 +103,41 @@ Tool evidence has three levels, strongest first:
 
    `status` may be `supported` or `unsupported`; anything else, or a record
    without `verified: true`, is unverified.
-2. **advertised** -- the deployment is unverified, but its model card (`model_info.supports_function_calling`,
-   sourced from the pinned price/catalogue import) affirmatively advertises
-   function calling. This is discovery evidence. Tool-required contracts
-   exclude it as `tools_advertised:<deployment>`; tool-optional tier receipts
-   can still report it under `tool_evidence.advertised`.
-3. **unknown** -- no verified record and no affirmative card claim. A
-   tool-required tier excludes it.
+2. **advertised** -- the deployment is unverified, but an affirmative
+   model-level claim says the model calls tools. Two sources count: its model
+   card (`model_info.supports_function_calling`, sourced from the pinned
+   price/catalogue import) and a public directory claim recorded by
+   `--sync-tool-claims` / `--sync-catalogs` in
+   `model_info.tool_calling_advertised` (:mod:`tool_claims`):
 
-A verified `unsupported` result always beats a card claim. The card says the
-model can call tools; only the round-trip says this adapter and version did, so
-tool-required tiers, defaults, and reachable fallback targets require verified
-support on every live deployment the selected group can serve.
+   ```json
+   {"tool_calling_advertised": {"status": "supported", "verified": false,
+                              "sources": ["models.dev", "openrouter"],
+                              "matched": {"models.dev": "openai/gpt-4o"},
+                              "checked_at": "..."}}
+   ```
+
+   A tool-required tier excludes it as `tools_advertised:<deployment>`. A
+   tool-optional tier can still report it under `tool_evidence.advertised`;
+   the deployment entry also carries `tool_claim`. Claims match normalised
+   model names without fuzzy matching and are withdrawn (`status: unknown`)
+   once no source lists the model.
+3. **unknown** -- no verified record and no affirmative card or directory
+   claim. A tool-required tier excludes it as `tools_unknown:<deployment>`.
+
+A verified `unsupported` result overrides any card or directory claim.
+Every live deployment in a tool-required model group must pass the
+round-trip, including the deployments a retry or fallback can select.
 
 ## Remaining gaps (owned by work items 00 and 02)
 
 * `client.probe_tool_roundtrip` performs the isolated fixture loop and a newly
   registered deployment is probed during capability measurement, so new routes
   acquire verified evidence. The full inventory of **already registered**
-  deployments is still work item 00; until it has run, those existing routes
-  remain advertised or unknown when they lack a verified result. Neither
-  state is eligible for tool-required routing. A
-  verification is never inferred from another deployment of the same group.
+  deployments is still work item 00; an existing route remains ineligible
+  for tool-required routing until it has verified support. A directory or
+  model-card claim helps prioritise probing; verification from a sibling
+  deployment never applies to it.
 * Named/required tool selection, parallel calls, strict schema and streaming are
   separate sub-dimensions; this table records only the basic verified round-trip
   and must be extended when a tier requires those variants.

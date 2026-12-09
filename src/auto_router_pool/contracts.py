@@ -18,12 +18,10 @@ tool support. The verified record is ``model_info.tool_calling``::
     {"tool_calling": {"status": "supported", "verified": true,
                       "method": "tool_roundtrip", "checked_at": "..."}}
 
-An advertised flag without that record is weaker evidence, not verified proof:
-when the deployment is unverified and its model card affirmatively advertises
-function calling, a tool-required tier may admit it and the receipt names it as
-``advertised``. A verified ``unsupported`` result always wins, and a deployment
-with neither a verified record nor an affirmative card claim stays ``unknown``
-and is excluded.
+A model-card flag or public directory claim remains ``advertised`` discovery
+evidence. It does not admit an unverified deployment to a tool-required tier.
+A verified ``unsupported`` result overrides these claims; without either kind
+of evidence the deployment remains ``unknown``.
 
 Reference (checked 2026-12-06, context for the current pinned engine):
 
@@ -71,10 +69,8 @@ TOOLS_NOT_REQUIRED = "not_required"
 SUPPORTED = "supported"
 UNSUPPORTED = "unsupported"
 UNKNOWN = "unknown"
-# A model card that affirmatively advertises function calling is weaker
-# evidence than a deployment round-trip: it says the model can, not that this
-# adapter and version did. It is accepted only when no verified record exists,
-# and a verified ``unsupported`` result still wins.
+# A model card or directory tells us what to probe, not what this deployment
+# can serve. A verified record overrides an advertised claim.
 ADVERTISED = "advertised"
 
 
@@ -139,6 +135,7 @@ def _endpoints(info: dict) -> list[str]:
 
 
 def _modalities(info: dict) -> set[str]:
+    """Auto-generated docstring."""
     values = []
     for key in ("output_modalities", "supported_output_modalities"):
         stated = info.get(key)
@@ -153,9 +150,9 @@ def tool_status(info: dict) -> str:
     """Verified tool-calling status of one deployment.
 
     Only a record that explicitly says it was verified counts. An advertised
-    ``supports_function_calling`` flag is a claim about the model, not a
-    measurement of this adapter and version, so it never becomes ``supported``
-    on its own.
+    ``supports_function_calling`` flag or a third-party directory claim is a
+    claim about the model, not a measurement of this adapter and version, so it
+    never becomes ``supported`` on its own.
     """
     record = info.get("tool_calling")
     if isinstance(record, dict):
@@ -163,6 +160,21 @@ def tool_status(info: dict) -> str:
         if status in (SUPPORTED, UNSUPPORTED) and record.get("verified") is True:
             return status
     return UNKNOWN
+
+
+def advertised_claim(info: dict) -> dict | None:
+    """The third-party directory claim stored on an unverified deployment.
+
+    ``tool_claims`` writes positive claims from public directories into
+    ``model_info.tool_calling_advertised``. Only a positive claim counts, and
+    it does not verify the deployment. Sources travel with the claim so an
+    inventory or routing receipt can explain where it came from.
+    """
+    record = info.get("tool_calling_advertised")
+    if isinstance(record, dict) and record.get("verified") is not True:
+        if str(record.get("status") or "").strip().lower() == SUPPORTED:
+            return record
+    return None
 
 
 def deployment(row: dict) -> dict:
@@ -191,16 +203,29 @@ def deployment(row: dict) -> dict:
         operations[operation] = {"output": family, "conflict": conflict}
     tools = tool_status(info)
     advertised = info.get("supports_function_calling")
+    claim = advertised_claim(info)
     return {
         "deployment": identifier,
         "blocked": blocked,
         "operations": operations,
         "tools": tools,
         "advertised_tools": advertised,
+        # The directory claim, when one exists, so the tier receipt and the
+        # audit can say which weaker evidence admitted the member.
+        "tool_claim": (
+            {
+                "sources": sorted(claim.get("sources") or []) or [
+                    str(claim.get("source") or "third_party")
+                ],
+                "matched": claim.get("matched") or {},
+                "checked_at": claim.get("checked_at"),
+            }
+            if claim is not None else None
+        ),
         "tool_evidence": (
             SUPPORTED if tools == SUPPORTED
             else UNSUPPORTED if tools == UNSUPPORTED
-            else ADVERTISED if advertised is True
+            else ADVERTISED if advertised is True or claim is not None
             else UNKNOWN
         ),
     }
@@ -266,8 +291,8 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
         if contract["tools"] == TOOLS_REQUIRED and item.get("tools") != SUPPORTED:
-            # A group can be retried on any live sibling. A model card is
-            # discovery evidence, not a verified round-trip for that sibling.
+            # A group can retry on any live sibling. A card or directory claim
+            # does not verify that deployment's tool round-trip.
             status = item.get("tools") or UNKNOWN
             if status == UNKNOWN and item.get("tool_evidence") == ADVERTISED:
                 status = ADVERTISED
@@ -278,9 +303,9 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
 def group_tool_evidence(entry: dict | None) -> str:
     """The weakest tool evidence behind a group's unblocked deployments.
 
-    ``supported`` means every live deployment proved a round-trip; ``advertised``
-    means at least one has only a model-card claim. That can be reported
-    without making the group eligible for a tool-required contract.
+    ``supported`` means every live deployment proved a round-trip. Use
+    ``advertised`` to explain weaker claims in tool-optional tiers, not to
+    authorize routing for tool-required tiers.
     """
     deployments = (
         entry if isinstance(entry, list)

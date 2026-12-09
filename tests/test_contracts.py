@@ -485,16 +485,22 @@ class ToolRoundtripProbeTest(unittest.TestCase):
         self.assertEqual(tool_message["tool_call_id"], "call-1")
         self.assertEqual(tool_message["role"], "tool")
 
-    def test_a_plain_text_answer_is_not_a_tool_call(self):
+    def test_a_plain_text_answer_is_unproven_not_unsupported(self):
+        # The adapter accepted the tools field; the model simply did not emit a
+        # call. Calling that "unsupported" dropped free models from every tool
+        # tier on a behavioural miss, not an API rejection.
         server = self.Server(first={
             "choices": [{"message": {"role": "assistant", "content": "I would call it."}}]
         })
         record = client.probe_tool_roundtrip(server, "model")
-        self.assertEqual(record["status"], "unsupported")
-        self.assertTrue(record["verified"])
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
         self.assertEqual(record["reason"], "no_tool_call")
+        self.assertEqual(record["cause"], "behaviour_unproven")
+        self.assertEqual(record["attempts"],
+                         list(client.TOOL_PROBE_METHODS))
 
-    def test_a_wrong_argument_is_not_a_pass(self):
+    def test_a_wrong_argument_is_unproven_not_a_denial(self):
         server = self.Server(first={
             "choices": [{"message": {"tool_calls": [{
                 "id": "call-1",
@@ -505,7 +511,8 @@ class ToolRoundtripProbeTest(unittest.TestCase):
             }]}}]
         })
         record = client.probe_tool_roundtrip(server, "model")
-        self.assertEqual(record["status"], "unsupported")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
         self.assertEqual(record["reason"], "bad_arguments")
 
     def test_a_key_budget_error_is_not_a_capability_verdict(self):
@@ -559,6 +566,96 @@ class ToolRoundtripProbeTest(unittest.TestCase):
         record = client.probe_tool_roundtrip(Server(), "model")
         self.assertEqual(record["status"], "unknown")
         self.assertFalse(record["verified"])
+
+    def test_a_transport_failure_does_not_crash_the_classifier(self):
+        # The transport reports a connection failure as the string sentinel
+        # "unreachable"; coercing it with int() raised ValueError and lost the
+        # probe's evidence.
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"error_status": "unreachable"}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["cause"], "http_unreachable")
+
+    def test_a_rejected_method_falls_through_to_the_next(self):
+        # A provider can refuse a named tool_choice and still accept
+        # ``tool_choice: "required"``. One rejected shape is not a denial.
+        class Server:
+            def __init__(self):
+                self.posts = []
+
+            def post(self, path, body, timeout=None):
+                self.posts.append(body)
+                if len(self.posts) == 1:
+                    return {"error_status": 400, "error_body": {"error": {
+                        "message": "tool_choice function is not supported"}}}
+                if len(self.posts) == 2:
+                    return {"choices": [{"message": {"tool_calls": [{
+                        "id": "call-1",
+                        "function": {
+                            "name": client.TOOL_PROBE_NAME,
+                            "arguments": json.dumps(
+                                {"nonce": client.TOOL_PROBE_NONCE}),
+                        },
+                    }]}}]}
+                return {"choices": [{"message": {"content": "done"}}]}
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "supported")
+        self.assertTrue(record["verified"])
+        self.assertEqual(record["probe_method"], "required")
+        self.assertEqual(record["attempts"], ["forced", "required"])
+
+    def test_a_tool_specialist_proves_itself_on_the_call(self):
+        # scaledown/toolcall is a constrained decoder: it always returns a call
+        # and may leave the follow-up empty. Requiring prose would reverse its
+        # documented contract.
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {"choices": [{"message": {"tool_calls": [{
+                    "id": "call-1",
+                    "function": {
+                        "name": client.TOOL_PROBE_NAME,
+                        "arguments": json.dumps(
+                            {"nonce": client.TOOL_PROBE_NONCE}),
+                    },
+                }], "content": None}}]}
+
+        record = client.probe_tool_roundtrip(
+            Server(), "openrouter/scaledown/toolcall")
+        self.assertEqual(record["status"], "supported")
+        self.assertTrue(record["verified"])
+        self.assertEqual(record["reason"], "tool_specialist")
+        self.assertFalse(record["roundtrip"])
+
+    def test_an_unreachable_probe_carries_the_blocker(self):
+        # A status alone cannot tell an operator what to fix: an expired
+        # credential and a spent balance both answer 5xx/429.
+        cases = {
+            "auth_unavailable: no auth available (providers=cursor)":
+                ("http_503", "auth_unavailable"),
+            "insufficient_credits: no available platform credits":
+                ("http_429", "credits_exhausted"),
+            "usage_limit_reached: the usage limit has been reached":
+                ("http_429", "usage_limit"),
+            "rate limit exceeded, try again":
+                ("http_429", "rate_limited"),
+            "upstream exploded":
+                ("http_500", "http_500"),
+        }
+        for message, (reason, cause) in cases.items():
+            server = type("Server", (), {"post":
+                lambda self, path, body, timeout=None, _m=message: {
+                    "error_status": int(reason.split("_")[-1]),
+                    "error_body": {"error": {"message": _m}},
+                },
+            })()
+            record = client.probe_tool_roundtrip(server, "model")
+            self.assertEqual(record["reason"], reason, message)
+            self.assertEqual(record["cause"], cause, message)
 
 
 class FallbackContractTest(unittest.TestCase):

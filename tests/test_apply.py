@@ -126,6 +126,37 @@ class ContextCapTest(unittest.TestCase):
         self.assertEqual(apply.context_drift(rows), ["auto"])
 
 
+class SuffixDriftTest(unittest.TestCase):
+    def legacy_row(self):
+        # A registry row written before tiers.build() stripped suffixes: the
+        # live config still names the suffixed group.
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b", "high")]})
+        config = row["litellm_params"]["complexity_router_config"]
+        config["tiers"][tiers.T_SIMPLE] = ["lfm-3-1.7b-openrouter"]
+        config["tier_model_configs"][tiers.T_SIMPLE] = [
+            {"model_name": "lfm-3-1.7b-openrouter", "litellm_params": {}}
+        ]
+        return row
+
+    def test_suffixed_tier_entry_is_drift(self):
+        rows = [self.legacy_row()]
+        self.assertEqual(apply.suffix_drift(rows), ["auto"])
+        self.assertEqual(apply.suffix_drift(rows, ("auto",)), ["auto"])
+        self.assertEqual(apply.suffix_drift(rows, ("auto-advisor",)), [])
+
+    def test_canonical_tier_entry_is_not_drift(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b", "high")]})]
+        self.assertEqual(apply.suffix_drift(rows), [])
+
+    def test_build_never_publishes_a_suffix(self):
+        # The router() helper goes through apply.build, so even a suffixed
+        # tier_map entry is written under the canonical name.
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b-openrouter", "high")]})]
+        config = rows[0]["litellm_params"]["complexity_router_config"]
+        self.assertEqual(config["tiers"][tiers.T_SIMPLE], ["lfm-3-1.7b"])
+        self.assertEqual(apply.suffix_drift(rows), [])
+
+
 class PlanTest(unittest.TestCase):
     def test_cap_only_change_leaves_params_alone(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]

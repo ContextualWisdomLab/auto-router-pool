@@ -94,6 +94,7 @@ def atomic(path: Path, value) -> None:
 
 
 def sync_cursor_cloud(client, home: Path) -> dict:
+    """Auto-generated docstring."""
     payload = client.get(CURSOR_CLOUD_PATH)
     if payload.get("error_status") is not None:
         return {"error": f"http_{payload['error_status']}"}
@@ -122,12 +123,15 @@ def sync_cursor_cloud(client, home: Path) -> dict:
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Auto-generated docstring."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Never forward a loopback bearer to a redirected host.
+        """Auto-generated docstring."""
         raise RuntimeError("unexpected HTTP redirect")
 
 
 def request(url: str, token: str | None = None, body=None, method=None, timeout=60):
+    """Auto-generated docstring."""
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -152,6 +156,7 @@ def request(url: str, token: str | None = None, body=None, method=None, timeout=
 
 
 def rows_from(catalog_payload) -> list[dict]:
+    """Auto-generated docstring."""
     if not isinstance(catalog_payload, dict) or not isinstance(catalog_payload.get("data"), list):
         raise ValueError("expected an OpenAI model list with a data array")
     rows = catalog_payload["data"]
@@ -253,10 +258,12 @@ def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = Non
 
 
 def cursor_identity(match: dict) -> str:
+    """Auto-generated docstring."""
     return match["upstream"] + "|" + match["public"]
 
 
 def cursor_payload(match: dict, prices: dict) -> dict:
+    """Auto-generated docstring."""
     provider = match["publisher"]
     endpoint = {"anthropic": CURSOR_BRIDGE, "gemini": CURSOR_BRIDGE + "/v1beta"}.get(
         provider, CURSOR_BRIDGE + "/v1"
@@ -382,6 +389,7 @@ def cursor_family(identifier: str):
 
 
 def authoritative_observation(evidence, now=None):
+    """Auto-generated docstring."""
     now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now is None else now
     if not isinstance(evidence, dict) or evidence.get("authoritative") is not True:
         return None
@@ -466,6 +474,7 @@ def cursor_retirement(catalog_payload, existing, state, api, save, evidence=None
 
 def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
                      evidence=None) -> dict:
+    """Auto-generated docstring."""
     key_path = Path(os.environ.get(
         "CURSOR_BRIDGE_KEY", home.parent / "cursor-chat-bridge" / "downstream.key"
     ))
@@ -496,9 +505,11 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
             raise ValueError("invalid ownership state")
 
         def save(value):
+            """Auto-generated docstring."""
             atomic(state_path, value)
 
         def api(path, body=None, method=None):
+            """Auto-generated docstring."""
             if method == "POST":
                 return client.post(path, body)
             if method == "PATCH":
@@ -517,6 +528,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
 
 
 def litellm_container() -> str:
+    """Auto-generated docstring."""
     configured = os.environ.get("LITELLM_CONTAINER")
     if configured:
         return configured
@@ -572,6 +584,7 @@ print(json.dumps(pages))
 
 
 def anthropic_catalog() -> list[dict]:
+    """Auto-generated docstring."""
     completed = subprocess.run(
         ["docker", "exec", "-i", litellm_container(), "python", "-"],
         input=ANTHROPIC_DISCOVERY, text=True, capture_output=True, timeout=60,
@@ -585,6 +598,7 @@ def anthropic_catalog() -> list[dict]:
 
 
 def plan_anthropic(models, existing, prices, retired):
+    """Auto-generated docstring."""
     if not isinstance(existing, list) or len(existing) > ANTHROPIC_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     seen, planned, creates = set(), [], 0
@@ -662,6 +676,7 @@ def plan_anthropic(models, existing, prices, retired):
 
 
 def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False) -> dict:
+    """Auto-generated docstring."""
     models = anthropic_catalog()
     # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
     # is recorded here even though a non-active model is never registered.
@@ -719,6 +734,7 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
 
 
 def proxy_models(base: str) -> list[str]:
+    """Auto-generated docstring."""
     config_path = Path(os.environ.get("CLIPROXY_CONFIG", Path.home() / ".config/agent-gateway" / "core-config.yaml"))
     keys = config_api_keys(config_path.read_text())
     if not keys:
@@ -779,6 +795,7 @@ def _yaml_api_keys(text: str) -> list[str]:
 
 
 def choose_argon(found) -> str | None:
+    """Auto-generated docstring."""
     present = set(found)
     for identifier in ARGON_UPSTREAMS:
         if identifier in present:
@@ -787,6 +804,7 @@ def choose_argon(found) -> str | None:
 
 
 def argon_sibling_info(existing):
+    """Auto-generated docstring."""
     rows = [
         row for row in existing
         if row.get("model_name") == ARGON_PUBLIC
@@ -802,6 +820,7 @@ def argon_sibling_info(existing):
 
 
 def plan_argon(existing, upstream):
+    """Auto-generated docstring."""
     if not isinstance(existing, list) or len(existing) > ARGON_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     same = [row for row in existing if row.get("model_name") == ARGON_PUBLIC]
@@ -871,6 +890,7 @@ def plan_argon(existing, upstream):
 
 
 def sync_argon(client, home: Path, rows: list[dict], apply: bool = False) -> dict:
+    """Auto-generated docstring."""
     if not ARGON_PUBLIC:
         # No published name configured: this route is the operator's to declare,
         # and guessing one would register a model nobody asked for.
@@ -1231,7 +1251,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         is_embedding = mode == "embedding"
 
         if previous:
-            public = previous["model_name"]
+            public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if "lm_studio/" + upstream_id in manual_routes:
                 continue
@@ -2020,8 +2040,6 @@ def credential_model_eligible(
         return False
     if any(token in low for token in CREDENTIAL_SKIP_SUBSTRINGS):
         return False
-    if provider.strip().lower() == "openrouter" and not low.endswith(":free"):
-        return False
     if provider.strip().lower() == "bytez" and any(
         low.startswith(prefix + "/")
         for prefix in ("openai", "anthropic", "google", "mistral", "cohere")
@@ -2042,6 +2060,7 @@ def credential_model_eligible(
 
 
 def _finite_cost(value) -> float | None:
+    """Auto-generated docstring."""
     if isinstance(value, bool) or value is None:
         return None
     try:
@@ -2066,7 +2085,10 @@ def _lookup_credential_price(
     if p_low == "bytez":
         # Bytez prices compute by the second, which has no token-cost mapping.
         return None, {}, {}
-    if p_low in LOCAL_ZERO_COST_PROVIDERS or upstream_id.lower().endswith(":free"):
+    # A price is read from the card or the price map, never inferred from a
+    # name suffix: a ``:free`` listing and its paid sibling are different
+    # products, and a suffix is not a capability or a price.
+    if p_low in LOCAL_ZERO_COST_PROVIDERS:
         return None, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, {}
 
     if isinstance(catalog_pricing, dict):
@@ -2276,7 +2298,7 @@ def plan_credential_models(
             raise ValueError(f"ambiguous auto-synced route for {credential}/{uid}")
         previous = owned[0] if owned else None
         if previous:
-            public = previous["model_name"]
+            public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if any(
                 (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
@@ -2402,6 +2424,7 @@ def sync_unused_credentials(
     pending_cleanup: dict[str, dict] = dict(state.get("pending_cleanup") or {})
 
     def save_sync_state():
+        """Auto-generated docstring."""
         atomic(state_path, {
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "failed_models": failed_models,
@@ -2422,6 +2445,7 @@ def sync_unused_credentials(
     working_rows = list(rows)
 
     def finish_cleanup(deployment):
+        """Auto-generated docstring."""
         result = client.post("/model/delete", {"id": deployment})
         status = result.get("error_status")
         if status is not None:
@@ -2590,12 +2614,273 @@ def sync_unused_credentials(
     return report
 
 
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+STEALTH_ID_FIELD = "openrouter_stealth_id"
+STEALTH_EXPIRY_FIELD = "openrouter_expiration_date"
+# The one specialist odds-on to appear in the stealth/alpha line: a constrained
+# tool-call decoder whose product contract is the call, not prose.
+SCALEDOWN_TOOLCALL = "scaledown/toolcall"
+
+
+def _is_stealth_model(model: dict) -> bool:
+    """Auto-generated docstring."""
+    mid = str(model.get("id") or "")
+    name = str(model.get("name") or "").lower()
+    low = mid.lower()
+    return low.startswith("stealth/") or "/stealth/" in low or "stealth" in name
+
+
+def _openrouter_credential(rows: list[dict]) -> str | None:
+    """Reuse an existing OpenRouter LiteLLM credential instead of a manual key.
+
+    Stealth rows are ordinary OpenRouter routes, so the credential an operator
+    already stored for OpenRouter is the one they must carry: re-deriving it
+    from the registry (rather than hard-coding a name) keeps a renamed or
+    replaced credential working and never invents one that does not exist.
+    """
+    for row in rows or ():
+        params = row.get("litellm_params") or {}
+        if str(params.get("custom_llm_provider") or "").strip().lower() != "openrouter":
+            continue
+        name = params.get("litellm_credential_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    return None
+
+
+def plan_openrouter_stealth(payload, rows: list[dict],
+                            today: str | None = None) -> list[tuple[str, dict | None]]:
+    """Plan add/update/remove for OpenRouter's anonymous model listings.
+
+    Stealth models are ordinary OpenRouter chat routes under the ``stealth/``
+    namespace. They are listed for a short window and then withdrawn, so the
+    registry has to follow the card both ways. Ownership is explicit: only rows
+    this pass created carry ``openrouter_stealth_id``, so a name collision with
+    an operator's route can never be deleted by a catalogue refresh.
+
+    The model card is the detail source (description, context, price, vision,
+    tools, expiry). A fill-only field (``supports_function_calling``) is set
+    only when blank; every other owned field is refreshed when it differs.
+    """
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list) or not data:
+        # An empty or unreadable catalogue is an outage, not a withdrawal.
+        raise ValueError("empty OpenRouter catalogue")
+    if any(
+        not isinstance(item, dict) or not str(item.get("id") or "").strip()
+        for item in data
+    ):
+        # A malformed row would silently vanish from ``stealth`` and turn the
+        # entire owned set into removal candidates. Reject the whole catalogue.
+        raise ValueError("malformed OpenRouter catalogue")
+    today = today or datetime.date.today().isoformat()
+    credential = _openrouter_credential(rows)
+    stealth = {
+        str(model.get("id")).strip(): model for model in data
+        if isinstance(model, dict) and str(model.get("id") or "").strip()
+        and _is_stealth_model(model)
+    }
+    owned: dict[str, dict] = {}
+    for row in rows:
+        info = row.get("model_info") or {}
+        mid = info.get(STEALTH_ID_FIELD)
+        if isinstance(mid, str) and mid:
+            owned[mid] = row
+    actions: list[tuple[str, dict | None]] = []
+    taken = {str(row.get("model_name")) for row in rows}
+    for mid, model in sorted(stealth.items()):
+        info, costs = _stealth_card(model)
+        expiry = info.get(STEALTH_EXPIRY_FIELD)
+        # ``expiration_date`` is the date *after which* the listing may be
+        # removed, so it is still callable on that date.
+        expired = isinstance(expiry, str) and expiry and expiry < today
+        previous = owned.get(mid)
+        if expired:
+            if previous is not None:
+                actions.append(("remove", previous))
+            continue
+        if previous is None:
+            tail = str(mid).rsplit("/", 1)[-1]
+            public = catalog.strip_routing_suffix(tail)
+            base, number = public, 2
+            while public in taken:
+                public = f"{base}-{number}"
+                number += 1
+            taken.add(public)
+            create_params = {
+                "model": f"openrouter/{mid}",
+                "custom_llm_provider": "openrouter",
+                **costs,
+            }
+            if credential:
+                create_params["litellm_credential_name"] = credential
+            actions.append(("create", {
+                "model_name": public,
+                "litellm_params": create_params,
+                "model_info": info,
+            }))
+            continue
+        merged = dict(previous.get("model_info") or {})
+        params = dict(previous.get("litellm_params") or {})
+        changed = False
+        # Heal rows created before credential reuse: carry the operator's
+        # stored OpenRouter credential instead of a hand-entered key.
+        if credential and not params.get("litellm_credential_name"):
+            params["litellm_credential_name"] = credential
+            changed = True
+        for key, value in info.items():
+            if key == "supports_function_calling" and merged.get(key) is not None:
+                continue
+            if merged.get(key) != value:
+                merged[key] = value
+                changed = True
+        for key, value in costs.items():
+            if params.get(key) != value:
+                params[key] = value
+                changed = True
+        actions.append(("update" if changed else "unchanged",
+                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
+                         "litellm_params": params, "model_info": merged}
+                        if changed else None))
+    for mid, row in sorted(owned.items()):
+        if mid not in stealth:
+            actions.append(("remove", row))
+    return actions
+
+
+def _stealth_card(model: dict) -> tuple[dict, dict]:
+    """The owned model-info fields and token costs from one OpenRouter card."""
+    mid = str(model.get("id") or "").strip()
+    info: dict = {"mode": "chat", STEALTH_ID_FIELD: mid}
+    description = model.get("description")
+    if isinstance(description, str) and description.strip():
+        info["description"] = description.strip()[:2000]
+    context = model.get("context_length")
+    if isinstance(context, int) and not isinstance(context, bool) and context > 0:
+        info["max_input_tokens"] = context
+    top = model.get("top_provider") or {}
+    completion = top.get("max_completion_tokens") if isinstance(top, dict) else None
+    if isinstance(completion, int) and not isinstance(completion, bool) and completion > 0:
+        info["max_output_tokens"] = completion
+    architecture = model.get("architecture") or {}
+    inputs = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+    if isinstance(inputs, list):
+        info["supports_vision"] = any(str(item).lower() == "image" for item in inputs)
+    parameters = model.get("supported_parameters") or []
+    if isinstance(parameters, list) and "tools" in {
+        str(item).lower() for item in parameters
+    }:
+        info["supports_function_calling"] = True
+    if mid.lower() == SCALEDOWN_TOOLCALL:
+        info["supports_function_calling"] = True
+        info["tool_specialist"] = "toolcall"
+        info["tool_specialist_doc"] = (
+            "https://docs.scaledown.ai/api-reference/toolcall-overview"
+        )
+    expiry = model.get("expiration_date")
+    if isinstance(expiry, str) and expiry.strip():
+        info[STEALTH_EXPIRY_FIELD] = expiry.strip()[:40]
+    pricing = model.get("pricing") or {}
+    costs: dict[str, float] = {}
+    if isinstance(pricing, dict):
+        prompt = _finite_cost(pricing.get("prompt"))
+        completion_cost = _finite_cost(pricing.get("completion"))
+        if prompt is not None and completion_cost is not None:
+            costs = {
+                "input_cost_per_token": prompt,
+                "output_cost_per_token": completion_cost,
+            }
+    return info, costs
+
+
+def sync_openrouter_stealth(client, home: Path, rows: list[dict],
+                            apply: bool = False, fetch=None,
+                            now: str | None = None) -> dict:
+    """Follow OpenRouter's stealth listings: add, refresh the card, remove."""
+    payload = (fetch or request)(OPENROUTER_MODELS_URL)
+    actions = plan_openrouter_stealth(payload, rows, today=now)
+    counts = {name: sum(1 for action, _ in actions if action == name)
+              for name in ("create", "update", "unchanged", "remove")}
+    report = {
+        "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "source": OPENROUTER_MODELS_URL,
+        "planned": counts,
+        "created": 0, "updated": 0, "removed": 0,
+        "errors": [],
+    }
+    if not apply:
+        report["preview"] = [
+            {"action": action,
+             "model": (body or {}).get("model_name"),
+             "id": ((body or {}).get("model_info") or {}).get(STEALTH_ID_FIELD)
+                   or ((body or {}).get("model_info") or {}).get("id")}
+            for action, body in actions if action != "unchanged"
+        ]
+        atomic(home / "openrouter-stealth-report.json", report)
+        return report
+    for action, body in actions:
+        if action == "create":
+            response = client.post("/model/new", body)
+            if response.get("error_status") is not None:
+                report["errors"].append({
+                    "action": "create", "model": body["model_name"],
+                    "error": f"post_{response['error_status']}",
+                })
+                continue
+            report["created"] += 1
+        elif action == "update":
+            identifier = (body.get("model_info") or {}).get("id")
+            if not identifier:
+                report["errors"].append({"action": "update", "error": "no_id"})
+                continue
+            response = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"litellm_params": body["litellm_params"],
+                 "model_info": body["model_info"]},
+            )
+            if response.get("error_status") is not None:
+                report["errors"].append({
+                    "action": "update", "model": body["model_name"],
+                    "error": f"patch_{response['error_status']}",
+                })
+                continue
+            report["updated"] += 1
+        elif action == "remove":
+            identifier = (body.get("model_info") or {}).get("id")
+            if not identifier:
+                report["errors"].append({"action": "remove", "error": "no_id"})
+                continue
+            response = client.post("/model/delete", {"id": identifier})
+            if response.get("error_status") is not None:
+                report["errors"].append({
+                    "action": "remove", "model": body.get("model_name"),
+                    "error": f"delete_{response['error_status']}",
+                })
+                continue
+            report["removed"] += 1
+    atomic(home / "openrouter-stealth-report.json", report)
+    return report
+
+
 def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
              apply: bool = False) -> dict:
     """Run every provider catalogue, keeping one failure from hiding the rest."""
     prices = prices or {}
 
+    def stealth_sync():
+        # A preceding LM Studio sync can register a name that this planner would
+        # otherwise assign again, so apply mode plans against the live registry.
+        """Auto-generated docstring."""
+        current = rows
+        if apply:
+            response = client.get("/model/info")
+            current = response.get("data")
+            if response.get("error_status") is not None or not isinstance(current, list):
+                raise RuntimeError("could not refresh registry before stealth sync")
+        return sync_openrouter_stealth(client, home, current, apply)
+
     def sync_general():
+        """Auto-generated docstring."""
         current_rows = rows
         if apply:
             # Earlier syncs can register deployments even if they then fail.
@@ -2612,6 +2897,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
         ("anthropic", lambda: sync_anthropic(client, home, rows, prices, apply)),
         ("argon", lambda: sync_argon(client, home, rows, apply)),
         ("lmstudio", lambda: sync_lmstudio(client, home, rows, prices, apply)),
+        ("openrouter_stealth", stealth_sync),
         ("unused_credentials", sync_general),
     ):
         try:
