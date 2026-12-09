@@ -43,6 +43,7 @@ from .apply import (
     backup,
     classifier_drift,
     context_drift,
+    suffix_drift,
     clear_auto_fallback,
     ensure_tier_fallbacks,
     plan,
@@ -72,6 +73,7 @@ from .maintenance import (
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
+    routing_suffix_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
     cooldown_lookup,
@@ -763,6 +765,13 @@ def run(args) -> int:
             output["provider_prefix"] = provider_prefix_pass(
                 litellm, rows, apply=args.apply
             )
+            output["routing_suffix"] = routing_suffix_pass(
+                litellm, rows, apply=args.apply
+            )
+            if args.apply and any(
+                change["action"] == "updated" for change in output["routing_suffix"]
+            ):
+                rows = models(litellm)
             output["context_sync"] = context_sync_pass(
                 litellm, rows, prices, apply=args.apply
             )
@@ -1090,6 +1099,9 @@ def run(args) -> int:
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
+    # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
+    # cannot see either: rebuild it under the canonical name (ADR 0008).
+    routing_suffix_drift = bool(suffix_drift(rows, ROUTERS))
     if (
         args.watch
         and not fallback_pending
@@ -1099,6 +1111,7 @@ def run(args) -> int:
         and not classifier_drift(rows, ROUTERS, catalog)
         and not retirement_drift
         and not alias_drift
+        and not routing_suffix_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only

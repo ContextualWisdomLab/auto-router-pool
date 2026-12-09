@@ -67,6 +67,58 @@ def prompt_cache_drop_pass(client, rows: list[dict], apply: bool = False) -> lis
     return changes
 
 
+def routing_suffix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
+    """Rename deployments whose public group name carries a routing suffix.
+
+    Discovery already publishes the canonical name, so a group still called
+    ``lfm-3-1.7b-openrouter`` is a leftover from before that rule (or an
+    operator route). This pass strips ``-openrouter``/``-nim`` from the public
+    ``model_name`` itself -- the upstream ``litellm_params.model`` keeps its
+    provider route untouched -- and reports the rename. A suffixed name whose
+    bare form already exists as a different group is left alone and reported,
+    never merged silently (ADR 0008).
+    """
+    existing: dict[str, int] = {}
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        if name:
+            existing[name] = existing.get(name, 0) + 1
+    changes = []
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        public = catalog.strip_routing_suffix(name)
+        if not name or public == name:
+            continue
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier:
+            continue
+        if public in existing:
+            changes.append({
+                "model": name, "deployment": identifier,
+                "action": "skipped_collision", "to": public,
+            })
+            continue
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"model_name": public},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": name, "deployment": identifier,
+                    "action": "failed", "to": public,
+                    "detail": f"error_{result['error_status']}",
+                })
+                continue
+        existing[public] = existing.get(public, 0) + 1
+        changes.append({
+            "model": name, "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "from": name, "to": public,
+        })
+    return changes
+
+
 def provider_prefix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
     """Ensure every deployment's model string names a provider.
 

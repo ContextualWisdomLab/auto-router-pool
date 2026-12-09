@@ -266,3 +266,15 @@ The 24-point instruction programme of 2026-12-08 is recorded in
 extensions and tests. This repository implements the tool-probe, suffix,
 400/404, removed-model detection, stealth-model, tier-availability, context-cap,
 clone-family and credential-safety items addressed in this change.
+
+## Existing routing suffixes are stripped, not grandfathered (ADR 0008)
+
+ADR 0007 point 2 strips the suffix at creation time, but a group already
+registered as ``lfm-3-1.7b-openrouter`` kept that public name in every tier and
+deployment. That is drift, not a preference: `tiers.build()` never publishes a
+routing suffix, the planners strip a reused previous name instead of
+republishing it, `maintenance.routing_suffix_pass` renames the deployment's
+public `model_name` (never the upstream route, never silently merging two
+groups), and `apply.suffix_drift` forces `--watch` to re-plan a live registry
+that still names one. An empty tier seeded by `seed_missing_tiers` inherits the
+router's dominant effort rather than publishing `{}`.

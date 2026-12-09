@@ -421,6 +421,29 @@ class BuildTest(unittest.TestCase):
             {"model_name": "b", "litellm_params": {"reasoning_effort": "medium"}},
         )
 
+    def test_build_strips_routing_suffix_from_existing_tier_entries(self):
+        tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "max"),
+                               ("lfm-3-1.7b", "max"),
+                               ("llama-nim", "high")]}
+        built, configs = tiers.build(tier_map)
+        self.assertEqual(built, {"SIMPLE": ["lfm-3-1.7b", "llama"]})
+        self.assertEqual(
+            configs["SIMPLE"][0],
+            {"model_name": "lfm-3-1.7b",
+             "litellm_params": {"reasoning_effort": "max"}},
+        )
+        self.assertEqual(
+            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "high"}
+        )
+
+    def test_build_supports_fall_back_to_canonical_name(self):
+        tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "medium")]}
+        _, configs = tiers.build(
+            tier_map, {"lfm-3-1.7b": {"low", "high", "max"}})
+        self.assertEqual(
+            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
+        )
+
     def test_effort_is_clamped_to_a_model_declared_ladder(self):
         tier_map = {"SIMPLE": [("k-exaone", "medium"), ("other", "medium")]}
         _, configs = tiers.build(tier_map, {"k-exaone": {"low", "high", "max"}})
