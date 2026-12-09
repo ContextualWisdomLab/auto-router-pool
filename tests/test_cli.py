@@ -848,10 +848,10 @@ class RefreshTest(unittest.TestCase):
             "gpt-4-1": "gpt-4-1", "gpt-4.1": "gpt-4-1", "other": "other",
         }[slug]):
             population = cli.reference_population(cache, candidates)
-        reference = psychometrics.reference_form(
+        observed = psychometrics.capture(
             population, {"code": "frontierCode20"}
-        )
-        self.assertEqual(reference["code"], [50.0, 75.0])
+        )["observed"]["code"]
+        self.assertEqual(sorted(observed.values()), [50.0, 75.0])
 
     def test_same_model_alias_does_not_move_other_candidates_scores(self):
         candidates = {
@@ -867,10 +867,14 @@ class RefreshTest(unittest.TestCase):
         with_alias = cli.reference_population(
             {}, aliased_candidates, aliases={"gpt-4.1-alias": "gpt-4.1"}
         )
-        before = psychometrics.link(candidates, dimensions,
-                                    psychometrics.reference_form(no_alias, dimensions))
-        after = psychometrics.link(candidates, dimensions,
-                                   psychometrics.reference_form(with_alias, dimensions))
+        before = psychometrics.link(
+            candidates, dimensions,
+            psychometrics.capture(no_alias, dimensions), no_alias,
+        )
+        after = psychometrics.link(
+            candidates, dimensions,
+            psychometrics.capture(with_alias, dimensions), with_alias,
+        )
         self.assertEqual(
             before["other"]["max"]["dims"]["code"],
             after["other"]["max"]["dims"]["code"],
