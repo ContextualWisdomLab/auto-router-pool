@@ -440,6 +440,28 @@ class BuildTest(unittest.TestCase):
             self.assertTrue(all(name for name, _ in entries))
 
 
+
+
+class ClampEffortPropertyTest(unittest.TestCase):
+    def test_supported_effort_unchanged(self):
+        from auto_router_pool.tiers import clamp_effort
+        for eff in ("low", "medium", "high", "max"):
+            self.assertEqual(clamp_effort(eff, {eff}), eff)
+
+    def test_empty_allowed_returns_input(self):
+        from auto_router_pool.tiers import clamp_effort
+        self.assertEqual(clamp_effort("high", None), "high")
+        self.assertEqual(clamp_effort("high", set()), "high")
+
+    def test_result_in_allowed(self):
+        from auto_router_pool.tiers import clamp_effort
+        allowed = {"low", "high", "max"}
+        for eff in ("medium", "xhigh", "low"):
+            r = clamp_effort(eff, allowed)
+            self.assertIn(r, allowed)
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
