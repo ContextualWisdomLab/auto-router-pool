@@ -320,6 +320,27 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
     return sorted(names)
 
 
+def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
+    """Map deployment evidence to the role LP's verified tool coefficient.
+
+    Only a verified round-trip is a positive coefficient. Model-card and
+    directory claims remain unmeasured here, even though tier membership may
+    admit them as weaker evidence; the role program has a stricter contract.
+    """
+    inventory = contracts.inventory(rows)
+    names = {row.get("model_name") for row in rows if row.get("model_name")}
+    evidence: dict[str, float | None] = {}
+    for name in names:
+        state = contracts.group_tool_evidence(inventory.get(name))
+        if state == contracts.SUPPORTED:
+            evidence[name] = 1.0
+        elif state == contracts.UNSUPPORTED:
+            evidence[name] = 0.0
+        else:
+            evidence[name] = None
+    return evidence
+
+
 def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
     """Tier members whose every deployment is blocked right now.
 
@@ -1455,18 +1476,7 @@ def run(args) -> int:
     # a cheaper model that failed (or never ran) the round-trip cannot take a
     # tool-required role. ``None`` marks an unmeasured group so it is banned
     # only when the role requires tools, preserving the exploration slot.
-    from . import contracts as _contracts
-    _inventory = _contracts.inventory(rows)
-    tools: dict[str, float | None] = {}
-    for name in {row["model_name"] for row in rows if row.get("model_name")}:
-        evidence = _inventory.get(name)
-        tool_state = _contracts.group_tool_evidence(evidence)
-        if tool_state in (_contracts.SUPPORTED, _contracts.ADVERTISED):
-            tools[name] = 1.0
-        elif tool_state == _contracts.UNSUPPORTED:
-            tools[name] = 0.0
-        else:
-            tools[name] = None
+    tools = role_tool_evidence(rows)
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []

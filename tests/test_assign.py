@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from auto_router_pool import assign, psychometrics, tiers
+from auto_router_pool import assign, cli, contracts, psychometrics, tiers
 
 
 def setUpModule():
@@ -555,6 +555,42 @@ class RolesTest(unittest.TestCase):
         chosen = assign.roles(self.ladders)
         names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
+
+    def test_operational_tool_evidence_requires_verified_roundtrip(self):
+        def row(name, status=None, verified=False, advertised=False):
+            info = {"id": name, "mode": "chat"}
+            if status is not None:
+                info["tool_calling"] = {"status": status, "verified": verified}
+            if advertised:
+                info["supports_function_calling"] = True
+            return {"model_name": name, "model_info": info}
+
+        rows = [
+            row("verified", contracts.SUPPORTED, verified=True),
+            row("unsupported", contracts.UNSUPPORTED, verified=True, advertised=True),
+            row("advertised", advertised=True),
+            row("unknown"),
+        ]
+        inventory = contracts.inventory(rows)
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["verified"]), contracts.SUPPORTED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["unsupported"]), contracts.UNSUPPORTED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["advertised"]), contracts.ADVERTISED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["unknown"]), contracts.UNKNOWN
+        )
+        wired = cli.role_tool_evidence(rows)
+        self.assertEqual(wired, {
+            "verified": 1.0,
+            "unsupported": 0.0,
+            "advertised": None,
+            "unknown": None,
+        })
 
     def test_a_tool_role_rejects_a_cheaper_unmeasured_model(self):
         roster = {
