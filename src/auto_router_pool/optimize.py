@@ -86,6 +86,11 @@ class Goal:
     # ``need``. Used only to decide which floor is given up first when the pool
     # is infeasible: the floor with the least evidence is the least certain.
     evidence: dict = field(default_factory=dict)
+    # 1 when a verified round-trip succeeded, 0 when it failed. ``None`` is
+    # unmeasured and is ineligible for a tool role: a missing probe is not a
+    # zero that a floor of zero would admit.
+    tools: list = field(default_factory=list)
+    require_tools: bool = False
 
     def __post_init__(self) -> None:
         """Pad every column to the candidate count.
@@ -122,6 +127,12 @@ class Goal:
             # measurement the roster does not have must not become one, and a
             # floor of zero would otherwise admit the unmeasured candidate.
             self.banned = [was or missed for was, missed in zip(self.banned, missing)]
+        tools, tool_missing = self._optional(self.tools)
+        self.tools = tools
+        if self.require_tools:
+            self.banned = [
+                was or missed for was, missed in zip(self.banned, tool_missing)
+            ]
 
     def _column(self, values):
         """Auto-generated docstring."""
@@ -132,6 +143,20 @@ class Goal:
             missing.extend([True] * (size - len(column)))
             column.extend([0.0] * (size - len(column)))
         return column[:size], (missing + [False] * size)[:size]
+
+    def _optional(self, values):
+        """Return values and missing markers without treating None as measured 0."""
+        size = len(self.names)
+        column = []
+        missing = []
+        for index in range(size):
+            if index >= len(values) or values[index] is None:
+                column.append(0.0)
+                missing.append(True)
+            else:
+                column.append(float(values[index]))
+                missing.append(False)
+        return column, missing
 
     def column(self, name: str) -> list[float]:
         """Auto-generated docstring."""
@@ -203,6 +228,8 @@ def _constraints(goal: Goal, floors=None, capacity=True):
             if not any(column):
                 continue
             constrain(column, low=float(need))
+    if goal.require_tools:
+        constrain(goal.tools, low=1.0)
     upper = [0.0 if banned else 1.0 for banned in goal.banned]
     return rows, lows, highs, upper
 
