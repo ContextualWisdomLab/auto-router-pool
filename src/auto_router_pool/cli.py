@@ -206,6 +206,14 @@ def discover(client: Client, prefix: str = "", suffixes=(), aliases=None) -> lis
     )
 
 
+def active_excluded_models(rows, retired=(), removed=()) -> set[str]:
+    """Exclude retired groups and removed groups absent from live deployments."""
+    live_groups = {
+        str(row.get("model_name")) for row in rows if row.get("model_name")
+    }
+    return set(retired) | (set(removed) - live_groups)
+
+
 def exploration_groups(names, candidates, reachable, stealth, free, rows,
                        catalog=None) -> list[str]:
     """Groups an exploration slot may carry, in deterministic order.
@@ -1173,7 +1181,12 @@ def run(args) -> int:
         names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         source = "litellm"
     clock.mark("names")
-    excluded_models = set(retired_models) | set(removed_models)
+    # A removal ledger entry names one deployment's group. Keep the group when
+    # the registry still carries a sibling deployment; only an absent group is
+    # a stale selected member that must force a re-plan.
+    excluded_models = active_excluded_models(
+        rows, retired=retired_models, removed=removed_models,
+    )
     if excluded_models:
         kept = [name for name in names if name not in excluded_models]
         if len(kept) != len(names):
@@ -1743,6 +1756,13 @@ def run(args) -> int:
     # and block state is compiled before ``routers`` runs. A later lookup
     # would only be able to withhold an already-empty text tier and leave the
     # last dead map live.
+    stealth = {
+        row.get("model_name") for row in rows
+        if (row.get("model_info") or {}).get("openrouter_stealth_id")
+    }
+    exploration = exploration_groups(
+        names, candidates, set(scored), stealth, free, rows, catalog,
+    )
     cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     units = live_units(rows, cooled_ids)
     unavailable = unavailable_groups(rows, cooled_ids)
@@ -1767,6 +1787,7 @@ def run(args) -> int:
         excluded=contract_excluded,
         constraints=tier_constraints,
         merged=merged_survivors,
+        exploration=exploration,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
