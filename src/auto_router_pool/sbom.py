@@ -30,6 +30,7 @@ _LOCK_PACKAGE = re.compile(r"^\[\[package\]\]$")
 
 @dataclass
 class Component:
+    """Auto-generated docstring."""
     name: str
     version: str
     license: str = ""

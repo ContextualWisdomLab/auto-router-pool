@@ -51,6 +51,7 @@ from .assign import (
     place,
     resolution as assign_resolution,
 )
+from .catalog import strip_routing_suffix
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
@@ -368,7 +369,7 @@ def _record_advertised(constraints, router: str, tier: str, entries,
     note = {
         "advertised": advertised,
         "note": (
-            "model card advertises function calling; "
+            "model card or third-party directory advertises function calling; "
             "deployment round-trip unverified"
         ),
     }
@@ -864,6 +865,130 @@ TIER_DIMENSIONS = {
         "REASONING": ("reasoning", "operations"),
     },
 }
+
+
+# An unmeasured model may still be worth routing: a stealth listing, a free
+# tier, or a freshly registered route has no Artificial Analysis page yet. It
+# cannot satisfy a measured floor, so it enters through an explicit exploration
+# slot instead of a fabricated score. The slot is bounded per tier and appended
+# last; the membership receipt names it so a plan never pretends the model is
+# score-equal to the measured members.
+EXPLORATION_PER_TIER = 2
+
+
+def add_exploration(router: str, tier_map: dict, models, evidence=None,
+                    constraints=None) -> dict:
+    """Append unmeasured models to text tiers through the exploration slot.
+
+    A model is admitted only when it passes the tier's output/tool contract
+    (``contracts.verdict`` empty). A tier with a contract and no evidence for
+    the model is left alone: an unproven tool route may not enter a tool tier.
+    Media tiers are never touched, and ``EXPLORATION_PER_TIER`` bounds the slot.
+    """
+    if not models:
+        return tier_map
+    for tier, entries in list((tier_map or {}).items()):
+        if tier in MEDIA_TIERS:
+            continue
+        if entries is None:
+            entries = []
+            tier_map[tier] = entries
+        contract = enforced_contract(router, tier)
+        have = {member_name(entry) for entry in entries}
+        added = []
+        for model in models:
+            if len(added) >= EXPLORATION_PER_TIER:
+                break
+            if not model or model in have:
+                continue
+            if contract is not None:
+                if evidence is None:
+                    continue
+                if contracts.verdict(contract, evidence.get(model)):
+                    continue
+            # Inherit the tier's reasoning effort instead of dropping it:
+            # an exploration model that lands in a tier whose members run at
+            # "max" must not silently lose that effort (and an empty
+            # litellm_params for it would let the gateway default take over).
+            tier_effort = next((eff for _, eff in entries if eff), None)
+            entries.append((model, tier_effort))
+            have.add(model)
+            added.append(model)
+        if added and constraints is not None:
+            constraints.append({
+                "router": router,
+                "tier": tier,
+                "feasible": True,
+                "members": [],
+                "exploration": list(added),
+                "reason": (
+                    "unmeasured model admitted through the exploration slot; "
+                    "not a score-equal member"
+                ),
+            })
+    return tier_map
+
+
+def seed_missing_tiers(router: str, tier_map: dict, models, evidence=None,
+                       constraints=None) -> dict:
+    """Seed text tiers the roster could not fill with contract-safe exploration.
+
+    A tier withheld for missing measurements leaves the router with no route for
+    that class of request. Unmeasured models (stealth/free) cannot satisfy a
+    measured floor, but they may still be usable; when a model passes the tier's
+    output/tool contract it is admitted through the same bounded exploration
+    slot so the tier is not empty. No score is fabricated and the receipt names
+    the slot as exploration, not a score-equal member.
+    """
+    if not models:
+        return tier_map
+    for tier in (TIER_FLOORS.get(router) or {}):
+        if tier in MEDIA_TIERS or not reachable(router, tier):
+            continue
+        if (tier_map or {}).get(tier):
+            continue
+        contract = enforced_contract(router, tier)
+        added: list[str] = []
+        for model in models:
+            if len(added) >= EXPLORATION_PER_TIER:
+                break
+            if not model:
+                continue
+            if contract is not None:
+                if evidence is None:
+                    continue
+                if contracts.verdict(contract, evidence.get(model)):
+                    continue
+            added.append(model)
+        if not added:
+            continue
+        # An empty tier has no members to inherit an effort from, so take
+        # the router's dominant effort over its populated text tiers. A
+        # seeded model must never publish with {} litellm_params while its
+        # siblings carry a tier effort (the same class of bug as an
+        # exploration slot that dropped the tier effort).
+        seeded_effort = None
+        counts: dict[str, int] = {}
+        for entries in (tier_map or {}).values():
+            for _, eff in entries or []:
+                if eff:
+                    counts[eff] = counts.get(eff, 0) + 1
+        if counts:
+            seeded_effort = max(sorted(counts), key=counts.__getitem__)
+        tier_map[tier] = [(model, seeded_effort) for model in added]
+        if constraints is not None:
+            constraints.append({
+                "router": router,
+                "tier": tier,
+                "feasible": True,
+                "members": [],
+                "exploration": list(added),
+                "reason": (
+                    "unmeasured model admitted through the exploration slot; "
+                    "seeded an empty tier, not a score-equal member"
+                ),
+            })
+    return tier_map
 
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
@@ -1504,6 +1629,19 @@ def routers(
             if name != "auto-classify" else tier_map
             for name, tier_map in maps.items()
         }
+    if exploration:
+        maps = {
+            name: add_exploration(
+                name, tier_map, exploration, evidence, constraints,
+            )
+            for name, tier_map in maps.items()
+        }
+        maps = {
+            name: seed_missing_tiers(
+                name, tier_map, exploration, evidence, constraints,
+            )
+            for name, tier_map in maps.items()
+        }
     if evidence is not None:
         # Compile-time safety net for the paths above that publish a template
         # instead of a solved membership (the media lists and a router with no
@@ -1740,21 +1878,32 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
     """``(tiers, tier_model_configs)`` exactly as LiteLLM stores them.
 
     ``supports`` maps a model to the efforts it declares; an entry with no
-    declaration keeps the tier's effort unchanged.
+    declaration keeps the tier's effort unchanged. A provider-routing suffix
+    (``-openrouter``/``-nim``) is never published: a tier is written under the
+    canonical group name, so ``lfm-3-1.7b-openrouter`` reaches LiteLLM only as
+    ``lfm-3-1.7b`` (ADR 0008).
     """
     supports = supports or {}
-    tiers = {name: [model for model, _ in entries] for name, entries in tier_map.items()}
-    configs = {
-        name: [
-            {
-                "model_name": model,
+    tiers = {}
+    configs = {}
+    for name, entries in tier_map.items():
+        published_names: list[str] = []
+        published_configs: list[dict] = []
+        seen: set[str] = set()
+        for model, effort in entries:
+            public = strip_routing_suffix(model)
+            if not public or public in seen:
+                continue
+            seen.add(public)
+            published_names.append(public)
+            published_configs.append({
+                "model_name": public,
                 "litellm_params": (
-                    {"reasoning_effort": clamp_effort(effort, supports.get(model))}
+                    {"reasoning_effort": clamp_effort(
+                        effort, supports.get(model) or supports.get(public))}
                     if effort else {}
                 ),
-            }
-            for model, effort in entries
-        ]
-        for name, entries in tier_map.items()
-    }
+            })
+        tiers[name] = published_names
+        configs[name] = published_configs
     return tiers, configs

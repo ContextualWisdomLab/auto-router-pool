@@ -123,6 +123,7 @@ def sync_cursor_cloud(client, home: Path) -> dict:
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Auto-generated docstring."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Never forward a loopback bearer to a redirected host.
         """redirect request."""
@@ -1250,7 +1251,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         is_embedding = mode == "embedding"
 
         if previous:
-            public = previous["model_name"]
+            public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if "lm_studio/" + upstream_id in manual_routes:
                 continue
@@ -2039,8 +2040,6 @@ def credential_model_eligible(
         return False
     if any(token in low for token in CREDENTIAL_SKIP_SUBSTRINGS):
         return False
-    if provider.strip().lower() == "openrouter" and not low.endswith(":free"):
-        return False
     if provider.strip().lower() == "bytez" and any(
         low.startswith(prefix + "/")
         for prefix in ("openai", "anthropic", "google", "mistral", "cohere")
@@ -2086,7 +2085,10 @@ def _lookup_credential_price(
     if p_low == "bytez":
         # Bytez prices compute by the second, which has no token-cost mapping.
         return None, {}, {}
-    if p_low in LOCAL_ZERO_COST_PROVIDERS or upstream_id.lower().endswith(":free"):
+    # A price is read from the card or the price map, never inferred from a
+    # name suffix: a ``:free`` listing and its paid sibling are different
+    # products, and a suffix is not a capability or a price.
+    if p_low in LOCAL_ZERO_COST_PROVIDERS:
         return None, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, {}
 
     if isinstance(catalog_pricing, dict):
@@ -2296,7 +2298,7 @@ def plan_credential_models(
             raise ValueError(f"ambiguous auto-synced route for {credential}/{uid}")
         previous = owned[0] if owned else None
         if previous:
-            public = previous["model_name"]
+            public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if any(
                 (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
@@ -2863,6 +2865,18 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
              apply: bool = False) -> dict:
     """Run every provider catalogue, keeping one failure from hiding the rest."""
     prices = prices or {}
+
+    def stealth_sync():
+        # A preceding LM Studio sync can register a name that this planner would
+        # otherwise assign again, so apply mode plans against the live registry.
+        """Auto-generated docstring."""
+        current = rows
+        if apply:
+            response = client.get("/model/info")
+            current = response.get("data")
+            if response.get("error_status") is not None or not isinstance(current, list):
+                raise RuntimeError("could not refresh registry before stealth sync")
+        return sync_openrouter_stealth(client, home, current, apply)
 
     def sync_general():
         """sync general."""

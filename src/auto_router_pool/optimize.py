@@ -300,7 +300,8 @@ def _pool_rows(goals: dict, pairs: list):
 def choose_pool(goals: dict, volumes: dict | None = None,
                 reserve: tuple[str, set] | None = None,
                 detail: bool = False, relaxed: list | None = None,
-                pins: dict | None = None) -> dict | None:
+                pins: dict | None = None,
+                families: dict | None = None) -> dict | None:
     """Every role at once, minimising the pool's total expected spend.
 
         minimise   sum_{r,c} calls[r] * expected USD[r, c] * x[r, c]
@@ -391,7 +392,9 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     priority = {"premium": 0, "primary": 1, "runner_up": 2, "budget": 3}
     holders: dict[str, dict[str, list[int]]] = {}
     for position, (role, index) in enumerate(pairs):
-        by_role = holders.setdefault(goals[role].names[index], {})
+        model = goals[role].names[index]
+        family = (families or {}).get(model, model)
+        by_role = holders.setdefault(family, {})
         by_role.setdefault(role, []).append(position)
     distinct_rows: dict[int, set[int]] = {}
     for by_role in holders.values():

@@ -954,9 +954,15 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int | None = Non
         if not capabilities.missing(model_info):
             continue
         name = row.get("model_name")
-        if name:
+        if name and name not in pending:
             pending.append(name)
-    return probe_new_deployments(client, pending, limit=limit)
+    if not pending:
+        return []
+    if rotation is None:
+        rotation = int(time.time() // PROBE_ROTATION_SECONDS)
+    start = (rotation * limit) % len(pending)
+    window = (pending[start:] + pending[:start])[:limit]
+    return probe_new_deployments(client, window, limit=limit)
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:

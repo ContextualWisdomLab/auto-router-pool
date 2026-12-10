@@ -99,6 +99,7 @@ class Call:
 
 @dataclass
 class Result:
+    """Auto-generated docstring."""
     status: str
     output: str | None = None
     stage: str | None = None

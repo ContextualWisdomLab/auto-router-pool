@@ -334,6 +334,11 @@ def resolved_slugs() -> dict[str, str]:
     return dict(_resolved)
 
 
+def resolved_slug(slug: str) -> str:
+    """Canonical AA slug for a lookup, including resolved provider names."""
+    return _resolved.get(slug, slug)
+
+
 def _is_model_page(slug: str) -> bool:
     """Whether a ``/models/<slug>`` entry is a model page and not a creator one.
 

@@ -10,6 +10,7 @@ Contract table version: `1` (`contracts.CONTRACT_VERSION`).
 | same | https://docs.litellm.ai/docs/completion/function_call | `litellm.supports_function_calling(model=...)` is a model-level lookup | The advertised flag is lower-authority evidence: it satisfies a tool-required row only when no verified record exists, and a verified `unsupported` result wins |
 | same | https://docs.litellm.ai/docs/providers/openai/responses_api | a `function_call` is answered by `function_call_output` under the same `call_id` | Verified deployment-scoped round-trip evidence is preferred; an unverified deployment may fall back to an affirmative model-card claim and is reported as `advertised` |
 | same | https://github.com/BerriAI/litellm/blob/main/litellm/rust/crates/model-catalog/src/model_info.rs | `supports_function_calling`, `supports_tool_choice`, `supports_parallel_function_calling`, `supported_endpoints` exist as optional model metadata | Tool sub-dimensions are not assumed from basic support; the current contract stores one verified status per deployment |
+| `models.dev api.json tool_call OpenRouter supported_parameters tools` | https://models.dev/api.json, https://openrouter.ai/api/v1/models (checked 2026-12-08) | models.dev carries `tool_call` per model (1813 distinct normalised names positive on that date); OpenRouter lists `tools`/`tool_choice` in `supported_parameters` (414 of 470 routes) | A positive model-level claim from either fills the `advertised` level for deployments the round-trip never reached; absence of a row is silence, not a negative claim, so it can never exclude a model |
 
 The pinned engine version was not visible from the documentation pages; the
 version-specific claims above are the v1.109.0 release note for endpoint
@@ -102,11 +103,25 @@ Tool evidence has three levels, strongest first:
 
    `status` may be `supported` or `unsupported`; anything else, or a record
    without `verified: true`, is unverified.
-2. **advertised** -- the deployment is unverified, but its model card (`model_info.supports_function_calling`,
-   sourced from the pinned price/catalogue import) affirmatively advertises
-   function calling. The deployment is admitted and the tier receipt names it
-   under `tool_evidence.advertised`, so a plan never confuses the weaker
-   source with a round-trip.
+2. **advertised** -- the deployment is unverified, but an affirmative
+   model-level claim says the model calls tools. Two sources count: its model
+   card (`model_info.supports_function_calling`, sourced from the pinned
+   price/catalogue import) and a public directory claim recorded by
+   `--sync-tool-claims` / `--sync-catalogs` in
+   `model_info.tool_calling_advertised` (:mod:`tool_claims`):
+
+   ```json
+   {"tool_calling_advertised": {"status": "supported", "verified": false,
+                              "sources": ["models.dev", "openrouter"],
+                              "matched": {"models.dev": "openai/gpt-4o"},
+                              "checked_at": "..."}}
+   ```
+
+   The deployment is admitted and the tier receipt names it under
+   `tool_evidence.advertised` (the deployment entry also carries `tool_claim`),
+   so a plan never confuses the weaker source with a round-trip. The claim is
+   matched by normalised model name only — no fuzzy match — and it is
+   withdrawn (`status: unknown`) once no source lists the model.
 3. **unknown** -- no verified record and no affirmative card claim. A
    tool-required tier excludes it.
 
@@ -120,9 +135,10 @@ the verified level is preferred whenever it exists.
   registered deployment is probed during capability measurement, so new routes
   acquire verified evidence. The full inventory of **already registered**
   deployments is still work item 00; until it has run, those existing routes
-  fall back to an affirmative model card (`advertised`) and are otherwise
-  `tools_unknown:<deployment>`, which a tool-required tier excludes. A
-  verification is never inferred from another deployment of the same group.
+  fall back to an affirmative model card or a third-party directory claim
+  (`advertised`) and are otherwise `tools_unknown:<deployment>`, which a
+  tool-required tier excludes. A verification is never inferred from another
+  deployment of the same group.
 * Named/required tool selection, parallel calls, strict schema and streaming are
   separate sub-dimensions; this table records only the basic verified round-trip
   and must be extended when a tier requires those variants.
