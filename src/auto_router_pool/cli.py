@@ -23,6 +23,7 @@ from . import aa
 from . import coverage
 from . import jsonstore
 from . import retirements
+from . import contracts
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -1181,8 +1182,16 @@ def run(args) -> int:
     # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
-    # A constraint the roster could not satisfy is reported here instead of
-    # being silently dropped: the summary names what the program relaxed.
+    # Tool support is a role-program constraint, not a shortlist filter. Keep
+    # unknown evidence as an exploration candidate and only require verified
+    # support for roles whose tier contract actually needs tools.
+    inventory = contracts.inventory(rows)
+    tools = {}
+    for name in candidates:
+        state = contracts.group_tool_evidence(inventory.get(name))
+        tools[name] = 1.0 if state == contracts.SUPPORTED else (
+            0.0 if state == contracts.UNSUPPORTED else None
+        )
     role_gaps: list[dict] = []
     try:
         assigned = roles(
@@ -1190,6 +1199,8 @@ def run(args) -> int:
             # A proven TPM/RPM is a floor of the role program: the endpoint must
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
+            tools=tools,
+            require_tools={"premium": True, "primary": True, "runner_up": True},
             gaps=role_gaps,
         )
     except RuntimeError as error:

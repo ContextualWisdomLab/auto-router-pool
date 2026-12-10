@@ -900,7 +900,12 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
             continue
         measured = _measure_capabilities(client, name, identifier)
         if measured.get("remove"):
-            results.append(remove_deployment(client, row, "discovery_404"))
+            # Preserve the probe's classification in the removal ledger.  A
+            # deployment can be withdrawn with 404, but a confirmed 400 is a
+            # different operational fact and must not be rewritten as 404.
+            results.append(remove_deployment(
+                client, row, measured.get("reason") or "discovery_404"
+            ))
             continue
         if "levels" not in measured:
             # A rate limit or an outage: the next run asks again.
@@ -1054,12 +1059,14 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
         actions.extend(probe_missing_capabilities(client, rows))
-        gone = sorted(
-            {item["model"] for item in actions
-             if item.get("action") == "removed" and item.get("model")}
-        )
-        if gone:
-            record_removed(Path(home), gone, "discovery_404")
+        removed_reasons = {
+            item["model"]: item.get("reason") or "discovery_404"
+            for item in actions
+            if item.get("action") == "removed" and item.get("model")
+        }
+        gone = sorted(removed_reasons)
+        for model, reason in removed_reasons.items():
+            record_removed(Path(home), [model], reason)
         summary["removed"] = gone
         summary["actions"] = actions
     else:
