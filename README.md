@@ -117,8 +117,10 @@ the same model at `max`.
    does not score falls back to original input price and name.
 
    Image, video, audio/transcription and OCR groups use the same comparison.
-   Image and video feed their own router tiers; audio and OCR are ranked and
-   reported in `specialized` but have no complexity-router tier yet. Scores are
+   Image, video, audio and OCR are ranked and reported in `specialized`; none
+   has a complexity-router tier, because every managed router is called through
+   chat completions or responses and a media tier cannot serve such a request
+   (see `docs/capability-contracts.md`, "Router caller operation"). Scores are
    pinned from the Artificial Analysis Image, Video and Speech-to-Text
    leaderboards (audio is `100 - AA-WER`) and can be overridden in
    `<home>/auto-pool-modality-benchmarks.json`. OCR has no public benchmark, so
@@ -158,7 +160,9 @@ a host schedules one entry point instead of a directory of scripts:
 |---|---|
 | `--sync-catalog` | register missing Experiential models (inside the pool run) |
 | `--sync-batch` | register public batch models as `mode: batch` |
-| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon` |
+| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, OpenRouter stealth lifecycle, and blank tool-calling flags |
+| `--tool-calling` | fill blank tool-calling flags from models.dev, OpenRouter and provider catalogues, then exit |
+| `--verify-tool-calling` | probe every chat deployment that has no tool information at all and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
@@ -170,6 +174,67 @@ Each mode honours `--apply`; without it they preview. A missing credential, an
 unreachable catalogue or a failed discovery is reported in the JSON summary and
 skipped, so one provider never hides the others. None of these modes changes a
 block flag: `--quarantine` owns those.
+
+`--sync-catalogs` also fills a deployment's blank `supports_function_calling`
+from public model metadata. `--tool-calling` runs only that pass. models.dev's
+`tool_call`, OpenRouter's `supported_parameters: ["tools"]`, Mistral's
+`capabilities.function_calling` and Cohere's `features: ["tools"]` are
+affirmative claims; an explicit `false` or a conflict between the sources writes
+nothing. Mistral and Cohere are read from their own model-list APIs only when
+`MISTRAL_API_KEY` / `COHERE_API_KEY` is configured; without the key the source is
+reported as `skipped` (`no_key`) and the other sources still run. A provider that
+agrees with an aggregator is recorded as the source of the patch, because its
+own catalogue speaks for the route. Other providers do not expose a client-tool
+capability in their model list, so they are not used as sources. A
+stored boolean is never overwritten, no fuzzy name matching is used, and
+`aa_base_model`/`benchmark_base` are not identity (they are scoring hints). Each
+filled row records `supports_function_calling_source` with the source, catalogue
+model id and check time, so the weaker evidence behind an admitted tool tier can
+be audited. The source payloads are cached for 24 hours under
+`<home>/tool-calling-sources/`; `--refresh-tool-sources` forces a refetch, and a
+failed fetch falls back to a stale cache rather than blocking the run. Each run
+writes `<home>/tool-calling-report.json` with the per-row source and any patch or
+readback error.
+
+A catalogue claim is still a claim, so `--verify-tool-calling` proves the tool
+dimension on the deployment itself: every chat deployment with **no tool
+information** (no verified record and no card claim) is sent a real round-trip
+pinned by `model_info.id`, and only a verified `supported`/`unsupported` answer
+is written to `model_info.tool_calling` (then read back). The probe tries four
+methods in order — a named `tool_choice`, `required`, `auto`, and tools with no
+choice — because an adapter can refuse one shape and accept another. Only an
+explicit `400/422` is a verified negative; a prose answer, wrong function, bad
+arguments or empty follow-up is `unknown` (`behaviour_unproven`), never a
+capability denial, and a valid first-turn call proves support. Tool specialists
+such as ScaleDown `toolcall` (`scaledown/toolcall`) are identified by their
+documented contract. Coverage is denominator-first: the report names every chat
+deployment and puts each one in verified-supported, verified-unsupported, or
+`unresolved` with the probe's own reason (`http_429`, `unreachable`, fallback,
+timeout) and, when the body says why, a `cause` an operator can act on
+(`auth_unavailable`, `credits_exhausted`, `usage_limit`, `model_not_found`).
+Aliases, routers, blocked rows and non-chat operations are counted in
+`excluded` with their own reason, so no row disappears. `missing_tool_info` and
+`unverified_with_claim` split the remaining gap, and `info_complete` is true
+when every deployment has either a measurement or a card claim. A verified
+`unsupported` carrying an old behavioural reason (`empty_final_answer`,
+`no_tool_call`, `wrong_function`, `bad_arguments`, `missing_call_id`) is stale
+evidence from the single-method probe and is re-probed. A confirmed `404`
+(two pinned probes) is a withdrawal: with `--apply` the deployment is deleted,
+read back, and recorded in the removal ledger as `tool_probe_404`, so discovery
+does not re-add it. A `429`, `5xx`, unreachable transport or behavioural miss
+never deletes a deployment; without `--apply` the 404 is listed in
+`would_remove` only. A 429/5xx is
+never counted as unsupported. `--tool-probe-limit` bounds one run's round-trips
+(the rest stay on the worklist) and `--tool-probe-workers` bounds concurrency;
+the result is written to `<home>/tool-calling-verification.json`.
+
+`--sync-catalogs` follows OpenRouter's stealth listings as a lifecycle: a
+model that appears under `stealth/` is registered, its card refreshes
+description, context, max completion, vision, token prices, tool capability and
+expiry, and it is removed when the catalogue withdraws it or the expiry date
+passes. Only rows the pass created (`model_info.openrouter_stealth_id`) can be
+removed, so an operator route is never deleted. An empty catalogue is treated as
+an outage, not a withdrawal.
 
 `--sync-catalogs` also registers every model of any LiteLLM credential no
 dedicated syncer owns. The target list is derived from the registry on each run
@@ -214,6 +279,66 @@ Capability metadata is filled in three passes, cheapest source first:
 3. **Nothing.** Image and video endpoints are deliberately not probed by
    generating one -- that bills a real asset -- so they keep the catalogue's
    declared modality.
+
+### Tier output and tool contracts
+
+Every tier carries a versioned output contract (task operation, required
+output family, forbidden families) and, for code/tool tiers, a mandatory tool
+row. The contract is a fixed 0/1 coefficient compiled into the membership and
+placement programs, not a filter applied after the solve: a group is admissible
+only when **every unblocked deployment** the runtime can choose proves the
+tier's operation and output family, and a tool-required tier admits only a
+deployment whose tool round-trip was verified on that exact endpoint. A mixed
+chat+video alias is therefore neither a text nor a video deployment, and a
+cheaper, higher-scoring model with unverified tools never enters a tool tier.
+
+A newly registered deployment is asked the question directly: the capability
+pass runs one harmless deterministic function, validates the structured call
+and its arguments, supplies the result under the same call ID and requires a
+non-empty final answer. The verified outcome is stored as
+`model_info.tool_calling` with
+`{"status": "supported"|"unsupported", "verified": true}`; an advertised
+`supports_function_calling` flag is recorded as advisory and never satisfies the
+row, because LiteLLM's `supported_endpoints`/`mode` are informational and the
+model-level helper does not prove this deployment's adapter executes a tool
+loop.
+
+Most routes never get that round-trip: the probe is rate-limited, the route is
+new, or the catalogue describes only the model. A tool-required tier then
+excludes a capable model, which is a selection loss rather than a safety gain.
+So a deployment with no verified record can be admitted on a **third-party
+directory claim** instead: `models.dev` (`tool_call`), OpenRouter's
+`/api/v1/models` (`tools` in `supported_parameters`) and the pinned LiteLLM
+price map (`supports_function_calling`) are fetched by
+`--sync-tool-claims` (also part of `--sync-catalogs`), matched by normalised
+model name — publisher prefix, routing/effort suffix and punctuation removed,
+never fuzzy — and stored on the deployment as
+`model_info.tool_calling_advertised`. The claim keeps its sources, matched
+ids and fetch time, never overwrites a verified record, and is withdrawn
+(`status: unknown`) when no source lists the model any more. It is advertised
+evidence like a model card: `contracts.tool_status` still reports the
+round-trip only, a verified `unsupported` result always wins, and the tier
+receipt names the weaker evidence that admitted the member. The frequent
+refresh consumes the cached claims rather than calling the directories, which
+keep a 24-hour TTL.
+
+A tier with no admissible candidate is withheld with its reasons, and
+`--verify` re-reads the applied tier map and reports every member that violates
+the table (`contract_violations`). See
+[`docs/capability-contracts.md`](docs/capability-contracts.md) for the table,
+the research record and the outstanding inventory gap.
+
+### Auditing every deployment endpoint
+
+A group name can resolve to rows that answer differently, so capability evidence
+is collected per deployment: `python -m auto_router_pool.audit` inventories every
+`/model/info` row, keys it by `model_info.id`, and probes each operation's own
+payload shape. Tools count only after a round-trip on that exact deployment; an
+empty `200`, a declaration or an advertised flag stays unknown. The receipt
+accounts for every row and every cell (`accounted`), lists the unknown worklist,
+and bounds paid media probes behind `--allow-paid-media`. Feed it back with
+`--audit-receipt` so #49 compiles verified tool evidence. See
+[`docs/deployment-audit.md`](docs/deployment-audit.md).
 
 ### A 404 is a withdrawal, not a failure
 
@@ -362,11 +487,14 @@ cannot answer a text request at all.
 | `복잡한 코딩·시스템 설계·기업 지식 업무` | several systems, trade-offs, design or root cause |
 | `최고난도 추론·심층 연구·복잡한 장기 작업` | no known path, long verification, competing hypotheses |
 | `이미지·화면 해석·화면 조작` | image or screen *input*, text answer |
-| `이미지 생성·편집` | image *output* |
-| `비디오 생성·편집` | video *output* |
 
-Precedence is fixed so nearly every request lands in exactly one tier: output
-modality, then media input with a text answer, then code/tools, then text shape,
+The image-output and video-output tiers are not in this list: `auto` is reached
+through chat completions or responses, and a request that arrives there can only
+be answered with text (see `docs/capability-contracts.md`). Their generators are
+reported in `specialized`.
+
+Precedence is fixed so nearly every request lands in exactly one tier: media
+input with a text answer, then code/tools, then text shape,
 with `대화·요약·번역·창작 텍스트` as the catch-all. A tier with no model is dropped
 instead of published empty, which is the failure mode that makes classification
 fall through; the catch-all is also the `fallback_tier`, so a classifier that
@@ -547,6 +675,18 @@ reports `update_failed` instead of raising. It never edits the model list,
 fallbacks, or budgets. With that evidence split and the read-back check, a cron
 entry can carry `--apply`; a preview (`--tune` without `--apply`) still prints
 the same proposal when a change is worth reviewing first.
+
+### Per-attempt traces and task cost
+
+The spend log answers what a row cost, not what a task cost. `python3 -m
+auto_router_pool.ledger --ledger traces.jsonl --export --report report.json`
+keeps one redacted record per attempt (hashed task, request, parent and
+deployment; fixed stage and reason slugs; no payloads), then reconciles it per
+task: ordered definition→judge→escalation chains, invoice and price-estimate
+costs summed separately, paid and unbilled failures counted apart, and cache
+reads/writes kept disjoint from uncached input. A partial export writes
+`complete=false` plus a resumable page cursor instead of reporting its own sum
+as the total. See [docs/attempt-ledger.md](docs/attempt-ledger.md).
 
 ## Cost order inside a tier
 
@@ -785,6 +925,39 @@ reason and exits 0: the gateway keeps the last applied configuration.
 10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
 
+The task wrapper pulls only as a side effect of running a task: a tick that is
+skipped (another branch checked out, tracked files modified, `--watch` found
+nothing to do) leaves the checkout where it was, so a day of no-op ticks leaves
+`main` behind by however many commits landed meanwhile. `scripts/git-pull.sh`
+is the same fast-forward on its own schedule, aimed at `main` and nothing else,
+and it holds the same `flock` the task wrapper holds for its whole run so a pull
+can never rewrite files under a task that is importing them:
+
+```cron
+# :07 avoids the :12/:13/:42/:43 task ticks.
+7 * * * * /path/to/auto-router-pool/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
+```
+
+An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
+minutes but a 2.7-day maximum, and only 7% of 15-minute windows held one), so
+polling every 15 minutes instead of hourly moved the median age of `HEAD` from
+857 to 834 minutes -- 23 minutes, for four times the fetches. The task wrapper
+pulls immediately before it runs anything, so that is the pull the gateway
+depends on; this tick only keeps the checkout itself current.
+
+It is fast-forward only, runs only on `main` with a clean tracked tree, exits 0
+when there was nothing to do (`up to date`, another branch, modified files,
+lock held) and 1 when a fetch failed or `main` has diverged from `origin/main`,
+so the log names the tick that needs a person.
+
+An ordinary pull needs no reinstall: the editable install is a `.pth` pointing at
+`src/`, so the pulled code is what the next `import` loads. A pull that touches
+`pyproject.toml` is the exception -- it can add a dependency or an entry point
+that was never installed -- so only that diff runs `uv pip install -e .` (or
+`python -m pip install -e .` when uv is absent). It is not `uv sync`: the lock
+pins `scipy` 1.15.3 while this venv has 1.18.1, and synchronising to the lock
+would downgrade the environment.
+
 Scores are cached for 7 days (`AA_TTL`) because a released model's index barely
 moves; a newly registered model has no cache entry and is fetched on first sight.
 Use `--refresh-scores` to re-read everything on demand.
@@ -885,7 +1058,8 @@ dependency.
 
 Flags: `--apply`, `--watch`, `--refresh-scores`, `--smoke`, `--verify`,
 `--prefix`, `--suffixes`, `--micro`, `--catalogue-proxy`, `--home`,
-`--env-file`.
+`--env-file`, `--tool-calling`, `--refresh-tool-sources`,
+`--verify-tool-calling`, `--tool-probe-limit`, `--tool-probe-workers`.
 `--micro` stays as an override, but no list is required: the light tiers are
 filled from the cheapest candidates the run already proved usable.
 

@@ -1,6 +1,6 @@
 import unittest
 
-from auto_router_pool import assign, tiers
+from auto_router_pool import assign, contracts, tiers
 
 
 def setUpModule():
@@ -43,10 +43,68 @@ class RedundancyTest(unittest.TestCase):
         # The text fallback tier cannot serve an image request, so withdrawing
         # the modality tier would reject the request instead of degrading it.
         kept = tiers.redundant(
-            {tiers.T_IMAGE: [("dalle", "max")], "top": [("only", "max")]},
-            {"dalle": 1, "only": 1},
+            {
+                tiers.T_IMAGE: [("dalle", "max")],
+                "top": [("only", "max")],
+                "light": [("a", "low"), ("b", "low")],
+            },
+            {"dalle": 1, "only": 1, "a": 1, "b": 1},
         )
-        self.assertEqual(list(kept), [tiers.T_IMAGE])
+        self.assertEqual(list(kept), [tiers.T_IMAGE, "light"])
+
+    def test_media_tiers_alone_do_not_withhold_every_text_tier(self):
+        gaps = []
+        plan = {
+            tiers.T_IMAGE: [("dalle", None)],
+            tiers.T_VIDEO: [("grok", None)],
+            "top": [("only", "max")],
+        }
+        kept = tiers.redundant(plan, {"dalle": 1, "grok": 1, "only": 1}, gaps)
+        self.assertEqual(kept, plan)
+        self.assertEqual(gaps[0]["tier"], "*")
+
+    def test_min_tiers_keeps_measured_tiers_when_withholding_drops_below_floor(self):
+        gaps = []
+        plan = {
+            tiers.T_CHAT: [("a", "high"), ("b", "high")],
+            tiers.T_CODE: [("sol", "medium")],
+            tiers.T_OPS: [("astra", "high")],
+        }
+        kept = tiers.redundant(
+            plan, {"a": 1, "b": 1, "sol": 1, "astra": 1}, gaps,
+            min_tiers=tiers.MIN_TIERS,
+        )
+        self.assertEqual(kept, plan)
+        self.assertEqual(gaps[0]["tier"], "*")
+
+    def test_min_tiers_ignores_media_tiers_when_counting_text_floor(self):
+        gaps = []
+        plan = {
+            tiers.T_CHAT: [("a", "high"), ("b", "high")],
+            tiers.T_CODE: [("sol", "medium")],
+            tiers.T_OPS: [("astra", "high")],
+            tiers.T_VIDEO: [("grok", None)],
+        }
+        kept = tiers.redundant(
+            plan, {"a": 1, "b": 1, "sol": 1, "astra": 1, "grok": 1}, gaps,
+            min_tiers=tiers.MIN_TIERS,
+        )
+        self.assertEqual(kept, plan)
+        self.assertEqual(gaps[0]["tier"], "*")
+
+    def test_min_tiers_withholds_single_unit_tiers_when_enough_text_tiers_remain(self):
+        gaps = []
+        plan = {
+            tiers.T_CHAT: [("a", "high"), ("b", "high")],
+            tiers.T_CODE: [("c", "medium"), ("d", "medium")],
+            tiers.T_OPS: [("astra", "high")],
+        }
+        kept = tiers.redundant(
+            plan, {"a": 1, "b": 1, "c": 1, "d": 1, "astra": 1}, gaps,
+            min_tiers=tiers.MIN_TIERS,
+        )
+        self.assertEqual(list(kept), [tiers.T_CHAT, tiers.T_CODE])
+        self.assertEqual([item["tier"] for item in gaps], [tiers.T_OPS])
 
     def test_withholding_every_tier_falls_back_to_the_measured_map(self):
         # An empty router dispatches nothing at all, which is worse than the
@@ -132,6 +190,14 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(defined, list(self.routers["auto"]))
         self.assertIn(built["auto"]["fallback_tier"], defined)
         self.assertTrue(built["auto"]["classification_examples"])
+
+    def test_contract_fallback_tier_prefers_text_over_media(self):
+        built = tiers.contract(
+            {tiers.T_VIDEO: [("v", None)], tiers.T_CODE: [("c", "medium")]},
+            tiers.AUTO_DEFINITIONS, tiers.AUTO_EXAMPLES,
+            tiers.AUTO_PROMPT, tiers.T_CHAT,
+        )
+        self.assertEqual(built["fallback_tier"], tiers.T_CODE)
 
     def test_focus_routers_do_not_define_their_own_tiers(self):
         # The engine registers one custom-tier router; that is ``auto``, so the
@@ -318,6 +384,14 @@ class RequiredScoreTest(unittest.TestCase):
 
 
 class MediaTierTest(unittest.TestCase):
+    """The media family is solved, but a chat router never publishes it."""
+
+    def auto_tiers(self, specialized):
+        return tiers.auto_tiers(
+            "primary", "premium", "budget", "runner-up", (), None, None,
+            specialized,
+        )
+
     def routers(self, specialized):
         return tiers.routers(
             "primary", "premium", "budget", "runner-up", (),
@@ -325,12 +399,17 @@ class MediaTierTest(unittest.TestCase):
         )["auto"]
 
     def test_media_tiers_hold_only_their_own_modality(self):
-        built = self.routers({"image": ["painter"], "video": ["filmer"]})
+        built = self.auto_tiers({"image": ["painter"], "video": ["filmer"]})
         self.assertEqual(built[tiers.T_IMAGE], [("painter", None)])
         self.assertEqual(built[tiers.T_VIDEO], [("filmer", None)])
 
-    def test_text_tiers_never_fall_back_to_a_generator(self):
+    def test_a_chat_router_does_not_publish_media_tiers(self):
         built = self.routers({"image": ["painter"], "video": ["filmer"]})
+        self.assertNotIn(tiers.T_IMAGE, built)
+        self.assertNotIn(tiers.T_VIDEO, built)
+
+    def test_text_tiers_never_fall_back_to_a_generator(self):
+        built = self.auto_tiers({"image": ["painter"], "video": ["filmer"]})
         for tier, entries in built.items():
             if tier in tiers.MEDIA_TIERS:
                 continue
@@ -338,12 +417,12 @@ class MediaTierTest(unittest.TestCase):
             self.assertNotIn("filmer", [model for model, _ in entries], tier)
 
     def test_media_tiers_disappear_without_a_deployment(self):
-        built = self.routers({"image": [], "video": []})
+        built = self.auto_tiers({"image": [], "video": []})
         self.assertNotIn(tiers.T_IMAGE, built)
         self.assertNotIn(tiers.T_VIDEO, built)
 
     def test_media_entries_carry_no_effort(self):
-        built = self.routers({"image": ["painter"], "video": []})
+        built = self.auto_tiers({"image": ["painter"], "video": []})
         _, configs = tiers.build(built)
         self.assertEqual(configs[tiers.T_IMAGE][0]["litellm_params"], {})
 
@@ -373,6 +452,29 @@ class BuildTest(unittest.TestCase):
             {"model_name": "b", "litellm_params": {"reasoning_effort": "medium"}},
         )
 
+    def test_build_strips_routing_suffix_from_existing_tier_entries(self):
+        tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "max"),
+                               ("lfm-3-1.7b", "max"),
+                               ("llama-nim", "high")]}
+        built, configs = tiers.build(tier_map)
+        self.assertEqual(built, {"SIMPLE": ["lfm-3-1.7b", "llama"]})
+        self.assertEqual(
+            configs["SIMPLE"][0],
+            {"model_name": "lfm-3-1.7b",
+             "litellm_params": {"reasoning_effort": "max"}},
+        )
+        self.assertEqual(
+            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "high"}
+        )
+
+    def test_build_supports_fall_back_to_canonical_name(self):
+        tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "medium")]}
+        _, configs = tiers.build(
+            tier_map, {"lfm-3-1.7b": {"low", "high", "max"}})
+        self.assertEqual(
+            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
+        )
+
     def test_effort_is_clamped_to_a_model_declared_ladder(self):
         tier_map = {"SIMPLE": [("k-exaone", "medium"), ("other", "medium")]}
         _, configs = tiers.build(tier_map, {"k-exaone": {"low", "high", "max"}})
@@ -390,6 +492,28 @@ class BuildTest(unittest.TestCase):
         routers = tiers.routers("p", "m", "b", "r", ("only-one",))
         for entries in routers["auto"].values():
             self.assertTrue(all(name for name, _ in entries))
+
+
+
+
+class ClampEffortPropertyTest(unittest.TestCase):
+    def test_supported_effort_unchanged(self):
+        from auto_router_pool.tiers import clamp_effort
+        for eff in ("low", "medium", "high", "max"):
+            self.assertEqual(clamp_effort(eff, {eff}), eff)
+
+    def test_empty_allowed_returns_input(self):
+        from auto_router_pool.tiers import clamp_effort
+        self.assertEqual(clamp_effort("high", None), "high")
+        self.assertEqual(clamp_effort("high", set()), "high")
+
+    def test_result_in_allowed(self):
+        from auto_router_pool.tiers import clamp_effort
+        allowed = {"low", "high", "max"}
+        for eff in ("medium", "xhigh", "low"):
+            r = clamp_effort(eff, allowed)
+            self.assertIn(r, allowed)
+
 
 
 if __name__ == "__main__":
@@ -490,3 +614,105 @@ class MeasuredPriceOrderTest(unittest.TestCase):
             tier_map, None, ladders, scored_via={"alias"}
         )
         self.assertEqual([name for name, _ in ordered["SIMPLE"]], ["own", "alias"])
+
+
+class ZeroUnitTextTierTest(unittest.TestCase):
+    def test_a_known_empty_text_tier_is_never_published(self):
+        plan = {
+            "대화·요약·번역·창작 텍스트": [("gpt-6-luna", "low")],
+            "복잡한 코딩·시스템 설계·기업 지식 업무": [("a", "low"), ("b", "low")],
+            "이미지 생성·편집": [("image", None)],
+        }
+        kept = tiers.redundant(plan, {"gpt-6-luna": 0, "a": 1, "b": 1})
+        self.assertNotIn("대화·요약·번역·창작 텍스트", kept)
+        self.assertIn("복잡한 코딩·시스템 설계·기업 지식 업무", kept)
+        self.assertIn("이미지 생성·편집", kept)
+
+    def test_zero_live_text_tiers_leave_only_media(self):
+        plan = {
+            "대화·요약·번역·창작 텍스트": [("gpt-6-luna", "low")],
+            "이미지 생성·편집": [("image", None)],
+        }
+        kept = tiers.redundant(plan, {"gpt-6-luna": 0, "image": 2})
+        self.assertNotIn("대화·요약·번역·창작 텍스트", kept)
+        self.assertIn("이미지 생성·편집", kept)
+        self.assertFalse(tiers.publishable("auto", kept))
+
+
+def chat_row(name, tools=True):
+    return {
+        "model_name": name,
+        "model_info": {
+            "id": name,
+            "mode": "chat",
+            "supports_function_calling": tools,
+        },
+    }
+
+
+class ExplorationSlotTest(unittest.TestCase):
+    """An unmeasured model joins the pool through an explicit slot.
+
+    A stealth listing or a free route has no AA page, so it cannot satisfy a
+    measured floor. It is not given a fabricated score: it enters last, is
+    bounded per tier, and a tool tier still requires the tool contract.
+    """
+
+    def evidence(self, *rows):
+        return contracts.inventory(list(rows))
+
+    def test_two_unmeasured_models_join_each_text_tier_last(self):
+        tier_map = {
+            tiers.T_SIMPLE: [("measured", "high")],
+            tiers.T_CODE: [("measured", "high")],
+            tiers.T_IMAGE: [("image", "high")],
+        }
+        receipts = []
+        tiers.add_exploration(
+            "auto", tier_map, ["stealth-a", "stealth-b", "stealth-c"],
+            self.evidence(
+                chat_row("stealth-a"), chat_row("stealth-b"), chat_row("stealth-c"),
+            ),
+            receipts,
+        )
+        self.assertEqual(
+            tier_map[tiers.T_SIMPLE],
+            [("measured", "high"), ("stealth-a", "high"), ("stealth-b", "high")],
+        )
+        # Media tiers are never an exploration target.
+        self.assertEqual(tier_map[tiers.T_IMAGE], [("image", "high")])
+        self.assertEqual(
+            [receipt["exploration"] for receipt in receipts],
+            [["stealth-a", "stealth-b"], ["stealth-a", "stealth-b"]],
+        )
+
+    def test_a_tool_tier_rejects_a_model_without_tool_evidence(self):
+        tier_map = {tiers.T_CODE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["no-tools"],
+            self.evidence(chat_row("no-tools", tools=False)),
+        )
+        self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
+
+    def test_a_plain_tier_admits_the_same_model(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["no-tools"],
+            self.evidence(chat_row("no-tools", tools=False)),
+        )
+        self.assertEqual(
+            tier_map[tiers.T_SIMPLE], [("measured", "high"), ("no-tools", "high")],
+        )
+
+    def test_no_inventory_cannot_prove_a_contracted_tier(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration("auto", tier_map, ["stealth-a"], None)
+        self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])
+
+    def test_an_existing_member_is_not_duplicated(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["measured"],
+            self.evidence(chat_row("measured")),
+        )
+        self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])

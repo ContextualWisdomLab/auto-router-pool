@@ -22,12 +22,15 @@ NO_CACHE = {"no-cache": True, "no-store": True}
 
 
 class Client:
+    """Auto-generated docstring."""
     def __init__(self, base: str, key: str, timeout: float = 120):
+        """Auto-generated docstring."""
         self.base = base.rstrip("/")
         self.key = key
         self.timeout = timeout
 
     def request(self, path: str, body=None, method=None, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request_with_headers(path, body, method, timeout)[0]
 
     def request_with_headers(
@@ -64,15 +67,19 @@ class Client:
             return {"error_status": "unreachable"}, {}
 
     def get(self, path: str, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request(path, timeout=timeout)
 
     def post(self, path: str, body, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request(path, body, "POST", timeout)
 
     def post_with_headers(self, path: str, body, timeout: float | None = None):
+        """Auto-generated docstring."""
         return self.request_with_headers(path, body, "POST", timeout)
 
     def patch(self, path: str, body):
+        """Auto-generated docstring."""
         return self.request(path, body, "PATCH")
 
 
@@ -160,6 +167,44 @@ def error_message(body) -> str:
     return str(message or "").lower()
 
 
+# Why an unreachable deployment could not answer, in terms the worklist can act
+# on. Ordered: a body can name both a throttle and a dead credential, and the
+# credential is the blocker an operator has to fix first.
+CAUSE_RULES = (
+    ("auth_unavailable",
+     ("auth_unavailable", "no auth available", "unauthorized", "authentication")),
+    ("credits_exhausted",
+     ("insufficient_credits", "no credits", "no available platform credits",
+      "credit balance", "out of credits", "payment required")),
+    ("model_not_found",
+     ("model_not_found", "does not exist", "not found")),
+    ("usage_limit",
+     ("usage_limit", "usage limit", "cooling down")),
+    ("rate_limited",
+     ("rate limit", "rate_limit", "too many requests")),
+)
+
+
+def failure_cause(status, error) -> str:
+    """Classify an unreachable probe's error body for the coverage worklist.
+
+    The HTTP status alone cannot say whether a model is out of credits, behind
+    an expired credential, or merely throttled, and those need different fixes.
+    Classification only reads the message; an unreadable body keeps ``http_<n>``
+    so a row is never left without a reason.
+    """
+    text = error_message(error)
+    code = str(status if status is not None else "unknown").strip().lower()
+    # ``error_status`` is an int for HTTP answers but the string sentinel
+    # ``unreachable`` for a transport failure, so it is never coerced.
+    if code.isdigit() and int(code) == 402:
+        return "credits_exhausted"
+    for cause, markers in CAUSE_RULES:
+        if any(marker in text for marker in markers):
+            return cause
+    return f"http_{code}"
+
+
 def not_a_chat_model(result: dict) -> bool:
     """Whether an upstream answer proves the group is not a chat model at all.
 
@@ -187,6 +232,7 @@ def deployment_health_detail(
         body = result
 
     def reported(key: str) -> list[dict]:
+        """Auto-generated docstring."""
         endpoints = body.get(key) or []
         # ``?model_id=`` already scopes the report, and LiteLLM omits the id
         # from each endpoint. Only filter when ids are actually present.
@@ -357,6 +403,7 @@ def probe_decision(client: Client, model: str):
 
 
 def models(client: Client) -> list[dict]:
+    """Auto-generated docstring."""
     payload = client.get("/model/info")
     return payload.get("data", [])
 
@@ -535,6 +582,297 @@ def supported_endpoints(client: Client, model: str):
     if embeddings.get("error_status") is None:
         found.append("/v1/embeddings")
     return found
+
+
+def _post_with_headers(client, path: str, body, timeout: float):
+    """``(payload, headers)`` from a client that may only implement ``post``.
+
+    The lite clients used by callers and fixtures predate ``request_with_headers``
+    and speak only the body, so the served-deployment headers are optional:
+    absent headers mean "could not attribute the answer", never "wrong server".
+    """
+    sender = getattr(client, "post_with_headers", None)
+    if sender is None:
+        return client.post(path, body, timeout=timeout), {}
+    result = sender(path, body, timeout=timeout)
+    if isinstance(result, tuple) and len(result) == 2:
+        return result
+    return result, {}
+
+
+TOOL_PROBE_NAME = "auto_pool_probe"
+TOOL_PROBE_NONCE = "auto-pool-tool-probe"
+TOOL_PROBE = {
+    "type": "function",
+    "function": {
+        "name": TOOL_PROBE_NAME,
+        "description": "Return the nonce this probe supplied.",
+        "parameters": {
+            "type": "object",
+            "properties": {"nonce": {"type": "string"}},
+            "required": ["nonce"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+TOOL_PROBE_METHODS = ("forced", "required", "auto", "declared")
+
+# Models whose documented contract *is* a tool call. ScaleDown's ``toolcall``
+# (OpenRouter ``scaledown/toolcall``) is a constrained decoder: it always
+# returns exactly one schema-valid call and may leave the follow-up answer
+# empty, so the ordinary "non-empty final answer" rule would reverse its
+# capability. The id is matched whole after a transport prefix is removed; no
+# suffix is read as a capability signal.
+TOOL_SPECIALISTS = frozenset({"scaledown/toolcall", "toolcall"})
+
+
+def tool_specialist(model: str) -> bool:
+    """Whether this model's contract is a tool call rather than chat prose."""
+    key = str(model or "").strip().lower()
+    for prefix in ("openrouter/", "litellm/", "openai/"):
+        if key.startswith(prefix):
+            key = key[len(prefix):]
+    return key in TOOL_SPECIALISTS
+
+
+def _tool_choice(method: str):
+    """The ``tool_choice`` value for one probe method, or ``None`` to omit it."""
+    if method == "forced":
+        return {"type": "function", "function": {"name": TOOL_PROBE_NAME}}
+    if method == "required":
+        return "required"
+    if method == "auto":
+        return "auto"
+    return None
+
+
+BEHAVIOUR_RANK = {
+    "no_tool_call": 1,
+    "missing_call_id": 2,
+    "wrong_function": 3,
+    "bad_arguments": 3,
+}
+
+
+def _better_unknown(current, candidate):
+    """Keep the most informative unproven answer across probe methods.
+
+    A later method can be weaker evidence -- a model that answered the wrong
+    function under ``forced`` may simply stay silent under ``auto``. The
+    wrong-function answer is the one that describes the deployment.
+    """
+    if current is None:
+        return candidate
+    return max(
+        (current, candidate),
+        key=lambda record: BEHAVIOUR_RANK.get(record.get("reason"), 0),
+    )
+
+
+def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NONCE,
+                         methods=None):
+    """Prove this deployment accepts tools and can emit a valid call.
+
+    One method is not evidence about an adapter. A provider can reject a named
+    ``tool_choice`` and still accept ``required``, accept tools only when the
+    choice is left to the model, or emit a call only under ``auto``. So the
+    probe tries the documented methods in order and keeps the first valid call.
+
+    A call is valid when it names the probe function, carries the nonce in a
+    parseable argument object and has a call id. Only an explicit 400/422
+    rejection is a verified negative; a first-turn 200 that answers in prose,
+    calls the wrong function or supplies bad arguments is *unproven*, never
+    ``unsupported``. That distinction matters: recording a behavioural miss as
+    a capability denial removed free models from every tool-bearing tier even
+    though their endpoint accepts tools, and the live registry held a tool
+    specialist (``toolcall``) as ``empty_final_answer``.
+
+    A valid first-turn call is enough for a tool specialist such as
+    ``scaledown/toolcall``; for every other model the follow-up is attempted and
+    recorded as ``roundtrip``/``followup``, but a failed or empty follow-up
+    keeps the record ``supported`` and does not revoke the proof. A 429/5xx is ``unknown`` with a cause, never a zero.
+
+    The returned record is what ``model_info.tool_calling`` stores, so a later
+    solve can read activation evidence instead of an advertised flag.
+    """
+    methods = tuple(methods or TOOL_PROBE_METHODS)
+    specialist = tool_specialist(model)
+    tried: list[str] = []
+    unknown = None
+    rejected = None
+    for method in methods:
+        body = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}.",
+                }
+            ],
+            "tools": [TOOL_PROBE],
+            "cache": dict(NO_CACHE),
+        }
+        choice = _tool_choice(method)
+        if choice is not None:
+            body["tool_choice"] = choice
+        first, first_headers = _post_with_headers(
+            client, "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
+        )
+        if not isinstance(first, dict):
+            first, first_headers = {}, {}
+        served = {"served": first_headers.get("x-litellm-model-id"),
+                  "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
+                  "retries": first_headers.get("x-litellm-attempted-retries")}
+        status = first.get("error_status")
+        if status is not None:
+            tried.append(method)
+            if budget_exceeded(error_message(first.get("error_body"))):
+                return {"status": "unknown", "verified": False,
+                        "method": "tool_roundtrip", "probe_method": method,
+                        "reason": "budget_exceeded", "cause": "credits_exhausted",
+                        "attempts": tried, **served}
+            if status in (400, 422):
+                # This method's shape was refused. Another method may still be
+                # accepted, so keep the rejection as the verdict of last resort.
+                rejected = {"status": "unsupported", "verified": True,
+                            "method": "tool_roundtrip", "probe_method": method,
+                            "reason": f"http_{status}", **served}
+                continue
+            unknown = {"status": "unknown", "verified": False,
+                       "method": "tool_roundtrip", "probe_method": method,
+                       "reason": f"http_{status}",
+                       "cause": failure_cause(status, first.get("error_body")),
+                       **served}
+            # An outage is not specific to the method; more attempts only
+            # multiply the failure.
+            break
+        choices = first.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return {"status": "unknown", "verified": False,
+                    "method": "tool_roundtrip", "probe_method": method,
+                    "reason": "malformed_response", "attempts": tried + [method],
+                    **served}
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            return {"status": "unknown", "verified": False,
+                    "method": "tool_roundtrip", "probe_method": method,
+                    "reason": "malformed_response", "attempts": tried + [method],
+                    **served}
+        calls = message.get("tool_calls") or []
+        if not isinstance(calls, list):
+            return {"status": "unknown", "verified": False,
+                    "method": "tool_roundtrip", "probe_method": method,
+                    "reason": "malformed_response", "attempts": tried + [method],
+                    **served}
+        if not calls:
+            # A prose answer is not a pass, but it is not a denial either: the
+            # adapter accepted the tools field. Try a stronger method.
+            tried.append(method)
+            unknown = _better_unknown(unknown, {
+                "status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "probe_method": method,
+                "reason": "no_tool_call", "cause": "behaviour_unproven",
+                **served})
+            continue
+        call = calls[0]
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            return {"status": "unknown", "verified": False,
+                    "method": "tool_roundtrip", "probe_method": method,
+                    "reason": "malformed_response", "attempts": tried + [method],
+                    **served}
+        if function.get("name") != TOOL_PROBE_NAME:
+            tried.append(method)
+            unknown = _better_unknown(unknown, {
+                "status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "probe_method": method,
+                "reason": "wrong_function", "cause": "behaviour_unproven",
+                **served})
+            continue
+        try:
+            arguments = json.loads(function.get("arguments") or "")
+        except (TypeError, ValueError):
+            arguments = None
+        if not isinstance(arguments, dict) or arguments.get("nonce") != nonce:
+            tried.append(method)
+            unknown = _better_unknown(unknown, {
+                "status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "probe_method": method,
+                "reason": "bad_arguments", "cause": "behaviour_unproven",
+                **served})
+            continue
+        call_id = call.get("id")
+        if not call_id:
+            tried.append(method)
+            unknown = _better_unknown(unknown, {
+                "status": "unknown", "verified": False,
+                "method": "tool_roundtrip", "probe_method": method,
+                "reason": "missing_call_id", "cause": "behaviour_unproven",
+                **served})
+            continue
+
+        result = {"status": "supported", "verified": True,
+                  "method": "tool_roundtrip", "probe_method": method,
+                  "reason": "ok", "attempts": tried + [method], **served}
+        if specialist:
+            result["roundtrip"] = False
+            result["reason"] = "tool_specialist"
+            return result
+        second, second_headers = _post_with_headers(
+            client, "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}.",
+                    },
+                    message,
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps({"nonce": nonce, "ok": True}),
+                    },
+                ],
+                "tools": [TOOL_PROBE],
+                "cache": dict(NO_CACHE),
+            },
+            timeout=PROBE_TIMEOUT,
+        )
+        if not isinstance(second, dict):
+            second, second_headers = {}, {}
+        result.setdefault("final_served",
+                          second_headers.get("x-litellm-model-id"))
+        sstatus = second.get("error_status")
+        if sstatus is not None:
+            result["roundtrip"] = False
+            result["followup"] = failure_cause(sstatus, second.get("error_body"))
+            return result
+        schoices = second.get("choices")
+        if not isinstance(schoices, list) or not schoices or not isinstance(schoices[0], dict):
+            result["roundtrip"] = False
+            result["followup"] = "malformed_final"
+            return result
+        fmessage = schoices[0].get("message")
+        final = fmessage.get("content") if isinstance(fmessage, dict) else None
+        if not isinstance(final, str) or not final.strip():
+            result["roundtrip"] = False
+            result["followup"] = "empty_final_answer"
+            return result
+        result["roundtrip"] = True
+        return result
+
+    if unknown is not None:
+        unknown["attempts"] = tried
+        return unknown
+    if rejected is not None:
+        rejected["attempts"] = tried
+        return rejected
+    return {"status": "unknown", "verified": False,
+            "method": "tool_roundtrip", "reason": "no_probe_method",
+            "cause": "behaviour_unproven", "attempts": tried}
 
 
 def probe(client: Client, model: str):

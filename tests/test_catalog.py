@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from auto_router_pool import catalog
+from auto_router_pool import catalog, client
 
 GUEST = {"model": {"slug": "m", "status": "active", "output_modalities": ["text"],
                    "maker": "Google", "description": "chat model"},
@@ -610,6 +610,95 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(result["create"], 1)
         self.assertEqual(result["actions"], [{"model": "a", "action": "create"}])
         self.assertNotIn("error", result)
+
+
+class ToolAttributionTest(unittest.TestCase):
+    """A group name is a routing alias, so a probe must name its server."""
+
+    def test_evidence_from_another_deployment_is_not_attributed(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "other-id", "fallbacks": "0"}, "new-id"
+        ))
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "1"}, "new-id"
+        ))
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "final_served": "other-id"}, "new-id"
+        ))
+
+    def test_an_unattributable_answer_is_not_evidence(self):
+        # No served header means the client cannot prove who answered.
+        self.assertFalse(catalog._attributed({}, "new-id"))
+
+    def test_both_requests_served_by_the_target_are_attributed(self):
+        self.assertTrue(catalog._attributed(
+            {"served": "new-id", "final_served": "new-id", "fallbacks": "0"},
+            "new-id",
+        ))
+
+    def test_a_fallback_answer_is_not_stored_as_tool_evidence(self):
+        class Fallback:
+            def get(self, path, timeout=None):
+                if path != "/model/info":
+                    return {"data": []}
+                return {"data": [{
+                    "model_name": "new",
+                    "model_info": {"id": "id-new", "mode": "chat"},
+                }]}
+
+            def post(self, path, body, timeout=None):
+                return {"model": "new"}
+
+            def post_with_headers(self, path, body, timeout=None):
+                answer = {"choices": [{"message": {
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "function": {
+                            "name": client.TOOL_PROBE_NAME,
+                            "arguments": json.dumps(
+                                {"nonce": client.TOOL_PROBE_NONCE}
+                            ),
+                        },
+                    }],
+                }}]}
+                # A sibling deployment answered the group name.
+                return answer, {"x-litellm-model-id": "id-other"}
+
+            def patch(self, path, body):
+                self.patched = body
+                return {}
+
+        gateway = Fallback()
+        catalog.probe_new_deployments(gateway, ["new"])
+        self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
+
+
+class ProbeWindowTest(unittest.TestCase):
+    def rows(self, count):
+        return [
+            {"model_name": "m%02d" % index,
+             "model_info": {"mode": "chat", "id": "id%02d" % index}}
+            for index in range(count)
+        ]
+
+    def asked(self, rotation):
+        seen = []
+        original = catalog.probe_new_deployments
+        catalog.probe_new_deployments = lambda client, names, limit=None: seen.extend(names) or []
+        try:
+            catalog.probe_missing_capabilities(None, self.rows(25), limit=10, rotation=rotation)
+        finally:
+            catalog.probe_new_deployments = original
+        return seen
+
+    def test_the_window_moves_so_unreachable_models_cannot_hold_it(self):
+        first = self.asked(0)
+        second = self.asked(1)
+        self.assertEqual(first, ["m%02d" % index for index in range(10)])
+        self.assertEqual(second, ["m%02d" % index for index in range(10, 20)])
+        # It wraps, so every pending model is reached within a full cycle.
+        wrapped = self.asked(2) + self.asked(3)
+        self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
 
 
 if __name__ == "__main__":

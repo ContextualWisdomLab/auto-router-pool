@@ -31,6 +31,7 @@ def score_hashes(cache: dict) -> dict[str, str]:
 
 
 def changed_scores(hashes: dict[str, str], previous: dict[str, str]) -> list[str]:
+    """Auto-generated docstring."""
     return sorted(
         slug for slug, digest in hashes.items() if previous.get(slug) != digest
     )
@@ -261,6 +262,7 @@ def is_decision(row: dict) -> bool:
 
 
 def _input_price(source: dict) -> float | None:
+    """Auto-generated docstring."""
     value = source.get("input_cost_per_token")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -268,6 +270,7 @@ def _input_price(source: dict) -> float | None:
 
 
 def _total_price(source: dict) -> float | None:
+    """Auto-generated docstring."""
     values = [
         source.get("input_cost_per_token"),
         source.get("output_cost_per_token"),
@@ -865,6 +868,7 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
     ]
 
     def rank(name: str):
+        """Auto-generated docstring."""
         group = groups[name]
         exclusive = name not in only
         measured = decision_index(name, scores)
@@ -973,14 +977,63 @@ def serving_rung(rows: list[dict], name: str, variants: dict) -> tuple:
     return entry, None, "floor"
 
 
+def unavailable_groups(rows: list[dict], cooled_ids=()) -> set[str]:
+    """Groups whose availability is 0 this tick (ADR 0002: those get x = 0).
+
+    A group is unavailable when every deployment is blocked, or every unblocked
+    deployment is in a provider cooldown (LiteLLM then answers "No deployments
+    available"). Cooldown is a temporary availability of zero, not a missing
+    score, so it is compiled to the same bound as a block before the price
+    program runs.
+    """
+    cooled = set(cooled_ids or ())
+    grouped: dict[str, list[dict]] = {}
+    for row in rows or []:
+        name = row.get("model_name")
+        if name:
+            grouped.setdefault(name, []).append(row)
+    dead = set()
+    for name, group in grouped.items():
+        live = [
+            row for row in group
+            if not (row.get("model_info") or {}).get("blocked")
+            and (row.get("model_info") or {}).get("id") not in cooled
+        ]
+        if group and not live:
+            dead.add(name)
+    return dead
+
+
+def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
+    """Unblocked, not-cooled deployment counts per group.
+
+    A group present with a count of 0 is known-empty, which is different from a
+    group the roster does not describe (unknown, counted as one by
+    :func:`auto_router_pool.tiers.redundant`).
+    """
+    cooled = set(cooled_ids or ())
+    units: dict[str, int] = {}
+    for row in rows or []:
+        name = row.get("model_name")
+        info = row.get("model_info") or {}
+        if not name:
+            continue
+        units.setdefault(name, 0)
+        if info.get("blocked") or info.get("id") in cooled:
+            continue
+        units[name] += 1
+    return units
+
+
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
-                 floor: float | None = None) -> tuple:
+                 floor: float | None = None, unavailable=()) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
 
         minimise   run cost of the default path
         s.t.       index[serving rung] >= floor
+                   availability[model] > 0
 
     ``floor`` is the budget role's measured index -- the quality the pool
     already promises on its cheapest tier -- so no price or model name is
@@ -988,11 +1041,16 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     classifier cannot place into the most expensive call in the pool; the
     default must be good enough, not the frontier. Ties break towards the higher
     index, then towards the caller's preference order. When nothing reaches the
-    floor, the floor is relaxed rather than failing the router.
+    floor, the floor is relaxed rather than failing the router. A model in
+    cooldown or with no live deployment is fixed at x = 0 and is never chosen;
+    if no candidate remains, the slot is infeasible.
     """
+    skip = set(unavailable or ())
     order = {name: position for position, name in enumerate(preferred)}
     ranked = []
     for name, variants in (candidates or {}).items():
+        if not name or name in skip:
+            continue
         rung, effort, basis = serving_rung(rows, name, variants)
         if rung is None:
             continue
@@ -1004,10 +1062,12 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
             name, basis, effort, index,
         ))
     if not ranked and floor is not None:
-        return pick_default(rows, candidates, preferred, None)
+        return pick_default(rows, candidates, preferred, None, unavailable=skip)
     if not ranked:
-        name = preferred[0] if preferred else ""
-        return name, {"basis": "unmeasured", "effort": None, "index": None}
+        for name in list(preferred or []) + list((candidates or {}) or []):
+            if name and name not in skip and name in (candidates or {}):
+                return name, {"basis": "unmeasured", "effort": None, "index": None}
+        return "", {"basis": "unavailable", "effort": None, "index": None}
     best = min(ranked)
     return best[3], {
         "basis": best[4],

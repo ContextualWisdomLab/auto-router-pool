@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -117,6 +118,7 @@ def strip_routing_suffix(name: str) -> str:
 
 
 def _maker_key(maker) -> str:
+    """Auto-generated docstring."""
     value = maker.strip() if isinstance(maker, str) else ""
     if value.casefold() in {"", "null", "none", "unknown"}:
         return ""
@@ -124,6 +126,7 @@ def _maker_key(maker) -> str:
 
 
 def _publisher(value: str) -> str | None:
+    """Auto-generated docstring."""
     key = _maker_key(value)
     if not key:
         return None
@@ -134,6 +137,7 @@ def _publisher(value: str) -> str | None:
 
 
 def _family_publisher(*names: str) -> str | None:
+    """Auto-generated docstring."""
     for name in names:
         low = str(name or "").casefold().rsplit("/", 1)[-1]
         if not low:
@@ -189,6 +193,7 @@ def load_key(home: Path, environ=None) -> str | None:
 
 
 def _get_json(url: str, key: str | None = None, timeout: float = 60):
+    """Auto-generated docstring."""
     headers = {"Authorization": "Bearer " + key} if key else {}
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -206,6 +211,7 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
     ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
 
     def page_at(offset: int) -> dict:
+        """Auto-generated docstring."""
         page = _get_json(
             api + "/api/models?" + urllib.parse.urlencode({"limit": 500, "offset": offset}),
             timeout=timeout,
@@ -415,6 +421,7 @@ def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict
 
 
 def _same(previous: dict | None, body: dict) -> bool:
+    """Auto-generated docstring."""
     if not previous:
         return False
     params = previous.get("litellm_params") or {}
@@ -782,19 +789,65 @@ def _chat_identifier(row: dict) -> str | None:
     return model_info.get("id")
 
 
-def _measure_capabilities(client, name: str) -> dict:
+def _attributed(record: dict, identifier: str) -> bool:
+    """Whether the probe's evidence belongs to the deployment that was asked.
+
+    A model group is a routing alias: the gateway may answer it from a sibling
+    deployment or from a fallback chain. Crediting that success to this row's
+    id would mark a deployment with a round-trip it never served, and crediting
+    a fallback's 400 would mark a capable one ``unsupported``. Evidence that
+    cannot be pinned to the row is ``unknown`` and is not stored; the next tick
+    asks again because ``capabilities.missing`` still reports the key.
+
+    A client that cannot report headers (the lite fixtures) yields no ``served``
+    value, which is unattributed, never assumed.
+    """
+    fallbacks = record.get("fallbacks")
+    if str(fallbacks or "0") not in ("", "0"):
+        return False
+    served = record.get("served")
+    if not served or str(served) != str(identifier):
+        return False
+    final = record.get("final_served")
+    if final and str(final) != str(identifier):
+        return False
+    return True
+
+
+def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
-    from .client import probe_with_usage, supported_endpoints, supported_efforts
+    from .client import (
+        probe_tool_roundtrip,
+        probe_with_usage,
+        supported_endpoints,
+        supported_efforts,
+    )
 
     ok, reason, _ = probe_with_usage(client, name)
     if not ok:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
         return {"remove": reason == "unavailable_404", "reason": reason}
-    return {
+    measured = {
         "levels": supported_efforts(client, name),
         "endpoints": supported_endpoints(client, name),
     }
+    # Text output and tool calling are independent dimensions. Only a verified
+    # round-trip is stored; a 429, a shape error or an advertised flag leaves
+    # the deployment unknown, which a tool-required tier excludes.
+    tool = probe_tool_roundtrip(client, name)
+    if tool.get("verified") and _attributed(tool, identifier):
+        measured["tool_calling"] = {
+            "status": tool["status"],
+            "verified": True,
+            "method": tool.get("method"),
+            "reason": tool.get("reason"),
+        }
+    elif tool.get("verified"):
+        # The round-trip finished somewhere else in the group; that says
+        # nothing about this deployment.
+        measured["tool_attribution"] = tool.get("reason")
+    return measured
 
 
 def _store_capabilities(client, name: str, identifier: str, measured: dict) -> dict:
@@ -804,9 +857,16 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
         patch["model_info"]["reasoning_effort_levels"] = measured["levels"]
     if measured["endpoints"]:
         patch["model_info"]["supported_endpoints"] = measured["endpoints"]
+    tool = measured.get("tool_calling") or {}
+    if tool.get("verified"):
+        patch["model_info"]["tool_calling"] = tool
     record = {"model": name, "action": "capabilities",
               "effort_levels": measured["levels"],
               "endpoints": measured["endpoints"]}
+    if tool.get("verified"):
+        record["tool_calling"] = tool["status"]
+    if measured.get("tool_attribution"):
+        record["tool_attribution"] = measured["tool_attribution"]
     if len(patch["model_info"]) == 1:
         record["detail"] = "no_evidence"
         return record
@@ -838,7 +898,7 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
         identifier = _chat_identifier(row)
         if not identifier:
             continue
-        measured = _measure_capabilities(client, name)
+        measured = _measure_capabilities(client, name, identifier)
         if measured.get("remove"):
             results.append(remove_deployment(client, row, "discovery_404"))
             continue
@@ -851,7 +911,11 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     return results
 
 
-def probe_missing_capabilities(client, rows: list[dict], limit: int = 10) -> list[dict]:
+PROBE_ROTATION_SECONDS = 1800
+
+
+def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
+                               rotation: int | None = None) -> list[dict]:
     """Probe registered chat models that still have no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
@@ -859,6 +923,12 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10) -> lis
     is the deployment itself; it is asked when it can answer, and a run that
     finds it unreachable leaves the keys absent for the next run instead of
     writing a guess. ``limit`` keeps one tick from probing the whole registry.
+
+    The window moves one ``limit`` per ``PROBE_ROTATION_SECONDS``. A model that
+    cannot answer (a spent credit, a withdrawn route) stays pending by design, so
+    a window that always started at the first pending name would be filled by
+    the same unreachable models every tick and never reach the healthy ones
+    behind them; their tool-calling record would stay unmeasured forever.
     """
     pending = []
     for row in rows:
@@ -868,9 +938,15 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10) -> lis
         if not capabilities.missing(model_info):
             continue
         name = row.get("model_name")
-        if name:
+        if name and name not in pending:
             pending.append(name)
-    return probe_new_deployments(client, pending, limit=limit)
+    if not pending:
+        return []
+    if rotation is None:
+        rotation = int(time.time() // PROBE_ROTATION_SECONDS)
+    start = (rotation * limit) % len(pending)
+    window = (pending[start:] + pending[:start])[:limit]
+    return probe_new_deployments(client, window, limit=limit)
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:

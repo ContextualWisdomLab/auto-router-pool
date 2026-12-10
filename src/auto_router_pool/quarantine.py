@@ -592,6 +592,7 @@ def in_use_models(traffic: list[dict] | None) -> set[str] | None:
 
 
 def _parse_iso(value: str | None) -> datetime | None:
+    """Auto-generated docstring."""
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -604,6 +605,7 @@ def _parse_iso(value: str | None) -> datetime | None:
 
 
 def _eligible_live_models(rows: list[dict]) -> set[str]:
+    """Auto-generated docstring."""
     eligible = [
         row
         for row in rows
@@ -794,12 +796,14 @@ CLIPROXY_RECOVERY_MODES = frozenset({"chat", "completion", "responses"})
 
 
 def _parse_health(raw) -> tuple[str, str]:
+    """Auto-generated docstring."""
     if isinstance(raw, tuple) and len(raw) == 2:
         return str(raw[0]), str(raw[1] or "").lower()
     return str(raw), ""
 
 
 def _is_cliproxy_cooldown(verdict: str, detail: str) -> bool:
+    """Auto-generated docstring."""
     if verdict == "model_cooldown":
         return True
     if verdict == "rate_limited" and any(
@@ -810,6 +814,7 @@ def _is_cliproxy_cooldown(verdict: str, detail: str) -> bool:
 
 
 def _wait_cliproxy_ready(base: str, timeout: float = 10.0) -> bool:
+    """Auto-generated docstring."""
     deadline = time.monotonic() + timeout
     url = base.rstrip("/") + "/v1/models"
     while time.monotonic() < deadline:
@@ -1060,6 +1065,7 @@ def cliproxy_recovery_sweep(
         return []
 
     def _probe_keys(keys_to_probe: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[str, str]]:
+        """Auto-generated docstring."""
         rep_ids = [groups[k][0]["model_info"]["id"] for k in keys_to_probe]
         if workers > 1 and len(rep_ids) > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(rep_ids))) as pool:

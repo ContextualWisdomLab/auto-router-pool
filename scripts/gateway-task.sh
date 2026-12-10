@@ -21,6 +21,19 @@ set -uo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 cd "$root" || exit 1
 
+gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || gitdir="$root/.git"
+
+# Hold the repository lock from the fetch until this process exits (fd 9
+# survives the exec below), so `scripts/git-pull.sh` can never fast-forward the
+# checkout out from under a task that is importing it. The pull tick waits a few
+# seconds for the lock; this side waits longer, then skips like every other
+# reason a tick cannot run.
+exec 9>"$gitdir/auto-router-pool-repo.lock" || exit 1
+if ! flock -w 120 9; then
+    echo "gateway-task: skipped (the checkout is being pulled)"
+    exit 0
+fi
+
 git fetch --quiet origin main 2>/dev/null
 
 branch="$(git branch --show-current 2>/dev/null || true)"

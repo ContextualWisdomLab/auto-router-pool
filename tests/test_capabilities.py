@@ -65,10 +65,13 @@ class EffortTest(unittest.TestCase):
 
 
 class MissingTest(unittest.TestCase):
-    def test_both_keys_are_reported_when_absent(self):
+    def test_every_key_is_reported_when_absent(self):
+        # tool_calling is a measured key like the other two: a probe that was
+        # rate-limited stores nothing, and skipping it as "already handled"
+        # would leave the deployment out of every tool tier forever.
         self.assertEqual(
             capabilities.missing({}),
-            ["reasoning_effort_levels", "supported_endpoints"],
+            ["reasoning_effort_levels", "supported_endpoints", "tool_calling"],
         )
 
     def test_an_answered_key_is_not_reported(self):
@@ -76,8 +79,21 @@ class MissingTest(unittest.TestCase):
             capabilities.missing({
                 "reasoning_effort_levels": ["low"],
                 "supported_endpoints": ["/v1/chat/completions"],
+                "tool_calling": {"status": "supported", "verified": True},
             }),
             [],
+        )
+
+    def test_an_unverified_tool_record_is_reported(self):
+        # A stored "unknown" is evidence of an unanswered question, so the next
+        # run asks again instead of treating the key as done.
+        self.assertEqual(
+            capabilities.missing({
+                "reasoning_effort_levels": ["low"],
+                "supported_endpoints": ["/v1/chat/completions"],
+                "tool_calling": {"status": "unknown", "verified": False},
+            }),
+            ["tool_calling"],
         )
 
 

@@ -16,7 +16,10 @@ import hashlib
 import json
 import re
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
@@ -27,6 +30,7 @@ _LOCK_PACKAGE = re.compile(r"^\[\[package\]\]$")
 
 @dataclass
 class Component:
+    """Auto-generated docstring."""
     name: str
     version: str
     license: str = ""
@@ -126,6 +130,7 @@ def build(home: Path | None = None, components: list[Component] | None = None) -
 
 
 def _project_version(root: Path) -> str:
+    """Auto-generated docstring."""
     try:
         return str(tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"])
     except (OSError, KeyError, tomllib.TOMLDecodeError):
