@@ -563,7 +563,7 @@ class RemovalTest(unittest.TestCase):
         client = Gone()
         self.assertEqual(
             catalog.probe_new_deployments(client, ["gone"]),
-            [{"model": "gone", "action": "removed", "reason": "discovery_404"}],
+            [{"model": "gone", "action": "removed", "reason": "unavailable_404"}],
         )
         self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
 
