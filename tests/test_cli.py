@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import cli, client, maintenance, psychometrics
+from auto_router_pool import cli, client, maintenance
 
 
 class FakeClient:
@@ -30,13 +30,6 @@ class DiscoverTest(unittest.TestCase):
         found = cli.discover(FakeClient(IDS))
         self.assertNotIn("vendor/brand-2-sol", found)
         self.assertEqual(len(found), 5)
-
-    def test_aliases_are_not_discovered_as_candidates(self):
-        client = FakeClient(["gpt-4.1", "gpt-4.1-alias"])
-        found = cli.discover(
-            client, aliases={"gpt-4.1-alias": "gpt-4.1"},
-        )
-        self.assertEqual(found, ["gpt-4.1"])
 
     def test_prefix(self):
         self.assertEqual(
@@ -95,43 +88,6 @@ class CatalogueTest(unittest.TestCase):
                          ["brand-2-astra"])
         self.assertEqual(cli.discover(FakeClient(["auto", "brand-2-sol"]), suffixes=("sol",)),
                          ["brand-2-sol"])
-
-
-class ExplorationTest(unittest.TestCase):
-    @staticmethod
-    def chat(name):
-        return {
-            "model_name": name,
-            "litellm_params": {"model": "openrouter/" + name},
-            "model_info": {"mode": "chat", "max_input_tokens": 200000},
-        }
-
-    def test_an_unreachable_free_route_does_not_take_the_slot(self):
-        # The live plan filled the slot with a withdrawn free route and a
-        # stealth listing whose upstream answered 403; the tier then carried a
-        # model no request could reach. Reachability is the same evidence a
-        # measured member needs.
-        rows = [self.chat("flint-latest"), self.chat("ergo-1.0:free"),
-                self.chat("tinsel-alpha"), self.chat("k-exaone_v2.5")]
-        found = cli.exploration_groups(
-            names=["k-exaone_v2.5", "flint-latest", "ergo-1.0:free",
-                   "tinsel-alpha"],
-            candidates={"k-exaone_v2.5"},
-            reachable={"k-exaone_v2.5", "flint-latest"},
-            stealth={"tinsel-alpha"},
-            free={"flint-latest", "ergo-1.0:free", "tinsel-alpha"},
-            rows=rows,
-        )
-        self.assertEqual(found, ["flint-latest"])
-
-    def test_a_measured_candidate_never_needs_the_slot(self):
-        rows = [self.chat("flint-latest")]
-        found = cli.exploration_groups(
-            names=["flint-latest"], candidates={"flint-latest"},
-            reachable={"flint-latest"}, stealth=set(),
-            free={"flint-latest"}, rows=rows,
-        )
-        self.assertEqual(found, [])
 
 
 class SettingsTest(unittest.TestCase):
@@ -695,17 +651,8 @@ class RefreshTest(unittest.TestCase):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
         self.home = Path(contexts.enter_context(TemporaryDirectory()))
-        # A routable pool states its operation and carries the tool evidence the
-        # capability probe writes; a row with neither is unverified, and the
-        # contract withholds every tier rather than assuming chat.
         self.rows = [
-            {"model_name": name, "model_info": {
-                "id": name, "max_input_tokens": 400000, "mode": "chat",
-                "tool_calling": {
-                    "status": "supported", "verified": True,
-                    "method": "tool_roundtrip",
-                },
-            }}
+            {"model_name": name, "model_info": {"id": name, "max_input_tokens": 400000}}
             for name in ("pool-primary", "pool-budget")
         ]
         self.router = {
@@ -726,11 +673,9 @@ class RefreshTest(unittest.TestCase):
                                           return_value=cli.Settings(home=self.home, key="test")))
         contexts.enter_context(mock.patch.object(cli, "Client", return_value=self))
         contexts.enter_context(mock.patch.object(cli.aa, "get_variants", side_effect=self.variants))
-        # The tick reads cooldown state from Redis; a test must not reach a real
-        # one, so the lookup is a fixture the test sets: (cooled ids, answered).
-        self.cooldown = (set(), True)
-        contexts.enter_context(mock.patch.object(
-            cli, "cooldown_lookup", side_effect=lambda rows: self.cooldown))
+        # Most refresh fixtures model aggregate scores only; the security task
+        # floor is exercised separately below with an explicitly missing score.
+        contexts.enter_context(mock.patch.object(cli, "missing_required_scores", return_value=[]))
 
     def variants(self, name, *args, **kwargs):
         entry = {"index": 60, "in": 1, "out": 3} if name == "pool-primary" else {
@@ -802,20 +747,6 @@ class RefreshTest(unittest.TestCase):
                 self.router[key] = value
         self.patch_count += 1
 
-    def test_a_tick_reports_missing_cooldown_evidence(self):
-        # Redis unreachable or malformed: the lookup fails open with no ids, and
-        # the summary must say so instead of reading as "nothing is cooling".
-        self.cooldown = (set(), False)
-        code, output = self.refresh("--apply")
-        self.assertEqual(code, 0)
-        self.assertTrue(output["no_cooldown_evidence"])
-
-    def test_a_tick_with_cooldown_evidence_does_not_report_a_gap(self):
-        self.cooldown = (set(), True)
-        code, output = self.refresh("--apply")
-        self.assertEqual(code, 0)
-        self.assertFalse(output["no_cooldown_evidence"])
-
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):
         # The sweep result used to be written into ``output`` before that dict
         # existed, which aborted the whole tick after the plan was built.
@@ -836,56 +767,11 @@ class RefreshTest(unittest.TestCase):
             self.assertTrue(all(size == 0 for size in report["population"].values()))
             self.assertEqual(report["comparable"], [])
 
-    def test_reference_population_deduplicates_aa_slug_and_gateway_name(self):
-        cache = {
-            "gpt-4-1": {"variants": {"max": {"tasks": {"frontierCode20": 75}}}},
-        }
-        candidates = {
-            "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
-            "other": {"max": {"tasks": {"frontierCode20": 50}}},
-        }
-        with mock.patch.object(cli.aa, "resolved_slug", side_effect=lambda slug: {
-            "gpt-4-1": "gpt-4-1", "gpt-4.1": "gpt-4-1", "other": "other",
-        }[slug]):
-            population = cli.reference_population(cache, candidates)
-        observed = psychometrics.capture(
-            population, {"code": "frontierCode20"}
-        )["observed"]["code"]
-        self.assertEqual(sorted(observed.values()), [50.0, 75.0])
-
-    def test_same_model_alias_does_not_move_other_candidates_scores(self):
-        candidates = {
-            "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
-            "other": {"max": {"tasks": {"frontierCode20": 50}}},
-        }
-        dimensions = {"code": "frontierCode20"}
-        no_alias = cli.reference_population({}, candidates)
-        aliased_candidates = {
-            **candidates,
-            "gpt-4.1-alias": candidates["gpt-4.1"],
-        }
-        with_alias = cli.reference_population(
-            {}, aliased_candidates, aliases={"gpt-4.1-alias": "gpt-4.1"}
-        )
-        before = psychometrics.link(
-            candidates, dimensions,
-            psychometrics.capture(no_alias, dimensions), no_alias,
-        )
-        after = psychometrics.link(
-            candidates, dimensions,
-            psychometrics.capture(with_alias, dimensions), with_alias,
-        )
-        self.assertEqual(
-            before["other"]["max"]["dims"]["code"],
-            after["other"]["max"]["dims"]["code"],
-        )
-
     def test_a_measured_population_publishes_its_reference_digest(self):
         def measured(name, *args, **kwargs):
             score = 80 if name == "pool-primary" else 40
             entry = {"index": score, "in": 1, "out": 3,
-                     "tasks": {"frontierCode20": float(score),
-                               "terminalBench41": float(score)}}
+                     "tasks": {"frontierCode20": float(score)}}
             return {"max": entry}, None
 
         # A moved score has to be traceable to the fixed form and its digest,
@@ -899,18 +785,15 @@ class RefreshTest(unittest.TestCase):
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
             "pool-primary": {"variants": {"max": {
                 "index": 80, "in": 1, "out": 3,
-                "tasks": {"frontierCode20": 80.0,
-                              "terminalBench41": 80.0},
+                "tasks": {"frontierCode20": 80.0},
             }}},
             "pool-budget": {"variants": {"max": {
                 "index": 40, "in": 0.1, "out": 0.2,
-                "tasks": {"frontierCode20": 40.0,
-                              "terminalBench41": 40.0},
+                "tasks": {"frontierCode20": 40.0},
             }}},
             "pool-blocked": {"variants": {"max": {
                 "index": 70, "in": 1, "out": 3,
-                "tasks": {"frontierCode20": 70.0,
-                              "terminalBench41": 70.0},
+                "tasks": {"frontierCode20": 70.0},
             }}},
         }))
         code, output = self.refresh("--apply")
@@ -976,19 +859,20 @@ class RefreshTest(unittest.TestCase):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
 
-    def test_subfloor_solver_result_preserves_router_and_state(self):
+    def test_missing_required_agentic_score_preserves_active_router_and_state(self):
         cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
-        original_state = self.state_path.read_bytes()
-        with mock.patch(
-            "auto_router_pool.cli.roles",
-            side_effect=RuntimeError("role_assignment_quality_floor:primary"),
-        ):
+        previous_state = self.state_path.read_bytes()
+        previous_config = json.dumps(self.router["litellm_params"], sort_keys=True)
+        previous_fallbacks = list(self.fallbacks)
+        with mock.patch.object(cli, "missing_required_scores", return_value=["agentic"]):
             code, report = self.refresh("--apply")
         self.assertEqual(code, 1)
-        self.assertEqual(report["error"], "role_assignment_quality_floor:primary")
+        self.assertEqual(report["error"], "required_task_scores_missing")
+        self.assertEqual(report["missing"], ["agentic"])
         self.assertEqual(self.patch_count, 0)
-        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
-        self.assertEqual(self.state_path.read_bytes(), original_state)
+        self.assertEqual(json.dumps(self.router["litellm_params"], sort_keys=True), previous_config)
+        self.assertEqual(self.fallbacks, previous_fallbacks)
+        self.assertEqual(self.state_path.read_bytes(), previous_state)
 
     def test_role_solver_failure_preserves_active_router_and_state(self):
         cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
@@ -1040,13 +924,7 @@ class RefreshTest(unittest.TestCase):
 
     def test_micro_reuses_candidate_failure_and_keeps_recovered_and_standalone_models(self):
         for name in ("pool-failed", "pool-recovered", "standalone"):
-            self.rows.append({"model_name": name, "model_info": {
-                "max_input_tokens": 400000, "mode": "chat",
-                "tool_calling": {
-                    "status": "supported", "verified": True,
-                    "method": "tool_roundtrip",
-                },
-            }})
+            self.rows.append({"model_name": name, "model_info": {"max_input_tokens": 400000}})
 
         with mock.patch.object(cli, "triage_deployments",
                                side_effect=lambda _, rows, name, **kw: (
@@ -1105,42 +983,6 @@ class RefreshTest(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(output["status"]["pool-embed"], "not_chat")
-
-    def test_auto_keeps_min_tiers_when_only_one_text_tier_is_redundant(self):
-        from auto_router_pool import tiers as tiers_mod
-
-        self.rows.append({
-            "model_name": "pool-budget",
-            "model_info": {"id": "pool-budget-2", "max_input_tokens": 400000},
-        })
-        measured = {
-            "auto": {
-                tiers_mod.T_CHAT: [("pool-budget", "high")],
-                tiers_mod.T_CODE: [("pool-primary", "medium")],
-                tiers_mod.T_OPS: [("pool-primary", "high")],
-            },
-            "auto-classify": {"MEDIUM": [("pool-budget", "high")]},
-            "auto-strix": {"MEDIUM": [("pool-primary", "medium")]},
-            "auto-advisor": {"MEDIUM": [("pool-budget", "high")]},
-        }
-        seen_min_tiers = []
-        real_redundant = cli.redundant
-
-        def spy(tier_map, units, gaps=None, *, min_tiers=1):
-            seen_min_tiers.append(min_tiers)
-            return real_redundant(tier_map, units, gaps, min_tiers=min_tiers)
-
-        with mock.patch.object(cli, "routers", return_value=measured),                 mock.patch.object(cli, "redundant", side_effect=spy):
-            code, output = self.refresh("--apply")
-
-        self.assertEqual(code, 0)
-        self.assertIn(cli.MIN_TIERS, seen_min_tiers)
-        definitions = self.router["litellm_params"]["complexity_router_config"]["tier_definitions"]
-        self.assertEqual(len(definitions), 3)
-        self.assertTrue(any(
-            gap.get("tier") == "*" and "fewer than" in gap.get("reason", "")
-            for gap in output["tier_gaps"]
-        ))
 
 
 if __name__ == "__main__":

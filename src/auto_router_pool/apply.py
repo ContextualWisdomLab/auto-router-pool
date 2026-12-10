@@ -7,10 +7,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .catalog import strip_routing_suffix
-from .pool import decision_classifier, row_kind
-from . import contracts
-from .tiers import MIN_TIER_DEFINITIONS, build, publishable
+from .pool import decision_classifier
+from .tiers import T_IMAGE, T_VIDEO, build
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -105,36 +103,6 @@ def context_cap(rows: list[dict], tiers: dict) -> int | None:
     return min(capacities[name] for name in names)
 
 
-def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
-    """Smallest declared output window among the models a router can select.
-
-    The router must not advertise more output context than the weakest solver a
-    tier can hand a request to, mirroring :func:`context_cap` for the output
-    side.  An undeclared output window is unknown, so no safe floor can be
-    proven: return ``None`` instead of guessing a larger number.
-    """
-    capacities: dict[str, int] = {}
-    interactive: set[str] = set()
-    for row in rows:
-        info = row.get("model_info") or {}
-        if info.get("blocked"):
-            continue
-        name = row["model_name"]
-        if info.get("mode") not in (None, "chat", "completion"):
-            continue
-        interactive.add(name)
-        value = info.get("max_output_tokens")
-        if type(value) is int and value > 0:
-            capacities[name] = min(capacities.get(name, value), value)
-    names = {
-        model for models in tiers.values() for model in models
-        if model and model in interactive
-    }
-    if not names or any(name not in capacities for name in names):
-        return None
-    return min(capacities[name] for name in names)
-
-
 def context_drift(rows: list[dict], names=()) -> list[str]:
     """Routers advertising more input than their own configured tiers allow.
 
@@ -152,40 +120,6 @@ def context_drift(rows: list[dict], names=()) -> list[str]:
             continue
         cap = context_cap(rows, tiers)
         if cap is not None and (row.get("model_info") or {}).get("max_input_tokens") != cap:
-            drift.append(row["model_name"])
-    return drift
-
-
-def suffix_drift(rows: list[dict], names=()) -> list[str]:
-    """Routers still publishing a provider-routing suffix in their tiers.
-
-    ``build`` strips ``-openrouter``/``-nim`` on every write from now on, but a
-    registry written before that rule still names e.g. ``lfm-3-1.7b-openrouter``
-    in ``tiers``/``tier_model_configs``. That is drift, not a preference: the
-    live map must be rebuilt even when the catalogue fingerprint is unchanged,
-    so ``--watch`` cannot sleep through it (ADR 0008).
-    """
-    watched = set(names)
-    drift = []
-    for row in rows:
-        if watched and row["model_name"] not in watched:
-            continue
-        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
-        names_seen = [
-            model
-            for entries in (config.get("tiers") or {}).values()
-            for model in entries or []
-            if model
-        ]
-        names_seen += [
-            str(entry.get("model_name") or "")
-            for entries in (config.get("tier_model_configs") or {}).values()
-            for entry in entries or []
-            if isinstance(entry, dict)
-        ]
-        if config.get("default_model"):
-            names_seen.append(str(config["default_model"]))
-        if any(strip_routing_suffix(name) != name for name in names_seen):
             drift.append(row["model_name"])
     return drift
 
@@ -223,45 +157,8 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
     return drift
 
 
-# Hard rows of the contract program for a retained incumbent: no live deployment
-# (availability = 0) or an output family other than text. An unverified
-# measurement (``output_unverified``, ``tools_*``) is a missing coefficient, not
-# a violation, and keeps its existing handling.
-_HARD_ROWS = ("no_deployment_evidence", "output_mismatch")
-_TEXT_KINDS = ("chat", "responses")
-
-
-def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
-                         unavailable=()) -> list[str]:
-    """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
-    only if it still satisfies every constraint).
-
-    A specialised registration (audio, image, video, embedding, ...) has no chat
-    operation, so it is an output mismatch even though its contract evidence is
-    merely unverified; ``pool.row_kind`` reads the same registration and
-    modality claims the planner uses, so a media model labelled ``chat`` is
-    caught the same way. A group in cooldown or with no live deployment has
-    availability 0, which is the same hard row as a block.
-    """
-    if not name:
-        return ["no_default"]
-    reasons = list(contracts.verdict(contracts.text(), inventory.get(name)) or [])
-    if name in set(unavailable or ()):
-        reasons.append("no_deployment_evidence")
-    for row in rows:
-        if row.get("model_name") != name or (row.get("model_info") or {}).get("blocked"):
-            continue
-        kind = row_kind(row)
-        if kind not in _TEXT_KINDS:
-            reasons.append(
-                "output_mismatch:%s:%s" % ((row.get("model_info") or {}).get("id") or name, kind)
-            )
-    return [r for r in dict.fromkeys(reasons) if str(r).startswith(_HARD_ROWS)]
-
-
 def plan(rows: list[dict], routers: dict, default: str, classifier=None,
-         extras: dict | None = None, refused: list | None = None,
-         unavailable=()):
+         extras: dict | None = None, catalog: dict | None = None):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -272,50 +169,21 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
     classifier = _classifier_spec(classifier)
     supports = effort_supports(rows)
     by_name = {row["model_name"]: row for row in rows}
-    inventory = contracts.inventory(rows)
     changes = []
     for name, tier_map in routers.items():
         row = by_name.get(name)
         if not row:
             continue
-        # A map without a text tier is not a plan this writer can publish: the
-        # router keeps its last validated text tiers. (Media tiers never reach
-        # this point on a chat router -- ``routers()`` withholds them -- but a
-        # caller that passes one directly is still refused when nothing else
-        # is published.)
-        if not publishable(name, tier_map, unavailable):
-            if refused is not None:
-                refused.append({"router": name, "reason": "no_text_tier"})
-            continue
-        if not default:
-            # The default slot has no admissible solution this run, so the live
-            # value is retained -- but only while it still satisfies the hard
-            # rows. A default with every deployment blocked (availability 0) or
-            # of another output family is not an incumbent; no new assignment
-            # is written for the router and the reason is reported.
-            current = (row["litellm_params"]["complexity_router_config"]).get(
-                "default_model"
-            )
-            broken = incumbent_violations(rows, inventory, current, unavailable)
-            if broken:
-                if refused is not None:
-                    refused.append({
-                        "router": name, "reason": "default_violates_hard_rows",
-                        "default": current, "violations": broken,
-                    })
-                continue
-        definitions = (extras or {}).get(name, {}).get("tier_definitions")
-        if definitions is not None and len(definitions) < MIN_TIER_DEFINITIONS:
-            # The engine rejects a custom definition list shorter than this, and
-            # a router whose callers all send text must not be padded with a tier
-            # that cannot serve them. The live map is kept, and the gap reported.
-            if refused is not None:
-                refused.append({
-                    "router": name, "reason": "too_few_tier_definitions",
-                    "definitions": len(definitions),
-                })
-            continue
         tiers, configs = build(tier_map, supports)
+        from .live import group_kinds
+        kinds = group_kinds(rows, catalog)
+        for tier, entries in tiers.items():
+            expected = "image" if tier == T_IMAGE else "video" if tier == T_VIDEO else "chat"
+            for member in entries:
+                if kinds.get(member) != expected:
+                    raise ValueError(f"incompatible routing family: {name}/{tier}/{member}")
+        if kinds.get(default) != "chat":
+            raise ValueError(f"incompatible default routing family: {name}/{default}")
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
         # LiteLLM picks a capable tier model for context compaction when no
         # model is pinned. A pin survives tier changes and can keep pointing at
@@ -350,12 +218,9 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                     current.get("timeout_ms") or 0
                 ) < CLASSIFIER_TIMEOUT_MS
         cap = context_cap(rows, tiers)
-        out_cap = context_output_cap(rows, tiers)
         cap_changed = (
-            (cap is not None
-             and (row.get("model_info") or {}).get("max_input_tokens") != cap)
-            or (out_cap is not None
-                and (row.get("model_info") or {}).get("max_output_tokens") != out_cap)
+            cap is not None
+            and (row.get("model_info") or {}).get("max_input_tokens") != cap
         )
         if not params_changed and not cap_changed and not classifier_changed:
             continue
@@ -372,10 +237,7 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
         if params_changed or classifier_changed:
             config["tiers"] = tiers
             config["tier_model_configs"] = configs
-            if default:
-                # A missing admissible default is reported, not written as a
-                # null or silently replaced by a model the contract rejected.
-                config["default_model"] = default
+            config["default_model"] = default
             config.update(contract)
             if classifier:
                 if classifier["type"] == DECISION_CLASSIFIER:
@@ -405,24 +267,15 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
             change["litellm_params"] = {
                 **row["litellm_params"],
                 "complexity_router_config": config,
-                **(
-                    {"complexity_router_default_model": default}
-                    if default else {}
-                ),
+                "complexity_router_default_model": default,
             }
         if cap_changed:
-            info = {}
-            if cap is not None:
-                info["max_input_tokens"] = cap
-            if out_cap is not None:
-                info["max_output_tokens"] = out_cap
-            change["model_info"] = info
+            change["model_info"] = {"max_input_tokens": cap}
         changes.append(change)
     return changes
 
 
 def validate(client, changes: list[dict]):
-    """Auto-generated docstring."""
     for change in changes:
         if "config" not in change:
             continue
@@ -439,7 +292,6 @@ def validate(client, changes: list[dict]):
 
 
 def backup(changes: list[dict], root: Path) -> Path:
-    """Auto-generated docstring."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = root / f"auto-pool-before-{stamp}.json"
     path.write_text(
@@ -460,7 +312,6 @@ def backup(changes: list[dict], root: Path) -> Path:
 
 
 def _patch_body(change: dict, *, rollback: bool = False) -> dict:
-    """Auto-generated docstring."""
     body = {}
     if "litellm_params" in change:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
@@ -510,7 +361,6 @@ def apply(client, changes: list[dict]):
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:
-    """Auto-generated docstring."""
     edges: dict[str, list[str]] = {}
     for entry in settings.get("fallbacks") or []:
         source, targets = next(iter(entry.items()))
@@ -593,33 +443,10 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     # a fallback source or a target, or the graph points at a name that only
     # forwards elsewhere.
     aliases = {str(name) for name in (settings.get("model_group_alias") or {})}
-    # A tool-bearing request must never be retried on a deployment whose tool
-    # round-trip is unverified. A router-level edge carries no request shape, so
-    # a source that appears in a tool-required tier may only hand to a
-    # tool-compatible target; every other edge keeps its family-only rule.
-    from . import contracts
-    from .tiers import tier_contract
-
-    inventory = contracts.inventory(rows)
-    tool_sources: set[str] = set()
-    for row in rows:
-        router = row.get("model_name")
-        for tier, members in _router_tiers(row).items():
-            contract = tier_contract(router, tier)
-            if contract and contract.get("tools") == contracts.TOOLS_REQUIRED:
-                tool_sources.update(members or [])
-
-    def tool_ready(model: str) -> bool:
-        """Auto-generated docstring."""
-        return contracts.admitted(
-            contracts.text(tools=True), inventory.get(model)
-        )
-
     handoffs = [
         (source, target)
         for source, target in tier_fallback_targets(rows, catalog)
         if source not in aliases and target not in aliases
-        and (source not in tool_sources or tool_ready(target))
     ]
     # A fallback only helps when the target can answer the request the source
     # failed. LiteLLM does not compare the families, so an edge from an image
@@ -632,52 +459,29 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     kinds = group_kinds(rows, catalog)
     owned = set(handoffs)
     pruned = []
-
-    def admissible(source, target):
-        """Auto-generated docstring."""
-        return (
-            (target, source) not in owned
-            and target not in aliases
+    for source, targets in list(edges.items()):
+        if source in aliases:
+            pruned.extend({"source": source, "target": target} for target in targets)
+            del edges[source]
+            continue
+        keep = [
+            target for target in targets
+            if (target, source) not in owned and target not in aliases
+            and kinds.get(source, "chat") != "mixed"
             and kinds.get(target, "chat") == kinds.get(source, "chat")
-            and (source not in tool_reach or tool_ready(target))
+        ]
+        if len(keep) == len(targets):
+            continue
+        pruned.extend(
+            {"source": source, "target": target}
+            for target in targets if target not in keep
         )
-
-    # Every group a tool-bearing request can reach, not just the tier members
-    # that start the chain: LiteLLM applies the failed target's own fallbacks
-    # next, so A -> B -> C is one request path. Pruning only A's edges would
-    # leave C reachable from B, and B is not itself a tool source. The set is
-    # grown from the surviving edges and the pass repeats until it stops
-    # changing, because removing an edge can only shrink what is reachable.
-    tool_reach = set(tool_sources)
-    changed = True
-    while changed:
-        changed = False
-        for source, targets in list(edges.items()):
-            if source in aliases:
-                pruned.extend({"source": source, "target": target} for target in targets)
-                del edges[source]
-                changed = True
-                continue
-            keep = [target for target in targets if admissible(source, target)]
-            if len(keep) != len(targets):
-                pruned.extend(
-                    {"source": source, "target": target}
-                    for target in targets if target not in keep
-                )
-                if keep:
-                    edges[source] = keep
-                else:
-                    del edges[source]
-                changed = True
-            if source in tool_reach:
-                for target in keep:
-                    if target not in tool_reach:
-                        tool_reach.add(target)
-                        changed = True
+        if keep:
+            edges[source] = keep
+        else:
+            del edges[source]
     added = []
     for source, target in handoffs:
-        if source in tool_reach and not tool_ready(target):
-            continue
         if target in (edges.get(source) or []):
             continue
         if _reaches(edges, target, source):
@@ -778,7 +582,6 @@ ROUTING_PROBE = {
 
 
 def _router_tiers(row: dict) -> dict:
-    """Auto-generated docstring."""
     config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
     tiers = config.get("tiers")
     return tiers if isinstance(tiers, dict) else {}
@@ -787,7 +590,7 @@ def _router_tiers(row: dict) -> dict:
 ROUTING_WORKERS = 4
 
 
-def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
+def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None) -> dict:
     """Send the routing probe to one router and classify where it landed."""
     name = row.get("model_name")
     tiers = _router_tiers(row)
@@ -797,6 +600,11 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         for entry in entries or []:
             membership.setdefault(entry, tier)
     default = config.get("default_model")
+    kinds = kinds or {}
+
+    def compatible(member, tier):
+        expected = "image" if tier == T_IMAGE else "video" if tier == T_VIDEO else "chat"
+        return kinds.get(member, "chat") == expected
     sender = getattr(client, "post_with_headers", None)
     answer, headers = {}, {}
     for _ in range(2):
@@ -817,7 +625,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
                 if row.get("model_group") == name
                 and str(row.get("status") or "").lower() in ("success", "successful")
                 and any(
-                    candidate in membership
+                    candidate in membership and compatible(candidate, membership[candidate])
                     for candidate in names_of.get(row.get("model_id"), [])
                 )
             ),
@@ -826,7 +634,8 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         if evidence:
             candidates = names_of.get(evidence.get("model_id"), [])
             served = next(
-                (candidate for candidate in candidates if candidate in membership),
+                (candidate for candidate in candidates if candidate in membership
+                 and compatible(candidate, membership[candidate])),
                 candidates[0],
             )
             return {
@@ -856,12 +665,18 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         "tiers": len(tiers),
         "members": len(membership),
     }
-    if served in membership:
+    if kinds.get(served) in ("video", "image", "mixed") and (
+        served not in membership or not compatible(served, membership[served])
+    ):
+        entry.update(ok=False, reason="incompatible_output")
+    elif served in membership and compatible(served, membership[served]):
         entry.update(ok=True, reason="tier", tier=membership[served])
     elif served and (via := next(
         (
             member for member in membership
             if served in _reachable(edges or {}, member)
+            and compatible(member, membership[member])
+            and compatible(served, membership[member])
         ),
         None,
     )):
@@ -871,7 +686,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         # path is named.
         entry.update(ok=True, reason="member_fallback", via=via,
                      tier=membership[via])
-    elif default and served == default:
+    elif default and served == default and kinds.get(served, "chat") == "chat":
         entry.update(ok=True, reason="default_model")
     elif served == name:
         # The answer names the router instead of a member: routing works, but
@@ -927,6 +742,9 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     edges = _fallback_edges(
         (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
     )
+    from .live import group_kinds
+
+    kinds = group_kinds(rows)
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.
@@ -935,10 +753,10 @@ def routing_check(client, router_names=(), routes=None) -> dict:
             max_workers=min(ROUTING_WORKERS, len(watched_rows))
         ) as pool:
             results = list(pool.map(
-                lambda row: _route_one(client, row, names_of, routes, edges), watched_rows
+                lambda row: _route_one(client, row, names_of, routes, edges, kinds), watched_rows
             ))
     else:
-        results = [_route_one(client, row, names_of, routes, edges) for row in watched_rows]
+        results = [_route_one(client, row, names_of, routes, edges, kinds) for row in watched_rows]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),
         "routers": results,
@@ -951,14 +769,9 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     Missing members, fully blocked members and a missing classifier are the
     failure modes a routed request cannot report as cleanly as a static map.
     """
-    from . import contracts
-    from .tiers import (
-        ROUTER_OPERATION, ROUTERS, enforced_contract, reachable, serves_text,
-        tier_contract,
-    )
+    from .tiers import ROUTERS
 
     watched = set(router_names) or set(ROUTERS)
-    inventory = contracts.inventory(rows)
     live: set[str] = set()
     registered: set[str] = set()
     for row in rows:
@@ -993,70 +806,6 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
             issues.append(f"{name}: default model {default} is not registered")
         if default and default not in live:
             issues.append(f"{name}: default model {default} is blocked")
-        violations = []
-        # The catch-all slot serves any request the classifier cannot place, so
-        # its contract output must be text (capability-contracts.md).
-        fallback = config.get("fallback_tier")
-        if fallback and not serves_text(name, fallback):
-            violations.append({
-                "tier": "fallback_tier",
-                "model": fallback,
-                "contract": contracts.CONTRACT_VERSION,
-                "reasons": ["output_mismatch:fallback_tier:not_text"],
-            })
-            issues.append(f"{name}: fallback tier {fallback} is not a text tier")
-        # The default path answers without a tier, so a tool-bearing request that
-        # lands there needs the same proof a tool tier does. Checking only the
-        # tier members let a retained default keep serving tool calls after the
-        # tier map around it had been tightened.
-        if default and default in live:
-            reasons = contracts.verdict(
-                contracts.text(tools=True), inventory.get(default)
-            )
-            if reasons:
-                violations.append({
-                    "tier": "default",
-                    "model": default,
-                    "contract": contracts.text(tools=True)["version"],
-                    "reasons": reasons,
-                })
-                issues.append(
-                    f"{name}: default model {default} violates the tool contract"
-                )
-        unreachable = []
-        for tier, entries in tiers.items():
-            if not reachable(name, tier):
-                # A live tier that serves another operation than the router's
-                # callers use is a tier a classifier can pick and nothing can
-                # answer: the request that follows is a chat or responses call.
-                operation = (tier_contract(name, tier) or {}).get("operation")
-                unreachable.append({
-                    "tier": tier,
-                    "operation": operation,
-                    "router_operation": ROUTER_OPERATION.get(name),
-                })
-                issues.append(
-                    f"{name}: tier {tier} serves {operation}, "
-                    f"not {ROUTER_OPERATION.get(name)}"
-                )
-                continue
-            contract = enforced_contract(name, tier)
-            if contract is None:
-                continue
-            for member in entries or []:
-                reasons = contracts.verdict(contract, inventory.get(member))
-                if reasons:
-                    violations.append({
-                        "tier": tier,
-                        "model": member,
-                        "contract": contract["version"],
-                        "reasons": reasons,
-                    })
-        broken = sorted({item["model"] for item in violations})
-        if broken:
-            issues.append(
-                f"{name}: tier members violate output/tool contract {broken}"
-            )
         routers[name] = {
             "tiers": len(tiers),
             "members": len(members),
@@ -1064,8 +813,6 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
             "default": default,
             "missing": missing,
             "blocked": dead,
-            "contract_violations": violations,
-            "unreachable_tiers": unreachable,
         }
     return {"ok": not issues and bool(routers), "issues": issues, "routers": routers}
 

@@ -37,7 +37,6 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from . import contracts
 from .capabilities import EFFORT_ORDER
 from .assign import (
     dimensional_resolution,
@@ -47,7 +46,6 @@ from .assign import (
     place,
     resolution as assign_resolution,
 )
-from .catalog import strip_routing_suffix
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
@@ -65,193 +63,6 @@ T_IMAGE = "이미지 생성·편집"
 T_VIDEO = "비디오 생성·편집"
 
 MEDIA_TIERS = (T_IMAGE, T_VIDEO)
-
-# Every tier's output contract, versioned with the table it came from. A text
-# completion tier can never select a video generator, a generator tier can never
-# fall back to a chat model, and a code/tool tier may not select a deployment
-# whose tool round-trip was not verified on that exact endpoint. The value is a
-# fixed 0/1 coefficient in the membership program, not a post-solve filter.
-TIER_CONTRACTS = {
-    "auto": {
-        T_SIMPLE: contracts.text(),
-        T_CHAT: contracts.text(),
-        T_CODE: contracts.text(tools=True),
-        T_OPS: contracts.text(tools=True),
-        FRONTIER: contracts.text(tools=True),
-        # An image or screen *input* still answers with text: the contract is
-        # the output family, never the input modality.
-        T_VISION: contracts.text(),
-        T_IMAGE: contracts.media(contracts.IMAGE, contracts.IMAGES),
-        T_VIDEO: contracts.media(contracts.VIDEO, contracts.VIDEOS),
-    },
-    "auto-classify": {
-        "SIMPLE": contracts.text(),
-        "MEDIUM": contracts.text(),
-        "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
-    },
-    "auto-strix": {
-        "SIMPLE": contracts.text(tools=True),
-        "MEDIUM": contracts.text(tools=True),
-        "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
-    },
-    "auto-advisor": {
-        "SIMPLE": contracts.text(),
-        "MEDIUM": contracts.text(tools=True),
-        "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
-    },
-}
-
-
-def tier_contract(router: str, tier: str) -> dict | None:
-    """The versioned contract one published tier routes under."""
-    return (TIER_CONTRACTS.get(router) or {}).get(tier)
-
-
-# The operation every caller of a router uses. Each managed router is a
-# complexity router that the gateway reaches through chat completions or the
-# Responses API: the engine's pre-routing hook classifies ``messages`` or
-# ``input`` and nothing else, and the image-generation path hands it the literal
-# placeholder ``"prompt"`` instead of the request. So whatever tier the
-# classifier picks, the request that follows is a chat or responses request.
-ROUTER_OPERATION = {name: contracts.CHAT for name in TIER_CONTRACTS}
-
-# The engine refuses a custom ``tier_definitions`` list shorter than this.
-MIN_TIER_DEFINITIONS = 2
-
-
-def reachable(router: str, tier: str) -> bool:
-    """Whether a request to ``router`` can be served by the tier's operation.
-
-    The tier contract names the operation its members serve (chat completions,
-    images, videos). A tier is eligible only when that operation is the one the
-    router's callers use; otherwise every member is fixed at ``x <= 0`` before
-    the price program, like any other contract verdict. A tier with no contract
-    states no operation and is left to the contract rows that do apply to it.
-    """
-    contract = tier_contract(router, tier)
-    return contract is None or contract.get("operation") == ROUTER_OPERATION.get(
-        router, contracts.CHAT
-    )
-
-
-# The tier a router hands a request to when the chosen tier cannot serve it.
-# That request can be any tier's request, including a tool-bearing one, so the
-# fallback tier's members must satisfy the union of what the router's other
-# tiers promise: text output and a verified tool round-trip. Without this the
-# catch-all is the one place a tool call can escape the contract.
-FALLBACK_TIERS = {"auto": T_CHAT}
-
-
-def enforced_contract(router: str, tier: str) -> dict | None:
-    """The contract a published tier's members must actually satisfy.
-
-    Identical to :func:`tier_contract` except for the router's fallback tier,
-    which inherits ``tools=True`` because it is the destination of a failed
-    tool-bearing request as well as a plain one.
-    """
-    if FALLBACK_TIERS.get(router) == tier:
-        return contracts.text(tools=True)
-    return tier_contract(router, tier)
-
-
-def _admits(router: str, tier: str, evidence, excluded=None):
-    """A per-tier admissibility callable, or ``None`` without evidence.
-
-    ``evidence`` is the deployment inventory from :mod:`contracts`. With no
-    inventory supplied the contract is not enforced: a caller that has not
-    audited the registry cannot claim a deployment is incompatible.
-    """
-    contract = enforced_contract(router, tier)
-    if contract is None or evidence is None:
-        return None
-
-    def admit(model):
-        """Auto-generated docstring."""
-        reasons = contracts.verdict(contract, evidence.get(model))
-        if reasons and excluded is not None:
-            excluded.append({
-                "router": router,
-                "tier": tier,
-                "model": model,
-                "contract": contract["version"],
-                "reasons": list(reasons),
-            })
-        return reasons
-
-    return admit
-
-
-def _anchor_blocking(reasons) -> list[str]:
-    """Reasons that make an anchor's measurement unusable as a tier floor.
-
-    A tool-capability gap is not one of them. The floor is a quality vector;
-    whether the anchor deployment can perform the tier's tool round-trip is a
-    membership question that ``members(admit=...)`` already decides for every
-    candidate. Withholding the whole tier because the *anchor* lacks a verified
-    tool call removed every compatible, measured candidate from routing.
-
-    An output-family mismatch or missing deployment evidence is different: the
-    anchor's score then belongs to a different scale (a video model's index
-    cannot set a code tier's bar), so the tier has no sound anchor.
-    """
-    return [
-        reason for reason in (reasons or [])
-        if not str(reason).startswith("tools_")
-    ]
-
-
-def _record_advertised(constraints, router: str, tier: str, entries,
-                       evidence) -> None:
-    """Name the members a published tier admitted on a model card alone.
-
-    The pass runs over the final tier map, not only the floor-derived tiers:
-    ``FRONTIER`` is placed by ``_top`` and media tiers are template lists, so a
-    receipt written only inside ``derived_tiers`` would miss them. An existing
-    receipt for the tier is updated in place instead of duplicated.
-    """
-    if constraints is None or evidence is None:
-        return
-    advertised = [
-        model for model, _ in entries
-        if contracts.group_tool_evidence(evidence.get(model)) == contracts.ADVERTISED
-    ]
-    if not advertised:
-        return
-    note = {
-        "advertised": advertised,
-        "note": (
-            "model card or third-party directory advertises function calling; "
-            "deployment round-trip unverified"
-        ),
-    }
-    for item in constraints:
-        if item.get("router") == router and item.get("tier") == tier:
-            item["tool_evidence"] = note
-            return
-    constraints.append({
-        "router": router,
-        "tier": tier,
-        "feasible": True,
-        "members": [],
-        "tool_evidence": note,
-    })
-
-
-def _grow_admit(router: str, evidence, excluded=None):
-    """``admit(tier, model)`` for ``assign.grow`` when evidence exists."""
-    if evidence is None:
-        return None
-
-    def admit(tier, model):
-        """Auto-generated docstring."""
-        check = _admits(router, tier, evidence, excluded)
-        return None if check is None else check(model)
-
-    return admit
-
 
 # The shipped tiers, used by the routers that may not define their own.
 SHIPPED = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
@@ -335,10 +146,10 @@ AUTO_EXAMPLES = {
 
 AUTO_PROMPT = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
-    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 입력의 이미지·화면 "
-    "해석이나 화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ② 코드·데이터·도구 "
-    "작업이면 범위에 따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 "
-    "업무, ③ 나머지 "
+    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 산출물이 이미지면 "
+    "이미지 생성·편집, ② 산출물이 비디오면 비디오 생성·편집, ③ 입력의 이미지·화면 해석이나 "
+    "화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ④ 코드·데이터·도구 작업이면 범위에 "
+    "따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 업무, ⑤ 나머지 "
     "텍스트는 명시 정보 추출·단순 분류·고정 규칙 처리와 대화·요약·번역·창작 텍스트를 먼저 "
     "비교하고, 검증 부담이 크면 최고난도 추론·심층 연구·복잡한 장기 작업으로 보냅니다. 어느 "
     "tier에도 확신이 없으면 대화·요약·번역·창작 텍스트로 분류합니다. 요구 품질과 완료 조건을 "
@@ -380,41 +191,6 @@ def top_effort(variants: dict) -> str:
     return max(ranked)[1] if ranked else "xhigh"
 
 
-def survivor(name: str, merged=None) -> str:
-    """The final construct a merge chain ends at.
-
-    Merges can chain (``science -> agentic -> code``) when different model
-    subsets support each relation. Following only one edge would land on a
-    construct the audit already removed, and the tier would look unmeasured.
-    The walk is followed to its end with a cycle guard, so a malformed map
-    cannot loop. The map is the audit's own same-direction output, never a
-    written-down alias.
-    """
-    seen: set[str] = set()
-    while name in (merged or {}) and name not in seen:
-        seen.add(name)
-        name = merged[name]
-    return name
-
-
-def _canonical(dimensions, merged=None) -> tuple:
-    """A tier's constructs after the coverage audit's merge, in order.
-
-    ``coverage.audit`` merges a construct that orders the population exactly
-    like another: the pair is one measurement, not two. A tier defined on the
-    merged name therefore requires the surviving construct, and asking for the
-    retired name would withhold a tier the population did measure. The map is
-    the audit's own output, never a written-down alias, and it is followed to
-    the final survivor so a chained merge does not name a retired coordinate.
-    """
-    out = []
-    for name in dimensions or ():
-        name = survivor(name, merged)
-        if name not in out:
-            out.append(name)
-    return tuple(out)
-
-
 def _compact(tier_map: dict) -> dict:
     """Drop padded, duplicate and empty entries, preserving routing order.
 
@@ -435,8 +211,7 @@ def _compact(tier_map: dict) -> dict:
 
 
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
-         gaps=None, router=None, tier=None, evidence=None, excluded=None,
-         merged=None):
+         gaps=None, router=None, tier=None):
     """Top tier: equal-score placement, or no tier at all.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -450,7 +225,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     models = [models_by_role[role] for role in roles]
     if not ladders:
         return []
-    asked = _canonical(TIER_DIMENSIONS.get(router, {}).get(tier), merged)
+    asked = TIER_DIMENSIONS.get(router, {}).get(tier)
     # The vector is used when the ladder carries it. An aggregate ladder has no
     # task dimension to constrain, so the published index is the single
     # dimension in play; that is a different measurement, not a template. A task
@@ -460,12 +235,12 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     if asked and measured_dimensions(ladders):
         absent = sorted(set(asked) - measured_dimensions(ladders))
         if absent:
-            # The tier is defined on the whole construct vector. A ladder that
-            # did not measure one of them cannot certify a floor for the tier
-            # at all: publishing on the remaining coordinates would rank models
-            # on a different construct and admit a cheap candidate that never
-            # measured the missing one. The tier is withheld, and the missing
-            # evidence is named.
+            # The routing category is narrowed to the constructs the population
+            # measured, and the narrowing is reported: a coordinate with no
+            # measurement cannot set a floor, and publishing the tier on the
+            # aggregate instead would rank models on something the tier is not
+            # defined by.
+            kept_dims = [name for name in asked if name in measured_dimensions(ladders)]
             if gaps is not None:
                 gaps.append({
                     "router": router,
@@ -474,23 +249,16 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
                     "floor": None,
                     "candidates": len(models),
                     "kept": [],
-                    "missing_evidence": absent,
-                    "reason": (
-                        "the task ladder does not measure: " + ",".join(absent)
-                        + "; the tier is withheld"
-                    ),
+                    "narrowed": absent,
+                    "reason": "the task ladder does not measure: " + ",".join(absent),
                 })
-            return []
+            asked = kept_dims or None
     elif asked:
-        # Aggregate ladder: the published index is the one measured dimension.
         asked = None
-    placed = place(
-        models, ladders, band, mix, free_models, dimensions=asked,
-        admit=_admits(router, tier, evidence, excluded),
-    )
+    placed = place(models, ladders, band, mix, free_models, dimensions=asked)
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
-        gap = {
+        gaps.append({
             "router": router,
             "tier": tier,
             "role": "+".join(roles),
@@ -504,28 +272,11 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
                 "no measured band holds every fallback" if kept
                 else "no measured band holds any fallback"
             ),
-        }
-        if placed.get("excluded"):
-            gap["contract_rejected"] = list(placed["excluded"])
-            if not kept:
-                gap["reason"] = "no candidate satisfies output/tool contract and floor"
-        gaps.append(gap)
+        })
     return kept
 
 
-def unit_count(units: dict, model: str) -> int:
-    """Known live-deployment count, or 1 when the roster does not describe the group.
-
-    A group present in ``units`` with count 0 is known-empty (blocked or in
-    cooldown) and contributes nothing. An unlisted group still counts as one,
-    because an unknown count is not evidence of emptiness.
-    """
-    return int(units[model]) if model in units else 1
-
-
-def redundant(
-    tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1
-) -> dict:
+def redundant(tier_plan: dict, units: dict, gaps=None) -> dict:
     """Keep only the tiers that have a fallback unit behind them.
 
     A tier is a fallback list: its members are tried in order for the same
@@ -537,107 +288,52 @@ def redundant(
     behind it. A tier that fails the count is withheld and the reason is
     reported; the router's declared fallback tier serves those requests.
 
-    Media tiers do not count toward chat survivability, and withholding must
-    not leave fewer than ``min_tiers`` text tiers when the measured plan has
-    enough text tiers to meet that floor (e.g. LiteLLM rejects custom
-    ``tier_definitions`` below ``MIN_TIERS``).
-
     ``units`` maps a model group to its non-blocked deployment count. A group
     the rows do not describe counts as one deployment (the member itself),
     because an unknown count is not evidence of redundancy.
     """
-    measured_text = {
-        tier: entries for tier, entries in tier_plan.items()
-        if not is_media("auto", tier)
-    }
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
-        if is_media("auto", tier):
+        if tier in MEDIA_TIERS:
             # A modality tier cannot hand an image or a video request to the
             # text fallback tier, so withholding it would turn a degraded route
             # into a rejected request. Media tiers are kept as measured.
             kept[tier] = entries
             continue
-        live_entries = [
-            (model, effort) for model, effort in entries if unit_count(units, model) > 0
-        ]
-        total = sum(unit_count(units, model) for model, _ in live_entries)
+        total = sum(max(1, int(units.get(model) or 0)) for model, _ in entries)
         if total >= 2:
-            kept[tier] = live_entries
+            kept[tier] = entries
             continue
         withheld.append({
             "tier": tier,
             "kept": [],
             "withheld": [model for model, _ in entries],
             "units": total,
-            "reason": (
-                "no live deployment"
-                if total <= 0
-                else "one deployment and no fallback"
-            ),
+            "reason": "one deployment and no fallback",
         })
-    kept_text = {
-        tier: entries for tier, entries in kept.items()
-        if not is_media("auto", tier)
-    }
-    required_text = min(max(1, int(min_tiers)), len(measured_text))
-    if len(kept_text) >= required_text:
+    if kept:
         if gaps is not None:
             gaps.extend(withheld)
         return kept
-    # A text tier with availability 0 is never published just to meet the
-    # floor: that would put a group LiteLLM will refuse ("No deployments
-    # available") in the catch-all slot. Fragile (1-unit) measured text tiers
-    # may still be published when withholding would drop below ``min_tiers``.
-    measured_alive = {}
-    for tier, entries in measured_text.items():
-        live = [
-            (model, effort) for model, effort in entries
-            if unit_count(units, model) > 0
-        ]
-        if live:
-            measured_alive[tier] = live
-    published = dict(kept)
-    for tier, entries in measured_alive.items():
-        if tier not in published:
-            published[tier] = entries
-    published_text = {
-        tier: entries for tier, entries in published.items()
-        if not is_media("auto", tier)
-    }
+    # Withholding every tier would leave the router with nothing to dispatch to,
+    # which is a worse failure than the one being avoided. The measured tiers are
+    # published and the missing guarantee is reported instead.
     if gaps is not None and withheld:
         gaps.append({
             "tier": "*",
-            "kept": list(published),
-            "withheld": [item["tier"] for item in withheld],
-            "reason": (
-                "no text tier has a live unit"
-                if not published_text
-                else f"fewer than {required_text} redundant text tiers; publishing live text tiers"
-            ),
+            "kept": [],
+            "reason": "no tier has a fallback unit; publishing the measured tiers",
         })
-    if published_text:
-        # Keep media tiers as measured: a modality request cannot use a text
-        # catch-all. Dead text tiers stay out.
-        for tier, entries in kept.items():
-            if is_media("auto", tier):
-                published[tier] = entries
-        return published
-    # No live text tier at all: refuse by returning no text tiers (media only
-    # or empty). publishable() then blocks the write.
-    return {tier: entries for tier, entries in kept.items() if is_media("auto", tier)}
+    return dict(tier_plan)
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
-              gaps=None, router=None, evidence=None, excluded=None,
-              merged=None):
-    """Auto-generated docstring."""
+              gaps=None, router=None):
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
-        evidence, excluded, merged,
     )
 
 
@@ -721,134 +417,16 @@ TIER_DIMENSIONS = {
 }
 
 
-# An unmeasured model may still be worth routing: a stealth listing, a free
-# tier, or a freshly registered route has no Artificial Analysis page yet. It
-# cannot satisfy a measured floor, so it enters through an explicit exploration
-# slot instead of a fabricated score. The slot is bounded per tier and appended
-# last; the membership receipt names it so a plan never pretends the model is
-# score-equal to the measured members.
-EXPLORATION_PER_TIER = 2
-
-
-def add_exploration(router: str, tier_map: dict, models, evidence=None,
-                    constraints=None) -> dict:
-    """Append unmeasured models to text tiers through the exploration slot.
-
-    A model is admitted only when it passes the tier's output/tool contract
-    (``contracts.verdict`` empty). A tier with a contract and no evidence for
-    the model is left alone: an unproven tool route may not enter a tool tier.
-    Media tiers are never touched, and ``EXPLORATION_PER_TIER`` bounds the slot.
-    """
-    if not models:
-        return tier_map
-    for tier, entries in list((tier_map or {}).items()):
-        if tier in MEDIA_TIERS:
-            continue
-        if entries is None:
-            entries = []
-            tier_map[tier] = entries
-        contract = enforced_contract(router, tier)
-        have = {member_name(entry) for entry in entries}
-        added = []
-        for model in models:
-            if len(added) >= EXPLORATION_PER_TIER:
-                break
-            if not model or model in have:
-                continue
-            if contract is not None:
-                if evidence is None:
-                    continue
-                if contracts.verdict(contract, evidence.get(model)):
-                    continue
-            # Inherit the tier's reasoning effort instead of dropping it:
-            # an exploration model that lands in a tier whose members run at
-            # "max" must not silently lose that effort (and an empty
-            # litellm_params for it would let the gateway default take over).
-            tier_effort = next((eff for _, eff in entries if eff), None)
-            entries.append((model, tier_effort))
-            have.add(model)
-            added.append(model)
-        if added and constraints is not None:
-            constraints.append({
-                "router": router,
-                "tier": tier,
-                "feasible": True,
-                "members": [],
-                "exploration": list(added),
-                "reason": (
-                    "unmeasured model admitted through the exploration slot; "
-                    "not a score-equal member"
-                ),
-            })
-    return tier_map
-
-
-def seed_missing_tiers(router: str, tier_map: dict, models, evidence=None,
-                       constraints=None) -> dict:
-    """Seed text tiers the roster could not fill with contract-safe exploration.
-
-    A tier withheld for missing measurements leaves the router with no route for
-    that class of request. Unmeasured models (stealth/free) cannot satisfy a
-    measured floor, but they may still be usable; when a model passes the tier's
-    output/tool contract it is admitted through the same bounded exploration
-    slot so the tier is not empty. No score is fabricated and the receipt names
-    the slot as exploration, not a score-equal member.
-    """
-    if not models:
-        return tier_map
-    for tier in (TIER_FLOORS.get(router) or {}):
-        if tier in MEDIA_TIERS or not reachable(router, tier):
-            continue
-        if (tier_map or {}).get(tier):
-            continue
-        contract = enforced_contract(router, tier)
-        added: list[str] = []
-        for model in models:
-            if len(added) >= EXPLORATION_PER_TIER:
-                break
-            if not model:
-                continue
-            if contract is not None:
-                if evidence is None:
-                    continue
-                if contracts.verdict(contract, evidence.get(model)):
-                    continue
-            added.append(model)
-        if not added:
-            continue
-        # An empty tier has no members to inherit an effort from, so take
-        # the router's dominant effort over its populated text tiers. A
-        # seeded model must never publish with {} litellm_params while its
-        # siblings carry a tier effort (the same class of bug as an
-        # exploration slot that dropped the tier effort).
-        seeded_effort = None
-        counts: dict[str, int] = {}
-        for entries in (tier_map or {}).values():
-            for _, eff in entries or []:
-                if eff:
-                    counts[eff] = counts.get(eff, 0) + 1
-        if counts:
-            seeded_effort = max(sorted(counts), key=counts.__getitem__)
-        tier_map[tier] = [(model, seeded_effort) for model in added]
-        if constraints is not None:
-            constraints.append({
-                "router": router,
-                "tier": tier,
-                "feasible": True,
-                "members": [],
-                "exploration": list(added),
-                "reason": (
-                    "unmeasured model admitted through the exploration slot; "
-                    "seeded an empty tier, not a score-equal member"
-                ),
-            })
-    return tier_map
+def missing_required_scores(task_floors: dict) -> list[str]:
+    """Required security constructs without an anchor cannot yield a new plan."""
+    required = set(TIER_DIMENSIONS["auto-strix"]["COMPLEX"])
+    measured = set((task_floors.get("auto-strix") or {}).get("premium") or {})
+    return sorted(required - measured)
 
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
-                  gaps=None, evidence=None, anchors=None,
-                  constraints=None, merged=None) -> dict:
+                  gaps=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -860,7 +438,6 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     plan = TIER_FLOORS.get(name, {})
     out = {}
     for tier, entries in tier_map.items():
-        rejected: list[dict] = []
         role = plan.get(tier)
         if tier in MEDIA_TIERS or role is None:
             # Media tiers are chosen by modality and the top tier is a
@@ -882,104 +459,35 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 })
             continue
         floor = floors[role]
-        # The floor is the anchor role's measured rung. If that model cannot
-        # satisfy this tier's *output family*, its score belongs to a different
-        # scale and may not set the bar the compatible members are measured
-        # against; the tier is withheld with the reason instead of re-anchoring
-        # on a model no role program chose. A tool-capability gap alone is not
-        # such a mismatch: the vector is still comparable, so it anchors the
-        # floor and every candidate -- the anchor included -- is judged against
-        # the tool contract in ``members(admit=...)``.
-        contract = enforced_contract(name, tier)
-        anchor = (anchors or {}).get(role)
-        anchor_contract: list[str] = []
-        if anchor and contract is not None and evidence is not None:
-            reasons = contracts.verdict(contract, evidence.get(anchor))
-            blocking = _anchor_blocking(reasons)
-            if blocking:
-                if gaps is not None:
-                    gaps.append({
-                        "router": name,
-                        "tier": tier,
-                        "role": role,
-                        "floor": None,
-                        "anchor": anchor,
-                        "contract": contract["version"],
-                        "candidates": len(ladders),
-                        "kept": [],
-                        "reasons": list(reasons),
-                        "reason": "the anchor model violates the tier contract",
-                    })
-                continue
-            anchor_contract = list(reasons or [])
-        dimensions = _canonical(TIER_DIMENSIONS.get(name, {}).get(tier), merged)
+        dimensions = TIER_DIMENSIONS.get(name, {}).get(tier)
         if isinstance(floor, dict) and dimensions:
-            # A construct the anchor did not measure has no floor to set. The
-            # tier is defined on the whole vector, so the tier is withheld
-            # instead of being narrowed to the coordinates that happen to be
-            # present: a narrowed tier is a different construct, and it would
-            # admit a cheap candidate that never measured the missing one.
+            # A construct the anchor did not measure has no floor to set. It is
+            # not imputed and not silently dropped: the tier's definition is
+            # narrowed to the coordinates the population measured, and the
+            # omission is published so the routing category matches what was
+            # actually measured. With nothing measured the tier is withheld.
             missing = [dim for dim in dimensions if dim not in floor]
-            if missing:
+            if missing and name == "auto-strix" and tier == "COMPLEX":
                 if gaps is not None:
                     gaps.append({
-                        "router": name,
-                        "tier": tier,
-                        "role": role,
-                        "floor": {
-                            key: round(value, 2)
-                            for key, value in floor.items()
-                        },
-                        "candidates": len(ladders),
-                        "kept": [],
-                        "missing_evidence": missing,
-                        "reason": (
-                            "the anchor did not measure: " + ",".join(missing)
-                            + "; the tier is withheld"
-                        ),
-                    })
-                if constraints is not None:
-                    constraints.append({
-                        "router": name,
-                        "tier": tier,
-                        "role": role,
-                        "feasible": False,
-                        "floor": dict(floor),
-                        "missing_evidence": missing,
-                        "members": [],
+                        "router": name, "tier": tier, "role": role,
+                        "floor": None, "candidates": len(ladders),
+                        "kept": [], "missing": missing,
+                        "reason": "the anchor did not measure: " + ",".join(missing),
                     })
                 continue
-            floor = {dim: floor[dim] for dim in dimensions}
-        elif dimensions and measured_dimensions(ladders):
-            # The population measures task constructs but the anchor floor is a
-            # scalar. A scalar is AA's aggregate index and is not comparable to
-            # a construct the tier requires, so the tier is withheld rather
-            # than published on an unrelated scale.
-            if gaps is not None:
+            floor = {dim: floor[dim] for dim in dimensions if dim in floor}
+            if missing and gaps is not None and floor:
                 gaps.append({
                     "router": name,
                     "tier": tier,
                     "role": role,
-                    "floor": floor if not isinstance(floor, dict) else None,
+                    "floor": {key: round(value, 2) for key, value in floor.items()},
                     "candidates": len(ladders),
                     "kept": [],
-                    "missing_evidence": list(dimensions),
-                    "reason": (
-                        "the anchor reports no construct vector; "
-                        "the tier is withheld"
-                    ),
+                    "narrowed": missing,
+                    "reason": "the anchor did not measure: " + ",".join(missing),
                 })
-            if constraints is not None:
-                constraints.append({
-                    "router": name,
-                    "tier": tier,
-                    "role": role,
-                    "feasible": False,
-                    "floor": None,
-                    "missing_evidence": list(dimensions),
-                    "members": [],
-                })
-            continue
         if not floor:
             if gaps is not None:
                 gaps.append({
@@ -1000,44 +508,13 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             slack = dimensional_resolution(ladders, floor)
         else:
             slack = assign_resolution(ladders)
-        receipt: list[dict] = []
         picked = members(
             ladders, floor, mix,
             allow=lambda model, tier=tier: allow(tier, model),
             free_models=free_models,
             caps=(caps or {}).get(role),
             slack=slack,
-            admit=_admits(name, tier, evidence, rejected),
-            report=receipt,
         )
-        if constraints is not None:
-            evidence_receipt = {
-                "router": name,
-                "tier": tier,
-                "role": role,
-                "feasible": bool(picked),
-                "floor": (
-                    dict(floor) if isinstance(floor, dict) else floor
-                ),
-                "slack": (
-                    dict(slack) if isinstance(slack, dict) else slack
-                ),
-                "kept": [model for model, _ in picked],
-                "members": receipt,
-            }
-            if anchor_contract:
-                # The anchor's vector set the floor, but the anchor itself is
-                # not a member of this tier: keep the per-candidate evidence
-                # in the same receipt instead of dropping it silently.
-                evidence_receipt["anchor_contract"] = {
-                    "model": anchor,
-                    "reasons": anchor_contract,
-                }
-            constraints.append(evidence_receipt)
-            # These members may have cleared the tool row on the model card,
-            # not on a deployment round-trip. The distinction stays in the
-            # plan; the final pass in ``routers`` covers placed tiers too.
-            _record_advertised(constraints, name, tier, picked, evidence)
         if picked:
             out[tier] = picked
             continue
@@ -1046,7 +523,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 {key: round(value, 2) for key, value in floor.items()}
                 if isinstance(floor, dict) else round(floor, 2)
             )
-            gap = {
+            gaps.append({
                 "router": name,
                 "tier": tier,
                 "role": role,
@@ -1054,16 +531,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 "candidates": len(ladders),
                 "kept": [],
                 "reason": "no measured model reaches every dimension of the floor",
-            }
-            if rejected:
-                gap["reason"] = "no candidate satisfies output/tool contract and floor"
-                gap["contract_rejected"] = list(rejected)
-            if anchor_contract:
-                gap["anchor_contract"] = {
-                    "model": anchor,
-                    "reasons": anchor_contract,
-                }
-            gaps.append(gap)
+            })
     # ``--micro`` is an operator override, not a template: keep the named light
     # models in front even when the roster has not measured them yet.
     light = T_SIMPLE if name == "auto" else "SIMPLE"
@@ -1084,10 +552,7 @@ def auto_tiers(
     specialized=None,
     free_models=(),
     gaps=None,
-    evidence=None,
-    merged=None,
 ):
-    """Auto-generated docstring."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     specialized = specialized or {}
     return _compact({
@@ -1097,8 +562,7 @@ def auto_tiers(
         T_CODE: [(primary, "medium"), (runner_up, "medium"), (premium, "medium")],
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
-            premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
-            evidence, None, merged,
+            premium, primary, runner_up, ladders, band, free_models, gaps, "auto"
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -1109,7 +573,6 @@ def auto_tiers(
 
 
 def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
-    """Auto-generated docstring."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     return _compact({
         "SIMPLE": [(budget, "medium"), (micro[0], "low"), (micro[1], "low"), (primary, "low")],
@@ -1151,93 +614,13 @@ def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro
     })
 
 
-def serves_text(router: str, tier: str) -> bool:
-    """Whether the tier's contract *explicitly* promises a text answer.
-
-    The contract table (docs/capability-contracts.md), not a list of tier names,
-    says what a tier outputs. A tier with no contract entry promises nothing, so
-    it is not a text tier: eligibility is a stated coefficient, never a default.
-    """
-    contract = tier_contract(router, tier)
-    return contract is not None and contract.get("output") == contracts.TEXT
-
-
-def is_media(router: str, tier: str) -> bool:
-    """Whether the tier's contract promises a non-text output (image, video)."""
-    contract = tier_contract(router, tier)
-    return contract is not None and contract.get("output") != contracts.TEXT
-
-
-def member_name(entry) -> str | None:
-    """The group name of a tier member, however the map spells the entry."""
-    if isinstance(entry, str):
-        return entry or None
-    if isinstance(entry, (list, tuple)) and entry:
-        return entry[0] or None
-    if isinstance(entry, dict):
-        return entry.get("model_name") or entry.get("model")
-    return None
-
-
-def text_tiers(tier_map: dict, router: str = "auto", unavailable=()) -> dict:
-    """Text-contract tiers that have members, in their published order.
-
-    An empty tier is withheld, not published, so it cannot hold a slot.
-    Members that are unavailable this tick (blocked or in cooldown) are dropped
-    first: a tier whose only member cannot answer is empty, not a catch-all.
-    """
-    skip = set(unavailable or ())
-    out = {}
-    for tier, entries in (tier_map or {}).items():
-        if not serves_text(router, tier):
-            continue
-        kept = [entry for entry in (entries or []) if member_name(entry) not in skip]
-        if kept:
-            out[tier] = kept
-    return out
-
-
-def publishable(router: str, tier_map: dict, unavailable=()) -> bool:
-    """Feasibility of the router's text slot (ADR 0002: infeasible -> no new assignment).
-
-    Every managed router is a chat router. ``auto`` also carries image and video
-    tiers, but the catch-all slot ``y[t]`` still has to be a text-contract tier
-    with members. A focus router (auto-classify, auto-strix, auto-advisor)
-    whose every text tier is empty or cooled down would otherwise publish
-    ``tiers: {}``. With no live text tier the program has no solution for that
-    slot, and the router keeps its last validated text tiers rather than
-    publishing an unroutable map.
-    """
-    return bool(text_tiers(tier_map, router, unavailable))
-
-
-def fallback_slot(router: str, tier_map: dict, declared: str | None,
-                  unavailable=()) -> str | None:
-    """The catch-all slot ``y[t]``: ``sum_t y[t] = 1`` over text-contract tiers only.
-
-    A request the classifier cannot place can be any chat request, so a tier
-    that is not an explicit text contract, or has no member, is fixed at
-    ``y[t] = 0`` -- the same compile-to-zero rule the output contract uses for a
-    member (docs/capability-contracts.md, "How the coefficient is applied").
-    Among the eligible tiers the declared one is kept; otherwise the first
-    published, which is an equivalent feasible choice, not a ranking. No
-    eligible tier means the slot is infeasible and ``None`` is returned: never a
-    media or uncontracted tier.
-    """
-    eligible = text_tiers(tier_map, router, unavailable)
-    if declared in eligible:
-        return declared
-    return next(iter(eligible), None)
-
-
-def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
-             fallback: str, router: str = "auto", unavailable=()) -> dict:
+def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str, fallback: str) -> dict:
     """Classifier contract that must travel with the tier map.
 
     LiteLLM rejects a tier map that does not cover every defined tier, so the
     definitions, examples, prompt and fallback are derived from the *published*
-    tiers and written in the same patch. The fallback is the catch-all slot
-    (:func:`fallback_slot`): a text-contract tier, or none.
+    tiers and written in the same patch. The fallback is the catch-all, so a
+    classifier that errors still lands on a tier that can answer.
     """
     published = [tier for tier in tier_map if tier in definitions]
     return {
@@ -1248,14 +631,13 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
             examples[tier] for tier in published if tier in examples
         ),
         "classification_prompt": prompt,
-        "fallback_tier": fallback_slot(
-            router, {tier: tier_map[tier] for tier in published}, fallback,
-            unavailable=unavailable,
+        "fallback_tier": (
+            fallback if fallback in published else (published[0] if published else None)
         ),
     }
 
 
-def policies(maps: dict, unavailable=()) -> dict:
+def policies(maps: dict) -> dict:
     """Per-router settings written in the same patch as the tiers.
 
     Only ``auto`` carries operator-defined tiers and its own classifier prompt:
@@ -1265,8 +647,7 @@ def policies(maps: dict, unavailable=()) -> dict:
     out = {}
     if "auto" in maps:
         out["auto"] = contract(
-            maps["auto"], AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT,
-            unavailable=unavailable,
+            maps["auto"], AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT
         )
     for name in ("auto-strix", "auto-advisor"):
         if name in maps:
@@ -1298,12 +679,6 @@ def routers(
     scored_via=None,
     gaps=None,
     mix=None,
-    evidence=None,
-    excluded=None,
-    anchors=None,
-    constraints=None,
-    merged=None,
-    exploration=(),
 ):
     """Map router name -> tier spec.
 
@@ -1318,7 +693,6 @@ def routers(
     def allow(tier, name):
         # A text chain must never fall back to an image generator, and a media
         # tier must never fall back to a chat model.
-        """Auto-generated docstring."""
         return name in media if tier in MEDIA_TIERS else name not in media
 
     task_ladders = task_ladders or {}
@@ -1330,7 +704,6 @@ def routers(
         # aggregate index is a single published dimension, not a composite of
         # task scores; a dimension a model did not report is missing, never
         # averaged in as a zero.
-        """Auto-generated docstring."""
         return task_ladders.get(name) if name in task_ladders else ladders
 
     maps = {
@@ -1340,20 +713,11 @@ def routers(
         # on the published aggregate.
         "auto": auto_tiers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
-            specialized, free_models, gaps, evidence, merged,
+            specialized, free_models, gaps,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
         "auto-advisor": advisor_tiers(primary, premium, budget, runner_up, micro),
-    }
-    # Compile the operation contract before any price program runs: a tier whose
-    # members serve another operation than the router's callers use is fixed at
-    # ``x <= 0`` for every member, so it never reaches ``derived_tiers`` /
-    # ``grow`` and never enters the published definitions or the classifier's
-    # label set. The media family is still solved and reported in ``specialized``.
-    maps = {
-        name: _reachable_tiers(name, tier_map, excluded)
-        for name, tier_map in maps.items()
     }
     if ladders and (floors or task_floors):
         maps = {
@@ -1363,10 +727,6 @@ def routers(
                 () if name == "auto-classify" else free_models,
                 caps=task_caps.get(name) or caps,
                 gaps=gaps,
-                evidence=evidence,
-                anchors=(anchors or {}).get(name),
-                constraints=constraints,
-                merged=merged,
             )
             for name, tier_map in maps.items()
         }
@@ -1378,14 +738,6 @@ def routers(
                 # cost win for routed work, but the classifier needs stable,
                 # predictable labels, not the cheapest model that answers.
                 () if name == "auto-classify" else free_models,
-                admit=_grow_admit(name, evidence, excluded),
-                caps=(
-                    lambda tier, plan=TIER_FLOORS.get(name, {}),
-                    here=task_caps.get(name) or caps or {}:
-                    here.get(plan.get(tier))
-                ),
-                router=name,
-                constraints=constraints,
             )
             for name, tier_map in maps.items()
         }
@@ -1401,86 +753,7 @@ def routers(
             if name != "auto-classify" else tier_map
             for name, tier_map in maps.items()
         }
-    if exploration:
-        maps = {
-            name: add_exploration(
-                name, tier_map, exploration, evidence, constraints,
-            )
-            for name, tier_map in maps.items()
-        }
-        maps = {
-            name: seed_missing_tiers(
-                name, tier_map, exploration, evidence, constraints,
-            )
-            for name, tier_map in maps.items()
-        }
-    if evidence is not None:
-        # Compile-time safety net for the paths above that publish a template
-        # instead of a solved membership (the media lists and a router with no
-        # ladder yet). A deployment that cannot satisfy the tier's output or
-        # tool contract is removed here too, and an emptied tier is withheld
-        # rather than published with a fallback that would violate it.
-        maps = {
-            name: _enforce_contracts(name, tier_map, evidence, excluded)
-            for name, tier_map in maps.items()
-        }
-        # The final map is the one written, so it is also the one whose
-        # advertised evidence must be recorded -- including ``FRONTIER`` and
-        # the template paths that never enter ``derived_tiers``.
-        for name, tier_map in maps.items():
-            for tier, entries in tier_map.items():
-                _record_advertised(constraints, name, tier, entries, evidence)
     return maps
-
-
-def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
-    """Withhold every tier whose operation the router's callers cannot use."""
-    kept: dict = {}
-    for tier, entries in tier_map.items():
-        if reachable(router, tier):
-            kept[tier] = entries
-            continue
-        if excluded is not None:
-            contract = tier_contract(router, tier) or {}
-            wanted = ROUTER_OPERATION.get(router, contracts.CHAT)
-            for model, _ in entries:
-                excluded.append({
-                    "router": router,
-                    "tier": tier,
-                    "model": model,
-                    "contract": contract.get("version"),
-                    "reasons": [
-                        "operation %s is not %s" % (contract.get("operation"), wanted)
-                    ],
-                })
-    return kept
-
-
-def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None) -> dict:
-    """Drop tier entries whose deployment cannot satisfy the tier contract."""
-    kept: dict = {}
-    for tier, entries in tier_map.items():
-        contract = enforced_contract(router, tier)
-        if contract is None:
-            kept[tier] = entries
-            continue
-        survivors = []
-        for model, effort in entries:
-            reasons = contracts.verdict(contract, evidence.get(model))
-            if reasons:
-                if excluded is not None:
-                    excluded.append({
-                        "router": router,
-                        "tier": tier,
-                        "model": model,
-                        "contract": contract["version"],
-                        "reasons": list(reasons),
-                    })
-                continue
-            survivors.append((model, effort))
-        if survivors:
-            kept[tier] = survivors
-    return kept
 
 
 
@@ -1551,7 +824,6 @@ def _cheap_first(tier_map: dict, mix, ladders: dict, free_models=(),
             ordered[tier] = entries
             continue
         def rank(item, mix=mix):
-            """Auto-generated docstring."""
             model, effort = item
             cost = _run_cost(
                 model, effort, ladders, prices, measured, scored_via, mix
@@ -1589,32 +861,21 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
     """``(tiers, tier_model_configs)`` exactly as LiteLLM stores them.
 
     ``supports`` maps a model to the efforts it declares; an entry with no
-    declaration keeps the tier's effort unchanged. A provider-routing suffix
-    (``-openrouter``/``-nim``) is never published: a tier is written under the
-    canonical group name, so ``lfm-3-1.7b-openrouter`` reaches LiteLLM only as
-    ``lfm-3-1.7b`` (ADR 0008).
+    declaration keeps the tier's effort unchanged.
     """
     supports = supports or {}
-    tiers = {}
-    configs = {}
-    for name, entries in tier_map.items():
-        published_names: list[str] = []
-        published_configs: list[dict] = []
-        seen: set[str] = set()
-        for model, effort in entries:
-            public = strip_routing_suffix(model)
-            if not public or public in seen:
-                continue
-            seen.add(public)
-            published_names.append(public)
-            published_configs.append({
-                "model_name": public,
+    tiers = {name: [model for model, _ in entries] for name, entries in tier_map.items()}
+    configs = {
+        name: [
+            {
+                "model_name": model,
                 "litellm_params": (
-                    {"reasoning_effort": clamp_effort(
-                        effort, supports.get(model) or supports.get(public))}
+                    {"reasoning_effort": clamp_effort(effort, supports.get(model))}
                     if effort else {}
                 ),
-            })
-        tiers[name] = published_names
-        configs[name] = published_configs
+            }
+            for model, effort in entries
+        ]
+        for name, entries in tier_map.items()
+    }
     return tiers, configs

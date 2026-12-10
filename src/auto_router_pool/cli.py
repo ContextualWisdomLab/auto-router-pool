@@ -20,19 +20,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import aa
-from . import contracts
 from . import coverage
 from . import jsonstore
 from . import retirements
-from . import tool_sources
-from . import tool_verify
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
     set_reasoning_multipliers, set_token_mix, traffic_mix,
 )
 from .psychometrics import link, load_base_form, scale_report
-from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
@@ -43,7 +39,6 @@ from .apply import (
     backup,
     classifier_drift,
     context_drift,
-    suffix_drift,
     clear_auto_fallback,
     ensure_tier_fallbacks,
     plan,
@@ -73,10 +68,8 @@ from .maintenance import (
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
-    routing_suffix_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
-    cooldown_lookup,
 )
 from .modality_benchmarks import load as load_modality_benchmarks
 from .pool import (
@@ -90,8 +83,6 @@ from .pool import (
     pick_classifier,
     pick_default,
     pick_micro,
-    live_units,
-    unavailable_groups,
     score_hashes,
     stable_deployments,
     batch_models,
@@ -121,13 +112,13 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    dimension_map, policies, publishable, redundant, routers, survivor,
+    FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS, dimension_map,
+    missing_required_scores,
+    policies, redundant, routers,
 )
 
 
 def default_home() -> Path:
-    """Auto-generated docstring."""
     override = os.environ.get("AUTO_POOL_HOME")
     if override:
         return Path(override)
@@ -136,7 +127,6 @@ def default_home() -> Path:
 
 @dataclass
 class Settings:
-    """Auto-generated docstring."""
     litellm_base: str = "http://127.0.0.1:4000"
     cliproxy_base: str = "http://127.0.0.1:8317"
     aa_base: str = aa.DEFAULT_BASE
@@ -148,7 +138,6 @@ class Settings:
 
     @classmethod
     def from_env(cls, env_file: Path | None = None):
-        """Auto-generated docstring."""
         load_env(env_file)
         return cls(
             litellm_base=os.environ.get("LITELLM_BASE", cls.litellm_base),
@@ -195,62 +184,10 @@ def filtered(names, prefix: str = "", suffixes=()) -> list[str]:
     return sorted(set(found))
 
 
-def discover(client: Client, prefix: str = "", suffixes=(), aliases=None) -> list[str]:
+def discover(client: Client, prefix: str = "", suffixes=()) -> list[str]:
     """Catalogue model ids from an optional catalogue proxy."""
     payload = client.get("/v1/models")
-    redirected = set(aliases or ())
-    return filtered(
-        [name for item in payload.get("data", [])
-         if (name := item.get("id")) and name not in redirected],
-        prefix, suffixes,
-    )
-
-
-def exploration_groups(names, candidates, reachable, stealth, free, rows,
-                       catalog=None) -> list[str]:
-    """Groups an exploration slot may carry, in deterministic order.
-
-    An exploration slot is a routing decision, so it asks the same availability
-    question every measured member answers: the group must have replied to this
-    run's chat probe (``reachable``). Without that, a withdrawn stealth listing
-    or a free route whose key is exhausted filled the slot, and the tier carried
-    a model no request could reach. A measured candidate never needs the slot.
-    """
-    return sorted(
-        name for name in names
-        if name not in candidates
-        and name in reachable
-        and (name in stealth or name in free)
-        and chat_capable(rows, name, catalog)
-    )
-
-
-def _aa_slug(name: str, base_models: dict | None = None) -> str:
-    base = (base_models or {}).get(name, name)
-    return str(base).removesuffix(":free").split("/")[-1].replace(".", "-")
-
-
-def reference_population(cache, candidates, aliases=None, base_models=None) -> dict:
-    """Model-level union of cached and measured ladders, excluding redirects."""
-    redirected = set(aliases or ())
-    alias_slugs = {
-        _aa_slug(name): _aa_slug(str(target))
-        for name, target in (aliases or {}).items() if target
-    }
-    redirected_slugs = {_aa_slug(name) for name in redirected}
-    population = {}
-    for slug, entry in (cache or {}).items():
-        if not isinstance(entry, dict) or slug in redirected_slugs:
-            continue
-        canonical = alias_slugs.get(slug, slug)
-        population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
-    for name, variants in (candidates or {}).items():
-        if name in redirected:
-            continue
-        population.setdefault(
-            aa.resolved_slug(_aa_slug(name, base_models)), variants
-        )
-    return population
+    return filtered([item["id"] for item in payload.get("data", [])], prefix, suffixes)
 
 
 def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
@@ -394,16 +331,14 @@ def _rounded(value):
 
 
 def load_json(path: Path) -> dict:
-    """Auto-generated docstring."""
     data = jsonstore.read(path, {})
     return data if isinstance(data, dict) else {}
 
 
 def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
-    pool: dict | None = None, tiers: dict | None = None,
+    pool: dict | None = None,
 ):
-    """Auto-generated docstring."""
     state = {
         "fingerprint": fingerprint_value,
         "scores": hashes,
@@ -411,63 +346,12 @@ def save_state(
     }
     if pool:
         state["pool"] = pool
-    if tiers:
-        # The compiled tier map is kept so the next run can publish a field-by-
-        # field diff instead of inferring what moved from its own member lists.
-        state["tiers"] = {
-            router: {
-                tier: [[model, effort] for model, effort in entries]
-                for tier, entries in tier_map.items()
-            }
-            for router, tier_map in tiers.items()
-        }
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
     jsonstore.write_atomic(path, state)
 
 
-def merge_survivors(merged_constructs: dict) -> dict:
-    """``{merged: final survivor}`` for same-direction merges only.
-
-    A *reversed* overlap is the same information on an inverted scale, so
-    replacing the merged name with the survivor would turn a lower bound into
-    the opposite inequality. Those names are not substituted: the tier keeps
-    its original coordinate and is withheld if nothing measured it. A chain of
-    same-direction merges is followed to its final survivor, because an
-    intermediate name is already retired.
-    """
-    raw = {
-        name: fact["into"]
-        for name, fact in (merged_constructs or {}).items()
-        if isinstance(fact, dict)
-        and fact.get("into")
-        and fact.get("direction") == "same"
-    }
-    return {name: survivor(name, raw) for name in raw}
-
-
-def linked_dimensions(router_name: str, distinct, survivors: dict) -> dict:
-    """One router's constructs, normalized to survivors before linking.
-
-    A tier can require a survivor its own ``dimension_map`` never listed (for
-    example ``broad`` merged into ``agentic`` for ``auto-advisor``). Building
-    the per-router ladder from the original names would leave that requirement
-    unlinked and withhold the tier even though the population measured it, so
-    the requirement is normalized to the survivor first and then checked
-    against the audit's distinct set.
-    """
-    names = {
-        (survivors or {}).get(name, name) for name in dimension_map(router_name)
-    }
-    return {
-        name: TASK_DIMENSIONS[name]
-        for name in sorted(names)
-        if name in distinct
-    }
-
-
 def csv(value) -> tuple[str, ...]:
-    """Auto-generated docstring."""
     return tuple(part.strip() for part in (value or "").split(",") if part.strip())
 
 
@@ -495,12 +379,10 @@ class _Clock:
     """
 
     def __init__(self):
-        """Auto-generated docstring."""
         self._last = time.monotonic()
         self.spans: dict[str, float] = {}
 
     def mark(self, phase: str) -> None:
-        """Auto-generated docstring."""
         now = time.monotonic()
         self.spans[phase] = round(now - self._last, 1)
         self._last = now
@@ -600,7 +482,6 @@ def usable_micro(litellm, rows, candidates, requested, *, probe_failures=None,
 
 
 def parse_args(argv=None):
-    """Auto-generated docstring."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="write changes (default: preview)")
     parser.add_argument("--watch", action="store_true", help="skip refresh when catalogue and policy match")
@@ -635,36 +516,8 @@ def parse_args(argv=None):
         help="sync the Cursor, Anthropic and CLIProxy catalogues and exit",
     )
     parser.add_argument(
-        "--tool-calling", action="store_true",
-        help="fill missing tool-calling flags from public and provider catalogues, then exit",
-    )
-    parser.add_argument(
-        "--refresh-tool-sources", action="store_true",
-        help="ignore the cached public tool-calling catalogues",
-    )
-    parser.add_argument(
-        "--verify-tool-calling", action="store_true",
-        help=(
-            "probe every chat deployment with no tool information and exit; "
-            "--apply removes a confirmed 404 deployment"
-        ),
-    )
-    parser.add_argument(
-        "--tool-probe-limit", type=int, default=None,
-        help="probe at most this many deployments this run",
-    )
-    parser.add_argument(
-        "--tool-probe-workers", type=int, default=4,
-        help="concurrent tool round-trips (default 4)",
-    )
-    parser.add_argument(
         "--sync-batch", action="store_true",
         help="register public batch models as mode=batch and exit",
-    )
-    parser.add_argument(
-        "--sync-tool-claims", action="store_true",
-        help=("refresh tool-calling claims from public model directories and "
-              "record them on unverified deployments, then exit"),
     )
     parser.add_argument(
         "--maintenance", action="store_true",
@@ -687,14 +540,6 @@ def parse_args(argv=None):
         help="tune retries, cooldowns, timeouts and routing from recent spend logs",
     )
     parser.add_argument(
-        "--audit", action="store_true",
-        help="inventory and probe every registered deployment endpoint, then exit",
-    )
-    parser.add_argument(
-        "--audit-receipt", type=Path, default=None,
-        help="read verified tool evidence from this audit receipt before solving",
-    )
-    parser.add_argument(
         "--prices", type=Path, default=None,
         help="pinned LiteLLM price map for --live-fallbacks",
     )
@@ -715,7 +560,6 @@ def parse_args(argv=None):
 
 
 def run(args) -> int:
-    """Auto-generated docstring."""
     settings = Settings.from_env(args.env_file)
     if args.home:
         settings.home = args.home
@@ -769,8 +613,7 @@ def run(args) -> int:
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune or args.sync_tool_claims or args.tool_calling
-            or args.verify_tool_calling):
+            or args.tune):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -780,17 +623,6 @@ def run(args) -> int:
         except (OSError, ValueError):
             prices = {}
         output = {}
-        if args.sync_catalogs or args.sync_tool_claims:
-            # Public directories describe the model, not the deployment, and
-            # their positive tool-calling claims are the only evidence many
-            # routes ever get. The fetch keeps its own cadence: the frequent
-            # refresh consumes this cache instead of calling the directories.
-            from . import tool_claims
-
-            output["tool_claims"] = tool_claims.sync(
-                litellm, rows, settings.home, prices=prices,
-                apply=args.apply, force=args.sync_tool_claims,
-            )
         if args.sync_catalogs:
             output["catalogs"] = sync_provider_catalogs(
                 litellm, settings.home, rows, prices, apply=args.apply
@@ -815,13 +647,6 @@ def run(args) -> int:
             output["provider_prefix"] = provider_prefix_pass(
                 litellm, rows, apply=args.apply
             )
-            output["routing_suffix"] = routing_suffix_pass(
-                litellm, rows, apply=args.apply
-            )
-            if args.apply and any(
-                change["action"] == "updated" for change in output["routing_suffix"]
-            ):
-                rows = models(litellm)
             output["context_sync"] = context_sync_pass(
                 litellm, rows, prices, apply=args.apply
             )
@@ -863,36 +688,6 @@ def run(args) -> int:
                 return 1
         if args.tune:
             output["tuning"] = tuning.tune(litellm, apply=args.apply)
-        if args.sync_catalogs or args.tool_calling:
-            # A catalogue sync is already a network maintenance pass; filling
-            # the blank tool flags here keeps the hourly job the only schedule
-            # an operator needs. A failed source is reported, never raised.
-            if args.apply:
-                # The provider syncs above may have registered deployments
-                # after ``rows`` was read; enrich the registry they produced.
-                fresh = litellm.get("/model/info")
-                if fresh.get("error_status") is None and isinstance(
-                    fresh.get("data"), list
-                ):
-                    rows = fresh["data"]
-            output["tool_calling"] = tool_sources.enrich(
-                litellm, rows, settings.home, apply=args.apply,
-                refresh=args.refresh_tool_sources,
-            )
-        if args.verify_tool_calling:
-            # Every chat deployment is probed, not only the ones a catalogue
-            # happened to name. The report keeps the unresolved ones on a
-            # worklist with the probe's own reason instead of counting silence
-            # as coverage.
-            verify_aliases = retirements.current_aliases(litellm)
-            if verify_aliases is None:
-                verify_aliases = retirements.derived_aliases(rows)
-            output["tool_verification"] = tool_verify.verify(
-                litellm, rows, settings.home,
-                aliases=set(verify_aliases or ()), apply=args.apply,
-                limit=args.tool_probe_limit,
-                workers=args.tool_probe_workers,
-            )
         print(json.dumps(output, ensure_ascii=False))
         return 0
 
@@ -911,25 +706,6 @@ def run(args) -> int:
         group_aliases = retirements.derived_aliases(rows)
         aliases_source = "registry"
     clock.mark("aliases")
-
-    if args.audit:
-        # The audit is a receipt over every row, not a candidate shortlist. It
-        # exits before any planning so an inspection run never writes a tier.
-        from .audit import run as audit_run
-
-        receipt = audit_run(rows, litellm, aliases=set(group_aliases or ()))
-        print(json.dumps({"audit": receipt}, ensure_ascii=False))
-        return 0 if receipt["totals"]["accounted"] else 1
-
-    audit_applied = 0
-    if args.audit_receipt:
-        # A receipt is only evidence for the deployments it measured; applying
-        # it writes verified tool records into these rows, which is what the
-        # contract program compiles. Declared metadata is never promoted.
-        from .audit import apply as audit_apply
-        from .audit import load as audit_load
-
-        rows, audit_applied = audit_apply(rows, audit_load(args.audit_receipt))
 
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
@@ -997,20 +773,6 @@ def run(args) -> int:
                 }
                 for guest in guests
             ]
-
-    # A model whose tool support no probe has measured can still enter a tool
-    # tier when a public directory describes it. The directory fetch runs on
-    # the slow catalogue cadence; here the cache is recorded on the deployment,
-    # so every later stage -- including the applied-config integrity re-check --
-    # reads the same weaker evidence. A verified record is never rewritten.
-    from . import tool_claims
-
-    tool_claim_report = tool_claims.record(
-        litellm, rows, settings.home, apply=args.apply
-    )
-    if args.apply and tool_claim_report.get("patched"):
-        rows = models(litellm)
-    clock.mark("tool_claims")
 
     # A one-token probe is a sample, not the truth about a busy model. Read the
     # real traffic log once per run so a model that is answering requests right
@@ -1109,17 +871,21 @@ def run(args) -> int:
             rows = models(litellm)
         clock.mark("structure_quarantine")
 
+    # A selected group whose deployments are all cooling down answers 429 before
+    # LiteLLM can try the next tier entry, so the handoff has to exist as a
+    # router-level fallback. Additive and idempotent, so it runs every applied
+    # tick even when the catalogue is unchanged.
     tier_fallbacks: dict | None = None
     router_cooldowns: dict | None = None
+    # Do not mutate the fallback graph before the required task scores can
+    # certify a new assignment. The write follows that check below.
 
     # LiteLLM's registrations are the routing truth: a model the proxy lists but
     # LiteLLM does not register can never serve a request. The proxy stays an
     # explicit opt-in for setups that treat its /v1/models as authoritative.
     if args.catalogue_proxy and settings.cpkey:
         cliproxy = Client(settings.cliproxy_base, settings.cpkey, timeout=30)
-        names = discover(
-            cliproxy, args.prefix, csv(args.suffixes), aliases=group_aliases
-        )
+        names = discover(cliproxy, args.prefix, csv(args.suffixes))
         source = "cliproxy"
     else:
         names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
@@ -1151,9 +917,6 @@ def run(args) -> int:
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
-    # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
-    # cannot see either: rebuild it under the canonical name (ADR 0008).
-    routing_suffix_drift = bool(suffix_drift(rows, ROUTERS))
     if (
         args.watch
         and not fallback_pending
@@ -1163,7 +926,6 @@ def run(args) -> int:
         and not classifier_drift(rows, ROUTERS, catalog)
         and not retirement_drift
         and not alias_drift
-        and not routing_suffix_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
@@ -1211,7 +973,6 @@ def run(args) -> int:
     # moves the top by less than the roster can resolve from re-shuffling the
     # pool (and concentrating traffic on the model that won the last tie).
     previous_pool = state.get("pool") or {}
-    previous_tiers = state.get("tiers") or {}
 
     status: dict[str, str] = {}
     probe_failures: dict[str, str] = {}
@@ -1248,7 +1009,6 @@ def run(args) -> int:
     # Verdicts are consumed in catalogue order below, so the report keeps its
     # ordering and the first failure still stops nothing that came before it.
     def probe_group(name: str):
-        """Auto-generated docstring."""
         return name, probe_with_usage(litellm, name)
 
     eligible: list[str] = []
@@ -1273,7 +1033,6 @@ def run(args) -> int:
             probes.update(pool.map(probe_group, eligible))
 
     def fetch_variants(name: str):
-        """Auto-generated docstring."""
         base = base_models.get(name, name)
         slug = base.removesuffix(":free").split("/")[-1].replace(".", "-")
         variants, error = aa.get_variants(
@@ -1350,35 +1109,6 @@ def run(args) -> int:
         # anything.
         rows = models(litellm)
         current_fp = fingerprint(rows, names)
-
-    # Tool evidence is a coefficient of the membership program: a group reaches
-    # a tool-bearing tier only when every live deployment proves a round-trip,
-    # and a card flag is not proof. So one unverified deployment drops the whole
-    # group -- which is exactly how a reachable free model disappears from every
-    # tool tier. Probe the groups this run can route, here, before the contract
-    # inventory is compiled, so a missing cell is measured instead of planned
-    # around. This is the tick-level invocation of the same pass that
-    # ``--verify-tool-calling`` runs over the whole registry.
-    tool_evidence = None
-    if scored:
-        tool_evidence = tool_verify.verify(
-            litellm, rows, settings.home,
-            aliases=set(group_aliases or ()),
-            apply=args.apply,
-            limit=args.tool_probe_limit,
-            workers=args.tool_probe_workers,
-            groups=set(scored),
-            include_claims=True,
-            # The plan carries the summary; the whole-registry coverage receipt
-            # written by ``--verify-tool-calling`` must not be narrowed to this
-            # tick's routed groups.
-            write_report=False,
-        )
-        if args.apply and (tool_evidence["written"] or tool_evidence["removed"]):
-            # The contract below reads these rows; a written record the rows do
-            # not carry yet would keep the group excluded for one more tick.
-            rows = models(litellm)
-            current_fp = fingerprint(rows, names)
 
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
@@ -1461,8 +1191,6 @@ def run(args) -> int:
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
             gaps=role_gaps,
-            # A group scored from another's ladder is the same evidence.
-            sources=base_models,
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
@@ -1491,15 +1219,6 @@ def run(args) -> int:
         print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = runner_up[0]
-
-    # Router maintenance writes only after the role program has produced a
-    # complete assignment; a rejected plan must leave the live router untouched.
-    if args.apply:
-        tier_fallbacks = ensure_tier_fallbacks(litellm, rows, catalog=catalog, apply=True)
-        router_cooldowns = exempt_router_cooldowns(
-            litellm, rows, settings.home, apply=True
-        )
-    clock.mark("tier_fallbacks")
 
     # Light tiers need small models; by default they come from the pool itself,
     # so nothing has to be named on the command line. ``--micro`` stays as an
@@ -1555,9 +1274,17 @@ def run(args) -> int:
     # routing shortlist. A percentile computed on the shortlist would move the
     # same observation whenever an unrelated model joined or left, which is why
     # this is a link to a fixed form and not an equating.
-    population = reference_population(
-        cache, candidates, aliases=group_aliases, base_models=base_models
-    )
+    population = {
+        slug: entry.get("variants") or {}
+        for slug, entry in (cache or {}).items()
+        if isinstance(entry, dict)
+    }
+    # A cold cache would otherwise leave nothing to anchor to. Every model this
+    # tick measured joins the population, so the reference form exists on the
+    # first run; it is the union of all measured models, never just the
+    # shortlist being routed.
+    for name, variants in (candidates or {}).items():
+        population.setdefault(name, variants)
     # Before a construct becomes a routing coordinate, the population is asked
     # whether two of them order the models the same way. A duplicate is not a
     # second dimension: it would let a model's strength pay for its weakness
@@ -1579,16 +1306,12 @@ def run(args) -> int:
         dict(TASK_DIMENSIONS), complete=bool(cache),
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
-    task_anchors: dict = {}
     score_link: dict = {}
-    merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
-        # A merged construct is linked under its survivor, before the ladder is
-        # built: otherwise a tier requiring the survivor is withheld even when
-        # the population measured it.
-        dimensions = linked_dimensions(
-            router_name, distinct_dimensions, merged_survivors
-        )
+        dimensions = {
+            name: field for name, field in dimension_map(router_name).items()
+            if name in distinct_dimensions
+        }
         scale = scale_report(base_form, population, dimensions)
         # A construct whose anchors reverse an order the base form resolves is
         # not comparable this tick; it is withheld from the equating instead of
@@ -1619,7 +1342,7 @@ def run(args) -> int:
         }
         if not scaled:
             continue
-        anchors, caps, anchor_models = {}, {}, {}
+        anchors, caps = {}, {}
         for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
             rung = chosen[3] if chosen else None
             entry = scaled.get(chosen[0], {}).get(rung.get("effort")) if rung else None
@@ -1627,9 +1350,6 @@ def run(args) -> int:
                 continue
             anchors[role] = dict(entry.get("dims") or {})
             caps[role] = efficiency(entry)
-            # The model, not only its vector: a tier may not take its floor from
-            # a model its own contract rejects.
-            anchor_models[role] = chosen[0]
         if not anchors:
             # No anchor rung reports a dimension of this router, so there is no
             # task floor to set. The aggregate ladder stays in charge; that is a
@@ -1638,7 +1358,16 @@ def run(args) -> int:
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
-        task_anchors[router_name] = anchor_models
+    # A security COMPLEX assignment requires both measured constructs. An
+    # aggregate or partial vector cannot certify its agentic floor; keep the
+    # existing router configuration instead of publishing a narrowed tier.
+    missing = missing_required_scores(task_floors)
+    if missing:
+        print(json.dumps({
+            "error": "required_task_scores_missing",
+            "router": "auto-strix", "tier": "COMPLEX", "missing": missing,
+        }, ensure_ascii=False))
+        return 1
     # The aggregate path is the default when task coverage is incomplete. Its
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
@@ -1666,27 +1395,6 @@ def run(args) -> int:
     # Tiers the measurements could not fill are withheld; collect the reasons so
     # an absent tier is explained instead of a template quietly standing in.
     tier_gaps: list[dict] = []
-    # One receipt per tier: the floor, the measured resolution (slack), every
-    # candidate's admission or the reason it lost, and the absence of a
-    # required measurement. It is deterministic, so two runs can be diffed.
-    tier_constraints: list[dict] = []
-    # The output/tool contract is a hard coefficient of the membership program:
-    # a deployment with no proof for the tier's operation and output family is
-    # compiled out before the price program sees it, and every rejection keeps
-    # its reason for the report.
-    contract_excluded: list[dict] = []
-    capability_evidence = contracts.inventory(rows)
-    # A stealth listing or an unmeasured free route has no AA page yet, so it
-    # never becomes a score-equal member. It is still part of the pool: the
-    # exploration slot carries it into each text tier, where traffic measures
-    # it and the next plan can compare it on real scores.
-    stealth = {
-        row.get("model_name") for row in rows
-        if (row.get("model_info") or {}).get("openrouter_stealth_id")
-    }
-    exploration = exploration_groups(
-        names, candidates, set(scored), stealth, free, rows, catalog,
-    )
     router_map = routers(
         primary[0], premium[0], budget[0], runner_up, micro,
         ladders=candidates,
@@ -1698,88 +1406,27 @@ def run(args) -> int:
         task_ladders=task_ladders,
         task_floors=task_floors,
         task_caps=task_caps,
-        anchors=task_anchors,
         prices=group_prices,
         measured=measured_prices,
         scored_via=scored_via,
         gaps=tier_gaps,
         mix=token_mix,
-        evidence=capability_evidence,
-        excluded=contract_excluded,
-        constraints=tier_constraints,
-        merged=merged_survivors,
-        exploration=exploration,
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
     # deployment is a single point of failure, and `auto` has no separate
     # fallback group by design, so such a tier is withheld and its requests land
     # on the router's declared fallback tier.
-    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
-    units = live_units(rows, cooled_ids)
-    unavailable = unavailable_groups(rows, cooled_ids)
+    units: dict[str, int] = {}
+    for row in rows:
+        name = row.get("model_name")
+        if not name or (row.get("model_info") or {}).get("blocked"):
+            continue
+        units[name] = units.get(name, 0) + 1
     router_map = {
-        router: redundant(
-            tier_map, units, tier_gaps,
-            min_tiers=MIN_TIERS if router == "auto" else 1,
-        )
+        router: redundant(tier_map, units, tier_gaps)
         for router, tier_map in router_map.items()
     }
-    # ``auto`` is the chat router even though it carries the media tiers. A
-    # measured plan that filled no text tier at all must not be written: the
-    # patch would replace every chat tier with an image or video generator, and
-    # the declared fallback tier would be one of them. The writer refuses it,
-    # and the reason is reported here rather than left as a silent no-op.
-    if not publishable("auto", router_map.get("auto", {}), unavailable):
-        tier_gaps.append({
-            "router": "auto",
-            "tier": None,
-            "kept": [],
-            "reason": (
-                "no text tier measured; a media-only auto map would send every "
-                "text request to a generator, so the last validated text tiers "
-                "stay live"
-            ),
-        })
-    # A deterministic comparison against the plan the previous tick compiled:
-    # membership, rung and fallback-order changes, with no inference from the
-    # candidate list. The first run has no predecessor and reports no change.
-    plan_diff = tier_diff(
-        {
-            router: {
-                tier: [(model, effort) for model, effort in entries]
-                for tier, entries in tier_map.items()
-            }
-            for router, tier_map in previous_tiers.items()
-        },
-        router_map,
-    )
-    # The price authority behind every placed member, so a plan differing only
-    # in provenance (billed vs pinned vs ladder) is visible as such.
-    price_sources = {
-        model: price_source(
-            model, effort, candidates, group_prices,
-            measured_prices, scored_via,
-        )
-        for tier_map in router_map.values()
-        for entries in tier_map.values()
-        for model, effort in entries
-    }
-    # Per-role feasibility and slack on the same floors the tiers used. The
-    # task vector wins when it exists; the aggregate index is the one dimension
-    # of a roster that has no task ladder, and is named as such.
-    # The role receipts use the same linked ladder the tier floors came from;
-    # comparing a raw task score to a percentile floor would report a
-    # measurement mismatch that is really a unit mismatch.
-    linked = task_ladders.get("auto")
-    role_floors = task_floors.get("auto") if linked else anchor_floors
-    role_report = role_feasibility(
-        assigned, role_floors, capacities=measured_limits, rates=rates,
-        # The role program priced its rungs from the benchmark ladder, not
-        # from the gateway probe or the pinned list; the receipt names that
-        # source. Tier ordering keeps its own measured > pinned > ladder order.
-        ladders=candidates, linked=linked,
-    )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.
     # The default path has no tier config, so it answers at the model's own
@@ -1787,57 +1434,10 @@ def run(args) -> int:
     # Cheapest model that still meets the budget tier's measured index. The
     # default path must be good enough, not the frontier: ranking by index here
     # made every classifier miss a premium call.
-    # The default path answers without a tier, so a tool-bearing request can
-    # land on it: its candidates must prove text output and a tool round-trip
-    # before the cheapest one is chosen. An incompatible group is omitted at
-    # compilation time, exactly as in the tier program.
-    default_contract = contracts.text(tools=True)
-    # The whole registered chat population, not only the routed shortlist: a
-    # group the tier program did not place can still be the cheapest model that
-    # proves a tool round-trip, and leaving a stale tool-unverified default in
-    # place would be the degraded path the contract exists to prevent.
-    default_candidates: dict[str, dict] = {}
-    for row in rows:
-        name = row.get("model_name")
-        info = row.get("model_info") or {}
-        if not name or info.get("blocked") or name in default_candidates:
-            continue
-        if info.get("mode") not in (None, "chat"):
-            continue
-        if not contracts.admitted(default_contract, capability_evidence.get(name)):
-            continue
-        default_candidates[name] = candidates.get(name) or {}
-    if default_candidates:
-        default, default_note = pick_default(
-            rows, default_candidates,
-            [primary[0], premium[0], runner_up, budget[0]],
-            floor=budget[2], unavailable=unavailable,
-        )
-        if not default:
-            default = None
-            default_note = {
-                "basis": default_note.get("basis") or "unavailable",
-                "effort": None, "index": None,
-            }
-    else:
-        # Nothing proved text output and a tool round-trip, so there is no
-        # admissible default. Leave the live value untouched and report it;
-        # selecting the old one anyway would be the degraded no-tool path the
-        # contract exists to prevent.
-        default = None
-        default_note = {
-            "basis": "capability_contract_unavailable",
-            "effort": None,
-            "index": None,
-            # Explicit exception: the live default is retained, because no
-            # registered group can prove a tool round-trip. Every tool-bearing
-            # tier is empty for the same reason (see ``_enforce_contracts``), so
-            # no tier claims a capability the registry cannot evidence; the
-            # retained value is reported here instead of being switched to a
-            # model the contract rejects.
-            "retained": "previous_default",
-            "constraint": "text+tools",
-        }
+    default, default_note = pick_default(
+        rows, candidates, [primary[0], premium[0], runner_up, budget[0]],
+        floor=budget[2],
+    )
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the
     # fallback, not the default.
@@ -1886,18 +1486,21 @@ def run(args) -> int:
             "type": "llm",
             "model": pick_classifier(rows, candidates, budget[2]) or runner_up,
         }
-    refused_routers: list[dict] = []
     changes = plan(
         rows, router_map, default, classifier,
-        extras=policies(router_map, unavailable=unavailable),
-        refused=refused_routers, unavailable=unavailable,
+        extras=policies(router_map), catalog=catalog,
     )
+    if args.apply:
+        tier_fallbacks = ensure_tier_fallbacks(
+            litellm, rows, catalog=catalog, apply=True
+        )
+        router_cooldowns = exempt_router_cooldowns(
+            litellm, rows, settings.home, apply=True
+        )
+    clock.mark("tier_fallbacks")
     clock.mark("plan")
     summary = {
         "catalogue": source,
-        # False when Redis answered; True when the lookup failed open
-        # and cooldown was not compiled as availability 0 this tick.
-        "no_cooldown_evidence": not cooldown_evidence,
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already
@@ -1937,20 +1540,6 @@ def run(args) -> int:
             "efforts": dict(router_map["auto"].get(FRONTIER, ())),
         },
         "specialized": specialized,
-        # The tool evidence the tiers were compiled from: how many of the routed
-        # groups' deployments were measured this tick and what the probe could
-        # not answer. A group dropped for ``tools_unknown`` is explained here
-        # rather than looking like a model the roster does not carry.
-        "tool_evidence": (
-            {
-                key: tool_evidence[key]
-                for key in (
-                    "probed", "probe_supported", "probe_unsupported",
-                    "probe_unknown", "written", "removed", "unresolved",
-                    "coverage",
-                )
-            } if tool_evidence is not None else None
-        ),
         # Free groups the pool cannot route yet, so a registered-but-blocked or
         # still-unmeasured free model is visible instead of silently absent.
         "free_gaps": free_gaps(rows, candidates, observed_usage),
@@ -1976,7 +1565,6 @@ def run(args) -> int:
         "batch_models": batch_models(rows),
         "guests": guest_results,
         "catalog_sync": catalog_sync,
-        "tool_claims": tool_claim_report,
         "retirements": retirement_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
@@ -2062,38 +1650,20 @@ def run(args) -> int:
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
-        "capability_contracts": {
-            "version": contracts.CONTRACT_VERSION,
-            "excluded": contract_excluded,
-            "audit_receipt": {"applied": audit_applied},
-        },
         # Constraints the role program had to relax: the roster could not meet
         # every separation or capacity floor it asked for.
         "role_gaps": role_gaps,
-        # Deterministic receipts: the plan diff against the previous compiled
-        # tick, per-role slack and feasibility, each tier's admission reasons,
-        # and the authority behind every price in the plan.
-        "plan_diff": plan_diff,
-        "role_feasibility": role_report,
-        "tier_constraints": tier_constraints,
-        "price_sources": price_sources,
         "traffic_in_use": (
             "unknown" if in_use is None else sorted(in_use)
         ),
         "status": status,
-        "refused_routers": refused_routers,
         "minimum_input_tokens": MIN_INPUT_TOKENS,
         "timings": clock.spans,
         "changed": len(changes),
         "max_input_tokens": {
             change["model_name"]: change["model_info"]["max_input_tokens"]
             for change in changes
-            if change.get("model_info") and "max_input_tokens" in change["model_info"]
-        },
-        "max_output_tokens": {
-            change["model_name"]: change["model_info"]["max_output_tokens"]
-            for change in changes
-            if change.get("model_info") and "max_output_tokens" in change["model_info"]
+            if change.get("model_info")
         },
     }
 
@@ -2117,9 +1687,7 @@ def run(args) -> int:
     pending = fallback_pending or limits_pending or bool(auto_fallbacks)
     if not changes and not (args.apply and pending):
         if not fallback_pending:
-            save_state(
-                state_path, current_fp, hashes, pool=pool, tiers=router_map
-            )
+            save_state(state_path, current_fp, hashes, pool=pool)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
         return 0
 
@@ -2172,7 +1740,7 @@ def run(args) -> int:
         return 1
 
     clock.mark("routing")
-    save_state(state_path, current_fp, hashes, pool=pool, tiers=router_map)
+    save_state(state_path, current_fp, hashes, pool=pool)
     # A route that was accepted but does not dispatch is not an applied tick:
     # the marker stays so the next run retries, and the exit code says so.
     routing = output.get("routing") or {}
@@ -2190,7 +1758,6 @@ def run(args) -> int:
 
 
 def main(argv=None) -> int:
-    """Auto-generated docstring."""
     return run(parse_args(argv))
 
 

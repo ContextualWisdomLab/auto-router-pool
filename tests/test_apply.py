@@ -1,32 +1,24 @@
 import unittest
 
-from auto_router_pool import apply, tiers
+from auto_router_pool import apply
 
-TIERS = {tiers.T_SIMPLE: ["small", "large"]}
+TIERS = {"SIMPLE": ["small", "large"]}
 
 
-def model(name, cap, tiers=None, mode=None, blocked=False, **info):
-    row_info = {"id": name + "-id", "max_input_tokens": cap, **info}
-    if mode:
-        row_info["mode"] = mode
-    if blocked:
-        row_info["blocked"] = True
+def model(name, cap, tiers=None):
     return {
         "model_name": name,
-        "model_info": row_info,
+        "model_info": {"id": name + "-id", "max_input_tokens": cap},
         "litellm_params": {
             "complexity_router_config": {"tiers": tiers or {}, "tier_model_configs": {}}
         },
     }
 
 
-def router(name, cap, tier_map, default=None):
+def router(name, cap, tier_map):
     tiers, configs = apply.build(tier_map)
     row = model(name, cap, tiers)
-    config = row["litellm_params"]["complexity_router_config"]
-    config["tier_model_configs"] = configs
-    if default:
-        config["default_model"] = default
+    row["litellm_params"]["complexity_router_config"]["tier_model_configs"] = configs
     return row
 
 
@@ -52,48 +44,6 @@ class FrozenClient(FakeClient):
         self.patches.append(body)
 
 
-class MediaOnlyPlanTest(unittest.TestCase):
-    """``auto`` is a chat router; a media tier never makes a map publishable."""
-
-    def rows(self):
-        return [
-            router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}),
-            model("small", 400000),
-        ]
-
-    def test_publishable_requires_a_live_text_tier_for_every_router(self):
-        self.assertFalse(tiers.publishable("auto", {tiers.T_IMAGE: []}))
-        self.assertTrue(
-            tiers.publishable("auto", {tiers.T_CHAT: [("small", "low")], tiers.T_IMAGE: []})
-        )
-        self.assertFalse(tiers.publishable("auto-classify", {}))
-        self.assertTrue(
-            tiers.publishable("auto-classify", {"MEDIUM": [("small", "low")]})
-        )
-        self.assertFalse(
-            tiers.publishable("auto-classify", {"MEDIUM": [("small", "low")]}, {"small"})
-        )
-
-    def test_a_media_only_auto_map_is_not_written(self):
-        changes = apply.plan(
-            self.rows(),
-            {"auto": {tiers.T_IMAGE: [("image", "")]}},
-            "small",
-        )
-        self.assertEqual(changes, [])
-
-    def test_a_text_tier_keeps_the_map_publishable(self):
-        changes = apply.plan(
-            self.rows(),
-            {"auto": {
-                tiers.T_CHAT: [("small", "low")],
-                tiers.T_IMAGE: [("image", "")],
-            }},
-            "small",
-        )
-        self.assertEqual(len(changes), 1)
-
-
 class ContextCapTest(unittest.TestCase):
     def test_smallest_solver_window_wins(self):
         rows = [model("router", 500000, TIERS), model("small", 131072), model("large", 400000)]
@@ -117,84 +67,98 @@ class ContextCapTest(unittest.TestCase):
 
     def test_drift_lists_routers_above_their_tiers(self):
         rows = [
-            router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+            router("auto", 500000, {"SIMPLE": [("small", "low")]}),
             model("small", 131072),
-            router("auto-advisor", 400000, {tiers.T_SIMPLE: [("large", "high")]}),
+            router("auto-advisor", 400000, {"SIMPLE": [("large", "high")]}),
             model("large", 400000),
         ]
         self.assertEqual(apply.context_drift(rows, ("auto", "auto-advisor")), ["auto"])
         self.assertEqual(apply.context_drift(rows), ["auto"])
 
 
-class SuffixDriftTest(unittest.TestCase):
-    def legacy_row(self):
-        # A registry row written before tiers.build() stripped suffixes: the
-        # live config still names the suffixed group.
-        row = router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b", "high")]})
-        config = row["litellm_params"]["complexity_router_config"]
-        config["tiers"][tiers.T_SIMPLE] = ["lfm-3-1.7b-openrouter"]
-        config["tier_model_configs"][tiers.T_SIMPLE] = [
-            {"model_name": "lfm-3-1.7b-openrouter", "litellm_params": {}}
-        ]
-        return row
+class OutputCompatibilityTest(unittest.TestCase):
+    def test_initial_retry_and_default_never_contain_a_video_group(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("video", 200000)]
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        for tier_map, default in (
+            ({"SIMPLE": [("video", "low"), ("text", "low")]}, "text"),
+            ({"SIMPLE": [("text", "low"), ("video", "low")]}, "text"),
+            ({"SIMPLE": [("text", "low")]}, "video"),
+        ):
+            with self.subTest(tier_map=tier_map, default=default):
+                with self.assertRaisesRegex(ValueError, "incompatible"):
+                    apply.plan(rows, {"auto": tier_map}, default)
 
-    def test_suffixed_tier_entry_is_drift(self):
-        rows = [self.legacy_row()]
-        self.assertEqual(apply.suffix_drift(rows), ["auto"])
-        self.assertEqual(apply.suffix_drift(rows, ("auto",)), ["auto"])
-        self.assertEqual(apply.suffix_drift(rows, ("auto-advisor",)), [])
+    def test_catalog_video_mode_rejects_a_chat_label(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("mixed", 200000)]
+        rows[-1]["litellm_params"]["model"] = "provider/video-upstream"
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            apply.plan(
+                rows, {"auto": {"SIMPLE": [("text", "low"), ("mixed", "low")]}},
+                "text", catalog={"video-upstream": {"mode": "video_generation"}},
+            )
 
-    def test_canonical_tier_entry_is_not_drift(self):
-        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b", "high")]})]
-        self.assertEqual(apply.suffix_drift(rows), [])
+    def test_mixed_video_and_chat_group_is_not_an_eligible_retry(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("mixed", 200000),
+                model("mixed", 200000)]
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            apply.plan(rows, {"auto": {"SIMPLE": [("text", "low"),
+                                                  ("mixed", "low")]}}, "text")
 
-    def test_build_never_publishes_a_suffix(self):
-        # The router() helper goes through apply.build, so even a suffixed
-        # tier_map entry is written under the canonical name.
-        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b-openrouter", "high")]})]
-        config = rows[0]["litellm_params"]["complexity_router_config"]
-        self.assertEqual(config["tiers"][tiers.T_SIMPLE], ["lfm-3-1.7b"])
-        self.assertEqual(apply.suffix_drift(rows), [])
+    def test_rejected_plan_does_not_patch_existing_config(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("text", "low")]}),
+                model("text", 200000), model("video", 200000)]
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        previous = rows[0]["litellm_params"]["complexity_router_config"].copy()
+        client = FakeClient(rows)
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            apply.plan(rows, {"auto": {"SIMPLE": [("video", "low")]}}, "text")
+        self.assertEqual(rows[0]["litellm_params"]["complexity_router_config"], previous)
+        self.assertEqual(client.patches, [])
 
 
 class PlanTest(unittest.TestCase):
     def test_cap_only_change_leaves_params_alone(self):
-        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
-        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
         self.assertEqual(len(changes), 1)
         self.assertEqual(changes[0]["model_info"], {"max_input_tokens": 131072})
         self.assertNotIn("litellm_params", changes[0])
         self.assertEqual(changes[0]["previous_max_input_tokens"], 500000)
 
     def test_matching_cap_is_unchanged(self):
-        rows = [router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
-        self.assertEqual(apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small"), [])
+        rows = [router("auto", 131072, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
+        self.assertEqual(apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small"), [])
 
     def test_context_compaction_model_is_unpinned(self):
-        row = router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]})
+        row = router("auto", 131072, {"SIMPLE": [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["context_compaction"] = {
             "model": "retired-model",
             "max_tokens": 4096,
             "trigger_ratio": 0.8,
         }
         rows = [row, model("small", 131072)]
-        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
         self.assertEqual(len(changes), 1)
         compaction = changes[0]["config"]["context_compaction"]
         self.assertNotIn("model", compaction)
         self.assertEqual(compaction["max_tokens"], 4096)
 
     def test_disabled_context_compaction_stays_disabled(self):
-        row = router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]})
+        row = router("auto", 131072, {"SIMPLE": [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["context_compaction"] = False
         rows = [row, model("small", 131072)]
-        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
         self.assertEqual(len(changes), 0)
 
 
 class ClassifierTest(unittest.TestCase):
-    def row_with_classifier(self, model_name, timeout, tier_map=None):
-        row = router("auto", 400000, tier_map or {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]})
+    def row_with_classifier(self, model_name, timeout, tiers=None):
+        row = router("auto", 400000, tiers or {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]})
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": model_name,
             "timeout_ms": timeout,
@@ -203,7 +167,7 @@ class ClassifierTest(unittest.TestCase):
 
     def test_plan_pins_classifier_to_budget(self):
         rows = [self.row_with_classifier("luna", 10000), model("small", 400000), model("budget", 400000)]
-        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}}, "small", "budget")
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]}}, "small", "budget")
         self.assertEqual(len(changes), 1)
         classifier = changes[0]["config"]["classifier_llm_config"]
         self.assertEqual(classifier["model"], "budget")
@@ -213,7 +177,7 @@ class ClassifierTest(unittest.TestCase):
         rows = [self.row_with_classifier("budget", apply.CLASSIFIER_TIMEOUT_MS),
                 model("small", 400000), model("budget", 400000)]
         self.assertEqual(
-            apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}}, "small", "budget"),
+            apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]}}, "small", "budget"),
             [],
         )
 
@@ -232,7 +196,7 @@ class ClassifierTest(unittest.TestCase):
     def test_classifier_change_is_verified(self):
         rows = [self.row_with_classifier("luna", 10000), model("small", 400000), model("budget", 400000)]
         client = FakeClient(rows)
-        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}}, "small", "budget")
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")], "MEDIUM": [("budget", "high")]}}, "small", "budget")
         apply.apply(client, changes)
         classifier = rows[0]["litellm_params"]["complexity_router_config"]["classifier_llm_config"]
         self.assertEqual(classifier["model"], "budget")
@@ -240,17 +204,17 @@ class ClassifierTest(unittest.TestCase):
 
 class ApplyTest(unittest.TestCase):
     def test_apply_patches_cap_and_verifies(self):
-        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
         client = FakeClient(rows)
-        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
         apply.apply(client, changes)
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 131072)
         self.assertEqual(client.patches, [{"model_info": {"max_input_tokens": 131072}}])
 
     def test_verification_failure_rolls_back(self):
-        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)
-        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        changes = apply.plan(rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small")
         with self.assertRaises(RuntimeError):
             apply.apply(client, changes)
         self.assertEqual(
@@ -312,66 +276,38 @@ class AutoFallbackTest(unittest.TestCase):
 
 class ContractTest(unittest.TestCase):
     def test_contract_is_written_with_the_tiers(self):
-        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
+        rows = [router("auto", 400000, {"SIMPLE": [("small", "low")]}), model("small", 400000)]
         contract = {
-            "tier_definitions": [
-                {"name": tiers.T_SIMPLE, "description": "d"},
-                {"name": tiers.T_CHAT, "description": "d"},
-            ],
-            "fallback_tier": tiers.T_SIMPLE,
+            "tier_definitions": [{"name": "SIMPLE", "description": "d"}],
+            "fallback_tier": "SIMPLE",
         }
         changes = apply.plan(
-            rows,
-            {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("small", "low")]}},
-            "small",
+            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
             extras={"auto": contract},
         )
         self.assertTrue(changes)
-        self.assertEqual(changes[0]["config"]["fallback_tier"], tiers.T_SIMPLE)
+        self.assertEqual(changes[0]["config"]["fallback_tier"], "SIMPLE")
 
     def test_custom_tiers_drop_the_builtin_affinity_contract(self):
-        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
+        rows = [router("auto", 400000, {"SIMPLE": [("small", "low")]}), model("small", 400000)]
         rows[0]["litellm_params"]["complexity_router_config"].update(
             {"session_affinity": True, "classifier_fallback": "default_model"}
         )
         changes = apply.plan(
-            rows,
-            {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("small", "low")]}},
-            "small",
-            extras={"auto": {"tier_definitions": [
-                {"name": tiers.T_SIMPLE, "description": "d"},
-                {"name": tiers.T_CHAT, "description": "d"},
-            ]}},
+            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
+            extras={"auto": {"tier_definitions": [{"name": "SIMPLE", "description": "d"}]}},
         )
         config = changes[0]["config"]
         self.assertFalse(config["session_affinity"])
         self.assertNotIn("classifier_fallback", config)
 
-    def test_a_single_tier_definition_is_refused_not_written(self):
-        # The engine rejects fewer than two custom definitions. With media tiers
-        # withheld from a chat router, one live text tier is a state this writer
-        # must report and keep the live map for, not pad or push at the server.
-        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CHAT: [("small", "low")]}}, "small",
-            extras={"auto": {"tier_definitions": [
-                {"name": tiers.T_CHAT, "description": "d"},
-            ]}},
-            refused=refused,
-        )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["router"], "auto")
-        self.assertEqual(refused[0]["reason"], "too_few_tier_definitions")
-        self.assertEqual(refused[0]["definitions"], 1)
-
     def test_matching_contract_needs_no_write(self):
-        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
-        contract = {"tier_definitions": [{"name": tiers.T_SIMPLE, "description": "d"}]}
+        rows = [router("auto", 400000, {"SIMPLE": [("small", "low")]}), model("small", 400000)]
+        contract = {"tier_definitions": [{"name": "SIMPLE", "description": "d"}]}
         rows[0]["litellm_params"]["complexity_router_config"].update(contract)
         self.assertEqual(
             apply.plan(
-                rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+                rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
                 extras={"auto": contract},
             ),
             [],
@@ -393,7 +329,7 @@ if __name__ == "__main__":
 
 class DecisionClassifierPlanTest(unittest.TestCase):
     def row(self):
-        row = router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]})
+        row = router("auto", 400000, {"SIMPLE": [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": "small", "timeout_ms": apply.CLASSIFIER_TIMEOUT_MS,
         }
@@ -406,7 +342,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
     def test_plan_writes_the_decision_classifier(self):
         rows = [self.row(), model("small", 400000), self.decision()]
         changes = apply.plan(
-            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
             {"type": apply.DECISION_CLASSIFIER, "model": "clef"},
         )
         config = changes[0]["config"]
@@ -428,7 +364,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         })
         rows = [row, model("small", 400000)]
         changes = apply.plan(
-            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small", "small"
+            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small", "small"
         )
         config = changes[0]["config"]
         self.assertEqual(config["classifier_type"], "llm")
@@ -453,7 +389,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         rows = [self.row(), model("small", 400000), self.decision()]
         client = FakeClient(rows)
         changes = apply.plan(
-            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+            rows, {"auto": {"SIMPLE": [("small", "low")]}}, "small",
             {"type": apply.DECISION_CLASSIFIER, "model": "clef"},
         )
         apply.apply(client, changes)
@@ -555,6 +491,33 @@ class RoutingCheckTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["routers"][0]["reason"], "default_model")
 
+    def test_video_result_is_not_proof_of_text_tier_default_or_fallback(self):
+        video = {"model_name": "video", "model_info": {
+            "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}
+        for tiers_map, default, settings in (
+            ({"SIMPLE": ["video"]}, None, None),
+            ({"SIMPLE": ["budget"]}, "video", None),
+            ({"SIMPLE": ["budget"]}, None, {"fallbacks": [{"budget": ["video"]}]}),
+        ):
+            with self.subTest(tiers_map=tiers_map, default=default):
+                client = RoutingClient(
+                    [live_router(tiers_map, default), video],
+                    [{"model": "video", "choices": [{}]}], settings=settings,
+                )
+                result = apply.routing_check(client)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
+
+    def test_video_spend_success_is_not_proof_of_text_dispatch(self):
+        rows = [live_router({"SIMPLE": ["video"]}),
+                {"model_name": "video", "model_info": {
+                    "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "video-id", "status": "success",
+        }])
+        self.assertFalse(result["ok"])
+
     def test_a_failed_request_reports_the_status(self):
         client = RoutingClient(
             [live_router(self.TIERS)], [{"error_status": 503}]
@@ -654,34 +617,12 @@ class TierIntegrityTest(unittest.TestCase):
     def test_a_healthy_map_passes(self):
         rows = [
             live_router({"SIMPLE": ["budget"]}, default="budget"),
-            # The default path answers without a tier, so it must prove the tool
-            # round-trip a tool-bearing request needs.
-            {"model_name": "budget",
-             "model_info": {"id": "b", "mode": "chat", "blocked": False,
-                            "tool_calling": {"status": "supported",
-                                             "verified": True}},
+            {"model_name": "budget", "model_info": {"id": "b", "blocked": False},
              "litellm_params": {}},
         ]
         result = apply.tier_integrity(rows)
         self.assertTrue(result["ok"])
         self.assertEqual(result["issues"], [])
-
-    def test_a_tool_unverified_default_is_a_violation(self):
-        rows = [
-            live_router({"SIMPLE": ["budget"]}, default="budget"),
-            {"model_name": "budget",
-             "model_info": {"id": "b", "mode": "chat", "blocked": False},
-             "litellm_params": {}},
-        ]
-        result = apply.tier_integrity(rows)
-        self.assertFalse(result["ok"])
-        self.assertIn(
-            "auto: default model budget violates the tool contract",
-            result["issues"],
-        )
-        violation = result["routers"]["auto"]["contract_violations"]
-        self.assertEqual(violation[0]["tier"], "default")
-        self.assertTrue(violation[0]["reasons"][0].startswith("tools_unknown"))
 
 
 class TierFallbackClient:
@@ -780,37 +721,23 @@ class TierFallbackTest(unittest.TestCase):
         written = client.posts[0][1]["router_settings"]["fallbacks"]
         self.assertNotIn("paint", [next(iter(entry)) for entry in written])
 
-    def test_a_tool_chain_cannot_reach_an_unverified_deployment(self):
-        # ``toolsrc`` is a tool-tier member and ``mid`` is verified, but ``mid``
-        # hands to ``plain``, which is not. LiteLLM applies the failed target's
-        # own fallbacks next, so A -> B -> C is one request path: the edge out
-        # of B has to be pruned even though B is not itself a tool source.
-        verified = {"status": "supported", "verified": True}
-        rows = [
-            live_router({tiers.T_CODE: ["toolsrc"]}),
-            {"model_name": "toolsrc",
-             "model_info": {"id": "toolsrc-id", "mode": "chat",
-                            "blocked": False, "tool_calling": verified},
-             "litellm_params": {}},
-            {"model_name": "mid",
-             "model_info": {"id": "mid-id", "mode": "chat",
-                            "blocked": False, "tool_calling": verified},
-             "litellm_params": {}},
-            {"model_name": "plain",
-             "model_info": {"id": "plain-id", "mode": "chat", "blocked": False},
-             "litellm_params": {}},
-        ]
-        client = TierFallbackClient([{"toolsrc": ["mid"]}, {"mid": ["plain"]}])
-        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
-        self.assertIn({"source": "mid", "target": "plain"}, result["pruned"])
-        written = client.posts[0][1]["router_settings"]["fallbacks"]
-        self.assertIn({"toolsrc": ["mid"]}, written)
-
     def test_a_same_family_edge_is_kept(self):
         rows = self.rows(["cheap", "mid"])
         client = TierFallbackClient([{"mid": ["solo"]}])
         result = apply.ensure_tier_fallbacks(client, rows, apply=True)
         self.assertEqual(result["pruned"], [])
+
+    def test_video_fallback_from_a_text_group_is_pruned_and_read_back(self):
+        rows = self.rows(["text", "spare"])
+        rows.extend((model("text", 200000), model("spare", 200000),
+                     model("video", 200000)))
+        rows[-1]["model_info"]["mode"] = "video_generation"
+        client = TierFallbackClient([{"text": ["video"]}])
+        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
+        self.assertTrue(result["written"])
+        self.assertIn({"source": "text", "target": "video"}, result["pruned"])
+        self.assertEqual(result["lingering"], [])
+        self.assertNotIn("video", client.settings["current_values"]["fallbacks"][0]["text"])
 
     def test_a_failed_readback_is_not_reported_as_written(self):
         class ReadbackFailing(TierFallbackClient):
