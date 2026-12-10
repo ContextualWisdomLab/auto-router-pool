@@ -320,6 +320,44 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
     return sorted(names)
 
 
+def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
+    """Map verified tool evidence to the role LP's 1/0/unknown coefficient."""
+    inventory = contracts.inventory(rows)
+    tools: dict[str, float | None] = {}
+    for name in {row["model_name"] for row in rows if row.get("model_name")}:
+        state = contracts.group_tool_evidence(inventory.get(name))
+        if state == contracts.SUPPORTED:
+            tools[name] = 1.0
+        elif state == contracts.UNSUPPORTED:
+            tools[name] = 0.0
+        else:
+            tools[name] = None
+    return tools
+
+
+def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
+    """Overlay this run's verified probe answers onto in-memory rows only.
+
+    Preview must solve against the evidence it just measured without writing to
+    the gateway. Unknown answers remain unresolved, while card claims are never
+    promoted unless the probe produced a verified supported/unsupported result.
+    """
+    by_deployment = {
+        str((row.get("model_info") or {}).get("id")): row
+        for row in rows
+        if (row.get("model_info") or {}).get("id")
+    }
+    for patch in report.get("patches") or ():
+        if patch.get("status") not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
+            continue
+        row = by_deployment.get(str(patch.get("deployment")))
+        if row is None:
+            continue
+        record = dict(patch.get("model_info", {}).get("tool_calling") or {})
+        if record.get("verified") is True:
+            row.setdefault("model_info", {})["tool_calling"] = record
+
+
 def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
     """Tier members whose every deployment is blocked right now.
 
@@ -1390,6 +1428,11 @@ def run(args) -> int:
             # not carry yet would keep the group excluded for one more tick.
             rows = models(litellm)
             current_fp = fingerprint(rows, names)
+        elif not args.apply:
+            # Preview is read-only, but its role solve must still see this run's
+            # verified probe results. Overlay only supported/unsupported records
+            # in memory; unknown and advertised-only remain unmeasured.
+            apply_preview_tool_evidence(rows, tool_evidence)
 
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
@@ -1466,18 +1509,7 @@ def run(args) -> int:
     # a cheaper model that failed (or never ran) the round-trip cannot take a
     # tool-required role. ``None`` marks an unmeasured group so it is banned
     # only when the role requires tools, preserving the exploration slot.
-    from . import contracts as _contracts
-    _inventory = _contracts.inventory(rows)
-    tools: dict[str, float | None] = {}
-    for name in {row["model_name"] for row in rows if row.get("model_name")}:
-        evidence = _inventory.get(name)
-        tool_state = _contracts.group_tool_evidence(evidence)
-        if tool_state in (_contracts.SUPPORTED, _contracts.ADVERTISED):
-            tools[name] = 1.0
-        elif tool_state == _contracts.UNSUPPORTED:
-            tools[name] = 0.0
-        else:
-            tools[name] = None
+    tools = role_tool_evidence(rows)
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []
