@@ -98,6 +98,15 @@ class ChooseTest(unittest.TestCase):
             names=[], in_usd=[], out_usd=[], success=[], dims={}
         )))
 
+    def test_tool_required_goal_rejects_unmeasured_and_unsupported(self):
+        chosen = optimize.choose_model(goal(
+            names=["unmeasured", "unsupported", "supported"],
+            in_usd=[0.1, 0.2, 2.0], out_usd=[0.1, 0.2, 2.0],
+            tools=[None, 0.0, 1.0], require_tools=True,
+            dims={"intel": [60.0, 60.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "supported")
+
 
 class PoolTest(unittest.TestCase):
     """The whole pool, priced by total expected spend instead of one role."""

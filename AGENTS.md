@@ -146,6 +146,47 @@ Rules:
 - A changed routing strategy must be reversible from the report: keep the
   previous value in the proposal and verify the readback.
 
+## An unmeasured model enters through an exploration slot
+
+A stealth listing or a free route with no AA page has no measured index, so it
+cannot satisfy `index[m,e] >= floor`. It is never dropped silently and never
+given a fabricated score. `tiers.add_exploration` appends it to text tiers last,
+bounded by `EXPLORATION_PER_TIER`, after the tier's output/tool contract has
+admitted it, and records an `exploration` receipt. The slot is a membership, not
+a score: `grow` still maximises measured membership inside the tier's score cell,
+and widening the band is never how a tier gets bigger.
+
+The slot is also a reachability decision: only a group that answered this run's
+chat probe may take it (`cli.exploration_groups`). The live plan had filled the
+slot with a withdrawn stealth listing (`tinsel-alpha`, 401) and free routes whose
+keys were exhausted (`ergo-1.0:free` 403, and an `ernie-5.5` group served only by
+another model's fallback), so a tier carried a model no request could reach.
+
+## Tool evidence is measured before the contract is compiled
+
+`contracts.verdict` admits a group to a tool-bearing tier only when every live
+deployment carries a verified `tool_calling` record; a card claim is information,
+not proof. One unverified deployment therefore removes the whole group from
+`CODE`, `OPS`, `FRONTIER`, `COMPLEX` and `REASONING` -- which is exactly how a
+reachable model disappears from the pool. The tick measures that gap before the
+contract inventory exists:
+
+- the plan calls `tool_verify.verify(groups=scored, include_claims=True)` after
+the availability probe and re-reads the rows when a record was written, so the
+membership program judges the catalogue it just measured;
+- the scope is the groups this run can route, not the whole registry: a probe of
+an unreachable model only records the outage again;
+- `--verify-tool-calling` keeps the ADR 0003 rule (`no claim -> probe`) for the
+whole-registry coverage pass, and only that pass writes
+`tool-calling-verification.json`;
+- a 429/5xx or a behavioural miss stays `unknown` and is reported as unresolved;
+it is never written as a verdict, and never blocks the group by itself.
+
+A group still excluded after the pass is a measurement or capacity fact (the
+live registry returned `http_429 / credits_exhausted` for both remaining
+unverified deployments), and the plan report names it instead of looking like a
+model the roster does not carry.
+
 ## A group alias is a redirect, not a model
 
 `/model/info` lists every `model_group_alias` source as a row that repeats its
@@ -182,3 +223,58 @@ Rules:
   edge; the refresh calls it so an existing registry heals.
 - Leaf groups keep their own fallbacks (`live.py`'s terminal resort). A group an
   operator pinned to one model is a separate contract and is not rewritten.
+
+## Tool evidence, identity, and shipping
+
+Three standing rules from the operator (ADR 0003):
+
+- **A probe answers a gap.** `--verify-tool-calling` measures only deployments
+  with no tool information. The probe tries `forced`, `required`, `auto` and
+  `declared` in order; only an explicit `400/422` is `unsupported`. A
+  first-turn behavioural miss (`no_tool_call`, `wrong_function`,
+  `bad_arguments`) is `unknown`, never a denial. A valid first-turn call proves
+  support and stays `supported` when the follow-up is empty or fails (the
+  follow-up is stored as `roundtrip`/`followup` diagnostics). A specialist such as `scaledown/toolcall` is identified
+  by its documented contract.
+- **A suffix is not an identity.** Never include, exclude, merge, price or
+  judge a model by a name suffix (`:free`, `-openrouter`, a date). Use the
+  canonical id and the model card.
+- **A catalogue lifecycle is two-way.** OpenRouter stealth listings are added,
+  refreshed from their card, and removed when withdrawn or expired, with
+  explicit ownership so an operator route is never deleted. An empty catalogue
+  is an outage, not a withdrawal.
+
+Every change is committed, pushed, opened as a PR, reviewed and merged; a
+branch that is not merged is unfinished work. Operator directives are recorded
+as an ADR before the implementation is called done.
+
+## A 404 withdraws the deployment (ADR 0004)
+
+A confirmed `404` from a pinned probe means the upstream no longer serves the
+model, so `--verify-tool-calling --apply` removes the deployment, reads the
+registry back, and records the group in the removal ledger
+(`tool_probe_404`). Confirm with a second pinned probe first; a confirmation
+that recovers becomes the record and is not deleted. `429`, `5xx`,
+`unreachable`, `timeout`, budget errors and behavioural misses never remove a
+deployment. A failed delete is reported, never raised. Without `--apply` the
+404 is listed in `would_remove` only.
+
+## Operator directive programme (ADR 0007)
+
+The 24-point instruction programme of 2026-12-08 is recorded in
+`docs/adr/0007.md`. Points are delivered as separate PRs with their own ADR
+extensions and tests. This repository implements the tool-probe, suffix,
+400/404, removed-model detection, stealth-model, tier-availability, context-cap,
+clone-family and credential-safety items addressed in this change.
+
+## Existing routing suffixes are stripped, not grandfathered (ADR 0008)
+
+ADR 0007 point 2 strips the suffix at creation time, but a group already
+registered as ``lfm-3-1.7b-openrouter`` kept that public name in every tier and
+deployment. That is drift, not a preference: `tiers.build()` never publishes a
+routing suffix, the planners strip a reused previous name instead of
+republishing it, `maintenance.routing_suffix_pass` renames the deployment's
+public `model_name` (never the upstream route, never silently merging two
+groups), and `apply.suffix_drift` forces `--watch` to re-plan a live registry
+that still names one. An empty tier seeded by `seed_missing_tiers` inherits the
+router's dominant effort rather than publishing `{}`.

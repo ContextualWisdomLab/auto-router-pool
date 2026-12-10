@@ -673,40 +673,32 @@ class ToolAttributionTest(unittest.TestCase):
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
 
 
-class FillAllTest(unittest.TestCase):
-    def test_the_default_pass_selects_every_unmeasured_chat_model(self):
-        rows = [
-            {"model_name": "m%02d" % index, "model_info": {"id": "id-%02d" % index, "mode": "chat"}}
-            for index in range(11)
+class ProbeWindowTest(unittest.TestCase):
+    def rows(self, count):
+        return [
+            {"model_name": "m%02d" % index,
+             "model_info": {"mode": "chat", "id": "id%02d" % index}}
+            for index in range(count)
         ]
-        rows.append({"model_name": "done", "model_info": {
-            "id": "id-done", "mode": "chat",
-            "reasoning_effort_levels": ["medium"],
-            "supported_endpoints": ["/v1/chat/completions"],
-            "tool_calling": {"status": "supported", "verified": True},
-        }})
-        rows.append({"model_name": "image", "model_info": {"id": "id-image", "mode": "image"}})
+
+    def asked(self, rotation):
         seen = []
-
-        def measure(client, name, identifier):
-            seen.append(name)
-            return {"levels": ["medium"], "endpoints": ["/v1/chat/completions"]}
-
-        def store(client, name, identifier, measured):
-            return {"model": name, "action": "capabilities"}
-
-        class Listing:
-            def get(self, path, timeout=None):
-                return {"data": rows}
-
-        original = (catalog._measure_capabilities, catalog._store_capabilities)
-        catalog._measure_capabilities = measure
-        catalog._store_capabilities = store
+        original = catalog.probe_new_deployments
+        catalog.probe_new_deployments = lambda client, names, limit=None: seen.extend(names) or []
         try:
-            catalog.probe_missing_capabilities(Listing(), rows)
+            catalog.probe_missing_capabilities(None, self.rows(25), limit=10, rotation=rotation)
         finally:
-            catalog._measure_capabilities, catalog._store_capabilities = original
-        self.assertEqual(seen, ["m%02d" % index for index in range(11)])
+            catalog.probe_new_deployments = original
+        return seen
+
+    def test_the_window_moves_so_unreachable_models_cannot_hold_it(self):
+        first = self.asked(0)
+        second = self.asked(1)
+        self.assertEqual(first, ["m%02d" % index for index in range(10)])
+        self.assertEqual(second, ["m%02d" % index for index in range(10, 20)])
+        # It wraps, so every pending model is reached within a full cycle.
+        wrapped = self.asked(2) + self.asked(3)
+        self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
 
 
 if __name__ == "__main__":

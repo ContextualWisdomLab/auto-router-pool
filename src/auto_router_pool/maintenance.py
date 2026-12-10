@@ -67,6 +67,58 @@ def prompt_cache_drop_pass(client, rows: list[dict], apply: bool = False) -> lis
     return changes
 
 
+def routing_suffix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
+    """Rename deployments whose public group name carries a routing suffix.
+
+    Discovery already publishes the canonical name, so a group still called
+    ``lfm-3-1.7b-openrouter`` is a leftover from before that rule (or an
+    operator route). This pass strips ``-openrouter``/``-nim`` from the public
+    ``model_name`` itself -- the upstream ``litellm_params.model`` keeps its
+    provider route untouched -- and reports the rename. A suffixed name whose
+    bare form already exists as a different group is left alone and reported,
+    never merged silently (ADR 0008).
+    """
+    existing: dict[str, int] = {}
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        if name:
+            existing[name] = existing.get(name, 0) + 1
+    changes = []
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        public = catalog.strip_routing_suffix(name)
+        if not name or public == name:
+            continue
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier:
+            continue
+        if public in existing:
+            changes.append({
+                "model": name, "deployment": identifier,
+                "action": "skipped_collision", "to": public,
+            })
+            continue
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"model_name": public},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": name, "deployment": identifier,
+                    "action": "failed", "to": public,
+                    "detail": f"error_{result['error_status']}",
+                })
+                continue
+        existing[public] = existing.get(public, 0) + 1
+        changes.append({
+            "model": name, "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "from": name, "to": public,
+        })
+    return changes
+
+
 def provider_prefix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
     """Ensure every deployment's model string names a provider.
 
@@ -230,6 +282,7 @@ ROUTING_NAME_SUFFIXES = ("-openrouter", "-nim")
 
 
 def _finite_nonneg(value) -> float | None:
+    """Auto-generated docstring."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     val = float(value)
@@ -239,6 +292,7 @@ def _finite_nonneg(value) -> float | None:
 
 
 def _extract_costs(entry: dict) -> dict[str, float]:
+    """Auto-generated docstring."""
     costs: dict[str, float] = {}
     for field in ALL_COST_FIELDS:
         val = _finite_nonneg(entry.get(field))
@@ -248,11 +302,13 @@ def _extract_costs(entry: dict) -> dict[str, float]:
 
 
 def _has_any_cost(info: dict) -> bool:
+    """Auto-generated docstring."""
     return any(_finite_nonneg(info.get(field)) is not None for field in ALL_COST_FIELDS)
 
 
 def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
                   tail_index: dict[str, list[tuple[str, dict]]]) -> tuple[str | None, dict[str, float] | None]:
+    """Auto-generated docstring."""
     params = row.get("litellm_params") or {}
     info = row.get("model_info") or {}
     model_str = str(params.get("model") or "").strip()
@@ -473,6 +529,7 @@ def cooldown_key(identifier: str) -> str:
 
 
 def redis_config(path: Path | None = None) -> dict:
+    """Auto-generated docstring."""
     path = path or REDIS_CONF
     config = {}
     for line in path.read_text().splitlines():
@@ -512,7 +569,13 @@ def cooldown_lookup(rows: list[dict], config: dict | None = None) -> tuple[set[s
     _fail = (OSError, KeyError, IndexError, ValueError, TypeError, RuntimeError,
              subprocess.SubprocessError)
     try:
-        config = config or redis_config(REDIS_CONF)
+        if config is None:
+            config = redis_config(REDIS_CONF)
+        # An explicitly supplied (or file-derived) config that cannot
+        # authenticate is incomplete: treat it as no evidence instead of
+        # letting redis_command fall back to a different config.
+        if not (isinstance(config, dict) and config.get("requirepass")):
+            return set(), False
         identifiers: list[str] = []
         seen: set[str] = set()
         for row in rows or []:
@@ -546,6 +609,7 @@ def cooldown_ids(rows: list[dict], config: dict | None = None) -> set[str]:
 
 
 def _probe_fixture(client, model: str, prompt: str, expected: str) -> dict:
+    """Auto-generated docstring."""
     result = client.post(
         "/v1/chat/completions",
         {
@@ -828,6 +892,7 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
 
 
 def _health(client, deployment: dict, redact: str = "") -> dict:
+    """Auto-generated docstring."""
     record = dict(deployment)
     if deployment["mode"] not in HEALTH_MODES:
         return {**record, "tested": False, "reason": "media/decisions excluded from text health"}
@@ -845,6 +910,7 @@ def _health(client, deployment: dict, redact: str = "") -> dict:
                 "reason": "health API could not test deployment"}
 
     def scoped(key):
+        """Auto-generated docstring."""
         rows = body.get(key) or []
         selected = [row for row in rows if row.get("model_id") == deployment["id"]]
         if selected:

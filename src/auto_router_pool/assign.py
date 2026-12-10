@@ -350,6 +350,7 @@ def reliability(entries) -> dict[str, dict]:
 
 
 def _rate(rates: dict | None, name: str) -> float | None:
+    """Auto-generated docstring."""
     fact = (rates or {}).get(name)
     return fact.get("rate") if isinstance(fact, dict) else None
 
@@ -813,6 +814,18 @@ def roles(ladders: dict, previous: dict | None = None,
         )
         goals[role] = (candidates, goal)
 
+    # A borrowed ladder is one measurement, so clones and their source cannot
+    # both hold a role: they share one family for distinctness even though the
+    # clone keeps its own name in the result.
+    families = {}
+    for name in rungs:
+        if name in (sources or {}):
+            base = _score_source(name, sources)
+            if base in rungs:
+                families[name] = base
+                continue
+        families[name] = name
+
     volumes = {}
     for role in goals:
         fact = (rates or {}).get(held.get(role) or "")
@@ -829,7 +842,8 @@ def roles(ladders: dict, previous: dict | None = None,
         if isinstance(held.get(role), str) and held.get(role) not in excluded
     }
     picked = optimize.choose_pool(
-        programs, volumes, reserve, detail=True, relaxed=relaxed, pins=pins
+        programs, volumes, reserve, detail=True, relaxed=relaxed, pins=pins,
+        families=families,
     )
     if picked is None and reserve:
         # The exploration slot is the least important constraint: a roster whose
@@ -840,7 +854,8 @@ def roles(ladders: dict, previous: dict | None = None,
         hold = (capacities or {}).get(held.get("budget") or "") or {}
         programs["budget"].need = _capacity_need(hold)
         picked = optimize.choose_pool(
-            programs, volumes, None, detail=True, relaxed=relaxed, pins=pins
+            programs, volumes, None, detail=True, relaxed=relaxed, pins=pins,
+            families=families
         )
         if picked is not None:
             relaxed.append("exploration")
@@ -868,9 +883,15 @@ def roles(ladders: dict, previous: dict | None = None,
         raise RoleAssignmentFailed(
             "role_assignment_no_solution:" + "+".join(sorted(goals))
         )
-    for role, (candidates, _) in goals.items():
-        found = candidates[picked[role]]
-        plans[role] = (found[0], None, found[1]["index"], found[1])
+    for role, (candidates, goal) in goals.items():
+        index = picked.get(role)
+        if not isinstance(index, int) or not 0 <= index < len(candidates):
+            raise RoleAssignmentFailed(f"role_assignment_invalid_solution:{role}")
+        name, rung = candidates[index]
+        if any(_scores(rung).get(dimension, float("-inf")) < floor
+               for dimension, floor in goal.floors.items()):
+            raise RoleAssignmentFailed(f"role_assignment_quality_floor:{role}")
+        plans[role] = (name, None, rung["index"], rung)
     return plans
 
 

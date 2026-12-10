@@ -63,6 +63,44 @@ class PromptCacheDropTest(unittest.TestCase):
         self.assertEqual(client.calls, [])
 
 
+class RoutingSuffixPassTest(unittest.TestCase):
+    def test_suffixed_group_is_renamed_to_canonical_name(self):
+        rows = [row("lfm-3-1.7b-openrouter", "a",
+                    model="openrouter/lfm-3-1.7b-openrouter")]
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "lfm-3-1.7b-openrouter", "deployment": "a",
+            "action": "updated", "from": "lfm-3-1.7b-openrouter",
+            "to": "lfm-3-1.7b",
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/a/update", {"model_name": "lfm-3-1.7b"}),
+        ])
+
+    def test_a_preview_writes_nothing(self):
+        rows = [row("lfm-3-1.7b-openrouter", "a",
+                    model="openrouter/lfm-3-1.7b-openrouter")]
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(client, rows)
+        self.assertEqual(changes[0]["action"], "would_update")
+        self.assertEqual(client.calls, [])
+
+    def test_collision_with_existing_bare_group_is_reported_not_merged(self):
+        rows = [
+            row("lfm-3-1.7b", "a", model="openai/lfm-3-1.7b"),
+            row("lfm-3-1.7b-openrouter", "b",
+                model="openrouter/lfm-3-1.7b-openrouter"),
+        ]
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "lfm-3-1.7b-openrouter", "deployment": "b",
+            "action": "skipped_collision", "to": "lfm-3-1.7b",
+        }])
+        self.assertEqual(client.calls, [])
+
+
 class PooledTest(unittest.TestCase):
     def test_only_the_shared_bridge_credentials_are_owned(self):
         self.assertTrue(maintenance.pooled({

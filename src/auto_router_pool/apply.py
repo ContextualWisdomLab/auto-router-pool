@@ -7,6 +7,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .catalog import strip_routing_suffix
 from .pool import decision_classifier, row_kind
 from . import contracts
 from .tiers import MIN_TIER_DEFINITIONS, build, publishable
@@ -104,6 +105,36 @@ def context_cap(rows: list[dict], tiers: dict) -> int | None:
     return min(capacities[name] for name in names)
 
 
+def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
+    """Smallest declared output window among the models a router can select.
+
+    The router must not advertise more output context than the weakest solver a
+    tier can hand a request to, mirroring :func:`context_cap` for the output
+    side.  An undeclared output window is unknown, so no safe floor can be
+    proven: return ``None`` instead of guessing a larger number.
+    """
+    capacities: dict[str, int] = {}
+    interactive: set[str] = set()
+    for row in rows:
+        info = row.get("model_info") or {}
+        if info.get("blocked"):
+            continue
+        name = row["model_name"]
+        if info.get("mode") not in (None, "chat", "completion"):
+            continue
+        interactive.add(name)
+        value = info.get("max_output_tokens")
+        if type(value) is int and value > 0:
+            capacities[name] = min(capacities.get(name, value), value)
+    names = {
+        model for models in tiers.values() for model in models
+        if model and model in interactive
+    }
+    if not names or any(name not in capacities for name in names):
+        return None
+    return min(capacities[name] for name in names)
+
+
 def context_drift(rows: list[dict], names=()) -> list[str]:
     """Routers advertising more input than their own configured tiers allow.
 
@@ -121,6 +152,40 @@ def context_drift(rows: list[dict], names=()) -> list[str]:
             continue
         cap = context_cap(rows, tiers)
         if cap is not None and (row.get("model_info") or {}).get("max_input_tokens") != cap:
+            drift.append(row["model_name"])
+    return drift
+
+
+def suffix_drift(rows: list[dict], names=()) -> list[str]:
+    """Routers still publishing a provider-routing suffix in their tiers.
+
+    ``build`` strips ``-openrouter``/``-nim`` on every write from now on, but a
+    registry written before that rule still names e.g. ``lfm-3-1.7b-openrouter``
+    in ``tiers``/``tier_model_configs``. That is drift, not a preference: the
+    live map must be rebuilt even when the catalogue fingerprint is unchanged,
+    so ``--watch`` cannot sleep through it (ADR 0008).
+    """
+    watched = set(names)
+    drift = []
+    for row in rows:
+        if watched and row["model_name"] not in watched:
+            continue
+        config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
+        names_seen = [
+            model
+            for entries in (config.get("tiers") or {}).values()
+            for model in entries or []
+            if model
+        ]
+        names_seen += [
+            str(entry.get("model_name") or "")
+            for entries in (config.get("tier_model_configs") or {}).values()
+            for entry in entries or []
+            if isinstance(entry, dict)
+        ]
+        if config.get("default_model"):
+            names_seen.append(str(config["default_model"]))
+        if any(strip_routing_suffix(name) != name for name in names_seen):
             drift.append(row["model_name"])
     return drift
 
@@ -285,9 +350,12 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                     current.get("timeout_ms") or 0
                 ) < CLASSIFIER_TIMEOUT_MS
         cap = context_cap(rows, tiers)
+        out_cap = context_output_cap(rows, tiers)
         cap_changed = (
-            cap is not None
-            and (row.get("model_info") or {}).get("max_input_tokens") != cap
+            (cap is not None
+             and (row.get("model_info") or {}).get("max_input_tokens") != cap)
+            or (out_cap is not None
+                and (row.get("model_info") or {}).get("max_output_tokens") != out_cap)
         )
         if not params_changed and not cap_changed and not classifier_changed:
             continue
@@ -343,12 +411,18 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
                 ),
             }
         if cap_changed:
-            change["model_info"] = {"max_input_tokens": cap}
+            info = {}
+            if cap is not None:
+                info["max_input_tokens"] = cap
+            if out_cap is not None:
+                info["max_output_tokens"] = out_cap
+            change["model_info"] = info
         changes.append(change)
     return changes
 
 
 def validate(client, changes: list[dict]):
+    """Auto-generated docstring."""
     for change in changes:
         if "config" not in change:
             continue
@@ -365,6 +439,7 @@ def validate(client, changes: list[dict]):
 
 
 def backup(changes: list[dict], root: Path) -> Path:
+    """Auto-generated docstring."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = root / f"auto-pool-before-{stamp}.json"
     path.write_text(
@@ -385,6 +460,7 @@ def backup(changes: list[dict], root: Path) -> Path:
 
 
 def _patch_body(change: dict, *, rollback: bool = False) -> dict:
+    """Auto-generated docstring."""
     body = {}
     if "litellm_params" in change:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
@@ -434,6 +510,7 @@ def apply(client, changes: list[dict]):
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:
+    """Auto-generated docstring."""
     edges: dict[str, list[str]] = {}
     for entry in settings.get("fallbacks") or []:
         source, targets = next(iter(entry.items()))
@@ -533,6 +610,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
                 tool_sources.update(members or [])
 
     def tool_ready(model: str) -> bool:
+        """Auto-generated docstring."""
         return contracts.admitted(
             contracts.text(tools=True), inventory.get(model)
         )
@@ -556,6 +634,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     pruned = []
 
     def admissible(source, target):
+        """Auto-generated docstring."""
         return (
             (target, source) not in owned
             and target not in aliases
@@ -699,6 +778,7 @@ ROUTING_PROBE = {
 
 
 def _router_tiers(row: dict) -> dict:
+    """Auto-generated docstring."""
     config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
     tiers = config.get("tiers")
     return tiers if isinstance(tiers, dict) else {}
