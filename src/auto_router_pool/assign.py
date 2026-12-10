@@ -578,6 +578,7 @@ def require_role_optimizer() -> None:
 
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
+          tools: dict | None = None, require_tools: dict | None = None,
           gaps: list | None = None,
           sources: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
@@ -677,6 +678,7 @@ def roles(ladders: dict, previous: dict | None = None,
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
+            if name not in (sources or {})
             for rung in _undominated(choices, _role_mix(capacities, role, held))
             if all(dimension in _scores(rung) for dimension in floors)
         ]
@@ -803,6 +805,12 @@ def roles(ladders: dict, previous: dict | None = None,
                 float(figures[name].get("out_tokens") or 0)
                 for name, _ in candidates
             ],
+            tools=[
+                None if (tools or {}).get(name) is None
+                else float((tools or {})[name])
+                for name, _ in candidates
+            ],
+            require_tools=bool((require_tools or {}).get(role)),
         )
         goals[role] = (candidates, goal)
 

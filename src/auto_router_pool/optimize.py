@@ -86,6 +86,11 @@ class Goal:
     # ``need``. Used only to decide which floor is given up first when the pool
     # is infeasible: the floor with the least evidence is the least certain.
     evidence: dict = field(default_factory=dict)
+    # 1 when a verified round-trip succeeded, 0 when it failed. ``None`` is
+    # unmeasured and is ineligible for a tool role: a missing probe is not a
+    # zero that a floor of zero would admit.
+    tools: list = field(default_factory=list)
+    require_tools: bool = False
 
     def __post_init__(self) -> None:
         """Pad every column to the candidate count.
@@ -122,6 +127,15 @@ class Goal:
             # measurement the roster does not have must not become one, and a
             # floor of zero would otherwise admit the unmeasured candidate.
             self.banned = [was or missed for was, missed in zip(self.banned, missing)]
+        tools, tool_missing = self._optional(self.tools)
+        self.tools = tools
+        if self.require_tools:
+            # An unmeasured tool column cannot satisfy the tool row. Ban it
+            # here so a padded 0 is not read as a verified negative that a
+            # later relaxation could treat as measured.
+            self.banned = [
+                was or missed for was, missed in zip(self.banned, tool_missing)
+            ]
 
     def _column(self, values):
         """Auto-generated docstring."""
@@ -132,6 +146,24 @@ class Goal:
             missing.extend([True] * (size - len(column)))
             column.extend([0.0] * (size - len(column)))
         return column[:size], (missing + [False] * size)[:size]
+
+    def _optional(self, values):
+        """``(column, missing)`` where ``None`` stays missing, unlike ``_column``.
+
+        A tool probe that never ran is not a measured 0. Padding with 0 would
+        let a tool floor of 0 admit the unmeasured candidate.
+        """
+        size = len(self.names)
+        column = []
+        missing = []
+        for index in range(size):
+            if index >= len(values) or values[index] is None:
+                column.append(0.0)
+                missing.append(True)
+            else:
+                column.append(float(values[index]))
+                missing.append(False)
+        return column, missing
 
     def column(self, name: str) -> list[float]:
         """Auto-generated docstring."""
@@ -203,6 +235,11 @@ def _constraints(goal: Goal, floors=None, capacity=True):
             if not any(column):
                 continue
             constrain(column, low=float(need))
+    if goal.require_tools:
+        # Verified tool support is a 0/1 row of this program. The objective
+        # stays money; a cheap candidate that failed the round-trip is
+        # infeasible rather than filtered off the list before the solve.
+        constrain(goal.tools, low=1.0)
     upper = [0.0 if banned else 1.0 for banned in goal.banned]
     return rows, lows, highs, upper
 
@@ -347,6 +384,17 @@ def choose_pool(goals: dict, volumes: dict | None = None,
                 float((goal.evidence or {}).get(name) or 0.0),
             ))
             constrain(row, low=float(need))
+
+    # One row per tool-required role: the selected rung's verified tool bit
+    # must be 1. Money stays the objective.
+    for role, goal in goals.items():
+        if not goal.require_tools:
+            continue
+        row = [0.0] * len(pairs)
+        for position, (owner, index) in enumerate(pairs):
+            if owner == role:
+                row[position] = goal.tools[index]
+        constrain(row, low=1.0)
 
     # A model holds one role. The rows are written per *pair* of roles and
     # grouped by how important that separation is, so an infeasible roster can
