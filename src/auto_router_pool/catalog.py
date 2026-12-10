@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -958,9 +957,9 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int | None = Non
             pending.append(name)
     if not pending:
         return []
-    if rotation is None:
-        rotation = int(time.time() // PROBE_ROTATION_SECONDS)
-    start = (rotation * limit) % len(pending)
+    if limit is None:
+        return probe_new_deployments(client, pending)
+    start = 0
     window = (pending[start:] + pending[:start])[:limit]
     return probe_new_deployments(client, window, limit=limit)
 

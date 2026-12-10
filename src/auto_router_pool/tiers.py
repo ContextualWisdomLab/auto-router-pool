@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import math
 
-from . import contracts
+from . import contracts, assign
 from .capabilities import EFFORT_ORDER
 from .assign import (
     _rungs,
@@ -263,7 +263,7 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
         for rung in _rungs(variants or {}):
             if caps is not None:
                 try:
-                    if not _within_caps(rung, caps):
+                    if not assign._within_caps(rung, caps):
                         continue
                 except (TypeError, IndexError, KeyError):
                     pass
@@ -1523,6 +1523,7 @@ def routers(
     anchors=None,
     constraints=None,
     merged=None,
+    exploration=(),
     unavailable=(),
 ):
     """Map router name -> tier spec.
