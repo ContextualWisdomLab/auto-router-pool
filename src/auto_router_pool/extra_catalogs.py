@@ -94,7 +94,7 @@ def atomic(path: Path, value) -> None:
 
 
 def sync_cursor_cloud(client, home: Path) -> dict:
-    """Auto-generated docstring."""
+    """sync cursor cloud."""
     payload = client.get(CURSOR_CLOUD_PATH)
     if payload.get("error_status") is not None:
         return {"error": f"http_{payload['error_status']}"}
@@ -126,12 +126,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     """Auto-generated docstring."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Never forward a loopback bearer to a redirected host.
-        """Auto-generated docstring."""
+        """redirect request."""
         raise RuntimeError("unexpected HTTP redirect")
 
 
 def request(url: str, token: str | None = None, body=None, method=None, timeout=60):
-    """Auto-generated docstring."""
+    """request."""
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -156,7 +156,7 @@ def request(url: str, token: str | None = None, body=None, method=None, timeout=
 
 
 def rows_from(catalog_payload) -> list[dict]:
-    """Auto-generated docstring."""
+    """rows from."""
     if not isinstance(catalog_payload, dict) or not isinstance(catalog_payload.get("data"), list):
         raise ValueError("expected an OpenAI model list with a data array")
     rows = catalog_payload["data"]
@@ -258,12 +258,12 @@ def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = Non
 
 
 def cursor_identity(match: dict) -> str:
-    """Auto-generated docstring."""
+    """cursor identity."""
     return match["upstream"] + "|" + match["public"]
 
 
 def cursor_payload(match: dict, prices: dict) -> dict:
-    """Auto-generated docstring."""
+    """cursor payload."""
     provider = match["publisher"]
     endpoint = {"anthropic": CURSOR_BRIDGE, "gemini": CURSOR_BRIDGE + "/v1beta"}.get(
         provider, CURSOR_BRIDGE + "/v1"
@@ -389,7 +389,7 @@ def cursor_family(identifier: str):
 
 
 def authoritative_observation(evidence, now=None):
-    """Auto-generated docstring."""
+    """authoritative observation."""
     now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now is None else now
     if not isinstance(evidence, dict) or evidence.get("authoritative") is not True:
         return None
@@ -474,7 +474,7 @@ def cursor_retirement(catalog_payload, existing, state, api, save, evidence=None
 
 def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
                      evidence=None) -> dict:
-    """Auto-generated docstring."""
+    """sync cursor chat."""
     key_path = Path(os.environ.get(
         "CURSOR_BRIDGE_KEY", home.parent / "cursor-chat-bridge" / "downstream.key"
     ))
@@ -505,11 +505,11 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
             raise ValueError("invalid ownership state")
 
         def save(value):
-            """Auto-generated docstring."""
+            """save."""
             atomic(state_path, value)
 
         def api(path, body=None, method=None):
-            """Auto-generated docstring."""
+            """api."""
             if method == "POST":
                 return client.post(path, body)
             if method == "PATCH":
@@ -528,7 +528,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
 
 
 def litellm_container() -> str:
-    """Auto-generated docstring."""
+    """litellm container."""
     configured = os.environ.get("LITELLM_CONTAINER")
     if configured:
         return configured
@@ -584,7 +584,7 @@ print(json.dumps(pages))
 
 
 def anthropic_catalog() -> list[dict]:
-    """Auto-generated docstring."""
+    """anthropic catalog."""
     completed = subprocess.run(
         ["docker", "exec", "-i", litellm_container(), "python", "-"],
         input=ANTHROPIC_DISCOVERY, text=True, capture_output=True, timeout=60,
@@ -598,7 +598,7 @@ def anthropic_catalog() -> list[dict]:
 
 
 def plan_anthropic(models, existing, prices, retired):
-    """Auto-generated docstring."""
+    """plan anthropic."""
     if not isinstance(existing, list) or len(existing) > ANTHROPIC_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     seen, planned, creates = set(), [], 0
@@ -676,7 +676,7 @@ def plan_anthropic(models, existing, prices, retired):
 
 
 def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False) -> dict:
-    """Auto-generated docstring."""
+    """sync anthropic."""
     models = anthropic_catalog()
     # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
     # is recorded here even though a non-active model is never registered.
@@ -734,7 +734,7 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
 
 
 def proxy_models(base: str) -> list[str]:
-    """Auto-generated docstring."""
+    """proxy models."""
     config_path = Path(os.environ.get("CLIPROXY_CONFIG", Path.home() / ".config/agent-gateway" / "core-config.yaml"))
     keys = config_api_keys(config_path.read_text())
     if not keys:
@@ -795,7 +795,7 @@ def _yaml_api_keys(text: str) -> list[str]:
 
 
 def choose_argon(found) -> str | None:
-    """Auto-generated docstring."""
+    """choose argon."""
     present = set(found)
     for identifier in ARGON_UPSTREAMS:
         if identifier in present:
@@ -804,7 +804,7 @@ def choose_argon(found) -> str | None:
 
 
 def argon_sibling_info(existing):
-    """Auto-generated docstring."""
+    """argon sibling info."""
     rows = [
         row for row in existing
         if row.get("model_name") == ARGON_PUBLIC
@@ -820,7 +820,7 @@ def argon_sibling_info(existing):
 
 
 def plan_argon(existing, upstream):
-    """Auto-generated docstring."""
+    """plan argon."""
     if not isinstance(existing, list) or len(existing) > ARGON_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     same = [row for row in existing if row.get("model_name") == ARGON_PUBLIC]
@@ -890,7 +890,7 @@ def plan_argon(existing, upstream):
 
 
 def sync_argon(client, home: Path, rows: list[dict], apply: bool = False) -> dict:
-    """Auto-generated docstring."""
+    """sync argon."""
     if not ARGON_PUBLIC:
         # No published name configured: this route is the operator's to declare,
         # and guessing one would register a model nobody asked for.
@@ -2060,7 +2060,7 @@ def credential_model_eligible(
 
 
 def _finite_cost(value) -> float | None:
-    """Auto-generated docstring."""
+    """ finite cost."""
     if isinstance(value, bool) or value is None:
         return None
     try:
@@ -2424,7 +2424,7 @@ def sync_unused_credentials(
     pending_cleanup: dict[str, dict] = dict(state.get("pending_cleanup") or {})
 
     def save_sync_state():
-        """Auto-generated docstring."""
+        """save sync state."""
         atomic(state_path, {
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "failed_models": failed_models,
@@ -2445,7 +2445,7 @@ def sync_unused_credentials(
     working_rows = list(rows)
 
     def finish_cleanup(deployment):
-        """Auto-generated docstring."""
+        """finish cleanup."""
         result = client.post("/model/delete", {"id": deployment})
         status = result.get("error_status")
         if status is not None:
@@ -2623,7 +2623,7 @@ SCALEDOWN_TOOLCALL = "scaledown/toolcall"
 
 
 def _is_stealth_model(model: dict) -> bool:
-    """Auto-generated docstring."""
+    """ is stealth model."""
     mid = str(model.get("id") or "")
     name = str(model.get("name") or "").lower()
     low = mid.lower()
@@ -2739,7 +2739,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
                 params[key] = value
                 changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
+                        {"model_name": previous.get("model_name"),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):
@@ -2861,7 +2861,6 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
     atomic(home / "openrouter-stealth-report.json", report)
     return report
 
-
 def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
              apply: bool = False) -> dict:
     """Run every provider catalogue, keeping one failure from hiding the rest."""
@@ -2880,7 +2879,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
         return sync_openrouter_stealth(client, home, current, apply)
 
     def sync_general():
-        """Auto-generated docstring."""
+        """sync general."""
         current_rows = rows
         if apply:
             # Earlier syncs can register deployments even if they then fail.
@@ -2889,6 +2888,16 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
             if response.get("error_status") is not None or not isinstance(current_rows, list):
                 raise RuntimeError("could not refresh registry before credential sync")
         return sync_unused_credentials(client, home, current_rows, prices, apply)
+
+    def stealth_sync():
+        """stealth sync."""
+        current = rows
+        if apply:
+            response = client.get("/model/info")
+            current = response.get("data")
+            if response.get("error_status") is not None or not isinstance(current, list):
+                raise RuntimeError("could not refresh registry before stealth sync")
+        return sync_openrouter_stealth(client, home, current, apply)
 
     output = {}
     for name, call in (

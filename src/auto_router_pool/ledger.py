@@ -111,7 +111,7 @@ PUBLIC_FIELDS = (
 
 
 def utc_now() -> str:
-    """Auto-generated docstring."""
+    """utc now."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
@@ -145,19 +145,19 @@ def _moment(value) -> datetime | None:
 
 
 def _epoch(value) -> float | None:
-    """Auto-generated docstring."""
+    """ epoch."""
     moment = _moment(value)
     return moment.timestamp() if moment else None
 
 
 def _stamp(value) -> str | None:
-    """Auto-generated docstring."""
+    """ stamp."""
     moment = _moment(value)
     return moment.isoformat(timespec="milliseconds") if moment else None
 
 
 def _int(value) -> int:
-    """Auto-generated docstring."""
+    """ int."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
     if not math.isfinite(value) or value <= 0:
@@ -166,7 +166,7 @@ def _int(value) -> int:
 
 
 def _number(value) -> float | None:
-    """Auto-generated docstring."""
+    """ number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if not math.isfinite(value) or value < 0:
@@ -200,7 +200,7 @@ def _slug(value, allowed: tuple[str, ...] | None = None, limit: int = 32) -> str
 
 
 def _first(mapping: dict, keys: tuple[str, ...]):
-    """Auto-generated docstring."""
+    """ first."""
     for key in keys:
         if key in mapping and mapping[key] is not None:
             return mapping[key]
@@ -208,7 +208,7 @@ def _first(mapping: dict, keys: tuple[str, ...]):
 
 
 def _details(usage: dict, *names: str) -> dict:
-    """Auto-generated docstring."""
+    """ details."""
     for name in names:
         value = usage.get(name)
         if isinstance(value, dict):
@@ -274,7 +274,7 @@ def normalize_usage(entry: dict) -> dict:
 
 
 def _status(entry: dict) -> str:
-    """Auto-generated docstring."""
+    """ status."""
     raw = str(entry.get("status") or "").strip().lower()
     if raw in ("success", "succeeded", "ok", "complete"):
         return SUCCESS
@@ -307,7 +307,7 @@ def _cost(entry: dict) -> tuple[float | None, str | None]:
 
 
 def _duration(entry: dict) -> int | None:
-    """Auto-generated docstring."""
+    """ duration."""
     value = entry.get("request_duration_ms")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
         return int(value)
@@ -380,7 +380,7 @@ def record(entry: dict, *, task=None, stage=None, ordinal=None, parent=None,
 
 
 def _currency(entry: dict) -> str:
-    """Auto-generated docstring."""
+    """ currency."""
     text = str(entry.get("currency") or CURRENCY).strip().upper()
     return text if len(text) == 3 and text.isalpha() else CURRENCY
 
@@ -418,7 +418,7 @@ def dedupe(records) -> tuple[list[dict], int, int]:
 
 
 def _overlap(left: dict, right: dict) -> bool:
-    """Auto-generated docstring."""
+    """ overlap."""
     start = _moment(left.get("started"))
     other = _moment(right.get("started"))
     if start is None or other is None:
@@ -486,7 +486,7 @@ def join(records) -> dict:
 
 
 def _task_report(chain: dict) -> dict:
-    """Auto-generated docstring."""
+    """ task report."""
     attempts = chain["chain"]
     cost = {INVOICE: 0.0, PRICE_ESTIMATE: 0.0}
     priced = unpriced = 0
@@ -633,7 +633,7 @@ def write(records, path) -> Path:
 
 
 def _rows(payload) -> tuple[list[dict], int | None, str | None]:
-    """Auto-generated docstring."""
+    """ rows."""
     if isinstance(payload, list):
         return payload, None, None
     if not isinstance(payload, dict):
@@ -649,13 +649,13 @@ def _rows(payload) -> tuple[list[dict], int | None, str | None]:
 
 
 def _truncated(headers: dict) -> bool:
-    """Auto-generated docstring."""
+    """ truncated."""
     value = str((headers or {}).get("x-litellm-spend-logs-truncated") or "").lower()
     return value in ("1", "true", "yes")
 
 
 def _window(days: int, now: datetime | None) -> tuple[str, str]:
-    """Auto-generated docstring."""
+    """ window."""
     today = (now or datetime.now(timezone.utc)).date()
     start = today - timedelta(days=max(0, days))
     # ``end_date`` is exclusive, and today's traffic must be included.
@@ -760,7 +760,7 @@ def export(client, path, *, days: int = 1, page_size: int = 1000,
 
 
 def main(argv=None) -> int:
-    """Auto-generated docstring."""
+    """main."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", type=Path, required=True,
                         help="redacted JSONL trace ledger (read, or written by --export)")

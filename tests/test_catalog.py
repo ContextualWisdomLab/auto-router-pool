@@ -449,7 +449,32 @@ class FakeClient:
         return {"data": []}
 
 
-class ApplyTest(unittest.TestCase):
+class BlockedModelProbeTest(unittest.TestCase):
+    def _probe(self, message):
+        class C(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 400, "error_body": {"error": {"message": message}}}
+                return {"model_id": "new-id"}
+        return C()
+
+    def test_blocked_message_is_not_removed(self):
+        from auto_router_pool import catalog
+        client = self._probe("Model is blocked")
+        result = catalog._measure_capabilities(client, "m", "id-m")
+        self.assertFalse(result.get("remove"))
+        self.assertEqual(result.get("reason"), "unavailable_400_blocked")
+
+    def test_plain_bad_request_is_removed(self):
+        from auto_router_pool import catalog
+        client = self._probe("bad request")
+        result = catalog._measure_capabilities(client, "m", "id-m")
+        self.assertTrue(result.get("remove"))
+        self.assertEqual(result.get("reason"), "unavailable_400")
+
+
+
     def test_create_and_update_hit_the_right_routes(self):
         client = FakeClient()
         planned = [
@@ -538,7 +563,7 @@ class RemovalTest(unittest.TestCase):
         client = Gone()
         self.assertEqual(
             catalog.probe_new_deployments(client, ["gone"]),
-            [{"model": "gone", "action": "removed", "reason": "discovery_404"}],
+            [{"model": "gone", "action": "removed", "reason": "unavailable_404"}],
         )
         self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
 
@@ -681,24 +706,46 @@ class ProbeWindowTest(unittest.TestCase):
             for index in range(count)
         ]
 
-    def asked(self, rotation):
+    def asked(self, limit=None):
         seen = []
         original = catalog.probe_new_deployments
-        catalog.probe_new_deployments = lambda client, names, limit=None: seen.extend(names) or []
+        catalog.probe_new_deployments = (
+            lambda client, names, limit=None: seen.extend(
+                names if limit is None else names[:limit]
+            ) or []
+        )
         try:
-            catalog.probe_missing_capabilities(None, self.rows(25), limit=10, rotation=rotation)
+            catalog.probe_missing_capabilities(None, self.rows(25), limit=limit)
         finally:
             catalog.probe_new_deployments = original
         return seen
 
-    def test_the_window_moves_so_unreachable_models_cannot_hold_it(self):
-        first = self.asked(0)
-        second = self.asked(1)
-        self.assertEqual(first, ["m%02d" % index for index in range(10)])
-        self.assertEqual(second, ["m%02d" % index for index in range(10, 20)])
-        # It wraps, so every pending model is reached within a full cycle.
-        wrapped = self.asked(2) + self.asked(3)
-        self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
+    def test_every_pending_model_is_probed_by_default(self):
+        seen = self.asked()
+        self.assertEqual(
+            seen, ["m%02d" % index for index in range(25)]
+        )
+
+    def test_an_explicit_limit_still_caps_the_pass(self):
+        seen = self.asked(limit=10)
+        self.assertEqual(seen, ["m%02d" % index for index in range(10)])
+
+
+
+
+class StripSuffixPropertyTest(unittest.TestCase):
+    def test_strip_is_idempotent(self):
+        from auto_router_pool import catalog
+        for name in ("gpt-4o-openrouter", "llama-nim", "gpt-4o", "foo-openrouter-nim", ""):
+            once = catalog.strip_routing_suffix(name)
+            twice = catalog.strip_routing_suffix(once)
+            self.assertEqual(once, twice)
+
+    def test_strip_never_grows(self):
+        from auto_router_pool import catalog
+        for name in ("gpt-4o-openrouter", "llama-nim", "gpt-4o"):
+            self.assertLessEqual(len(catalog.strip_routing_suffix(name)), len(name))
+
 
 
 if __name__ == "__main__":

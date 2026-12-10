@@ -140,7 +140,7 @@ def _endpoints(info: dict) -> list[str]:
 
 
 def _modalities(info: dict) -> set[str]:
-    """Auto-generated docstring."""
+    """ modalities."""
     values = []
     for key in ("output_modalities", "supported_output_modalities"):
         stated = info.get(key)

@@ -119,11 +119,11 @@ class Ledger:
     )
 
     def __init__(self):
-        """Auto-generated docstring."""
+        """  init  ."""
         self.records: list[dict] = []
 
     def add(self, **record) -> dict:
-        """Auto-generated docstring."""
+        """add."""
         missing = [name for name in self.FIELDS if name not in record]
         if missing:
             raise ValueError("record_missing:" + ",".join(missing))
@@ -142,7 +142,7 @@ class Ledger:
 
 
 def _percentile(values, fraction):
-    """Auto-generated docstring."""
+    """ percentile."""
     if not values:
         return None
     ordered = sorted(values)
@@ -168,7 +168,7 @@ def _bootstrap_mean(values, resamples, seed):
 
 
 def _arm_summary(records: list[dict], tasks: int) -> dict:
-    """Auto-generated docstring."""
+    """ arm summary."""
     final = {}
     for record in records:
         current = final.get(record["task"])

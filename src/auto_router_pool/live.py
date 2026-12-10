@@ -22,7 +22,7 @@ FAMILIES = (("gpt-", "openai"), ("claude-", "anthropic"),
 
 
 def family(name: str) -> str | None:
-    """Auto-generated docstring."""
+    """family."""
     for prefix, label in FAMILIES:
         if name.startswith(prefix):
             return label
@@ -30,7 +30,7 @@ def family(name: str) -> str | None:
 
 
 def edges_from(entries) -> dict[str, list[str]]:
-    """Auto-generated docstring."""
+    """edges from."""
     out = {}
     for entry in entries or []:
         source, targets = next(iter(entry.items()))
@@ -151,7 +151,7 @@ def _handoff_reaches(edges: dict[str, list[str]], start: str, goal: str) -> bool
 
 
 def blended_price(prices: dict, name: str) -> float | None:
-    """Auto-generated docstring."""
+    """blended price."""
     entry = prices.get(name) or {}
     pin, pout = entry.get("input_cost_per_token"), entry.get("output_cost_per_token")
     if type(pin) not in (int, float) or type(pout) not in (int, float):
@@ -173,7 +173,7 @@ def choose_terminal(
     used = {family(name) for name in solvers}
 
     def qualifies(name: str) -> bool:
-        """Auto-generated docstring."""
+        """qualifies."""
         return (
             kinds.get(name, "chat") == kind
             and usable(name, facts, kind)
@@ -186,7 +186,7 @@ def choose_terminal(
         return None, {}
 
     def rank(name: str):
-        """Auto-generated docstring."""
+        """rank."""
         price = blended_price(prices, name)
         return (
             family(name) is None or family(name) in used,
@@ -241,7 +241,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
         used = {family(terminal)}
 
         def rank(name: str, used=used):
-            """Auto-generated docstring."""
+            """rank."""
             price = blended_price(prices, name)
             return (
                 family(name) in used,
@@ -427,7 +427,7 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
 
 
 def verify(fallbacks: list[dict], alive: dict, terminals: dict[str, str]) -> None:
-    """Auto-generated docstring."""
+    """verify."""
     graph = edges_from(fallbacks)
     for source in graph:
         if not any(alive.get(target) for target in graph.get(source, [])):
@@ -458,7 +458,7 @@ def seed_unblock(client, rows: list[dict], seeds: dict) -> list[str]:
 
 
 def main(argv=None) -> int:
-    """Auto-generated docstring."""
+    """main."""
     parser = argparse.ArgumentParser(description="Keep every fallback chain live.")
     parser.add_argument("--apply", action="store_true", help="write (default: preview)")
     parser.add_argument("--base-url", default="http://127.0.0.1:4000")

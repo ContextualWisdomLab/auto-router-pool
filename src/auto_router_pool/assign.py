@@ -350,7 +350,7 @@ def reliability(entries) -> dict[str, dict]:
 
 
 def _rate(rates: dict | None, name: str) -> float | None:
-    """Auto-generated docstring."""
+    """ rate."""
     fact = (rates or {}).get(name)
     return fact.get("rate") if isinstance(fact, dict) else None
 
@@ -678,6 +678,7 @@ def roles(ladders: dict, previous: dict | None = None,
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
+            if name not in (sources or {})
             for rung in _undominated(choices, _role_mix(capacities, role, held))
             if all(dimension in _scores(rung) for dimension in floors)
         ]

@@ -144,7 +144,7 @@ def decision_slug(name: str, aliases: dict | None = None) -> str:
 
 
 def _number(pattern, text: str) -> float | None:
-    """Auto-generated docstring."""
+    """ number."""
     match = pattern.search(text)
     if not match:
         return None
@@ -227,7 +227,7 @@ def get_decision_scores(
 
 
 def fetch_page(url: str, timeout: float = 20) -> str:
-    """Auto-generated docstring."""
+    """fetch page."""
     req = urllib.request.Request(url, headers={"User-Agent": "auto-router-pool/1"})
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.read().decode("utf-8", "replace")

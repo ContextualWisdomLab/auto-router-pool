@@ -68,7 +68,7 @@ def validate_plan(plan: dict) -> dict:
 
 
 def _git(repo, *args) -> subprocess.CompletedProcess:
-    """Auto-generated docstring."""
+    """ git."""
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True, text=True, check=False,
@@ -146,7 +146,7 @@ def promote(client, plan: dict, read, write, restore) -> dict:
 
 
 def _utc(value: str) -> datetime:
-    """Auto-generated docstring."""
+    """ utc."""
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
