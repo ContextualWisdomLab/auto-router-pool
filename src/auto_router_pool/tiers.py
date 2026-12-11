@@ -1222,7 +1222,12 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             if len(merged) > len(picked):
                 picked = merged
                 relaxed = True
-                relaxed_floor = floor
+                # The widened retry has a lower effective floor; report the
+                # actual measured coordinates rather than the stale anchor.
+                relaxed_floor = _best_live_floor(
+                    ladders, floor, skip, allow=allow_model, admit=avail_admit,
+                    caps=(caps or {}).get(role),
+                ) or floor
         if constraints is not None:
             evidence_receipt = {
                 "router": name,
