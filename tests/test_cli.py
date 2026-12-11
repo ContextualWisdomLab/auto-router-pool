@@ -134,6 +134,19 @@ class ExplorationTest(unittest.TestCase):
         self.assertEqual(found, [])
 
 
+class PreviewEvidenceTest(unittest.TestCase):
+    def test_preview_tool_patch_updates_every_row_sharing_deployment_id(self):
+        rows = [
+            {"model_name": "alias-a", "model_info": {"id": "dep-1"}},
+            {"model_name": "alias-b", "model_info": {"id": "dep-1"}},
+        ]
+        cli.apply_preview_tool_evidence(rows, {"patches": [{
+            "deployment": "dep-1", "status": "supported",
+            "model_info": {"tool_calling": {"status": "supported", "verified": True}},
+        }]})
+        self.assertTrue(all(row["model_info"]["tool_calling"]["verified"] for row in rows))
+
+
 class SettingsTest(unittest.TestCase):
     def test_home_honours_environment(self):
         with mock.patch.dict(os.environ, {"AUTO_POOL_HOME": "/tmp/arp"}):
