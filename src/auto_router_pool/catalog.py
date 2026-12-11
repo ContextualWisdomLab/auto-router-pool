@@ -498,7 +498,7 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=(), removed=()) -> list[tuple[str, dict]]:
+         retired=(), removed=(), banned=()) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones
@@ -508,6 +508,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     tick is what turned one dead provider into an add/remove loop.
     """
     retired = set(retired) | set(removed)
+    banned = set(banned)
     planned: list[tuple[str, dict]] = []
     planned_names: set[str] = set()
     creates = 0
@@ -515,6 +516,8 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if slug in retired:
             continue
         public_slug = strip_routing_suffix(slug)
+        if public_slug in banned or slug in banned:
+            continue
         entry = public.get(slug)
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
@@ -1017,7 +1020,8 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
 
 
 def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-         key: str | None = None, api: str = API, apply: bool = False) -> dict:
+         key: str | None = None, api: str = API, apply: bool = False,
+         banned=()) -> dict:
     """Fetch, plan and (when asked) register missing catalogue models.
 
     A missing key or an unreachable catalogue is reported, not raised: the
@@ -1033,7 +1037,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed)
+        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
     except (OSError, ValueError, urllib.error.URLError) as error:
         return {"source": "experientiallabs", "error": str(error)[:200]}
 

@@ -26,6 +26,7 @@ from . import jsonstore
 from . import retirements
 from . import tool_sources
 from . import tool_verify
+from . import operator_bans
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -943,6 +944,21 @@ def run(args) -> int:
         return 0
 
     rows = models(litellm)
+    try:
+        banned_models = operator_bans.load(settings.home / operator_bans.DEFAULT_FILENAME)
+    except (OSError, ValueError) as error:
+        print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
+        return 1
+    # Enforce before discovery or any registration write; preview only reports.
+    try:
+        if banned_models:
+            enforced_rows = operator_bans.enforce(litellm, rows, banned_models, apply=args.apply)
+            if args.apply:
+                rows = enforced_rows
+            clock.mark("operator_bans")
+    except ValueError as error:
+        print(json.dumps({"error": "operator_bans_failed", "detail": str(error)[:200]}))
+        return 1
     clock.mark("models")
 
     # An alias is a redirect that LiteLLM serves from its target, so it is not a
@@ -1026,7 +1042,8 @@ def run(args) -> int:
     catalog_sync = None
     if args.sync_catalog or args.apply:
         catalog_sync = sync_catalog(
-            litellm, rows, settings.home, prices=catalog, apply=args.apply
+            litellm, rows, settings.home, prices=catalog, apply=args.apply,
+            banned=banned_models
         )
         if args.apply and catalog_sync.get("actions"):
             rows = models(litellm)  # the new groups are routable from here on
@@ -1039,6 +1056,7 @@ def run(args) -> int:
     guests = load_guests(args.guests or (settings.home / "auto-pool-guests.json"))
     guest_results: list[dict] = []
     if guests and args.register:
+        guests = [guest for guest in guests if guest.get("model_name") not in banned_models]
         if args.apply:
             guest_results = ensure_guests(litellm, guests, rows)
             rows = models(litellm)  # the new groups are routable from here on

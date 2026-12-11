@@ -437,12 +437,13 @@ def verify(fallbacks: list[dict], alive: dict, terminals: dict[str, str]) -> Non
             raise ValueError("terminal resort kept its own chain")
 
 
-def seed_unblock(client, rows: list[dict], seeds: dict) -> list[str]:
+def seed_unblock(client, rows: list[dict], seeds: dict, banned=frozenset()) -> list[str]:
     """Unblock the seeded deployment of a group that is otherwise fully blocked."""
     id_to_row = {row["model_info"]["id"]: row for row in rows}
     unblocked = []
+    banned = set(banned)
     for model_name, deployment_id in seeds.items():
-        if model_name == "reason":
+        if model_name == "reason" or model_name in banned:
             continue
         row = id_to_row.get(deployment_id)
         if not row or row["model_name"] != model_name:
@@ -469,6 +470,12 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     settings = Settings.from_env(args.env_file)
+    try:
+        from .operator_bans import load as load_bans, DEFAULT_FILENAME
+        banned = load_bans(settings.home / DEFAULT_FILENAME)
+    except (OSError, ValueError) as error:
+        print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
+        return 1
     settings.litellm_base = args.base_url
     if not settings.key:
         print(json.dumps({"error": "missing environment", "names": ["LITELLM_MASTER_KEY"]}))
@@ -477,7 +484,7 @@ def main(argv=None) -> int:
     rows = models(client)
     seeded: list[str] = []
     if args.seed_file and args.seed_file.exists():
-        seeded = seed_unblock(client, rows, json.loads(args.seed_file.read_text()))
+        seeded = seed_unblock(client, rows, json.loads(args.seed_file.read_text()), banned)
         if seeded:
             # Re-read so a seeded deployment counts towards the terminal proof.
             rows = models(client)
