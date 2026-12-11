@@ -309,6 +309,39 @@ class SlugResolutionTest(unittest.TestCase):
             "nemotron-3-5-super-vl",
         )
 
+    def test_resolved_provider_slug_is_cached_under_registered_name(self):
+        resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/nemotron-3-5-super-vl-120b-a12b"):
+                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
+            return resolved
+
+        original = aa.model_index
+        aa.model_index = lambda *args, **kwargs: self.INDEX
+        try:
+            cache = {}
+            first, error = aa.get_variants(
+                "nemotron-3-5-super-vl-120b-a12b", cache, fetch=fetch
+            )
+            second, second_error = aa.get_variants(
+                "nemotron-3-5-super-vl-120b-a12b", cache, fetch=fetch
+            )
+        finally:
+            aa.model_index = original
+        self.assertIsNone(error)
+        self.assertIsNone(second_error)
+        self.assertEqual(first, second)
+        self.assertEqual(calls.count(
+            "https://artificialanalysis.ai/models/nemotron-3-5-super-vl"), 1)
+        self.assertEqual(
+            cache["nemotron-3-5-super-vl-120b-a12b"]["resolved_slug"],
+            "nemotron-3-5-super-vl",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

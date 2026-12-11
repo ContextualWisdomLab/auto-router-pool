@@ -297,9 +297,18 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                return get_variants(
+                variants, resolved_error = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
+                # Keep the registered gateway slug keyed to the same measured
+                # page. Active assignments otherwise refetch the canonical page
+                # on every tick because only the resolved key is cached.
+                if not resolved_error and variants:
+                    cache[slug] = {
+                        **cache[published],
+                        "resolved_slug": published,
+                    }
+                return variants, resolved_error
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
@@ -337,6 +346,20 @@ def resolved_slugs() -> dict[str, str]:
 def resolved_slug(slug: str) -> str:
     """Canonical AA slug for a lookup, including resolved provider names."""
     return _resolved.get(slug, slug)
+
+
+def restore_resolved_slugs(cache: dict) -> int:
+    """Restore provider-to-AA slug mappings persisted in benchmark cache."""
+    restored = 0
+    for slug, entry in (cache or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        published = entry.get("resolved_slug")
+        if isinstance(published, str) and published and published != slug:
+            if _resolved.get(slug) != published:
+                _resolved[slug] = published
+                restored += 1
+    return restored
 
 
 def _is_model_page(slug: str) -> bool:
