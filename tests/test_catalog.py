@@ -466,11 +466,11 @@ class BlockedModelProbeTest(unittest.TestCase):
         self.assertFalse(result.get("remove"))
         self.assertEqual(result.get("reason"), "unavailable_400_blocked")
 
-    def test_plain_bad_request_is_removed(self):
+    def test_plain_bad_request_is_not_removed(self):
         from auto_router_pool import catalog
         client = self._probe("bad request")
         result = catalog._measure_capabilities(client, "m", "id-m")
-        self.assertTrue(result.get("remove"))
+        self.assertFalse(result.get("remove"))
         self.assertEqual(result.get("reason"), "unavailable_400")
 
 

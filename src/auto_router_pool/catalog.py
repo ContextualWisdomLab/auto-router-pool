@@ -835,7 +835,7 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
         # is removed instead of retried forever. Other statuses are a rate limit
         # or an outage and say nothing about the model.
         return {
-            "remove": reason in ("unavailable_404", "unavailable_400"),
+            "remove": reason == "unavailable_404",
             "reason": reason,
         }
     measured = {
