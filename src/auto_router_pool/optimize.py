@@ -352,6 +352,14 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     rows, lows, highs, constrain = _pool_rows(goals, pairs)
 
     # Every floor is a row of its own, per role and per construct.
+    # Tool support is a hard row here too; choose_pool must enforce the same
+    # contract as single-role choose(), including every relaxation.
+    for role, goal in goals.items():
+        if goal.require_tools:
+            constrain(
+                [goal.tools[index] if owner == role else 0.0
+                 for owner, index in pairs], low=1.0
+            )
     for role, goal in goals.items():
         for name, floor in (goal.floors or {}).items():
             index_column = goal.dims.get(name)

@@ -451,7 +451,8 @@ def backup(changes: list[dict], root: Path) -> Path:
                 {"model_name": c["model_name"], "previous": c["previous"],
                  "config": c.get("config"),
                  "model_info": c.get("model_info"),
-                 "previous_max_input_tokens": c.get("previous_max_input_tokens")}
+                 "previous_max_input_tokens": c.get("previous_max_input_tokens"),
+                 "previous_max_output_tokens": c.get("previous_max_output_tokens")}
                 for c in changes
             ],
             ensure_ascii=False,
@@ -469,7 +470,12 @@ def _patch_body(change: dict, *, rollback: bool = False) -> dict:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
     if "model_info" in change:
         body["model_info"] = (
-            {"max_input_tokens": change.get("previous_max_input_tokens")}
+            {
+                **({"max_input_tokens": change.get("previous_max_input_tokens")}
+                   if "previous_max_input_tokens" in change else {}),
+                **({"max_output_tokens": change.get("previous_max_output_tokens")}
+                   if change.get("previous_max_output_tokens") is not None else {}),
+            }
             if rollback
             else change["model_info"]
         )

@@ -272,7 +272,12 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
                 if any(dimension not in scores for dimension in asked):
                     continue
                 candidate = {dimension: scores[dimension] for dimension in asked}
-                key = (rung.get("index", 0),)
+                # Task floors are defined by their measured constructs, not the
+                # aggregate index. Prefer the strongest lexicographic construct
+                # vector, with aggregate index only as a deterministic tie-break.
+                key = tuple(candidate[dimension] for dimension in asked) + (
+                    rung.get("index", 0),
+                )
             else:
                 # Keep the measured vector for task-dimension ladders so they
                 # do not collapse to the aggregate ``intel`` scalar (which they

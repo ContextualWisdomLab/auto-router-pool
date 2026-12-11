@@ -135,6 +135,16 @@ class PoolTest(unittest.TestCase):
         })
         self.assertEqual(picked, {"primary": "dear"})
 
+    def test_pool_tool_requirement_is_hard_for_each_role(self):
+        shared = dict(
+            names=["unsupported", "supported"],
+            in_usd=[0.1, 1.0], out_usd=[0.1, 1.0],
+            tools=[0.0, 1.0],
+            dims={"intel": [60.0, 60.0]}, require_tools=True,
+        )
+        picked = optimize.choose_pool({"primary": goal(**shared)})
+        self.assertEqual(picked, {"primary": "supported"})
+
     def test_one_model_cannot_hold_two_roles(self):
         single = goal(
             names=["only", "other"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],

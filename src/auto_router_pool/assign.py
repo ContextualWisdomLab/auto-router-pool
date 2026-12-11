@@ -678,7 +678,8 @@ def roles(ladders: dict, previous: dict | None = None,
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
-            if name not in (sources or {})
+            # Source names remain candidates: a borrowed deployment may be the
+            # only live deployment carrying the source's measured ladder.
             for rung in _undominated(choices, _role_mix(capacities, role, held))
             if all(dimension in _scores(rung) for dimension in floors)
         ]
