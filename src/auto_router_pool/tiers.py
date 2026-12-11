@@ -1643,6 +1643,17 @@ def routers(
             )
             for name, tier_map in maps.items()
         }
+    # Availability is compiled before the contract pass. A dead template
+    # member may also fail its contract; removing it first would erase the
+    # empty tier and prevent the live-sibling refill from seeing the gap.
+    maps = {
+        name: _enforce_availability(
+            name, tier_map, unavailable,
+            ladders=score_map(name), mix=mix, allow=allow,
+            evidence=evidence, excluded=excluded, gaps=gaps,
+        )
+        for name, tier_map in maps.items()
+    }
     if evidence is not None:
         # Compile-time safety net for the paths above that publish a template
         # instead of a solved membership (the media lists and a router with no
@@ -1659,14 +1670,6 @@ def routers(
         for name, tier_map in maps.items():
             for tier, entries in tier_map.items():
                 _record_advertised(constraints, name, tier, entries, evidence)
-    maps = {
-        name: _enforce_availability(
-            name, tier_map, unavailable,
-            ladders=score_map(name), mix=mix, allow=allow,
-            evidence=evidence, excluded=excluded, gaps=gaps,
-        )
-        for name, tier_map in maps.items()
-    }
     return maps
 
 

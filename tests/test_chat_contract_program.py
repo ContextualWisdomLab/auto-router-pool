@@ -11,7 +11,7 @@ Each test below pins one constraint of the program, not a patch.
 import json
 import unittest
 
-from auto_router_pool import apply, assign, tiers
+from auto_router_pool import apply, assign, contracts, tiers
 from test_apply import model, router
 
 
@@ -405,6 +405,26 @@ class UnavailableCapacityTest(unittest.TestCase):
             [model for model, _ in filled[tiers.T_CHAT]],
             ["nemotron-3.5-lightning"],
         )
+
+    def test_availability_refill_precedes_contract_filtering(self):
+        # A dead template member may fail its output contract. Refill first so
+        # its live text sibling is not lost when the contract pass runs.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead-image": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-chat": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        evidence = contracts.inventory([
+            {"model_name": "dead-image", "model_info": {"id": "dead-image", "mode": "image"}},
+            {"model_name": "live-chat", "model_info": {"id": "live-chat", "mode": "chat", "supports_function_calling": True}},
+        ])
+        plan = {tiers.T_CHAT: [("dead-image", "low")]}
+        filled = tiers._enforce_availability(
+            "auto", plan, {"dead-image"}, ladders=ladders, mix=mix,
+            allow=lambda tier, model: True, evidence=evidence,
+        )
+        filtered = tiers._enforce_contracts("auto", filled, evidence)
+        self.assertEqual([model for model, _ in filtered[tiers.T_CHAT]], ["live-chat"])
 
 
 if __name__ == "__main__":
