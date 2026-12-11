@@ -262,11 +262,21 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
                 continue
         for rung in _rungs(variants or {}):
             if caps is not None:
+                if not all(
+                    isinstance(rung.get(price), (int, float))
+                    and not isinstance(rung.get(price), bool)
+                    for price in ("in", "out")
+                ):
+                    continue
                 try:
-                    if not assign._within_caps(rung, caps):
-                        continue
+                    within_caps = assign._within_caps(rung, caps)
                 except (TypeError, IndexError, KeyError):
-                    pass
+                    # A malformed price/index row cannot establish a measured
+                    # cap-qualified floor. Treat it as ineligible rather than
+                    # allowing an exception to bypass the ceiling.
+                    continue
+                if not within_caps:
+                    continue
             scores = _scores(rung)
             if asked:
                 if any(dimension not in scores for dimension in asked):
