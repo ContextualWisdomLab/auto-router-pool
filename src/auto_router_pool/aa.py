@@ -297,9 +297,18 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                return get_variants(
+                variants, resolved_error = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
+                # Keep the registered gateway slug keyed to the same measured
+                # page. Active assignments otherwise refetch the canonical page
+                # on every tick because only the resolved key is cached.
+                if not resolved_error and variants:
+                    cache[slug] = {
+                        **cache[published],
+                        "resolved_slug": published,
+                    }
+                return variants, resolved_error
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
