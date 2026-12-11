@@ -59,8 +59,8 @@ class RedundancyTest(unittest.TestCase):
             "primary": {"code": 70.0, "agentic": 75.0,
                         "multimodal": 50.0},
             "premium": {"code": 80.0, "agentic": 85.0,
-                        "knowledge": 60.0, "reasoning": 80.0,
-                        "science": 70.0},
+                        "knowledge": 60.0, "calendar": 55.0,
+                        "reasoning": 80.0, "science": 70.0},
         }
         self.assertEqual(tiers.task_anchor_gaps("auto", floors), [])
 

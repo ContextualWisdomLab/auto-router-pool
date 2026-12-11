@@ -27,7 +27,8 @@ MARKERS = ('"initialModels":[', '"models":[')
 # old cache entry is refetched instead of being read as "the fact is absent".
 # 4: reject nonfinite aggregate and task measurements on the routing path.
 # 5: retain task-scored rows that omit aggregate intelligenceIndex.
-# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``).
+# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``)
+#    and include CalendarBench task measurements.
 #    A schema-5 entry already holds every published top-level number in
 #    ``numeric``, so its rungs are upgraded in place (``_upgrade``) and answer at
 #    once; it still owes one refetch, because schema 5 dropped a whole effort row
@@ -50,7 +51,7 @@ TASK_FIELDS = (
     "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
     "lcr", "omniscience", "frontierCode", "frontierCode20",
     "frontierphysics", "apexAgents", "analystAgent", "vials",
-    "mkaClimbWsr", "automationBenchPartialScore",
+    "mkaClimbWsr", "calendarBench", "automationBenchPartialScore",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
 
