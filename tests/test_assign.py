@@ -556,6 +556,17 @@ class RolesTest(unittest.TestCase):
         names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
+    def test_borrower_only_ladder_does_not_raise_selectable_role_floors(self):
+        source = ladder(max=60.0, high=58.0)
+        borrower = ladder(max=100.0, high=98.0)
+        chosen = assign.roles(
+            {"source": source, "borrower": borrower, "other": ladder(max=55.0)},
+            sources={"borrower": "source"},
+        )
+        self.assertEqual(chosen["premium"][0], "source")
+        self.assertIsNotNone(chosen["primary"])
+        self.assertNotEqual(chosen["primary"][0], "borrower")
+
     def test_operational_tool_evidence_requires_verified_roundtrip(self):
         def row(name, status=None, verified=False, advertised=False):
             info = {"id": name, "mode": "chat"}

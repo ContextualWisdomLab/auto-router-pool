@@ -631,13 +631,21 @@ def roles(ladders: dict, previous: dict | None = None,
         name: choices for name, choices in ladders.items()
         if name not in (sources or {})
     }
-    dimensions = sorted({name for peak in peaks.values() for name in peak})
-    steps = dimensional_resolution(selectable_ladders, dimensions)
+    selectable_peaks = {
+        name: peak for name, peak in peaks.items()
+        if name not in (sources or {})
+    }
+    # Borrower-only groups are not selectable evidence: exclude them from the
+    # quality population as well as the resolution calculation. Otherwise a
+    # borrower's peak can raise a role floor that no selectable group can meet.
+    population = selectable_peaks or peaks
+    dimensions = sorted({name for peak in population.values() for name in peak})
+    steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of
     # one benchmark while failing another that defines the same role.
     ranked = sorted(
-        peaks, key=lambda name: (min(peaks[name].values()), name), reverse=True
+        population, key=lambda name: (min(population[name].values()), name), reverse=True
     )
     # A floor derived from a model the reliability reading excluded would ask
     # the roster for quality nothing admissible can deliver. The ranking is
