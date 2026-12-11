@@ -2739,7 +2739,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
                 params[key] = value
                 changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": previous.get("model_name"),
+                        {"model_name": catalog.strip_routing_suffix(previous.get("model_name")) if previous.get("model_name") else previous.get("model_name"),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):

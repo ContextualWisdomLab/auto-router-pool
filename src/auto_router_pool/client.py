@@ -930,7 +930,7 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
                 "method": "tool_optional", "reason": "malformed_response"}
     calls = message.get("tool_calls") or []
     if not isinstance(calls, list) or not calls:
-        return {"status": "unsupported", "verified": True,
+        return {"status": "unknown", "verified": False,
                 "method": "tool_optional", "reason": "no_tool_call", **served}
     call = calls[0]
     if not isinstance(call, dict):
@@ -938,18 +938,18 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
                 "method": "tool_optional", "reason": "malformed_response"}
     function = call.get("function")
     if not isinstance(function, dict) or function.get("name") != TOOL_PROBE_NAME:
-        return {"status": "unsupported", "verified": True,
+        return {"status": "unknown", "verified": False,
                 "method": "tool_optional", "reason": "wrong_function", **served}
     try:
         arguments = json.loads(function.get("arguments") or "")
     except (TypeError, ValueError):
         arguments = None
     if not isinstance(arguments, dict) or arguments.get("nonce") != nonce:
-        return {"status": "unsupported", "verified": True,
+        return {"status": "unknown", "verified": False,
                 "method": "tool_optional", "reason": "bad_arguments", **served}
     call_id = call.get("id")
     if not call_id:
-        return {"status": "unsupported", "verified": True,
+        return {"status": "unknown", "verified": False,
                 "method": "tool_optional", "reason": "missing_call_id", **served}
     # Complete the round trip.
     second, second_headers = _post_with_headers(
@@ -985,7 +985,7 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
                 "method": "tool_optional", "reason": "malformed_final"}
     final = final_message.get("content")
     if not isinstance(final, str) or not final.strip():
-        return {"status": "unsupported", "verified": True,
+        return {"status": "unknown", "verified": False,
                 "method": "tool_optional", "reason": "empty_final_answer", **served}
     return {"status": "supported", "verified": True,
             "method": "tool_optional", "reason": "ok", **served}

@@ -558,7 +558,7 @@ def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
     for name in ranked:
         groups.setdefault(_score_source(name, sources), []).append(name)
     kept = [
-        next((name for name in names if name not in (sources or {})), names[0])
+        names[0]
         for names in groups.values()
     ]
     return sorted(kept, key=ranked.index)
