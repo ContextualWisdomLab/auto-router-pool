@@ -239,6 +239,7 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
     }
     redirected_slugs = {_aa_slug(name) for name in redirected}
     population = {}
+    aa.restore_resolved_slugs(cache)
     for slug, entry in (cache or {}).items():
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue

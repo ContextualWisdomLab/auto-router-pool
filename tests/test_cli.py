@@ -836,6 +836,21 @@ class RefreshTest(unittest.TestCase):
             self.assertTrue(all(size == 0 for size in report["population"].values()))
             self.assertEqual(report["comparable"], [])
 
+    def test_reference_population_restores_resolved_slug_from_cache(self):
+        cache = {
+            "nemotron-3-5-super-vl": {
+                "variants": {"max": {"tasks": {"frontierCode20": 75}}},
+            },
+            "nemotron-3-5-super-vl-120b-a12b": {
+                "resolved_slug": "nemotron-3-5-super-vl",
+                "variants": {"max": {"tasks": {"frontierCode20": 75}}},
+            },
+        }
+        cli.aa._resolved.clear()
+        population = cli.reference_population(cache, {})
+        self.assertEqual(len(population), 1)
+        self.assertEqual(population["nemotron-3-5-super-vl"]["max"]["tasks"]["frontierCode20"], 75)
+
     def test_reference_population_deduplicates_aa_slug_and_gateway_name(self):
         cache = {
             "gpt-4-1": {"variants": {"max": {"tasks": {"frontierCode20": 75}}}},

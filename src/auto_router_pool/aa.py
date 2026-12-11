@@ -348,6 +348,20 @@ def resolved_slug(slug: str) -> str:
     return _resolved.get(slug, slug)
 
 
+def restore_resolved_slugs(cache: dict) -> int:
+    """Restore provider-to-AA slug mappings persisted in benchmark cache."""
+    restored = 0
+    for slug, entry in (cache or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        published = entry.get("resolved_slug")
+        if isinstance(published, str) and published and published != slug:
+            if _resolved.get(slug) != published:
+                _resolved[slug] = published
+                restored += 1
+    return restored
+
+
 def _is_model_page(slug: str) -> bool:
     """Whether a ``/models/<slug>`` entry is a model page and not a creator one.
 
