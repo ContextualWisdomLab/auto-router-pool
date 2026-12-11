@@ -981,7 +981,8 @@ def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
 
 
 def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-               key: str | None = None, api: str = API, apply: bool = False) -> dict:
+               key: str | None = None, api: str = API, apply: bool = False,
+               banned=()) -> dict:
     """Register public batch models without requiring chat authentication.
 
     ``/v1/models`` lists chat models; a batch-only variant is often absent even
@@ -996,7 +997,7 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
-        planned = plan(batch_ids, public, rows, prices)
+        planned = plan(batch_ids, public, rows, prices, banned=banned)
     except (OSError, ValueError, urllib.error.URLError) as error:
         return {"source": "experientiallabs", "error": str(error)[:200]}
 

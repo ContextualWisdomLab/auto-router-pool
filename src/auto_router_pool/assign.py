@@ -625,8 +625,14 @@ def roles(ladders: dict, previous: dict | None = None,
     require_role_optimizer()
 
     excluded = unreliable(rates)
+    # Borrower-only groups cannot be selected, so their ladders must not
+    # widen the quality population or shrink the measured resolution.
+    selectable_ladders = {
+        name: choices for name, choices in ladders.items()
+        if name not in (sources or {})
+    }
     dimensions = sorted({name for peak in peaks.values() for name in peak})
-    steps = dimensional_resolution(ladders, dimensions)
+    steps = dimensional_resolution(selectable_ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of
     # one benchmark while failing another that defines the same role.
@@ -722,6 +728,8 @@ def roles(ladders: dict, previous: dict | None = None,
                 name for name, rung in proven
                 if name not in excluded
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and (not (require_tools or {}).get(role)
+                     or (tools or {}).get(name) == 1)
             ]
             if usable_proven:
                 # A column the program may not pick, not a shorter list: the
@@ -750,6 +758,8 @@ def roles(ladders: dict, previous: dict | None = None,
                 if name not in excluded
                 and _capacity_measured((capacities or {}).get(name))
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and (not (require_tools or {}).get(role)
+                     or (tools or {}).get(name) == 1)
             }
             if measured_ok:
                 unproven |= {name for name, _ in candidates} - measured_ok

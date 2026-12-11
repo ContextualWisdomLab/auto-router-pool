@@ -783,6 +783,7 @@ def run(args) -> int:
             argv += ["--prices", str(args.prices)]
         if args.seed_file:
             argv += ["--seed-file", str(args.seed_file)]
+        argv += ["--home", str(settings.home)]
         return live_main(argv)
     missing = required_env(settings)
     if missing:
@@ -819,6 +820,13 @@ def run(args) -> int:
             or args.tune or args.sync_tool_claims or args.tool_calling
             or args.verify_tool_calling):
         rows = models(litellm)
+        try:
+            banned_models = operator_bans.load(
+                settings.home / operator_bans.DEFAULT_FILENAME
+            )
+        except (OSError, ValueError) as error:
+            print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
+            return 1
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
         try:
@@ -853,7 +861,8 @@ def run(args) -> int:
             )
         if args.sync_batch:
             output["batch_sync"] = sync_batch(
-                litellm, rows, settings.home, prices=prices, apply=args.apply
+                litellm, rows, settings.home, prices=prices, apply=args.apply,
+                banned=banned_models,
             )
         if args.maintenance:
             output["prompt_cache_drop"] = prompt_cache_drop_pass(
@@ -1177,7 +1186,7 @@ def run(args) -> int:
         structure_quarantine = verify_deployments(
             litellm, rows, managed,
             lambda model_id: deployment_health_detail(litellm, model_id),
-            apply=args.apply, in_use=in_use,
+            apply=args.apply, in_use=in_use, operator_bans=banned_models,
         )
         if structure_quarantine and args.apply:
             rows = models(litellm)

@@ -44,17 +44,25 @@ def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[
             if result.get("error_status") is not None:
                 raise ValueError(f"failed to block banned deployment {row.get('model_name')}")
         if apply:
-            client.patch(f"/model/{deployment}/update", {"model_info": {MARKER: True}})
-        if apply:
-            info["blocked"] = True
-            info[MARKER] = True
+            result = client.patch(
+                f"/model/{deployment}/update", {"model_info": {MARKER: True}}
+            )
+            if result.get("error_status") is not None:
+                raise ValueError(f"failed to mark banned deployment {row.get('model_name')}")
+        # Keep the in-memory plan truthful in preview too; only remote writes
+        # are gated by apply.
+        info["blocked"] = True
+        info[MARKER] = True
         actions.append({"model": row.get("model_name"), "deployment": deployment,
                         "action": "blocked" if apply else "would_block"})
     if apply:
         fresh = client.get("/model/info")
         read_rows = fresh.get("data") if isinstance(fresh, dict) else None
         if not isinstance(read_rows, list) or any(
-            row.get("model_name") in banned and not (row.get("model_info") or {}).get("blocked")
+            row.get("model_name") in banned and not (
+                (row.get("model_info") or {}).get("blocked")
+                and (row.get("model_info") or {}).get(MARKER)
+            )
             for row in read_rows
         ):
             raise ValueError("operator ban readback failed")

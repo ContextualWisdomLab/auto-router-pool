@@ -180,7 +180,7 @@ def structure_error(error: str) -> bool:
 
 
 def verify_deployments(client, rows: list[dict], names, health, apply: bool = False,
-                       in_use=None) -> list[dict]:
+                       in_use=None, operator_bans=frozenset()) -> list[dict]:
     """Ask every deployment of each managed group for its own answer.
 
     A group probe is answered by whichever deployment the router picks, so one
@@ -213,6 +213,8 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                 continue
             state, error = health(deployment)
             if state == "ok":
+                if info.get(MARKER) or row.get("model_name") in operator_bans:
+                    continue
                 if not info.get(STRUCTURE_MARKER):
                     continue
                 if apply:

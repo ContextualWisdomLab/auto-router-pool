@@ -463,6 +463,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Keep every fallback chain live.")
     parser.add_argument("--apply", action="store_true", help="write (default: preview)")
     parser.add_argument("--base-url", default="http://127.0.0.1:4000")
+    parser.add_argument("--home", type=Path, default=None)
     parser.add_argument("--env-file", type=Path, default=None, help="file with KEY=VALUE secrets")
     parser.add_argument("--prices", type=Path, default=None, help="pinned LiteLLM price map")
     parser.add_argument("--seed-file", type=Path, default=None,
@@ -470,6 +471,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     settings = Settings.from_env(args.env_file)
+    if args.home:
+        settings.home = args.home
     try:
         from .operator_bans import load as load_bans, DEFAULT_FILENAME
         banned = load_bans(settings.home / DEFAULT_FILENAME)
