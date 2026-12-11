@@ -265,17 +265,26 @@ def load_base_form(path, population, dimensions: dict,
         name: field for name, field in current_fields.items()
         if name not in stored_fields
     }
+    if not complete:
+        return stored, "migrated: deferred capture until the population is complete"
+    additions = capture(population, missing)
+    observed_additions = additions.get("observed") or {}
+    measurable = {
+        name: field for name, field in missing.items()
+        if observed_additions.get(name)
+    }
+    if not measurable:
+        return stored, "migrated: deferred capture until new dimensions are measured"
     migrated = {
         **stored,
-        "fields": current_fields,
-        "observed": dict(stored.get("observed") or {}),
+        "fields": {**stored_fields, **measurable},
+        "observed": {
+            **(stored.get("observed") or {}),
+            **{name: observed_additions[name] for name in measurable},
+        },
     }
-    if not complete:
-        return migrated, "migrated: deferred capture until the population is complete"
-    additions = capture(population, missing)
-    migrated["observed"].update(additions.get("observed") or {})
-    if target is not None and migrated["observed"]:
-        jsonstore.write_atomic(target, migrated)
+    if target is not None and not jsonstore.write_atomic(target, migrated):
+        return stored, "migration_failed: could not persist migrated base form"
     return migrated, "migrated"
 
 
