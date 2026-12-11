@@ -15,7 +15,8 @@ def page(models):
 MODELS = [
     {"slug": "brand-2-sol", "effort": {"slug": "max"},
      "intelligenceIndex": 57.3, "price1mInputTokens": 2, "price1mOutputTokens": 10,
-     "livecodebench": 0.81, "tau2": 0.72, "automationBenchPartialScore": 0.66, "name": "ignored text"},
+     "livecodebench": 0.81, "tau2": 0.72, "calendarBench": 0.88,
+     "automationBenchPartialScore": 0.66, "name": "ignored text"},
     {"slug": "brand-2-sol-high", "effort": {"slug": "high"},
      "intelligenceIndex": 54.9, "price1mInputTokens": 2, "price1mOutputTokens": 10},
     {"slug": "brand-2-sol-low", "effort": {"slug": "low"},
@@ -135,7 +136,7 @@ class ParseTest(unittest.TestCase):
     def test_task_scores_travel_with_each_rung(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-sol")
         self.assertEqual(variants["max"]["tasks"], {
-            "livecodebench": 0.81, "tau2": 0.72,
+            "livecodebench": 0.81, "tau2": 0.72, "calendarBench": 0.88,
             "automationBenchPartialScore": 0.66,
         })
         self.assertEqual(variants["max"]["numeric"]["intelligenceIndex"], 57.3)
@@ -143,6 +144,16 @@ class ParseTest(unittest.TestCase):
         self.assertIn({"path": "mmmuPro", "status": "absent"}, variants["max"]["field_inventory"])
         self.assertEqual(variants["max"]["source"]["slug"], "brand-2-sol")
         self.assertNotIn("tasks", variants["high"])
+
+    def test_calendarbench_is_preserved_when_measured(self):
+        variants = aa.parse_variants(page(MODELS), "brand-2-sol")
+        self.assertEqual(variants["max"]["tasks"]["calendarBench"], 0.88)
+
+    def test_missing_calendarbench_is_not_fabricated(self):
+        models = [dict(MODELS[0])]
+        models[0].pop("calendarBench")
+        variants = aa.parse_variants(page(models), "brand-2-sol")
+        self.assertNotIn("calendarBench", variants["max"].get("tasks", {}))
 
     def test_the_licence_is_copied_from_the_page(self):
         models = [dict(MODELS[0], isOpenWeights=True, licenseName=" Apache-2.0 ")]
