@@ -248,9 +248,44 @@ def load_base_form(path, population, dimensions: dict,
         return form, "captured"
     if stored.get("version") != BASE_FORM_VERSION:
         return {}, "version_mismatch: base form was written by another version"
-    if (stored.get("fields") or {}) != dict(dimensions):
+    current_fields = dict(dimensions)
+    stored_fields = stored.get("fields") or {}
+    if stored_fields == current_fields:
+        return stored, "reused"
+    # A new construct is an additive schema change. Keep the published form's
+    # existing measurements fixed, and capture only the missing constructs from
+    # the complete population. A changed mapping is not compatible: reusing its
+    # old observations would equate different measurements on one scale.
+    if any(
+        name not in current_fields or current_fields[name] != field
+        for name, field in stored_fields.items()
+    ):
         return {}, "fields_mismatch: base form measures different constructs"
-    return stored, "reused"
+    missing = {
+        name: field for name, field in current_fields.items()
+        if name not in stored_fields
+    }
+    if not complete:
+        return stored, "migrated: deferred capture until the population is complete"
+    additions = capture(population, missing)
+    observed_additions = additions.get("observed") or {}
+    measurable = {
+        name: field for name, field in missing.items()
+        if observed_additions.get(name)
+    }
+    if not measurable:
+        return stored, "migrated: deferred capture until new dimensions are measured"
+    migrated = {
+        **stored,
+        "fields": {**stored_fields, **measurable},
+        "observed": {
+            **(stored.get("observed") or {}),
+            **{name: observed_additions[name] for name in measurable},
+        },
+    }
+    if target is not None and not jsonstore.write_atomic(target, migrated):
+        return stored, "migration_failed: could not persist migrated base form"
+    return migrated, "migrated"
 
 
 def equate(base_scores, current_scores, pairs):
