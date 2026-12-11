@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -403,6 +404,33 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(
             psychometrics.link(inverted, {"code": "code"}, base, inverted), {}
         )
+
+    def test_an_old_base_form_migrates_additive_dimensions(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy = psychometrics.capture(self.LADDERS, {"code": "code"})
+            path.write_text(json.dumps(legacy))
+            dimensions = {"code": "code", "tau": "tau"}
+            form, status = psychometrics.load_base_form(
+                path, self.LADDERS, dimensions
+            )
+            self.assertEqual(status, "migrated")
+            self.assertEqual(form["fields"], dimensions)
+            self.assertEqual(form["observed"]["code"], legacy["observed"]["code"])
+            self.assertEqual(set(form["observed"]["tau"]), {"a", "b"})
+            persisted = json.loads(path.read_text())
+            self.assertEqual(persisted["fields"], dimensions)
+
+    def test_a_base_form_mapping_change_is_not_migrated(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy = psychometrics.capture(self.LADDERS, {"code": "code"})
+            path.write_text(json.dumps(legacy))
+            form, status = psychometrics.load_base_form(
+                path, self.LADDERS, {"code": "different-code"}
+            )
+            self.assertEqual(form, {})
+            self.assertTrue(status.startswith("fields_mismatch"))
 
     def test_an_unreadable_base_form_file_is_never_overwritten(self):
         with TemporaryDirectory() as folder:
