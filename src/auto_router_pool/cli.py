@@ -1512,7 +1512,9 @@ def run(args) -> int:
     tools = {}
     for name in candidates:
         state = contracts.group_tool_evidence(inventory.get(name))
-        tools[name] = 1.0 if state in (contracts.SUPPORTED, contracts.ADVERTISED) else (
+        # Only a deployment-level verified round-trip is a positive coefficient;
+        # advertised card/directory claims remain unknown for the role LP.
+        tools[name] = 1.0 if state == contracts.SUPPORTED else (
             0.0 if state == contracts.UNSUPPORTED else None
         )
     # A constraint the roster could not satisfy is reported here instead of
@@ -1773,6 +1775,18 @@ def run(args) -> int:
         constraints=tier_constraints,
         merged=merged_survivors,
         unavailable=unavailable,
+        exploration=exploration_groups(
+            names,
+            candidates,
+            {name for name, answer in probes.items() if answer[0]},
+            {
+                row["model_name"] for row in rows
+                if (row.get("model_info") or {}).get("openrouter_stealth_id")
+            },
+            free,
+            rows,
+            catalog=catalog,
+        ),
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one

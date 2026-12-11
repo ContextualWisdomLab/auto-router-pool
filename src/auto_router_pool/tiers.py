@@ -1637,6 +1637,8 @@ def routers(
             )
             for name, tier_map in maps.items()
         }
+        # Keep the exploration receipt for every text tier, including a seeded
+        # tier; callers need one auditable entry per admitted slot.
         maps = {
             name: seed_missing_tiers(
                 name, tier_map, exploration, evidence, constraints,
