@@ -685,3 +685,10 @@ class ExplorationSlotTest(unittest.TestCase):
             self.evidence(chat_row("measured")),
         )
         self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])
+
+
+class CalendarDimensionTest(unittest.TestCase):
+    def test_calendarbench_is_a_named_measured_dimension(self):
+        dimensions = tiers.dimension_map("auto")
+        self.assertEqual(dimensions["calendar"], "calendarBench")
+
