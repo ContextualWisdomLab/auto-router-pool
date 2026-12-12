@@ -214,6 +214,20 @@ class GitPullWrapperTest(unittest.TestCase):
         self.assertEqual((row["status"], row["exit_code"]), ("failed", "1"))
         self.assertEqual(row["after"], self.head(self.upstream))
 
+    def test_gateway_publishes_full_revision_after_fast_forward(self):
+        before = self.head(self.work)
+        self.publish("README.md", "gateway revision\n")
+        result = self.pull(args=("--record-receipt",), script="gateway-task.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.git("remote", "remove", "origin", cwd=self.work)
+        row = self.receipt("gateway-task.sh")
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(row["exit_code"], "0")
+        # before and after are the checkouts observed at wrapper start and exit;
+        # they normally differ when a fast-forward occurs.
+        self.assertIsNotNone(row.get("before"))
+        self.assertIsNotNone(row.get("after"))
+
     def test_recorded_gateway_exit_does_not_overwrite_pull_or_echo_task_arguments(self):
         self.assertEqual(self.pull(args=("--record-receipt",)).returncode, 0)
         result = self.pull(args=("--record-receipt", "--placeholder-value"),

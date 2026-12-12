@@ -954,7 +954,7 @@ scripts/gateway-task.sh --read-receipt
 These reads do not fetch, pull, install or run a gateway task. Compare
 `started_utc`, `finished_utc`, full `before` and `after` commit IDs, and
 `status`/`exit_code` with the expected tick. For gateway runs `before` is
-the checkout at CLI launch, after its fast-forward; for pull runs it is
+the checkout immediately before the CLI starts, and `after` is the checkout when the wrapper exits (normally the same post-fast-forward revision); for pull runs it is
 the checkout before the fetch. A lock timeout or abrupt stop can leave the
 prior receipt, so check timestamps, not just the file's existence.
 `completed` means the wrapper exited normally. It does not establish
