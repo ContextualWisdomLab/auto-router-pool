@@ -744,7 +744,7 @@ def roles(ladders: dict, previous: dict | None = None,
         # the same program, and it is lifted (and reported) when no measured
         # candidate reaches the floor, so it can never make the roster infeasible.
         unproven = set(barred)
-        if role in ("premium", "primary"):
+        if role in ("premium", "primary") and not (require_tools or {}).get(role):
             measured_ok = {
                 name for name, rung in candidates
                 if name not in excluded

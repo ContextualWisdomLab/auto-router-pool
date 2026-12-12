@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from auto_router_pool import assign, cli, contracts, psychometrics, tiers
 
@@ -636,6 +637,36 @@ class RolesTest(unittest.TestCase):
         for role in ("premium", "primary", "runner_up"):
             self.assertIsNotNone(chosen[role])
             self.assertNotEqual(chosen[role][0], "cheap-unverified")
+
+    def test_tool_required_role_keeps_tool_verified_unmeasured_candidate(self):
+        roster = {
+            "measured-tool": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "fresh-tool": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "filler": {"max": {"index": 40.0, "in": 1, "out": 1}},
+        }
+        capacities = {
+            "measured-tool": {"tpm": 9000, "rpm": 10, "turns": 100},
+        }
+        tools = {name: 1.0 for name in roster}
+        captured = {}
+        choose_pool = assign.optimize.choose_pool
+
+        def capture(goals, *args, **kwargs):
+            captured.update(goals)
+            return choose_pool(goals, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            assign.roles(
+                roster,
+                capacities=capacities,
+                tools=tools,
+                require_tools={"primary": True},
+            )
+
+        primary = captured["primary"]
+        self.assertIn("fresh-tool", primary.names)
+        fresh_index = primary.names.index("fresh-tool")
+        self.assertFalse(primary.banned[fresh_index])
 
     def test_a_role_that_does_not_need_tools_keeps_the_cheaper_model(self):
         chosen = assign.roles(
