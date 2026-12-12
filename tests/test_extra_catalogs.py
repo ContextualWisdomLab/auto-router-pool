@@ -1199,3 +1199,12 @@ class StealthRefreshTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BannedProviderRegistrationTest(unittest.TestCase):
+    def test_separate_provider_registration_applies_banned_models(self):
+        planned = extra.plan_credential_models(
+            "cred", "provider", "https://example.test",
+            [{"id": "blocked"}, {"id": "allowed"}], [], banned={"blocked"},
+        )
+        self.assertNotIn("blocked", [body["model_name"] for _, body in planned])

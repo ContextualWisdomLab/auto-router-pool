@@ -450,7 +450,12 @@ def seed_unblock(
         row = id_to_row.get(deployment_id)
         if not row or row["model_name"] != model_name:
             continue
-        if not (row.get("model_info") or {}).get("blocked"):
+        info = row.get("model_info") or {}
+        if not info.get("blocked"):
+            continue
+        # A stored operator marker is durable; omission from the current ban
+        # list is not an explicit unban request.
+        if info.get("auto_pool_manual_block"):
             continue
         if any(not (r.get("model_info") or {}).get("blocked")
                for r in rows if r["model_name"] == model_name):
