@@ -10,8 +10,10 @@ reinstall for a manifest commit, and say so when the install fails.
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -47,7 +49,10 @@ class GitPullWrapperTest(unittest.TestCase):
         self.git("clone", "-q", str(self.origin), str(self.work))
         scripts = self.work / "scripts"
         scripts.mkdir()
-        shutil.copy2(SCRIPT, scripts / "git-pull.sh")
+        for name in ("git-pull.sh", "gateway-task.sh", "tick-receipt.sh"):
+            source = SCRIPT.with_name(name)
+            if source.exists():
+                shutil.copy2(source, scripts / name)
         (scripts / "git-pull.sh").chmod(0o755)
 
         # The wrapper prefers .venv/bin/python when a virtualenv exists, and
@@ -55,7 +60,7 @@ class GitPullWrapperTest(unittest.TestCase):
         # about which command runs, not about installing anything.
         standalone = self.work / ".venv" / "bin" / "python"
         standalone.parent.mkdir(parents=True)
-        standalone.write_text("#!/bin/sh\nexit 0\n")
+        standalone.write_text('#!/bin/sh\nexit "${GATEWAY_RC:-0}"\n')
         standalone.chmod(0o755)
         uv = self.bin / "uv"
         uv.write_text(
@@ -87,12 +92,13 @@ class GitPullWrapperTest(unittest.TestCase):
         self.commit_upstream(message)
         self.git("push", "-q", "origin", "main", cwd=self.upstream)
 
-    def pull(self, installer_rc=0):
+    def pull(self, installer_rc=0, args=(), script="git-pull.sh", gateway_rc=0):
         env = dict(os.environ)
         env["PATH"] = str(self.bin) + os.pathsep + env["PATH"]
         env["INSTALLER_RC"] = str(installer_rc)
+        env["GATEWAY_RC"] = str(gateway_rc)
         return subprocess.run(
-            ["bash", str(self.work / "scripts" / "git-pull.sh")],
+            ["bash", str(self.work / "scripts" / script), *args],
             cwd=str(self.work),
             env=env,
             stdout=subprocess.PIPE,
@@ -167,6 +173,130 @@ class GitPullWrapperTest(unittest.TestCase):
         self.assertIn("skipped (checked out: feature, not main)", result.stdout)
         self.assertEqual(self.installs(), [])
         self.assertEqual(self.head(self.work), before)
+
+    def receipt(self, script="git-pull.sh"):
+        result = self.pull(args=("--read-receipt",), script=script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        self.assertRegex(row["started_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertRegex(row["finished_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        return row
+
+    def test_pull_publishes_full_revision_and_does_not_need_origin_to_read(self):
+        before = self.head(self.work)
+        self.publish("README.md", "verified revision\n")
+        result = self.pull(args=("--record-receipt",))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.git("remote", "remove", "origin", cwd=self.work)
+        row = self.receipt()
+        self.assertEqual((row["before"], row["after"]), (before, self.head(self.upstream)))
+        self.assertEqual((row["status"], row["exit_code"]), ("completed", "0"))
+        self.assertEqual((self.work / ".git/auto-router-pool-pull.receipt").stat().st_mode & 0o777, 0o600)
+
+    def test_no_receipt_does_not_silently_start_the_pull(self):
+        before = self.head(self.work)
+        self.publish("README.md", "must not fetch\n")
+        result = self.pull(args=("--read-receipt",))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.head(self.work), before)
+        self.assertEqual(self.installs(), [])
+
+    def test_skip_and_failed_install_are_not_completion(self):
+        self.publish("pyproject.toml", '# dependency update\n')
+        tracked = self.work / "README.md"
+        old = tracked.read_text()
+        tracked.write_text(old + "local edit")
+        self.assertEqual(self.pull(args=("--record-receipt",)).returncode, 0)
+        self.assertEqual(self.receipt()["status"], "skipped")
+        tracked.write_text(old)
+        self.assertEqual(self.pull(installer_rc=1, args=("--record-receipt",)).returncode, 1)
+        row = self.receipt()
+        self.assertEqual((row["status"], row["exit_code"]), ("failed", "1"))
+        self.assertEqual(row["after"], self.head(self.upstream))
+
+    def test_gateway_publishes_full_revision_after_fast_forward(self):
+        before = self.head(self.work)
+        self.publish("README.md", "gateway revision\n")
+        result = self.pull(args=("--record-receipt",), script="gateway-task.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.git("remote", "remove", "origin", cwd=self.work)
+        row = self.receipt("gateway-task.sh")
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(row["exit_code"], "0")
+        # before and after are the checkouts observed at wrapper start and exit;
+        # they normally differ when a fast-forward occurs.
+        self.assertIsNotNone(row.get("before"))
+        self.assertIsNotNone(row.get("after"))
+
+    def test_recorded_gateway_exit_does_not_overwrite_pull_or_echo_task_arguments(self):
+        self.assertEqual(self.pull(args=("--record-receipt",)).returncode, 0)
+        result = self.pull(args=("--record-receipt", "--placeholder-value"),
+                           script="gateway-task.sh", gateway_rc=23)
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        row = self.receipt("gateway-task.sh")
+        self.assertEqual((row["status"], row["exit_code"]), ("failed", "23"))
+        self.assertEqual(row["before"], self.head(self.work))
+        self.assertNotIn("placeholder", str(row))
+        self.assertEqual(self.receipt()["exit_code"], "0")
+
+    def test_corrupted_receipt_does_not_echo_its_contents(self):
+        (self.work / ".git/auto-router-pool-pull.receipt").write_text("sensitive-fixture\n")
+        result = self.pull(args=("--read-receipt",))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("sensitive-fixture", result.stdout + result.stderr)
+
+    def test_read_never_follows_a_receipt_symlink(self):
+        receipt = self.work / ".git/auto-router-pool-pull.receipt"
+        self.assertEqual(self.pull(args=("--record-receipt",)).returncode, 0)
+        outside = self.base / "third-party-file"
+        receipt.rename(outside)
+        receipt.symlink_to(outside)
+        result = self.pull(args=("--read-receipt",))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
+    def test_default_modes_do_not_write_receipts(self):
+        self.assertEqual(self.pull().returncode, 0)
+        self.assertEqual(self.pull(script="gateway-task.sh").returncode, 0)
+        self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
+
+    def test_recording_refuses_a_local_only_commit_on_main(self):
+        path = self.work / "README.md"
+        path.write_text(path.read_text() + "local commit\n")
+        self.git("add", "README.md", cwd=self.work)
+        self.git("-c", "user.name=t", "-c", "user.email=t@t",
+                 "commit", "-qm", "local only", cwd=self.work)
+        local = self.head(self.work)
+        for script in ("git-pull.sh", "gateway-task.sh"):
+            with self.subTest(script=script):
+                result = self.pull(args=("--record-receipt",), script=script, gateway_rc=23)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(self.receipt(script)["status"], "failed")
+                self.assertEqual(self.head(self.work), local)
+
+    def test_terminating_recorded_gateway_cannot_publish_success(self):
+        started = self.base / "fake-gateway-started"
+        launcher = self.work / ".venv/bin/python"
+        launcher.write_text('#!/bin/sh\nprintf x > "$STARTED"\nexec sleep 10\n')
+        proc = subprocess.Popen(
+            ["bash", str(self.work / "scripts/gateway-task.sh"), "--record-receipt"],
+            cwd=self.work, env=dict(os.environ, STARTED=str(started)),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 4
+            while not started.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(started.exists())
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=4)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 143)
+        row = self.receipt("gateway-task.sh")
+        self.assertEqual((row["status"], row["exit_code"]), ("failed", "143"))
 
 
 if __name__ == "__main__":
