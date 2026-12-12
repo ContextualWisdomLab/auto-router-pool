@@ -703,7 +703,6 @@ def apply_plan(client, planned) -> list[dict]:
     """Write created and updated deployments; report every attempted action."""
     results = []
     created: list[str] = []
-    from .client import error_message
     for action, body in planned:
         name = body["model_name"]
         if action == "create":
@@ -724,10 +723,7 @@ def apply_plan(client, planned) -> list[dict]:
             # An update that answers 404 or 400 names a deployment the gateway
             # can no longer serve. Nothing to delete, but re-planning it every
             # tick is the loop this ledger exists to break.
-            blocked = (status == 400 and "block" in error_message(
-                (result or {}).get("error_body")
-            ))
-            if action == "update" and status in (400, 404) and not blocked:
+            if action == "update" and status == 404:
                 record["removed"] = name
         results.append(record)
     results.extend(probe_new_deployments(client, created))
