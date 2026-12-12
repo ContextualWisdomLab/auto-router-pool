@@ -635,6 +635,9 @@ class BudgetSignalTest(unittest.TestCase):
         ):
             self.assertTrue(client.budget_exceeded(text), text)
 
+    def test_hosted_vllm_too_many_requests_is_rate_limited(self):
+        self.assertTrue(client.rate_limited("Hosted_vllmException: 429 Too Many Requests"))
+
     def test_other_failures_are_not_budget(self):
         for text in (
             "insufficient_credits: no available platform credits",
