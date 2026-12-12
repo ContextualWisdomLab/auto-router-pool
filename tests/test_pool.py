@@ -806,3 +806,12 @@ class DecisionPriorityTest(unittest.TestCase):
         self.assertEqual(
             pool.decision_candidates(rows, catalog), ["unpriced", "priced"]
         )
+
+class RetiredCandidateExclusionTest(unittest.TestCase):
+    def test_classifier_and_decision_candidates_exclude_eol_groups(self):
+        rows = [
+            {"model_name": "old", "model_info": {"mode": "decision", "id": "1"}, "litellm_params": {}},
+            {"model_name": "new", "model_info": {"mode": "decision", "id": "2"}, "litellm_params": {}},
+        ]
+        self.assertEqual([item["model"] for item in pool.classifier_candidates(rows, retired={"old"})], ["new"])
+        self.assertEqual(pool.decision_candidates(rows, retired={"old"}), ["new"])

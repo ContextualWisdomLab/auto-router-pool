@@ -360,6 +360,35 @@ def report(home: Path, today: datetime.date | None = None,
     }
 
 
+def successor_map(home: Path, today: datetime.date | None = None) -> dict[str, dict]:
+    """Verified provider successors for models retired now.
+
+    A replacement is evidence, not a name heuristic: it must be recorded in
+    the retirement ledger/declaration, carry provenance, and target a model
+    that is not itself retired.  The returned value keeps the identity,
+    provenance, and lifecycle status together for audit receipts.
+    """
+    day = today or today_utc()
+    entries = merged_entries(home)
+    retired = {name for name, entry in entries.items()
+               if effective_stage(entry, day) == "retired"}
+    result: dict[str, dict] = {}
+    for name, entry in entries.items():
+        target = entry.get("replacement")
+        source = entry.get("source")
+        if (name not in retired or not isinstance(target, str) or not target
+                or target in retired or not isinstance(source, str) or not source):
+            continue
+        result[name] = {"model": target, "source": source,
+                        "status": "verified"}
+    return result
+
+
+def successor_for(home: Path, name: str, today: datetime.date | None = None) -> dict | None:
+    """Return the provider-recorded successor, never an inferred stand-in."""
+    return successor_map(home, today).get(name)
+
+
 def retired_now(home: Path, today: datetime.date | None = None) -> set[str]:
     """Model ids that must not be registered or routed any more.
 

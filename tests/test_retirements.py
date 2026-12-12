@@ -639,3 +639,24 @@ class EnforcementTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SuccessorEvidenceTest(unittest.TestCase):
+    def test_successor_identity_keeps_provenance_and_status(self):
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            write(home, retirements.LEDGER_FILE, {"models": {
+                "old": {"model": "old", "stage": "retired", "replacement": "new", "source": "provider"},
+                "new": {"model": "new", "stage": "active"},
+            }})
+            self.assertEqual(retirements.successor_for(home, "old"), {
+                "model": "new", "source": "provider", "status": "verified",
+            })
+
+    def test_missing_or_retired_successor_is_not_eligible(self):
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            write(home, retirements.LEDGER_FILE, {"models": {
+                "old": {"model": "old", "stage": "retired"},
+                "new": {"model": "new", "stage": "retired"},
+            }})
+            self.assertIsNone(retirements.successor_for(home, "old"))
