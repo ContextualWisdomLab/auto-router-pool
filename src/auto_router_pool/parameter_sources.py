@@ -86,7 +86,18 @@ def parse_reasoning(payload, *, source: str, fetched_at: str,
 
 
 def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit") -> dict:
-    """Validate and flatten explicit supported-parameter records."""
+    """Validate an explicit parameter catalogue; never infer from ``tool_call``."""
+    # models.dev's provider -> models -> card shape has tool_call, not the
+    # supported_parameters contract.  Treat it as an unsupported source rather
+    # than silently converting a boolean into a parameter list.
+    if isinstance(payload, dict) and any(
+        isinstance(v, dict) and isinstance(v.get("models"), dict)
+        for v in payload.values()
+    ) and not any("supported_parameters" in (card or {})
+                  for provider in payload.values() if isinstance(provider, dict)
+                  for card in (provider.get("models") or {}).values()
+                  if isinstance(card, dict)):
+        raise ValueError("unsupported_source_shape: models.dev tool_call is not supported_parameters")
     if isinstance(payload, dict) and isinstance(payload.get("data"), list):
         records = payload["data"]
     else:
@@ -173,7 +184,8 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
             ).timestamp()
     except (KeyError, TypeError, ValueError):
         pass
-    if name != REASONING_CACHE_NAME and not force and age is not None and 0 <= age < ttl and isinstance(old.get("models"), dict):
+    cache_valid = isinstance(old.get("models"), dict) and isinstance(old.get("fetched_at"), str)
+    if name != REASONING_CACHE_NAME and not force and age is not None and 0 <= age < ttl and cache_valid:
         return {"cached": True, "fetched_at": old["fetched_at"], "models": len(old["models"])}
     source = str(url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL)
     try:
@@ -189,6 +201,12 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
         fetched_at = _stamp(stamp)
         models = parser(payload, source=source, fetched_at=fetched_at)
     except Exception as error:
+        # A network outage must not erase usable evidence.  Keep the old cache
+        # explicitly marked stale; malformed caches remain fail-closed.
+        if cache_valid:
+            return {"cached": True, "stale": True, "source": old.get("source"),
+                    "fetched_at": old["fetched_at"], "models": len(old["models"]),
+                    "error": str(error)[:200]}
         return {"cached": False, "error": str(error)[:200], "models": 0}
     stored = {"source": source, "fetched_at": fetched_at, "match_confidence": "explicit", "models": models}
     jsonstore.write_atomic(path, stored)
@@ -307,7 +325,7 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                         f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
                         request,
                     )
-                    if result.get("error_status") is not None:
+                    if not isinstance(result, dict) or result.get("error_status") is not None:
                         changes.append({"model": row.get("model_name"), "action": "failed_reasoning"})
                         continue
                     written.setdefault(str(identifier), set()).update(patch)
@@ -344,7 +362,7 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
             continue
         if apply:
             result = client.patch(f"/model/{urllib.parse.quote(str(identifier), safe='')}/update", {"model_info": patch})
-            if result.get("error_status") is not None:
+            if not isinstance(result, dict) or result.get("error_status") is not None:
                 changes.append({"model": row.get("model_name"), "action": "failed"})
                 continue
             written.setdefault(str(identifier), set()).update(patch)
