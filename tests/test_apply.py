@@ -75,6 +75,19 @@ class ContextCapTest(unittest.TestCase):
         self.assertEqual(apply.context_drift(rows, ("auto", "auto-advisor")), ["auto"])
         self.assertEqual(apply.context_drift(rows), ["auto"])
 
+    def test_suffix_drift_flags_tier_and_default_names(self):
+        rows = [router(
+            "auto", 500000,
+            {"SIMPLE": [("small-openrouter", "low")]},
+        )]
+        rows[0]["litellm_params"]["complexity_router_config"]["default_model"] = "small-openrouter"
+        self.assertEqual(apply.suffix_drift(rows), ["auto"])
+        self.assertEqual(apply.suffix_drift(rows, ("other",)), [])
+
+    def test_suffix_drift_ignores_canonical_names(self):
+        rows = [router("auto", 500000, {"SIMPLE": [("small", "low")]})]
+        self.assertEqual(apply.suffix_drift(rows), [])
+
 
 class OutputCompatibilityTest(unittest.TestCase):
     def test_initial_retry_and_default_never_contain_a_video_group(self):
