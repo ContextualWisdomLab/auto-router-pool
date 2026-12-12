@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from auto_router_pool import assign, cli, contracts, psychometrics, tiers
 
@@ -1041,6 +1042,83 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual([tier["target"] for tier in tiers], [45.65, 57.05, 60.29])
         for tier in tiers:
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+class RequiredRoleConstructsTest(unittest.TestCase):
+    @staticmethod
+    def entry(code, agentic=None, *, price=1, **optional):
+        dims = {"code": code, **optional}
+        if agentic is not None:
+            dims["agentic"] = agentic
+        return {"index": code, "in": price, "out": price, "dims": dims}
+
+    def test_sparse_anchor_cannot_drop_a_required_construct(self):
+        roster = {
+            "sparse": {"max": self.entry(110, price=0.01)},
+            "top": {"max": self.entry(96, 95, multimodal=1)},
+            "primary": {"max": self.entry(90, 90)},
+            "runner": {"max": self.entry(80, 80)},
+            "budget": {"max": self.entry(70, 70, price=0.5)},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            chosen = assign.roles(roster, required_constructs=("code", "agentic"))
+        self.assertEqual(chosen["premium"][0], "top")
+        self.assertEqual(chosen["primary"][0], "primary")
+        self.assertNotIn("sparse", {result[0] for result in chosen.values()})
+        premium = solve.call_args.args[0]["premium"]
+        self.assertEqual(premium.floors, {"code": 96, "agentic": 95})
+
+    def test_incomplete_rungs_cannot_set_the_resolution(self):
+        roster = {
+            "top": {"max": self.entry(96, 95), "low": self.entry(80, 80)},
+            "code-only": {"max": self.entry(110), "low": self.entry(109)},
+            "primary": {"max": self.entry(90, 90)},
+            "runner": {"max": self.entry(80, 80)},
+            "budget": {"max": self.entry(70, 70, price=0.5)},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            assign.roles(roster, required_constructs=("code", "agentic"))
+        self.assertEqual(
+            solve.call_args.args[0]["premium"].floors, {"code": 80, "agentic": 80}
+        )
+
+    def test_missing_evidence_in_one_rung_fails_closed(self):
+        from auto_router_pool import aa
+
+        raw, _ = aa.parse_page(
+            '{"models":[{"slug":"raw","intelligenceIndex":95,'
+            '"frontierCode20":92,"terminalBench41":85,'
+            '"price1mInputTokens":1,"price1mOutputTokens":1}]}', "raw",
+        )
+        self.assertIn("tasks", raw["max"])
+        self.assertNotIn("dims", raw["max"])
+        roster = {
+            "raw": raw,
+            "split": {
+                "low": self.entry(95),
+                "high": {"index": 95, "in": 1, "out": 1, "dims": {"agentic": 95}},
+            },
+        }
+        with mock.patch.object(assign.optimize, "choose_pool") as solve:
+            with self.assertRaisesRegex(
+                assign.RoleAssignmentFailed,
+                "role_assignment_incomplete_constructs:agentic\\+code",
+            ):
+                assign.roles(roster, required_constructs=("code", "agentic"))
+            solve.assert_not_called()
+
+    def test_empty_or_aggregate_construct_contract_is_not_legacy(self):
+        for constructs in ((), ("intel",)):
+            with self.subTest(constructs=constructs), self.assertRaisesRegex(
+                assign.RoleAssignmentFailed, "role_assignment_invalid_constructs",
+            ):
+                assign.roles({}, required_constructs=constructs)
 
 
 if __name__ == "__main__":
