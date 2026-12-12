@@ -18,13 +18,10 @@ tool support. The verified record is ``model_info.tool_calling``::
     {"tool_calling": {"status": "supported", "verified": true,
                       "method": "tool_roundtrip", "checked_at": "..."}}
 
-An advertised claim without that record is weaker evidence, not verified proof:
-when the deployment is unverified and its model card affirmatively advertises
-function calling -- or a public model directory records a positive claim in
-``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- a tool-required
-tier may admit it and the receipt names it as ``advertised``. A verified
-``unsupported`` result always wins, and a deployment with neither a verified
-record nor an affirmative claim stays ``unknown`` and is excluded.
+A model-card flag or public directory claim remains ``advertised`` discovery
+evidence. It does not admit an unverified deployment to a tool-required tier.
+A verified ``unsupported`` result overrides these claims; without either kind
+of evidence the deployment remains ``unknown``.
 
 Reference (checked 2026-12-06, context for the current pinned engine):
 
@@ -72,10 +69,8 @@ TOOLS_NOT_REQUIRED = "not_required"
 SUPPORTED = "supported"
 UNSUPPORTED = "unsupported"
 UNKNOWN = "unknown"
-# A model card that affirmatively advertises function calling is weaker
-# evidence than a deployment round-trip: it says the model can, not that this
-# adapter and version did. It is accepted only when no verified record exists,
-# and a verified ``unsupported`` result still wins.
+# A model card or directory tells us what to probe, not what this deployment
+# can serve. A verified record overrides an advertised claim.
 ADVERTISED = "advertised"
 
 
@@ -172,9 +167,8 @@ def advertised_claim(info: dict) -> dict | None:
 
     ``tool_claims`` writes positive claims from public directories into
     ``model_info.tool_calling_advertised``. Only a positive claim counts, and
-    it is deliberately not a verified record: a deployment round-trip still
-    outranks it, and the sources travel with the claim so a receipt can name
-    the weaker evidence that admitted the member.
+    it does not verify the deployment. Sources travel with the claim so an
+    inventory or routing receipt can explain where it came from.
     """
     record = info.get("tool_calling_advertised")
     if isinstance(record, dict) and record.get("verified") is not True:
@@ -296,25 +290,22 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
-        if (
-            contract["tools"] == TOOLS_REQUIRED
-            and item.get("tools") != SUPPORTED
-            and item.get("tool_evidence") != ADVERTISED
-        ):
-            # Verified > advertised > unknown. A model card or a public model
-            # directory that says the model supports function calling resolves
-            # an unverified deployment; a verified ``unsupported`` result (or
-            # no affirmative claim) does not.
-            reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
+        if contract["tools"] == TOOLS_REQUIRED and item.get("tools") != SUPPORTED:
+            # A group can retry on any live sibling. A card or directory claim
+            # does not verify that deployment's tool round-trip.
+            status = item.get("tools") or UNKNOWN
+            if status == UNKNOWN and item.get("tool_evidence") == ADVERTISED:
+                status = ADVERTISED
+            reasons.append(f"tools_{status}:{identifier}")
     return reasons
 
 
 def group_tool_evidence(entry: dict | None) -> str:
     """The weakest tool evidence behind a group's unblocked deployments.
 
-    ``supported`` means every live deployment proved a round-trip; ``advertised``
-    means at least one was admitted on its model card alone. A caller can use
-    this to say which admitted members rest on the weaker evidence.
+    ``supported`` means every live deployment proved a round-trip. Use
+    ``advertised`` to explain weaker claims in tool-optional tiers, not to
+    authorize routing for tool-required tiers.
     """
     deployments = (
         entry if isinstance(entry, list)

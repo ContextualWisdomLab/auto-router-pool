@@ -615,6 +615,7 @@ def chat_row(name, tools=True):
             "id": name,
             "mode": "chat",
             "supports_function_calling": tools,
+            "tool_calling": {"status": "supported", "verified": True} if tools else {},
         },
     }
 
@@ -648,6 +649,10 @@ class ExplorationSlotTest(unittest.TestCase):
             tier_map[tiers.T_SIMPLE],
             [("measured", "high"), ("stealth-a", "high"), ("stealth-b", "high")],
         )
+        self.assertEqual(
+            tier_map[tiers.T_CODE],
+            [("measured", "high"), ("stealth-a", "high"), ("stealth-b", "high")],
+        )
         # Media tiers are never an exploration target.
         self.assertEqual(tier_map[tiers.T_IMAGE], [("image", "high")])
         self.assertEqual(
@@ -660,6 +665,15 @@ class ExplorationSlotTest(unittest.TestCase):
         tiers.add_exploration(
             "auto", tier_map, ["no-tools"],
             self.evidence(chat_row("no-tools", tools=False)),
+        )
+        self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
+
+    def test_a_tool_tier_rejects_a_card_only_exploration_model(self):
+        tier_map = {tiers.T_CODE: [("measured", "high")]}
+        advertised_only = chat_row("card-only")
+        del advertised_only["model_info"]["tool_calling"]
+        tiers.add_exploration(
+            "auto", tier_map, ["card-only"], self.evidence(advertised_only),
         )
         self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
 

@@ -189,8 +189,7 @@ capability in their model list, so they are not used as sources. A
 stored boolean is never overwritten, no fuzzy name matching is used, and
 `aa_base_model`/`benchmark_base` are not identity (they are scoring hints). Each
 filled row records `supports_function_calling_source` with the source, catalogue
-model id and check time, so the weaker evidence behind an admitted tool tier can
-be audited. The source payloads are cached for 24 hours under
+model id and check time, so discovery evidence can be audited. The source payloads are cached for 24 hours under
 `<home>/tool-calling-sources/`; `--refresh-tool-sources` forces a refetch, and a
 failed fetch falls back to a stale cache rather than blocking the run. Each run
 writes `<home>/tool-calling-report.json` with the per-row source and any patch or
@@ -303,11 +302,9 @@ row, because LiteLLM's `supported_endpoints`/`mode` are informational and the
 model-level helper does not prove this deployment's adapter executes a tool
 loop.
 
-Most routes never get that round-trip: the probe is rate-limited, the route is
-new, or the catalogue describes only the model. A tool-required tier then
-excludes a capable model, which is a selection loss rather than a safety gain.
-So a deployment with no verified record can be admitted on a **third-party
-directory claim** instead: `models.dev` (`tool_call`), OpenRouter's
+A deployment without that round-trip cannot enter a tool-required tier.
+**Third-party directory claims** help prioritise what to probe:
+`models.dev` (`tool_call`), OpenRouter's
 `/api/v1/models` (`tools` in `supported_parameters`) and the pinned LiteLLM
 price map (`supports_function_calling`) are fetched by
 `--sync-tool-claims` (also part of `--sync-catalogs`), matched by normalised
@@ -315,10 +312,9 @@ model name — publisher prefix, routing/effort suffix and punctuation removed,
 never fuzzy — and stored on the deployment as
 `model_info.tool_calling_advertised`. The claim keeps its sources, matched
 ids and fetch time, never overwrites a verified record, and is withdrawn
-(`status: unknown`) when no source lists the model any more. It is advertised
-evidence like a model card: `contracts.tool_status` still reports the
-round-trip only, a verified `unsupported` result always wins, and the tier
-receipt names the weaker evidence that admitted the member. The frequent
+(`status: unknown`) when no source lists the model any more. Like a model
+card, the claim is advertised evidence, not routing eligibility. A
+verified `unsupported` result always wins. The frequent
 refresh consumes the cached claims rather than calling the directories, which
 keep a 24-hour TTL.
 
