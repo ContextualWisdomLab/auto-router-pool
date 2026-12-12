@@ -699,8 +699,15 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     return planned
 
 
+PROBE_BUDGET_SECONDS = 60
+
+
 def apply_plan(client, planned) -> list[dict]:
-    """Write created and updated deployments; report every attempted action."""
+    """Write deployments and spend a bounded pass measuring new chat rows.
+
+    Rows not reached before the budget remain without measured capability keys;
+    the regular rotating missing-capability pass resumes them on later ticks.
+    """
     results = []
     created: list[str] = []
     for action, body in planned:
@@ -726,7 +733,9 @@ def apply_plan(client, planned) -> list[dict]:
             if action == "update" and status == 404:
                 record["removed"] = name
         results.append(record)
-    results.extend(probe_new_deployments(client, created))
+    results.extend(probe_new_deployments(
+        client, created, deadline=time.monotonic() + PROBE_BUDGET_SECONDS
+    ))
     return results
 
 
@@ -808,7 +817,7 @@ def _attributed(record: dict, identifier: str) -> bool:
     if not served or str(served) != str(identifier):
         return False
     final = record.get("final_served")
-    if final and str(final) != str(identifier):
+    if not final or str(final) != str(identifier):
         return False
     return True
 
@@ -896,7 +905,9 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
     return record
 
 
-def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
+def probe_new_deployments(
+    client, names, limit: int | None = None, deadline: float | None = None
+) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
     Discovery registers what the catalogue claims. The claims are often true of
@@ -912,6 +923,8 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     """
     results = []
     for name, row in _capability_rows(client, names, limit).items():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         identifier = _chat_identifier(row)
         if not identifier:
             continue

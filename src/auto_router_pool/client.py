@@ -848,8 +848,7 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         )
         if not isinstance(second, dict):
             second, second_headers = {}, {}
-        result.setdefault("final_served",
-                          second_headers.get("x-litellm-model-id"))
+        result["final_served"] = second_headers.get("x-litellm-model-id")
         sstatus = second.get("error_status")
         if sstatus is not None:
             result["roundtrip"] = False

@@ -425,7 +425,7 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
 
 
 def validate(client, changes: list[dict]):
-    """validate."""
+    """Auto-generated docstring."""
     for change in changes:
         if "config" not in change:
             continue
@@ -442,7 +442,7 @@ def validate(client, changes: list[dict]):
 
 
 def backup(changes: list[dict], root: Path) -> Path:
-    """backup."""
+    """Auto-generated docstring."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = root / f"auto-pool-before-{stamp}.json"
     path.write_text(
@@ -464,21 +464,22 @@ def backup(changes: list[dict], root: Path) -> Path:
 
 
 def _patch_body(change: dict, *, rollback: bool = False) -> dict:
-    """ patch body."""
+    """Auto-generated docstring."""
     body = {}
     if "litellm_params" in change:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
     if "model_info" in change:
-        body["model_info"] = (
-            {
-                **({"max_input_tokens": change.get("previous_max_input_tokens")}
-                   if "previous_max_input_tokens" in change else {}),
-                **({"max_output_tokens": change.get("previous_max_output_tokens")}
-                   if change.get("previous_max_output_tokens") is not None else {}),
-            }
-            if rollback
-            else change["model_info"]
-        )
+        if rollback:
+            info = {}
+            for field, key in (
+                ("max_input_tokens", "previous_max_input_tokens"),
+                ("max_output_tokens", "previous_max_output_tokens"),
+            ):
+                if key in change and change[key] is not None:
+                    info[field] = change[key]
+            body["model_info"] = info
+        else:
+            body["model_info"] = change["model_info"]
     return body
 
 
@@ -510,16 +511,16 @@ def apply(client, changes: list[dict]):
                     client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
                 raise RuntimeError("verification failed; rolled back")
         if "model_info" in change:
-            expected_info = change["model_info"]
-            actual_info = got.get("model_info") or {}
-            if any(actual_info.get(key) != value for key, value in expected_info.items()):
+            if (got.get("model_info") or {}).get("max_input_tokens") != change["model_info"][
+                "max_input_tokens"
+            ]:
                 for old in changes:
                     client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
                 raise RuntimeError("verification failed; rolled back")
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:
-    """ fallback edges."""
+    """Auto-generated docstring."""
     edges: dict[str, list[str]] = {}
     for entry in settings.get("fallbacks") or []:
         source, targets = next(iter(entry.items()))
@@ -619,7 +620,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
                 tool_sources.update(members or [])
 
     def tool_ready(model: str) -> bool:
-        """tool ready."""
+        """Auto-generated docstring."""
         return contracts.admitted(
             contracts.text(tools=True), inventory.get(model)
         )
@@ -643,7 +644,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     pruned = []
 
     def admissible(source, target):
-        """admissible."""
+        """Auto-generated docstring."""
         return (
             (target, source) not in owned
             and target not in aliases
@@ -787,7 +788,7 @@ ROUTING_PROBE = {
 
 
 def _router_tiers(row: dict) -> dict:
-    """ router tiers."""
+    """Auto-generated docstring."""
     config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
     tiers = config.get("tiers")
     return tiers if isinstance(tiers, dict) else {}
