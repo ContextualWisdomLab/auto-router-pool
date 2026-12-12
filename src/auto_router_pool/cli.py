@@ -26,6 +26,7 @@ from . import jsonstore
 from . import retirements
 from . import tool_sources
 from . import tool_verify
+from . import parameter_sources
 from . import operator_bans
 from .assign import (
     efficiency, place, unreliable,
@@ -718,6 +719,14 @@ def parse_args(argv=None):
         help="apply missing prompt_cache_key drops and exit",
     )
     parser.add_argument(
+        "--supported-parameters", action="store_true",
+        help="backfill missing supported parameters from a read-only catalogue",
+    )
+    parser.add_argument(
+        "--supported-parameters-url", default=None,
+        help="read-only supported-parameters catalogue URL",
+    )
+    parser.add_argument(
         "--repair-cooldowns", action="store_true",
         help="cap pooled cooldowns, clear only proven recoveries, and exit",
     )
@@ -815,7 +824,7 @@ def run(args) -> int:
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
-    if (args.sync_catalogs or args.sync_batch or args.maintenance
+    if (args.sync_catalogs or args.sync_batch or args.maintenance or args.supported_parameters
             or args.repair_cooldowns or args.health_report or args.retirements
             or args.tune or args.sync_tool_claims or args.tool_calling
             or args.verify_tool_calling):
@@ -863,6 +872,11 @@ def run(args) -> int:
             output["batch_sync"] = sync_batch(
                 litellm, rows, settings.home, prices=prices, apply=args.apply,
                 banned=banned_models,
+            )
+        if args.supported_parameters:
+            output["supported_parameters"] = parameter_sources.enrich(
+                litellm, rows, settings.home, apply=args.apply,
+                refresh_source=True, url=args.supported_parameters_url
             )
         if args.maintenance:
             output["prompt_cache_drop"] = prompt_cache_drop_pass(
