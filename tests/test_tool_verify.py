@@ -352,6 +352,33 @@ if __name__ == "__main__":
     unittest.main()
 
 class PreviewEvidenceTest(unittest.TestCase):
+    def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
+        rows = [
+            row("supported", "dep-supported"),
+            row("unsupported", "dep-unsupported"),
+            row("unknown", "dep-unknown"),
+        ]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=False, workers=1,
+                probe=respond({
+                    "dep-supported": {"status": "supported", "reason": "ok"},
+                    "dep-unsupported": {"status": "unsupported", "reason": "http_400"},
+                    "dep-unknown": {"status": "unknown", "reason": "timeout"},
+                }),
+            )
+            cli.apply_preview_tool_evidence(rows, report)
+
+        self.assertEqual(cli.role_tool_evidence(rows), {
+            "supported": 1.0,
+            "unsupported": 0.0,
+            "unknown": None,
+        })
+        self.assertEqual(report["written"], 0)
+        client.patch.assert_not_called()
+        client.post.assert_not_called()
+
     def test_preview_overlay_maps_verified_results_without_gateway_write(self):
         rows = [
             row("supported", "dep-supported"),
