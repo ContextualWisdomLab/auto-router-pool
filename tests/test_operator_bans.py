@@ -30,3 +30,25 @@ def test_preview_does_not_write():
     rows=[row("alpha", "a")]; client=Client(rows)
     operator_bans.enforce(client, rows, {"alpha"}, apply=False)
     assert client.calls == [] and rows[0]["model_info"]["blocked"] is True
+
+def test_readback_requires_every_expected_deployment_and_marker():
+    rows = [row("alpha", "a"), row("alpha", "b")]
+    class Partial(Client):
+        def get(self, path):
+            return {"data": [
+                {"model_name": "alpha", "model_info": {
+                    "id": "a", "blocked": True,
+                    operator_bans.MARKER: True,
+                }}
+            ]}
+    with pytest.raises(ValueError, match="readback"):
+        operator_bans.enforce(Partial(rows), rows, {"alpha"}, apply=True)
+
+
+def test_readback_requires_manual_marker():
+    rows = [row("alpha", "a")]
+    class MissingMarker(Client):
+        def get(self, path):
+            return {"data": [row("alpha", "a", blocked=True)]}
+    with pytest.raises(ValueError, match="readback"):
+        operator_bans.enforce(MissingMarker(rows), rows, {"alpha"}, apply=True)

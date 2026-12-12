@@ -34,11 +34,13 @@ def matching(rows: list[dict], banned: set[str]) -> list[dict]:
 def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[dict]:
     """Block every matching deployment, preserving registrations and identity."""
     actions = []
+    expected_deployments: set[str] = set()
     for row in matching(rows, banned):
         info = row.setdefault("model_info", {})
         deployment = info.get("id")
         if not deployment:
             raise ValueError(f"banned deployment missing id: {row.get('model_name')}")
+        expected_deployments.add(str(deployment))
         if apply and not info.get("blocked"):
             result = client.post("/model/block", {"model_id": deployment})
             if result.get("error_status") is not None:
@@ -58,12 +60,19 @@ def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[
     if apply:
         fresh = client.get("/model/info")
         read_rows = fresh.get("data") if isinstance(fresh, dict) else None
-        if not isinstance(read_rows, list) or any(
-            row.get("model_name") in banned and not (
-                (row.get("model_info") or {}).get("blocked")
-                and (row.get("model_info") or {}).get(MARKER)
-            )
+        if not isinstance(read_rows, list):
+            raise ValueError("operator ban readback failed")
+        readback = {
+            str((row.get("model_info") or {}).get("id")): row
             for row in read_rows
+            if (row.get("model_info") or {}).get("id") is not None
+        }
+        if any(
+            not (
+                (readback.get(deployment, {}).get("model_info") or {}).get("blocked")
+                and (readback.get(deployment, {}).get("model_info") or {}).get(MARKER)
+            )
+            for deployment in expected_deployments
         ):
             raise ValueError("operator ban readback failed")
         return read_rows

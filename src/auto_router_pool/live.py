@@ -437,8 +437,10 @@ def verify(fallbacks: list[dict], alive: dict, terminals: dict[str, str]) -> Non
             raise ValueError("terminal resort kept its own chain")
 
 
-def seed_unblock(client, rows: list[dict], seeds: dict, banned=frozenset()) -> list[str]:
-    """Unblock the seeded deployment of a group that is otherwise fully blocked."""
+def seed_unblock(
+    client, rows: list[dict], seeds: dict, banned=frozenset(), *, apply: bool = False
+) -> list[str]:
+    """Unblock a fully blocked seed, without overriding operator blocks."""
     id_to_row = {row["model_info"]["id"]: row for row in rows}
     unblocked = []
     banned = set(banned)
@@ -453,7 +455,8 @@ def seed_unblock(client, rows: list[dict], seeds: dict, banned=frozenset()) -> l
         if any(not (r.get("model_info") or {}).get("blocked")
                for r in rows if r["model_name"] == model_name):
             continue
-        client.post(f"/model/{deployment_id}/update", {"model_info": {"blocked": False}})
+        if apply:
+            client.post(f"/model/{deployment_id}/update", {"model_info": {"blocked": False}})
         unblocked.append(model_name)
     return unblocked
 
@@ -487,7 +490,9 @@ def main(argv=None) -> int:
     rows = models(client)
     seeded: list[str] = []
     if args.seed_file and args.seed_file.exists():
-        seeded = seed_unblock(client, rows, json.loads(args.seed_file.read_text()), banned)
+        seeded = seed_unblock(
+            client, rows, json.loads(args.seed_file.read_text()), banned, apply=args.apply
+        )
         if seeded:
             # Re-read so a seeded deployment counts towards the terminal proof.
             rows = models(client)
