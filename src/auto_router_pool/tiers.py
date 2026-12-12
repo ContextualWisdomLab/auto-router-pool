@@ -78,9 +78,9 @@ TIER_CONTRACTS = {
         T_CODE: contracts.text(tools=True),
         T_OPS: contracts.text(tools=True),
         FRONTIER: contracts.text(tools=True),
-        # An image or screen *input* still answers with text: the contract is
-        # the output family, never the input modality.
-        T_VISION: contracts.text(),
+        # An image or screen input still answers with text, but every member
+        # must also prove that it accepts multimodal input.
+        T_VISION: contracts.text(vision=True),
         T_IMAGE: contracts.media(contracts.IMAGE, contracts.IMAGES),
         T_VIDEO: contracts.media(contracts.VIDEO, contracts.VIDEOS),
     },
