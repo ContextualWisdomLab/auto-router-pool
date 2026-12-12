@@ -34,6 +34,8 @@ which model looks cheap, so the caller gets ``TokenMixUnmeasured`` instead.
 """
 from __future__ import annotations
 
+from math import isfinite
+
 from . import optimize
 from .limits import MIN_TURNS
 
@@ -581,7 +583,8 @@ def roles(ladders: dict, previous: dict | None = None,
           tools: dict | None = None, require_tools: dict | None = None,
           gaps: list | None = None,
           sources: dict | None = None,
-          quality_floors: dict | None = None) -> dict[str, tuple | None]:
+          quality_floors: dict | None = None,
+          *, required_constructs: tuple[str, ...] | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -620,8 +623,31 @@ def roles(ladders: dict, previous: dict | None = None,
     rungs = {
         name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
     }
+    dimensions = None
+    if required_constructs is not None:
+        dimensions = sorted(set(required_constructs))
+        if not dimensions or "intel" in dimensions:
+            raise RoleAssignmentFailed("role_assignment_invalid_constructs")
+        rungs = {
+            name: [
+                rung for rung in choices
+                if all(
+                    dim in rung.get("dims", {}) and isfinite(rung["dims"][dim])
+                    for dim in dimensions
+                )
+            ]
+            for name, choices in rungs.items()
+        }
+        ladders = {
+            name: {rung["effort"]: rung for rung in choices}
+            for name, choices in rungs.items()
+        }
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
+        if dimensions is not None:
+            raise RoleAssignmentFailed(
+                "role_assignment_incomplete_constructs:" + "+".join(dimensions)
+            )
         return plans
     require_role_optimizer()
 
@@ -640,7 +666,13 @@ def roles(ladders: dict, previous: dict | None = None,
     # quality population as well as the resolution calculation. Otherwise a
     # borrower's peak can raise a role floor that no selectable group can meet.
     population = selectable_peaks or peaks
-    dimensions = sorted({name for peak in population.values() for name in peak})
+    if dimensions is None:
+        dimensions = sorted({name for peak in population.values() for name in peak})
+    else:
+        peaks = {
+            name: {dim: peak[dim] for dim in dimensions}
+            for name, peak in peaks.items()
+        }
     steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of
