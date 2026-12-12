@@ -612,6 +612,31 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(without["primary"][0], "cheap-unverified")
         self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
 
+    def test_every_required_role_receives_the_tool_constraint(self):
+        roster = {
+            "cheap-unverified": ladder(max=60.0),
+            "verified-a": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "verified-b": {"max": {"index": 59.0, "in": 5, "out": 5}},
+            "verified-c": {"max": {"index": 58.0, "in": 5, "out": 5}},
+        }
+        chosen = assign.roles(
+            roster,
+            tools={
+                "cheap-unverified": None,
+                "verified-a": 1.0,
+                "verified-b": 1.0,
+                "verified-c": 1.0,
+            },
+            require_tools={
+                "premium": True,
+                "primary": True,
+                "runner_up": True,
+            },
+        )
+        for role in ("premium", "primary", "runner_up"):
+            self.assertIsNotNone(chosen[role])
+            self.assertNotEqual(chosen[role][0], "cheap-unverified")
+
     def test_a_role_that_does_not_need_tools_keeps_the_cheaper_model(self):
         chosen = assign.roles(
             {
