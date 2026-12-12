@@ -1209,7 +1209,10 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         if len(picked) < 2 and not relaxed:
             wider = slack
             if isinstance(slack, dict):
-                wider = {k: (v or 0) + (v or assign_resolution(ladders) or 0) for k, v in slack.items()}
+                # Task dimensions own their resolution. A zero gap means the
+                # measured construct has no admissible widening; borrowing the
+                # aggregate index gap would mix incomparable scales.
+                wider = {k: float(v or 0) * 2 for k, v in slack.items()}
             elif isinstance(slack, (int, float)):
                 step = assign_resolution(ladders) or 0
                 wider = float(slack) + float(step)
@@ -1222,15 +1225,15 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 admit=avail_admit,
                 report=None,
             )
-            merged = []
+            combined = []
             seen = set()
             for model, effort in list(picked) + list(retry):
                 if model in seen or model in skip:
                     continue
                 seen.add(model)
-                merged.append((model, effort))
-            if len(merged) > len(picked):
-                picked = merged
+                combined.append((model, effort))
+            if len(combined) > len(picked):
+                picked = combined
                 relaxed = True
                 # The widened retry has a lower effective floor; report the
                 # actual measured coordinates rather than the stale anchor.
