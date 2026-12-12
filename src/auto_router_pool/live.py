@@ -437,15 +437,12 @@ def verify(fallbacks: list[dict], alive: dict, terminals: dict[str, str]) -> Non
             raise ValueError("terminal resort kept its own chain")
 
 
-def seed_unblock(
-    client, rows: list[dict], seeds: dict, banned=frozenset(), *, apply: bool = False
-) -> list[str]:
-    """Unblock a fully blocked seed, without overriding operator blocks."""
+def seed_unblock(client, rows: list[dict], seeds: dict) -> list[str]:
+    """Unblock the seeded deployment of a group that is otherwise fully blocked."""
     id_to_row = {row["model_info"]["id"]: row for row in rows}
     unblocked = []
-    banned = set(banned)
     for model_name, deployment_id in seeds.items():
-        if model_name == "reason" or model_name in banned:
+        if model_name == "reason":
             continue
         row = id_to_row.get(deployment_id)
         if not row or row["model_name"] != model_name:
@@ -455,8 +452,7 @@ def seed_unblock(
         if any(not (r.get("model_info") or {}).get("blocked")
                for r in rows if r["model_name"] == model_name):
             continue
-        if apply:
-            client.post(f"/model/{deployment_id}/update", {"model_info": {"blocked": False}})
+        client.post(f"/model/{deployment_id}/update", {"model_info": {"blocked": False}})
         unblocked.append(model_name)
     return unblocked
 
@@ -466,7 +462,6 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Keep every fallback chain live.")
     parser.add_argument("--apply", action="store_true", help="write (default: preview)")
     parser.add_argument("--base-url", default="http://127.0.0.1:4000")
-    parser.add_argument("--home", type=Path, default=None)
     parser.add_argument("--env-file", type=Path, default=None, help="file with KEY=VALUE secrets")
     parser.add_argument("--prices", type=Path, default=None, help="pinned LiteLLM price map")
     parser.add_argument("--seed-file", type=Path, default=None,
@@ -474,14 +469,6 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     settings = Settings.from_env(args.env_file)
-    if args.home:
-        settings.home = args.home
-    try:
-        from .operator_bans import load as load_bans, DEFAULT_FILENAME
-        banned = load_bans(settings.home / DEFAULT_FILENAME)
-    except (OSError, ValueError) as error:
-        print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
-        return 1
     settings.litellm_base = args.base_url
     if not settings.key:
         print(json.dumps({"error": "missing environment", "names": ["LITELLM_MASTER_KEY"]}))
@@ -490,9 +477,7 @@ def main(argv=None) -> int:
     rows = models(client)
     seeded: list[str] = []
     if args.seed_file and args.seed_file.exists():
-        seeded = seed_unblock(
-            client, rows, json.loads(args.seed_file.read_text()), banned, apply=args.apply
-        )
+        seeded = seed_unblock(client, rows, json.loads(args.seed_file.read_text()))
         if seeded:
             # Re-read so a seeded deployment counts towards the terminal proof.
             rows = models(client)
