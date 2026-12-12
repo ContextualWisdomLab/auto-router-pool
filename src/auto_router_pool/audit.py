@@ -272,7 +272,9 @@ def probe_tools(client, item: dict) -> dict:
         return {"status": UNKNOWN, "reason": "unknown_unpinned"}
     from .client import probe_tool_roundtrip
 
-    answer = probe_tool_roundtrip(client, item["binding"])
+    answer = probe_tool_roundtrip(
+        client, item["binding"], expected_deployment=item["binding"]
+    )
     if answer.get("verified"):
         result = {"status": answer["status"], "reason": answer.get("reason")}
         # The follow-up is diagnostic, not part of the verdict: a supported

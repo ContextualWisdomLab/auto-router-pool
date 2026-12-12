@@ -672,7 +672,7 @@ def _better_unknown(current, candidate):
 
 
 def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NONCE,
-                         methods=None):
+                         methods=None, *, expected_deployment=None):
     """Prove this deployment accepts tools and can emit a valid call.
 
     One method is not evidence about an adapter. A provider can reject a named
@@ -693,6 +693,9 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
     ``scaledown/toolcall``; for every other model the follow-up is attempted and
     recorded as ``roundtrip``/``followup``, but a failed or empty follow-up
     keeps the record ``supported`` and does not revoke the proof. A 429/5xx is ``unknown`` with a cause, never a zero.
+
+    A deployment-pinned probe requires a matching serving ID on each response
+    used as evidence. Group-level probes can still run without that binding.
 
     The returned record is what ``model_info.tool_calling`` stores, so a later
     solve can read activation evidence instead of an advertised flag.
@@ -726,6 +729,13 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
                   "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
                   "retries": first_headers.get("x-litellm-attempted-retries")}
         status = first.get("error_status")
+        if expected_deployment is not None and (
+            (served["served"] and served["served"] != expected_deployment)
+            or (not served["served"] and (status is None or status in (400, 422)))
+        ):
+            return {"status": "unknown", "verified": False,
+                    "reason": "deployment_mismatch" if served["served"] else "deployment_id_missing",
+                    "attempts": tried + [method]}
         if status is not None:
             tried.append(method)
             if budget_exceeded(error_message(first.get("error_body"))):
@@ -846,6 +856,13 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         result.setdefault("final_served",
                           second_headers.get("x-litellm-model-id"))
         sstatus = second.get("error_status")
+        if expected_deployment is not None and (
+            (result["final_served"] and result["final_served"] != expected_deployment)
+            or (not result["final_served"])
+        ):
+            return {"status": "unknown", "verified": False,
+                    "reason": "deployment_mismatch" if result["final_served"] else "deployment_id_missing",
+                    "attempts": tried + [method]}
         if sstatus is not None:
             result["roundtrip"] = False
             result["followup"] = failure_cause(sstatus, second.get("error_body"))
