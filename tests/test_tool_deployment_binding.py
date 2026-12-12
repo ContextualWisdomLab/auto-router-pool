@@ -25,6 +25,14 @@ def reply(served, *, first):
 
 
 class DeploymentBindingTest(unittest.TestCase):
+    def test_first_response_404_without_identity_fails_closed(self):
+        result = probe_tool_roundtrip(
+            Replies(({"error_status": 404}, {})),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["reason"], "deployment_id_missing")
+        self.assertFalse(result["verified"])
+
     def test_followup_errors_without_identity_fail_closed(self):
         for status in (400, 404, 422):
             with self.subTest(status=status):

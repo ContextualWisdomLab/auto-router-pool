@@ -731,7 +731,7 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         status = first.get("error_status")
         if expected_deployment is not None and (
             (served["served"] and served["served"] != expected_deployment)
-            or (not served["served"] and (status is None or status in (400, 422)))
+            or (not served["served"] and (status is None or status in (400, 404, 422)))
         ):
             return {"status": "unknown", "verified": False,
                     "reason": "deployment_mismatch" if served["served"] else "deployment_id_missing",
