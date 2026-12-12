@@ -812,7 +812,7 @@ def decision_catalog(catalog: dict | None) -> list[dict]:
 
 
 def classifier_candidates(rows: list[dict], catalog: dict | None = None,
-                          scores: dict | None = None) -> list[dict]:
+                          scores: dict | None = None, retired=()) -> list[dict]:
     """Every group that can answer a decision request, and whether it can now.
 
     A decision model is reported as ``exclusive``; a chat model that also serves
@@ -820,12 +820,15 @@ def classifier_candidates(rows: list[dict], catalog: dict | None = None,
     must never fill a tier. A measured Decision Index is carried along so the
     summary shows what the ordering was based on.
     """
+    excluded = set(retired or ())
     groups: dict[str, list[dict]] = {}
     for row in rows:
         groups.setdefault(row["model_name"], []).append(row)
     only = set(decision_models(rows))
     out = []
     for name, group in sorted(groups.items()):
+        if name in excluded:
+            continue
         if not any(supports_decisions(row, catalog) for row in group):
             continue
         entry = {
@@ -843,7 +846,7 @@ def classifier_candidates(rows: list[dict], catalog: dict | None = None,
 
 
 def decision_candidates(rows: list[dict], catalog: dict | None = None,
-                        scores: dict | None = None) -> list[str]:
+                        scores: dict | None = None, retired=()) -> list[str]:
     """Every decision-capable group with an unblocked deployment, in preference order.
 
     The router asks one question -- which tier -- and a decision endpoint answers
@@ -857,12 +860,14 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
     original input price, then name. The 128k solver floor does not apply: the
     classifier reads a short prompt, not the request.
     """
+    excluded = set(retired or ())
     groups: dict[str, list[dict]] = {}
     for row in rows:
         groups.setdefault(row["model_name"], []).append(row)
     only = set(decision_models(rows))
     capable = [
         name for name, group in groups.items()
+        if name not in excluded
         if any(supports_decisions(row, catalog) for row in group)
         and any(not (row.get("model_info") or {}).get("blocked") for row in group)
     ]

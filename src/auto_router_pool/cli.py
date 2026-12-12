@@ -1917,7 +1917,7 @@ def run(args) -> int:
     for row in rows:
         name = row.get("model_name")
         info = row.get("model_info") or {}
-        if not name or info.get("blocked") or name in default_candidates:
+        if not name or info.get("blocked") or name in excluded_models or name in default_candidates:
             continue
         if info.get("mode") not in (None, "chat"):
             continue
@@ -1968,7 +1968,7 @@ def run(args) -> int:
     decision_cache_path = settings.home / "auto-pool-decision-cache.json"
     decision_cache = load_json(decision_cache_path)
     capable = [
-        item["model"] for item in classifier_candidates(rows, catalog)
+        item["model"] for item in classifier_candidates(rows, catalog, retired=excluded_models)
         if item["usable"]
     ]
     decision_scores: dict[str, float] = {}
@@ -1987,7 +1987,7 @@ def run(args) -> int:
             status.setdefault(name, f"benchmark_{reason}")
 
     decision = None
-    for candidate in decision_candidates(rows, catalog, decision_scores):
+    for candidate in decision_candidates(rows, catalog, decision_scores, retired=excluded_models):
         ok, reason = probe_decision_choice(litellm, candidate)
         if ok:
             decision = candidate
