@@ -1118,7 +1118,8 @@ def _run_locked(args, settings: Settings) -> int:
             )
         if args.sync_catalogs:
             output["catalogs"] = sync_provider_catalogs(
-                litellm, settings.home, rows, prices, apply=args.apply
+                litellm, settings.home, rows, prices, apply=args.apply,
+                banned=banned_models,
             )
             output["cliproxy_recovery"] = cliproxy_recovery_sweep(
                 litellm, rows,
