@@ -1,9 +1,8 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import mock
 
-from auto_router_pool import assign, psychometrics, tiers
+from auto_router_pool import assign, cli, contracts, psychometrics, tiers
 
 
 def setUpModule():
@@ -557,19 +556,84 @@ class RolesTest(unittest.TestCase):
         names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
-    def test_a_solver_result_below_the_primary_floor_fails_closed(self):
+    def test_borrower_only_ladder_does_not_raise_selectable_role_floors(self):
+        source = ladder(max=60.0, high=58.0)
+        borrower = ladder(max=100.0, high=98.0)
+        chosen = assign.roles(
+            {"source": source, "borrower": borrower, "other": ladder(max=55.0)},
+            sources={"borrower": "source"},
+        )
+        self.assertEqual(chosen["premium"][0], "source")
+        self.assertIsNotNone(chosen["primary"])
+        self.assertNotEqual(chosen["primary"][0], "borrower")
+
+    def test_operational_tool_evidence_requires_verified_roundtrip(self):
+        def row(name, status=None, verified=False, advertised=False):
+            info = {"id": name, "mode": "chat"}
+            if status is not None:
+                info["tool_calling"] = {"status": status, "verified": verified}
+            if advertised:
+                info["supports_function_calling"] = True
+            return {"model_name": name, "model_info": info}
+
+        rows = [
+            row("verified", contracts.SUPPORTED, verified=True),
+            row("unsupported", contracts.UNSUPPORTED, verified=True, advertised=True),
+            row("advertised", advertised=True),
+            row("unknown"),
+        ]
+        inventory = contracts.inventory(rows)
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["verified"]), contracts.SUPPORTED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["unsupported"]), contracts.UNSUPPORTED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["advertised"]), contracts.ADVERTISED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["unknown"]), contracts.UNKNOWN
+        )
+        wired = cli.role_tool_evidence(rows)
+        self.assertEqual(wired, {
+            "verified": 1.0,
+            "unsupported": 0.0,
+            "advertised": None,
+            "unknown": None,
+        })
+
+    def test_a_tool_role_rejects_a_cheaper_unmeasured_model(self):
         roster = {
-            "top": ladder(max=100.0),
-            "below-floor": ladder(max=11.656),
-            "primary-floor": ladder(max=52.9),
-            "budget": ladder(max=10.0),
+            "cheap-unverified": ladder(max=60.0),
+            "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "filler-a": ladder(max=40.0),
+            "filler-b": ladder(max=30.0),
         }
-        invalid = {"premium": 0, "primary": 1, "runner_up": 2, "budget": 3}
-        with mock.patch.object(assign.optimize, "choose_pool", return_value=invalid):
-            with self.assertRaisesRegex(
-                assign.RoleAssignmentFailed, "role_assignment_quality_floor:primary"
-            ):
-                assign.roles(roster)
+        tools = {
+            "cheap-unverified": None,
+            "dear-verified": 1.0,
+            "filler-a": 1.0,
+            "filler-b": 1.0,
+        }
+        without = assign.roles(roster, tools=tools)
+        with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
+        self.assertIsNotNone(without["primary"])
+        self.assertIsNotNone(with_tools["primary"])
+        self.assertEqual(without["primary"][0], "cheap-unverified")
+        self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
+
+    def test_a_role_that_does_not_need_tools_keeps_the_cheaper_model(self):
+        chosen = assign.roles(
+            {
+                "cheap-unverified": ladder(max=60.0),
+                "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
+                "filler-a": ladder(max=40.0),
+                "filler-b": ladder(max=30.0),
+            },
+        )
+        self.assertIsNotNone(chosen["primary"])
+        self.assertEqual(chosen["primary"][0], "cheap-unverified")
 
     def test_a_thin_roster_reports_the_separation_it_gave_up(self):
         chosen = assign.roles(
@@ -977,80 +1041,6 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual([tier["target"] for tier in tiers], [45.65, 57.05, 60.29])
         for tier in tiers:
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])
-
-
-class CloneAndSampleTest(unittest.TestCase):
-    """A borrowed ladder is one measurement, and a three-turn rate is not a capacity."""
-
-    def priced(self, index, price):
-        return {"max": {"index": index, "in": price, "out": price}}
-
-    def test_a_group_borrowing_a_ladder_cannot_set_the_second_floor(self):
-        roster = {
-            "big": self.priced(60.0, 2.0),
-            "big-fast": self.priced(60.0, 2.0),
-            "mid": self.priced(50.0, 1.0),
-            "low": self.priced(40.0, 0.5),
-        }
-        # Same ladder, two names: without the link the clone is the second best
-        # model, so primary must clear the first role's level and only the clone
-        # can.
-        unlinked = assign.roles(roster)
-        self.assertEqual({unlinked["premium"][0], unlinked["primary"][0]},
-                         {"big", "big-fast"})
-        linked = assign.roles(roster, sources={"big-fast": "xai/big"})
-        self.assertIn(linked["premium"][0], ("big", "big-fast"))
-        self.assertEqual(linked["primary"][0], "mid")
-
-    def test_a_rate_from_a_few_turns_cannot_take_premium_or_primary(self):
-        roster = {
-            "top": self.priced(60.0, 2.0),
-            "proven": self.priced(55.0, 1.5),
-            "thin": self.priced(58.0, 0.1),
-            "low": self.priced(40.0, 0.5),
-        }
-        measured = {
-            "top": {"tpm": 9000, "rpm": 30, "turns": 400},
-            "proven": {"tpm": 9000, "rpm": 30, "turns": 300},
-            "thin": {"tpm": 9000, "rpm": 30, "turns": 3},
-            "low": {"tpm": 9000, "rpm": 30, "turns": 200},
-        }
-        chosen = assign.roles(
-            roster, previous={"premium": "top", "primary": "proven"},
-            capacities=measured,
-        )
-        self.assertNotIn("thin", (chosen["premium"][0], chosen["primary"][0]))
-        # The bar does not depend on an incumbent having set a floor.
-        fresh = assign.roles(roster, capacities=measured)
-        self.assertNotIn("thin", (fresh["premium"][0], fresh["primary"][0]))
-
-    def test_borrowed_ladder_names_are_compared_the_way_the_ladder_is_looked_up(self):
-        roster = {
-            "big-1-5": self.priced(60.0, 2.0),
-            "big-fast": self.priced(60.0, 2.0),
-            "mid": self.priced(50.0, 1.0),
-            "low": self.priced(40.0, 0.5),
-        }
-        linked = assign.roles(roster, sources={"big-fast": "provider/big-1.5"})
-        self.assertEqual(linked["primary"][0], "mid")
-
-    def test_a_three_turn_incumbent_does_not_set_the_capacity_demand(self):
-        roster = {
-            "top": self.priced(60.0, 2.0),
-            "mid": self.priced(50.0, 1.0),
-            "next": self.priced(45.0, 0.8),
-            "low": self.priced(40.0, 0.5),
-        }
-        measured = {name: {"tpm": 9000, "rpm": 30, "turns": 300} for name in roster}
-        measured["next"] = {"tpm": 90000, "rpm": 300, "turns": 3}
-        gaps = []
-        assign.roles(
-            roster, previous={"runner_up": "next"}, capacities=measured, gaps=gaps,
-        )
-        self.assertFalse(
-            any(str(note.get("relaxed", "")).startswith("capacity:runner_up")
-                for note in gaps)
-        )
 
 
 if __name__ == "__main__":

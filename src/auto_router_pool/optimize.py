@@ -130,12 +130,15 @@ class Goal:
         tools, tool_missing = self._optional(self.tools)
         self.tools = tools
         if self.require_tools:
+            # An unmeasured tool column cannot satisfy the tool row. Ban it
+            # here so a padded 0 is not read as a verified negative that a
+            # later relaxation could treat as measured.
             self.banned = [
                 was or missed for was, missed in zip(self.banned, tool_missing)
             ]
 
     def _column(self, values):
-        """ column."""
+        """Auto-generated docstring."""
         size = len(self.names)
         column = [float(value) for value in values]
         missing = [False] * min(len(column), size)
@@ -145,7 +148,11 @@ class Goal:
         return column[:size], (missing + [False] * size)[:size]
 
     def _optional(self, values):
-        """Return values and missing markers without treating None as measured 0."""
+        """``(column, missing)`` where ``None`` stays missing, unlike ``_column``.
+
+        A tool probe that never ran is not a measured 0. Padding with 0 would
+        let a tool floor of 0 admit the unmeasured candidate.
+        """
         size = len(self.names)
         column = []
         missing = []
@@ -159,7 +166,7 @@ class Goal:
         return column, missing
 
     def column(self, name: str) -> list[float]:
-        """column."""
+        """Auto-generated docstring."""
         return list(getattr(self, name))
 
     def run_usd(self) -> list[float]:
@@ -177,7 +184,7 @@ class Goal:
         ]
 
     def __len__(self) -> int:
-        """  len  ."""
+        """Auto-generated docstring."""
         return len(self.names)
 
 
@@ -210,7 +217,7 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """constrain."""
+        """Auto-generated docstring."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -278,7 +285,7 @@ def _pool_rows(goals: dict, pairs: list):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """constrain."""
+        """Auto-generated docstring."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -352,14 +359,6 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     rows, lows, highs, constrain = _pool_rows(goals, pairs)
 
     # Every floor is a row of its own, per role and per construct.
-    # Tool support is a hard row here too; choose_pool must enforce the same
-    # contract as single-role choose(), including every relaxation.
-    for role, goal in goals.items():
-        if goal.require_tools:
-            constrain(
-                [goal.tools[index] if owner == role else 0.0
-                 for owner, index in pairs], low=1.0
-            )
     for role, goal in goals.items():
         for name, floor in (goal.floors or {}).items():
             index_column = goal.dims.get(name)
@@ -385,6 +384,17 @@ def choose_pool(goals: dict, volumes: dict | None = None,
                 float((goal.evidence or {}).get(name) or 0.0),
             ))
             constrain(row, low=float(need))
+
+    # One row per tool-required role: the selected rung's verified tool bit
+    # must be 1. Money stays the objective.
+    for role, goal in goals.items():
+        if not goal.require_tools:
+            continue
+        row = [0.0] * len(pairs)
+        for position, (owner, index) in enumerate(pairs):
+            if owner == role:
+                row[position] = goal.tools[index]
+        constrain(row, low=1.0)
 
     # A model holds one role. The rows are written per *pair* of roles and
     # grouped by how important that separation is, so an infeasible roster can
@@ -429,7 +439,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             constrain(row, 1.0, 1.0)
 
     def solve(active_rows, active_lows, active_highs):
-        """solve."""
+        """Auto-generated docstring."""
         result = milp(
             c=cost,
             constraints=LinearConstraint(
@@ -441,7 +451,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         return result if result.success else None
 
     def without(drop):
-        """without."""
+        """Auto-generated docstring."""
         keep = [index for index in range(len(rows)) if index not in drop]
         return (
             [rows[index] for index in keep],

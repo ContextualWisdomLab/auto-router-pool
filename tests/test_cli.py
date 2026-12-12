@@ -97,6 +97,18 @@ class CatalogueTest(unittest.TestCase):
                          ["brand-2-sol"])
 
 
+class ExcludedModelsTest(unittest.TestCase):
+    def test_removed_group_is_kept_when_a_sibling_deployment_is_live(self):
+        rows = [
+            {"model_name": "shared", "model_info": {"id": "dep-2"}},
+            {"model_name": "other", "model_info": {"id": "dep-3"}},
+        ]
+        self.assertEqual(
+            cli.active_excluded_models(rows, removed={"shared", "gone"}),
+            {"gone"},
+        )
+
+
 class ExplorationTest(unittest.TestCase):
     @staticmethod
     def chat(name):
