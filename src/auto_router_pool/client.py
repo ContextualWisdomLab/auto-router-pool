@@ -118,7 +118,7 @@ def budget_exceeded(error) -> bool:
 # A body can name both -- "Rate limit exceeded for model budget-chat" -- so the
 # status and the phrase have to be read together.
 RATE_LIMIT_MARKERS = (
-    "429", "rate limit", "rate_limit", "usage limit", "cooling down",
+    "429", "rate limit", "rate_limit", "too many requests", "usage limit", "cooling down",
 )
 # The wording only. A bare ``429`` in a body can be a cost figure -- LiteLLM
 # renders ``Current cost: 4.429`` -- so a caller that already knows the status,
