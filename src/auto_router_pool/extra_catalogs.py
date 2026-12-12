@@ -2187,6 +2187,7 @@ def plan_credential_models(
     prices: dict | None = None,
     retired: set[str] | None = None,
     skip_ids: set[str] | None = None,
+    banned: set[str] | None = None,
     max_per_credential: int = CREDENTIAL_PER_CAP,
 ) -> list[tuple[str, dict]]:
     """Plan LiteLLM deployments for eligible models discovered on a credential."""
@@ -2195,6 +2196,7 @@ def plan_credential_models(
     prices = prices or {}
     retired = retired or set()
     skip_ids = skip_ids or set()
+    banned = banned or set()
     prefix, custom_provider, effective_base = credential_transport(provider, api_base)
 
     all_ids = {
@@ -2231,7 +2233,7 @@ def plan_credential_models(
         mode = str(model.get("mode") or "chat").lower()
         if not credential_model_eligible(uid, mode, retired, all_ids, provider=provider):
             continue
-        if uid in manual_ids:
+        if uid in manual_ids or uid in banned or catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0]) in banned:
             continue
         seen_ids.add(uid)
         tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
@@ -2406,9 +2408,11 @@ def sync_unused_credentials(
     probe=None,
     discover=None,
     now: float | None = None,
+    banned: set[str] | None = None,
 ) -> dict:
     """Discover and register usable models for unused LiteLLM credentials."""
     prices = prices or {}
+    banned = banned or set()
     now_ts = time.time() if now is None else float(now)
     creds_resp = client.get("/credentials")
     if creds_resp.get("error_status") is not None:
@@ -2498,7 +2502,7 @@ def sync_unused_credentials(
         try:
             planned = plan_credential_models(
                 cred_name, provider, api_base, models, working_rows,
-                prices=prices, retired=retired, skip_ids=set(),
+                prices=prices, retired=retired, skip_ids=set(), banned=banned,
             )
         except ValueError as exc:
             per_credential[cred_name] = {"provider": provider, "error": str(exc)}
@@ -2863,9 +2867,10 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
 
 
 def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
-             apply: bool = False) -> dict:
+             apply: bool = False, banned: set[str] | None = None) -> dict:
     """Run every provider catalogue, keeping one failure from hiding the rest."""
     prices = prices or {}
+    banned = banned or set()
 
     def stealth_sync():
         # A preceding LM Studio sync can register a name that this planner would
@@ -2888,7 +2893,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
             current_rows = response.get("data")
             if response.get("error_status") is not None or not isinstance(current_rows, list):
                 raise RuntimeError("could not refresh registry before credential sync")
-        return sync_unused_credentials(client, home, current_rows, prices, apply)
+        return sync_unused_credentials(client, home, current_rows, prices, apply=apply, banned=banned)
 
     output = {}
     for name, call in (
