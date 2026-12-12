@@ -119,27 +119,13 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload, wav)
 
-    def test_a_transport_failure_is_a_sanitized_result(self):
+    def test_a_transport_failure_is_a_result(self):
         def broken(method, path, body):
-            raise TimeoutError("private gateway address")
+            raise TimeoutError("no answer")
 
         results = endpoints.report(broken, "auto", ("chat",))
         self.assertFalse(results["chat"]["ok"])
-        self.assertEqual(results["chat"]["reason"], "transport_error")
-        self.assertNotIn("TimeoutError", results["chat"]["reason"])
-        self.assertNotIn("private gateway address", results["chat"]["reason"])
-
-    def test_default_http_sanitizes_transport_failure(self):
-        with mock.patch.object(
-            endpoints.urllib.request, "urlopen",
-            side_effect=ConnectionError("private gateway address"),
-        ):
-            status, payload = endpoints.default_http("http://gateway.test", "k")(
-                "POST", "/v1/chat/completions", {"model": "m"},
-            )
-
-        self.assertEqual(status, 0)
-        self.assertEqual(payload, {"error": {"message": "transport_error"}})
+        self.assertIn("TimeoutError", results["chat"]["reason"])
 
     def test_report_asks_every_family(self):
         seen = []

@@ -284,6 +284,18 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("near", code)
         self.assertNotIn("far", code)
 
+    def test_best_live_floor_honors_caps_and_task_vectors(self):
+        # A high-scoring rung over the price/index ceiling cannot relax the
+        # floor. When the floor is absent, task dimensions remain a vector.
+        ladders = {
+            "over": {"max": {"index": 90.0, "in": 100.0, "out": 100.0,
+                               "dims": {"code": 90.0, "reasoning": 80.0}}},
+            "live": {"max": {"index": 70.0, "in": 1.0, "out": 1.0,
+                               "dims": {"code": 70.0, "reasoning": 60.0}}},
+        }
+        floor = tiers._best_live_floor(ladders, None, caps=(0.1, 0.1))
+        self.assertEqual(floor, {"code": 70.0, "reasoning": 60.0})
+
     def test_a_complete_task_scale_sets_tier_membership(self):
         # Aggregate index says the opposite: hero is weak overall but strongest
         # on the task, weak is strong overall but fails the task floor.

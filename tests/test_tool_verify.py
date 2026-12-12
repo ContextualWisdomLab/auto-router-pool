@@ -355,6 +355,7 @@ class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_overlay_maps_verified_results_without_gateway_write(self):
         rows = [
             row("supported", "dep-supported"),
+            row("supported-alias", "dep-supported"),
             row("unsupported", "dep-unsupported"),
             row("unknown", "dep-unknown"),
             row("advertised", "dep-advertised", supports_function_calling=True),
@@ -372,6 +373,7 @@ class PreviewEvidenceTest(unittest.TestCase):
         cli.apply_preview_tool_evidence(rows, report)
         evidence = cli.role_tool_evidence(rows)
         self.assertEqual(evidence["supported"], 1.0)
+        self.assertEqual(evidence["supported-alias"], 1.0)
         self.assertEqual(evidence["unsupported"], 0.0)
         self.assertIsNone(evidence["unknown"])
         self.assertIsNone(evidence["advertised"])

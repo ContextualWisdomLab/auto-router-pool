@@ -247,6 +247,20 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 131072)
         self.assertEqual(client.patches, [{"model_info": {"max_input_tokens": 131072}}])
 
+    def test_rollback_restores_both_context_caps(self):
+        change = {
+            "previous": {}, "previous_max_input_tokens": 500000,
+            "previous_max_output_tokens": 12000,
+            "litellm_params": {},
+            "model_info": {"max_input_tokens": 131072, "max_output_tokens": 4096},
+        }
+        self.assertEqual(
+            apply._patch_body(change, rollback=True),
+            {"litellm_params": {}, "model_info": {
+                "max_input_tokens": 500000, "max_output_tokens": 12000,
+            }},
+        )
+
     def test_verification_failure_rolls_back(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)

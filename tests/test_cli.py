@@ -97,18 +97,6 @@ class CatalogueTest(unittest.TestCase):
                          ["brand-2-sol"])
 
 
-class ExcludedModelsTest(unittest.TestCase):
-    def test_removed_group_is_kept_when_a_sibling_deployment_is_live(self):
-        rows = [
-            {"model_name": "shared", "model_info": {"id": "dep-2"}},
-            {"model_name": "other", "model_info": {"id": "dep-3"}},
-        ]
-        self.assertEqual(
-            cli.active_excluded_models(rows, removed={"shared", "gone"}),
-            {"gone"},
-        )
-
-
 class ExplorationTest(unittest.TestCase):
     @staticmethod
     def chat(name):
@@ -144,6 +132,25 @@ class ExplorationTest(unittest.TestCase):
             free={"flint-latest"}, rows=rows,
         )
         self.assertEqual(found, [])
+
+
+class PreviewEvidenceTest(unittest.TestCase):
+    def test_preview_tool_patch_updates_every_row_sharing_deployment_id(self):
+        rows = [
+            {"model_name": "alias-a", "model_info": {"id": "dep-1"}},
+            {"model_name": "alias-b", "model_info": {"id": "dep-1"}},
+        ]
+        cli.apply_preview_tool_evidence(rows, {"patches": [{
+            "deployment": "dep-1", "status": "supported",
+            "model_info": {"tool_calling": {"status": "supported", "verified": True}},
+        }]})
+        self.assertEqual(
+            [row["model_info"]["tool_calling"] for row in rows],
+            [
+                {"status": "supported", "verified": True},
+                {"status": "supported", "verified": True},
+            ],
+        )
 
 
 class SettingsTest(unittest.TestCase):

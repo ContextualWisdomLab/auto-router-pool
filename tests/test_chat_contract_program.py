@@ -8,9 +8,10 @@ Observed: ``auto`` was applied with image/video tiers only; its catch-all
 model with ``reasoning.effort``, and a group with "No deployments available".
 Each test below pins one constraint of the program, not a patch.
 """
+import json
 import unittest
 
-from auto_router_pool import apply, assign, tiers
+from auto_router_pool import apply, assign, contracts, tiers
 from test_apply import model, router
 
 
@@ -275,6 +276,155 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertEqual(refused[0]["reason"], "no_text_tier")
         self.assertFalse(tiers.publishable("auto-classify", plan, {"gpt-6-luna"}))
         self.assertEqual(tiers.redundant(plan, units={"gpt-6-luna": 0}), {})
+
+    def test_a_live_sibling_fills_a_text_tier_when_floor_members_are_unavailable(self):
+        # 2026-12-07 10:50 KST: the text tier held only gpt-6-luna and
+        # minimax-m3.1-flash, both in cooldown with no available deployments.
+        # The membership program had already excluded them from the default
+        # slot, but not from the tier, so publishable() refused the empty map
+        # and the dead config stayed live (429). A live sibling below the
+        # floor must be admitted when the floor-qualified set has x = 0.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "minimax-m3.1-flash": {"low": {"index": 19.0, "in": 0.5, "out": 0.5}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        dead = {"gpt-6-luna", "minimax-m3.1-flash"}
+        gaps, constraints = [], []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            gaps=gaps, constraints=constraints, unavailable=dead,
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["nemotron-3.5-lightning"])
+        self.assertTrue(constraints[0]["feasible"])
+        self.assertEqual(constraints[0]["relaxed"], "availability_floor")
+        self.assertEqual(constraints[0]["relaxed_floor"], 14.0)
+        self.assertNotIn("gpt-6-luna", names)
+        self.assertNotIn("minimax-m3.1-flash", names)
+        json.dumps(constraints[0])
+        json.dumps(gaps)
+        # After redundant() the published text tier still has a live unit.
+        kept = tiers.redundant(
+            built,
+            {"gpt-6-luna": 0, "minimax-m3.1-flash": 0, "nemotron-3.5-lightning": 3},
+        )
+        self.assertIn(tiers.T_CHAT, kept)
+        self.assertTrue(tiers.publishable("auto", kept, dead))
+
+    def test_a_live_floor_member_is_not_replaced_by_a_below_floor_sibling(self):
+        # Floor relaxation is only for availability 0, not a way to promote a
+        # cheaper model when a qualifying live member already exists.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True, constraints=constraints,
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["gpt-6-luna"])
+        self.assertNotIn("relaxed", constraints[0])
+
+    def test_an_all_unavailable_roster_still_withholds_the_text_tier(self):
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        dead = {"gpt-6-luna", "nemotron-3.5-lightning"}
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True, unavailable=dead,
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+        self.assertFalse(tiers.publishable("auto", built, dead))
+
+    def test_a_dead_below_floor_model_does_not_relax_the_floor(self):
+        # floor 18, a live model at 14, a dead model at 15: nobody reached
+        # the floor. The dead model's availability 0 must not open the
+        # tier to the live 14 sibling (the previous trigger fired on any
+        # no_deployment_evidence receipt).
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead-below": {"low": {"index": 15.0, "in": 0.5, "out": 0.5}},
+            "live-weaker": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            constraints=constraints, unavailable={"dead-below"},
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+        self.assertFalse(constraints[0]["feasible"])
+        self.assertNotIn("relaxed", constraints[0])
+        self.assertFalse(tiers.publishable("auto", built, {"dead-below"}))
+
+    def test_relaxed_floor_is_the_best_live_score_not_the_cheapest(self):
+        # After relaxation the bar is the strongest live candidate, so a
+        # cheaper weaker model does not lead a hard tier.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-strong": {"low": {"index": 16.0, "in": 0.8, "out": 0.8}},
+            "live-cheap": {"low": {"index": 10.0, "in": 0.01, "out": 0.01}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            constraints=constraints, unavailable={"gpt-6-luna"},
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["live-strong"])
+        self.assertEqual(constraints[0]["relaxed"], "availability_floor")
+        self.assertEqual(constraints[0]["relaxed_floor"], 16.0)
+        json.dumps(constraints[0])
+
+    def test_template_path_refills_a_dead_text_tier_with_a_live_sibling(self):
+        # auto_tiers / a focus template can name only unavailable members
+        # without going through derived_tiers (no floors). The final
+        # availability pass must still add a live sibling.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        plan = {tiers.T_CHAT: [("gpt-6-luna", "low")]}
+        filled = tiers._enforce_availability(
+            "auto", plan, {"gpt-6-luna"},
+            ladders=ladders, mix=mix, allow=lambda tier, model: True,
+        )
+        self.assertEqual(
+            [model for model, _ in filled[tiers.T_CHAT]],
+            ["nemotron-3.5-lightning"],
+        )
+
+    def test_availability_refill_precedes_contract_filtering(self):
+        # A dead template member may fail its output contract. Refill first so
+        # its live text sibling is not lost when the contract pass runs.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead-image": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-chat": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        evidence = contracts.inventory([
+            {"model_name": "dead-image", "model_info": {"id": "dead-image", "mode": "image"}},
+            {"model_name": "live-chat", "model_info": {"id": "live-chat", "mode": "chat", "supports_function_calling": True}},
+        ])
+        plan = {tiers.T_CHAT: [("dead-image", "low")]}
+        filled = tiers._enforce_availability(
+            "auto", plan, {"dead-image"}, ladders=ladders, mix=mix,
+            allow=lambda tier, model: True, evidence=evidence,
+        )
+        filtered = tiers._enforce_contracts("auto", filled, evidence)
+        self.assertEqual([model for model, _ in filtered[tiers.T_CHAT]], ["live-chat"])
 
 
 if __name__ == "__main__":

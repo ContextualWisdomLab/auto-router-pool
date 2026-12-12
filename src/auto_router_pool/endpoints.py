@@ -45,7 +45,7 @@ def _multipart(name: str, audio: bytes) -> tuple[bytes, str]:
 
 
 def silence(seconds: float = 1.0, rate: int = 16000) -> bytes:
-    """Auto-generated docstring."""
+    """silence."""
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as handle:
         handle.setnchannels(1)
@@ -109,8 +109,6 @@ def verdict(family: str, status: int, payload) -> tuple[bool, str]:
     transcription is a chat deployment answering an image request, which is the
     failure this check exists to catch.
     """
-    if status == 0:
-        return False, "transport_error"
     if status >= 400:
         detail = payload
         if isinstance(payload, dict):
@@ -156,7 +154,7 @@ def default_http(base: str | None = None, key: str | None = None, timeout: float
     token = key or os.environ.get("LITELLM_MASTER_KEY") or ""
 
     def call(method: str, path: str, body=None) -> tuple[int, object]:
-        """Auto-generated docstring."""
+        """call."""
         data = None
         headers = {"Authorization": f"Bearer {token}"}
         if body is not None:
@@ -181,8 +179,8 @@ def default_http(base: str | None = None, key: str | None = None, timeout: float
                 return error.code, json.loads(raw)
             except ValueError:
                 return error.code, raw[:200].decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001 - a transport failure is a result
-            return 0, {"error": {"message": "transport_error"}}
+        except Exception as error:  # noqa: BLE001 - a transport failure is a result
+            return 0, {"error": {"message": f"{type(error).__name__}: {error}"}}
     return call
 
 
@@ -193,8 +191,8 @@ def report(http, name: str, families=FAMILIES) -> dict:
         method, path, body = request(name, family)
         try:
             status, payload = http(method, path, body)
-        except Exception:  # noqa: BLE001 - report, never raise
-            results[family] = {"ok": False, "reason": "transport_error"}
+        except Exception as error:  # noqa: BLE001 - report, never raise
+            results[family] = {"ok": False, "reason": f"{type(error).__name__}: {error}"}
             continue
         ok, reason = verdict(family, status, payload)
         results[family] = {"ok": ok, "status": status, "reason": reason}
@@ -202,7 +200,7 @@ def report(http, name: str, families=FAMILIES) -> dict:
 
 
 def main(argv=None) -> int:
-    """Auto-generated docstring."""
+    """main."""
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)

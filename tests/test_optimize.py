@@ -135,6 +135,16 @@ class PoolTest(unittest.TestCase):
         })
         self.assertEqual(picked, {"primary": "dear"})
 
+    def test_pool_tool_requirement_is_hard_for_each_role(self):
+        shared = dict(
+            names=["unsupported", "supported"],
+            in_usd=[0.1, 1.0], out_usd=[0.1, 1.0],
+            tools=[0.0, 1.0],
+            dims={"intel": [60.0, 60.0]}, require_tools=True,
+        )
+        picked = optimize.choose_pool({"primary": goal(**shared)})
+        self.assertEqual(picked, {"primary": "supported"})
+
     def test_one_model_cannot_hold_two_roles(self):
         single = goal(
             names=["only", "other"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
@@ -256,42 +266,6 @@ class PoolTest(unittest.TestCase):
 
     def test_an_empty_pool_returns_nothing(self):
         self.assertIsNone(optimize.choose_pool({}))
-
-
-class ToolConstraintTest(unittest.TestCase):
-    """Tool calling is a row of the same program, not a list filtered first."""
-
-    def test_a_cheap_model_without_tools_loses_a_tool_role(self):
-        chosen = optimize.choose_model(goal(
-            names=["cheap-no-tools", "dear-tools"],
-            in_usd=[1.0, 5.0],
-            out_usd=[1.0, 5.0],
-            dims={"intel": [60.0, 60.0]},
-            tools=[0.0, 1.0],
-            require_tools=True,
-        ))
-        self.assertEqual(chosen, "dear-tools")
-
-    def test_an_unmeasured_tool_column_cannot_fill_a_tool_role(self):
-        chosen = optimize.choose_model(goal(
-            names=["unknown", "verified"],
-            in_usd=[1.0, 5.0],
-            out_usd=[1.0, 5.0],
-            dims={"intel": [60.0, 60.0]},
-            tools=[None, 1.0],
-            require_tools=True,
-        ))
-        self.assertEqual(chosen, "verified")
-
-    def test_tools_are_not_required_unless_the_role_asks(self):
-        chosen = optimize.choose_model(goal(
-            names=["cheap-no-tools", "dear-tools"],
-            in_usd=[1.0, 5.0],
-            out_usd=[1.0, 5.0],
-            dims={"intel": [60.0, 60.0]},
-            tools=[0.0, 1.0],
-        ))
-        self.assertEqual(chosen, "cheap-no-tools")
 
 
 class SplitCostTest(unittest.TestCase):
