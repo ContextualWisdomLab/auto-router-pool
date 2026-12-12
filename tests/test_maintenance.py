@@ -562,3 +562,46 @@ class SupportedParametersTest(unittest.TestCase):
             parameter_sources.refresh(home, fetcher=fetch, now=100)
             parameter_sources.refresh(home, fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS + 1)
             self.assertEqual(len(calls), 2)
+
+class SupportedParametersReviewTest(unittest.TestCase):
+    def test_provider_nested_and_ambiguous_normalized_catalogue(self):
+        from auto_router_pool import parameter_sources
+        nested = {"models": {"openai": {"models": {
+            "gpt-6": {"supported_parameters": ["tools", "tools"]},
+        }}, "other": {"gpt-6-openrouter": {"supported_parameters": ["temperature"]}}}}
+        parsed = parameter_sources.parse(nested, source="u", fetched_at="t")
+        self.assertEqual(parsed["_exact"]["openai/gpt-6"][0]["supported_parameters"], ["tools"])
+        self.assertTrue(parsed["gpt-6"].get("_ambiguous"))
+
+    def test_cache_isolated_by_url_and_ttl_boundary(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            calls = []
+            fetch = lambda url: calls.append(url) or {"models": [{"id": "x", "supported_parameters": []}]}
+            parameter_sources.refresh(home, url="a", fetcher=fetch, now=100)
+            self.assertTrue(parameter_sources.refresh(home, url="a", fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS)["cached"])
+            self.assertFalse(parameter_sources.refresh(home, url="b", fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS)["cached"])
+            self.assertEqual(calls, ["a", "b"])
+
+    def test_no_deployment_id_and_failed_patch_are_reported(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, fetcher=lambda _: {"models": [{"id": "x", "supported_parameters": ["tools"]}]}, now=100)
+            client = FakeClient()
+            client.patch = lambda path, body: {"error_status": 500}
+            report = parameter_sources.enrich(client, [row("x", None)], home, apply=True, now=100)
+            self.assertEqual(report["changes"][0]["action"], "no_deployment_id")
+            report = parameter_sources.enrich(client, [row("x", "d")], home, apply=True, now=100)
+            self.assertEqual(report["changes"][0]["action"], "failed")
+
+
+class SupportedParametersCliTest(unittest.TestCase):
+    def test_url_apply_and_refresh_flags_are_exposed(self):
+        from auto_router_pool.cli import parse_args
+        args = parse_args(["--supported-parameters", "--supported-parameters-url", "https://example.invalid/x", "--refresh-source", "--apply"])
+        self.assertTrue(args.supported_parameters)
+        self.assertTrue(args.refresh_source)
+        self.assertTrue(args.apply)
+        self.assertEqual(args.supported_parameters_url, "https://example.invalid/x")

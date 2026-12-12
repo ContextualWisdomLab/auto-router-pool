@@ -723,6 +723,10 @@ def parse_args(argv=None):
         help="backfill missing supported parameters from a read-only catalogue",
     )
     parser.add_argument(
+        "--refresh-source", action="store_true",
+        help="ignore the supported-parameters catalogue cache",
+    )
+    parser.add_argument(
         "--supported-parameters-url", default=None,
         help="read-only supported-parameters catalogue URL",
     )
@@ -876,7 +880,7 @@ def run(args) -> int:
         if args.supported_parameters:
             output["supported_parameters"] = parameter_sources.enrich(
                 litellm, rows, settings.home, apply=args.apply,
-                refresh_source=True, url=args.supported_parameters_url
+                refresh_source=args.refresh_source, url=args.supported_parameters_url
             )
         if args.maintenance:
             output["prompt_cache_drop"] = prompt_cache_drop_pass(
