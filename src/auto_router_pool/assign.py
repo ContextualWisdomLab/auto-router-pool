@@ -580,7 +580,8 @@ def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
           tools: dict | None = None, require_tools: dict | None = None,
           gaps: list | None = None,
-          sources: dict | None = None) -> dict[str, tuple | None]:
+          sources: dict | None = None,
+          quality_floors: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -625,13 +626,27 @@ def roles(ladders: dict, previous: dict | None = None,
     require_role_optimizer()
 
     excluded = unreliable(rates)
-    dimensions = sorted({name for peak in peaks.values() for name in peak})
-    steps = dimensional_resolution(ladders, dimensions)
+    # Borrower-only groups cannot be selected, so their ladders must not
+    # widen the quality population or shrink the measured resolution.
+    selectable_ladders = {
+        name: choices for name, choices in ladders.items()
+        if name not in (sources or {})
+    }
+    selectable_peaks = {
+        name: peak for name, peak in peaks.items()
+        if name not in (sources or {})
+    }
+    # Borrower-only groups are not selectable evidence: exclude them from the
+    # quality population as well as the resolution calculation. Otherwise a
+    # borrower's peak can raise a role floor that no selectable group can meet.
+    population = selectable_peaks or peaks
+    dimensions = sorted({name for peak in population.values() for name in peak})
+    steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of
     # one benchmark while failing another that defines the same role.
     ranked = sorted(
-        peaks, key=lambda name: (min(peaks[name].values()), name), reverse=True
+        population, key=lambda name: (min(population[name].values()), name), reverse=True
     )
     # A floor derived from a model the reliability reading excluded would ask
     # the roster for quality nothing admissible can deliver. The ranking is
@@ -671,6 +686,13 @@ def roles(ladders: dict, previous: dict | None = None,
             name: peaks[anchor][name] - steps.get(name, 0.0)
             for name in peaks[anchor]
         }
+        # Offline Lens floors are additional measured constraints. Missing
+        # coordinates stay absent and are rejected by Goal rather than zeroed.
+        for name, floor in (quality_floors or {}).items():
+            if name not in floors:
+                floors[name] = float(floor)
+            else:
+                floors[name] = max(floors[name], float(floor))
         # A rung that another rung of the same model beats on price *and* on
         # every construct is never the answer, and its dominator is available
         # to the same role, so removing it costs the program nothing. Two rungs
@@ -678,6 +700,7 @@ def roles(ladders: dict, previous: dict | None = None,
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
+            if name not in (sources or {})
             for rung in _undominated(choices, _role_mix(capacities, role, held))
             if all(dimension in _scores(rung) for dimension in floors)
         ]
@@ -721,6 +744,8 @@ def roles(ladders: dict, previous: dict | None = None,
                 name for name, rung in proven
                 if name not in excluded
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and (not (require_tools or {}).get(role)
+                     or (tools or {}).get(name) == 1)
             ]
             if usable_proven:
                 # A column the program may not pick, not a shorter list: the
@@ -749,6 +774,8 @@ def roles(ladders: dict, previous: dict | None = None,
                 if name not in excluded
                 and _capacity_measured((capacities or {}).get(name))
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and (not (require_tools or {}).get(role)
+                     or (tools or {}).get(name) == 1)
             }
             if measured_ok:
                 unproven |= {name for name, _ in candidates} - measured_ok

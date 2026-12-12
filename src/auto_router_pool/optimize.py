@@ -385,6 +385,17 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             ))
             constrain(row, low=float(need))
 
+    # One row per tool-required role: the selected rung's verified tool bit
+    # must be 1. Money stays the objective.
+    for role, goal in goals.items():
+        if not goal.require_tools:
+            continue
+        row = [0.0] * len(pairs)
+        for position, (owner, index) in enumerate(pairs):
+            if owner == role:
+                row[position] = goal.tools[index]
+        constrain(row, low=1.0)
+
     # A model holds one role. The rows are written per *pair* of roles and
     # grouped by how important that separation is, so an infeasible roster can
     # give up its weakest separation instead of all of them at once: a thin
