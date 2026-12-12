@@ -50,7 +50,7 @@ def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit"
                 # models.dev's provider-nested form: {provider: {models: {id: card}}}.
                 for nested_id, card in item["models"].items():
                     if isinstance(card, dict):
-                        records.append({"id": f"{model_id}/{nested_id}", **card})
+                        records.append({**card, "id": f"{model_id}/{nested_id}"})
                     else:
                         records.append(card)
             elif isinstance(item, dict):
@@ -58,7 +58,7 @@ def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit"
                 nested = [(key, value) for key, value in item.items() if isinstance(value, dict)]
                 if nested and all(isinstance(value.get("supported_parameters"), list) for _, value in nested):
                     for nested_id, card in nested:
-                        records.append({"id": f"{model_id}/{nested_id}", **card})
+                        records.append({**card, "id": f"{model_id}/{nested_id}"})
                 else:
                     records.append({"id": model_id, **item})
             else:
@@ -84,13 +84,15 @@ def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit"
         canonical = normalize(ident)
         if not canonical:
             raise ValueError("empty canonical model id")
+        if ident in exact:
+            raise ValueError("duplicate supported-parameters model: " + ident)
         previous = result.get(canonical)
-        if previous and previous["id"] != ident:
+        if previous and previous.get("id") != ident:
             # Keep the ambiguity visible; enrichment must not guess.
             result[canonical] = {"_ambiguous": True, "id": canonical}
         else:
             result[canonical] = {**entry, "_canonical": True}
-        exact.setdefault(ident, []).append(entry)
+        exact.setdefault(ident, []).append({**entry, "_canonical": True})
         for key in aliases:
             norm = normalize(key)
             if not norm:
@@ -105,7 +107,7 @@ def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit"
                 result[norm] = {"_ambiguous": True, "id": norm}
             else:
                 result[norm] = {**entry, "_canonical": False}
-            exact.setdefault(key.strip(), []).append(entry)
+            exact.setdefault(key.strip(), []).append({**entry, "_canonical": False})
     result["_exact"] = exact
     return result
 
@@ -144,7 +146,9 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
         models = parse(payload, source=source, fetched_at=fetched_at)
     except Exception as error:
         return {"cached": False, "error": str(error)[:200], "models": 0}
-    stored = {"source": source, "fetched_at": fetched_at, "match_confidence": "explicit", "models": models}
+    exact = models.pop("_exact", {})
+    stored = {"source": source, "fetched_at": fetched_at, "match_confidence": "explicit",
+              "models": models, "exact": exact}
     if not jsonstore.write_atomic(path, stored):
         return {"cached": False, "error": "cache_write_failed", "models": 0}
     return {"cached": False, "source": source, "fetched_at": fetched_at,
@@ -164,11 +168,19 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
         if "supported_parameters" in info:
             continue
         keys = [row.get("model_name"), info.get("base_model"), (row.get("litellm_params") or {}).get("model")]
-        exact = models.get("_exact", {})
+        exact = cache.get("exact", models.get("_exact", {}))
         exact_matches = [item for key in keys if key and key in exact for item in exact[key]]
-        matches = exact_matches or [models.get(normalize(key)) for key in keys if normalize(key) in models]
+        canonical_exact = [item for item in exact_matches if item.get("_canonical")]
+        alias_exact = [item for item in exact_matches if not item.get("_canonical")]
+        if canonical_exact:
+            matches = canonical_exact
+        elif alias_exact:
+            matches = alias_exact
+        else:
+            matches = [models.get(normalize(key)) for key in keys if normalize(key) in models]
         if any(item and item.get("_ambiguous") for item in matches):
-            matches = []
+            changes.append({"model": row.get("model_name"), "action": "ambiguous"})
+            continue
         canonical = [item for item in matches if item and item.get("_canonical")]
         unique = {item["id"]: item for item in (canonical or matches) if item}
         if not unique:
@@ -178,10 +190,11 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
             changes.append({"model": row.get("model_name"), "action": "ambiguous"})
             continue
         item = next(iter(unique.values()))
+        confidence = ("explicit" if item.get("_canonical") else "alias") if exact_matches else "normalized"
         patch = {"supported_parameters": item["supported_parameters"],
                  "supported_parameters_source": item["source"],
                  "supported_parameters_fetched_at": item["fetched_at"],
-                 "supported_parameters_match_confidence": item["match_confidence"]}
+                 "supported_parameters_match_confidence": confidence}
         identifier = info.get("id")
         if not identifier:
             changes.append({"model": row.get("model_name"), "action": "no_deployment_id"})

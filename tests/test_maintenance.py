@@ -605,3 +605,46 @@ class SupportedParametersCliTest(unittest.TestCase):
         self.assertTrue(args.refresh_source)
         self.assertTrue(args.apply)
         self.assertEqual(args.supported_parameters_url, "https://example.invalid/x")
+
+class SupportedParametersGapTest(unittest.TestCase):
+    def test_provider_card_id_cannot_overwrite_qualified_key(self):
+        from auto_router_pool import parameter_sources
+        parsed = parameter_sources.parse({"models": {"openai": {"models": {
+            "gpt-6": {"id": "wrong", "supported_parameters": ["tools"]},
+        }} }}, source="u", fetched_at="t")
+        self.assertIn("openai/gpt-6", parsed["_exact"])
+        self.assertNotIn("wrong", parsed["_exact"])
+
+    def test_duplicate_exact_id_is_rejected(self):
+        from auto_router_pool import parameter_sources
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            parameter_sources.parse({"models": [
+                {"id": "x", "supported_parameters": []},
+                {"id": "x", "supported_parameters": ["tools"]},
+            ]}, source="u", fetched_at="t")
+
+    def test_ambiguity_is_reported_not_unmatched_and_confidence_is_match_type(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, fetcher=lambda _: {"models": [
+                {"id": "openai/gpt-6", "aliases": ["gpt-6-openrouter"], "supported_parameters": ["tools"]},
+                {"id": "other/gpt-6", "supported_parameters": ["temperature"]},
+            ]}, now=100)
+            report = parameter_sources.enrich(FakeClient(), [row("gpt-6-openrouter", "d")], home, now=100)
+            self.assertEqual(report["changes"][0]["action"], "ambiguous")
+            self.assertEqual(report["unmatched"], 0)
+
+    def test_normalized_match_sets_normalized_confidence(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, fetcher=lambda _: {"models": [{"id": "openai/gpt-6", "supported_parameters": ["tools"]}]}, now=100)
+            report = parameter_sources.enrich(FakeClient(), [row("GPT 6", "d")], home, now=100)
+            self.assertEqual(report["changes"][0]["supported_parameters_match_confidence"], "normalized")
+
+    def test_cache_write_failure_is_reported(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(parameter_sources.jsonstore, "write_atomic", return_value=False):
+            report = parameter_sources.refresh(Path(directory), fetcher=lambda _: {"models": [{"id": "x", "supported_parameters": []}]}, now=100)
+            self.assertEqual(report["error"], "cache_write_failed")
