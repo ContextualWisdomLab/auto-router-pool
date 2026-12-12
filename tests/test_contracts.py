@@ -62,6 +62,17 @@ class OutputContractTest(unittest.TestCase):
         ])
         self.assertEqual(contracts.verdict(contracts.text(), inventory["vision"]), [])
 
+    def test_vision_contract_rejects_chat_only_deployment(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        reasons = contracts.verdict(contracts.text(vision=True), inventory["plain"])
+        self.assertEqual(reasons, ["vision_unsupported:chat-1"])
+
+    def test_vision_contract_accepts_vision_deployment(self):
+        inventory = contracts.inventory([
+            row("vision", "chat-1", supports_vision=True),
+        ])
+        self.assertEqual(contracts.verdict(contracts.text(vision=True), inventory["vision"]), [])
+
     def test_an_ambiguous_chat_output_is_not_a_text_deployment(self):
         inventory = contracts.inventory([
             row("ambiguous", "chat-1", output_modalities=["text", "image"])

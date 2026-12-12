@@ -80,14 +80,15 @@ ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
-         version: int = CONTRACT_VERSION) -> dict:
-    """A text-output contract; ``tools`` makes tool calling a hard row."""
+         version: int = CONTRACT_VERSION, vision: bool = False) -> dict:
+    """A text-output contract; optionally require multimodal input support."""
     return {
         "version": version,
         "operation": operation,
         "output": TEXT,
         "forbidden": (IMAGE, VIDEO, EMBEDDING),
         "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
+        "vision": vision,
     }
 
 
@@ -213,6 +214,14 @@ def deployment(row: dict) -> dict:
     return {
         "deployment": identifier,
         "blocked": blocked,
+        "vision": bool(
+            info.get("supports_vision") is True
+            or "image" in {
+                str(item).strip().lower()
+                for item in (info.get("input_modalities") or [])
+                if item
+            }
+        ),
         "operations": operations,
         "tools": tools,
         "advertised_tools": advertised,
@@ -296,6 +305,8 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
+        if contract.get("vision") and not item.get("vision"):
+            reasons.append(f"vision_unsupported:{identifier}")
         if (
             contract["tools"] == TOOLS_REQUIRED
             and item.get("tools") != SUPPORTED
