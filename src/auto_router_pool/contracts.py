@@ -310,12 +310,10 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
         if (
             contract["tools"] == TOOLS_REQUIRED
             and item.get("tools") != SUPPORTED
-            and item.get("tool_evidence") != ADVERTISED
         ):
-            # Verified > advertised > unknown. A model card or a public model
-            # directory that says the model supports function calling resolves
-            # an unverified deployment; a verified ``unsupported`` result (or
-            # no affirmative claim) does not.
+            # Tool-required contracts accept only a verified round-trip. A
+            # model-card claim is retained as evidence, but cannot satisfy the
+            # operational routing contract without a successful probe.
             reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
     return reasons
 

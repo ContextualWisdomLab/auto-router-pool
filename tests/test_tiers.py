@@ -652,7 +652,7 @@ class ExplorationSlotTest(unittest.TestCase):
         self.assertEqual(tier_map[tiers.T_IMAGE], [("image", "high")])
         self.assertEqual(
             [receipt["exploration"] for receipt in receipts],
-            [["stealth-a", "stealth-b"], ["stealth-a", "stealth-b"]],
+            [["stealth-a", "stealth-b"]],
         )
 
     def test_a_tool_tier_rejects_a_model_without_tool_evidence(self):
