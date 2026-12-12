@@ -65,7 +65,7 @@ class Candidate:
     context_tokens: int = 0
 
     def eligible(self, request: "Request") -> bool:
-        """Auto-generated docstring."""
+        """eligible."""
         return (
             request.output in self.outputs
             and (not request.requires_tools or self.tools)
@@ -142,7 +142,7 @@ class Runner:
     def __init__(self, mode: str = "single", budget: Budget | None = None,
                  check=None, invoke=None, judge=None, integrity=None,
                  cancelled=None):
-        """Auto-generated docstring."""
+        """  init  ."""
         if mode not in ("single", "cascade"):
             raise ValueError("mode must be 'single' or 'cascade'")
         self.mode = mode
@@ -156,7 +156,7 @@ class Runner:
     def run(self, request: Request, draft: Candidate,
             escalation: Candidate | None = None,
             judge_agent: Candidate | None = None) -> Result:
-        """Auto-generated docstring."""
+        """run."""
         result = Result(status="failed")
         state = {"cost": 0.0, "attempts": 0, "tools": 0}
         baseline = (
@@ -166,7 +166,7 @@ class Runner:
         )
 
         def stop(reason: str) -> bool:
-            """Auto-generated docstring."""
+            """stop."""
             if self.cancelled is not None and self.cancelled():
                 result.status = "cancelled"
                 result.reason = reason
@@ -174,7 +174,7 @@ class Runner:
             return False
 
         def record(stage, candidate, call, outcome, reason=None):
-            """Auto-generated docstring."""
+            """record."""
             result.cost_usd = round(state["cost"], 10)
             result.attempts = state["attempts"]
             result.trace.append({
@@ -191,7 +191,7 @@ class Runner:
 
         def attempt(stage: str, candidate: Candidate,
                     feedback: str = "") -> Call:
-            """Auto-generated docstring."""
+            """attempt."""
             if stop("cancelled_before_%s" % stage):
                 raise Cancelled(result.reason)
             if self.budget.max_attempts is not None and state[
@@ -245,7 +245,7 @@ class Runner:
             return call
 
         def tampered(stage: str, agent: Candidate) -> bool:
-            """Auto-generated docstring."""
+            """tampered."""
             if baseline is None:
                 return False
             if self.integrity(request) != baseline:
@@ -266,7 +266,7 @@ class Runner:
             return False
 
         def accepted(call: Call, stage: str) -> Result:
-            """Auto-generated docstring."""
+            """accepted."""
             result.status = "accepted"
             result.output = call.output
             result.stage = stage
@@ -276,7 +276,7 @@ class Runner:
             return result
 
         def checked(call: Call, stage: str) -> bool:
-            """Auto-generated docstring."""
+            """checked."""
             return self.check is None or bool(self.check(request, call.output))
 
         if not draft.eligible(request):
@@ -418,7 +418,7 @@ class Runner:
 
     def _fallback(self, result, request, escalation, failed_call, state,
                   record, attempt, checked, tampered, accepted):
-        """Auto-generated docstring."""
+        """ fallback."""
         if escalation is None or not escalation.eligible(request):
             result.status = "failed"
             result.reason = "no_eligible_fallback"
@@ -432,7 +432,7 @@ class Runner:
 
     def _escalate(self, result, request, escalation, previous, state, record,
                   attempt, checked, tampered, accepted, fallback_reason):
-        """Auto-generated docstring."""
+        """ escalate."""
         if escalation is None or not escalation.eligible(request):
             result.status = "rejected"
             result.reason = "no_eligible_escalation"

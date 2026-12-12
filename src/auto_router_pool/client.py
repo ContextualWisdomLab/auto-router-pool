@@ -24,13 +24,13 @@ NO_CACHE = {"no-cache": True, "no-store": True}
 class Client:
     """Auto-generated docstring."""
     def __init__(self, base: str, key: str, timeout: float = 120):
-        """Auto-generated docstring."""
+        """  init  ."""
         self.base = base.rstrip("/")
         self.key = key
         self.timeout = timeout
 
     def request(self, path: str, body=None, method=None, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """request."""
         return self.request_with_headers(path, body, method, timeout)[0]
 
     def request_with_headers(
@@ -67,19 +67,19 @@ class Client:
             return {"error_status": "unreachable"}, {}
 
     def get(self, path: str, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """get."""
         return self.request(path, timeout=timeout)
 
     def post(self, path: str, body, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """post."""
         return self.request(path, body, "POST", timeout)
 
     def post_with_headers(self, path: str, body, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """post with headers."""
         return self.request_with_headers(path, body, "POST", timeout)
 
     def patch(self, path: str, body):
-        """Auto-generated docstring."""
+        """patch."""
         return self.request(path, body, "PATCH")
 
 
@@ -232,7 +232,7 @@ def deployment_health_detail(
         body = result
 
     def reported(key: str) -> list[dict]:
-        """Auto-generated docstring."""
+        """reported."""
         endpoints = body.get(key) or []
         # ``?model_id=`` already scopes the report, and LiteLLM omits the id
         # from each endpoint. Only filter when ids are actually present.
@@ -403,7 +403,7 @@ def probe_decision(client: Client, model: str):
 
 
 def models(client: Client) -> list[dict]:
-    """Auto-generated docstring."""
+    """models."""
     payload = client.get("/model/info")
     return payload.get("data", [])
 
@@ -476,6 +476,11 @@ def probe_with_usage(client: Client, model: str):
     if status is not None:
         if not_a_chat_model(result):
             return False, "not_chat", None
+        # A blocked model answers 400, but that 400 is a quarantine state, not a
+        # withdrawal: the deployment still exists and may be unblocked later.
+        # Mark it distinctly so discovery does not delete it.
+        if status == 400 and "block" in error_message(result.get("error_body")):
+            return False, "unavailable_400_blocked", None
         return False, f"unavailable_{status}", None
     served = result.get("model")
     if served and served != model:
@@ -873,6 +878,117 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
     return {"status": "unknown", "verified": False,
             "method": "tool_roundtrip", "reason": "no_probe_method",
             "cause": "behaviour_unproven", "attempts": tried}
+
+
+def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONCE):
+    """A lighter tool probe that leaves ``tool_choice`` unset (auto).
+
+    Some providers reject a forced ``tool_choice`` (returning 400/422) while
+    still emitting tool calls when the choice is left to the model. This probe
+    is a second method so such a deployment is not dropped from tool tiers on
+    the strength of one rejected forced call. It is weaker evidence than
+    :func:`probe_tool_roundtrip` (the model chose to call, it was not forced)
+    and is only used when the strict probe returned a verified negative.
+    """
+    first, first_headers = _post_with_headers(
+        client, "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}.",
+                }
+            ],
+            "tools": [TOOL_PROBE],
+            "cache": dict(NO_CACHE),
+        },
+        timeout=PROBE_TIMEOUT,
+    )
+    if not isinstance(first, dict):
+        first, first_headers = {}, {}
+    served = {"served": first_headers.get("x-litellm-model-id"),
+              "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
+              "retries": first_headers.get("x-litellm-attempted-retries")}
+    status = first.get("error_status")
+    if status is not None:
+        if status in (400, 422):
+            if budget_exceeded(error_message(first.get("error_body"))):
+                return {"status": "unknown", "verified": False,
+                        "method": "tool_optional", "reason": "budget_exceeded", **served}
+            return {"status": "unsupported", "verified": True,
+                    "method": "tool_optional", "reason": f"http_{status}", **served}
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": f"http_{status}"}
+    choices = first.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_response"}
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_response"}
+    calls = message.get("tool_calls") or []
+    if not isinstance(calls, list) or not calls:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "no_tool_call", **served}
+    call = calls[0]
+    if not isinstance(call, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_response"}
+    function = call.get("function")
+    if not isinstance(function, dict) or function.get("name") != TOOL_PROBE_NAME:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "wrong_function", **served}
+    try:
+        arguments = json.loads(function.get("arguments") or "")
+    except (TypeError, ValueError):
+        arguments = None
+    if not isinstance(arguments, dict) or arguments.get("nonce") != nonce:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "bad_arguments", **served}
+    call_id = call.get("id")
+    if not call_id:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "missing_call_id", **served}
+    # Complete the round trip.
+    second, second_headers = _post_with_headers(
+        client, "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [
+                {"role": "user",
+                 "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}."},
+                message,
+                {"role": "tool", "tool_call_id": call_id,
+                 "content": json.dumps({"nonce": nonce, "ok": True})},
+            ],
+            "tools": [TOOL_PROBE],
+            "cache": dict(NO_CACHE),
+        },
+        timeout=PROBE_TIMEOUT,
+    )
+    if not isinstance(second, dict):
+        second, second_headers = {}, {}
+    served.setdefault("final_served", second_headers.get("x-litellm-model-id"))
+    status = second.get("error_status")
+    if status is not None:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": f"final_http_{status}", **served}
+    choices = second.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_final"}
+    final_message = choices[0].get("message")
+    if not isinstance(final_message, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_final"}
+    final = final_message.get("content")
+    if not isinstance(final, str) or not final.strip():
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "empty_final_answer", **served}
+    return {"status": "supported", "verified": True,
+            "method": "tool_optional", "reason": "ok", **served}
 
 
 def probe(client: Client, model: str):

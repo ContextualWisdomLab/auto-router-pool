@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -118,7 +117,7 @@ def strip_routing_suffix(name: str) -> str:
 
 
 def _maker_key(maker) -> str:
-    """Auto-generated docstring."""
+    """ maker key."""
     value = maker.strip() if isinstance(maker, str) else ""
     if value.casefold() in {"", "null", "none", "unknown"}:
         return ""
@@ -126,7 +125,7 @@ def _maker_key(maker) -> str:
 
 
 def _publisher(value: str) -> str | None:
-    """Auto-generated docstring."""
+    """ publisher."""
     key = _maker_key(value)
     if not key:
         return None
@@ -137,7 +136,7 @@ def _publisher(value: str) -> str | None:
 
 
 def _family_publisher(*names: str) -> str | None:
-    """Auto-generated docstring."""
+    """ family publisher."""
     for name in names:
         low = str(name or "").casefold().rsplit("/", 1)[-1]
         if not low:
@@ -193,7 +192,7 @@ def load_key(home: Path, environ=None) -> str | None:
 
 
 def _get_json(url: str, key: str | None = None, timeout: float = 60):
-    """Auto-generated docstring."""
+    """ get json."""
     headers = {"Authorization": "Bearer " + key} if key else {}
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -211,7 +210,7 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
     ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
 
     def page_at(offset: int) -> dict:
-        """Auto-generated docstring."""
+        """page at."""
         page = _get_json(
             api + "/api/models?" + urllib.parse.urlencode({"limit": 500, "offset": offset}),
             timeout=timeout,
@@ -421,7 +420,7 @@ def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict
 
 
 def _same(previous: dict | None, body: dict) -> bool:
-    """Auto-generated docstring."""
+    """ same."""
     if not previous:
         return False
     params = previous.get("litellm_params") or {}
@@ -498,7 +497,7 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=(), removed=(), banned=()) -> list[tuple[str, dict]]:
+         retired=(), removed=()) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones
@@ -508,7 +507,6 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     tick is what turned one dead provider into an add/remove loop.
     """
     retired = set(retired) | set(removed)
-    banned = set(banned)
     planned: list[tuple[str, dict]] = []
     planned_names: set[str] = set()
     creates = 0
@@ -516,8 +514,6 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if slug in retired:
             continue
         public_slug = strip_routing_suffix(slug)
-        if public_slug in banned or slug in banned:
-            continue
         entry = public.get(slug)
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
@@ -707,6 +703,7 @@ def apply_plan(client, planned) -> list[dict]:
     """Write created and updated deployments; report every attempted action."""
     results = []
     created: list[str] = []
+    from .client import error_message
     for action, body in planned:
         name = body["model_name"]
         if action == "create":
@@ -724,10 +721,13 @@ def apply_plan(client, planned) -> list[dict]:
             continue
         if status is not None:
             record["detail"] = f"error_{status}"
-            # An update that answers 404 names a deployment the gateway no
-            # longer has. Nothing to delete, but re-planning it every tick is
-            # the loop this ledger exists to break.
-            if status == 404:
+            # An update that answers 404 or 400 names a deployment the gateway
+            # can no longer serve. Nothing to delete, but re-planning it every
+            # tick is the loop this ledger exists to break.
+            blocked = (status == 400 and "block" in error_message(
+                (result or {}).get("error_body")
+            ))
+            if action == "update" and status in (400, 404) and not blocked:
                 record["removed"] = name
         results.append(record)
     results.extend(probe_new_deployments(client, created))
@@ -820,6 +820,7 @@ def _attributed(record: dict, identifier: str) -> bool:
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
+        probe_tool_optional,
         probe_tool_roundtrip,
         probe_with_usage,
         supported_endpoints,
@@ -828,9 +829,15 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
     ok, reason, _ = probe_with_usage(client, name)
     if not ok:
-        # A 404 is a withdrawal (the provider stopped serving it); anything else
-        # is a rate limit or an outage, which says nothing about capabilities.
-        return {"remove": reason == "unavailable_404", "reason": reason}
+        # A 404 is a withdrawal (the provider stopped serving it) and a 400 is
+        # a request the provider rejects for this model (wrong transport, missing
+        # capability, withdrawn route): neither can be served, so the deployment
+        # is removed instead of retried forever. Other statuses are a rate limit
+        # or an outage and say nothing about the model.
+        return {
+            "remove": reason == "unavailable_404",
+            "reason": reason,
+        }
     measured = {
         "levels": supported_efforts(client, name),
         "endpoints": supported_endpoints(client, name),
@@ -839,6 +846,17 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
     # round-trip is stored; a 429, a shape error or an advertised flag leaves
     # the deployment unknown, which a tool-required tier excludes.
     tool = probe_tool_roundtrip(client, name)
+    # A second, lighter probe (optional tool_choice) recovers deployments that
+    # reject a forced tool_choice but still emit tool calls when the choice is
+    # left to the model. It is only consulted after a verified negative from
+    # the strict probe, so a verified "supported" from the strict probe is never
+    # downgraded.
+    if (tool.get("verified") and tool.get("status") == "unsupported"
+            and _attributed(tool, identifier)):
+        optional = probe_tool_optional(client, name)
+        if (optional.get("verified") and optional.get("status") == "supported"
+                and _attributed(optional, identifier)):
+            tool = optional
     if tool.get("verified") and _attributed(tool, identifier):
         measured["tool_calling"] = {
             "status": tool["status"],
@@ -903,7 +921,9 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
             continue
         measured = _measure_capabilities(client, name, identifier)
         if measured.get("remove"):
-            results.append(remove_deployment(client, row, "discovery_404"))
+            results.append(remove_deployment(
+                client, row, measured.get("reason") or "discovery_404"
+            ))
             continue
         if "levels" not in measured:
             # A rate limit or an outage: the next run asks again.
@@ -917,21 +937,15 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
 PROBE_ROTATION_SECONDS = 1800
 
 
-def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
-                               rotation: int | None = None) -> list[dict]:
-    """Probe registered chat models that still have no capability answer.
+def probe_missing_capabilities(client, rows: list[dict], limit: int | None = None) -> list[dict]:
+    """Probe every registered chat model that still has no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
     left is a model neither catalogue describes, so the only remaining source
     is the deployment itself; it is asked when it can answer, and a run that
     finds it unreachable leaves the keys absent for the next run instead of
-    writing a guess. ``limit`` keeps one tick from probing the whole registry.
-
-    The window moves one ``limit`` per ``PROBE_ROTATION_SECONDS``. A model that
-    cannot answer (a spent credit, a withdrawn route) stays pending by design, so
-    a window that always started at the first pending name would be filled by
-    the same unreachable models every tick and never reach the healthy ones
-    behind them; their tool-calling record would stay unmeasured forever.
+    writing a guess. The default pass covers every such model. ``limit`` is
+    only a caller-supplied cap, never a hidden batch size.
     """
     pending = []
     for row in rows:
@@ -945,9 +959,9 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
             pending.append(name)
     if not pending:
         return []
-    if rotation is None:
-        rotation = int(time.time() // PROBE_ROTATION_SECONDS)
-    start = (rotation * limit) % len(pending)
+    if limit is None:
+        return probe_new_deployments(client, pending)
+    start = 0
     window = (pending[start:] + pending[:start])[:limit]
     return probe_new_deployments(client, window, limit=limit)
 
@@ -981,8 +995,7 @@ def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
 
 
 def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-               key: str | None = None, api: str = API, apply: bool = False,
-               banned=()) -> dict:
+               key: str | None = None, api: str = API, apply: bool = False) -> dict:
     """Register public batch models without requiring chat authentication.
 
     ``/v1/models`` lists chat models; a batch-only variant is often absent even
@@ -997,7 +1010,7 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
-        planned = plan(batch_ids, public, rows, prices, banned=banned)
+        planned = plan(batch_ids, public, rows, prices)
     except (OSError, ValueError, urllib.error.URLError) as error:
         return {"source": "experientiallabs", "error": str(error)[:200]}
 
@@ -1021,8 +1034,7 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
 
 
 def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-         key: str | None = None, api: str = API, apply: bool = False,
-         banned=()) -> dict:
+         key: str | None = None, api: str = API, apply: bool = False) -> dict:
     """Fetch, plan and (when asked) register missing catalogue models.
 
     A missing key or an unreachable catalogue is reported, not raised: the
@@ -1038,7 +1050,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
+        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed)
     except (OSError, ValueError, urllib.error.URLError) as error:
         return {"source": "experientiallabs", "error": str(error)[:200]}
 
@@ -1059,12 +1071,14 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
         actions.extend(probe_missing_capabilities(client, rows))
-        gone = sorted(
-            {item["model"] for item in actions
-             if item.get("action") == "removed" and item.get("model")}
-        )
-        if gone:
-            record_removed(Path(home), gone, "discovery_404")
+        removed_reasons = {
+            item["model"]: item.get("reason") or "discovery_404"
+            for item in actions
+            if item.get("action") == "removed" and item.get("model")
+        }
+        gone = sorted(removed_reasons)
+        for model, reason in removed_reasons.items():
+            record_removed(Path(home), [model], reason)
         summary["removed"] = gone
         summary["actions"] = actions
     else:

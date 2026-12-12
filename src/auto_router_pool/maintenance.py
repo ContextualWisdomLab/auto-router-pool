@@ -282,7 +282,7 @@ ROUTING_NAME_SUFFIXES = ("-openrouter", "-nim")
 
 
 def _finite_nonneg(value) -> float | None:
-    """Auto-generated docstring."""
+    """ finite nonneg."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     val = float(value)
@@ -292,7 +292,7 @@ def _finite_nonneg(value) -> float | None:
 
 
 def _extract_costs(entry: dict) -> dict[str, float]:
-    """Auto-generated docstring."""
+    """ extract costs."""
     costs: dict[str, float] = {}
     for field in ALL_COST_FIELDS:
         val = _finite_nonneg(entry.get(field))
@@ -302,13 +302,13 @@ def _extract_costs(entry: dict) -> dict[str, float]:
 
 
 def _has_any_cost(info: dict) -> bool:
-    """Auto-generated docstring."""
+    """ has any cost."""
     return any(_finite_nonneg(info.get(field)) is not None for field in ALL_COST_FIELDS)
 
 
 def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
                   tail_index: dict[str, list[tuple[str, dict]]]) -> tuple[str | None, dict[str, float] | None]:
-    """Auto-generated docstring."""
+    """ price lookup."""
     params = row.get("litellm_params") or {}
     info = row.get("model_info") or {}
     model_str = str(params.get("model") or "").strip()
@@ -529,7 +529,7 @@ def cooldown_key(identifier: str) -> str:
 
 
 def redis_config(path: Path | None = None) -> dict:
-    """Auto-generated docstring."""
+    """redis config."""
     path = path or REDIS_CONF
     config = {}
     for line in path.read_text().splitlines():
@@ -542,7 +542,8 @@ def redis_config(path: Path | None = None) -> dict:
 def redis_command(*args, config: dict | None = None,
                   container: str = REDIS_CONTAINER, timeout: int = 15):
     """One Redis command through the same TLS container the gateway uses."""
-    config = config or redis_config(REDIS_CONF)
+    if config is None:
+        config = redis_config(REDIS_CONF)
     commands = "AUTH " + json.dumps(config["requirepass"][0]) + "\n"
     commands += " ".join(json.dumps(str(arg)) for arg in args) + "\n"
     proc = subprocess.run(
@@ -571,11 +572,6 @@ def cooldown_lookup(rows: list[dict], config: dict | None = None) -> tuple[set[s
     try:
         if config is None:
             config = redis_config(REDIS_CONF)
-        # An explicitly supplied (or file-derived) config that cannot
-        # authenticate is incomplete: treat it as no evidence instead of
-        # letting redis_command fall back to a different config.
-        if not (isinstance(config, dict) and config.get("requirepass")):
-            return set(), False
         identifiers: list[str] = []
         seen: set[str] = set()
         for row in rows or []:
@@ -609,7 +605,7 @@ def cooldown_ids(rows: list[dict], config: dict | None = None) -> set[str]:
 
 
 def _probe_fixture(client, model: str, prompt: str, expected: str) -> dict:
-    """Auto-generated docstring."""
+    """ probe fixture."""
     result = client.post(
         "/v1/chat/completions",
         {
@@ -892,7 +888,7 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
 
 
 def _health(client, deployment: dict, redact: str = "") -> dict:
-    """Auto-generated docstring."""
+    """ health."""
     record = dict(deployment)
     if deployment["mode"] not in HEALTH_MODES:
         return {**record, "tested": False, "reason": "media/decisions excluded from text health"}
@@ -910,7 +906,7 @@ def _health(client, deployment: dict, redact: str = "") -> dict:
                 "reason": "health API could not test deployment"}
 
     def scoped(key):
-        """Auto-generated docstring."""
+        """scoped."""
         rows = body.get(key) or []
         selected = [row for row in rows if row.get("model_id") == deployment["id"]]
         if selected:

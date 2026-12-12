@@ -533,32 +533,3 @@ class CooldownCapTest(unittest.TestCase):
             report["capped"][0].get("skipped"), "cooldown_changed_during_cap"
         )
         self.assertNotIn("capped_to", report["capped"][0])
-
-class SupportedParametersTest(unittest.TestCase):
-    def test_exact_match_precedes_normalized_suffix_and_provider_values(self):
-        from auto_router_pool import parameter_sources
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            parameter_sources.refresh(home, fetcher=lambda _: {"models": [
-                {"id": "openai/gpt-6", "supported_parameters": ["tools"]},
-                {"id": "alias-model", "aliases": ["provider/model-openrouter"], "supported_parameters": ["temperature"]},
-            ]}, now=100)
-            rows = [row("gpt-6-openrouter", "a", model="openai/gpt-6-openrouter")]
-            client = FakeClient()
-            result = parameter_sources.enrich(client, rows, home, now=100)
-            self.assertEqual(result["updated"], 1)
-            self.assertEqual(result["changes"][0]["supported_parameters"], ["tools"])
-            rows[0]["model_info"]["supported_parameters"] = ["provider-value"]
-            self.assertEqual(parameter_sources.enrich(client, rows, home, now=100)["updated"], 0)
-
-    def test_malformed_source_fails_closed_and_expiry_refetches(self):
-        from auto_router_pool import parameter_sources
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            bad = parameter_sources.refresh(home, fetcher=lambda _: {"bad": []}, now=100)
-            self.assertIn("error", bad)
-            calls = []
-            fetch = lambda _: calls.append(1) or {"models": [{"id": "x", "supported_parameters": []}]}
-            parameter_sources.refresh(home, fetcher=fetch, now=100)
-            parameter_sources.refresh(home, fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS + 1)
-            self.assertEqual(len(calls), 2)

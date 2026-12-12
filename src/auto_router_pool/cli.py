@@ -26,8 +26,6 @@ from . import jsonstore
 from . import retirements
 from . import tool_sources
 from . import tool_verify
-from . import parameter_sources
-from . import operator_bans
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -206,14 +204,6 @@ def discover(client: Client, prefix: str = "", suffixes=(), aliases=None) -> lis
          if (name := item.get("id")) and name not in redirected],
         prefix, suffixes,
     )
-
-
-def active_excluded_models(rows, retired=(), removed=()) -> set[str]:
-    """Exclude retired groups and removed groups absent from live deployments."""
-    live_groups = {
-        str(row.get("model_name")) for row in rows if row.get("model_name")
-    }
-    return set(retired) | (set(removed) - live_groups)
 
 
 def exploration_groups(names, candidates, reachable, stealth, free, rows,
@@ -718,14 +708,6 @@ def parse_args(argv=None):
         help="apply missing prompt_cache_key drops and exit",
     )
     parser.add_argument(
-        "--supported-parameters", action="store_true",
-        help="backfill missing supported parameters from a read-only catalogue",
-    )
-    parser.add_argument(
-        "--supported-parameters-url", default=None,
-        help="read-only supported-parameters catalogue URL",
-    )
-    parser.add_argument(
         "--repair-cooldowns", action="store_true",
         help="cap pooled cooldowns, clear only proven recoveries, and exit",
     )
@@ -791,7 +773,6 @@ def run(args) -> int:
             argv += ["--prices", str(args.prices)]
         if args.seed_file:
             argv += ["--seed-file", str(args.seed_file)]
-        argv += ["--home", str(settings.home)]
         return live_main(argv)
     missing = required_env(settings)
     if missing:
@@ -823,18 +804,11 @@ def run(args) -> int:
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
-    if (args.sync_catalogs or args.sync_batch or args.maintenance or args.supported_parameters
+    if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
             or args.tune or args.sync_tool_claims or args.tool_calling
             or args.verify_tool_calling):
         rows = models(litellm)
-        try:
-            banned_models = operator_bans.load(
-                settings.home / operator_bans.DEFAULT_FILENAME
-            )
-        except (OSError, ValueError) as error:
-            print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
-            return 1
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
         try:
@@ -869,13 +843,7 @@ def run(args) -> int:
             )
         if args.sync_batch:
             output["batch_sync"] = sync_batch(
-                litellm, rows, settings.home, prices=prices, apply=args.apply,
-                banned=banned_models,
-            )
-        if args.supported_parameters:
-            output["supported_parameters"] = parameter_sources.enrich(
-                litellm, rows, settings.home, apply=args.apply,
-                refresh_source=True, url=args.supported_parameters_url
+                litellm, rows, settings.home, prices=prices, apply=args.apply
             )
         if args.maintenance:
             output["prompt_cache_drop"] = prompt_cache_drop_pass(
@@ -966,21 +934,6 @@ def run(args) -> int:
         return 0
 
     rows = models(litellm)
-    try:
-        banned_models = operator_bans.load(settings.home / operator_bans.DEFAULT_FILENAME)
-    except (OSError, ValueError) as error:
-        print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
-        return 1
-    # Enforce before discovery or any registration write; preview only reports.
-    try:
-        if banned_models:
-            enforced_rows = operator_bans.enforce(litellm, rows, banned_models, apply=args.apply)
-            if args.apply:
-                rows = enforced_rows
-            clock.mark("operator_bans")
-    except ValueError as error:
-        print(json.dumps({"error": "operator_bans_failed", "detail": str(error)[:200]}))
-        return 1
     clock.mark("models")
 
     # An alias is a redirect that LiteLLM serves from its target, so it is not a
@@ -1064,8 +1017,7 @@ def run(args) -> int:
     catalog_sync = None
     if args.sync_catalog or args.apply:
         catalog_sync = sync_catalog(
-            litellm, rows, settings.home, prices=catalog, apply=args.apply,
-            banned=banned_models
+            litellm, rows, settings.home, prices=catalog, apply=args.apply
         )
         if args.apply and catalog_sync.get("actions"):
             rows = models(litellm)  # the new groups are routable from here on
@@ -1078,7 +1030,6 @@ def run(args) -> int:
     guests = load_guests(args.guests or (settings.home / "auto-pool-guests.json"))
     guest_results: list[dict] = []
     if guests and args.register:
-        guests = [guest for guest in guests if guest.get("model_name") not in banned_models]
         if args.apply:
             guest_results = ensure_guests(litellm, guests, rows)
             rows = models(litellm)  # the new groups are routable from here on
@@ -1199,7 +1150,7 @@ def run(args) -> int:
         structure_quarantine = verify_deployments(
             litellm, rows, managed,
             lambda model_id: deployment_health_detail(litellm, model_id),
-            apply=args.apply, in_use=in_use, operator_bans=banned_models,
+            apply=args.apply, in_use=in_use,
         )
         if structure_quarantine and args.apply:
             rows = models(litellm)
@@ -1221,12 +1172,7 @@ def run(args) -> int:
         names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         source = "litellm"
     clock.mark("names")
-    # A removal ledger entry names one deployment's group. Keep the group when
-    # the registry still carries a sibling deployment; only an absent group is
-    # a stale selected member that must force a re-plan.
-    excluded_models = active_excluded_models(
-        rows, retired=retired_models, removed=removed_models,
-    )
+    excluded_models = set(retired_models) | set(removed_models)
     if excluded_models:
         kept = [name for name in names if name not in excluded_models]
         if len(kept) != len(names):
@@ -1558,11 +1504,18 @@ def run(args) -> int:
     # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
-    # Verified tool support is a 0/1 row of the role program, not a pre-filter:
-    # a cheaper model that failed (or never ran) the round-trip cannot take a
-    # tool-required role. ``None`` marks an unmeasured group so it is banned
-    # only when the role requires tools, preserving the exploration slot.
-    tools = role_tool_evidence(rows)
+    # Tool support is a role-program constraint, not a shortlist filter. Keep
+    # unknown evidence as an exploration candidate and only require verified
+    # support for roles whose tier contract actually needs tools.
+    inventory = contracts.inventory(rows)
+    tools = {}
+    for name in candidates:
+        state = contracts.group_tool_evidence(inventory.get(name))
+        # Only a deployment-level verified round-trip is a positive coefficient;
+        # advertised card/directory claims remain unknown for the role LP.
+        tools[name] = 1.0 if state == contracts.SUPPORTED else (
+            0.0 if state == contracts.UNSUPPORTED else None
+        )
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []
@@ -1796,13 +1749,6 @@ def run(args) -> int:
     # and block state is compiled before ``routers`` runs. A later lookup
     # would only be able to withhold an already-empty text tier and leave the
     # last dead map live.
-    stealth = {
-        row.get("model_name") for row in rows
-        if (row.get("model_info") or {}).get("openrouter_stealth_id")
-    }
-    exploration = exploration_groups(
-        names, candidates, set(scored), stealth, free, rows, catalog,
-    )
     cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     units = live_units(rows, cooled_ids)
     unavailable = unavailable_groups(rows, cooled_ids)
@@ -1827,7 +1773,19 @@ def run(args) -> int:
         excluded=contract_excluded,
         constraints=tier_constraints,
         merged=merged_survivors,
-        exploration=exploration,
+        unavailable=unavailable,
+        exploration=exploration_groups(
+            names,
+            candidates,
+            {name for name, answer in probes.items() if answer[0]},
+            {
+                row["model_name"] for row in rows
+                if (row.get("model_info") or {}).get("openrouter_stealth_id")
+            },
+            free,
+            rows,
+            catalog=catalog,
+        ),
     )
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
