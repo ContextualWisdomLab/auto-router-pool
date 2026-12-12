@@ -144,7 +144,13 @@ class PreviewEvidenceTest(unittest.TestCase):
             "deployment": "dep-1", "status": "supported",
             "model_info": {"tool_calling": {"status": "supported", "verified": True}},
         }]})
-        self.assertTrue(all(row["model_info"]["tool_calling"]["verified"] for row in rows))
+        self.assertEqual(
+            [row["model_info"]["tool_calling"] for row in rows],
+            [
+                {"status": "supported", "verified": True},
+                {"status": "supported", "verified": True},
+            ],
+        )
 
 
 class SettingsTest(unittest.TestCase):
