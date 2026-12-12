@@ -580,7 +580,8 @@ def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
           tools: dict | None = None, require_tools: dict | None = None,
           gaps: list | None = None,
-          sources: dict | None = None) -> dict[str, tuple | None]:
+          sources: dict | None = None,
+          quality_floors: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -685,6 +686,13 @@ def roles(ladders: dict, previous: dict | None = None,
             name: peaks[anchor][name] - steps.get(name, 0.0)
             for name in peaks[anchor]
         }
+        # Offline Lens floors are additional measured constraints. Missing
+        # coordinates stay absent and are rejected by Goal rather than zeroed.
+        for name, floor in (quality_floors or {}).items():
+            if name not in floors:
+                floors[name] = float(floor)
+            else:
+                floors[name] = max(floors[name], float(floor))
         # A rung that another rung of the same model beats on price *and* on
         # every construct is never the answer, and its dominator is available
         # to the same role, so removing it costs the program nothing. Two rungs
