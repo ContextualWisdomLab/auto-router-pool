@@ -1756,29 +1756,6 @@ def run(args) -> int:
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
         task_anchors[router_name] = anchor_models
-
-    # Re-solve roles on the same equated task dimensions used by the tiers.
-    # Otherwise aggregate AA index floors can pay for a missing construct.
-    role_dimensions = linked_dimensions(
-        "auto", distinct_dimensions, merged_survivors
-    )
-    role_linked = link(candidates, role_dimensions, base_form, population)
-    if role_linked:
-        assigned = roles(
-            role_linked, previous=pool, rates=rates,
-            capacities=measured_limits, tools=tools,
-            require_tools={
-                "premium": True, "primary": True, "runner_up": True,
-            }, gaps=role_gaps, sources=base_models,
-        )
-        pool = {
-            role: (value[0] if value else None)
-            for role, value in assigned.items()
-        }
-        premium = assigned["premium"]
-        primary = assigned["primary"]
-        budget = assigned["budget"]
-
     # The aggregate path is the default when task coverage is incomplete. Its
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
