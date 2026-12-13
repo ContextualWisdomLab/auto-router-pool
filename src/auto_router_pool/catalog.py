@@ -531,6 +531,11 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
                 public_slug = strip_routing_suffix(matches[0])
         if public_slug in banned or slug in banned:
             continue
+        # The retirement and removal ledgers name groups, not upstream ids, so a
+        # qualified id has to be judged by the canonical name it resolves to.
+        # Otherwise ``openai/gpt-6`` re-adds a group removed for answering 404.
+        if public_slug in retired:
+            continue
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
         # and the base entry supplies the metadata, so only derive that case.
