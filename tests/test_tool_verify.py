@@ -355,6 +355,7 @@ class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_overlay_maps_verified_results_without_gateway_write(self):
         rows = [
             row("supported", "dep-supported"),
+            row("supported-duplicate", "dep-supported"),
             row("unsupported", "dep-unsupported"),
             row("unknown", "dep-unknown"),
             row("advertised", "dep-advertised", supports_function_calling=True),
