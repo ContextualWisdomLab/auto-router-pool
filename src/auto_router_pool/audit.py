@@ -269,6 +269,17 @@ def probe_tools(client, item: dict) -> dict:
     from .client import probe_tool_roundtrip
 
     answer = probe_tool_roundtrip(client, item["binding"])
+    # A round-trip is evidence for the pinned deployment only when both
+    # completions stayed there.  The client exposes these headers because a
+    # fallback can answer either half independently.
+    for key in ("served", "final_served"):
+        served = answer.get(key)
+        if served and str(served) != str(item["binding"]):
+            return {"status": UNKNOWN, "reason": f"fallback_{fingerprint(served)}"}
+    for key in ("fallbacks", "retries"):
+        value = answer.get(key)
+        if value not in (None, "", "0", 0, [], {}):
+            return {"status": UNKNOWN, "reason": f"fallback_{fingerprint(value)}"}
     if answer.get("verified"):
         return {"status": answer["status"], "reason": answer.get("reason")}
     return {"status": UNKNOWN, "reason": answer.get("reason") or "unknown"}

@@ -110,6 +110,22 @@ class VerifyTest(unittest.TestCase):
         self.assertFalse(report["coverage"]["complete"])
         client.patch.assert_not_called()
 
+    def test_failed_patch_stays_in_patches_and_errors(self):
+        rows = [row("a", "dep-a"), row("b", "dep-b")]
+        client = FakeClient(after=[row("a", "dep-a", **verified("supported"))])
+        client.patch.side_effect = [{}, {"error_status": 500}]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({
+                    "dep-a": {"status": "supported", "reason": "ok"},
+                    "dep-b": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        self.assertEqual(len(report["patches"]), 2)
+        self.assertEqual(report["written"], 1)
+        self.assertEqual(report["errors"][-1]["error"], "patch_500")
+
     def test_a_failed_readback_is_unverified_not_counted(self):
         rows = [row("a", "dep-a")]
         client = FakeClient(after=[])

@@ -197,8 +197,11 @@ writes `<home>/tool-calling-report.json` with the per-row source and any patch o
 readback error.
 
 A catalogue claim is still a claim, so `--verify-tool-calling` proves the tool
-dimension on the deployment itself: every unverified chat deployment is sent one
-real tool round-trip pinned by `model_info.id`, and only a verified
+dimension on the deployment itself: each unverified chat deployment with no
+stored capability claim is sent one real tool round-trip pinned by
+`model_info.id`; rows already carrying a claim are summarized as
+`unverified_with_claim` rather than probed unless the caller explicitly widens
+the worklist. Only a verified
 `supported`/`unsupported` answer is written to `model_info.tool_calling` (then
 read back). Coverage is denominator-first: the report names every chat
 deployment and puts each one in verified-supported, verified-unsupported, or

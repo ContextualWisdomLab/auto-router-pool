@@ -1048,7 +1048,9 @@ def run(args) -> int:
     state_path = settings.home / "auto-pool-state.json"
     cache_path = settings.home / "auto-pool-aa-cache.json"
     pending_path = settings.home / "auto-pool-fallback-pending"
+    tool_verification_pending_path = settings.home / "tool-calling-verification-pending"
     fallback_pending = pending_path.exists()
+    tool_verification_pending = tool_verification_pending_path.exists()
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
     # must remove it even when no model changed.
@@ -1061,6 +1063,7 @@ def run(args) -> int:
     if (
         args.watch
         and not fallback_pending
+        and not tool_verification_pending
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, ROUTERS)
@@ -2010,6 +2013,7 @@ def run(args) -> int:
 
     clock.mark("routing")
     save_state(state_path, current_fp, hashes, pool=pool, tiers=router_map)
+    tool_verification_pending_path.unlink(missing_ok=True)
     # A route that was accepted but does not dispatch is not an applied tick:
     # the marker stays so the next run retries, and the exit code says so.
     routing = output.get("routing") or {}

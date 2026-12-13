@@ -147,6 +147,13 @@ class PlanTest(unittest.TestCase):
         )
         self.assertEqual(planned["actions"], [])
 
+    def test_base_model_does_not_lend_tools_to_another_route(self):
+        planned = tool_sources.plan(
+            [row("brand", "openai/brand-model", base_model="gpt-5.1")],
+            PAYLOADS, "2026-12-06T00:00:00+00:00",
+        )
+        self.assertEqual(planned["actions"], [])
+
     def test_a_benchmark_alias_does_not_lend_tools_to_another_route(self):
         planned = tool_sources.plan(
             [row("brand", "openai/brand-model", aa_base_model="gpt-5.1")],

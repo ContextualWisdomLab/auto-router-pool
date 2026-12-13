@@ -188,9 +188,18 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     errors: list[dict] = []
     patches = _patches(answers, checked_at)
     if apply and patches:
-        patches = [patch for patch in patches if _write(client, patch)]
-        if patches:
-            _readback(client, patches, errors)
+        successful = []
+        for patch in patches:
+            if _write(client, patch):
+                successful.append(patch)
+            else:
+                errors.append({
+                    "group": patch["group"],
+                    "deployment": patch["deployment"],
+                    "error": patch.get("error", "patch_failed"),
+                })
+        if successful:
+            _readback(client, successful, errors)
     written = sum(1 for patch in patches if patch.get("stored"))
 
     supported = sum(1 for answer in answers
@@ -234,4 +243,8 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         },
     }
     _atomic(Path(home) / "tool-calling-verification.json", report)
+    if apply and written:
+        marker = Path(home) / "tool-calling-verification-pending"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
     return report

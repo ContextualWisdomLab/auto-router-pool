@@ -202,6 +202,19 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(output["status"], "unknown")
         self.assertTrue(output["reason"].startswith("fallback_"))
 
+    def test_tool_roundtrip_fallback_on_final_request_is_unknown(self):
+        class FallbackGateway(FakeGateway):
+            def post_with_headers(self, path, body, timeout=None):
+                headers = {"x-litellm-model-id": "dep-a"}
+                if len([call for call in self.calls if call[0] == path]) == 2:
+                    headers = {"x-litellm-model-id": "dep-other"}
+                return self._answer(path, body), headers
+
+        receipt = audit.run([row("alpha", "dep-a")], FallbackGateway({}))
+        tools = next(cell for cell in receipt["cells"] if cell["dimension"] == "tools")
+        self.assertEqual(tools["status"], "unknown")
+        self.assertTrue(tools["reason"].startswith("fallback_"))
+
     def test_declared_only_never_claims_support(self):
         rows = [row("alpha", "dep-a", supports_function_calling=True)]
         receipt = audit.run(rows, declared_only=True)

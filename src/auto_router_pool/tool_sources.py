@@ -104,7 +104,7 @@ ROUTING_PREFIXES = frozenset({
 # serves. Matching tools through them would let a benchmark alias lend tools to
 # an unrelated route, so only identity fields are used.
 ROW_ID_FIELDS = (
-    "base_model", "credential_auto_sync_model_id", "lmstudio_model_id",
+    "credential_auto_sync_model_id", "lmstudio_model_id",
 )
 
 
@@ -201,9 +201,6 @@ def _load_one(name: str, url: str, headers: dict | None, home: Path,
         payload = _fetch_payload(fetch, url, headers, kind)
         if not isinstance(payload, dict):
             raise ValueError("payload is not an object")
-        _atomic(path, {"fetched_at": timestamp, "payload": payload})
-        payloads[name] = payload
-        status[name] = {"url": url, "state": "fetched", "models": _size(name, payload)}
     except (OSError, ValueError, TypeError, TimeoutError,
             urllib.request.URLError) as error:
         if cached is not None:
@@ -217,6 +214,21 @@ def _load_one(name: str, url: str, headers: dict | None, home: Path,
                 "url": url, "state": "error",
                 "error": f"{type(error).__name__}: {str(error)[:120]}",
             }
+        return
+    try:
+        _atomic(path, {"fetched_at": timestamp, "payload": payload})
+    except OSError as error:
+        # The network answer is still current evidence even if the local cache
+        # directory is read-only. Do not turn a cache failure into a stale/error
+        # result or discard the payload from this run.
+        payloads[name] = payload
+        status[name] = {
+            "url": url, "state": "fetched", "models": _size(name, payload),
+            "cache_error": f"{type(error).__name__}: {str(error)[:120]}",
+        }
+        return
+    payloads[name] = payload
+    status[name] = {"url": url, "state": "fetched", "models": _size(name, payload)}
 
 
 def _fetch_payload(fetch, url: str, headers: dict | None, kind: str) -> dict:
@@ -363,16 +375,16 @@ def cohere_index(payload: dict) -> dict:
     return index
 
 
-def _lookup(index: dict, keys: set[str]) -> tuple[bool, str, str] | None:
-    """One source's evidence for these keys, or ``None`` if absent/ambiguous."""
+def _lookup(index: dict, keys: set[str]) -> tuple[bool, str, str] | str | None:
+    """One source's evidence, distinguishing no match from an internal conflict."""
     found: list[tuple[bool, str, str]] = []
     for key in keys:
         found.extend(index.get(key) or ())
+    if not found:
+        return None
     truths = {item[0] for item in found}
     if len(truths) != 1:
-        # No match, or the same id appears with conflicting claims. Neither is
-        # evidence strong enough to write a deployment flag.
-        return None
+        return "conflict"
     truth = next(iter(truths))
     ordered = sorted(found, key=lambda item: item[2])
     return truth, ordered[0][1], ordered[0][2]
@@ -404,6 +416,10 @@ def evidence(row: dict, indexes: dict) -> tuple[bool, str, str] | None:
     found = []
     for name, index in indexes.items():
         item = _lookup(index, keys)
+        if item == "conflict":
+            # An explicit disagreement within one source is evidence against
+            # enrichment, not an absent source that another catalogue may fill.
+            return None
         if item is not None:
             found.append(item)
     truths = {item[0] for item in found}
