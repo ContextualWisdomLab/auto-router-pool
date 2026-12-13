@@ -53,6 +53,17 @@ class DeploymentBindingTest(unittest.TestCase):
                 self.assertEqual(result["probe_method"], "forced")
                 self.assertEqual(result["attempts"], ["forced"])
 
+    def test_successful_followup_without_identity_keeps_the_roundtrip(self):
+        result = probe_tool_roundtrip(
+            Replies(reply("dep-a", first=True), reply(None, first=False)),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(
+            (result["status"], result["verified"], result["roundtrip"]),
+            ("supported", True, True),
+        )
+        self.assertEqual(result["followup"], "deployment_id_missing")
+
     def test_followup_mismatched_identity_still_fails_closed(self):
         result = probe_tool_roundtrip(
             Replies(reply("dep-a", first=True), reply("dep-b", first=False)),
