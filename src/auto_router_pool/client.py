@@ -371,8 +371,9 @@ def probe_decision_choice(client: Client, model: str):
         if status is None:
             return True, f"ok_{path.rsplit('/', 1)[-1]}"
         last = f"unavailable_{status}"
-        if status not in (400, 401, 403, 404):
-            # A timeout or 5xx will not be fixed by the other route.
+        if status is not None and status >= 500:
+            # A 5xx or a timeout is the gateway failing, not this route being
+            # the wrong one, so the other route would fail the same way.
             break
     return False, last
 

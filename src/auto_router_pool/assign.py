@@ -681,7 +681,19 @@ def roles(ladders: dict, previous: dict | None = None,
         # falls to the weakest measured model and distinctness -- the relaxable
         # constraint -- decides whether it may share a model with another role.
         rank = min(rank, len(ranked) - 1)
-        anchor = ranked[rank]
+        # A role that requires tools can only be held by a model the probe
+        # verified, so its floor is derived from those models alone. A model
+        # barred from the role -- verified incapable, or never measured -- keeps
+        # its rank for every role that can take it, but its peak must not set a
+        # floor no admissible model can reach: that is an infeasible program
+        # whose cause is a model the role was never allowed to choose.
+        if (require_tools or {}).get(role):
+            eligible = [
+                name for name in ranked if (tools or {}).get(name) == 1
+            ]
+            anchor = eligible[min(rank, len(eligible) - 1)] if eligible else ranked[rank]
+        else:
+            anchor = ranked[rank]
         floors = {
             name: peaks[anchor][name] - steps.get(name, 0.0)
             for name in peaks[anchor]

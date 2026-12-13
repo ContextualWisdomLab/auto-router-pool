@@ -623,6 +623,37 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(without["primary"][0], "cheap-unverified")
         self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
 
+    def test_a_model_barred_from_a_tool_role_does_not_set_its_floor(self):
+        # The live roster failed here: the two strongest models were the only
+        # ones above the premium and primary floors, and both were barred from
+        # those roles (one verified as incapable of tools, one never measured).
+        # Their peaks still set the floors, so every model the role could
+        # actually take sat below them and the program had no solution. A floor
+        # is derived from the models the role may choose, so a barred model
+        # keeps its rank for the roles that can take it and sets none for the
+        # roles that cannot.
+        roster = {
+            "barred-top": ladder(max=64.0),
+            "unmeasured-next": ladder(max=63.0),
+            "proven": ladder(max=58.0),
+            "cheap": ladder(max=50.0),
+        }
+        tools = {
+            "barred-top": 0.0,
+            "unmeasured-next": None,
+            "proven": 1.0,
+            "cheap": 1.0,
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, tools=tools,
+            require_tools={"premium": True, "primary": True}, gaps=gaps,
+        )
+        self.assertEqual(chosen["premium"][0], "proven")
+        self.assertEqual(chosen["primary"][0], "cheap")
+        self.assertIsNotNone(chosen["budget"])
+        self.assertNotIn("infeasible", [gap["relaxed"] for gap in gaps])
+
     def test_a_role_that_does_not_need_tools_keeps_the_cheaper_model(self):
         chosen = assign.roles(
             {
