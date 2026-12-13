@@ -26,6 +26,8 @@ from . import jsonstore
 from . import retirements
 from . import tool_sources
 from . import tool_verify
+from . import parameter_sources
+from . import operator_bans
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -64,6 +66,7 @@ from .client import (
 from .apply import DECISION_CLASSIFIER
 from .catalog import sync as sync_catalog
 from .catalog import sync_batch
+from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
 from .maintenance import (
     chat_only_transport_pass,
@@ -681,6 +684,13 @@ def parse_args(argv=None):
         help="sync the Cursor, Anthropic and CLIProxy catalogues and exit",
     )
     parser.add_argument(
+        "--dedupe", action="store_true",
+        help=(
+            "collapse deployments that describe one route; "
+            "--apply deletes the extra owned rows"
+        ),
+    )
+    parser.add_argument(
         "--tool-calling", action="store_true",
         help="fill missing tool-calling flags from public and provider catalogues, then exit",
     )
@@ -715,6 +725,14 @@ def parse_args(argv=None):
     parser.add_argument(
         "--maintenance", action="store_true",
         help="apply missing prompt_cache_key drops and exit",
+    )
+    parser.add_argument(
+        "--supported-parameters", action="store_true",
+        help="backfill missing supported parameters from a read-only catalogue",
+    )
+    parser.add_argument(
+        "--supported-parameters-url", default=None,
+        help="read-only supported-parameters catalogue URL",
     )
     parser.add_argument(
         "--repair-cooldowns", action="store_true",
@@ -782,6 +800,7 @@ def run(args) -> int:
             argv += ["--prices", str(args.prices)]
         if args.seed_file:
             argv += ["--seed-file", str(args.seed_file)]
+        argv += ["--home", str(settings.home)]
         return live_main(argv)
     missing = required_env(settings)
     if missing:
@@ -813,11 +832,18 @@ def run(args) -> int:
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
-    if (args.sync_catalogs or args.sync_batch or args.maintenance
+    if (args.sync_catalogs or args.sync_batch or args.maintenance or args.supported_parameters
             or args.repair_cooldowns or args.health_report or args.retirements
             or args.tune or args.sync_tool_claims or args.tool_calling
-            or args.verify_tool_calling):
+            or args.verify_tool_calling or args.dedupe):
         rows = models(litellm)
+        try:
+            banned_models = operator_bans.load(
+                settings.home / operator_bans.DEFAULT_FILENAME
+            )
+        except (OSError, ValueError) as error:
+            print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
+            return 1
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
         try:
@@ -852,8 +878,19 @@ def run(args) -> int:
             )
         if args.sync_batch:
             output["batch_sync"] = sync_batch(
-                litellm, rows, settings.home, prices=prices, apply=args.apply
+                litellm, rows, settings.home, prices=prices, apply=args.apply,
+                banned=banned_models,
             )
+        if args.supported_parameters:
+            output["supported_parameters"] = parameter_sources.enrich(
+                litellm, rows, settings.home, apply=args.apply,
+                refresh_source=True, url=args.supported_parameters_url
+            )
+        if args.dedupe:
+            # Two rows on one route are one route written twice. They are cheap
+            # to remove and expensive to leave: every count, including the
+            # catalogue ceilings, is measured against them.
+            output["dedupe"] = dedupe_run(litellm, rows, apply_write=args.apply)
         if args.maintenance:
             output["prompt_cache_drop"] = prompt_cache_drop_pass(
                 litellm, rows, apply=args.apply
@@ -943,6 +980,21 @@ def run(args) -> int:
         return 0
 
     rows = models(litellm)
+    try:
+        banned_models = operator_bans.load(settings.home / operator_bans.DEFAULT_FILENAME)
+    except (OSError, ValueError) as error:
+        print(json.dumps({"error": "operator_bans_unreadable", "detail": str(error)[:200]}))
+        return 1
+    # Enforce before discovery or any registration write; preview only reports.
+    try:
+        if banned_models:
+            enforced_rows = operator_bans.enforce(litellm, rows, banned_models, apply=args.apply)
+            if args.apply:
+                rows = enforced_rows
+            clock.mark("operator_bans")
+    except ValueError as error:
+        print(json.dumps({"error": "operator_bans_failed", "detail": str(error)[:200]}))
+        return 1
     clock.mark("models")
 
     # An alias is a redirect that LiteLLM serves from its target, so it is not a
@@ -1026,7 +1078,8 @@ def run(args) -> int:
     catalog_sync = None
     if args.sync_catalog or args.apply:
         catalog_sync = sync_catalog(
-            litellm, rows, settings.home, prices=catalog, apply=args.apply
+            litellm, rows, settings.home, prices=catalog, apply=args.apply,
+            banned=banned_models
         )
         if args.apply and catalog_sync.get("actions"):
             rows = models(litellm)  # the new groups are routable from here on
@@ -1039,6 +1092,7 @@ def run(args) -> int:
     guests = load_guests(args.guests or (settings.home / "auto-pool-guests.json"))
     guest_results: list[dict] = []
     if guests and args.register:
+        guests = [guest for guest in guests if guest.get("model_name") not in banned_models]
         if args.apply:
             guest_results = ensure_guests(litellm, guests, rows)
             rows = models(litellm)  # the new groups are routable from here on
@@ -1159,7 +1213,7 @@ def run(args) -> int:
         structure_quarantine = verify_deployments(
             litellm, rows, managed,
             lambda model_id: deployment_health_detail(litellm, model_id),
-            apply=args.apply, in_use=in_use,
+            apply=args.apply, in_use=in_use, operator_bans=banned_models,
         )
         if structure_quarantine and args.apply:
             rows = models(litellm)

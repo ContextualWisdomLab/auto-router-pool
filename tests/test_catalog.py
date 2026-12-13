@@ -87,6 +87,28 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(body["litellm_params"]["litellm_credential_name"], catalog.CREDENTIAL)
         self.assertEqual(body["model_info"]["mode"], "chat")
 
+    def test_provider_qualified_auth_id_uses_canonical_public_slug(self):
+        # The endpoint may list ``openai/gpt-6-neon`` while the catalogue keys
+        # the same model as ``gpt-6-neon``. The raw id matched nothing, so the
+        # model was served but never registered.
+        planned = catalog.plan(
+            {"openai/gpt-6-neon"}, {"gpt-6-neon": entry("gpt-6-neon", maker="OpenAI")}, []
+        )
+        action, body = by_name(planned, "gpt-6-neon")
+        self.assertEqual(action, "create")
+        self.assertEqual(body["model_info"]["catalog_slug"], "gpt-6-neon")
+
+    def test_provider_qualified_id_cannot_resurrect_a_retired_group(self):
+        # The ledger stores group names, so the canonical name has to be the
+        # thing checked; the raw id would pass and re-create the group.
+        planned = catalog.plan(
+            {"openai/gpt-6-neon"},
+            {"gpt-6-neon": entry("gpt-6-neon", maker="OpenAI")},
+            [],
+            retired={"gpt-6-neon"},
+        )
+        self.assertEqual(planned, [])
+
     def test_an_anthropic_model_uses_the_anthropic_transport(self):
         planned = catalog.plan(
             {"claude-sonnet-5"}, {"claude-sonnet-5": entry("claude-sonnet-5", maker="Anthropic")}, []

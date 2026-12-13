@@ -498,7 +498,7 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=(), removed=()) -> list[tuple[str, dict]]:
+         retired=(), removed=(), banned=()) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones
@@ -508,14 +508,34 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     tick is what turned one dead provider into an add/remove loop.
     """
     retired = set(retired) | set(removed)
+    banned = set(banned)
     planned: list[tuple[str, dict]] = []
     planned_names: set[str] = set()
     creates = 0
     for slug in sorted(auth_ids):
         if slug in retired:
             continue
-        public_slug = strip_routing_suffix(slug)
         entry = public.get(slug)
+        public_slug = strip_routing_suffix(slug)
+        # The authenticated endpoint may qualify an id with its provider
+        # (``openai/gpt-5``) while the public catalogue keys the same model by
+        # its canonical slug (``gpt-5``). Resolve the public row before the
+        # registry identity is fixed: looking up only the raw id leaves such a
+        # model unregistered even though the endpoint is serving it.
+        if entry is None and "/" in str(slug):
+            tail = str(slug).rsplit("/", 1)[-1]
+            matches = [key for key in public
+                       if str(key).rsplit("/", 1)[-1] == tail]
+            if len(matches) == 1:
+                entry = public[matches[0]]
+                public_slug = strip_routing_suffix(matches[0])
+        if public_slug in banned or slug in banned:
+            continue
+        # The retirement and removal ledgers name groups, not upstream ids, so a
+        # qualified id has to be judged by the canonical name it resolves to.
+        # Otherwise ``openai/gpt-6`` re-adds a group removed for answering 404.
+        if public_slug in retired:
+            continue
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
         # and the base entry supplies the metadata, so only derive that case.
@@ -646,7 +666,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             ),
             **(({"is_free": True}) if free else {}),
             OWNER: OWNER,
-            "catalog_slug": slug,
+            "catalog_slug": public_slug,
             "original_maker": publisher,
             "description": (
                 str(model.get("description") or model.get("display_name") or slug)
@@ -978,7 +998,8 @@ def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
 
 
 def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-               key: str | None = None, api: str = API, apply: bool = False) -> dict:
+               key: str | None = None, api: str = API, apply: bool = False,
+               banned=()) -> dict:
     """Register public batch models without requiring chat authentication.
 
     ``/v1/models`` lists chat models; a batch-only variant is often absent even
@@ -993,7 +1014,7 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
-        planned = plan(batch_ids, public, rows, prices)
+        planned = plan(batch_ids, public, rows, prices, banned=banned)
     except (OSError, ValueError, urllib.error.URLError) as error:
         return {"source": "experientiallabs", "error": str(error)[:200]}
 
@@ -1017,7 +1038,8 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
 
 
 def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-         key: str | None = None, api: str = API, apply: bool = False) -> dict:
+         key: str | None = None, api: str = API, apply: bool = False,
+         banned=()) -> dict:
     """Fetch, plan and (when asked) register missing catalogue models.
 
     A missing key or an unreachable catalogue is reported, not raised: the
@@ -1033,7 +1055,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed)
+        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
     except (OSError, ValueError, urllib.error.URLError) as error:
         return {"source": "experientiallabs", "error": str(error)[:200]}
 
