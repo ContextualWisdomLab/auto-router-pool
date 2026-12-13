@@ -62,6 +62,30 @@ class OutputContractTest(unittest.TestCase):
         ])
         self.assertEqual(contracts.verdict(contracts.text(), inventory["vision"]), [])
 
+    def test_image_input_requires_explicit_parameter_evidence(self):
+        evidence = contracts.inventory([
+            row("vision", "chat-1", supported_openai_params=["image"])
+        ])
+        self.assertEqual(
+            contracts.verdict(contracts.text(input=contracts.IMAGE), evidence["vision"]), []
+        )
+
+    def test_supports_vision_alone_is_unknown_for_image_input(self):
+        evidence = contracts.inventory([row("vision", "chat-1", supports_vision=True)])
+        self.assertEqual(
+            contracts.verdict(contracts.text(input=contracts.IMAGE), evidence["vision"]),
+            ["input_unknown:chat-1:image"],
+        )
+
+    def test_image_input_rejects_non_chat_endpoint(self):
+        evidence = contracts.inventory([
+            row("vision", "image-1", mode="image_generation", supported_parameters=["image"])
+        ])
+        self.assertEqual(
+            contracts.verdict(contracts.text(input=contracts.IMAGE), evidence["vision"]),
+            ["output_mismatch:image-1:operation_unsupported", "input_unsupported:image-1:operation_unsupported"],
+        )
+
     def test_an_ambiguous_chat_output_is_not_a_text_deployment(self):
         inventory = contracts.inventory([
             row("ambiguous", "chat-1", output_modalities=["text", "image"])

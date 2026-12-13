@@ -80,12 +80,14 @@ ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
+         input: str | None = None,
          version: int = CONTRACT_VERSION) -> dict:
-    """A text-output contract; ``tools`` makes tool calling a hard row."""
+    """A text-output contract, optionally requiring an input family."""
     return {
         "version": version,
         "operation": operation,
         "output": TEXT,
+        "input": input,
         "forbidden": (IMAGE, VIDEO, EMBEDDING),
         "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
     }
@@ -110,6 +112,7 @@ def compatible_contract(contract: dict | None) -> bool:
         isinstance(contract, dict)
         and contract.get("operation") in OP_OUTPUT
         and contract.get("output") in OP_OUTPUT.values()
+        and contract.get("input") in (None, IMAGE)
         and contract.get("tools") in (TOOLS_REQUIRED, TOOLS_NOT_REQUIRED)
     )
 
@@ -207,6 +210,13 @@ def deployment(row: dict) -> dict:
             elif TEXT in claimed and len(claimed) > 1:
                 conflict = True
         operations[operation] = {"output": family, "conflict": conflict}
+    parameters = {
+        str(value).strip().lower()
+        for key in ("supported_parameters", "supported_openai_params")
+        for value in (info.get(key) or [])
+        if isinstance(info.get(key), (list, tuple, set)) and value
+    }
+    inputs = IMAGE if "image" in parameters else UNKNOWN
     tools = tool_status(info)
     advertised = info.get("supports_function_calling")
     claim = advertised_claim(info)
@@ -214,6 +224,7 @@ def deployment(row: dict) -> dict:
         "deployment": identifier,
         "blocked": blocked,
         "operations": operations,
+        "inputs": {IMAGE: inputs},
         "tools": tools,
         "advertised_tools": advertised,
         # The directory claim, when one exists, so the tier receipt and the
@@ -296,6 +307,12 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
+        required_input = contract.get("input")
+        if required_input == IMAGE:
+            if contract["operation"] != CHAT or CHAT not in (item.get("operations") or {}):
+                reasons.append(f"input_unsupported:{identifier}:operation_unsupported")
+            elif item.get("inputs", {}).get(IMAGE) != IMAGE:
+                reasons.append(f"input_unknown:{identifier}:{IMAGE}")
         if (
             contract["tools"] == TOOLS_REQUIRED
             and item.get("tools") != SUPPORTED
