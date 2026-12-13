@@ -515,10 +515,22 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     for slug in sorted(auth_ids):
         if slug in retired:
             continue
+        entry = public.get(slug)
         public_slug = strip_routing_suffix(slug)
+        # The authenticated endpoint may qualify an id with its provider
+        # (``openai/gpt-5``) while the public catalogue keys the same model by
+        # its canonical slug (``gpt-5``). Resolve the public row before the
+        # registry identity is fixed: looking up only the raw id leaves such a
+        # model unregistered even though the endpoint is serving it.
+        if entry is None and "/" in str(slug):
+            tail = str(slug).rsplit("/", 1)[-1]
+            matches = [key for key in public
+                       if str(key).rsplit("/", 1)[-1] == tail]
+            if len(matches) == 1:
+                entry = public[matches[0]]
+                public_slug = strip_routing_suffix(matches[0])
         if public_slug in banned or slug in banned:
             continue
-        entry = public.get(slug)
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
         # and the base entry supplies the metadata, so only derive that case.
@@ -649,7 +661,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             ),
             **(({"is_free": True}) if free else {}),
             OWNER: OWNER,
-            "catalog_slug": slug,
+            "catalog_slug": public_slug,
             "original_maker": publisher,
             "description": (
                 str(model.get("description") or model.get("display_name") or slug)
