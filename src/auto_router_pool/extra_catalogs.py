@@ -300,23 +300,42 @@ def cursor_payload(match: dict, prices: dict) -> dict:
 
 def cursor_reconcile(approved, prices, existing, state, api, save):
     """Create, update or preserve one owned deployment per verified base."""
-    if not isinstance(existing, list) or len(existing) > CURSOR_MAX:
+    if not isinstance(existing, list):
+        raise ValueError("invalid registry or registry exceeds its ceiling")
+    # The ceiling bounds this stage's own family. Read against the whole registry
+    # it disabled the sync as soon as the pool -- unrelated models, mostly -- grew
+    # past it, and the bridge routes then stopped being corrected at all.
+    existing = [
+        row for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name") == CURSOR_CREDENTIAL
+    ]
+    if len(existing) > CURSOR_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     deployments = state.setdefault("deployments", {})
     created = updated = unchanged = manual = 0
+    duplicates = 0
     capacity = len(existing)
     for match in approved:
         ident = cursor_identity(match)
         expected = cursor_payload(match, prices)
         wire = expected["litellm_params"]["model"]
-        same = [
+        # A row this stage owns is matched by its markers, not by the wire it
+        # carries today. The wire moves -- a provider route is corrected, a
+        # transport is renamed -- and matching on it made the owned row look
+        # like a stranger, so the reconcile registered the same route again on
+        # every tick. That is how one group reached 133 identical deployments.
+        on_route = [
             row for row in existing
             if row.get("model_name") == match["public"]
-            and row.get("litellm_params", {}).get("model") == wire
+            and row.get("litellm_params", {}).get("litellm_credential_name") == CURSOR_CREDENTIAL
             and row.get("litellm_params", {}).get("api_base") == expected["litellm_params"]["api_base"]
         ]
+        same = [
+            row for row in on_route
+            if row.get("litellm_params", {}).get("model") == wire
+        ]
         candidates = [
-            row for row in same
+            row for row in on_route
             if row.get("model_info", {}).get("cursor_chat_sync") == CURSOR_OWNER
             and row["model_info"].get("cursor_chat_identity") == ident
         ]
@@ -324,9 +343,14 @@ def cursor_reconcile(approved, prices, existing, state, api, save):
         if tracked.get("id"):
             candidates = [row for row in candidates if row["model_info"].get("id") == tracked["id"]]
         if len(candidates) > 1:
-            raise ValueError("multiple owned deployments for " + match["public"])
-        if not candidates and same:
-            manual += 1  # Never adopt or overwrite a manually configured bridge route.
+            # Duplicates left by an earlier run are debt, not a reason to stop:
+            # keep one, update it, and let the dedupe sweep remove the rest.
+            duplicates += len(candidates) - 1
+            candidates = candidates[:1]
+        if not candidates and on_route:
+            # A route already served on this credential and base is the
+            # operator's. Never add a second one beside it.
+            manual += 1
             continue
         if candidates:
             row = candidates[0]
@@ -364,7 +388,10 @@ def cursor_reconcile(approved, prices, existing, state, api, save):
             save(state)
             capacity += 1
             created += 1
-    return {"created": created, "updated": updated, "unchanged": unchanged, "manual_preserved": manual}
+    return {
+        "created": created, "updated": updated, "unchanged": unchanged,
+        "manual_preserved": manual, "duplicates_kept": duplicates,
+    }
 
 
 def cursor_family(identifier: str):
@@ -599,7 +626,14 @@ def anthropic_catalog() -> list[dict]:
 
 def plan_anthropic(models, existing, prices, retired):
     """plan anthropic."""
-    if not isinstance(existing, list) or len(existing) > ANTHROPIC_MAX:
+    if not isinstance(existing, list):
+        raise ValueError("invalid registry or registry exceeds its ceiling")
+    # Ceiling on this stage's family, not on every deployment in the pool.
+    official = [
+        row for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name") == ANTHROPIC_CREDENTIAL
+    ]
+    if len(official) > ANTHROPIC_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     seen, planned, creates = set(), [], 0
     for model in models:
@@ -670,7 +704,7 @@ def plan_anthropic(models, existing, prices, retired):
             action = "create"
             creates += 1
         planned.append((action, body))
-    if len(existing) + creates > ANTHROPIC_MAX:
+    if len(official) + creates > ANTHROPIC_MAX:
         raise ValueError("registry ceiling would be exceeded")
     return planned
 

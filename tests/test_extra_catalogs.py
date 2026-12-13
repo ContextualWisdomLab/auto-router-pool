@@ -115,6 +115,63 @@ class CursorReconcileTest(unittest.TestCase):
         self.assertEqual(again["unchanged"], 1)
         self.assertEqual(len(calls), 1)
 
+    def test_a_drifted_owned_row_is_updated_not_duplicated(self):
+        # The wire moved, so matching on it made the owned row look like a
+        # stranger and the reconcile registered the same route again each tick.
+        body = extra.cursor_payload(self.match, PRICES)
+        row = json.loads(json.dumps(body))
+        row["model_info"]["id"] = "owned-1"
+        row["litellm_params"]["model"] = "openai/renamed-upstream"
+        registry = [row]
+        state = {"owner": extra.CURSOR_OWNER, "deployments": {self.ident: {"id": "owned-1"}}}
+
+        def api(path, body=None, method=None):
+            registry[0] = json.loads(json.dumps(body))
+            return registry[0]
+
+        result = extra.cursor_reconcile(
+            self.approved, PRICES, registry, state, api, lambda *a: None
+        )
+        self.assertEqual(result["created"], 0)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(len(registry), 1)
+
+    def test_leftover_duplicates_are_reported_not_fatal(self):
+        body = extra.cursor_payload(self.match, PRICES)
+        registry = []
+        for index in range(3):
+            row = json.loads(json.dumps(body))
+            row["model_info"]["id"] = f"dup-{index}"
+            registry.append(row)
+
+        def api(path, body=None, method=None):
+            registry[0] = json.loads(json.dumps(body))
+            return registry[0]
+
+        result = extra.cursor_reconcile(
+            self.approved, PRICES, registry,
+            {"owner": extra.CURSOR_OWNER, "deployments": {}}, api, lambda *a: None,
+        )
+        self.assertEqual(result["created"], 0)
+        self.assertEqual(result["duplicates_kept"], 2)
+
+    def test_the_ceiling_counts_the_bridge_family_not_the_whole_registry(self):
+        noise = [
+            {"model_name": f"other-{index}",
+             "litellm_params": {"litellm_credential_name": "elsewhere"},
+             "model_info": {}}
+            for index in range(extra.CURSOR_MAX + 5)
+        ]
+
+        def api(path, body=None, method=None):
+            return {"model_id": "new-id"}
+
+        result = extra.cursor_reconcile(
+            self.approved, PRICES, noise,
+            {"owner": extra.CURSOR_OWNER, "deployments": {}}, api, lambda *a: None,
+        )
+        self.assertEqual(result["created"], 1)
+
     def test_a_manual_route_is_never_adopted(self):
         body = extra.cursor_payload(self.match, PRICES)
         row = json.loads(json.dumps(body))
@@ -124,6 +181,22 @@ class CursorReconcileTest(unittest.TestCase):
             self.approved, PRICES, [row], {"deployments": {}}, lambda *a: {}, lambda *a: None
         )
         self.assertEqual(result["manual_preserved"], 1)
+
+
+class AnthropicCeilingTest(unittest.TestCase):
+    def test_the_ceiling_ignores_unrelated_models(self):
+        models = [{
+            "id": "claude-alpha", "lifecycle": "active",
+            "max_input_tokens": 200000, "max_tokens": 64000,
+        }]
+        noise = [
+            {"model_name": f"other-{index}",
+             "litellm_params": {"litellm_credential_name": "elsewhere"},
+             "model_info": {}}
+            for index in range(extra.ANTHROPIC_MAX + 5)
+        ]
+        planned = extra.plan_anthropic(models, noise, {}, set())
+        self.assertEqual([action for action, _ in planned], ["create"])
 
 
 class ArgonTest(unittest.TestCase):

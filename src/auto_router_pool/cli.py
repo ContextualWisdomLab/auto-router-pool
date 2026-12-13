@@ -64,6 +64,7 @@ from .client import (
 from .apply import DECISION_CLASSIFIER
 from .catalog import sync as sync_catalog
 from .catalog import sync_batch
+from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
 from .maintenance import (
     chat_only_transport_pass,
@@ -672,6 +673,13 @@ def parse_args(argv=None):
         help="sync the Cursor, Anthropic and CLIProxy catalogues and exit",
     )
     parser.add_argument(
+        "--dedupe", action="store_true",
+        help=(
+            "collapse deployments that describe one route; "
+            "--apply deletes the extra owned rows"
+        ),
+    )
+    parser.add_argument(
         "--tool-calling", action="store_true",
         help="fill missing tool-calling flags from public and provider catalogues, then exit",
     )
@@ -807,7 +815,7 @@ def run(args) -> int:
     if (args.sync_catalogs or args.sync_batch or args.maintenance
             or args.repair_cooldowns or args.health_report or args.retirements
             or args.tune or args.sync_tool_claims or args.tool_calling
-            or args.verify_tool_calling):
+            or args.verify_tool_calling or args.dedupe):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
         prices = {}
@@ -845,6 +853,11 @@ def run(args) -> int:
             output["batch_sync"] = sync_batch(
                 litellm, rows, settings.home, prices=prices, apply=args.apply
             )
+        if args.dedupe:
+            # Two rows on one route are one route written twice. They are cheap
+            # to remove and expensive to leave: every count, including the
+            # catalogue ceilings, is measured against them.
+            output["dedupe"] = dedupe_run(litellm, rows, apply_write=args.apply)
         if args.maintenance:
             output["prompt_cache_drop"] = prompt_cache_drop_pass(
                 litellm, rows, apply=args.apply
