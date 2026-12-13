@@ -21,8 +21,8 @@ tool support. The verified record is ``model_info.tool_calling``::
 An advertised claim without that record is weaker evidence, not verified proof:
 when the deployment is unverified and its model card affirmatively advertises
 function calling -- or a public model directory records a positive claim in
-``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- a tool-required
-tier may admit it and the receipt names it as ``advertised``. A verified
+``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- the claim is
+retained for audit receipts but cannot satisfy a tool-required tier. A verified
 ``unsupported`` result always wins, and a deployment with neither a verified
 record nor an affirmative claim stays ``unknown`` and is excluded.
 

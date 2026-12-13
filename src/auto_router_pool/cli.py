@@ -350,19 +350,20 @@ def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
     the gateway. Unknown answers remain unresolved, while card claims are never
     promoted unless the probe produced a verified supported/unsupported result.
     """
-    by_deployment: dict[str, list[dict]] = {}
-    for row in rows:
-        identifier = (row.get("model_info") or {}).get("id")
-        if identifier:
-            by_deployment.setdefault(str(identifier), []).append(row)
+    by_deployment = {
+        str((row.get("model_info") or {}).get("id")): row
+        for row in rows
+        if (row.get("model_info") or {}).get("id")
+    }
     for patch in report.get("patches") or ():
         if patch.get("status") not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
             continue
-        matching = by_deployment.get(str(patch.get("deployment")), [])
+        row = by_deployment.get(str(patch.get("deployment")))
+        if row is None:
+            continue
         record = dict(patch.get("model_info", {}).get("tool_calling") or {})
         if record.get("verified") is True:
-            for row in matching:
-                row.setdefault("model_info", {})["tool_calling"] = dict(record)
+            row.setdefault("model_info", {})["tool_calling"] = record
 
 
 def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
