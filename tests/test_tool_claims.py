@@ -238,12 +238,13 @@ class ContractTest(unittest.TestCase):
         return {"status": status, "verified": False, "sources": ["models.dev"],
                 "matched": {"models.dev": "openai/gpt-4o"}}
 
-    def test_a_directory_claim_is_advertised_evidence_only(self):
+    def test_a_directory_claim_does_not_satisfy_tool_contract(self):
         inventory = contracts.inventory([
             row("gpt-4o", tool_calling_advertised=self.claim())
         ])
         self.assertEqual(
-            contracts.verdict(contracts.text(tools=True), inventory["gpt-4o"]), []
+            contracts.verdict(contracts.text(tools=True), inventory["gpt-4o"]),
+            ["tools_unknown:dep-1"],
         )
         evidence = inventory["gpt-4o"]["deployments"][0]
         self.assertEqual(evidence["tools"], contracts.UNKNOWN)
