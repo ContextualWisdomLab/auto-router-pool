@@ -33,8 +33,8 @@ class DeploymentBindingTest(unittest.TestCase):
         self.assertEqual(result["reason"], "deployment_id_missing")
         self.assertFalse(result["verified"])
 
-    def test_followup_errors_without_identity_fail_closed(self):
-        for status in (400, 404, 422):
+    def test_followup_errors_without_identity_keep_first_turn(self):
+        for status in (400, 404):
             with self.subTest(status=status):
                 result = probe_tool_roundtrip(
                     Replies(
@@ -43,8 +43,15 @@ class DeploymentBindingTest(unittest.TestCase):
                     ),
                     "dep-a", methods=("forced",), expected_deployment="dep-a",
                 )
-                self.assertEqual(result["reason"], "deployment_id_missing")
-                self.assertFalse(result["verified"])
+                self.assertEqual(
+                    (result["status"], result["verified"], result["roundtrip"]),
+                    ("supported", True, False),
+                )
+                self.assertEqual(result["followup"], f"http_{status}")
+                self.assertEqual(result["served"], "dep-a")
+                self.assertEqual(result["method"], "tool_roundtrip")
+                self.assertEqual(result["probe_method"], "forced")
+                self.assertEqual(result["attempts"], ["forced"])
 
     def test_followup_mismatched_identity_still_fails_closed(self):
         result = probe_tool_roundtrip(

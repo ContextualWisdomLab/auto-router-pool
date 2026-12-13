@@ -694,8 +694,13 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
     recorded as ``roundtrip``/``followup``, but a failed or empty follow-up
     keeps the record ``supported`` and does not revoke the proof. A 429/5xx is ``unknown`` with a cause, never a zero.
 
-    A deployment-pinned probe requires a matching serving ID on each response
-    used as evidence. Group-level probes can still run without that binding.
+    A deployment-pinned probe requires a matching serving ID on the first
+    response, and on a follow-up that names one. A follow-up with no serving ID
+    is diagnostic, the same as a failed or empty follow-up: the first-turn proof
+    stays ``supported`` and the missing ID is recorded as ``followup``. A
+    follow-up served by a different deployment is not that diagnostic; it fails
+    closed as ``deployment_mismatch``. Group-level probes can still run without
+    that binding.
 
     The returned record is what ``model_info.tool_calling`` stores, so a later
     solve can read activation evidence instead of an advertised flag.
@@ -856,16 +861,22 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         result.setdefault("final_served",
                           second_headers.get("x-litellm-model-id"))
         sstatus = second.get("error_status")
-        if expected_deployment is not None and (
-            (result["final_served"] and result["final_served"] != expected_deployment)
-            or (not result["final_served"])
-        ):
+        # A mismatched follow-up is evidence about a different deployment, so
+        # it cannot confirm this pin. A follow-up with no serving ID is not:
+        # the first turn already verified, and the missing ID is diagnostic.
+        if expected_deployment is not None and result["final_served"] \
+                and result["final_served"] != expected_deployment:
             return {"status": "unknown", "verified": False,
-                    "reason": "deployment_mismatch" if result["final_served"] else "deployment_id_missing",
+                    "reason": "deployment_mismatch",
                     "attempts": tried + [method]}
-        if sstatus is not None:
+        if sstatus is not None or (
+            expected_deployment is not None and not result["final_served"]
+        ):
             result["roundtrip"] = False
-            result["followup"] = failure_cause(sstatus, second.get("error_body"))
+            result["followup"] = (
+                "deployment_id_missing" if sstatus is None
+                else failure_cause(sstatus, second.get("error_body"))
+            )
             return result
         schoices = second.get("choices")
         if not isinstance(schoices, list) or not schoices or not isinstance(schoices[0], dict):
