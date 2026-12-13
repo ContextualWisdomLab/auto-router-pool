@@ -498,7 +498,7 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=(), removed=()) -> list[tuple[str, dict]]:
+         retired=(), removed=(), banned=()) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones

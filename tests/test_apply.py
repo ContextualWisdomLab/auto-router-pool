@@ -261,6 +261,14 @@ class ApplyTest(unittest.TestCase):
             }},
         )
 
+    def test_verification_fails_on_drifted_max_output_tokens(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 131072, max_output_tokens=4096)]
+        client = FrozenClient(rows)
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        with self.assertRaises(RuntimeError):
+            apply.apply(client, changes)
+
     def test_verification_failure_rolls_back(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)
