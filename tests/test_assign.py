@@ -617,6 +617,25 @@ class RolesTest(unittest.TestCase):
                 for note in gaps)
         )
 
+    def test_unmeasured_fallback_reports_each_relaxed_capacity_axis(self):
+        roster = {
+            "proven": ladder(max=58.0),
+            "fresh": {"max": {"index": 58.0, "in": 0.1, "out": 0.1}},
+            "other": ladder(max=50.0),
+        }
+        measured = {
+            "proven": {"tpm": 9000, "rpm": 4, "turns": 400},
+            "other": {"tpm": 9000, "rpm": 4, "turns": 400},
+        }
+        gaps = []
+        assign.roles(
+            roster, previous={"premium": "proven"}, capacities=measured,
+            rates={"proven": {"rate": 0.0, "samples": 40}}, gaps=gaps,
+        )
+        relaxed = {note["relaxed"] for note in gaps}
+        self.assertIn("capacity_unmeasured:premium:rpm", relaxed)
+        self.assertIn("capacity_unmeasured:premium:tpm", relaxed)
+
     def test_the_measurement_slot_is_not_held_by_an_incumbent(self):
         roster = {
             "top": ladder(max=60.0, high=60.0),

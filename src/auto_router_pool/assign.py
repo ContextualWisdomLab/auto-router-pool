@@ -672,12 +672,13 @@ def roles(ladders: dict, previous: dict | None = None,
             if usable_proven:
                 candidates = proven
             elif gaps is not None:
-                gaps.append({
-                    "program": "roles",
-                    "relaxed": "capacity_unmeasured:%s" % role,
-                    "reason": "no selectable candidate has a measured rate",
-                    "roles": sorted(anchors),
-                })
+                for axis in sorted(need):
+                    gaps.append({
+                        "program": "roles",
+                        "relaxed": "capacity_unmeasured:%s:%s" % (role, axis),
+                        "reason": "no selectable candidate has a measured rate",
+                        "roles": sorted(anchors),
+                    })
         figures = {
             name: ((capacities or {}).get(name) or {})
             for name, _ in candidates
