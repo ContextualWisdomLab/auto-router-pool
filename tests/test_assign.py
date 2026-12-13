@@ -1044,8 +1044,6 @@ class ScheduleTest(unittest.TestCase):
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 class RequiredRoleConstructsTest(unittest.TestCase):
     @staticmethod
     def entry(code, agentic=None, *, price=1, **optional):
