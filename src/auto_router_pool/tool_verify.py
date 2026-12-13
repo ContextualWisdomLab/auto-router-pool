@@ -250,6 +250,24 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             and (not item["declared"] or (include_claims and item["advertised"]))
         )
     ]
+    # A verified denial removes the whole group from every tool role, so one
+    # stale denial outweighs a sibling that proved a round-trip. Re-measure a
+    # denial only when the same group has a deployment that already proved
+    # support: the two disagree, and the denial is the one the program will
+    # believe. A group whose every deployment denies tools has nothing to
+    # contradict it, and is left alone.
+    proven = {
+        item["group"] for item in items
+        if item["verified"] == contracts.SUPPORTED
+    }
+    contradicted = [
+        item for item in items
+        if item["verified"] == contracts.UNSUPPORTED
+        and not item["stale"]
+        and item["group"] in proven
+    ]
+    seen = {item["deployment"] for item in missing}
+    missing.extend(item for item in contradicted if item["deployment"] not in seen)
     with_claim = sum(
         1 for item in items
         if item["verified"] == contracts.UNKNOWN and item["declared"]

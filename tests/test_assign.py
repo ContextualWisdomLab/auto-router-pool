@@ -564,12 +564,70 @@ class RolesTest(unittest.TestCase):
             "primary-floor": ladder(max=52.9),
             "budget": ladder(max=10.0),
         }
+<<<<<<< HEAD
         invalid = {"premium": 0, "primary": 1, "runner_up": 2, "budget": 3}
         with mock.patch.object(assign.optimize, "choose_pool", return_value=invalid):
             with self.assertRaisesRegex(
                 assign.RoleAssignmentFailed, "role_assignment_quality_floor:primary"
             ):
                 assign.roles(roster)
+=======
+        tools = {
+            "cheap-unverified": None,
+            "dear-verified": 1.0,
+            "filler-a": 1.0,
+            "filler-b": 1.0,
+        }
+        without = assign.roles(roster, tools=tools)
+        with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
+        self.assertIsNotNone(without["primary"])
+        self.assertIsNotNone(with_tools["primary"])
+        self.assertEqual(without["primary"][0], "cheap-unverified")
+        self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
+
+    def test_a_model_barred_from_a_tool_role_does_not_set_its_floor(self):
+        # The live roster failed here: the two strongest models were the only
+        # ones above the premium and primary floors, and both were barred from
+        # those roles (one verified as incapable of tools, one never measured).
+        # Their peaks still set the floors, so every model the role could
+        # actually take sat below them and the program had no solution. A floor
+        # is derived from the models the role may choose, so a barred model
+        # keeps its rank for the roles that can take it and sets none for the
+        # roles that cannot.
+        roster = {
+            "barred-top": ladder(max=64.0),
+            "unmeasured-next": ladder(max=63.0),
+            "proven": ladder(max=58.0),
+            "cheap": ladder(max=50.0),
+        }
+        tools = {
+            "barred-top": 0.0,
+            "unmeasured-next": None,
+            "proven": 1.0,
+            "cheap": 1.0,
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, tools=tools,
+            require_tools={"premium": True, "primary": True}, gaps=gaps,
+        )
+        self.assertEqual(chosen["premium"][0], "proven")
+        self.assertEqual(chosen["primary"][0], "cheap")
+        self.assertIsNotNone(chosen["budget"])
+        self.assertNotIn("infeasible", [gap["relaxed"] for gap in gaps])
+
+    def test_a_role_that_does_not_need_tools_keeps_the_cheaper_model(self):
+        chosen = assign.roles(
+            {
+                "cheap-unverified": ladder(max=60.0),
+                "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
+                "filler-a": ladder(max=40.0),
+                "filler-b": ladder(max=30.0),
+            },
+        )
+        self.assertIsNotNone(chosen["primary"])
+        self.assertEqual(chosen["primary"][0], "cheap-unverified")
+>>>>>>> origin/main
 
     def test_a_thin_roster_reports_the_separation_it_gave_up(self):
         chosen = assign.roles(
