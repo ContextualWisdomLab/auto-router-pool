@@ -697,10 +697,10 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
     A deployment-pinned probe requires a matching serving ID on the first
     response, and rejects a follow-up served by a different deployment as
     ``deployment_mismatch``. A follow-up with no serving ID does not hide the
-    answer: a successful follow-up stays a completed round trip and records the
-    gap as ``followup``, while an error keeps the first-turn proof and records
-    the HTTP failure cause. Group-level probes can still run without that
-    binding.
+    answer. ``followup`` stays the outcome cause, and ``serving_id_missing``
+    records the gap beside it, on a completed round trip and on an error, a
+    malformed body or an empty answer. Group-level probes can still run
+    without that binding.
 
     The returned record is what ``model_info.tool_calling`` stores, so a later
     solve can read activation evidence instead of an advertised flag.
@@ -863,14 +863,15 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
         sstatus = second.get("error_status")
         # A mismatched follow-up is evidence about a different deployment, so
         # it cannot confirm this pin. A missing serving ID never does that:
-        # the first turn already verified, and the gap is recorded beside
-        # whatever the follow-up itself did.
+        # the first turn already verified, and serving_id_missing records the
+        # gap beside the follow-up's own outcome.
         if expected_deployment is not None and result["final_served"] \
                 and result["final_served"] != expected_deployment:
             return {"status": "unknown", "verified": False,
                     "reason": "deployment_mismatch",
                     "attempts": tried + [method]}
-        missing_id = expected_deployment is not None and not result["final_served"]
+        if expected_deployment is not None and not result["final_served"]:
+            result["serving_id_missing"] = True
         if sstatus is not None:
             result["roundtrip"] = False
             result["followup"] = failure_cause(sstatus, second.get("error_body"))
@@ -887,8 +888,6 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
             result["followup"] = "empty_final_answer"
             return result
         result["roundtrip"] = True
-        if missing_id:
-            result["followup"] = "deployment_id_missing"
         return result
 
     if unknown is not None:

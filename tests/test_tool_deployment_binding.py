@@ -48,6 +48,7 @@ class DeploymentBindingTest(unittest.TestCase):
                     ("supported", True, False),
                 )
                 self.assertEqual(result["followup"], f"http_{status}")
+                self.assertTrue(result["serving_id_missing"])
                 self.assertEqual(result["served"], "dep-a")
                 self.assertEqual(result["method"], "tool_roundtrip")
                 self.assertEqual(result["probe_method"], "forced")
@@ -62,7 +63,23 @@ class DeploymentBindingTest(unittest.TestCase):
             (result["status"], result["verified"], result["roundtrip"]),
             ("supported", True, True),
         )
-        self.assertEqual(result["followup"], "deployment_id_missing")
+        self.assertTrue(result["serving_id_missing"])
+        self.assertNotIn("followup", result)
+
+    def test_empty_followup_without_identity_keeps_both_facts(self):
+        result = probe_tool_roundtrip(
+            Replies(
+                reply("dep-a", first=True),
+                ({"choices": [{"message": {"content": ""}}]}, {}),
+            ),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(
+            (result["status"], result["verified"], result["roundtrip"]),
+            ("supported", True, False),
+        )
+        self.assertEqual(result["followup"], "empty_final_answer")
+        self.assertTrue(result["serving_id_missing"])
 
     def test_followup_mismatched_identity_still_fails_closed(self):
         result = probe_tool_roundtrip(
@@ -79,3 +96,4 @@ class DeploymentBindingTest(unittest.TestCase):
         )
         self.assertEqual((result["status"], result["verified"], result["roundtrip"]),
                          ("supported", True, True))
+        self.assertNotIn("serving_id_missing", result)
