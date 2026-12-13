@@ -556,6 +556,23 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+
+def effective_media_plans(media_plans: dict, specialized: dict,
+                          aliases=(), retired=()) -> dict:
+    """Make media summaries match groups that can enter router tiers."""
+    aliases, retired = set(aliases), set(retired)
+    result = {kind: dict(plan) for kind, plan in media_plans.items()}
+    for kind in ("image", "video"):
+        plan = result.get(kind)
+        if plan is None:
+            continue
+        planned = list(plan.get("order") or [])
+        effective = [name for name in specialized.get(kind, ())
+                     if name not in aliases and name not in retired]
+        plan["order"] = effective
+        plan["excluded"] = sorted(set(planned) - set(effective))
+    return result
+
 def run(args) -> int:
     settings = Settings.from_env(args.env_file)
     if args.home:
@@ -1262,6 +1279,9 @@ def run(args) -> int:
         ]
         for kind in ("image", "video")
     }
+    media_plans = effective_media_plans(
+        media_plans, specialized, group_aliases, retired_models,
+    )
     # Each router's tiers are defined on a MECE set of task constructs. Every
     # eval is linked to its own percentile dimension and never averaged, so a
     # candidate that is missing one eval lacks that dimension only and still

@@ -572,11 +572,32 @@ def media_plan(rows: list[dict], catalog: dict | None = None,
         ]
         dims = {"score": [measured.get(name, 0.0) for name in names]} if measured else {}
         floors = {"score": floor} if measured else {}
+        # Equal-cost candidates are still distinct measured choices. Add a
+        # deterministic lexicographic perturbation only within an exact cost
+        # tie so the LP keeps cost as its objective, then prefers quality and
+        # finally the stable model name.
+        positive_gaps = sorted({
+            later - earlier for earlier in prices for later in prices
+            if later > earlier
+        })
+        tie_step = (positive_gaps[0] / (len(names) + 1) * 1e-3
+                    if positive_gaps else 1e-9)
+        tie_rank = {
+            name: rank for rank, name in enumerate(sorted(
+                names,
+                key=lambda candidate: (
+                    -measured.get(candidate, float("-inf")), candidate,
+                ),
+            ))
+        }
+        objective_prices = [
+            price + tie_step * tie_rank[name] for name, price in zip(names, prices)
+        ]
         order: list[str] = []
         relaxed: list[str] = []
         while len(order) < len(names):
             goal = optimize.Goal(
-                names=names, in_usd=prices, dims=dims, floors=floors,
+                names=names, in_usd=objective_prices, dims=dims, floors=floors,
                 banned=banned,
             )
             picked = optimize.choose_pool({kind: goal}, {kind: 1.0}, relaxed=relaxed)

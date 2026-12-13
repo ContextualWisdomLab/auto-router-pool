@@ -763,3 +763,20 @@ class DecisionPriorityTest(unittest.TestCase):
         self.assertEqual(
             pool.decision_candidates(rows, catalog), ["unpriced", "priced"]
         )
+
+class MediaOrderingRegressionTest(unittest.TestCase):
+    def row(self, name, mode, cost, upstream=None):
+        return {"model_name": name, "litellm_params": {
+            "model": upstream or name, "output_cost_per_second": cost,
+        }, "model_info": {"mode": mode}}
+
+    def test_equal_cost_prefers_higher_measured_score(self):
+        rows = [
+            self.row("lower", "video_generation", 0.05),
+            self.row("higher", "video_generation", 0.05),
+            self.row("frontier", "video_generation", 0.06),
+        ]
+        found, _ = pool.media_plan(rows, scores={"video": {
+            "lower": 100.0, "higher": 110.0, "frontier": 110.0,
+        }})
+        self.assertEqual(found["video"], ["higher", "lower", "frontier"])

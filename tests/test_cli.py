@@ -1015,3 +1015,13 @@ class LiveFallbackDispatchTest(unittest.TestCase):
 
         self.assertNotIn("--apply", seen["argv"])
 
+
+class EffectiveMediaPlanTest(unittest.TestCase):
+    def test_alias_and_retired_models_are_excluded_from_published_order(self):
+        plans = {"image": {"order": ["alias", "retired", "live"]}}
+        effective = cli.effective_media_plans(
+            plans, {"image": ["alias", "retired", "live"]},
+            aliases={"alias"}, retired={"retired"},
+        )
+        self.assertEqual(effective["image"]["order"], ["live"])
+        self.assertEqual(effective["image"]["excluded"], ["alias", "retired"])
