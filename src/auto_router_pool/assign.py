@@ -1208,6 +1208,18 @@ def place(models, ladders: dict, band=None, mix=None,
     }
 
 
+def _without_availability(reasons):
+    """Contract reasons with the availability-0 row removed.
+
+    ``grow`` must not treat ``no_deployment_evidence`` as a membership miss.
+    Deleting that member empties a template tier before the caller can refill
+    it with a live sibling. A real contract reason still excludes it.
+    """
+    if not reasons:
+        return []
+    return [reason for reason in reasons if reason != "no_deployment_evidence"]
+
+
 def grow(
     tier_map: dict,
     ladders: dict,
@@ -1244,9 +1256,13 @@ def grow(
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
         if per_tier_admit is not None:
+            # Availability 0 is not a reason to delete the member here. A
+            # template tier emptied by unavailability has to stay visible so
+            # the later refill can tell it from a tier that was already
+            # empty. A contract miss still removes the member.
             kept = [
                 (model, effort) for model, effort in kept
-                if not per_tier_admit(tier, model)
+                if not _without_availability(per_tier_admit(tier, model))
             ]
         if not rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
@@ -1311,6 +1327,15 @@ def grow(
                     continue
                 item["kept"] = [model for model, _ in grown[tier]]
                 known = {member.get("model") for member in item["members"]}
+                added = {model for model, _ in extra[:room]}
+                for member in item["members"]:
+                    # A member grow itself added is published. An earlier
+                    # below-floor mark must not survive once it is in the
+                    # final kept list. Members grow did not add stay as the
+                    # first solve recorded them.
+                    if member.get("model") in added and not member.get("admitted"):
+                        member["admitted"] = True
+                        member["grown"] = True
                 for model, effort in grown[tier]:
                     if model in known:
                         continue

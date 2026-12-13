@@ -330,6 +330,31 @@ def _fill_live_siblings(
     return picked, receipt, relaxed_floor
 
 
+def _merge_widened_receipt(first: list[dict], retry: list[dict], unavailable) -> list[dict]:
+    """Keep the first floor solve and overlay a widened-slack admission.
+
+    ``floor_qualified`` and ``available`` stay the first solve's facts. A
+    model the wider slack admits is ``admitted`` in the stored receipt, so
+    the receipt matches the published member list instead of still saying
+    ``below_floor``.
+    """
+    skip = set(unavailable or ())
+    by_model = {item.get("model"): dict(item) for item in first}
+    order = [item.get("model") for item in first]
+    for item in retry:
+        model = item.get("model")
+        if model not in by_model:
+            by_model[model] = {}
+            order.append(model)
+        kept = by_model[model]
+        floor_qualified = kept.get("floor_qualified", bool(kept.get("admitted")))
+        available = kept.get("available", model not in skip)
+        kept.update(item)
+        kept["floor_qualified"] = bool(floor_qualified)
+        kept["available"] = bool(available)
+    return [by_model[model] for model in order if model in by_model]
+
+
 def _relaxation_note(router, tier, kept, relaxed_floor, role=None) -> dict:
     """One receipt for both derived_tiers and the template-path refill."""
     note = {
@@ -1213,6 +1238,11 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             elif isinstance(slack, (int, float)):
                 step = assign_resolution(ladders) or 0
                 wider = float(slack) + float(step)
+            # The retry is a second solve. Its receipt is merged onto the
+            # first so a model kept only by the wider slack is admitted in
+            # the stored members, while the original floor qualification
+            # stays on its own fields.
+            retry_receipt: list[dict] = []
             retry = members(
                 ladders, floor, mix,
                 allow=allow_model,
@@ -1220,7 +1250,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 caps=(caps or {}).get(role),
                 slack=wider,
                 admit=avail_admit,
-                report=None,
+                report=retry_receipt,
             )
             merged = []
             seen = set()
@@ -1232,6 +1262,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             if len(merged) > len(picked):
                 picked = merged
                 relaxed = True
+                receipt = _merge_widened_receipt(receipt, retry_receipt, skip)
                 # The widened retry has a lower effective floor; report the
                 # actual measured coordinates rather than the stale anchor.
                 relaxed_floor = _best_live_floor(

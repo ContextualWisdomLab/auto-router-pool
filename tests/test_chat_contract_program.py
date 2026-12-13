@@ -426,6 +426,51 @@ class UnavailableCapacityTest(unittest.TestCase):
         filtered = tiers._enforce_contracts("auto", filled, evidence)
         self.assertEqual([model for model, _ in filtered[tiers.T_CHAT]], ["live-chat"])
 
+    def test_widened_slack_receipt_admits_the_kept_member(self):
+        # Floor 20, resolution 1, A at 20 and 21, B at 18. One measured step
+        # of slack does not reach B; the single-member widening retry does.
+        # B stays in the published tier and its receipt says admitted, while
+        # the first solve's floor qualification is kept.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "A": {
+                "low": {"index": 20.0, "in": 1.0, "out": 1.0},
+                "high": {"index": 21.0, "in": 2.0, "out": 2.0},
+            },
+            "B": {"low": {"index": 18.0, "in": 0.5, "out": 0.5}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 20.0},
+            mix, lambda tier, model: True, constraints=constraints,
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertIn("A", names)
+        self.assertIn("B", names)
+        by_model = {item["model"]: item for item in constraints[0]["members"]}
+        self.assertTrue(by_model["B"]["admitted"])
+        self.assertFalse(by_model["B"]["floor_qualified"])
+        self.assertTrue(by_model["A"]["floor_qualified"])
+        self.assertEqual(constraints[0]["kept"], names)
+
+    def test_routers_refills_a_tier_grow_would_empty(self):
+        # floors is None and evidence is None, so derived_tiers never runs.
+        # The template names only an unavailable member. grow must not delete
+        # it before the availability refill, or the text tier disappears even
+        # though a live ladder sibling exists. No auto fallback is added.
+        ladders = {
+            "budget": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        built = tiers.routers(
+            "budget", "budget", "budget", "budget", (),
+            ladders=ladders, unavailable={"budget"},
+        )
+        chat = built["auto"][tiers.T_CHAT]
+        self.assertIn("sibling", [model for model, _ in chat])
+        self.assertNotIn("budget", [model for model, _ in chat])
+        self.assertNotIn("fallbacks", built)
+
 
 if __name__ == "__main__":
     unittest.main()
