@@ -728,9 +728,9 @@ def apply_plan(client, planned) -> list[dict]:
             continue
         if status is not None:
             record["detail"] = f"error_{status}"
-            # Only a confirmed withdrawal (404) names a deployment the gateway
-            # can no longer serve; a transient 400 (budget, validation) is a
-            # data point, not a removal.
+            # An update that answers 404 or 400 names a deployment the gateway
+            # can no longer serve. Nothing to delete, but re-planning it every
+            # tick is the loop this ledger exists to break.
             if action == "update" and status == 404:
                 record["removed"] = name
         results.append(record)

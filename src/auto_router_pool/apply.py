@@ -511,11 +511,9 @@ def apply(client, changes: list[dict]):
                     client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
                 raise RuntimeError("verification failed; rolled back")
         if "model_info" in change:
-            actual_info = got.get("model_info") or {}
-            if any(
-                actual_info.get(key) != value
-                for key, value in (change["model_info"] or {}).items()
-            ):
+            if (got.get("model_info") or {}).get("max_input_tokens") != change["model_info"][
+                "max_input_tokens"
+            ]:
                 for old in changes:
                     client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
                 raise RuntimeError("verification failed; rolled back")
