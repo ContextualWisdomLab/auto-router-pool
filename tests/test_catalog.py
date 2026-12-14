@@ -683,6 +683,24 @@ class ToolAttributionTest(unittest.TestCase):
             "new-id",
         ))
 
+    def test_a_failed_follow_up_keeps_the_first_turn_attributed(self):
+        self.assertTrue(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_completed_round_trip_must_name_the_target(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": True, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_failed_follow_up_answered_elsewhere_is_not_attributed(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": "other-id"},
+            "new-id",
+        ))
+
     def test_a_fallback_answer_is_not_stored_as_tool_evidence(self):
         class Fallback:
             def get(self, path, timeout=None):
@@ -718,6 +736,68 @@ class ToolAttributionTest(unittest.TestCase):
         gateway = Fallback()
         catalog.probe_new_deployments(gateway, ["new"])
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
+
+    def optional_probe_patch(self, final, *, first_id="id-new", final_id="id-new"):
+        """Measure through the real probe sequence: strict refusal, then optional call."""
+        target = {"x-litellm-model-id": "id-new"}
+        first = {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+            "id": "call-1",
+            "function": {
+                "name": client.TOOL_PROBE_NAME,
+                "arguments": json.dumps({"nonce": client.TOOL_PROBE_NONCE}),
+            },
+        }]}}]}
+        refusals = [({"error_status": 400}, target)] * len(client.TOOL_PROBE_METHODS)
+        tool_responses = refusals + [
+            (first, {"x-litellm-model-id": first_id} if first_id else {}),
+            (final, {"x-litellm-model-id": final_id} if final_id else {}),
+        ]
+        gateway = mock.Mock()
+        gateway.get.return_value = {"data": [{
+            "model_name": "new",
+            "model_info": {"id": "id-new", "mode": "chat"},
+        }]}
+        gateway.post.return_value = {"model": "new"}
+        gateway.post_with_headers.side_effect = tool_responses
+        catalog.probe_new_deployments(gateway, ["new"])
+        self.assertEqual(gateway.post_with_headers.call_count, len(tool_responses))
+        path, body = gateway.patch.call_args.args
+        self.assertEqual(path, "/model/id-new/update")
+        return body["model_info"]
+
+    def test_valid_optional_call_survives_a_failed_followup(self):
+        for final, final_id, reason in (
+            ({"error_status": 429}, None, "http_429"),
+            ({"choices": [{"message": {"content": " "}}]}, "id-new", "empty_final_answer"),
+        ):
+            with self.subTest(reason=reason):
+                info = self.optional_probe_patch(final, final_id=final_id)
+                self.assertEqual(info["tool_calling"], {
+                    "status": "supported", "verified": True, "method": "tool_optional",
+                    "reason": "ok", "roundtrip": False, "followup": reason,
+                })
+
+    def test_two_matching_responses_verify_a_healthy_optional_round_trip(self):
+        info = self.optional_probe_patch({"choices": [{"message": {"content": "done"}}]})
+        self.assertEqual(info["tool_calling"], {
+            "status": "supported", "verified": True, "method": "tool_optional",
+            "reason": "ok", "roundtrip": True,
+        })
+
+    def test_unattributed_optional_round_trip_leaves_tool_support_unknown(self):
+        final = {"choices": [{"message": {"content": "done"}}]}
+        for first_id, final_id in (
+            ("id-new", None), ("id-new", "id-other"), (None, "id-new"), ("id-other", "id-new"),
+        ):
+            with self.subTest(first_id=first_id, final_id=final_id):
+                info = self.optional_probe_patch(final, first_id=first_id, final_id=final_id)
+                self.assertNotIn("tool_calling", info)
+
+    def test_a_failed_follow_up_answered_elsewhere_is_not_stored(self):
+        info = self.optional_probe_patch(
+            {"error_status": 429}, first_id="id-new", final_id="id-other",
+        )
+        self.assertNotIn("tool_calling", info)
 
 
 class ProbeWindowTest(unittest.TestCase):

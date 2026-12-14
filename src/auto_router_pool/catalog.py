@@ -892,6 +892,13 @@ def _attributed(record: dict, identifier: str) -> bool:
     cannot be pinned to the row is ``unknown`` and is not stored; the next tick
     asks again because ``capabilities.missing`` still reports the key.
 
+    A refused first call has no follow-up, so the first call alone names the
+    row. A follow-up that failed or came back empty is not a completed round
+    trip, so the first call is the evidence there too. The follow-up's
+    deployment id, when the gateway reported one, still has to name this row;
+    a missing id on a failed follow-up is an outage, not another deployment.
+    A completed round trip is evidence only when its answer names the row.
+
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.
     """
@@ -901,10 +908,16 @@ def _attributed(record: dict, identifier: str) -> bool:
     served = record.get("served")
     if not served or str(served) != str(identifier):
         return False
+    # A record with no follow-up (a refusal, a first-turn miss) is decided by
+    # the first call. Once a follow-up was sent, a reported deployment id has
+    # to name this row. A failed follow-up that reports no id stays attributed
+    # to the first call; a completed answer with no id does not.
     final = record.get("final_served")
-    if not final or str(final) != str(identifier):
+    if final is not None and str(final) != str(identifier):
         return False
-    return True
+    if "roundtrip" not in record:
+        return "final_served" not in record or bool(final)
+    return record["roundtrip"] is False or bool(final)
 
 
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
@@ -944,9 +957,15 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
     if (tool.get("verified") and tool.get("status") == "unsupported"
             and _attributed(tool, identifier)):
         optional = probe_tool_optional(client, name)
-        if (optional.get("verified") and optional.get("status") == "supported"
-                and _attributed(optional, identifier)):
-            tool = optional
+        if optional.get("verified") and optional.get("status") == "supported":
+            if _attributed(optional, identifier):
+                tool = optional
+            else:
+                # The optional call proved something, but not that this row
+                # served it. Keeping the strict refusal would store a negative
+                # the second probe already superseded, and the next pass would
+                # not ask again.
+                tool = {"verified": False, "reason": "unattributed_optional"}
     if tool.get("verified") and _attributed(tool, identifier):
         measured["tool_calling"] = {
             "status": tool["status"],
@@ -954,6 +973,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
             "method": tool.get("method"),
             "reason": tool.get("reason"),
         }
+        # The follow-up's outcome is kept beside the verdict, as tool_verify does.
+        for key in ("roundtrip", "followup"):
+            if key in tool:
+                measured["tool_calling"][key] = tool[key]
     elif tool.get("verified"):
         # The round-trip finished somewhere else in the group; that says
         # nothing about this deployment.

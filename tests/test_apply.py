@@ -1,4 +1,7 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from auto_router_pool import apply, tiers
 
@@ -258,6 +261,26 @@ class ApplyTest(unittest.TestCase):
         apply.apply(client, changes)
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 131072)
         self.assertEqual(client.patches, [{"model_info": {"max_input_tokens": 131072}}])
+
+    def test_backup_keeps_the_previous_output_limit(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 131072, max_output_tokens=4096)]
+        rows[0]["model_info"]["max_output_tokens"] = 16000
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+        )
+        self.assertEqual(changes[0]["previous_max_output_tokens"], 16000)
+        with tempfile.TemporaryDirectory() as home:
+            path = apply.backup(changes, Path(home))
+            saved = json.loads(path.read_text())
+        self.assertEqual(saved[0]["previous_max_output_tokens"], 16000)
+        restored = apply._patch_body({
+            "previous": saved[0]["previous"],
+            "model_info": saved[0]["model_info"],
+            "previous_max_input_tokens": saved[0]["previous_max_input_tokens"],
+            "previous_max_output_tokens": saved[0]["previous_max_output_tokens"],
+        }, rollback=True)
+        self.assertEqual(restored["model_info"]["max_output_tokens"], 16000)
 
     def test_rollback_restores_both_context_caps(self):
         change = {
