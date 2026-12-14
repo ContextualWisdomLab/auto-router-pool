@@ -406,6 +406,59 @@ class UnavailableCapacityTest(unittest.TestCase):
             ["nemotron-3.5-lightning"],
         )
 
+    def test_a_price_capped_model_does_not_set_the_relaxed_floor(self):
+        # The strongest live model is over the budget ceiling, so it cannot set
+        # the relaxed floor. The cap-qualified sibling fills the tier instead.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-strong": {"low": {"index": 16.0, "in": 10.0, "out": 10.0}},
+            "live-cheap": {"low": {"index": 10.0, "in": 0.01, "out": 0.01}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            caps={"budget": (0.1, 0.1)}, constraints=constraints,
+            unavailable={"dead"},
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["live-cheap"])
+        self.assertEqual(constraints[0]["relaxed_floor"], 10.0)
+
+    def test_a_task_measured_tier_refills_with_a_live_sibling(self):
+        # A dead member of a task-measured tier is refilled with the live model
+        # that reports the same constructs, instead of leaving the tier empty.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0,
+                             "dims": {"coding": 60.0, "reasoning": 60.0}}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"coding": 40.0, "reasoning": 40.0}}},
+        }
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix, allow=lambda tier, model: True,
+        )
+        self.assertEqual([model for model, _ in filled[tiers.T_CHAT]], ["live"])
+
+    def test_a_task_refill_never_takes_an_unmeasured_model(self):
+        # The top-index rung has no task vector. It must not become the bar and
+        # displace the live model that measures the same constructs.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "intel-only": {"low": {"index": 22.0, "in": 0.1, "out": 0.1}},
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0,
+                             "dims": {"coding": 60.0, "reasoning": 60.0}}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"coding": 40.0, "reasoning": 40.0}}},
+        }
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix, allow=lambda tier, model: True,
+        )
+        self.assertEqual([model for model, _ in filled[tiers.T_CHAT]], ["live"])
+
     def test_availability_refill_precedes_contract_filtering(self):
         # A dead template member may fail its output contract. Refill first so
         # its live text sibling is not lost when the contract pass runs.

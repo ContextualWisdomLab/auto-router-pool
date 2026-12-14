@@ -296,6 +296,31 @@ class RoutersTest(unittest.TestCase):
         floor = tiers._best_live_floor(ladders, None, caps=(0.1, 0.1))
         self.assertEqual(floor, {"code": 70.0, "reasoning": 60.0})
 
+    def test_task_floor_ranks_constructs_before_the_aggregate_index(self):
+        # Without an anchor the bar is a measured construct vector. The model
+        # with the higher aggregate index does not win on index alone: the
+        # index only breaks an exact tie between construct vectors.
+        ladders = {
+            "indexy": {"max": {"index": 90.0, "in": 1.0, "out": 1.0,
+                               "dims": {"code": 60.0, "reasoning": 95.0}}},
+            "codey": {"max": {"index": 70.0, "in": 1.0, "out": 1.0,
+                              "dims": {"code": 80.0, "reasoning": 40.0}}},
+        }
+        floor = tiers._best_live_floor(ladders, None)
+        self.assertEqual(floor, {"code": 80.0, "reasoning": 40.0})
+
+    def test_an_intel_only_rung_cannot_set_a_task_floor(self):
+        # Once the live roster is measured on task constructs, a rung that
+        # reports only the aggregate index cannot set the bar: members would
+        # reject it as a missing measure.
+        ladders = {
+            "intel-only": {"low": {"index": 22.0, "in": 0.1, "out": 0.1}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"coding": 40.0, "reasoning": 40.0}}},
+        }
+        floor = tiers._best_live_floor(ladders, None)
+        self.assertEqual(floor, {"coding": 40.0, "reasoning": 40.0})
+
     def test_a_complete_task_scale_sets_tier_membership(self):
         # Aggregate index says the opposite: hero is weak overall but strongest
         # on the task, weak is strong overall but fails the task floor.

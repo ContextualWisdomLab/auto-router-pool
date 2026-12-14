@@ -230,6 +230,26 @@ def _jsonable(value):
     return value
 
 
+def _clears_caps(rung: dict, caps) -> bool:
+    """Whether a rung's price-per-index ratios sit under ``caps``, failing closed.
+
+    A price or index that is not a real number cannot establish a measured
+    cap-qualified floor, so the rung is ineligible instead of letting an
+    exception slip past the ceiling. ``members`` applies the same ratio test
+    to every candidate it admits.
+    """
+    if not all(
+        isinstance(rung.get(price), (int, float))
+        and not isinstance(rung.get(price), bool)
+        for price in ("in", "out")
+    ):
+        return False
+    try:
+        return assign._within_caps(rung, caps)
+    except (TypeError, IndexError, KeyError):
+        return False
+
+
 def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
                      caps=None):
     """The original coordinates, set to the strongest live candidate's scores.
@@ -241,65 +261,58 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
     reported, never silently swapped for the nearest model).
 
     ``caps`` (an ``(input_ratio, output_ratio)`` ceiling tuple or ``None``)
-    is honoured: a candidate that cannot clear the price-per-index ceiling is
-    not allowed to set the relaxed floor, so the members solve that follows
-    can actually admit it. A ``None`` floor keeps the rung's full score
-    vector instead of collapsing it to the ``intel`` scalar, so task-dimension
-    ladders stay on their measured coordinates (PR 73 review).
+    is honoured exactly as ``members`` honours it: a candidate over the
+    price-per-index ceiling cannot set the relaxed floor, so the members solve
+    that follows can actually admit whatever sets it.
+
+    The bar is the measured vector of one live candidate, never a blend. A
+    dict ``floor`` ranks candidates on the constructs it names. With no floor
+    on a task-measured roster the constructs are the ones the cap-qualified
+    candidates report, and a rung without that vector cannot set the bar:
+    ``members`` would reject it as a missing measure. Within those constructs
+    the aggregate index only breaks an exact tie. An aggregate-only roster
+    keeps the scalar index.
     """
     skip = set(unavailable or ())
     asked = list(floor) if isinstance(floor, dict) else None
-    best_key = None
-    best_floor = None
+    live = []
+    task_measured = False
     for name, variants in (ladders or {}).items():
         if name in skip:
             continue
         if allow and not allow(name):
             continue
-        if admit is not None:
-            reasons = admit(name)
-            if reasons:
-                continue
+        if admit is not None and admit(name):
+            continue
         for rung in _rungs(variants or {}):
-            if caps is not None:
-                if not all(
-                    isinstance(rung.get(price), (int, float))
-                    and not isinstance(rung.get(price), bool)
-                    for price in ("in", "out")
-                ):
-                    continue
-                try:
-                    within_caps = assign._within_caps(rung, caps)
-                except (TypeError, IndexError, KeyError):
-                    # A malformed price/index row cannot establish a measured
-                    # cap-qualified floor. Treat it as ineligible rather than
-                    # allowing an exception to bypass the ceiling.
-                    continue
-                if not within_caps:
-                    continue
+            task_measured = task_measured or bool(rung["dims"])
+            if caps and not _clears_caps(rung, caps):
+                continue
+            live.append(rung)
+    constructs = sorted({dimension for rung in live for dimension in rung["dims"]})
+    best_key = None
+    best_floor = None
+    for rung in live:
+        if asked:
             scores = _scores(rung)
-            if asked:
-                if any(dimension not in scores for dimension in asked):
-                    continue
-                candidate = {dimension: scores[dimension] for dimension in asked}
-                # Task floors are defined by their measured constructs, not the
-                # aggregate index. Prefer the strongest lexicographic construct
-                # vector, with aggregate index only as a deterministic tie-break.
-                key = tuple(candidate[dimension] for dimension in asked) + (
-                    rung.get("index", 0),
-                )
-            else:
-                # Keep the measured vector for task-dimension ladders so they
-                # do not collapse to the aggregate ``intel`` scalar (which they
-                # may not carry); aggregate ladders keep the scalar index.
-                if scores and "intel" not in scores:
-                    candidate = dict(scores)
-                else:
-                    candidate = scores.get("intel", rung.get("index"))
-                key = (rung.get("index", 0),)
-            if best_key is None or key > best_key:
-                best_key = key
-                best_floor = candidate
+            if any(dimension not in scores for dimension in asked):
+                continue
+            candidate = {dimension: scores[dimension] for dimension in asked}
+            ordered = tuple(candidate[dimension] for dimension in asked)
+        elif task_measured:
+            if not rung["dims"] or any(
+                dimension not in rung["dims"] for dimension in constructs
+            ):
+                continue
+            candidate = dict(rung["dims"])
+            ordered = tuple(candidate[dimension] for dimension in constructs)
+        else:
+            candidate = rung["index"]
+            ordered = ()
+        key = ordered + (rung["index"],)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_floor = candidate
     return best_floor
 
 
