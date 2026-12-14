@@ -52,6 +52,18 @@ class FrozenClient(FakeClient):
         self.patches.append(body)
 
 
+class InputOnlyClient(FakeClient):
+    """Accepts the input window and silently drops the output window."""
+
+    def patch(self, path, body):
+        if "model_info" in body:
+            body = {**body, "model_info": {
+                key: value for key, value in body["model_info"].items()
+                if key != "max_output_tokens"
+            }}
+        super().patch(path, body)
+
+
 class MediaOnlyPlanTest(unittest.TestCase):
     """``auto`` is a chat router; a media tier never makes a map publishable."""
 
@@ -262,12 +274,15 @@ class ApplyTest(unittest.TestCase):
         )
 
     def test_verification_fails_on_drifted_max_output_tokens(self):
+        # The input window lands and the output window does not: only the
+        # output check can see the drift, and the input change is rolled back.
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
                 model("small", 131072, max_output_tokens=4096)]
-        client = FrozenClient(rows)
+        client = InputOnlyClient(rows)
         changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
         with self.assertRaises(RuntimeError):
             apply.apply(client, changes)
+        self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
 
     def test_verification_failure_rolls_back(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]

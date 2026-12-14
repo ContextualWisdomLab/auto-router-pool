@@ -207,6 +207,14 @@ def discover(client: Client, prefix: str = "", suffixes=(), aliases=None) -> lis
     )
 
 
+def active_excluded_models(rows, retired=(), removed=()) -> set[str]:
+    """Exclude retired groups and removed groups absent from live deployments."""
+    live_groups = {
+        str(row.get("model_name")) for row in rows if row.get("model_name")
+    }
+    return set(retired) | (set(removed) - live_groups)
+
+
 def exploration_groups(names, candidates, reachable, stealth, free, rows,
                        catalog=None) -> list[str]:
     """Groups an exploration slot may carry, in deterministic order.
@@ -1185,7 +1193,9 @@ def run(args) -> int:
         names = catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         source = "litellm"
     clock.mark("names")
-    excluded_models = set(retired_models) | set(removed_models)
+    excluded_models = active_excluded_models(
+        rows, retired=retired_models, removed=removed_models,
+    )
     if excluded_models:
         kept = [name for name in names if name not in excluded_models]
         if len(kept) != len(names):

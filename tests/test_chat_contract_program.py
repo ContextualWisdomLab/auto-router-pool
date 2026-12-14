@@ -506,6 +506,58 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertTrue(by_model["A"]["floor_qualified"])
         self.assertEqual(constraints[0]["kept"], names)
 
+    def test_widened_retry_reports_the_floor_it_admitted_at(self):
+        # Same roster as the widened-slack receipt. The widened solve admits B
+        # at floor - (slack + step) = 18. Nothing was unavailable, so the report
+        # must not call this an availability relaxation, and the floor it states
+        # must be the one B cleared, not the best live score (21).
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "A": {
+                "low": {"index": 20.0, "in": 1.0, "out": 1.0},
+                "high": {"index": 21.0, "in": 2.0, "out": 2.0},
+            },
+            "B": {"low": {"index": 18.0, "in": 0.5, "out": 0.5}},
+        }
+        gaps, constraints = [], []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 20.0},
+            mix, lambda tier, model: True, constraints=constraints, gaps=gaps,
+        )
+        self.assertEqual([model for model, _ in built[tiers.T_CHAT]], ["A", "B"])
+        self.assertEqual(constraints[0]["kept"], ["A", "B"])
+        self.assertEqual(constraints[0]["relaxed"], tiers.RESOLUTION_WIDENED)
+        self.assertEqual(constraints[0]["relaxed_floor"], 18.0)
+        widened = [gap for gap in gaps if gap.get("relaxed")]
+        self.assertEqual(len(widened), 1)
+        self.assertEqual(widened[0]["relaxed"], tiers.RESOLUTION_WIDENED)
+        self.assertEqual(widened[0]["relaxed_floor"], 18.0)
+        json.dumps(constraints[0])
+
+    def test_routers_refills_a_template_tier_before_the_contract_filters_it(self):
+        # The template's only member is unavailable and an image model, so the
+        # output contract would remove it. Availability runs first: the live
+        # chat sibling refills the tier, and the contract pass then checks the
+        # refilled member instead of deleting the whole tier. The catch-all
+        # tier inherits tools=True, so the sibling carries a verified round-trip.
+        ladders = {
+            "budget": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        verified = {"status": contracts.SUPPORTED, "verified": True}
+        evidence = contracts.inventory([
+            {"model_name": "budget", "model_info": {"id": "budget", "mode": "image"}},
+            {"model_name": "sibling", "model_info": {
+                "id": "sibling", "mode": "chat", "tool_calling": verified,
+            }},
+        ])
+        built = tiers.routers(
+            "budget", "budget", "budget", "budget", (),
+            ladders=ladders, unavailable={"budget"}, evidence=evidence,
+        )
+        chat = built["auto"][tiers.T_CHAT]
+        self.assertEqual([model for model, _ in chat], ["sibling"])
+
     def test_routers_refills_a_tier_grow_would_empty(self):
         # floors is None and evidence is None, so derived_tiers never runs.
         # The template names only an unavailable member. grow must not delete

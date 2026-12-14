@@ -217,6 +217,12 @@ AVAILABILITY_RELAXED_REASON = (
     "floor-qualified members have availability 0; "
     "admitted a live sibling with the floor relaxed"
 )
+# A single-member tier that takes one more measured resolution step below its
+# floor. Nothing was unavailable, so it is reported as its own relaxation.
+RESOLUTION_WIDENED = "resolution_widened"
+RESOLUTION_WIDENED_REASON = (
+    "a single-member tier took one more measured resolution step below the floor"
+)
 
 
 def _jsonable(value):
@@ -368,15 +374,17 @@ def _merge_widened_receipt(first: list[dict], retry: list[dict], unavailable) ->
     return [by_model[model] for model in order if model in by_model]
 
 
-def _relaxation_note(router, tier, kept, relaxed_floor, role=None) -> dict:
+def _relaxation_note(router, tier, kept, relaxed_floor, role=None, *,
+                     relaxed=AVAILABILITY_RELAXED,
+                     reason=AVAILABILITY_RELAXED_REASON) -> dict:
     """One receipt for both derived_tiers and the template-path refill."""
     note = {
         "router": router,
         "tier": tier,
         "kept": list(kept),
-        "relaxed": AVAILABILITY_RELAXED,
+        "relaxed": relaxed,
         "relaxed_floor": _jsonable(relaxed_floor),
-        "reason": AVAILABILITY_RELAXED_REASON,
+        "reason": reason,
     }
     if role is not None:
         note["role"] = role
@@ -1230,6 +1238,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         # infeasible: that is a missing measurement, not a cooldown.
         relaxed = False
         relaxed_floor = None
+        relaxation = {}
         if not picked and qualified:
             retry, retry_receipt, relaxed_floor = _fill_live_siblings(
                 ladders, floor, mix, allow_model, avail_admit, skip,
@@ -1276,12 +1285,17 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 picked = merged
                 relaxed = True
                 receipt = _merge_widened_receipt(receipt, retry_receipt, skip)
-                # The widened retry has a lower effective floor; report the
-                # actual measured coordinates rather than the stale anchor.
-                relaxed_floor = _best_live_floor(
-                    ladders, floor, skip, allow=allow_model, admit=avail_admit,
-                    caps=(caps or {}).get(role),
-                ) or floor
+                # The widened solve admits every kept member at ``floor - wider``
+                # on each construct, so that is the floor this tier was filled
+                # at. The best live score belongs to the availability relaxation.
+                relaxed_floor = (
+                    {key: floor[key] - wider[key] for key in floor}
+                    if isinstance(floor, dict) else float(floor) - float(wider)
+                )
+                relaxation = {
+                    "relaxed": RESOLUTION_WIDENED,
+                    "reason": RESOLUTION_WIDENED_REASON,
+                }
         if constraints is not None:
             evidence_receipt = {
                 "router": name,
@@ -1301,7 +1315,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 evidence_receipt.update(_relaxation_note(
                     name, tier,
                     [model for model, _ in picked],
-                    relaxed_floor, role=role,
+                    relaxed_floor, role=role, **relaxation,
                 ))
             if anchor_contract:
                 # The anchor's vector set the floor, but the anchor itself is
@@ -1322,7 +1336,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 gaps.append(_relaxation_note(
                     name, tier,
                     [model for model, _ in picked],
-                    relaxed_floor, role=role,
+                    relaxed_floor, role=role, **relaxation,
                 ))
             continue
         if gaps is not None:

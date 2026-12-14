@@ -268,6 +268,42 @@ class PoolTest(unittest.TestCase):
         self.assertIsNone(optimize.choose_pool({}))
 
 
+class ToolConstraintTest(unittest.TestCase):
+    """Tool calling is a row of the same program, not a list filtered first."""
+
+    def test_a_cheap_model_without_tools_loses_a_tool_role(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-no-tools", "dear-tools"],
+            in_usd=[1.0, 5.0],
+            out_usd=[1.0, 5.0],
+            dims={"intel": [60.0, 60.0]},
+            tools=[0.0, 1.0],
+            require_tools=True,
+        ))
+        self.assertEqual(chosen, "dear-tools")
+
+    def test_an_unmeasured_tool_column_cannot_fill_a_tool_role(self):
+        chosen = optimize.choose_model(goal(
+            names=["unknown", "verified"],
+            in_usd=[1.0, 5.0],
+            out_usd=[1.0, 5.0],
+            dims={"intel": [60.0, 60.0]},
+            tools=[None, 1.0],
+            require_tools=True,
+        ))
+        self.assertEqual(chosen, "verified")
+
+    def test_tools_are_not_required_unless_the_role_asks(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-no-tools", "dear-tools"],
+            in_usd=[1.0, 5.0],
+            out_usd=[1.0, 5.0],
+            dims={"intel": [60.0, 60.0]},
+            tools=[0.0, 1.0],
+        ))
+        self.assertEqual(chosen, "cheap-no-tools")
+
+
 class SplitCostTest(unittest.TestCase):
     def tearDown(self):
         assign.set_reasoning_multipliers({})

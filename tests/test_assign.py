@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import assign, psychometrics, tiers
+from auto_router_pool import assign, cli, contracts, psychometrics, tiers
 
 
 def setUpModule():
@@ -558,7 +558,85 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
 
     def test_a_solver_result_below_the_primary_floor_fails_closed(self):
-        pass # Obsolete: no feasible patch for this logic in modern optimizer; covered by pool infeasibility and tool-role cases.
+        roster = {
+            "top": ladder(max=100.0),
+            "below-floor": ladder(max=11.656),
+            "primary-floor": ladder(max=52.9),
+            "budget": ladder(max=10.0),
+        }
+        invalid = {"premium": 0, "primary": 1, "runner_up": 2, "budget": 3}
+        with mock.patch.object(assign.optimize, "choose_pool", return_value=invalid):
+            with self.assertRaisesRegex(
+                assign.RoleAssignmentFailed, "role_assignment_quality_floor:primary"
+            ):
+                assign.roles(roster)
+
+    def test_a_tool_role_rejects_a_cheaper_unmeasured_model(self):
+        roster = {
+            "cheap-unverified": ladder(max=60.0),
+            "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "filler-a": ladder(max=40.0),
+            "filler-b": ladder(max=30.0),
+        }
+        tools = {
+            "cheap-unverified": None,
+            "dear-verified": 1.0,
+            "filler-a": 1.0,
+            "filler-b": 1.0,
+        }
+        without = assign.roles(roster, tools=tools)
+        with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
+        self.assertIsNotNone(without["primary"])
+        self.assertIsNotNone(with_tools["primary"])
+        self.assertEqual(without["primary"][0], "cheap-unverified")
+        self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
+
+    def test_operational_tool_evidence_requires_verified_roundtrip(self):
+        def row(name, status=None, verified=False, advertised=False):
+            info = {"id": name, "mode": "chat"}
+            if status is not None:
+                info["tool_calling"] = {"status": status, "verified": verified}
+            if advertised:
+                info["supports_function_calling"] = True
+            return {"model_name": name, "model_info": info}
+
+        rows = [
+            row("verified", contracts.SUPPORTED, verified=True),
+            row("unsupported", contracts.UNSUPPORTED, verified=True, advertised=True),
+            row("advertised", advertised=True),
+            row("unknown"),
+        ]
+        inventory = contracts.inventory(rows)
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["verified"]), contracts.SUPPORTED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["unsupported"]), contracts.UNSUPPORTED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["advertised"]), contracts.ADVERTISED
+        )
+        self.assertEqual(
+            contracts.group_tool_evidence(inventory["unknown"]), contracts.UNKNOWN
+        )
+        wired = cli.role_tool_evidence(rows)
+        self.assertEqual(wired, {
+            "verified": 1.0,
+            "unsupported": 0.0,
+            "advertised": None,
+            "unknown": None,
+        })
+
+    def test_borrower_only_ladder_does_not_raise_selectable_role_floors(self):
+        source = ladder(max=60.0, high=58.0)
+        borrower = ladder(max=100.0, high=98.0)
+        chosen = assign.roles(
+            {"source": source, "borrower": borrower, "other": ladder(max=55.0)},
+            sources={"borrower": "source"},
+        )
+        self.assertEqual(chosen["premium"][0], "source")
+        self.assertIsNotNone(chosen["primary"])
+        self.assertNotEqual(chosen["primary"][0], "borrower")
 
     def test_a_model_barred_from_a_tool_role_does_not_set_its_floor(self):
         # The live roster failed here: the two strongest models were the only
