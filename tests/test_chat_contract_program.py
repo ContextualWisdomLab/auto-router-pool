@@ -459,6 +459,25 @@ class UnavailableCapacityTest(unittest.TestCase):
         )
         self.assertEqual([model for model, _ in filled[tiers.T_CHAT]], ["live"])
 
+    def test_a_task_refill_without_asked_dimensions_uses_one_rungs_vector(self):
+        # The two live rungs measure different sets of constructs. Compare
+        # them on the shared one without turning their union into a requirement.
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0,
+                             "dims": {"broad": 60.0, "reasoning": 60.0}}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"broad": 40.0, "reasoning": 40.0}}},
+            "other": {"low": {"index": 22.0, "in": 0.1, "out": 0.1,
+                              "dims": {"broad": 35.0, "science": 75.0}}},
+        }
+        gaps = []
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, gaps=gaps,
+        )
+        self.assertEqual(filled, {tiers.T_CHAT: [("live", "low")]})
+        self.assertEqual(gaps[0]["relaxed_floor"], {"broad": 40.0, "reasoning": 40.0})
+
     def test_availability_refill_precedes_contract_filtering(self):
         # A dead template member may fail its output contract. Refill first so
         # its live text sibling is not lost when the contract pass runs.
@@ -575,6 +594,21 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertIn("sibling", [model for model, _ in chat])
         self.assertNotIn("budget", [model for model, _ in chat])
         self.assertNotIn("fallbacks", built)
+
+    def test_template_refill_keeps_the_tier_price_cap(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "over-cap": {"low": {"index": 16.0, "in": 0.1, "out": 10.0}},
+            "live": {"low": {"index": 10.0, "in": 0.01, "out": 0.01}},
+        }
+        gaps = []
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", ladders=ladders,
+            caps={"budget": (0.1, 0.1)}, unavailable={"dead"}, gaps=gaps,
+        )
+        self.assertEqual(built["auto"][tiers.T_CHAT], [("live", "low")])
+        note = next(g for g in gaps if g["router"] == "auto" and g["tier"] == tiers.T_CHAT)
+        self.assertEqual(note["relaxed_floor"], 10.0)
 
 
 if __name__ == "__main__":

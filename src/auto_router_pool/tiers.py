@@ -273,11 +273,12 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
 
     The bar is the measured vector of one live candidate, never a blend. A
     dict ``floor`` ranks candidates on the constructs it names. With no floor
-    on a task-measured roster the constructs are the ones the cap-qualified
-    candidates report, and a rung without that vector cannot set the bar:
-    ``members`` would reject it as a missing measure. Within those constructs
-    the aggregate index only breaks an exact tie. An aggregate-only roster
-    keeps the scalar index.
+    on a task-measured roster, ranking uses the constructs reported by every
+    cap-qualified candidate. A rung that does not report all of them can still
+    set the bar on the constructs it does report, and the bar returned is that
+    rung's full score vector: ``members`` applies it without inventing a missing
+    coordinate. The aggregate index only breaks an exact tie. An aggregate-only
+    roster keeps the scalar index.
     """
     skip = set(unavailable or ())
     asked = list(floor) if isinstance(floor, dict) else None
@@ -295,7 +296,12 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
             if caps and not _clears_caps(rung, caps):
                 continue
             live.append(rung)
-    constructs = sorted({dimension for rung in live for dimension in rung["dims"]})
+    shared = None
+    for rung in live:
+        if not rung["dims"]:
+            continue
+        shared = set(rung["dims"]) if shared is None else shared & set(rung["dims"])
+    constructs = sorted(shared or ())
     best_key = None
     best_floor = None
     for rung in live:
@@ -306,10 +312,12 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
             candidate = {dimension: scores[dimension] for dimension in asked}
             ordered = tuple(candidate[dimension] for dimension in asked)
         elif task_measured:
-            if not rung["dims"] or any(
+            if not constructs or any(
                 dimension not in rung["dims"] for dimension in constructs
             ):
                 continue
+            # Return the winning rung's whole measured vector, not only the
+            # shared coordinates used to compare it with the other rungs.
             candidate = dict(rung["dims"])
             ordered = tuple(candidate[dimension] for dimension in constructs)
         else:
@@ -1747,6 +1755,7 @@ def routers(
         name: _enforce_availability(
             name, tier_map, unavailable,
             ladders=score_map(name), mix=mix, allow=allow,
+            caps=task_caps.get(name) or caps,
             evidence=evidence, excluded=excluded, gaps=gaps,
         )
         for name, tier_map in maps.items()
@@ -1795,8 +1804,8 @@ def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
 
 def _enforce_availability(
     router: str, tier_map: dict, unavailable=(), *,
-    ladders=None, mix=None, allow=None, evidence=None, excluded=None,
-    gaps=None,
+    ladders=None, mix=None, allow=None, caps=None, evidence=None,
+    excluded=None, gaps=None,
 ) -> dict:
     """Drop availability-0 members; refill an emptied text tier with a live sibling.
 
@@ -1834,6 +1843,7 @@ def _enforce_availability(
         )
         filled, _, relaxed_floor = _fill_live_siblings(
             ladders, None, mix, allow_model, admit, skip,
+            caps=(caps or {}).get((TIER_FLOORS.get(router) or {}).get(tier)),
         )
         if filled:
             out[tier] = filled
