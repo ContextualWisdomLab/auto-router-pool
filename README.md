@@ -161,12 +161,13 @@ a host schedules one entry point instead of a directory of scripts:
 | `--sync-catalog` | register missing Experiential models (inside the pool run) |
 | `--sync-batch` | register public batch models as `mode: batch` |
 | `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, OpenRouter stealth lifecycle, and blank tool-calling flags |
+| `--supported-parameters` | fill OpenRouter route `supported_parameters`, provider-matched LiteLLM `supported_openai_params`, and models.dev reasoning metadata, then exit |
 | `--tool-calling` | fill blank tool-calling flags from models.dev, OpenRouter and provider catalogues, then exit |
 | `--verify-tool-calling` | probe every chat deployment that has no tool information at all and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
 | `--maintenance` | keep drop lists, provider prefixes, context windows, effort suffixes, and chat-only transports (`hosted_vllm/`) repaired |
 | `--repair-cooldowns` | cap pooled bridge cooldowns at 30s and clear one only after two real answers |
 | `--health-report` | write a bounded per-deployment health report |
-| `--retirements` | report dated model retirements and remove expired auto-registered deployments |
+| `--retirements` | merge LiteLLM catalogue deprecation notices into lifecycle reporting and remove only expired, owned deployments |
 | `--tune` | propose (or `--apply`) retry, cooldown and routing settings from the spend log |
 | `--verify` | check routing, tier integrity and retry settings against the live gateway, writing nothing |
 

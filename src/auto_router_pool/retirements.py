@@ -32,12 +32,22 @@ import json
 import os
 import re
 import tempfile
+import time
+import urllib.request
 from pathlib import Path
+
+from . import jsonstore
 
 LEDGER_FILE = "model-retirements.json"
 DECLARED_FILE = "auto-pool-retirements.json"
 LEGACY_FILE = "retired-commercial-models.json"
 REPORT_FILE = "model-retirement-report.json"
+LITELLM_CATALOG_URL = (
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
+    "model_prices_and_context_window.json"
+)
+LITELLM_CATALOG_CACHE = "litellm-retirement-catalog.json"
+CATALOG_MAX_BYTES = 64 * 1024 * 1024
 # The alias decision outlives the deployment that justified it: a deleted
 # model's mode cannot be re-read, so a failed alias write has to be retryable
 # from what was decided before the delete.
@@ -151,6 +161,9 @@ def notice_from_item(item: dict) -> dict:
     deprecated = parse_date(_first(item, DEPRECATION_DATE_KEYS))
     if deprecated:
         notice["deprecated_at"] = deprecated.isoformat()
+        source = item.get("deprecation_source")
+        if isinstance(source, str) and source.startswith(("https://", "http://")):
+            notice["source_url"] = source
     stage = normalise_stage(_first(item, LIFECYCLE_KEYS))
     if stage:
         notice["stage"] = stage
@@ -174,7 +187,7 @@ def collect(discovered) -> list[dict]:
             if not model or len(model) > 256:
                 continue
             notice = {"model": model, "source": provider or "credential"}
-            for key in ("retires_at", "deprecated_at", "stage", "replacement"):
+            for key in ("retires_at", "deprecated_at", "stage", "replacement", "source_url"):
                 value = item.get(key)
                 if isinstance(value, str) and value.strip():
                     notice[key] = value.strip()
@@ -266,7 +279,7 @@ def merge(entries: dict, notices: list[dict], now: str) -> int:
             entries[model] = entry
             added += 1
         entry["last_seen"] = now
-        for key in ("retires_at", "deprecated_at", "stage", "replacement", "source"):
+        for key in ("retires_at", "deprecated_at", "stage", "replacement", "source", "source_url"):
             value = notice.get(key)
             if not isinstance(value, str) or not value.strip():
                 continue
@@ -328,18 +341,25 @@ def report(home: Path, today: datetime.date | None = None,
     deprecated: list[dict] = []
     for model, entry in sorted(merged_entries(home).items()):
         stage = effective_stage(entry, day)
-        if stage == "active":
+        deprecated_date = parse_date(entry.get("deprecated_at"))
+        if stage == "active" and deprecated_date is None:
             continue
+        if stage == "active":
+            stage = "deprecated"
         record = {"model": model, "stage": stage}
         if entry.get("source"):
             record["source"] = entry["source"]
         if entry.get("replacement"):
             record["replacement"] = entry["replacement"]
+        if entry.get("source_url"):
+            record["source_url"] = entry["source_url"]
         date = parse_date(entry.get("retires_at"))
         if date is not None:
             record["retires_at"] = date.isoformat()
             record["days_left"] = (date - day).days
             record["notice_due"] = 0 <= (date - day).days <= lead_days
+        if deprecated_date is not None:
+            record["deprecated_at"] = deprecated_date.isoformat()
         if stage == "retired":
             expired.append(record)
         elif stage == "scheduled":
@@ -821,10 +841,89 @@ def retire_expired(client, rows: list[dict], names: set[str],
     }
 
 
+def litellm_catalog_notices(home: Path, *, refresh: bool = False, fetcher=None,
+                            now: float | None = None) -> dict:
+    """Read LiteLLM's dated deprecation metadata and record it as non-terminal."""
+    path = home / LITELLM_CATALOG_CACHE
+    stamp = time.time() if now is None else now
+    cached = jsonstore.read(path, {}) or {}
+    fetched_at = None
+    try:
+        if isinstance(cached, dict) and cached.get("source") == LITELLM_CATALOG_URL:
+            fetched_at = datetime.datetime.fromisoformat(
+                str(cached["fetched_at"]).replace("Z", "+00:00")
+            ).timestamp()
+    except (KeyError, TypeError, ValueError):
+        pass
+    if not refresh and fetched_at is not None and 0 <= stamp - fetched_at < 86400:
+        payload = cached.get("catalog")
+        source_action = "cached"
+    else:
+        try:
+            if fetcher:
+                payload = fetcher(LITELLM_CATALOG_URL)
+            else:
+                request = urllib.request.Request(
+                    LITELLM_CATALOG_URL,
+                    headers={"Accept": "application/json", "User-Agent": "auto-router-pool"},
+                )
+                with urllib.request.urlopen(request, timeout=45) as response:
+                    raw = response.read(CATALOG_MAX_BYTES + 1)
+                if len(raw) > CATALOG_MAX_BYTES:
+                    raise ValueError("LiteLLM catalogue exceeds 64 MiB")
+                payload = json.loads(raw)
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError("LiteLLM catalogue is empty or malformed")
+            fetched_at = stamp
+            source_action = "refreshed"
+            jsonstore.write_atomic(path, {
+                "source": LITELLM_CATALOG_URL,
+                "fetched_at": datetime.datetime.fromtimestamp(
+                    fetched_at, datetime.timezone.utc
+                ).isoformat(),
+                "catalog": payload,
+            })
+        except Exception as error:
+            return {"error": str(error)[:200], "source": LITELLM_CATALOG_URL}
+    if not isinstance(payload, dict):
+        return {"error": "LiteLLM catalogue cache is malformed", "source": LITELLM_CATALOG_URL}
+    notices = []
+    for model_id, item in payload.items():
+        if not isinstance(item, dict) or not item.get("deprecation_date"):
+            continue
+        notice = notice_from_item({
+            **item,
+            "id": model_id,
+            "deprecated_at": item.get("deprecation_date"),
+            "deprecation_source": item.get("deprecation_source"),
+            "lifecycle": "deprecated",
+        })
+        if notice.get("deprecated_at"):
+            notices.append({"model": str(model_id), **notice})
+    return {
+        "source": LITELLM_CATALOG_URL,
+        "source_action": source_action,
+        "catalog_models": len(payload),
+        "deprecation_notices": len(notices),
+        "notices": notices,
+    }
+
+
 def sync(client, rows: list[dict], home: Path, apply: bool = False,
          today: datetime.date | None = None) -> dict:
-    """Report the ledger and remove expired, auto-registered deployments."""
+    """Report LiteLLM deprecation notices and remove expired, owned deployments."""
+    catalogue = litellm_catalog_notices(home)
+    if catalogue.get("error"):
+        raise ValueError("LiteLLM retirement catalogue unavailable: " + catalogue["error"])
+    absorbed = absorb(home, [{
+        "provider": "litellm",
+        "notices": catalogue["notices"],
+    }])
     result = report(home, today)
+    result["litellm_catalog"] = {
+        key: value for key, value in catalogue.items() if key != "notices"
+    }
+    result["litellm_notices"] = absorbed
     names = retired_now(home, today)
     attach_replacements(result, rows, names)
     # A name retired by the undated legacy list has no notice record to carry a

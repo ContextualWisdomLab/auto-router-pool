@@ -126,6 +126,7 @@ from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
     dimension_map, policies, publishable, redundant, routers, survivor,
+    task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
 
@@ -329,6 +330,15 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
         for tier_names in (config.get("tiers") or {}).values():
             names.update(name for name in tier_names if name not in redirected)
     return sorted(names)
+
+
+def role_reasoning_evidence(rows: list[dict]) -> dict[str, float | None]:
+    """Map explicit reasoning capability metadata to 1/0/unknown."""
+    inventory = contracts.inventory(rows)
+    return {
+        name: contracts.group_reasoning_evidence(inventory.get(name))
+        for name in {row["model_name"] for row in rows if row.get("model_name")}
+    }
 
 
 def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
@@ -728,7 +738,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--supported-parameters", action="store_true",
-        help="backfill missing supported parameters from a read-only catalogue",
+        help="backfill provider-scoped parameter metadata from public catalogues",
     )
     parser.add_argument(
         "--supported-parameters-url", default=None,
@@ -1577,6 +1587,7 @@ def run(args) -> int:
     # tool-required role. ``None`` marks an unmeasured group so it is banned
     # only when the role requires tools, preserving the exploration slot.
     tools = role_tool_evidence(rows)
+    reasoning = role_reasoning_evidence(rows)
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []
@@ -1590,6 +1601,8 @@ def run(args) -> int:
             require_tools={
                 "premium": True, "primary": True, "runner_up": True,
             },
+            reasoning=reasoning,
+            require_reasoning={"premium": True},
             gaps=role_gaps,
             # A group scored from another's ladder is the same evidence.
             sources=base_models,
@@ -1710,6 +1723,7 @@ def run(args) -> int:
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
     task_anchors: dict = {}
+    task_anchor_gaps: dict[str, list[dict]] = {}
     score_link: dict = {}
     merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
@@ -1760,10 +1774,14 @@ def run(args) -> int:
             # The model, not only its vector: a tier may not take its floor from
             # a model its own contract rejects.
             anchor_models[role] = chosen[0]
-        if not anchors:
-            # No anchor rung reports a dimension of this router, so there is no
-            # task floor to set. The aggregate ladder stays in charge; that is a
-            # different measurement (AA's published index), not a template.
+        missing_anchors = missing_task_anchor_dimensions(
+            router_name, anchors, merged_survivors
+        )
+        if not anchors or missing_anchors:
+            # The task ladder is only an override for the aggregate ladder. If
+            # an anchor lacks a required construct, leave this router out of the
+            # task maps so ``routers`` uses its aggregate floors and candidates.
+            task_anchor_gaps[router_name] = missing_anchors
             continue
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
@@ -2136,6 +2154,7 @@ def run(args) -> int:
         # The reference form each linked scale was anchored to: sample size per
         # construct and a digest, so a moved score is traced to the measurement.
         "score_link": score_link,
+        "task_anchor_gaps": task_anchor_gaps,
         # Measured coverage of every task construct and any pair the population
         # cannot distinguish. A merged construct is not a routing dimension this
         # tick, and the reason is published instead of being double-counted.
