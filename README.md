@@ -820,9 +820,18 @@ direction, or in exactly the reverse direction (the same information on a
 reversed scale). One discordant pair keeps both. The surviving set is published
 under `coverage`, together with the measured and missing count of every construct
 in the taxonomy, so an uncovered construct is visible instead of silently
-absent. A tier whose anchor did not measure one of its coordinates is narrowed to
-the measured ones and reported under `tier_gaps` with `narrowed`, never ranked on
-something the tier is not defined by.
+absent. Each tier uses its own required construct vector. A tier whose anchor is
+missing one of those coordinates is withheld and reported under `tier_gaps` with
+`missing_evidence`; it is neither narrowed to unrelated coordinates nor ranked
+on an aggregate score from a different scale. Linked task evidence for other
+complete tiers remains usable.
+
+Reachable free or stealth routes without benchmark scores appear in the bounded
+`exploration_candidates` receipt, but are not inserted into production tiers.
+LiteLLM chooses tier members at random, so appending an unmeasured route last
+would not limit its traffic or make it a lower-priority fallback. An operator can
+select such a route for a separate direct-model evaluation; production tier
+membership requires measured evidence for every required construct.
 
 A missing solver is not a reason to hand-pick a pool. The refresh stops before
 it reads the gateway and reports `role_assignment_solver_unavailable`, so the

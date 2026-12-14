@@ -125,7 +125,7 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    dimension_map, policies, publishable, redundant, routers, survivor,
+    TIER_FLOORS, dimension_map, policies, publishable, redundant, routers, survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -220,13 +220,11 @@ def active_excluded_models(rows, retired=(), removed=()) -> set[str]:
 
 def exploration_groups(names, candidates, reachable, stealth, free, rows,
                        catalog=None) -> list[str]:
-    """Groups an exploration slot may carry, in deterministic order.
+    """Discover bounded unmeasured routes that answered this run's chat probe.
 
-    An exploration slot is a routing decision, so it asks the same availability
-    question every measured member answers: the group must have replied to this
-    run's chat probe (``reachable``). Without that, a withdrawn stealth listing
-    or a free route whose key is exhausted filled the slot, and the tier carried
-    a model no request could reach. A measured candidate never needs the slot.
+    Reachability, rather than catalogue presence, keeps withdrawn stealth
+    listings and exhausted free credentials out of the exploration report. The
+    result is never published into production tier maps.
     """
     return sorted(
         name for name in names
@@ -1777,12 +1775,20 @@ def run(args) -> int:
         missing_anchors = missing_task_anchor_dimensions(
             router_name, anchors, merged_survivors
         )
-        if not anchors or missing_anchors:
-            # The task ladder is only an override for the aggregate ladder. If
-            # an anchor lacks a required construct, leave this router out of the
-            # task maps so ``routers`` uses its aggregate floors and candidates.
+        if missing_anchors:
             task_anchor_gaps[router_name] = missing_anchors
+        complete_text_tiers = set(TIER_FLOORS[router_name]) - {
+            item["tier"] for item in missing_anchors
+        }
+        if not anchors or not complete_text_tiers:
+            # Keep the aggregate plan if no task-defined text tier can be
+            # anchored. With at least one complete tier, retain linked evidence
+            # and let derived_tiers withhold only the incomplete tiers.
             continue
+        # Keep this router's linked measurements even when one role anchor is
+        # incomplete. derived_tiers checks each tier against its own construct
+        # vector and withholds only the tiers whose anchor lacks a required
+        # dimension; it must not silently switch those tiers to aggregate AA.
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
@@ -1913,20 +1919,16 @@ def run(args) -> int:
         for entries in tier_map.values()
         for model, effort in entries
     }
-    # Per-role feasibility and slack on the same floors the tiers used. The
-    # task vector wins when it exists; the aggregate index is the one dimension
-    # of a roster that has no task ladder, and is named as such.
-    # The role receipts use the same linked ladder the tier floors came from;
-    # comparing a raw task score to a percentile floor would report a
-    # measurement mismatch that is really a unit mismatch.
-    linked = task_ladders.get("auto")
-    role_floors = task_floors.get("auto") if linked else anchor_floors
+    # The role program is solved against the aggregate AA ladder. Keep its
+    # feasibility receipt on those same scalar floors; task vectors are applied
+    # later, per tier, and reported in tier_constraints rather than mislabelled as
+    # role constraints that the role LP never solved.
     role_report = role_feasibility(
-        assigned, role_floors, capacities=measured_limits, rates=rates,
+        assigned, anchor_floors, capacities=measured_limits, rates=rates,
         # The role program priced its rungs from the benchmark ladder, not
         # from the gateway probe or the pinned list; the receipt names that
         # source. Tier ordering keeps its own measured > pinned > ladder order.
-        ladders=candidates, linked=linked,
+        ladders=candidates,
     )
     # The classifier contract travels with the tiers: LiteLLM rejects a tier map
     # that does not cover every defined tier, so both are written in one patch.

@@ -1064,9 +1064,6 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     if not ranked and floor is not None:
         return pick_default(rows, candidates, preferred, None, unavailable=skip)
     if not ranked:
-        for name in list(preferred or []) + list((candidates or {}) or []):
-            if name and name not in skip and name in (candidates or {}):
-                return name, {"basis": "unmeasured", "effort": None, "index": None}
         return "", {"basis": "unavailable", "effort": None, "index": None}
     best = min(ranked)
     return best[3], {

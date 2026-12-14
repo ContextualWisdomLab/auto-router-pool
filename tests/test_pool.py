@@ -417,6 +417,13 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
         self.assertEqual(picked, "tiny")
 
+    def test_an_unmeasured_candidate_cannot_fill_an_infeasible_default_slot(self):
+        picked, note = pool.pick_default(
+            [], {"unmeasured": {}}, ["unmeasured"], floor=30.0
+        )
+        self.assertEqual(picked, "")
+        self.assertEqual(note["basis"], "unavailable")
+
 
 class ClassifierPickTest(unittest.TestCase):
     def test_the_cheapest_model_above_the_floor_classifies(self):
