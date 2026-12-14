@@ -280,6 +280,12 @@ class CrossFamilyTest(unittest.TestCase):
             row("img-b", window=0, mode="image_generation"),
         ]
 
+    def test_a_mixed_deployment_group_is_not_a_text_fallback(self):
+        rows = [router(["chat", "mixed"]), row("chat"), row("mixed"),
+                row("mixed", mode="video_generation")]
+        self.assertEqual(live.group_kinds(rows)["mixed"], "mixed")
+        self.assertEqual(live.tier_handoffs(rows), {})
+
     def test_a_mixed_tier_never_bridges_families(self):
         tiers = {"model_name": "auto", "model_info": {},
                  "litellm_params": {"complexity_router_config":

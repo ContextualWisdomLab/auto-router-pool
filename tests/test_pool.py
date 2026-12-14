@@ -153,8 +153,10 @@ class ChatCapableTest(unittest.TestCase):
         row["model_info"]["output_modalities"] = ["image"]
         self.assertFalse(pool.chat_capable([row], "gpt-image-2"))
 
-    def test_one_chat_deployment_makes_the_group_probeable(self):
-        rows = [self.row("embedding"), self.row("chat")]
+    def test_a_mixed_group_cannot_send_text_to_its_nonchat_sibling(self):
+        rows = [self.row("video_generation"), self.row("chat")]
+        self.assertFalse(pool.chat_capable(rows, "m"))
+        rows[0]["model_info"]["blocked"] = True
         self.assertTrue(pool.chat_capable(rows, "m"))
 
     def test_an_unregistered_group_is_not_chat(self):

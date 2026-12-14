@@ -64,13 +64,15 @@ def group_kinds(rows: list[dict], catalog: dict | None = None) -> dict[str, str]
     image model cannot pull the group back into the chat graph. ``catalog`` is
     the same reference the tier planner used, so both writers classify alike.
     """
-    kinds: dict[str, str] = {}
+    families: dict[str, set[str]] = {}
     for row in rows:
-        name = row["model_name"]
-        kind = row_kind(row, catalog)
-        if kinds.get(name, "chat") == "chat":
-            kinds[name] = kind
-    return kinds
+        if (row.get("model_info") or {}).get("blocked"):
+            continue
+        families.setdefault(row["model_name"], set()).add(row_kind(row, catalog))
+    return {
+        name: next(iter(kinds)) if len(kinds) == 1 else "mixed"
+        for name, kinds in families.items()
+    }
 
 
 def usable(name: str, facts: dict, kind: str = "chat") -> bool:
@@ -118,7 +120,9 @@ def tier_handoffs(rows: list[dict], catalog: dict | None = None) -> dict[str, li
             # mis-built tier from creating a chat-to-image handoff anyway.
             families: dict[str, list[str]] = {}
             for entry in order:
-                families.setdefault(kinds.get(entry, "chat"), []).append(entry)
+                kind = kinds.get(entry, "chat")
+                if kind != "mixed":
+                    families.setdefault(kind, []).append(entry)
             for same_kind in families.values():
                 if len(same_kind) < 2:
                     continue
@@ -235,6 +239,8 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
     chains: dict[str, list[str]] = {}
     for source in sorted(sources):
         kind = kinds.get(source, "chat")
+        if kind == "mixed":
+            continue
         terminal = terminals.get(kind)
         if not terminal or terminal == source:
             continue
@@ -338,7 +344,7 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
     handoff_sources = set(handoffs)
     families = {kinds.get(source, "chat")
                 for source in tier_members(rows) | set(edges)}
-    for kind in sorted(families - {"chat"}):
+    for kind in sorted(families - {"chat", "mixed"}):
         chosen, _ = choose_terminal(
             rows, prices, handoff_sources | aliases, kind=kind, catalog=prices
         )
@@ -384,6 +390,11 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
 
     for source, targets in list(edges.items()):
         kind = kinds.get(source, "chat")
+        if kind == "mixed":
+            changes.append({"source": source, "before": targets, "after": [],
+                            "reason": "unresolved_family"})
+            del edges[source]
+            continue
         fallback = terminals.get(kind)
         if source in terminals.values():
             # A terminal ends its family's graph. Clearing its chain is a real
