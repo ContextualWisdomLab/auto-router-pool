@@ -720,13 +720,75 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
 
 
 PROBE_BUDGET_SECONDS = 60
+# Where the pending capability pass stopped, so the next refresh resumes there.
+PROBE_CURSOR = "capability-probe-cursor.json"
 
 
-def apply_plan(client, planned) -> list[dict]:
+class _PassBudget:
+    """The time left in one capability pass, spent request by request.
+
+    A probe makes several requests in a row, so one that starts just before the
+    deadline would otherwise run for its whole timeout. Each request gets no more
+    than the time left. A request the pass cut short that then failed leaves the
+    measurement partial, which ``spent`` records, and a request after the deadline
+    is refused. Only a complete measurement is written.
+    """
+
+    def __init__(self, client, deadline: float):
+        """Wrap ``client`` so its probe requests count against ``deadline``."""
+        self.client = client
+        self.deadline = deadline
+        self.spent = False
+
+    def expired(self) -> bool:
+        """Whether no time is left for another model."""
+        return time.monotonic() >= self.deadline
+
+    def _send(self, timeout, send):
+        """Run one request with the time left, or refuse it once none is left."""
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            self.spent = True
+            return {"error_status": "budget_exhausted"}
+        limit = remaining if timeout is None else min(timeout, remaining)
+        result = send(limit)
+        if (timeout is not None and limit < timeout and isinstance(result, dict)
+                and result.get("error_status") == "unreachable"):
+            self.spent = True
+        return result
+
+    def get(self, path, timeout=None):
+        """A registry read keeps the client's own timeout: one listing per pass."""
+        return self.client.get(path, timeout=timeout)
+
+    def post(self, path, body, timeout=None):
+        """A probe or delete request, within the time left."""
+        return self._send(
+            timeout, lambda limit: self.client.post(path, body, timeout=limit)
+        )
+
+    def post_with_headers(self, path, body, timeout=None):
+        """A probe request within the time left, returning ``(payload, headers)``."""
+        headers = {}
+
+        def send(limit):
+            from .client import _post_with_headers
+            payload, seen = _post_with_headers(self.client, path, body, limit)
+            headers.update(seen)
+            return payload
+
+        return self._send(timeout, send), headers
+
+    def patch(self, path, body):
+        """Write a finished measurement; one write is not a probe, so it is not capped."""
+        return self.client.patch(path, body)
+
+
+def apply_plan(client, planned, deadline: float | None = None) -> list[dict]:
     """Write deployments and spend a bounded pass measuring new chat rows.
 
     Rows not reached before the budget remain without measured capability keys;
-    the regular rotating missing-capability pass resumes them on later ticks.
+    the pending pass resumes them on a later refresh.
     """
     results = []
     created: list[str] = []
@@ -753,9 +815,9 @@ def apply_plan(client, planned) -> list[dict]:
             if action == "update" and status == 404:
                 record["removed"] = name
         results.append(record)
-    results.extend(probe_new_deployments(
-        client, created, deadline=time.monotonic() + PROBE_BUDGET_SECONDS
-    ))
+    if deadline is None:
+        deadline = time.monotonic() + PROBE_BUDGET_SECONDS
+    results.extend(probe_new_deployments(client, created, deadline=deadline))
     return results
 
 
@@ -802,7 +864,10 @@ def _capability_rows(client, names, limit: int | None) -> dict:
         name = _row_name(row)
         if name in wanted and name not in by_name:
             by_name[name] = row
-    return by_name
+    # The caller names the order: a resume cursor asks for the models the last
+    # pass did not reach first. Rebuilding the dict in registry order would ask
+    # the same leading models on every refresh.
+    return {name: by_name[name] for name in wanted if name in by_name}
 
 
 def _chat_identifier(row: dict) -> str | None:
@@ -926,7 +991,8 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
 
 
 def probe_new_deployments(
-    client, names, limit: int | None = None, deadline: float | None = None
+    client, names, limit: int | None = None, deadline: float | None = None,
+    completed: list | None = None,
 ) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
@@ -942,13 +1008,30 @@ def probe_new_deployments(
     does not register it again only to delete it again.
     """
     results = []
+    budget = None if deadline is None else _PassBudget(client, deadline)
+    probing = client if budget is None else budget
     for name, row in _capability_rows(client, names, limit).items():
-        if deadline is not None and time.monotonic() >= deadline:
+        if budget is not None and budget.expired():
             break
         identifier = _chat_identifier(row)
         if not identifier:
+            if completed is not None:
+                completed.append(name)
             continue
-        measured = _measure_capabilities(client, name, identifier)
+        measured = _measure_capabilities(probing, name, identifier)
+        if budget is not None and budget.spent:
+            # The pass ran out mid-measurement: a partial ladder is not evidence,
+            # so nothing is written and the model stays first in line next time.
+            results.append({"model": name, "action": "capabilities",
+                            "detail": "deferred_budget"})
+            break
+        if completed is not None:
+            # A finished attempt, including a rate limit or an outage, is done
+            # for this pass. Recording it here is what lets the next refresh
+            # start after an unreachable model instead of asking it again. A
+            # model that used up the budget stays unrecorded, so it is first
+            # next time rather than being skipped.
+            completed.append(name)
         if measured.get("remove"):
             results.append(remove_deployment(
                 client, row, measured.get("reason") or "discovery_404"
@@ -966,7 +1049,10 @@ def probe_new_deployments(
 PROBE_ROTATION_SECONDS = 1800
 
 
-def probe_missing_capabilities(client, rows: list[dict], limit: int | None = None) -> list[dict]:
+def probe_missing_capabilities(
+    client, rows: list[dict], limit: int | None = None,
+    deadline: float | None = None, completed: list | None = None,
+) -> list[dict]:
     """Probe every registered chat model that still has no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
@@ -989,10 +1075,13 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int | None = Non
     if not pending:
         return []
     if limit is None:
-        return probe_new_deployments(client, pending)
-    start = 0
-    window = (pending[start:] + pending[:start])[:limit]
-    return probe_new_deployments(client, window, limit=limit)
+        window = pending
+    else:
+        start = 0
+        window = (pending[start:] + pending[:start])[:limit]
+    return probe_new_deployments(
+        client, window, limit=limit, deadline=deadline, completed=completed,
+    )
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
@@ -1096,10 +1185,35 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "removed_recently": sorted(removed),
     }
     if apply:
-        actions = apply_plan(client, changes)
-        # Registered rows no catalogue could describe are asked directly, a
-        # bounded number per run so one tick cannot probe the whole registry.
-        actions.extend(probe_missing_capabilities(client, rows))
+        # One budget covers the models this run created and the ones already
+        # registered that still have no capability answer. The cursor records
+        # every model the pass finished, so the next refresh starts after it
+        # instead of asking the same unreachable models again.
+        deadline = time.monotonic() + PROBE_BUDGET_SECONDS
+        actions = apply_plan(client, changes, deadline=deadline)
+        cursor = jsonstore.read(Path(home) / PROBE_CURSOR, {})
+        finished = [
+            name for name in ((cursor.get("finished") or []) if isinstance(cursor, dict) else [])
+            if isinstance(name, str)
+        ]
+        known = [
+            name for name in (row.get("model_name") for row in rows) if isinstance(name, str)
+        ]
+        # Start after the last model the previous pass finished, then wrap.
+        # Finished models come last, so an unreachable one is not asked again
+        # until every model behind it has had its turn.
+        start = 0
+        for name in reversed(finished):
+            if name in known:
+                start = known.index(name) + 1
+                break
+        pending = known[start:] + known[:start]
+        ordered = [row for name in pending for row in rows if row.get("model_name") == name]
+        completed = []
+        actions.extend(probe_missing_capabilities(
+            client, ordered, deadline=deadline, completed=completed,
+        ))
+        jsonstore.write_atomic(Path(home) / PROBE_CURSOR, {"finished": completed})
         removed_reasons = {
             item["model"]: item.get("reason") or "discovery_404"
             for item in actions

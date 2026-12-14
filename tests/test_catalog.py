@@ -732,7 +732,7 @@ class ProbeWindowTest(unittest.TestCase):
         seen = []
         original = catalog.probe_new_deployments
         catalog.probe_new_deployments = (
-            lambda client, names, limit=None: seen.extend(
+            lambda client, names, limit=None, **_: seen.extend(
                 names if limit is None else names[:limit]
             ) or []
         )
@@ -753,6 +753,122 @@ class ProbeWindowTest(unittest.TestCase):
         self.assertEqual(seen, ["m%02d" % index for index in range(10)])
 
 
+
+
+class VirtualClock:
+    """Time that moves only when a fake request takes some."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        """The current virtual time, in place of ``time.monotonic``."""
+        return self.now
+
+
+def chat_row(name):
+    return {"model_name": name, "model_info": {"id": "id-" + name, "mode": "chat"}}
+
+
+class TimedRegistry:
+    """A gateway whose requests take virtual time, so a pass's budget is observable.
+
+    Every request takes one second. An effort probe on a ``hanging`` model takes
+    longer than the probe's own timeout, so it answers unreachable at that
+    timeout, as a stalled deployment does. Writes are recorded by model name.
+    """
+
+    def __init__(self, clock, names, hanging=()):
+        self.clock = clock
+        self.rows = [chat_row(name) for name in names]
+        self.hanging = set(hanging)
+        self.patched = []
+
+    def get(self, path, timeout=None):
+        """The registry listing."""
+        return {"data": list(self.rows)}
+
+    def post(self, path, body, timeout=None):
+        """A chat, embedding or registration request, timed on the virtual clock."""
+        if path == "/model/new":
+            self.rows.append(chat_row(body["model_name"]))
+            return {}
+        hangs = "reasoning_effort" in body and body.get("model") in self.hanging
+        cost = 45 if hangs else 1
+        limit = 120 if timeout is None else timeout
+        if cost > limit:
+            self.clock.now += limit
+            return {"error_status": "unreachable"}
+        self.clock.now += cost
+        if path == "/v1/embeddings":
+            return {"data": [{"embedding": [0.0]}]}
+        if "tools" in body:
+            return {"model": body["model"],
+                    "choices": [{"message": {"content": "no call"}}]}
+        return {"model": body["model"], "choices": [{"message": {"content": "ok"}}]}
+
+    def patch(self, path, body):
+        """Record the model whose capabilities were written."""
+        self.patched.append(path.split("/")[2][len("id-"):])
+        return {}
+
+
+class RefreshBudgetTest(unittest.TestCase):
+    """One refresh's capability work fits one budget and resumes where the last stopped."""
+
+    def refresh(self, registry, home, plan=()):
+        with mock.patch.object(catalog, "fetch", return_value=(set(), {})), \
+                mock.patch.object(catalog, "plan", return_value=list(plan)), \
+                mock.patch.object(catalog.time, "monotonic", side_effect=registry.clock.monotonic):
+            return catalog.sync(
+                registry, list(registry.rows), Path(home), key="test", apply=True,
+            )
+
+    def test_a_refresh_spends_no_more_than_its_budget(self):
+        clock = VirtualClock()
+        names = ["m%02d" % index for index in range(25)]
+        registry = TimedRegistry(clock, names, hanging=names)
+        started = clock.now
+        with tempfile.TemporaryDirectory() as home:
+            self.refresh(registry, home)
+        self.assertLessEqual(clock.now - started, catalog.PROBE_BUDGET_SECONDS)
+
+    def test_refreshes_reach_every_model_by_resuming_where_the_last_stopped(self):
+        clock = VirtualClock()
+        names = ["m%02d" % index for index in range(24)]
+        healthy = names[4:]
+        registry = TimedRegistry(clock, names, hanging=names[:4])
+        with tempfile.TemporaryDirectory() as home:
+            for _ in range(12):
+                started = clock.now
+                self.refresh(registry, home)
+                self.assertLessEqual(clock.now - started, catalog.PROBE_BUDGET_SECONDS)
+                if set(healthy) <= set(registry.patched):
+                    break
+        self.assertEqual(sorted(set(healthy) - set(registry.patched)), [])
+
+    def test_a_measurement_cut_by_the_budget_is_not_written(self):
+        clock = VirtualClock()
+        registry = TimedRegistry(clock, ["m00"])
+        with mock.patch.object(catalog.time, "monotonic", side_effect=clock.monotonic):
+            results = catalog.probe_new_deployments(
+                registry, ["m00"], deadline=clock.now + 2,
+            )
+        self.assertEqual(results, [
+            {"model": "m00", "action": "capabilities", "detail": "deferred_budget"},
+        ])
+        self.assertEqual(registry.patched, [])
+
+    def test_new_models_and_the_pending_pass_share_one_budget(self):
+        clock = VirtualClock()
+        registry = TimedRegistry(clock, ["m00", "m01"], hanging=["a-new", "m00"])
+        created = [("create", {
+            "model_name": "a-new", "litellm_params": {}, "model_info": {"mode": "chat"},
+        })]
+        started = clock.now
+        with tempfile.TemporaryDirectory() as home:
+            self.refresh(registry, home, plan=created)
+        self.assertLessEqual(clock.now - started, catalog.PROBE_BUDGET_SECONDS)
 
 
 class StripSuffixPropertyTest(unittest.TestCase):
