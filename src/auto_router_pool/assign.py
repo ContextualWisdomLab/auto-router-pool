@@ -605,12 +605,16 @@ def roles(ladders: dict, previous: dict | None = None,
     pool's measured floor: the weakest model's peak, so the light tiers are
     served at the cheapest rung that still reaches what the roster measured.
 
-    Every rung of every model is a candidate, so the effort level is decided by
-    the same program instead of a per-role constant. An incumbent is offered to
-    the program as a pin: it keeps its role only when it belongs to a
-    minimum-cost assignment, so a tie does not churn traffic and a cheaper pool
-    still wins. A group the spend log measured at a zero success rate may not be
-    chosen at all: both are constraints, and both are reported.
+    With ``required_constructs``, only rungs with finite scores for every
+    required construct contribute to the peaks and resolution or enter the
+    program. Only those constructs determine the anchor order and derived floors.
+
+    The same program chooses the effort level from the qualifying rungs instead
+    of using a per-role constant. An incumbent is offered to the program as a pin:
+    it keeps its role only when it belongs to a minimum-cost assignment, so a tie
+    does not churn traffic and a cheaper pool still wins. A group the spend log
+    measured at a zero success rate may not be chosen at all: both are constraints,
+    and both are reported.
 
     Infeasibility is settled in a fixed, reported order by ``choose_pool``:
     dominance pairs first, then the capacity floors, then distinctness. A role
@@ -651,6 +655,12 @@ def roles(ladders: dict, previous: dict | None = None,
         return plans
     require_role_optimizer()
 
+    if dimensions is not None:
+        peaks = {
+            name: {dim: peak[dim] for dim in dimensions}
+            for name, peak in peaks.items()
+        }
+
     excluded = unreliable(rates)
     # Borrower-only groups cannot be selected, so their ladders must not
     # widen the quality population or shrink the measured resolution.
@@ -668,11 +678,6 @@ def roles(ladders: dict, previous: dict | None = None,
     population = selectable_peaks or peaks
     if dimensions is None:
         dimensions = sorted({name for peak in population.values() for name in peak})
-    else:
-        peaks = {
-            name: {dim: peak[dim] for dim in dimensions}
-            for name, peak in peaks.items()
-        }
     steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of

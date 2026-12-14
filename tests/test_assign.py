@@ -1069,6 +1069,26 @@ class RequiredRoleConstructsTest(unittest.TestCase):
         premium = solve.call_args.args[0]["premium"]
         self.assertEqual(set(premium.floors), {"code", "agentic"})
 
+    def test_optional_scores_cannot_move_required_role_floors(self):
+        """Role anchors rank and floor only on the explicit construct contract."""
+        roster = {
+            "top": {"max": self.entry(96, 95, multimodal=1)},
+            "primary": {"max": self.entry(90, 90)},
+            "runner": {"max": self.entry(80, 80)},
+            "budget": {"max": self.entry(70, 70)},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            assign.roles(roster, required_constructs=("code", "agentic"))
+        floors = {
+            role: goal.floors for role, goal in solve.call_args.args[0].items()
+        }
+        self.assertEqual(floors["premium"], {"code": 96, "agentic": 95})
+        self.assertEqual(floors["primary"], {"code": 90, "agentic": 90})
+        self.assertEqual(floors["runner_up"], {"code": 80, "agentic": 80})
+        self.assertEqual(floors["budget"], {"code": 70, "agentic": 70})
+
     def test_incomplete_rungs_cannot_set_the_resolution(self):
         roster = {
             "top": {"max": self.entry(96, 95), "low": self.entry(80, 80)},
