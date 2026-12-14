@@ -39,7 +39,7 @@ from __future__ import annotations
 
 from .capabilities import CHAT, EMBEDDINGS, IMAGES, VIDEOS
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
 
 TEXT = "text"
 IMAGE = "image"
@@ -69,20 +69,23 @@ TOOLS_NOT_REQUIRED = "not_required"
 SUPPORTED = "supported"
 UNSUPPORTED = "unsupported"
 UNKNOWN = "unknown"
-# A model card or directory tells us what to probe, not what this deployment
-# can serve. A verified record overrides an advertised claim.
+# A model card that affirmatively advertises function calling is weaker
+# evidence than a deployment round-trip: it says the model can, not that this
+# adapter and version did. It is accepted only when no verified record exists,
+# and a verified ``unsupported`` result still wins.
 ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
-         version: int = CONTRACT_VERSION) -> dict:
-    """A text-output contract; ``tools`` makes tool calling a hard row."""
+         version: int = CONTRACT_VERSION, reasoning: bool = False) -> dict:
+    """A text-output contract with optional tool and reasoning rows."""
     return {
         "version": version,
         "operation": operation,
         "output": TEXT,
         "forbidden": (IMAGE, VIDEO, EMBEDDING),
         "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
+        "reasoning": reasoning,
     }
 
 
@@ -106,6 +109,7 @@ def compatible_contract(contract: dict | None) -> bool:
         and contract.get("operation") in OP_OUTPUT
         and contract.get("output") in OP_OUTPUT.values()
         and contract.get("tools") in (TOOLS_REQUIRED, TOOLS_NOT_REQUIRED)
+        and isinstance(contract.get("reasoning", False), bool)
     )
 
 
@@ -167,8 +171,9 @@ def advertised_claim(info: dict) -> dict | None:
 
     ``tool_claims`` writes positive claims from public directories into
     ``model_info.tool_calling_advertised``. Only a positive claim counts, and
-    it does not verify the deployment. Sources travel with the claim so an
-    inventory or routing receipt can explain where it came from.
+    it is deliberately not a verified record: a deployment round-trip still
+    outranks it, and the sources travel with the claim so a receipt can name
+    the weaker evidence that admitted the member.
     """
     record = info.get("tool_calling_advertised")
     if isinstance(record, dict) and record.get("verified") is not True:
@@ -202,6 +207,16 @@ def deployment(row: dict) -> dict:
                 conflict = True
         operations[operation] = {"output": family, "conflict": conflict}
     tools = tool_status(info)
+    reasoning = info.get("supports_reasoning")
+    if type(reasoning) is bool:
+        reasoning_status = SUPPORTED if reasoning else UNSUPPORTED
+        reasoning_source = info.get("supports_reasoning_source")
+    elif info.get("reasoning_effort_levels"):
+        reasoning_status = SUPPORTED
+        reasoning_source = info.get("reasoning_effort_levels_source")
+    else:
+        reasoning_status = UNKNOWN
+        reasoning_source = None
     advertised = info.get("supports_function_calling")
     claim = advertised_claim(info)
     return {
@@ -209,6 +224,8 @@ def deployment(row: dict) -> dict:
         "blocked": blocked,
         "operations": operations,
         "tools": tools,
+        "reasoning": reasoning_status,
+        "reasoning_source": reasoning_source,
         "advertised_tools": advertised,
         # The directory claim, when one exists, so the tier receipt and the
         # audit can say which weaker evidence admitted the member.
@@ -290,6 +307,10 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
+        if contract.get("reasoning") is True and item.get("reasoning") != SUPPORTED:
+            reasons.append(
+                "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier)
+            )
         if contract["tools"] == TOOLS_REQUIRED and item.get("tools") != SUPPORTED:
             # A group can retry on any live sibling. A card or directory claim
             # does not verify that deployment's tool round-trip.
@@ -300,12 +321,29 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
     return reasons
 
 
+def group_reasoning_evidence(entry: dict | None) -> float | None:
+    """Group reasoning capability, only when every live deployment has it."""
+    deployments = (
+        entry if isinstance(entry, list)
+        else (entry or {}).get("deployments") or []
+    )
+    live = [item for item in deployments if not item.get("blocked")]
+    if not live:
+        return None
+    states = [item.get("reasoning") for item in live]
+    if all(state == SUPPORTED for state in states):
+        return 1.0
+    if all(state == UNSUPPORTED for state in states):
+        return 0.0
+    return None
+
+
 def group_tool_evidence(entry: dict | None) -> str:
     """The weakest tool evidence behind a group's unblocked deployments.
 
-    ``supported`` means every live deployment proved a round-trip. Use
-    ``advertised`` to explain weaker claims in tool-optional tiers, not to
-    authorize routing for tool-required tiers.
+    ``supported`` means every live deployment proved a round-trip; ``advertised``
+    means at least one was admitted on its model card alone. A caller can use
+    this to say which admitted members rest on the weaker evidence.
     """
     deployments = (
         entry if isinstance(entry, list)

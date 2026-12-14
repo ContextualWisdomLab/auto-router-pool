@@ -1,6 +1,6 @@
 # Output and tool-capability contracts (work item 01)
 
-Contract table version: `1` (`contracts.CONTRACT_VERSION`).
+Contract table version: `2` (`contracts.CONTRACT_VERSION`).
 
 ## Research record (2026-12-06 UTC)
 
@@ -20,21 +20,24 @@ until that inventory exists.
 
 ## Contract table
 
-| router | tier | operation | output | tools |
+| router | tier | operation | output | tools | reasoning |
 |---|---|---|---|---|
-| `auto` | `명시 정보 추출·단순 분류·고정 규칙 처리` | `/v1/chat/completions` | text | not required |
-| `auto` | `대화·요약·번역·창작 텍스트` | `/v1/chat/completions` | text | not required |
-| `auto` | `코드·데이터·도구 사용` | `/v1/chat/completions` | text | **required** |
-| `auto` | `복잡한 코딩·시스템 설계·기업 지식 업무` | `/v1/chat/completions` | text | **required** |
-| `auto` | `최고난도 추론·심층 연구·복잡한 장기 작업` | `/v1/chat/completions` | text | **required** |
-| `auto` | `이미지·화면 해석·화면 조작` | `/v1/chat/completions` | text | not required |
-| `auto` | `이미지 생성·편집` | `/v1/images/generations` | image | not required |
-| `auto` | `비디오 생성·편집` | `/v1/videos/generations` | video | not required |
-| `auto-classify` | `SIMPLE`, `MEDIUM` | `/v1/chat/completions` | text | not required |
-| `auto-classify` | `COMPLEX`, `REASONING` | `/v1/chat/completions` | text | **required** |
-| `auto-strix` | all four shipped tiers | `/v1/chat/completions` | text | **required** |
-| `auto-advisor` | `SIMPLE` | `/v1/chat/completions` | text | not required |
-| `auto-advisor` | `MEDIUM`, `COMPLEX`, `REASONING` | `/v1/chat/completions` | text | **required** |
+| `auto` | `명시 정보 추출·단순 분류·고정 규칙 처리` | `/v1/chat/completions` | text | not required | not required |
+| `auto` | `대화·요약·번역·창작 텍스트` | `/v1/chat/completions` | text | not required | not required |
+| `auto` | `코드·데이터·도구 사용` | `/v1/chat/completions` | text | **required** | not required |
+| `auto` | `복잡한 코딩·시스템 설계·기업 지식 업무` | `/v1/chat/completions` | text | **required** | not required |
+| `auto` | `최고난도 추론·심층 연구·복잡한 장기 작업` | `/v1/chat/completions` | text | **required** | **required** |
+| `auto` | `이미지·화면 해석·화면 조작` | `/v1/chat/completions` | text | not required | not required |
+| `auto` | `이미지 생성·편집` | `/v1/images/generations` | image | not required | not required |
+| `auto` | `비디오 생성·편집` | `/v1/videos/generations` | video | not required | not required |
+| `auto-classify` | `SIMPLE`, `MEDIUM` | `/v1/chat/completions` | text | not required | not required |
+| `auto-classify` | `COMPLEX` | `/v1/chat/completions` | text | **required** | not required |
+| `auto-classify` | `REASONING` | `/v1/chat/completions` | text | **required** | **required** |
+| `auto-strix` | `SIMPLE`, `MEDIUM`, `COMPLEX` | `/v1/chat/completions` | text | **required** | not required |
+| `auto-strix` | `REASONING` | `/v1/chat/completions` | text | **required** | **required** |
+| `auto-advisor` | `SIMPLE` | `/v1/chat/completions` | text | not required | not required |
+| `auto-advisor` | `MEDIUM` | `/v1/chat/completions` | text | **required** | not required |
+| `auto-advisor` | `COMPLEX`, `REASONING` | `/v1/chat/completions` | text | **required** | **required** |
 
 An image or screen **input** is not an image-output contract: the vision tier
 still promises a text answer.
@@ -90,6 +93,27 @@ take that verdict as an `admit` callable and compile a nonempty verdict to
 * a tier with no admissible candidate is withheld, and the applied
   configuration is re-read and checked against the same table
   (`apply.tier_integrity` reports `contract_violations`).
+
+Reasoning support is a separate capability, not the `reasoning` benchmark dimension
+or a request effort setting. `model_info.supports_reasoning: true` is explicit
+model-level evidence; a non-empty recorded `reasoning_effort_levels` is also
+evidence that reasoning is available on that deployment. An explicit `false` is
+unsupported and an absent field is unknown. For a reasoning-required contract,
+every unblocked deployment in the group must have affirmative evidence; unknown
+and negative values compile to the named `reasoning_unknown:<deployment>` or
+`reasoning_unsupported:<deployment>` exclusion. No reasoning score is averaged
+into this row, no model name is used to infer it, and exploration does not bypass
+the contract.
+
+`supports_reasoning` and effort options may be copied only from a provider-matched
+models.dev model record. That catalogue is provider-keyed; its record does not
+publish `supported_parameters`. OpenRouter's `supported_parameters` list is
+written only for an OpenRouter deployment matched to its own route. LiteLLM's
+model-price catalogue publishes deprecation dates, not a complete
+`supported_openai_params` list; those dates are consumed only as deprecation
+notices, not as inference shutdown dates. Parameter lists are not
+`litellm_params` request defaults. A missing or ambiguous source
+remains reported as unknown rather than being filled with guessed values.
 
 Tool evidence has three levels, strongest first:
 

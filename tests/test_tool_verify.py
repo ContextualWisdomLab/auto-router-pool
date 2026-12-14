@@ -311,6 +311,40 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["missing_tool_info"], 0)
         self.assertEqual(report["worklist"], 1)
 
+    def test_a_contradicted_denial_is_re_probed_before_it_bars_the_group(self):
+        # One deployment's verified denial removes the whole group from every
+        # tool role, even when a sibling deployment of the same group proved a
+        # round-trip. The denial is re-measured before it is allowed to do
+        # that; a denial the whole group agrees on is left alone, because
+        # nothing contradicts it.
+        denied = {
+            "tool_calling": {
+                "status": "unsupported", "verified": True, "method": "forced",
+                "reason": "http_400",
+            }
+        }
+        proven = {
+            "tool_calling": {
+                "status": "supported", "verified": True, "method": "forced",
+                "reason": "ok",
+            }
+        }
+        rows = [
+            row("split", "dep-old", **denied),
+            row("split", "dep-new", **proven),
+            row("uniform", "dep-only", **denied),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({
+                    "dep-old": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        probed = [patch["deployment"] for patch in report["patches"]]
+        self.assertEqual(probed, ["dep-old"])
+        self.assertNotIn("dep-only", probed)
+
     def test_a_negative_claim_is_not_re_probed_for_admission(self):
         rows = [row("a", "dep-a", supports_function_calling=False)]
         with TemporaryDirectory() as home:
@@ -350,3 +384,28 @@ class CliTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class PreviewEvidenceTest(unittest.TestCase):
+    def test_preview_overlay_maps_verified_results_without_gateway_write(self):
+        rows = [
+            row("supported", "dep-supported"),
+            row("unsupported", "dep-unsupported"),
+            row("unknown", "dep-unknown"),
+            row("advertised", "dep-advertised", supports_function_calling=True),
+        ]
+        report = {
+            "patches": [
+                {"deployment": "dep-supported", "status": "supported",
+                 "model_info": {"tool_calling": {"status": "supported", "verified": True}}},
+                {"deployment": "dep-unsupported", "status": "unsupported",
+                 "model_info": {"tool_calling": {"status": "unsupported", "verified": True}}},
+                {"deployment": "dep-unknown", "status": "unknown",
+                 "model_info": {"tool_calling": {"status": "unknown", "verified": False}}},
+            ],
+        }
+        cli.apply_preview_tool_evidence(rows, report)
+        evidence = cli.role_tool_evidence(rows)
+        self.assertEqual(evidence["supported"], 1.0)
+        self.assertEqual(evidence["unsupported"], 0.0)
+        self.assertIsNone(evidence["unknown"])
+        self.assertIsNone(evidence["advertised"])
