@@ -122,7 +122,7 @@ class ProbeTest(unittest.TestCase):
             ("dep-a", "/v1/chat/completions"): {
                 "model": "gpt-x", "choices": [{"message": {"content": "ok"}}],
             },
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         receipt = audit.run([row("alpha", "dep-a")], gateway)
         statuses = {
             (cell["operation"], cell["dimension"]): cell["status"]
@@ -143,7 +143,9 @@ class ProbeTest(unittest.TestCase):
             return {"error_status": 429}
 
         gateway.post = answer
-        gateway.post_with_headers = lambda path, body, timeout=None: (answer(path, body), {})
+        gateway.post_with_headers = lambda path, body, timeout=None: (
+            answer(path, body), {"x-litellm-model-id": "dep-no"}
+        )
         receipt = audit.run([row("beta", "dep-no")], gateway)
         statuses = {
             (cell["operation"], cell["dimension"]): (cell["status"], cell["reason"])
@@ -214,7 +216,7 @@ class ProbeTest(unittest.TestCase):
             ("dep-a", "/v1/chat/completions"): {
                 "choices": [{"message": {"content": "ok"}}],
             },
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         receipt = audit.run([row("alpha", "dep-a"), row("beta", "dep-b")],
                             gateway, limit=1)
         self.assertEqual(receipt["totals"]["registered_rows"], 2)
@@ -237,7 +239,7 @@ class EvidenceTest(unittest.TestCase):
             ("dep-a", "/v1/chat/completions"): {
                 "choices": [{"message": {"content": "ok"}}],
             },
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         receipt = audit.run([row("alpha", "dep-a", supports_function_calling=True)],
                             gateway)
         evidence = audit.evidence(receipt)
@@ -250,7 +252,7 @@ class EvidenceTest(unittest.TestCase):
             },
             ("dep-b", "/v1/chat/completions"): {"error_status": 429},
             ("dep-b", "tools"): {"error_status": 429},
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         rows = [
             row("alpha", "dep-a"),
             row("beta", "dep-b", supports_function_calling=True),

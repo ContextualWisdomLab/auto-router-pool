@@ -33,6 +33,14 @@ class DeploymentBindingTest(unittest.TestCase):
         self.assertEqual(result["reason"], "deployment_id_missing")
         self.assertFalse(result["verified"])
 
+    def test_first_response_400_without_identity_fails_closed(self):
+        result = probe_tool_roundtrip(
+            Replies(({"error_status": 400}, {})),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["reason"], "deployment_id_missing")
+        self.assertFalse(result["verified"])
+
     def test_followup_errors_without_identity_keep_first_turn(self):
         for status in (400, 404):
             with self.subTest(status=status):
