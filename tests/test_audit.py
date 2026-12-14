@@ -8,6 +8,8 @@ a capability.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from auto_router_pool import audit
@@ -26,16 +28,24 @@ def row(name, identifier=None, **info):
 class FakeGateway:
     """A gateway that answers exactly the pins a test names."""
 
-    def __init__(self, answers, headers=None):
+    def __init__(self, answers, headers=None, *, followups=None):
+        """Configure responses by deployment, with optional follow-up overrides."""
         self.answers = answers
         self.headers = headers or {}
+        self.followups = followups or {}
         self.calls = []
 
     def post(self, path, body, timeout=None):
         return self._answer(path, body)
 
     def post_with_headers(self, path, body, timeout=None):
-        return self._answer(path, body), self.headers.get(body.get("model"), {})
+        """Return a body and headers, using a follow-up override when configured."""
+        payload = self._answer(path, body)
+        model = body.get("model")
+        if body.get("tools") and len(body.get("messages") or []) > 1:
+            if model in self.followups:
+                return self.followups[model]
+        return payload, self.headers.get(model, {})
 
     def _answer(self, path, body):
         self.calls.append((path, body.get("model")))
@@ -117,6 +127,43 @@ class RecordTest(unittest.TestCase):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_receipt_records_pinned_tool_followup(self):
+        """Emit tool follow-up diagnostics without changing the verified verdict."""
+        path = "/v1/chat/completions"
+        final = {"choices": [{"message": {"content": "done"}}]}
+        matching = {"x-litellm-model-id": "dep-a"}
+        cases = (
+            ("headerless success", final, {}, {
+                "status": "supported", "reason": "ok", "roundtrip": True,
+                "serving_id_missing": True,
+            }),
+            ("matching identity", final, matching, {
+                "status": "supported", "reason": "ok", "roundtrip": True,
+            }),
+            ("mismatched identity", final, {"x-litellm-model-id": "dep-b"}, {
+                "status": "unknown", "reason": "deployment_mismatch",
+            }),
+            ("headerless error", {"error_status": 400}, {}, {
+                "status": "supported", "reason": "ok", "roundtrip": False,
+                "followup": "http_400", "serving_id_missing": True,
+            }),
+        )
+        for scenario, payload, headers, expected in cases:
+            with self.subTest(scenario=scenario), TemporaryDirectory() as home:
+                gateway = FakeGateway(
+                    {("dep-a", path): final}, headers={"dep-a": matching},
+                    followups={"dep-a": (payload, headers)},
+                )
+                receipt = audit.run([row("alpha", "dep-a")], gateway)
+                report = audit.load(audit.write(receipt, Path(home) / "audit.json"))
+                tools = next(cell for cell in report["cells"]
+                             if cell["dimension"] == "tools")
+                self.assertEqual(gateway.calls, [(path, "dep-a")] * 3)
+                self.assertEqual(tools, {
+                    "deployment": audit.fingerprint("dep-a"),
+                    "operation": path, "dimension": "tools", **expected,
+                })
+
     def test_tools_need_a_verified_roundtrip(self):
         gateway = FakeGateway({
             ("dep-a", "/v1/chat/completions"): {

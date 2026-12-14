@@ -263,10 +263,10 @@ def probe_output(client, item: dict, operation: str) -> dict:
 
 
 def probe_tools(client, item: dict) -> dict:
-    """Prove a tool round-trip on this exact deployment, never a sibling.
+    """Report tool support and follow-up diagnostics for this exact deployment.
 
     The pin is the deployment id used as the request's model name, which LiteLLM
-    resolves to one row. The round-trip itself is the one #49 stores as evidence.
+    resolves to one row.
     """
     if not item.get("binding"):
         return {"status": UNKNOWN, "reason": "unknown_unpinned"}
@@ -279,7 +279,7 @@ def probe_tools(client, item: dict) -> dict:
         result = {"status": answer["status"], "reason": answer.get("reason")}
         # The follow-up is diagnostic, not part of the verdict: a supported
         # first turn stays supported when the second call fails.
-        for key in ("roundtrip", "followup"):
+        for key in ("roundtrip", "followup", "serving_id_missing"):
             if key in answer:
                 result[key] = answer[key]
         return result

@@ -115,7 +115,7 @@ def _answer(probe, client, item: dict) -> dict:
         result["cause"] = str(cause)[:60]
     # A supported verdict can still carry the follow-up's diagnosis; dropping
     # it here hid why a round-trip was incomplete.
-    for key in ("roundtrip", "followup"):
+    for key in ("roundtrip", "followup", "serving_id_missing"):
         if key in answer:
             result[key] = answer[key]
     return result
@@ -130,7 +130,7 @@ def _missing(answer: dict) -> bool:
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
-    """Auto-generated docstring."""
+    """Prepare patches for verified verdicts and their follow-up diagnostics."""
     patches = []
     for entry in answers:
         if entry["status"] not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
@@ -142,7 +142,7 @@ def _patches(answers: list[dict], checked_at: str) -> list[dict]:
             "reason": entry["reason"],
             "checked_at": checked_at,
         }
-        for key in ("roundtrip", "followup"):
+        for key in ("roundtrip", "followup", "serving_id_missing"):
             if key in entry:
                 record[key] = entry[key]
         patches.append({

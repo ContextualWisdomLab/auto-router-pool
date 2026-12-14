@@ -150,8 +150,7 @@ class VerifyTest(unittest.TestCase):
         self.assertTrue(report["coverage"]["complete"])
 
     def test_a_follow_up_failure_is_stored_as_diagnostic(self):
-        # A valid first turn is the proof; the failed follow-up must still be
-        # visible in the stored record instead of being dropped.
+        """Keep both diagnostics in the verified record and the report on disk."""
         rows = [row("a", "dep-a")]
         client = FakeClient([row("a", "dep-a", **verified("supported"))])
         with TemporaryDirectory() as home:
@@ -160,13 +159,19 @@ class VerifyTest(unittest.TestCase):
                 probe=respond({"dep-a": {
                     "status": "supported", "reason": "ok",
                     "roundtrip": False, "followup": "empty_final_answer",
+                    "serving_id_missing": True,
                 }}),
+            )
+            stored = json.loads(
+                (Path(home) / "tool-calling-verification.json").read_text()
             )
         self.assertEqual(report["written"], 1)
         record = client.patch.call_args.args[1]["model_info"]["tool_calling"]
         self.assertEqual(record["status"], "supported")
         self.assertFalse(record["roundtrip"])
         self.assertEqual(record["followup"], "empty_final_answer")
+        self.assertIs(record["serving_id_missing"], True)
+        self.assertEqual(stored["patches"][0]["model_info"]["tool_calling"], record)
 
     def test_a_failed_readback_is_unverified_not_counted(self):
         rows = [row("a", "dep-a")]
