@@ -77,7 +77,7 @@ TIER_CONTRACTS = {
         T_CHAT: contracts.text(),
         T_CODE: contracts.text(tools=True),
         T_OPS: contracts.text(tools=True),
-        FRONTIER: contracts.text(tools=True),
+        FRONTIER: contracts.text(tools=True, reasoning=True),
         # An image or screen *input* still answers with text: the contract is
         # the output family, never the input modality.
         T_VISION: contracts.text(),
@@ -88,19 +88,19 @@ TIER_CONTRACTS = {
         "SIMPLE": contracts.text(),
         "MEDIUM": contracts.text(),
         "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
     },
     "auto-strix": {
         "SIMPLE": contracts.text(tools=True),
         "MEDIUM": contracts.text(tools=True),
         "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
     },
     "auto-advisor": {
         "SIMPLE": contracts.text(),
         "MEDIUM": contracts.text(tools=True),
-        "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
+        "COMPLEX": contracts.text(tools=True, reasoning=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
     },
 }
 
