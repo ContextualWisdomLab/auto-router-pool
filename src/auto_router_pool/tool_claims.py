@@ -16,13 +16,10 @@ The already-pinned LiteLLM price map is a third, offline source
 (``supports_function_calling``).
 
 A positive claim from any of them is recorded as
-``model_info.tool_calling_advertised`` -- the same weaker evidence level
-:mod:`contracts` already accepts from a model card -- and is never written over
-a verified record. It does not become ``supported``: ``contracts.tool_status``
-still reads only the verified field, so a verified ``unsupported`` result wins.
-The claim carries its sources, the matched source ids and the fetch time, so a
-receipt can say which weaker evidence admitted a member and the field can be
-audited or removed.
+``model_info.tool_calling_advertised``, at the same discovery level as a model
+card. It is never written over a verified record. Only that verified field
+can establish deployment tool support; a verified ``unsupported`` result wins.
+The claim carries its sources, matched source ids, and fetch time for audit.
 
 Matching is exact after normalisation, never fuzzy: the publisher prefix and a
 routing/effort suffix are removed, then punctuation is folded to ``-``. A
@@ -392,8 +389,8 @@ def record(client, rows: list[dict], home, *, apply: bool = False,
 
     Only the deployment's own metadata is touched: no tier, price or block
     flag. A verified record is never rewritten, and a claim whose sources no
-    longer list the model is withdrawn (``status: unknown``) instead of being
-    left to admit the model on evidence that was retracted.
+    longer list the model is withdrawn (``status: unknown``) rather than
+    continuing to advertise it.
     """
     cache = load(home)
     merged = index(cache)
