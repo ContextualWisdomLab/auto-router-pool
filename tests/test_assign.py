@@ -557,16 +557,43 @@ class RolesTest(unittest.TestCase):
         names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
-    def test_borrower_only_ladder_does_not_raise_selectable_role_floors(self):
-        source = ladder(max=60.0, high=58.0)
-        borrower = ladder(max=100.0, high=98.0)
-        chosen = assign.roles(
-            {"source": source, "borrower": borrower, "other": ladder(max=55.0)},
-            sources={"borrower": "source"},
+    def test_borrower_ladder_is_a_candidate_but_not_a_second_rank(self):
+        source = {
+            "max": {"index": 60.0, "in": 5, "out": 5},
+            "high": {"index": 58.0, "in": 5, "out": 5},
+        }
+        borrower = {
+            "max": {"index": 60.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 58.0, "in": 0.1, "out": 0.1},
+        }
+        goals = {}
+        choose_pool = assign.optimize.choose_pool
+
+        def capture(programs, *args, **kwargs):
+            goals.update(programs)
+            return choose_pool(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            assign.roles(
+                {
+                    "source": source,
+                    "borrower": borrower,
+                    "other-a": ladder(max=55.0),
+                    "other-b": ladder(max=50.0),
+                    "other-c": ladder(max=45.0),
+                },
+                sources={"borrower": "source"},
+            )
+
+        self.assertEqual(
+            assign._distinct_sources(
+                ["borrower", "source", "other-a"], {"borrower": "source"}
+            ),
+            ["source", "other-a"],
         )
-        self.assertEqual(chosen["premium"][0], "source")
-        self.assertIsNotNone(chosen["primary"])
-        self.assertNotEqual(chosen["primary"][0], "borrower")
+        self.assertEqual(goals["primary"].floors["intel"], 53.0)
+        self.assertEqual(goals["runner_up"].floors["intel"], 48.0)
+        self.assertEqual(goals["budget"].floors["intel"], 43.0)
 
     def test_operational_tool_evidence_requires_verified_roundtrip(self):
         def row(name, status=None, verified=False, advertised=False):
