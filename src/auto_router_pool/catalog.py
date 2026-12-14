@@ -827,6 +827,10 @@ def _attributed(record: dict, identifier: str) -> bool:
     cannot be pinned to the row is ``unknown`` and is not stored; the next tick
     asks again because ``capabilities.missing`` still reports the key.
 
+    A follow-up that failed or came back empty is not a completed round trip,
+    so the first call, which already named the row, is the evidence. A completed
+    round trip is evidence only when its answer names the row too.
+
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.
     """
@@ -837,9 +841,9 @@ def _attributed(record: dict, identifier: str) -> bool:
     if not served or str(served) != str(identifier):
         return False
     final = record.get("final_served")
-    if not final or str(final) != str(identifier):
+    if final is not None and str(final) != str(identifier):
         return False
-    return True
+    return record.get("roundtrip") is False or bool(final)
 
 
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
@@ -889,6 +893,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
             "method": tool.get("method"),
             "reason": tool.get("reason"),
         }
+        # The follow-up's outcome is kept beside the verdict, as tool_verify does.
+        for key in ("roundtrip", "followup"):
+            if key in tool:
+                measured["tool_calling"][key] = tool[key]
     elif tool.get("verified"):
         # The round-trip finished somewhere else in the group; that says
         # nothing about this deployment.

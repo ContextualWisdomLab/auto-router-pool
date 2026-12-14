@@ -971,24 +971,25 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
     if not isinstance(second, dict):
         second, second_headers = {}, {}
     served.setdefault("final_served", second_headers.get("x-litellm-model-id"))
+    # The first call is the proof of support. A follow-up that fails or comes
+    # back empty diagnoses the round trip, as in probe_tool_roundtrip, so it is
+    # recorded beside the verdict instead of revoking it.
+    record = {"status": "supported", "verified": True,
+              "method": "tool_optional", "reason": "ok", **served}
     status = second.get("error_status")
     if status is not None:
-        return {"status": "unknown", "verified": False,
-                "method": "tool_optional", "reason": f"final_http_{status}", **served}
+        return {**record, "roundtrip": False,
+                "followup": failure_cause(status, second.get("error_body"))}
     choices = second.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return {"status": "unknown", "verified": False,
-                "method": "tool_optional", "reason": "malformed_final"}
+        return {**record, "roundtrip": False, "followup": "malformed_final"}
     final_message = choices[0].get("message")
     if not isinstance(final_message, dict):
-        return {"status": "unknown", "verified": False,
-                "method": "tool_optional", "reason": "malformed_final"}
+        return {**record, "roundtrip": False, "followup": "malformed_final"}
     final = final_message.get("content")
     if not isinstance(final, str) or not final.strip():
-        return {"status": "unknown", "verified": False,
-                "method": "tool_optional", "reason": "empty_final_answer", **served}
-    return {"status": "supported", "verified": True,
-            "method": "tool_optional", "reason": "ok", **served}
+        return {**record, "roundtrip": False, "followup": "empty_final_answer"}
+    return {**record, "roundtrip": True}
 
 
 def probe(client: Client, model: str):
