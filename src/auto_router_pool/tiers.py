@@ -81,7 +81,7 @@ TIER_CONTRACTS = {
         T_CHAT: contracts.text(),
         T_CODE: contracts.text(tools=True),
         T_OPS: contracts.text(tools=True),
-        FRONTIER: contracts.text(tools=True),
+        FRONTIER: contracts.text(tools=True, reasoning=True),
         # An image or screen *input* still answers with text: the contract is
         # the output family, never the input modality.
         T_VISION: contracts.text(),
@@ -92,19 +92,19 @@ TIER_CONTRACTS = {
         "SIMPLE": contracts.text(),
         "MEDIUM": contracts.text(),
         "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
     },
     "auto-strix": {
         "SIMPLE": contracts.text(tools=True),
         "MEDIUM": contracts.text(tools=True),
         "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
     },
     "auto-advisor": {
         "SIMPLE": contracts.text(),
         "MEDIUM": contracts.text(tools=True),
-        "COMPLEX": contracts.text(tools=True),
-        "REASONING": contracts.text(tools=True),
+        "COMPLEX": contracts.text(tools=True, reasoning=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
     },
 }
 
@@ -585,6 +585,23 @@ def top_effort(variants: dict) -> str:
     """
     ranked = [(entry.get("index") or 0, effort) for effort, entry in variants.items()]
     return max(ranked)[1] if ranked else "xhigh"
+
+
+def task_anchor_gaps(router: str, floors: dict, merged=None) -> list[dict]:
+    """Return task-tier constructs missing from their LP role's anchor."""
+    gaps = []
+    for tier, role in (TIER_FLOORS.get(router) or {}).items():
+        if tier in MEDIA_TIERS:
+            continue
+        required = _canonical(TIER_DIMENSIONS.get(router, {}).get(tier), merged)
+        observed = (floors or {}).get(role) or {}
+        if isinstance(observed, dict):
+            missing = [dimension for dimension in required if dimension not in observed]
+        else:
+            missing = list(required) if required else []
+        if missing:
+            gaps.append({"tier": tier, "role": role, "missing": missing})
+    return gaps
 
 
 def survivor(name: str, merged=None) -> str:

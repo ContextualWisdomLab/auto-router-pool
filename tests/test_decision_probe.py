@@ -1,5 +1,4 @@
 import unittest
-from unittest import mock
 
 from auto_router_pool.client import probe_decision_choice
 
@@ -42,6 +41,12 @@ class DecisionProbeTest(unittest.TestCase):
         ok, reason = probe_decision_choice(client, "clef")
         self.assertTrue(ok)
         self.assertEqual(client.tried[-1], "/v1/systemone")
+
+    def test_unreachable_route_does_not_crash_or_skip_the_other_route(self):
+        client = RecordingClient({"/v1/decisions": "unreachable"})
+        ok, reason = probe_decision_choice(client, "clef")
+        self.assertTrue(ok)
+        self.assertEqual(client.tried, ["/v1/decisions", "/v1/systemone"])
 
 
 if __name__ == "__main__":

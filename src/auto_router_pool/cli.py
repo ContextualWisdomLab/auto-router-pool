@@ -23,6 +23,7 @@ from . import aa
 from . import contracts
 from . import coverage
 from . import jsonstore
+from . import parameter_sources
 from . import retirements
 from . import tool_sources
 from . import tool_verify
@@ -124,6 +125,7 @@ from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
     dimension_map, policies, publishable, redundant, routers, survivor,
+    task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
 
@@ -327,6 +329,15 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
         for tier_names in (config.get("tiers") or {}).values():
             names.update(name for name in tier_names if name not in redirected)
     return sorted(names)
+
+
+def role_reasoning_evidence(rows: list[dict]) -> dict[str, float | None]:
+    """Map explicit reasoning capability metadata to 1/0/unknown."""
+    inventory = contracts.inventory(rows)
+    return {
+        name: contracts.group_reasoning_evidence(inventory.get(name))
+        for name in {row["model_name"] for row in rows if row.get("model_name")}
+    }
 
 
 def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
@@ -724,6 +735,14 @@ def parse_args(argv=None):
         help="apply missing prompt_cache_key drops and exit",
     )
     parser.add_argument(
+        "--supported-parameters", action="store_true",
+        help="backfill provider-scoped parameter metadata from public catalogues",
+    )
+    parser.add_argument(
+        "--supported-parameters-url", default=None,
+        help="read-only supported-parameters catalogue URL",
+    )
+    parser.add_argument(
         "--repair-cooldowns", action="store_true",
         help="cap pooled cooldowns, clear only proven recoveries, and exit",
     )
@@ -821,8 +840,9 @@ def run(args) -> int:
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
     if (args.sync_catalogs or args.sync_batch or args.maintenance
-            or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune or args.sync_tool_claims or args.tool_calling
+            or args.supported_parameters or args.repair_cooldowns
+            or args.health_report or args.retirements or args.tune
+            or args.sync_tool_claims or args.tool_calling
             or args.verify_tool_calling or args.dedupe):
         rows = models(litellm)
         catalog_path = args.prices or (settings.home / "litellm-model-prices-main.json")
@@ -860,6 +880,11 @@ def run(args) -> int:
         if args.sync_batch:
             output["batch_sync"] = sync_batch(
                 litellm, rows, settings.home, prices=prices, apply=args.apply
+            )
+        if args.supported_parameters:
+            output["supported_parameters"] = parameter_sources.enrich(
+                litellm, rows, settings.home, apply=args.apply,
+                refresh_source=True, url=args.supported_parameters_url
             )
         if args.dedupe:
             # Two rows on one route are one route written twice. They are cheap
@@ -1527,18 +1552,12 @@ def run(args) -> int:
     # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
-    # Tool support is a role-program constraint, not a shortlist filter. Keep
-    # unknown evidence as an exploration candidate and only require verified
-    # support for roles whose tier contract actually needs tools.
-    inventory = contracts.inventory(rows)
-    tools = {}
-    for name in candidates:
-        state = contracts.group_tool_evidence(inventory.get(name))
-        # Only a deployment-level verified round-trip is a positive coefficient;
-        # advertised card/directory claims remain unknown for the role LP.
-        tools[name] = 1.0 if state == contracts.SUPPORTED else (
-            0.0 if state == contracts.UNSUPPORTED else None
-        )
+    # Verified tool support is a 0/1 row of the role program, not a pre-filter:
+    # a cheaper model that failed (or never ran) the round-trip cannot take a
+    # tool-required role. ``None`` marks an unmeasured group so it is banned
+    # only when the role requires tools, preserving the exploration slot.
+    tools = role_tool_evidence(rows)
+    reasoning = role_reasoning_evidence(rows)
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []
@@ -1552,6 +1571,8 @@ def run(args) -> int:
             require_tools={
                 "premium": True, "primary": True, "runner_up": True,
             },
+            reasoning=reasoning,
+            require_reasoning={"premium": True},
             gaps=role_gaps,
             # A group scored from another's ladder is the same evidence.
             sources=base_models,
@@ -1672,6 +1693,7 @@ def run(args) -> int:
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
     task_anchors: dict = {}
+    task_anchor_gaps: dict[str, list[dict]] = {}
     score_link: dict = {}
     merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
@@ -1722,10 +1744,14 @@ def run(args) -> int:
             # The model, not only its vector: a tier may not take its floor from
             # a model its own contract rejects.
             anchor_models[role] = chosen[0]
-        if not anchors:
-            # No anchor rung reports a dimension of this router, so there is no
-            # task floor to set. The aggregate ladder stays in charge; that is a
-            # different measurement (AA's published index), not a template.
+        missing_anchors = missing_task_anchor_dimensions(
+            router_name, anchors, merged_survivors
+        )
+        if not anchors or missing_anchors:
+            # The task ladder is only an override for the aggregate ladder. If
+            # an anchor lacks a required construct, leave this router out of the
+            # task maps so ``routers`` uses its aggregate floors and candidates.
+            task_anchor_gaps[router_name] = missing_anchors
             continue
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
@@ -2103,6 +2129,7 @@ def run(args) -> int:
         # The reference form each linked scale was anchored to: sample size per
         # construct and a digest, so a moved score is traced to the measurement.
         "score_link": score_link,
+        "task_anchor_gaps": task_anchor_gaps,
         # Measured coverage of every task construct and any pair the population
         # cannot distinguish. A merged construct is not a routing dimension this
         # tick, and the reason is published instead of being double-counted.

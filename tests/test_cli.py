@@ -736,6 +736,7 @@ class RefreshTest(unittest.TestCase):
                     "status": "supported", "verified": True,
                     "method": "tool_roundtrip",
                 },
+                "supports_reasoning": True,
             }}
             for name in ("pool-primary", "pool-budget")
         ]
