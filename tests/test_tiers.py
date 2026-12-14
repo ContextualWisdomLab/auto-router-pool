@@ -39,6 +39,30 @@ class RedundancyTest(unittest.TestCase):
         )
         self.assertEqual(kept["top"], [("one", "max"), ("two", "high")])
 
+    def test_task_anchor_coverage_reports_missing_required_dimensions(self):
+        # A partial task vector must be reported before the caller keeps the
+        # aggregate role program.
+        missing = tiers.task_anchor_gaps(
+            "auto",
+            {"budget": {"agentic": 70.0},
+             "primary": {"agentic": 80.0},
+             "premium": {"agentic": 90.0}},
+        )
+        self.assertTrue(missing)
+        self.assertTrue(any("code" in item["missing"] for item in missing))
+        self.assertTrue(all(item["tier"] != tiers.T_IMAGE for item in missing))
+
+    def test_complete_task_anchor_coverage_selects_task_program(self):
+        floors = {
+            "budget": {"instruction": 20.0, "broad": 25.0},
+            "primary": {"code": 70.0, "agentic": 75.0,
+                        "multimodal": 50.0},
+            "premium": {"code": 80.0, "agentic": 85.0,
+                        "knowledge": 60.0, "reasoning": 80.0,
+                        "science": 70.0},
+        }
+        self.assertEqual(tiers.task_anchor_gaps("auto", floors), [])
+
     def test_a_media_tier_is_never_withheld(self):
         # The text fallback tier cannot serve an image request, so withdrawing
         # the modality tier would reject the request instead of degrading it.

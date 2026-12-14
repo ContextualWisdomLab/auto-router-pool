@@ -126,6 +126,7 @@ from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
     dimension_map, policies, publishable, redundant, routers, survivor,
+    task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
 
@@ -1710,6 +1711,7 @@ def run(args) -> int:
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
     task_anchors: dict = {}
+    task_anchor_gaps: dict[str, list[dict]] = {}
     score_link: dict = {}
     merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
@@ -1760,10 +1762,14 @@ def run(args) -> int:
             # The model, not only its vector: a tier may not take its floor from
             # a model its own contract rejects.
             anchor_models[role] = chosen[0]
-        if not anchors:
-            # No anchor rung reports a dimension of this router, so there is no
-            # task floor to set. The aggregate ladder stays in charge; that is a
-            # different measurement (AA's published index), not a template.
+        missing_anchors = missing_task_anchor_dimensions(
+            router_name, anchors, merged_survivors
+        )
+        if not anchors or missing_anchors:
+            # The task ladder is only an override for the aggregate ladder. If
+            # an anchor lacks a required construct, leave this router out of the
+            # task maps so ``routers`` uses its aggregate floors and candidates.
+            task_anchor_gaps[router_name] = missing_anchors
             continue
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
@@ -2136,6 +2142,7 @@ def run(args) -> int:
         # The reference form each linked scale was anchored to: sample size per
         # construct and a digest, so a moved score is traced to the measurement.
         "score_link": score_link,
+        "task_anchor_gaps": task_anchor_gaps,
         # Measured coverage of every task construct and any pair the population
         # cannot distinguish. A merged construct is not a routing dimension this
         # tick, and the reason is published instead of being double-counted.
