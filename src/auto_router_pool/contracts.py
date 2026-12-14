@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from .capabilities import CHAT, EMBEDDINGS, IMAGES, VIDEOS
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 2
 
 TEXT = "text"
 IMAGE = "image"
@@ -80,14 +80,15 @@ ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
-         version: int = CONTRACT_VERSION) -> dict:
-    """A text-output contract; ``tools`` makes tool calling a hard row."""
+         version: int = CONTRACT_VERSION, reasoning: bool = False) -> dict:
+    """A text-output contract with optional tool and reasoning rows."""
     return {
         "version": version,
         "operation": operation,
         "output": TEXT,
         "forbidden": (IMAGE, VIDEO, EMBEDDING),
         "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
+        "reasoning": reasoning,
     }
 
 
@@ -111,6 +112,7 @@ def compatible_contract(contract: dict | None) -> bool:
         and contract.get("operation") in OP_OUTPUT
         and contract.get("output") in OP_OUTPUT.values()
         and contract.get("tools") in (TOOLS_REQUIRED, TOOLS_NOT_REQUIRED)
+        and isinstance(contract.get("reasoning", False), bool)
     )
 
 
@@ -208,6 +210,16 @@ def deployment(row: dict) -> dict:
                 conflict = True
         operations[operation] = {"output": family, "conflict": conflict}
     tools = tool_status(info)
+    reasoning = info.get("supports_reasoning")
+    if type(reasoning) is bool:
+        reasoning_status = SUPPORTED if reasoning else UNSUPPORTED
+        reasoning_source = info.get("supports_reasoning_source")
+    elif info.get("reasoning_effort_levels"):
+        reasoning_status = SUPPORTED
+        reasoning_source = info.get("reasoning_effort_levels_source")
+    else:
+        reasoning_status = UNKNOWN
+        reasoning_source = None
     advertised = info.get("supports_function_calling")
     claim = advertised_claim(info)
     return {
@@ -215,6 +227,8 @@ def deployment(row: dict) -> dict:
         "blocked": blocked,
         "operations": operations,
         "tools": tools,
+        "reasoning": reasoning_status,
+        "reasoning_source": reasoning_source,
         "advertised_tools": advertised,
         # The directory claim, when one exists, so the tier receipt and the
         # audit can say which weaker evidence admitted the member.
@@ -296,6 +310,10 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
+        if contract.get("reasoning") is True and item.get("reasoning") != SUPPORTED:
+            reasons.append(
+                "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier)
+            )
         if (
             contract["tools"] == TOOLS_REQUIRED
             and item.get("tools") != SUPPORTED
@@ -307,6 +325,23 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             # no affirmative claim) does not.
             reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
     return reasons
+
+
+def group_reasoning_evidence(entry: dict | None) -> float | None:
+    """Group reasoning capability, only when every live deployment has it."""
+    deployments = (
+        entry if isinstance(entry, list)
+        else (entry or {}).get("deployments") or []
+    )
+    live = [item for item in deployments if not item.get("blocked")]
+    if not live:
+        return None
+    states = [item.get("reasoning") for item in live]
+    if all(state == SUPPORTED for state in states):
+        return 1.0
+    if all(state == UNSUPPORTED for state in states):
+        return 0.0
+    return None
 
 
 def group_tool_evidence(entry: dict | None) -> str:

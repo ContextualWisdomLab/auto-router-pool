@@ -332,6 +332,15 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
     return sorted(names)
 
 
+def role_reasoning_evidence(rows: list[dict]) -> dict[str, float | None]:
+    """Map explicit reasoning capability metadata to 1/0/unknown."""
+    inventory = contracts.inventory(rows)
+    return {
+        name: contracts.group_reasoning_evidence(inventory.get(name))
+        for name in {row["model_name"] for row in rows if row.get("model_name")}
+    }
+
+
 def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
     """Map verified tool evidence to the role LP's 1/0/unknown coefficient."""
     inventory = contracts.inventory(rows)
@@ -729,7 +738,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--supported-parameters", action="store_true",
-        help="backfill missing supported parameters from a read-only catalogue",
+        help="backfill provider-scoped parameter metadata from public catalogues",
     )
     parser.add_argument(
         "--supported-parameters-url", default=None,
@@ -1578,6 +1587,7 @@ def run(args) -> int:
     # tool-required role. ``None`` marks an unmeasured group so it is banned
     # only when the role requires tools, preserving the exploration slot.
     tools = role_tool_evidence(rows)
+    reasoning = role_reasoning_evidence(rows)
     # A constraint the roster could not satisfy is reported here instead of
     # being silently dropped: the summary names what the program relaxed.
     role_gaps: list[dict] = []
@@ -1591,6 +1601,8 @@ def run(args) -> int:
             require_tools={
                 "premium": True, "primary": True, "runner_up": True,
             },
+            reasoning=reasoning,
+            require_reasoning={"premium": True},
             gaps=role_gaps,
             # A group scored from another's ladder is the same evidence.
             sources=base_models,

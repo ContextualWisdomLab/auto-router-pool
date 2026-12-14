@@ -579,6 +579,7 @@ def require_role_optimizer() -> None:
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
           tools: dict | None = None, require_tools: dict | None = None,
+          reasoning: dict | None = None, require_reasoning: dict | None = None,
           gaps: list | None = None,
           sources: dict | None = None,
           quality_floors: dict | None = None) -> dict[str, tuple | None]:
@@ -687,10 +688,21 @@ def roles(ladders: dict, previous: dict | None = None,
         # its rank for every role that can take it, but its peak must not set a
         # floor no admissible model can reach: that is an infeasible program
         # whose cause is a model the role was never allowed to choose.
-        if (require_tools or {}).get(role):
-            eligible = [
-                name for name in ranked if (tools or {}).get(name) == 1
-            ]
+        required = {
+            key for key, enabled in (
+                ("tools", (require_tools or {}).get(role)),
+                ("reasoning", (require_reasoning or {}).get(role)),
+            ) if enabled
+        }
+        if required:
+            eligible = []
+            for name in ranked:
+                values = {
+                    "tools": (tools or {}).get(name),
+                    "reasoning": (reasoning or {}).get(name),
+                }
+                if all(values[key] == 1 for key in required):
+                    eligible.append(name)
             anchor = eligible[min(rank, len(eligible) - 1)] if eligible else ranked[rank]
         else:
             anchor = ranked[rank]
@@ -756,8 +768,13 @@ def roles(ladders: dict, previous: dict | None = None,
                 name for name, rung in proven
                 if name not in excluded
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
-                and (not (require_tools or {}).get(role)
-                     or (tools or {}).get(name) == 1)
+                and all(
+                    not required_flag or evidence_map.get(name) == 1
+                    for required_flag, evidence_map in (
+                        ((require_tools or {}).get(role), tools or {}),
+                        ((require_reasoning or {}).get(role), reasoning or {}),
+                    )
+                )
             ]
             if usable_proven:
                 # A column the program may not pick, not a shorter list: the
@@ -786,8 +803,13 @@ def roles(ladders: dict, previous: dict | None = None,
                 if name not in excluded
                 and _capacity_measured((capacities or {}).get(name))
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
-                and (not (require_tools or {}).get(role)
-                     or (tools or {}).get(name) == 1)
+                and all(
+                    not required_flag or evidence_map.get(name) == 1
+                    for required_flag, evidence_map in (
+                        ((require_tools or {}).get(role), tools or {}),
+                        ((require_reasoning or {}).get(role), reasoning or {}),
+                    )
+                )
             }
             if measured_ok:
                 unproven |= {name for name, _ in candidates} - measured_ok
@@ -849,6 +871,12 @@ def roles(ladders: dict, previous: dict | None = None,
                 for name, _ in candidates
             ],
             require_tools=bool((require_tools or {}).get(role)),
+            reasoning=[
+                None if (reasoning or {}).get(name) is None
+                else float((reasoning or {})[name])
+                for name, _ in candidates
+            ],
+            require_reasoning=bool((require_reasoning or {}).get(role)),
         )
         goals[role] = (candidates, goal)
 

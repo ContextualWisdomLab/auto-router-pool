@@ -27,6 +27,42 @@ def write(home: Path, name: str, payload) -> None:
 
 
 class NoticeParsingTest(unittest.TestCase):
+    def test_litellm_catalogue_deprecation_is_recorded_without_retirement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            payload = {
+                "openai/model-a": {
+                    "litellm_provider": "openai",
+                    "deprecation_date": "2027-02-01",
+                    "deprecation_source": "https://provider.example/lifecycle",
+                },
+                "bad-date": {"deprecation_date": "not-a-date"},
+            }
+            report = retirements.litellm_catalog_notices(
+                home, fetcher=lambda _: payload, now=100,
+            )
+            self.assertEqual(report["catalog_models"], 2)
+            self.assertEqual(report["deprecation_notices"], 1)
+            notices = report.get("notices") or []
+            self.assertEqual(len(notices), 1)
+            notice = notices[0]
+            self.assertEqual(notice["deprecated_at"], "2027-02-01")
+            self.assertEqual(notice["source_url"], "https://provider.example/lifecycle")
+            self.assertNotIn("retires_at", notice)
+            self.assertEqual(retirements.retired_now(home, date(2026, 12, 14)), set())
+            retirements.absorb(home, [{"provider": "litellm", "notices": notices}])
+            lifecycle = retirements.report(home, date(2026, 12, 14))
+            self.assertEqual(lifecycle["deprecated"][0]["deprecated_at"], "2027-02-01")
+            self.assertEqual(lifecycle["deprecated"][0]["source_url"],
+                             "https://provider.example/lifecycle")
+
+    def test_litellm_catalogue_empty_response_is_an_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = retirements.litellm_catalog_notices(
+                Path(directory), fetcher=lambda _: {}, now=100,
+            )
+            self.assertIn("error", report)
+
     def test_an_azure_model_object_names_its_inference_shutdown(self):
         notice = retirements.notice_from_item({
             "id": "gpt-4o-2024-05-13",

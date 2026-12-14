@@ -199,6 +199,31 @@ class SolverConstraintTest(unittest.TestCase):
         )
         self.assertEqual(built[tiers.T_CODE], [("verified", "high")])
 
+    def test_reasoning_tier_rejects_cheaper_high_score_model_without_capability(self):
+        ladders = {
+            "capable": {"high": {"index": 50.0, "in": 10, "out": 10}},
+            "cheap": {"high": {"index": 99.0, "in": 1, "out": 1}},
+        }
+        inventory = contracts.inventory([
+            row("capable", "capable-1", tool_calling=verified(), supports_reasoning=True),
+            row("cheap", "cheap-1", tool_calling=verified()),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto-classify",
+            {"REASONING": [("cheap", "high"), ("capable", "high")]},
+            ladders, {"premium": 40.0}, {"in": 24.0, "out": 6.0},
+            lambda tier, model: True, gaps=gaps, evidence=inventory,
+        )
+        self.assertEqual(built["REASONING"], [("capable", "high")])
+        self.assertTrue(any(
+            reason.startswith("reasoning_unknown")
+            for reason in contracts.verdict(
+                tiers.tier_contract("auto-classify", "REASONING"),
+                inventory["cheap"],
+            )
+        ))
+
     def test_a_dedicated_plain_text_tier_keeps_a_text_only_model(self):
         # A tier that is not a fallback destination only has to answer text, so
         # a model with no tool round-trip stays eligible. This is the tier
@@ -288,6 +313,29 @@ class SolverConstraintTest(unittest.TestCase):
             contracts.UNSUPPORTED,
         )
 
+    def test_reasoning_requirement_requires_every_live_deployment(self):
+        inventory = contracts.inventory([
+            row("mix", "yes", supports_reasoning=True),
+            row("mix", "unknown"),
+        ])
+        reasons = contracts.verdict(
+            contracts.text(reasoning=True), inventory["mix"]
+        )
+        self.assertTrue(any(item.startswith("reasoning_unknown") for item in reasons))
+
+    def test_explicit_reasoning_false_is_a_measured_negative(self):
+        inventory = contracts.inventory([
+            row("no", "no-1", supports_reasoning=False),
+        ])
+        reasons = contracts.verdict(
+            contracts.text(reasoning=True), inventory["no"]
+        )
+        self.assertEqual(reasons, ["reasoning_unsupported:no-1"])
+
+    def test_reasoning_is_not_required_by_quality_only_text_contract(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["plain"]), [])
+
     def test_an_unadvertised_unknown_tool_capability_is_still_rejected(self):
         inventory = contracts.inventory([row("plain", "chat-1")])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["plain"])
@@ -350,7 +398,8 @@ class SolverConstraintTest(unittest.TestCase):
             "budget": ladder(60.0),
         }
         inventory = contracts.inventory([
-            row(name, name + "-1", supports_function_calling=True)
+            row(name, name + "-1", supports_function_calling=True,
+                supports_reasoning=True)
             for name in ladders
         ])
         constraints = []

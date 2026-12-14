@@ -107,9 +107,39 @@ class ChooseTest(unittest.TestCase):
         ))
         self.assertEqual(chosen, "supported")
 
+    def test_reasoning_requirement_is_a_separate_binary_row(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-unsupported", "unknown", "qualified"],
+            in_usd=[0.1, 0.2, 5.0], out_usd=[0.1, 0.2, 5.0],
+            reasoning=[0.0, None, 1.0], require_reasoning=True,
+            dims={"reasoning": [99.0, 99.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "qualified")
+
+    def test_reasoning_requirement_is_not_applied_to_quality_only_roles(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-no-reasoning", "dear-reasoning"],
+            in_usd=[0.1, 5.0], out_usd=[0.1, 5.0],
+            reasoning=[0.0, 1.0],
+            dims={"intel": [60.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "cheap-no-reasoning")
+
 
 class PoolTest(unittest.TestCase):
     """The whole pool, priced by total expected spend instead of one role."""
+
+    def test_pool_reasoning_row_selects_cheapest_qualified_model(self):
+        candidates = goal(
+            names=["unsupported", "qualified"],
+            in_usd=[0.1, 3.0], out_usd=[0.1, 3.0],
+            reasoning=[0.0, 1.0], require_reasoning=True,
+            dims={"intel": [60.0, 60.0]},
+        )
+        self.assertEqual(
+            optimize.choose_pool({"premium": candidates}),
+            {"premium": "qualified"},
+        )
 
     def test_the_cheap_model_goes_to_the_role_that_serves_more_calls(self):
         # Both roles would take the cheap model on their own; distinctness means

@@ -543,13 +543,134 @@ class SupportedParametersTest(unittest.TestCase):
                 {"id": "openai/gpt-6", "supported_parameters": ["tools"]},
                 {"id": "alias-model", "aliases": ["provider/model-openrouter"], "supported_parameters": ["temperature"]},
             ]}, now=100)
-            rows = [row("gpt-6-openrouter", "a", model="openai/gpt-6-openrouter")]
+            rows = [row("gpt-6-openrouter", "a", model="openrouter/openai/gpt-6-openrouter")]
             client = FakeClient()
             result = parameter_sources.enrich(client, rows, home, now=100)
             self.assertEqual(result["updated"], 1)
             self.assertEqual(result["changes"][0]["supported_parameters"], ["tools"])
             rows[0]["model_info"]["supported_parameters"] = ["provider-value"]
             self.assertEqual(parameter_sources.enrich(client, rows, home, now=100)["updated"], 0)
+
+    def test_openrouter_api_payload_and_provider_scope(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            payload = {"data": [{"id": "openai/gpt-6", "canonical_slug": "openai/gpt-6-2026",
+                                  "supported_parameters": ["tools", "temperature"]}]}
+            result = parameter_sources.refresh(
+                home, url=parameter_sources.DEFAULT_URL,
+                fetcher=lambda _: payload, now=100,
+            )
+            self.assertEqual(result["models"], 2)
+            rows = [
+                row("gpt-6", "openrouter-1", model="openrouter/openai/gpt-6"),
+                row("gpt-6", "direct-1", model="openai/gpt-6"),
+            ]
+            report = parameter_sources.enrich(
+                FakeClient(), rows, home, now=100,
+                url=parameter_sources.DEFAULT_URL,
+            )
+            self.assertEqual(report["updated"], 1)
+            self.assertEqual(report["changes"][0]["supported_parameters"],
+                             ["tools", "temperature"])
+
+    def test_models_dev_colliding_provider_claims_remain_provider_scoped(self):
+        from auto_router_pool import parameter_sources
+        payload = {
+            "openai": {"models": {"gpt-6": {"reasoning": True}}},
+            "another-provider": {"models": {"gpt-6": {"reasoning": False}}},
+        }
+        records = parameter_sources.parse_reasoning(
+            payload, source=parameter_sources.MODELS_DEV_URL, fetched_at="now"
+        )
+        self.assertTrue(records["openai::gpt-6"]["reasoning"])
+        self.assertFalse(records["another-provider::gpt-6"]["reasoning"])
+        self.assertNotIn("gpt-6", records)
+
+    def test_models_dev_provider_map_only_yields_reasoning_evidence(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            payload = {"openai": {"models": {
+                "gpt-6": {"reasoning": True,
+                          "reasoning_options": [{"type": "effort", "values": ["low", "high"]}]}
+            }}}
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL,
+                fetcher=lambda _: payload, now=100,
+                name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            models = parameter_sources.load(home, parameter_sources.REASONING_CACHE_NAME)["models"]
+            self.assertIs(models["gpt-6"]["reasoning"], True)
+            self.assertNotIn("supported_parameters", models["gpt-6"])
+
+    def test_provider_scope_prevents_a_cross_provider_reasoning_claim(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            payload = {"openai": {"models": {
+                "gpt-6": {"reasoning": True},
+            }}}
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, fetcher=lambda _: payload,
+                now=100, name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            rows = [row("gpt-6", "deployment-1", model="anthropic/gpt-6")]
+            report = parameter_sources.enrich(
+                FakeClient(), rows, home, now=100,
+                url=parameter_sources.DEFAULT_URL,
+            )
+            self.assertEqual(report["coverage"]["reasoning_matched"], 0)
+            self.assertEqual(report["reasoning_unmatched"], 1)
+            self.assertEqual(report["changes"], [])
+
+    def test_apply_accumulates_field_sets_and_verifies_readback(self):
+        from auto_router_pool import parameter_sources
+
+        class UpdatingClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.info = [{"model_info": {"id": "route-id"}}]
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                self.info[0].setdefault("model_info", {}).update(body["model_info"])
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(
+                home, url=parameter_sources.DEFAULT_URL, now=100,
+                fetcher=lambda _: {"data": [{"id": "openai/gpt-6",
+                    "supported_parameters": ["tools"]}]},
+            )
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, now=100,
+                name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+                fetcher=lambda _: {"openai": {"models": {"gpt-6": {
+                    "reasoning": True,
+                }}}},
+            )
+            client = UpdatingClient()
+            source_payloads = {
+                parameter_sources.DEFAULT_URL: {"data": [{"id": "openai/gpt-6",
+                    "supported_parameters": ["tools"]}]},
+                parameter_sources.MODELS_DEV_URL: {"openai": {"models": {"gpt-6": {
+                    "reasoning": True,
+                }}}},
+            }
+            report = parameter_sources.enrich(
+                client, [row("gpt-6", "route-id", model="openrouter/openai/gpt-6")],
+                home, apply=True, now=100,
+                fetcher=lambda source: source_payloads[source],
+            )
+            self.assertEqual(report["readback"], {"route-id": True})
+            model_info = client.info[0]["model_info"]
+            self.assertEqual(model_info["supports_reasoning"], True)
+            self.assertEqual(model_info["supported_parameters"], ["tools"])
 
     def test_malformed_source_fails_closed_and_expiry_refetches(self):
         from auto_router_pool import parameter_sources
@@ -558,7 +679,11 @@ class SupportedParametersTest(unittest.TestCase):
             bad = parameter_sources.refresh(home, fetcher=lambda _: {"bad": []}, now=100)
             self.assertIn("error", bad)
             calls = []
-            fetch = lambda _: calls.append(1) or {"models": [{"id": "x", "supported_parameters": []}]}
+
+            def fetch(_):
+                calls.append(1)
+                return {"models": [{"id": "x", "supported_parameters": []}]}
+
             parameter_sources.refresh(home, fetcher=fetch, now=100)
             parameter_sources.refresh(home, fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS + 1)
             self.assertEqual(len(calls), 2)
