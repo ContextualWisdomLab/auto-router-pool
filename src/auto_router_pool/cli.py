@@ -1197,6 +1197,7 @@ def run(args) -> int:
             lambda name: probe(litellm, name), apply=args.apply,
             health=lambda model_id: deployment_health(litellm, model_id),
             in_use=in_use,
+            recovery_path=settings.home / "auto-pool-quarantine-recovery.json",
         )
         if quarantine and args.apply:
             rows = models(litellm)
