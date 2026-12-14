@@ -750,11 +750,14 @@ class Deployment:
 class ToolFollowUpTest(unittest.TestCase):
     """A valid first call proves support; the follow-up only diagnoses (ADR 0003)."""
 
-    def measure(self, follow_up):
+    def measure_gateway(self, gateway):
         with mock.patch.object(client, "probe_with_usage", return_value=(True, "ok", None)), \
                 mock.patch.object(client, "supported_efforts", return_value=[]), \
                 mock.patch.object(client, "supported_endpoints", return_value=[]):
-            return catalog._measure_capabilities(Deployment(follow_up), "m", "dep-1")
+            return catalog._measure_capabilities(gateway, "m", "dep-1")
+
+    def measure(self, follow_up):
+        return self.measure_gateway(Deployment(follow_up))
 
     def test_a_refused_first_call_is_a_verified_negative(self):
         refused = Deployment(None, first=({"error_status": 400, "error_body": {}}, DEP1))
@@ -793,6 +796,29 @@ class ToolFollowUpTest(unittest.TestCase):
 
     def test_a_round_trip_answered_by_another_deployment_is_not_stored(self):
         self.assertNotIn("tool_calling", self.measure((ANSWERED, DEP2)))
+
+    def test_a_refused_tool_call_is_stored_as_a_verified_negative(self):
+        refused = Deployment(None, first=({"error_status": 400, "error_body": {}}, DEP1))
+        stored = self.measure_gateway(refused)["tool_calling"]
+        self.assertEqual(stored["status"], "unsupported")
+        self.assertTrue(stored["verified"])
+
+    def test_the_optional_call_can_upgrade_a_refused_strict_verdict(self):
+        # The strict probe tries four shapes; the optional probe is a fifth
+        # attempt. A deployment that refuses the four but answers the optional
+        # call and its follow-up is supported.
+        class Sequenced:
+            def __init__(self, answers):
+                self.answers = list(answers)
+
+            def post_with_headers(self, path, body, timeout=None):
+                return self.answers.pop(0)
+
+        refusals = [({"error_status": 400, "error_body": {}}, DEP1)] * 4
+        gateway = Sequenced(refusals + [(VALID_TOOL_CALL, DEP1), (ANSWERED, DEP1)])
+        stored = self.measure_gateway(gateway)["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertTrue(stored["roundtrip"])
 
     def test_a_failed_follow_up_keeps_the_first_turn_attributed(self):
         self.assertTrue(catalog._attributed(

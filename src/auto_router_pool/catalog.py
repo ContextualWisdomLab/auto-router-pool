@@ -827,9 +827,10 @@ def _attributed(record: dict, identifier: str) -> bool:
     cannot be pinned to the row is ``unknown`` and is not stored; the next tick
     asks again because ``capabilities.missing`` still reports the key.
 
+    A refused first call has no follow-up, so the first call alone names the row.
     A follow-up that failed or came back empty is not a completed round trip,
-    so the first call, which already named the row, is the evidence. A completed
-    round trip is evidence only when its answer names the row too.
+    so the first call is the evidence there too. A completed round trip is
+    evidence only when its answer names the row.
 
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.
@@ -843,7 +844,9 @@ def _attributed(record: dict, identifier: str) -> bool:
     final = record.get("final_served")
     if final is not None and str(final) != str(identifier):
         return False
-    return record.get("roundtrip") is False or bool(final)
+    if "roundtrip" not in record:
+        return True
+    return record["roundtrip"] is False or bool(final)
 
 
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
