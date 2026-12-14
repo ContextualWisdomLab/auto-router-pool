@@ -810,11 +810,14 @@ class Deployment:
 class ToolFollowUpTest(unittest.TestCase):
     """A valid first call proves support; the follow-up only diagnoses (ADR 0003)."""
 
-    def measure(self, follow_up):
+    def measure_gateway(self, gateway):
         with mock.patch.object(client, "probe_with_usage", return_value=(True, "ok", None)), \
                 mock.patch.object(client, "effort_probe", return_value={"levels": [], "complete": True}), \
                 mock.patch.object(client, "supported_endpoints", return_value=[]):
-            return catalog._measure_capabilities(Deployment(follow_up), "m", "dep-1")
+            return catalog._measure_capabilities(gateway, "m", "dep-1")
+
+    def measure(self, follow_up):
+        return self.measure_gateway(Deployment(follow_up))
 
     def test_a_failed_follow_up_is_stored_with_its_diagnosis(self):
         # The stored record carries the same diagnosis tool_verify writes.
@@ -828,6 +831,12 @@ class ToolFollowUpTest(unittest.TestCase):
 
     def test_a_round_trip_answered_by_another_deployment_is_not_stored(self):
         self.assertNotIn("tool_calling", self.measure((ANSWERED, DEP2)))
+
+    def test_a_refused_tool_call_is_stored_as_a_verified_negative(self):
+        refused = Deployment(None, first=({"error_status": 400, "error_body": {}}, DEP1))
+        stored = self.measure_gateway(refused)["tool_calling"]
+        self.assertEqual(stored["status"], "unsupported")
+        self.assertTrue(stored["verified"])
 
     def test_a_failed_follow_up_keeps_the_first_turn_attributed(self):
         self.assertTrue(catalog._attributed(
