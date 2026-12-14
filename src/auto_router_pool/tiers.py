@@ -380,6 +380,23 @@ def top_effort(variants: dict) -> str:
     return max(ranked)[1] if ranked else "xhigh"
 
 
+def task_anchor_gaps(router: str, floors: dict, merged=None) -> list[dict]:
+    """Return task-tier constructs missing from their LP role's anchor."""
+    gaps = []
+    for tier, role in (TIER_FLOORS.get(router) or {}).items():
+        if tier in MEDIA_TIERS:
+            continue
+        required = _canonical(TIER_DIMENSIONS.get(router, {}).get(tier), merged)
+        observed = (floors or {}).get(role) or {}
+        if isinstance(observed, dict):
+            missing = [dimension for dimension in required if dimension not in observed]
+        else:
+            missing = list(required) if required else []
+        if missing:
+            gaps.append({"tier": tier, "role": role, "missing": missing})
+    return gaps
+
+
 def survivor(name: str, merged=None) -> str:
     """The final construct a merge chain ends at.
 
