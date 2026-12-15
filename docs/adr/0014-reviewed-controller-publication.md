@@ -26,6 +26,7 @@ Review also found that a refused map could be used as fallback ownership, exact 
 - Store only verified, nonsecret CLIProxy transport settings in runtime configuration. Retain the saved credential as the secret authority. Preserve a restrictive-permission before-state backup when changing secret-bearing configuration files.
 - Publish only inspected source, tests and documentation. Do not commit coverage databases, nested checkouts, gateway state or credentials. Activate the reviewed controller through the existing clean-main deployment path only after validation and review.
 - A new router map remains gated on a feasible measured program. Deployment authorization does not waive evidence, capability, ownership or rollback requirements.
+- Any refused deployed router returns `routing_plan_infeasible` and EXIT 1 before verification, fallback reconciliation, router writes or ownership/fingerprint persistence. A healthy incumbent cannot certify a refused proposal; a feasible sibling cannot authorize partial application of an incomplete required program. An undeployed specialist's evidence gaps remain diagnostics, not required-router refusals. A separate retry marker prevents the next watch tick from caching the refusal as unchanged success, even if the catalogue fingerprint matches. Clear that marker only after a complete successful refresh.
 
 ## Consequences
 

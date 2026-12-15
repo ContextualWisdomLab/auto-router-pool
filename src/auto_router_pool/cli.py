@@ -1327,6 +1327,7 @@ def run(args) -> int:
     state_path = settings.home / "auto-pool-state.json"
     cache_path = settings.home / "auto-pool-aa-cache.json"
     pending_path = settings.home / "auto-pool-fallback-pending"
+    replan_path = settings.home / "auto-pool-replan-pending"
     fallback_pending = pending_path.exists()
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
@@ -1356,6 +1357,7 @@ def run(args) -> int:
         args.watch
         and frozen_quality is None
         and not fallback_pending
+        and not replan_path.exists()
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, ROUTERS)
@@ -2190,8 +2192,10 @@ def run(args) -> int:
                               "violations": quality_violations}))
             return 1
     refused_routers: dict[str, dict] = {}
+    deployed_routers = {row.get("model_name") for row in rows} & set(ROUTERS)
     for router_name, gaps in task_anchor_gaps.items():
-        if router_name in task_ladders and not task_ladders[router_name]:
+        if (router_name in deployed_routers and router_name in task_ladders
+                and not task_ladders[router_name]):
             refused_routers[router_name] = {
                 "reason": "incomplete_task_evidence",
                 "tiers": gaps,
@@ -2416,6 +2420,11 @@ def run(args) -> int:
         },
     }
 
+    if refused_routers:
+        replan_path.touch()
+        print(json.dumps({**summary, "result": "routing_plan_infeasible"}, ensure_ascii=False))
+        return 1
+
     if args.verify:
         # The preview above already computed the LP plan (roles, floors, tiers),
         # so this adds the checks a plan cannot make about the live gateway:
@@ -2463,6 +2472,7 @@ def run(args) -> int:
             save_state(
                 state_path, current_fp, hashes, pool=pool, tiers=effective_tiers
             )
+            replan_path.unlink(missing_ok=True)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
         return 0
 
@@ -2552,6 +2562,7 @@ def run(args) -> int:
     else:
         pending_path.unlink(missing_ok=True)
         save_state(state_path, current_fp, hashes, pool=pool, tiers=effective_tiers)
+        replan_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))
