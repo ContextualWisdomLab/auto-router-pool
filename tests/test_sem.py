@@ -229,6 +229,43 @@ class FIMLTest(TestCase):
                 _parameter_uncertainty({"a": 1.0, "b": None, "c": None}, point,
                                        covariance, ("quality",), ("a", "b", "c"), MODEL)
 
+    def test_failed_optimizer_and_information_cannot_produce_estimates(self):
+        """Numerical failures stop before any conditional evidence is published."""
+        from types import SimpleNamespace
+        from unittest import mock
+        import numpy as np
+        from auto_router_pool import sem
+
+        failure = SimpleNamespace(success=False, x=np.zeros(7))
+        with mock.patch.object(sem, "minimize", return_value=failure), \
+                self.assertRaisesRegex(SEMError, "fit_did_not_converge"):
+            fit_fiml(rows(), MODEL)
+        with mock.patch.object(sem, "_hessian", return_value=-np.eye(7)), \
+                self.assertRaisesRegex(SEMError, "information_not_positive_definite"):
+            fit_fiml(rows(), MODEL)
+        with mock.patch.object(sem.np.linalg, "matrix_rank", return_value=6), \
+                self.assertRaisesRegex(SEMError, "information_rank_deficient"):
+            fit_fiml(rows(), MODEL)
+
+    def test_finite_parameter_covariance_is_required(self):
+        """Nonfinite inverse information is a fit failure, not zero uncertainty."""
+        from unittest import mock
+        import numpy as np
+        from auto_router_pool import sem
+
+        with mock.patch.object(sem.np.linalg, "inv", return_value=np.full((7, 7), float("nan"))), \
+                self.assertRaisesRegex(SEMError, "parameter_covariance_nonfinite"):
+            fit_fiml(rows(), MODEL)
+
+    def test_heldout_and_mnar_omissions_stay_explicit_even_after_a_fit(self):
+        """Diagnostic gates remain separate and cannot remove certification refusal."""
+        result = fit_fiml(rows(), MODEL, heldout_fraction=0.25, seed=11,
+                          mnar_sensitivity={"quality": 1.0}, routing_gate={"floor": 1e9})
+        self.assertFalse(result.routing_admissible)
+        for reason in ("heldout_gate_missing", "mnar_eligibility_validation_missing",
+                       "factor_score_below_floor", "validation_not_certified"):
+            self.assertIn(reason, result.routing_reasons)
+
     def test_invalid_heldout_fraction_is_rejected(self):
         with self.assertRaisesRegex(SEMError, "heldout"):
             fit_fiml(rows(), MODEL, heldout_fraction=0.5)
