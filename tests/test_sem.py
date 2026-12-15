@@ -186,6 +186,49 @@ class FIMLTest(TestCase):
         with self.assertRaisesRegex(SEMError, "insufficient_indicator_overlap"):
             fit_fiml(sample, MODEL)
 
+    def test_observed_information_hessian_matches_quadratic_curvature(self):
+        """Off-diagonal likelihood curvature is retained before covariance inversion."""
+        import numpy as np
+        from auto_router_pool.sem import _hessian
+
+        information = np.array([[3.0, 0.75], [0.75, 2.0]])
+        observed = _hessian(lambda point: 0.5 * point @ information @ point,
+                            np.array([0.25, -0.5]))
+        np.testing.assert_allclose(observed, information, rtol=1e-6, atol=1e-6)
+
+    def test_independent_factors_withhold_only_the_unobserved_factor(self):
+        """Measurements of one factor cannot fabricate another independent factor."""
+        from auto_router_pool.sem import _conditional
+
+        factors = ("quality", "operations")
+        indicators = ("a", "b", "c", "d", "e", "f")
+        model = {"quality": {"a": 1.0, "b": 1.0, "c": 1.0},
+                 "operations": {"d": 1.0, "e": 1.0, "f": 1.0}}
+        score, variance, estimates = _conditional(
+            {"a": 2.0, "b": None, "c": None, "d": None, "e": None, "f": None},
+            factors, indicators, model, dict.fromkeys(indicators, 0.0),
+            dict.fromkeys(factors, 1.0), dict.fromkeys(indicators, 1.0),
+        )
+        self.assertEqual(score["quality"], 1.0)
+        self.assertEqual(variance["quality"], 0.5)
+        self.assertEqual(estimates["b"], {"value": 1.0, "variance": 1.5, "status": "estimated"})
+        self.assertIsNone(score["operations"])
+        self.assertIsNone(variance["operations"])
+        self.assertEqual(estimates["d"], {"status": "unmeasured"})
+
+    def test_delta_propagation_rejects_invalid_parameter_covariance(self):
+        """Negative or nonfinite propagated uncertainty is not reported as confidence."""
+        import numpy as np
+        from auto_router_pool.sem import _parameter_uncertainty
+
+        point = np.zeros(7)
+        for covariance in (-np.eye(7), np.full((7, 7), float("nan"))):
+            with self.subTest(covariance=covariance), self.assertRaisesRegex(
+                SEMError, "parameter_uncertainty_invalid",
+            ):
+                _parameter_uncertainty({"a": 1.0, "b": None, "c": None}, point,
+                                       covariance, ("quality",), ("a", "b", "c"), MODEL)
+
     def test_invalid_heldout_fraction_is_rejected(self):
         with self.assertRaisesRegex(SEMError, "heldout"):
             fit_fiml(rows(), MODEL, heldout_fraction=0.5)
