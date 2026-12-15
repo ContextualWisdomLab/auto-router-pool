@@ -1756,7 +1756,9 @@ def run(args) -> int:
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
         # previous assignment stays live and the constraint is reported.
+        replan_path.touch()
         print(json.dumps({
+            "result": "routing_plan_infeasible",
             "error": str(error), "status": status, "role_gaps": role_gaps,
         }, ensure_ascii=False))
         return 1
