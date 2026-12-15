@@ -33,6 +33,66 @@ class DeploymentBindingTest(unittest.TestCase):
         self.assertEqual(result["reason"], "deployment_id_missing")
         self.assertFalse(result["verified"])
 
+
+    def test_malformed_first_body_preserves_matching_identity(self):
+        result = probe_tool_roundtrip(
+            Replies(([], {"x-litellm-model-id": "dep-a"})),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["reason"], "malformed_response")
+        self.assertFalse(result["verified"])
+
+    def test_malformed_first_body_without_identity_fails_closed(self):
+        result = probe_tool_roundtrip(
+            Replies(([], {})),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["reason"], "deployment_id_missing")
+        self.assertFalse(result["verified"])
+
+    def test_malformed_first_body_rejects_mismatching_identity(self):
+        result = probe_tool_roundtrip(
+            Replies(([], {"x-litellm-model-id": "dep-b"})),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["reason"], "deployment_mismatch")
+        self.assertFalse(result["verified"])
+
+    def test_malformed_followup_body_rejects_mismatching_identity(self):
+        result = probe_tool_roundtrip(
+            Replies(
+                reply("dep-a", first=True),
+                ([], {"x-litellm-model-id": "dep-b"}),
+            ),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["reason"], "deployment_mismatch")
+        self.assertFalse(result["verified"])
+
+    def test_malformed_followup_body_without_identity_marks_missing_id(self):
+        result = probe_tool_roundtrip(
+            Replies(
+                reply("dep-a", first=True),
+                ([], {}),
+            ),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["followup"], "malformed_final")
+        self.assertTrue(result["serving_id_missing"])
+        self.assertFalse(result["roundtrip"])
+
+    def test_malformed_followup_body_keeps_matching_identity_diagnostic(self):
+        result = probe_tool_roundtrip(
+            Replies(
+                reply("dep-a", first=True),
+                ([], {"x-litellm-model-id": "dep-a"}),
+            ),
+            "dep-a", methods=("forced",), expected_deployment="dep-a",
+        )
+        self.assertEqual(result["followup"], "malformed_final")
+        self.assertFalse(result["roundtrip"])
+        self.assertNotIn("serving_id_missing", result)
+
     def test_first_response_400_without_identity_fails_closed(self):
         result = probe_tool_roundtrip(
             Replies(({"error_status": 400}, {})),

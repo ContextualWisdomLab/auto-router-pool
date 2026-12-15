@@ -52,8 +52,15 @@ class Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as response:
-                payload = json.loads(response.read())
                 seen = {name.lower(): value for name, value in response.headers.items()}
+                try:
+                    payload = json.loads(response.read())
+                except (TypeError, ValueError):
+                    # Keep serving identity even when a successful response is
+                    # not JSON; pinned probes must fail closed on attribution,
+                    # not lose the evidence that was independently observed.
+                    return {"error_status": "malformed_response",
+                            "error_body": "invalid_json"}, seen
                 return payload, seen
         except urllib.error.HTTPError as error:
             try:
@@ -729,7 +736,10 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
             client, "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
         )
         if not isinstance(first, dict):
-            first, first_headers = {}, {}
+            # Body shape is untrusted, but headers independently identify the
+            # deployment and must survive malformed payloads.
+            first = {}
+            first_headers = first_headers if isinstance(first_headers, dict) else {}
         served = {"served": first_headers.get("x-litellm-model-id"),
                   "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
                   "retries": first_headers.get("x-litellm-attempted-retries")}
@@ -857,7 +867,10 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
             timeout=PROBE_TIMEOUT,
         )
         if not isinstance(second, dict):
-            second, second_headers = {}, {}
+            # Preserve serving identity so a pinned follow-up mismatch still
+            # fails closed even when its body is not an object.
+            second = {}
+            second_headers = second_headers if isinstance(second_headers, dict) else {}
         result.setdefault("final_served",
                           second_headers.get("x-litellm-model-id"))
         sstatus = second.get("error_status")
