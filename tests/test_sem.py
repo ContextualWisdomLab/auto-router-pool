@@ -266,6 +266,58 @@ class FIMLTest(TestCase):
                        "factor_score_below_floor", "validation_not_certified"):
             self.assertIn(reason, result.routing_reasons)
 
+    def test_numeric_helpers_refuse_missing_or_nonfinite_required_values(self):
+        """Internal conditional calculations cannot reinterpret missing cells as zero."""
+        from auto_router_pool.sem import _number, _observed
+
+        for value in (None, True, float("inf"), "1"):
+            with self.subTest(value=value), self.assertRaisesRegex(SEMError, "nonfinite"):
+                _number(value, "required")
+        with self.assertRaisesRegex(SEMError, "missing_observation"):
+            _observed(None, "required")
+
+    def test_holdout_cannot_leave_an_unidentified_training_sample(self):
+        """A sufficient full sample does not authorize an undersized training split."""
+        sample = [{"a": float(i), "b": float(i), "c": float(i)} for i in range(4)]
+        with self.assertRaisesRegex(SEMError, "heldout_leaves_insufficient_training_rows"):
+            fit_fiml(sample, MODEL, heldout_fraction=0.25)
+
+    def test_invalid_likelihood_covariance_receives_a_finite_penalty(self):
+        """Optimizer exploration of singular or indefinite matrices cannot create evidence."""
+        from unittest import mock
+        import numpy as np
+        from auto_router_pool import sem
+
+        for matrix in (np.diag([-1.0, 1.0, 1.0]), np.zeros((3, 3))):
+            with self.subTest(matrix=matrix), mock.patch.object(sem, "_covariance", return_value=matrix):
+                value = sem._nll(np.zeros(7), [{"a": 1.0, "b": 1.0, "c": 1.0}],
+                                 ("quality",), ("a", "b", "c"), MODEL)
+            self.assertEqual(value, 1e100)
+        with mock.patch.object(sem.np.linalg, "solve", side_effect=np.linalg.LinAlgError):
+            self.assertEqual(sem._nll(np.zeros(7), [{"a": 1.0, "b": 1.0, "c": 1.0}],
+                                      ("quality",), ("a", "b", "c"), MODEL), 1e100)
+
+    def test_empty_heldout_rows_remain_missing_and_permissive_floor_does_not_certify(self):
+        """No residual is invented for an all-missing holdout; a low floor is insufficient."""
+        import numpy as np
+
+        rng = np.random.default_rng(103)
+        latent = rng.normal(size=40)
+        sample: list[dict[str, float | None]] = [{name: float(loading * value + rng.normal(scale=0.6))
+                   for name, loading in MODEL["quality"].items()} for value in latent]
+        sample.append({"a": None, "b": None, "c": None})
+        seed = next(seed for seed in range(1000) if np.random.default_rng(seed).permutation(41)[0] == 40)
+        heldout = fit_fiml(sample, MODEL, seed=seed, heldout_fraction=1 / 41)
+        self.assertIsNone(heldout.heldout_rmse)
+        self.assertIn("heldout_validation_missing", heldout.routing_reasons)
+        sample[-1] = {"a": 1.0, "b": None, "c": None}
+        singleton = fit_fiml(sample, MODEL, seed=seed, heldout_fraction=1 / 41)
+        self.assertIsNotNone(singleton.heldout_rmse)
+        self.assertFalse(singleton.routing_admissible)
+        permissive = fit_fiml(rows(), MODEL, routing_gate={"floor": -1e9})
+        self.assertNotIn("factor_score_below_floor", permissive.routing_reasons)
+        self.assertFalse(permissive.routing_admissible)
+
     def test_invalid_heldout_fraction_is_rejected(self):
         with self.assertRaisesRegex(SEMError, "heldout"):
             fit_fiml(rows(), MODEL, heldout_fraction=0.5)
