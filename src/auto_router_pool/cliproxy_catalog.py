@@ -243,7 +243,15 @@ def plan(
     if registry_count > config.max_registry:
         raise CatalogSyncError("registry ceiling exceeded")
 
-    ids = model_ids(discovered)
+    cards = list(discovered)
+    ids = model_ids(cards)
+    modes = {}
+    for card in cards:
+        if isinstance(card, Mapping) and isinstance(card.get("id"), str):
+            mode = card.get("mode")
+            if isinstance(mode, str) and mode in {"chat", "embedding", "image_generation", "video_generation",
+                        "audio_transcription", "audio_speech", "rerank"}:
+                modes[card["id"].strip()] = mode
     if not ids:
         raise CatalogSyncError("model_list_empty")
     occupied = {str(row.get("model_name")) for row in existing if row.get("model_name")}
@@ -259,6 +267,8 @@ def plan(
             and isinstance(info, Mapping)
             and isinstance(params, Mapping)
             and info.get("model_group_alias") is not True
+            and (info.get("mode") == modes[upstream] if upstream in modes
+                 else info.get("mode") in (None, "chat"))
             and name == str(info.get("base_model") or name)
             and name not in canonical_by_upstream
         ):
@@ -312,7 +322,7 @@ def plan(
                 "order": 1,
             }),
             "model_info": {
-                "mode": "chat",
+                **({"mode": modes[upstream]} if upstream in modes else {}),
                 "base_model": public,
                 "litellm_provider": provider,
                 OWNER_MARKER: OWNER_VALUE,
