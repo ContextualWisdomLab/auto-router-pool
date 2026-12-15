@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, urlparse
 from auto_router_pool import ledger
 
 
-def row(request="req-1", task="task-1", *, status="success", value=0.10,
+def row(request="req-1", task="task-1", *, status="success", value: float | None = 0.10,
         stage="draft", started="2026-12-06T10:00:00Z", duration=1000,
         parent=None, model_id="dep-1", prompt=1000, completion=50,
         usage=None, cost_source=None, reason=None, ordinal=None):

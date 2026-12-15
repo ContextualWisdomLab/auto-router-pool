@@ -314,6 +314,30 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(self.routers["auto-advisor"]["SIMPLE"][0], ("budget", "medium"))
         self.assertEqual(self.routers["auto-advisor"]["COMPLEX"][0], ("primary", "medium"))
 
+    def test_unavailable_groups_do_not_enter_compiled_tiers(self):
+        ladders = {
+            "p": ladder(max=60.0), "m": ladder(max=65.0),
+            "b": ladder(max=30.0), "r": ladder(max=55.0),
+            "cooling": ladder(max=64.0),
+        }
+        planned = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders, band=3.0,
+            floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
+            unavailable={"cooling"},
+        )
+        self.assertNotIn(
+            "cooling",
+            [model for model, _ in tiers.members(
+                ladders, 30.0, unavailable={"cooling"},
+            )],
+        )
+        self.assertFalse(any(
+            model == "cooling"
+            for tier_map in planned.values()
+            for entries in tier_map.values()
+            for model, _ in entries
+        ))
+
     def test_tier_membership_comes_from_the_roster_not_a_template(self):
         ladders = {
             "p": ladder(max=55.0),
@@ -513,14 +537,14 @@ class BuildTest(unittest.TestCase):
             configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
         )
 
-    def test_effort_is_clamped_to_a_model_declared_ladder(self):
+    def test_an_undeclared_solved_effort_is_not_published(self):
         tier_map = {"SIMPLE": [("k-exaone", "medium"), ("other", "medium")]}
-        _, configs = tiers.build(tier_map, {"k-exaone": {"low", "high", "max"}})
+        # Empty allowed set = explicit negative provider evidence: every solved
+        # rung is unsafe for k-exaone, so it is not published at all.
+        _, configs = tiers.build(tier_map, {"k-exaone": set(), "other": {"medium"}})
+        self.assertNotIn("k-exaone", configs["SIMPLE"])
         self.assertEqual(
-            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
-        )
-        self.assertEqual(
-            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "medium"}
+            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "medium"}
         )
 
     def test_unsupported_xhigh_moves_to_max(self):
@@ -540,10 +564,10 @@ class ClampEffortPropertyTest(unittest.TestCase):
         for eff in ("low", "medium", "high", "max"):
             self.assertEqual(clamp_effort(eff, {eff}), eff)
 
-    def test_empty_allowed_returns_input(self):
+    def test_empty_allowed_rejects_effort(self):
         from auto_router_pool.tiers import clamp_effort
         self.assertEqual(clamp_effort("high", None), "high")
-        self.assertEqual(clamp_effort("high", set()), "high")
+        self.assertIsNone(clamp_effort("high", set()))
 
     def test_result_in_allowed(self):
         from auto_router_pool.tiers import clamp_effort

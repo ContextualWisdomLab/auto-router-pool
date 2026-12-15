@@ -53,6 +53,7 @@ average.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 # Role names by priority, used only to name a relaxed separation in the report.
 ROLES = {0: "premium", 1: "primary", 2: "runner_up", 3: "budget"}
@@ -144,7 +145,7 @@ class Goal:
                 ]
 
     def _column(self, values):
-        """Auto-generated docstring."""
+        """Align numeric coefficients with candidate names and mark padded cells as missing."""
         size = len(self.names)
         column = [float(value) for value in values]
         missing = [False] * min(len(column), size)
@@ -172,7 +173,7 @@ class Goal:
         return column, missing
 
     def column(self, name: str) -> list[float]:
-        """Auto-generated docstring."""
+        """Return a copy of a named objective or constraint coefficient column."""
         return list(getattr(self, name))
 
     def run_usd(self) -> list[float]:
@@ -190,7 +191,7 @@ class Goal:
         ]
 
     def __len__(self) -> int:
-        """Auto-generated docstring."""
+        """Return the number of candidate decision variables."""
         return len(self.names)
 
 
@@ -223,7 +224,7 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """Auto-generated docstring."""
+        """Append one coefficient row and its inclusive lower and upper bounds."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -253,7 +254,12 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     return rows, lows, highs, upper
 
 
-def choose(goal: Goal, floors=None) -> int | None:
+def choose(
+    goal: Goal,
+    floors=None,
+    *,
+    objectives: list[list[float]] | None = None,
+) -> int | None:
     """Index of the cheapest admissible candidate, or ``None`` if infeasible.
 
     One program, one objective (expected USD), all floors as constraints. No
@@ -270,13 +276,47 @@ def choose(goal: Goal, floors=None) -> int | None:
     rows, lows, highs, upper = _constraints(goal, floors)
     if not any(upper):
         return None
+    primary = np.asarray(goal.expected(), dtype=float)
+    requested = [np.asarray(vector, dtype=float) for vector in (objectives or [])]
+    if any(vector.shape != primary.shape or not np.isfinite(vector).all() for vector in requested):
+        raise ValueError("objectives must be finite vectors matching the candidates")
+    base_rows = [np.asarray(row, dtype=float) for row in rows]
+    base_lows = list(lows)
+    base_highs = list(highs)
+    objective = primary
+    for tie_break in [primary, *requested]:
+        result = milp(
+            c=tie_break,
+            constraints=LinearConstraint(
+                np.array(base_rows),
+                cast(Any, np.asarray(base_lows, dtype=float)),
+                cast(Any, np.asarray(base_highs, dtype=float)),
+            ),
+            integrality=np.ones(len(goal), dtype=int),
+            bounds=Bounds(
+                cast(Any, np.zeros(len(goal), dtype=float)),
+                cast(Any, np.asarray(upper, dtype=float)),
+            ),
+        )
+        if not result.success or result.x is None:
+            return None
+        optimum = float(np.dot(tie_break, result.x))
+        base_rows.append(tie_break)
+        base_lows.append(optimum)
+        base_highs.append(optimum)
+        objective = tie_break
     result = milp(
-        c=np.asarray(goal.expected(), dtype=float),
-        constraints=LinearConstraint(np.array(rows), lows, highs),
+        c=objective,
+        constraints=LinearConstraint(
+            np.array(base_rows),
+            cast(Any, np.asarray(base_lows, dtype=float)),
+            cast(Any, np.asarray(base_highs, dtype=float)),
+        ),
         integrality=np.ones(len(goal), dtype=int),
-        bounds=Bounds(np.zeros(len(goal)), np.asarray(upper, dtype=float)),
+        bounds=Bounds(cast(Any, np.zeros(len(goal), dtype=float)),
+                      cast(Any, np.asarray(upper, dtype=float))),
     )
-    if not result.success:
+    if not result.success or result.x is None:
         return None
     return int(np.argmax(result.x))
 
@@ -294,7 +334,7 @@ def _pool_rows(goals: dict, pairs: list):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """Auto-generated docstring."""
+        """Append one coefficient row and its inclusive lower and upper bounds."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -452,19 +492,24 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             constrain(row, 1.0, 1.0)
 
     def solve(active_rows, active_lows, active_highs):
-        """Auto-generated docstring."""
+        """Solve the active MILP constraints with the unchanged cost objective."""
         result = milp(
             c=cost,
             constraints=LinearConstraint(
-                np.array(active_rows), active_lows, active_highs
+                np.array(active_rows),
+                cast(Any, np.asarray(active_lows, dtype=float)),
+                cast(Any, np.asarray(active_highs, dtype=float)),
             ),
             integrality=integrality,
-            bounds=Bounds(np.zeros(len(pairs)), np.asarray(upper, dtype=float)),
+            bounds=Bounds(
+                cast(Any, np.zeros(len(pairs), dtype=float).tolist()),
+                cast(Any, np.asarray(upper, dtype=float).tolist()),
+            ),
         )
         return result if result.success else None
 
     def without(drop):
-        """Auto-generated docstring."""
+        """Copy the constraint matrix and bounds while omitting the requested row indices."""
         keep = [index for index in range(len(rows)) if index not in drop]
         return (
             [rows[index] for index in keep],

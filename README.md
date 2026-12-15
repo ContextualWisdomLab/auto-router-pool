@@ -151,6 +151,18 @@ the same model at `max`.
 
 An unchanged pool writes nothing.
 
+### Frozen independent quality evidence
+
+`AUTO_POOL_QUALITY_CONFIG` names a local JSON configuration for an offline Lens-compatible export. Configure `export`, an independently pinned `file_hash`, dataset and rubric `name`/`revision`, and separate task IDs under `metrics.suitability`, `metrics.task_completion`, and `metrics.instruction_adherence`. Concision is not a routing metric. Relative export paths resolve beside the configuration file.
+
+The importer checks the exact model, deployment and serving effort, positive sample counts and finite confidence bounds. Every live sibling must be measured; a measured sibling cannot supply an unknown sibling's score. Each construct remains a separate constraint and uses its reported lower confidence bound. Task anchors include tied highest measurements, while the assignment objective remains minimum run cost. A bad pin or infeasible required evaluation refuses the new plan. Without this configuration, the report explicitly states that these independent evaluations are not configured; aggregate benchmark evidence is not described as their substitute.
+
+These adapters do not generate an evaluation dataset or certify a statistical model. Full-population linking and SEM validation are separate requirements; importing a subset does not establish a complete census or validated imputation.
+
+The offline all-rung census requires an independently supplied expected-sample manifest. Missing or unexpected samples prevent capture; a saved census has an integrity digest and is never silently replaced. Current-form linking also requires its own manifest, units and score orientation rather than borrowing those claims from the base. Finite fields outside the task shortlist, including nested numerical fields, can be retained. A published comparison-page snapshot is explicitly not described as the publisher's complete catalogue. This census API is not yet the refresh's production equating path.
+
+The experimental fixed-loading SEM fits observed-data likelihood and conditional estimates offline. It always reports `validation_not_certified` and cannot supply routing coefficients. Empirical invariance, MNAR sensitivity and fitted-parameter uncertainty remain required. The task coverage report also records overlaps and unmapped benchmarks; it does not certify the current taxonomy as MECE.
+
 ## Other catalogues and upkeep
 
 The provider catalogues and the upkeep jobs are built into the same program, so
@@ -160,7 +172,8 @@ a host schedules one entry point instead of a directory of scripts:
 |---|---|
 | `--sync-catalog` | register missing Experiential models (inside the pool run) |
 | `--sync-batch` | register public batch models as `mode: batch` |
-| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, CLIProxyAPI `gemini-4-argon`, OpenRouter stealth lifecycle, and blank tool-calling flags |
+| `--sync-catalogs` | Cursor Cloud snapshot, Cursor chat bases, Anthropic official models, bounded CLIProxyAPI catalogue reconciliation, OpenRouter stealth lifecycle, and blank tool-calling flags |
+| `--sync-cliproxy` | reconcile only the saved CLIProxyAPI credential; repeat `--cliproxy-model <upstream-id>` to narrow the catalogue |
 | `--supported-parameters` | fill OpenRouter route `supported_parameters`, provider-matched LiteLLM `supported_openai_params`, and models.dev reasoning metadata, then exit |
 | `--tool-calling` | fill blank tool-calling flags from models.dev, OpenRouter and provider catalogues, then exit |
 | `--verify-tool-calling` | probe every chat deployment that has no tool information at all and exit (`--tool-probe-limit`, `--tool-probe-workers`) |
@@ -1060,7 +1073,8 @@ dependency.
 | `LITELLM_MASTER_KEY` | — | LiteLLM admin key (required) |
 | `CPAPI_API_KEY` | — | optional catalogue proxy key, used only with `--catalogue-proxy` |
 | `LITELLM_BASE` | `http://127.0.0.1:4000` | LiteLLM base URL |
-| `CLIPROXY_BASE` | `http://127.0.0.1:8317` | catalogue proxy base URL, used only with `CPAPI_API_KEY` |
+| `CLIPROXY_BASE` | unset | trusted CLIProxyAPI endpoint reachable from the LiteLLM container, used for configured route discovery and registration |
+| `CLIPROXY_PROVIDER` | unset | explicit protocol for the configured route (`openai`, `gemini`, `anthropic`, or `xai`) |
 | `AA_BASE` | `https://artificialanalysis.ai/models/` | score source, override for tests |
 | `AA_TTL` | `604800` | score cache lifetime, seconds |
 | `AUTO_POOL_HOME` | `~/.local/state/auto-router-pool` | state, cache, backups, lock |

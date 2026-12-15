@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
-from .assign import cost
+from . import optimize
+from .assign import cost, split_cost
 
 ROUTING_POLICY_VERSION = 2
 
@@ -31,7 +33,7 @@ def score_hashes(cache: dict) -> dict[str, str]:
 
 
 def changed_scores(hashes: dict[str, str], previous: dict[str, str]) -> list[str]:
-    """Auto-generated docstring."""
+    """List benchmark slugs whose current digest differs from the previously saved digest."""
     return sorted(
         slug for slug, digest in hashes.items() if previous.get(slug) != digest
     )
@@ -262,7 +264,7 @@ def is_decision(row: dict) -> bool:
 
 
 def _input_price(source: dict) -> float | None:
-    """Auto-generated docstring."""
+    """Read a numeric input token price without treating missing data as free."""
     value = source.get("input_cost_per_token")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -270,7 +272,7 @@ def _input_price(source: dict) -> float | None:
 
 
 def _total_price(source: dict) -> float | None:
-    """Auto-generated docstring."""
+    """Sum available numeric input and output token prices, or None when neither exists."""
     values = [
         source.get("input_cost_per_token"),
         source.get("output_cost_per_token"),
@@ -531,7 +533,7 @@ def media_plan(rows: list[dict], catalog: dict | None = None,
         # members, which is what ``price_only`` reports.
         admissible = [
             name for name in names
-            if not measured or measured.get(name, float("-inf")) >= floor
+            if floor is None or measured.get(name, float("-inf")) >= floor
         ]
         native = {name: media_cost(families[name], kind) for name in admissible}
         # The comparison happens in one unit: the one most of the family's
@@ -868,7 +870,7 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
     ]
 
     def rank(name: str):
-        """Auto-generated docstring."""
+        """Order decision candidates by exclusivity, measured value, price evidence and stable name."""
         group = groups[name]
         exclusive = name not in only
         measured = decision_index(name, scores)
@@ -1025,8 +1027,73 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
     return units
 
 
+def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
+                           floor=None, preferred=(), vision=()):
+    """Solve serving selection with cost-first, explicit MILP tie objectives.
+
+    The programme minimises measured run cost, then applies ordered secondary
+    objectives supplied by the caller. The solver pins each optimum exactly;
+    no price epsilon or score-as-price substitution is used.
+    """
+    records = []
+    unavailable_names = set(unavailable or ())
+    requested = dict(quality_floors or {})
+    if floor is not None:
+        current = requested.get("index")
+        requested["index"] = max(float(floor), float(current)) if current is not None else float(floor)
+    for name, variants in (candidates or {}).items():
+        rung, effort, basis = serving_rung(rows, name, variants)
+        if rung is None:
+            continue
+        values = {}
+        missing = False
+        rung_dims = rung.get("dims") or {}
+        for dimension in requested:
+            value = rung.get("index") if dimension == "index" else rung_dims.get(dimension)
+            if not isinstance(value, (int, float)) or isinstance(value, bool) \
+                    or not math.isfinite(float(value)):
+                missing = True
+            else:
+                values[dimension] = float(value)
+        records.append((name, rung, effort, basis, values, missing))
+    if not records:
+        return None
+    names = [item[0] for item in records]
+    rungs = [(item[1], item[2], item[3]) for item in records]
+    costs = [split_cost(item[1]) for item in records]
+    banned = [item[5] or item[0] in unavailable_names for item in records]
+    dims = {
+        dimension: [item[4].get(dimension, 0.0) for item in records]
+        for dimension in requested
+    }
+    floors = dict(requested)
+    primary = optimize.Goal(
+        names=names,
+        in_usd=[value[0] for value in costs],
+        out_usd=[value[1] for value in costs],
+        reason_usd=[value[2] for value in costs],
+        dims=dims, floors=floors, banned=banned,
+    )
+    chosen = optimize.choose(primary)
+    if chosen is None:
+        return None
+    objectives = []
+    index_values = [item[1].get("index") or 0.0 for item in records]
+    objectives.append([-value for value in index_values])
+    if vision:
+        vision_values = [1.0 if name in set(vision) else 0.0 for name in names]
+        objectives.append([-value for value in vision_values])
+    if preferred:
+        order = {name: position for position, name in enumerate(preferred)}
+        objectives.append([float(order.get(name, len(order))) for name in names])
+    chosen = optimize.choose(primary, objectives=objectives)
+    if chosen is None:
+        return None
+    return names[chosen], rungs[chosen]
+
+
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
-                 floor: float | None = None, unavailable=()) -> tuple:
+                 floor: float | None = None, unavailable=(), quality_floors=None) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
@@ -1041,66 +1108,40 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     classifier cannot place into the most expensive call in the pool; the
     default must be good enough, not the frontier. Ties break towards the higher
     index, then towards the caller's preference order. When nothing reaches the
-    floor, the floor is relaxed rather than failing the router. A model in
+    floor, the programme is infeasible rather than silently relaxing it. A model in
     cooldown or with no live deployment is fixed at x = 0 and is never chosen;
     if no candidate remains, the slot is infeasible.
     """
-    skip = set(unavailable or ())
-    order = {name: position for position, name in enumerate(preferred)}
-    ranked = []
-    for name, variants in (candidates or {}).items():
-        if not name or name in skip:
-            continue
-        rung, effort, basis = serving_rung(rows, name, variants)
-        if rung is None:
-            continue
-        index = rung.get("index") or 0
-        if floor is not None and index < floor:
-            continue
-        ranked.append((
-            cost(rung), -index, order.get(name, len(order)),
-            name, basis, effort, index,
-        ))
-    if not ranked and floor is not None:
-        return pick_default(rows, candidates, preferred, None, unavailable=skip)
-    if not ranked:
-        return "", {"basis": "unavailable", "effort": None, "index": None}
-    best = min(ranked)
-    return best[3], {
-        "basis": best[4],
-        "effort": best[5],
-        "index": round(best[6], 1),
-    }
+    solved = _solve_serving_quality(
+        rows, candidates, unavailable, quality_floors, floor=floor,
+        preferred=preferred,
+    )
+    if solved is None:
+        return "", {"basis": "infeasible", "effort": None, "index": None}
+    name, (rung, effort, basis) = solved
+    return name, {"basis": basis, "effort": effort,
+                  "index": round(rung.get("index"), 1)}
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],
-                    floor: float | None = None) -> str | None:
+                    floor: float | None = None, unavailable=(), quality_floors=None) -> str | None:
     """Cheapest model that can still read the classifier rubric.
 
     Classification runs on every request, so the same programme as the default
-    applies with one extra constraint: the model must reach ``floor``. Vision is
-    a tie-break, not a requirement -- an image request the cheap model cannot
-    read still routes through the tier fallback. Returns ``None`` when nothing
-    reaches the floor, so the caller can fall back to its strongest candidate.
+    applies with one extra constraint: the model must reach ``floor`` and have
+    a live deployment. Vision is a tie-break, not a requirement -- an image
+    request the cheap model cannot read still routes through the tier fallback.
+    Returns ``None`` when the measured floor is infeasible; callers must report
+    that finding rather than hand-picking a strongest candidate.
     """
     vision = {
         row["model_name"] for row in rows or []
         if (row.get("model_info") or {}).get("supports_vision")
     }
-    options = []
-    for name, variants in (candidates or {}).items():
-        rung, _, _ = serving_rung(rows, name, variants)
-        if rung is None:
-            continue
-        index = rung.get("index") or 0
-        if floor is not None and index < floor:
-            continue
-        options.append((
-            cost(rung), 0 if name in vision else 1, -index, name
-        ))
-    if not options:
-        return None
-    return min(options)[3]
+    solved = _solve_serving_quality(
+        rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+    )
+    return None if solved is None else solved[0]
 
 
 def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: str = "low"):
