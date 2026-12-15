@@ -575,8 +575,8 @@ def load_base_form(path, population, dimensions: dict,
         if additions:
             updated = dict(stored)
             updated["observed"] = {**observed, **additions}
-            if target is not None:
-                jsonstore.write_atomic(target, updated)
+            if target is not None and not jsonstore.write_atomic(target, updated):
+                return stored, "unavailable: could not persist new observations"
             return updated, "updated: captured previously unobserved dimensions"
         return stored, "reused" if not missing else (
             "deferred: requested dimensions remain unobserved"
@@ -605,8 +605,8 @@ def load_base_form(path, population, dimensions: dict,
             migrated["version"] = BASE_FORM_VERSION
             migrated["fields"] = requested_fields
             migrated["observed"] = {**observed, **additions}
-            if target is not None:
-                jsonstore.write_atomic(target, migrated)
+            if target is not None and not jsonstore.write_atomic(target, migrated):
+                return stored, "unavailable: could not persist migrated base form"
             return migrated, "migrated: appended new dimensions to the fixed base form"
     return {}, "fields_mismatch: base form measures different constructs"
 
