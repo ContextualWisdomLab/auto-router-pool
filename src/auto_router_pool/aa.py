@@ -290,6 +290,9 @@ def get_variants(
         and entry.get("schema", 1) >= CACHE_SCHEMA
         and time.time() - entry["fetched"] < ttl
     ):
+        canonical = entry.get("resolved_slug")
+        if canonical and canonical != slug:
+            _resolved[slug] = str(canonical)
         return entry["variants"], None
 
     try:
@@ -309,9 +312,14 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                return get_variants(
+                variants, retry_error = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
+                if retry_error is None and slug in cache:
+                    cache[slug] = {
+                        **cache[published], "resolved_slug": published,
+                    }
+                return variants, retry_error
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
