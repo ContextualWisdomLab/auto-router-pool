@@ -33,6 +33,7 @@ import os
 import re
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -175,20 +176,43 @@ def notice_from_item(item: dict) -> dict:
     return notice
 
 
+def _catalogue_source(record: dict) -> str | None:
+    """Trust lifecycle evidence only from canonical catalogue origins."""
+    provider = record.get("provider")
+    if not isinstance(provider, str):
+        return None
+    provider = provider.strip().lower()
+    base = record.get("api_base")
+    if provider == "litellm":
+        return provider
+    if not isinstance(base, str):
+        return provider if provider.replace("-", "_") in {"openai", "anthropic", "gemini", "azure", "azure_openai"} else None
+    host = (urllib.parse.urlparse(base).hostname or "").lower().rstrip(".")
+    canonical = {"openai": {"api.openai.com"}, "anthropic": {"api.anthropic.com"},
+                 "gemini": {"generativelanguage.googleapis.com"},
+                 "azure": {"openai.azure.com", "services.ai.azure.com"},
+                 "azure_openai": {"openai.azure.com", "services.ai.azure.com"}}
+    return provider if host in canonical.get(provider.replace("-", "_"), set()) else None
+
+
 def collect(discovered) -> list[dict]:
     """Notices from credential catalogue discovery records."""
     notices: list[dict] = []
     for record in discovered or []:
         if not isinstance(record, dict) or record.get("error"):
             continue
-        provider = str(record.get("provider") or "").strip().lower()
+        provider = _catalogue_source(record)
+        if record.get("provider") and provider is None:
+            continue
         for item in record.get("notices") or []:
             if not isinstance(item, dict):
                 continue
             model = str(item.get("model") or "").strip()
             if not model or len(model) > 256:
                 continue
-            notice = {"model": model, "source": provider or "credential"}
+            notice = {"model": model}
+            if provider:
+                notice["source"] = provider
             for key in ("retires_at", "deprecated_at", "stage", "replacement", "source_url"):
                 value = item.get(key)
                 if isinstance(value, str) and value.strip():
