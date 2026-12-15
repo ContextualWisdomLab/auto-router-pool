@@ -222,6 +222,18 @@ class FailureClassTest(unittest.TestCase):
         self.assertEqual(summary["retryable_failures"], 40)
         self.assertGreaterEqual(tuning.propose(summary, {})["settings"]["num_retries"], 1)
 
+    def test_auth_unavailable_wrapped_in_5xx_does_not_buy_retries(self):
+        row = failed(503, "HTTP 503: auth_unavailable (no auth available)")
+        self.assertFalse(tuning.retryable(row))
+        self.assertEqual(row["metadata"]["error_information"]["error_code"], 503)
+        self.assertEqual(
+            row["metadata"]["error_information"]["error_message"],
+            "HTTP 503: auth_unavailable (no auth available)",
+        )
+
+    def test_ordinary_transient_5xx_still_buys_retries(self):
+        self.assertTrue(tuning.retryable(failed(503, "upstream temporarily unavailable")))
+
 
 class LatencyEvidenceTest(unittest.TestCase):
     def test_a_missing_duration_is_not_a_zero_millisecond_call(self):
