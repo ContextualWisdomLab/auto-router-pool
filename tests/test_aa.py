@@ -1,6 +1,7 @@
 import io
 import json
 from email.message import Message
+import time
 import unittest
 import urllib.error
 
@@ -824,8 +825,34 @@ class SlugResolutionTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(cache[alias]["variants"], variants)
         self.assertEqual(cache[alias]["schema"], aa.CACHE_SCHEMA)
-        self.assertEqual(cache[canonical], cache[alias])
+        self.assertEqual(cache[canonical]["variants"], cache[alias]["variants"])
+        self.assertEqual(cache[alias]["resolved_slug"], canonical)
         self.assertEqual(seen[-1].split("/")[-1], canonical)
+
+    def test_restart_restores_alias_resolution_for_population(self):
+        resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        alias = "nemotron-3-5-super-vl-120b-a12b"
+        canonical = "nemotron-3-5-super-vl"
+        cache = {alias: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
+                         "variants": {"max": {"index": 50, "tasks": {"index": 50}}},
+                         "resolved_slug": canonical},
+                 canonical: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
+                            "variants": {"max": {"index": 50, "tasks": {"index": 50}}}},
+                }
+        serialized = json.loads(json.dumps(cache))
+        aa._resolved.clear()
+        variants, error = aa.get_variants(alias, serialized, ttl=3600,
+                                          fetch=lambda url: resolved)
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["index"], 50)
+        self.assertEqual(aa.resolved_slug(alias), canonical)
+        from auto_router_pool import cli, psychometrics
+        population = cli.reference_population(serialized, {
+            alias: variants, canonical: variants,
+        })
+        observed = psychometrics.capture(population, {"code": "index"})["observed"]["code"]
+        self.assertEqual(len(observed), 1)
 
     def test_a_404_retries_the_resolved_slug(self):
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,

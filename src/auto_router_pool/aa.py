@@ -650,6 +650,9 @@ def get_variants(
         and entry.get("schema", 1) >= CACHE_SCHEMA
         and time.time() - entry["fetched"] < ttl
     ):
+        canonical = entry.get("resolved_slug")
+        if canonical and canonical != slug:
+            _resolved[slug] = str(canonical)
         return entry["variants"], None
 
     try:
@@ -676,16 +679,18 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                result = get_variants(
+                variants, retry_error = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
-                # The page answered under its published name. The registered
-                # name's entry -- upgraded, refused an upgrade, or absent --
-                # becomes a redirect to it, so it stops owing a refetch and a
-                # later process still knows the two names are one model.
-                if result[1] is None and isinstance(cache.get(published), dict):
-                    cache[slug] = {**cache[published], "resolved_to": published}
-                return result
+                if retry_error is None:
+                    # The page answered under its published name. The registered
+                    # name's entry -- upgraded, refused an upgrade, or absent --
+                    # becomes a redirect to it, so it stops owing a refetch and a
+                    # later process still knows the two names are one model.
+                    if isinstance(cache.get(published), dict):
+                        cache[slug] = {**cache[published], "resolved_slug": published}
+                    return variants, retry_error
+                return variants, retry_error
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
