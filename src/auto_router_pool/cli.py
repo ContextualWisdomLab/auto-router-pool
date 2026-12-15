@@ -124,8 +124,9 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    dimension_map, policies, publishable, redundant, routers, survivor,
+    FRONTIER, MIN_TIERS, ROUTERS, T_CODE, T_OPS, TASK_DIMENSIONS,
+    TIER_DIMENSIONS, dimension_map, enforced_contract, policies, publishable,
+    redundant, routers, survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -354,6 +355,25 @@ def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
         else:
             tools[name] = None
     return tools
+
+
+def role_tool_requirements() -> dict[str, bool]:
+    """Derive role tool rows from the contracts of the tiers they serve."""
+    role_tiers = {
+        "premium": (FRONTIER, "REASONING"),
+        "primary": (T_CODE, T_OPS, "MEDIUM", "COMPLEX", "REASONING"),
+        "runner_up": (T_CODE, T_OPS, "MEDIUM", "COMPLEX", "REASONING"),
+        "budget": (),
+    }
+    return {
+        role: any(
+            (contract := enforced_contract(router, tier)) is not None
+            and contract.get("tools") == contracts.TOOLS_REQUIRED
+            for router in ROUTERS
+            for tier in tiers
+        )
+        for role, tiers in role_tiers.items()
+    }
 
 
 def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
@@ -1598,9 +1618,7 @@ def run(args) -> int:
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
             tools=tools,
-            require_tools={
-                "premium": True, "primary": True, "runner_up": True,
-            },
+            require_tools=role_tool_requirements(),
             reasoning=reasoning,
             require_reasoning={"premium": True},
             gaps=role_gaps,
