@@ -976,6 +976,30 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(report["merged"], {})
         self.assertTrue(report["dimensions"])
 
+    def test_inverted_task_scale_is_not_reported_comparable(self):
+        """A linked report must agree with the transform that withholds inverted anchors."""
+        population = {
+            name: {"max": {"index": score, "in": 1.0, "out": 1.0,
+                           "tasks": {"omniscience": score}}}
+            for name, score in (("pool-primary", 80.0), ("pool-budget", 40.0),
+                                ("reference", 60.0))
+        }
+        base = psychometrics.capture(population, cli.TASK_DIMENSIONS)
+        (self.home / "auto-pool-score-base-form.json").write_text(json.dumps(base))
+
+        def inverted(name, *args, **kwargs):
+            score = 40.0 if name == "pool-primary" else 80.0
+            variants, error = self.variants(name)
+            return {effort: {**entry, "tasks": {"omniscience": score}}
+                    for effort, entry in variants.items()}, error
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=inverted):
+            _, output = self.refresh()
+        report = output["score_link"]["auto"]
+        self.assertGreater(report["anchors"]["broad"]["inversions"], 0)
+        self.assertNotIn("broad", report["comparable"])
+        self.assertEqual(report["anchors"]["broad"]["reason"], "anchor_order_inversion")
+
     def test_a_shortlist_only_population_defers_the_base_form(self):
         # With no measured cache the only population on offer is the models this
         # tick could route, so the fixed form waits instead of freezing that

@@ -1872,7 +1872,9 @@ def run(args) -> int:
         # report can talk about.
         usable = {
             name: field for name, field in dimensions.items()
-            if scale.get(name, {}).get("base", 0) > 0
+            if (scale.get(name, {}).get("base", 0) > 0
+                and scale.get(name, {}).get("anchors", 0) > 0
+                and not scale.get(name, {}).get("inversions"))
         }
         scaled = link(candidates, usable, base_form, population) if usable else {}
         if scaled and frozen_quality is not None:
@@ -1886,6 +1888,9 @@ def run(args) -> int:
                     "identified": fact["identified"],
                     "lineages": fact["anchors"],
                     "inversions": fact["inversions"],
+                    "reason": ("anchor_order_inversion" if fact["inversions"]
+                               else "no_common_anchors" if not fact["anchors"]
+                               else "anchored"),
                 }
                 for name, fact in sorted(scale.items())
             },
