@@ -1178,7 +1178,7 @@ def sync_cliproxy_route(client, home: Path, rows: list[dict], apply: bool = Fals
         if not isinstance(identifier, str) or not identifier:
             raise ValueError("registration response has no deployment id")
         report["deployment_id"] = identifier
-    elif apply and action == "update":
+    elif apply and action == "update" and body is not None:
         identifier = body["model_info"]["id"]
         result = client.patch(f"/model/{urllib.parse.quote(identifier, safe='')}/update", body)
         if result.get("error_status") is not None:

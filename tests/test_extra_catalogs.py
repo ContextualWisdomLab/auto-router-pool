@@ -39,7 +39,7 @@ class FakeClient:
             return {"data": self.info}
         return {"items": [{"id": "cloud-a"}]}
 
-    def post(self, path, body, timeout=None):
+    def post(self, path, body, timeout=None) -> dict:
         self.calls.append(("POST", path, body))
         return {"model_id": "new-id"}
 
