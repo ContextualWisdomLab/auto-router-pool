@@ -853,6 +853,13 @@ class RefreshTest(unittest.TestCase):
         })
         self.assertEqual(options["require_tools"], {
             "premium": True, "primary": True, "runner_up": True,
+            "budget": False,
+        })
+
+    def test_role_tool_requirements_follow_enforced_contracts(self):
+        self.assertEqual(cli.role_tool_requirements(), {
+            "premium": True, "primary": True, "runner_up": True,
+            "budget": False,
         })
 
     def test_a_tick_reports_missing_cooldown_evidence(self):
