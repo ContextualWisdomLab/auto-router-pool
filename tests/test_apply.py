@@ -1,4 +1,7 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from auto_router_pool import apply, tiers
 
@@ -52,93 +55,16 @@ class FrozenClient(FakeClient):
         self.patches.append(body)
 
 
-class EffortEvidenceTest(unittest.TestCase):
-    def test_explicitly_unsupported_effort_does_not_leave_a_dangling_tier_member(self):
-        tiers_map, configs = tiers.build(
-            {"SIMPLE": [("unsupported", "max"), ("supported", "low")]},
-            {"unsupported": set(), "supported": {"low"}},
-        )
-        self.assertEqual(tiers_map, {"SIMPLE": ["supported"]})
-        self.assertEqual(
-            configs["SIMPLE"],
-            [{"model_name": "supported", "litellm_params": {"reasoning_effort": "low"}}],
-        )
+class InputOnlyClient(FakeClient):
+    """Accepts the input window and silently drops the output window."""
 
-    def test_plan_refuses_a_solved_effort_rejected_by_the_provider(self):
-        """Serialization must not drop the only measured text-tier member."""
-        rows = [
-            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
-            model("small", 400000, supported_openai_params=["temperature"]),
-        ]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
-            refused=refused,
-        )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
-        self.assertEqual(refused[0]["members"], [
-            {"tier": tiers.T_CODE, "model": "small", "effort": "max", "allowed": []},
-        ])
-
-    def test_plan_never_clamps_a_solved_rung_to_an_unmeasured_rung(self):
-        """An accepted nearby effort is not evidence for the selected effort."""
-        rows = [
-            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
-            model("small", 400000, reasoning_effort_levels=["low", "high"]),
-        ]
-        refused = {}
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
-            refused=refused,
-        )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused["auto"]["reason"], "unsupported_solved_effort")
-        self.assertEqual(refused["auto"]["members"][0]["effort"], "max")
-
-    def test_one_unsupported_rung_refuses_the_router_instead_of_shrinking_it(self):
-        """A safe sibling cannot hide an invalid solved member during publication."""
-        rows = [
-            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
-            model("safe", 400000, reasoning_effort_levels=["low"]),
-            model("small", 400000, reasoning_effort_levels=["high"]),
-        ]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [("safe", "low"), ("small", "max")]}},
-            "safe", refused=refused,
-        )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
-
-    def test_canonical_name_collision_cannot_drop_a_distinct_solved_rung(self):
-        """Two different measured rungs cannot collapse into one serialized member."""
-        rows = [
-            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
-            model("safe", 400000), model("small", 400000),
-        ]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [
-                ("small-openrouter", "low"), ("small", "high"),
-            ]}}, "safe", refused=refused,
-        )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
-
-    def test_publication_checks_availability_after_canonical_serialization(self):
-        """A routing suffix must not hide that the serialized group is unavailable."""
-        rows = [
-            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
-            model("safe", 400000), model("small", 400000),
-        ]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [("small-openrouter", "high")]}},
-            "safe", refused=refused, unavailable={"small"},
-        )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
+    def patch(self, path, body):
+        if "model_info" in body:
+            body = {**body, "model_info": {
+                key: value for key, value in body["model_info"].items()
+                if key != "max_output_tokens"
+            }}
+        super().patch(path, body)
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
@@ -315,27 +241,7 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(apply.classifier_drift(rows), ["auto"])
 
     def test_classifier_drift_ignores_matching_config(self):
-        rows = [
-            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
-            model("small", 400000),
-        ]
-        self.assertEqual(apply.classifier_drift(rows), [])
-
-    def test_a_fully_blocked_llm_judge_is_classifier_drift(self):
-        rows = [
-            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
-            model("small", 400000, blocked=True),
-        ]
-
-        self.assertEqual(apply.classifier_drift(rows), ["auto"])
-
-    def test_a_partly_available_llm_judge_is_not_classifier_drift(self):
-        rows = [
-            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
-            model("small", 400000, blocked=True),
-            model("small", 400000),
-        ]
-
+        rows = [self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS)]
         self.assertEqual(apply.classifier_drift(rows), [])
 
     def test_classifier_change_is_verified(self):
@@ -355,6 +261,104 @@ class ApplyTest(unittest.TestCase):
         apply.apply(client, changes)
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 131072)
         self.assertEqual(client.patches, [{"model_info": {"max_input_tokens": 131072}}])
+
+    def test_backup_keeps_the_previous_output_limit(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 131072, max_output_tokens=4096)]
+        rows[0]["model_info"]["max_output_tokens"] = 16000
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+        )
+        self.assertEqual(changes[0]["previous_max_output_tokens"], 16000)
+        with tempfile.TemporaryDirectory() as home:
+            path = apply.backup(changes, Path(home))
+            saved = json.loads(path.read_text())
+        self.assertEqual(saved[0]["previous_max_output_tokens"], 16000)
+        restored = apply._patch_body({
+            "previous": saved[0]["previous"],
+            "model_info": saved[0]["model_info"],
+            "previous_max_input_tokens": saved[0]["previous_max_input_tokens"],
+            "previous_max_output_tokens": saved[0]["previous_max_output_tokens"],
+        }, rollback=True)
+        self.assertEqual(restored["model_info"]["max_output_tokens"], 16000)
+
+    def test_rollback_restores_both_context_caps(self):
+        change = {
+            "previous": {}, "previous_max_input_tokens": 500000,
+            "previous_max_output_tokens": 12000,
+            "litellm_params": {},
+            "model_info": {"max_input_tokens": 131072, "max_output_tokens": 4096},
+        }
+        self.assertEqual(
+            apply._patch_body(change, rollback=True),
+            {"litellm_params": {}, "model_info": {
+                "max_input_tokens": 500000, "max_output_tokens": 12000,
+            }},
+        )
+
+    def test_verification_fails_on_drifted_max_output_tokens(self):
+        # The input window lands and the output window does not: only the
+        # output check can see the drift, and the input change is rolled back.
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 131072, max_output_tokens=4096)]
+        rows[0]["model_info"]["max_output_tokens"] = 16000
+        client = InputOnlyClient(rows)
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        with self.assertRaisesRegex(RuntimeError, "verification failed; rolled back"):
+            apply.apply(client, changes)
+        self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
+        self.assertEqual(rows[0]["model_info"]["max_output_tokens"], 16000)
+
+    def test_apply_restores_the_output_cap_after_an_input_cap_drift(self):
+        class OutputOnlyClient(FakeClient):
+            def patch(self, path, body):
+                super().patch(path, {"model_info": {"max_output_tokens":
+                    body["model_info"]["max_output_tokens"]}})
+
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]})
+        row["model_info"]["max_output_tokens"] = 16000
+        rows = [row, model("small", 131072, max_output_tokens=4096)]
+        client = OutputOnlyClient(rows)
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        with self.assertRaisesRegex(RuntimeError, "verification failed; rolled back"):
+            apply.apply(client, changes)
+        self.assertEqual(client.patches, [
+            {"model_info": {"max_output_tokens": 4096}},
+            {"model_info": {"max_output_tokens": 16000}},
+        ])
+        self.assertEqual(row["model_info"]["max_output_tokens"], 16000)
+
+    def test_apply_does_not_report_a_rollback_if_the_output_cap_stays_live(self):
+        class DropsRollback(FakeClient):
+            def patch(self, path, body):
+                if body.get("model_info") == {"max_output_tokens": 4096}:
+                    super().patch(path, {"model_info": {"max_output_tokens": 2048}})
+                else:
+                    self.patches.append(body)
+
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]})
+        row["model_info"]["max_output_tokens"] = 16000
+        client = DropsRollback([row])
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "model_info": {"max_output_tokens": 4096},
+            "previous_max_output_tokens": 16000,
+        }
+        with self.assertRaisesRegex(RuntimeError, "rollback could not be verified"):
+            apply.apply(client, [change])
+        self.assertEqual(row["model_info"]["max_output_tokens"], 2048)
+
+    def test_a_new_output_cap_without_a_reversible_patch_refuses_the_batch(self):
+        client = FakeClient([])
+        changes = [
+            {"model_name": "auto", "id": "auto-id", "previous_max_input_tokens": 500000,
+             "model_info": {"max_input_tokens": 131072}},
+            {"model_name": "auto-advisor", "id": "auto-advisor-id",
+             "previous_max_output_tokens": None, "model_info": {"max_output_tokens": 4096}},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "no previous output limit"):
+            apply.apply(client, changes)
+        self.assertEqual(client.patches, [])
 
     def test_verification_failure_rolls_back(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
@@ -795,7 +799,7 @@ class TierIntegrityTest(unittest.TestCase):
 
 class TierFallbackClient:
     def __init__(self, fallbacks):
-        self.settings: dict = {"current_values": {"fallbacks": fallbacks}}
+        self.settings = {"current_values": {"fallbacks": fallbacks}}
         self.posts = []
 
     def get(self, path):
@@ -869,39 +873,6 @@ class TierFallbackTest(unittest.TestCase):
         self.assertIn({"source": "old-eol", "target": "cheap"}, result["pruned"])
         self.assertEqual(result["added"], [])
         self.assertTrue(result["written"])
-
-    def test_a_blocked_tier_model_is_not_added_as_a_fallback_target(self):
-        rows = self.rows(["cheap", "blocked"])
-        rows.append({
-            "model_name": "cheap",
-            "model_info": {"id": "cheap-live", "mode": "chat", "blocked": False},
-            "litellm_params": {},
-        })
-        rows.append({
-            "model_name": "blocked",
-            "model_info": {"id": "blocked-id", "mode": "chat", "blocked": True},
-            "litellm_params": {},
-        })
-        client = TierFallbackClient([])
-        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
-        self.assertEqual(result["added"], [])
-        self.assertFalse(client.posts)
-
-    def test_old_tier_handoffs_are_reconciled_to_the_new_plan(self):
-        rows = self.rows(["cheap", "mid"])
-        previous_tiers = {"auto": {"SIMPLE": [["cheap", "low"], ["old", "low"]]}}
-        planned_tiers = {"auto": {"SIMPLE": [("cheap", "low"), ("mid", "low")]}}
-        client = TierFallbackClient([{"cheap": ["old", "operator-spare"]}])
-        result = apply.ensure_tier_fallbacks(
-            client, rows, apply=True, previous_tiers=previous_tiers,
-            planned_tiers=planned_tiers,
-        )
-        self.assertIn({"source": "cheap", "target": "old"}, result["pruned"])
-        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
-        self.assertEqual(
-            client.posts[0][1]["router_settings"]["fallbacks"],
-            [{"cheap": ["operator-spare", "mid"]}],
-        )
 
     def test_an_edge_into_another_request_family_is_pruned(self):
         # LiteLLM does not compare families, so an image group pointed at the
@@ -993,20 +964,6 @@ class TierFallbackTest(unittest.TestCase):
         self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
         written = client.posts[0][1]["router_settings"]["fallbacks"]
         self.assertEqual(written, [{"cheap": ["mid"]}])
-
-    def test_an_unmeasured_former_member_loses_its_tier_edge(self):
-        client = TierFallbackClient([{"cheap": ["unmeasured"]}])
-        result = apply.ensure_tier_fallbacks(
-            client,
-            self.rows(["cheap", "mid"]),
-            apply=True,
-            exploration_candidates={"unmeasured"},
-        )
-        self.assertEqual(
-            result["pruned"], [{"source": "cheap", "target": "unmeasured"}]
-        )
-        written = client.posts[0][1]["router_settings"]["fallbacks"]
-        self.assertNotIn("unmeasured", written[0]["cheap"])
 
     def test_existing_edges_are_preserved_and_not_duplicated(self):
         client = TierFallbackClient([{"cheap": ["other"]}])

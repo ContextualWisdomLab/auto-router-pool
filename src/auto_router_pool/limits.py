@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
-from typing import Any, cast
 
 WINDOW_SECONDS = 60
 # A single busy minute can be a burst on a quiet group; three minutes of traffic
@@ -59,7 +58,7 @@ def _split_tokens(entry: dict) -> tuple[int, int]:
 
 
 def _tokens(entry: dict) -> int:
-    """Read a nonnegative total token count, falling back to prompt plus completion counts."""
+    """ tokens."""
     for key in ("total_tokens", "total_tokens_used"):
         value = entry.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -104,7 +103,7 @@ def _ttft_ms(entry: dict) -> float | None:
 
 
 def _median(values: list[float]) -> float | None:
-    """Return the middle observed value or the midpoint of the two middle values."""
+    """ median."""
     ordered = sorted(values)
     if not ordered:
         return None
@@ -183,10 +182,10 @@ def _capacity(times: list[float], tokens: list[float]) -> tuple[int, int] | None
     result = milp(
         c=np.asarray([1.0 / tokens_peak, 1.0 / turns_peak], dtype=float),
         constraints=LinearConstraint(
-            np.asarray(rows, dtype=float), -np.inf, cast(Any, np.asarray(rhs, dtype=float))
+            np.asarray(rows, dtype=float), -np.inf, np.asarray(rhs, dtype=float)
         ),
         integrality=np.ones(2, dtype=int),
-        bounds=Bounds(1.0, np.inf),
+        bounds=Bounds(np.ones(2), np.asarray([np.inf, np.inf])),
     )
     if not result.success:
         return None

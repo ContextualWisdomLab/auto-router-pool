@@ -13,7 +13,7 @@ def setUpModule():
 
 
 def goal(**overrides):
-    base: dict = dict(
+    base = dict(
         names=["a"],
         in_usd=[1.0],
         reason_usd=[0.0],
@@ -27,23 +27,6 @@ def goal(**overrides):
 
 
 class ChooseTest(unittest.TestCase):
-    def test_explicit_objective_keeps_primary_cost_optimum(self):
-        target = goal(names=["cheap", "dear"], in_usd=[1.0, 2.0], out_usd=[1.0, 2.0],
-                      dims={"intel": [58.0, 58.0]})
-        self.assertEqual(optimize.choose(target, objectives=[[0.0, -1.0]]), 0)
-
-    def test_explicit_objective_breaks_an_equal_cost_tie(self):
-        target = goal(names=["first", "second"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-                      dims={"intel": [58.0, 58.0]})
-        self.assertEqual(optimize.choose(target, objectives=[[0.0, -1.0]]), 1)
-
-    def test_objective_shape_and_finiteness_are_validated(self):
-        target = goal(names=["one"], dims={"intel": [58.0]})
-        with self.assertRaises(ValueError):
-            optimize.choose(target, objectives=[[float("nan")]])
-        with self.assertRaises(ValueError):
-            optimize.choose(target, objectives=[[1.0, 2.0]])
-
     """One program, one objective: expected USD per answered request."""
 
     def test_the_cheapest_expected_run_wins(self):
@@ -182,14 +165,22 @@ class PoolTest(unittest.TestCase):
         })
         self.assertEqual(picked, {"primary": "dear"})
 
+    def test_pool_tool_requirement_is_hard_for_each_role(self):
+        shared = dict(
+            names=["unsupported", "supported"],
+            in_usd=[0.1, 1.0], out_usd=[0.1, 1.0],
+            tools=[0.0, 1.0],
+            dims={"intel": [60.0, 60.0]}, require_tools=True,
+        )
+        picked = optimize.choose_pool({"primary": goal(**shared)})
+        self.assertEqual(picked, {"primary": "supported"})
+
     def test_one_model_cannot_hold_two_roles(self):
         single = goal(
             names=["only", "other"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
             dims={"intel": [58.0, 58.0]},
         )
         picked = optimize.choose_pool({"primary": single, "runner_up": single})
-        self.assertIsNotNone(picked)
-        assert picked is not None
         self.assertEqual(sorted(picked.values()), ["only", "other"])
 
     def test_a_roster_too_thin_for_four_roles_reports_the_relaxation(self):

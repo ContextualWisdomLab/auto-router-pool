@@ -37,9 +37,13 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from . import contracts
+import math
+
+from . import contracts, assign
 from .capabilities import EFFORT_ORDER
 from .assign import (
+    _rungs,
+    _scores,
     dimensional_resolution,
     grow,
     measured_dimensions,
@@ -157,36 +161,242 @@ def enforced_contract(router: str, tier: str) -> dict | None:
     return tier_contract(router, tier)
 
 
-def _admits(router: str, tier: str, evidence, excluded=None, unavailable=()):
-    """Per-tier contract and live-availability rows for the membership program.
+def _admits(router: str, tier: str, evidence, excluded=None):
+    """A per-tier admissibility callable, or ``None`` without evidence.
 
-    ``evidence`` is the deployment inventory from :mod:`contracts`. An
-    unavailable group has availability fixed at zero even when it has a valid
-    score vector, so it cannot set a placement floor or re-enter during growth.
+    ``evidence`` is the deployment inventory from :mod:`contracts`. With no
+    inventory supplied the contract is not enforced: a caller that has not
+    audited the registry cannot claim a deployment is incompatible.
     """
     contract = enforced_contract(router, tier)
-    unavailable = set(unavailable or ())
-    if (contract is None or evidence is None) and not unavailable:
+    if contract is None or evidence is None:
         return None
 
-    def admit(model: str) -> list[str]:
-        """Return contract and availability reasons for a candidate model."""
-        reasons: list[str] = []
-        if model in unavailable:
-            reasons.append("availability_zero")
-        if contract is not None and evidence is not None:
-            reasons.extend(contracts.verdict(contract, evidence.get(model)) or [])
+    def admit(model):
+        """admit."""
+        reasons = contracts.verdict(contract, evidence.get(model))
         if reasons and excluded is not None:
             excluded.append({
                 "router": router,
                 "tier": tier,
                 "model": model,
-                **({"contract": contract["version"]} if contract else {}),
-                "reasons": list(dict.fromkeys(reasons)),
+                "contract": contract["version"],
+                "reasons": list(reasons),
             })
         return reasons
 
     return admit
+
+
+def _availability_admit(base, unavailable):
+    """Compose a contract admit with availability 0 as ``x[m] <= 0``.
+
+    A group in cooldown, blocked, or with no live deployment is the same row
+    the default slot already compiles (``pool.unavailable_groups``). The
+    callable keeps ``members`` / ``grow`` signatures: ``admit(name)`` or
+    ``admit(tier, name)``. A nonempty list is the exclusion reason.
+    """
+    skip = set(unavailable or ())
+    if not skip and base is None:
+        return None
+
+    def admit(*args):
+        """admit."""
+        model = args[-1] if args else None
+        if model in skip:
+            return [assign.AVAILABILITY_ZERO]
+        if base is None:
+            return None
+        return base(*args)
+
+    return admit
+
+
+AVAILABILITY_RELAXED = "availability_floor"
+AVAILABILITY_RELAXED_REASON = (
+    "floor-qualified members have availability 0; "
+    "admitted a live sibling with the floor relaxed"
+)
+# A single-member tier that takes one more measured resolution step below its
+# floor. Nothing was unavailable, so it is reported as its own relaxation.
+RESOLUTION_WIDENED = "resolution_widened"
+RESOLUTION_WIDENED_REASON = (
+    "a single-member tier took one more measured resolution step below the floor"
+)
+
+
+def _jsonable(value):
+    """Receipts must be standard JSON: non-finite floats become ``None``."""
+    if isinstance(value, dict):
+        return {key: _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _clears_caps(rung: dict, caps) -> bool:
+    """Whether a rung's price-per-index ratios sit under ``caps``, failing closed.
+
+    A price or index that is not a real number cannot establish a measured
+    cap-qualified floor, so the rung is ineligible instead of letting an
+    exception slip past the ceiling. ``members`` applies the same ratio test
+    to every candidate it admits.
+    """
+    if not all(
+        isinstance(rung.get(price), (int, float))
+        and not isinstance(rung.get(price), bool)
+        for price in ("in", "out")
+    ):
+        return False
+    try:
+        return assign._within_caps(rung, caps)
+    except (TypeError, IndexError, KeyError):
+        return False
+
+
+def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
+                     caps=None):
+    """The original coordinates, set to the strongest live candidate's scores.
+
+    Availability is never relaxed. After every floor-qualified member has
+    availability 0, the quality bar is lowered to the best remaining live
+    model — not dropped unbounded, which would fill a hard tier with the
+    cheapest weak model (ADR 0001: the floor is relaxed explicitly and
+    reported, never silently swapped for the nearest model).
+
+    ``caps`` (an ``(input_ratio, output_ratio)`` ceiling tuple or ``None``)
+    is honoured exactly as ``members`` honours it: a candidate over the
+    price-per-index ceiling cannot set the relaxed floor, so the members solve
+    that follows can actually admit whatever sets it.
+
+    The bar is the measured vector of one live candidate, never a blend. A
+    dict ``floor`` ranks candidates on the constructs it names. With no floor
+    on a task-measured roster, ranking uses the constructs reported by every
+    cap-qualified candidate. A rung that does not report all of them can still
+    set the bar on the constructs it does report, and the bar returned is that
+    rung's full score vector: ``members`` applies it without inventing a missing
+    coordinate. The aggregate index only breaks an exact tie. An aggregate-only
+    roster keeps the scalar index.
+    """
+    skip = set(unavailable or ())
+    asked = list(floor) if isinstance(floor, dict) else None
+    live = []
+    task_measured = False
+    for name, variants in (ladders or {}).items():
+        if name in skip:
+            continue
+        if allow and not allow(name):
+            continue
+        if admit is not None and admit(name):
+            continue
+        for rung in _rungs(variants or {}):
+            task_measured = task_measured or bool(rung["dims"])
+            if caps and not _clears_caps(rung, caps):
+                continue
+            live.append(rung)
+    shared = None
+    for rung in live:
+        if not rung["dims"]:
+            continue
+        shared = set(rung["dims"]) if shared is None else shared & set(rung["dims"])
+    constructs = sorted(shared or ())
+    best_key = None
+    best_floor = None
+    for rung in live:
+        if asked:
+            scores = _scores(rung)
+            if any(dimension not in scores for dimension in asked):
+                continue
+            candidate = {dimension: scores[dimension] for dimension in asked}
+            ordered = tuple(candidate[dimension] for dimension in asked)
+        elif task_measured:
+            if not constructs or any(
+                dimension not in rung["dims"] for dimension in constructs
+            ):
+                continue
+            # Return the winning rung's whole measured vector, not only the
+            # shared coordinates used to compare it with the other rungs.
+            candidate = dict(rung["dims"])
+            ordered = tuple(candidate[dimension] for dimension in constructs)
+        else:
+            candidate = rung["index"]
+            ordered = ()
+        key = ordered + (rung["index"],)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_floor = candidate
+    return best_floor
+
+
+def _fill_live_siblings(
+    ladders, floor, mix, allow, admit, unavailable,
+    free_models=(), caps=None, slack=0.0,
+):
+    """Re-solve at the best live score. Returns ``(picked, receipt, floor)``.
+
+    ``admit`` must already compile availability 0 as ``x[m] <= 0``. An empty
+    live roster returns no fill; the caller withholds the tier.
+    """
+    relaxed_floor = _best_live_floor(
+        ladders, floor, unavailable, allow=allow, admit=admit, caps=caps,
+    )
+    if relaxed_floor is None:
+        return [], [], None
+    receipt: list[dict] = []
+    picked = members(
+        ladders, relaxed_floor, mix,
+        allow=allow,
+        free_models=free_models,
+        caps=caps,
+        slack=slack,
+        admit=admit,
+        report=receipt,
+    )
+    return picked, receipt, relaxed_floor
+
+
+def _merge_widened_receipt(first: list[dict], retry: list[dict], unavailable) -> list[dict]:
+    """Keep the first floor solve and overlay a widened-slack admission.
+
+    ``floor_qualified`` and ``available`` stay the first solve's facts. A
+    model the wider slack admits is ``admitted`` in the stored receipt, so
+    the receipt matches the published member list instead of still saying
+    ``below_floor``.
+    """
+    skip = set(unavailable or ())
+    by_model = {item.get("model"): dict(item) for item in first}
+    order = [item.get("model") for item in first]
+    for item in retry:
+        model = item.get("model")
+        if model not in by_model:
+            by_model[model] = {}
+            order.append(model)
+        kept = by_model[model]
+        floor_qualified = kept.get("floor_qualified", bool(kept.get("admitted")))
+        available = kept.get("available", model not in skip)
+        kept.update(item)
+        kept["floor_qualified"] = bool(floor_qualified)
+        kept["available"] = bool(available)
+    return [by_model[model] for model in order if model in by_model]
+
+
+def _relaxation_note(router, tier, kept, relaxed_floor, role=None, *,
+                     relaxed=AVAILABILITY_RELAXED,
+                     reason=AVAILABILITY_RELAXED_REASON) -> dict:
+    """One receipt for both derived_tiers and the template-path refill."""
+    note = {
+        "router": router,
+        "tier": tier,
+        "kept": list(kept),
+        "relaxed": relaxed,
+        "relaxed_floor": _jsonable(relaxed_floor),
+        "reason": reason,
+    }
+    if role is not None:
+        note["role"] = role
+    return note
 
 
 def _anchor_blocking(reasons) -> list[str]:
@@ -245,14 +455,14 @@ def _record_advertised(constraints, router: str, tier: str, entries,
     })
 
 
-def _grow_admit(router: str, evidence, excluded=None, unavailable=()):
-    """``admit(tier, model)`` for grow across contracts and availability."""
-    if evidence is None and not unavailable:
+def _grow_admit(router: str, evidence, excluded=None):
+    """``admit(tier, model)`` for ``assign.grow`` when evidence exists."""
+    if evidence is None:
         return None
 
     def admit(tier, model):
-        """Return a candidate's contract rejection reasons when this tier has an admission check."""
-        check = _admits(router, tier, evidence, excluded, unavailable)
+        """admit."""
+        check = _admits(router, tier, evidence, excluded)
         return None if check is None else check(model)
 
     return admit
@@ -415,10 +625,7 @@ def survivor(name: str, merged=None) -> str:
     seen: set[str] = set()
     while name in (merged or {}) and name not in seen:
         seen.add(name)
-        next_name = (merged or {}).get(name)
-        if not isinstance(next_name, str):
-            break
-        name = next_name
+        name = merged[name]
     return name
 
 
@@ -460,8 +667,8 @@ def _compact(tier_map: dict) -> dict:
 
 
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
-         gaps=None, router="auto", tier=FRONTIER, evidence=None, excluded=None,
-         merged=None, unavailable=()):
+         gaps=None, router=None, tier=None, evidence=None, excluded=None,
+         merged=None):
     """Top tier: equal-score placement, or no tier at all.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -482,9 +689,8 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     # ladder that measures some constructs but not this tier's is a different
     # case: publishing the tier on the aggregate instead would rank the models
     # on something the tier is not defined by, so the tier is withheld.
-    task_dimensions = measured_dimensions(ladders) & set(TASK_DIMENSIONS)
-    if asked and task_dimensions:
-        absent = sorted(set(asked) - task_dimensions)
+    if asked and measured_dimensions(ladders):
+        absent = sorted(set(asked) - measured_dimensions(ladders))
         if absent:
             # The tier is defined on the whole construct vector. A ladder that
             # did not measure one of them cannot certify a floor for the tier
@@ -512,7 +718,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
         asked = None
     placed = place(
         models, ladders, band, mix, free_models, dimensions=asked,
-        admit=_admits(router, tier, evidence, excluded, unavailable),
+        admit=_admits(router, tier, evidence, excluded),
     )
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
@@ -656,14 +862,14 @@ def redundant(
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
-              gaps=None, router="auto", evidence=None, excluded=None,
-              merged=None, unavailable=()):
-    """Compile the frontier tier from premium, primary and runner-up roles with admission evidence."""
+              gaps=None, router=None, evidence=None, excluded=None,
+              merged=None):
+    """ frontier."""
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
-        evidence, excluded, merged, unavailable,
+        evidence, excluded, merged,
     )
 
 
@@ -747,41 +953,134 @@ TIER_DIMENSIONS = {
 }
 
 
-# Bound the number of candidates listed in each router's discovery receipt.
-# Unmeasured candidates are never published into production tiers: LiteLLM
-# randomly selects tier members, so list order cannot isolate them from peers.
-MAX_EXPLORATION_REPORT_CANDIDATES = 2
+# An unmeasured model may still be worth routing: a stealth listing, a free
+# tier, or a freshly registered route has no Artificial Analysis page yet. It
+# cannot satisfy a measured floor, so it enters through an explicit exploration
+# slot instead of a fabricated score. The slot is bounded per tier and appended
+# last; the membership receipt names it so a plan never pretends the model is
+# score-equal to the measured members.
+EXPLORATION_PER_TIER = 2
 
 
-def add_exploration(router: str, tier_map: dict, models, constraints=None) -> dict:
-    """Report reachable unmeasured candidates without adding them to tiers.
+def add_exploration(router: str, tier_map: dict, models, evidence=None,
+                    constraints=None) -> dict:
+    """Append unmeasured models to text tiers through the exploration slot.
 
-    A normal tier is a set of fallback candidates selected at random. Passing
-    candidates here therefore records discovery only; production membership
-    remains governed by measured floors and the tier's capability contract.
+    A model is admitted only when it passes the tier's output/tool contract
+    (``contracts.verdict`` empty). A tier with a contract and no evidence for
+    the model is left alone: an unproven tool route may not enter a tool tier.
+    Media tiers are never touched, and ``EXPLORATION_PER_TIER`` bounds the slot.
     """
-    candidates = list(dict.fromkeys(model for model in models or () if model))
-    if constraints is not None and candidates:
-        constraints.append({
-            "router": router,
-            "tier": None,
-            "feasible": False,
-            "members": [],
-            "exploration_candidates": candidates[:MAX_EXPLORATION_REPORT_CANDIDATES],
-            "candidate_count": len(candidates),
-            "truncated": len(candidates) > MAX_EXPLORATION_REPORT_CANDIDATES,
-            "reason": (
-                "unmeasured candidates are reported but not published to "
-                "production tiers; tier members are selected at random"
-            ),
-        })
+    if not models:
+        return tier_map
+    for tier, entries in list((tier_map or {}).items()):
+        if tier in MEDIA_TIERS:
+            continue
+        if entries is None:
+            entries = []
+            tier_map[tier] = entries
+        contract = enforced_contract(router, tier)
+        have = {member_name(entry) for entry in entries}
+        added = []
+        for model in models:
+            if len(added) >= EXPLORATION_PER_TIER:
+                break
+            if not model or model in have:
+                continue
+            if contract is not None:
+                if evidence is None:
+                    continue
+                if contracts.verdict(contract, evidence.get(model)):
+                    continue
+            # Inherit the tier's reasoning effort instead of dropping it:
+            # an exploration model that lands in a tier whose members run at
+            # "max" must not silently lose that effort (and an empty
+            # litellm_params for it would let the gateway default take over).
+            tier_effort = next((eff for _, eff in entries if eff), None)
+            entries.append((model, tier_effort))
+            have.add(model)
+            added.append(model)
+        if added and constraints is not None:
+            constraints.append({
+                "router": router,
+                "tier": tier,
+                "feasible": True,
+                "members": [],
+                "exploration": list(added),
+                "reason": (
+                    "unmeasured model admitted through the exploration slot; "
+                    "not a score-equal member"
+                ),
+            })
+    return tier_map
+
+
+def seed_missing_tiers(router: str, tier_map: dict, models, evidence=None,
+                       constraints=None) -> dict:
+    """Seed text tiers the roster could not fill with contract-safe exploration.
+
+    A tier withheld for missing measurements leaves the router with no route for
+    that class of request. Unmeasured models (stealth/free) cannot satisfy a
+    measured floor, but they may still be usable; when a model passes the tier's
+    output/tool contract it is admitted through the same bounded exploration
+    slot so the tier is not empty. No score is fabricated and the receipt names
+    the slot as exploration, not a score-equal member.
+    """
+    if not models:
+        return tier_map
+    for tier in (TIER_FLOORS.get(router) or {}):
+        if tier in MEDIA_TIERS or not reachable(router, tier):
+            continue
+        if (tier_map or {}).get(tier):
+            continue
+        contract = enforced_contract(router, tier)
+        added: list[str] = []
+        for model in models:
+            if len(added) >= EXPLORATION_PER_TIER:
+                break
+            if not model:
+                continue
+            if contract is not None:
+                if evidence is None:
+                    continue
+                if contracts.verdict(contract, evidence.get(model)):
+                    continue
+            added.append(model)
+        if not added:
+            continue
+        # An empty tier has no members to inherit an effort from, so take
+        # the router's dominant effort over its populated text tiers. A
+        # seeded model must never publish with {} litellm_params while its
+        # siblings carry a tier effort (the same class of bug as an
+        # exploration slot that dropped the tier effort).
+        seeded_effort = None
+        counts: dict[str, int] = {}
+        for entries in (tier_map or {}).values():
+            for _, eff in entries or []:
+                if eff:
+                    counts[eff] = counts.get(eff, 0) + 1
+        if counts:
+            seeded_effort = max(sorted(counts), key=counts.__getitem__)
+        tier_map[tier] = [(model, seeded_effort) for model in added]
+        if constraints is not None:
+            constraints.append({
+                "router": router,
+                "tier": tier,
+                "feasible": True,
+                "members": [],
+                "exploration": list(added),
+                "reason": (
+                    "unmeasured model admitted through the exploration slot; "
+                    "seeded an empty tier, not a score-equal member"
+                ),
+            })
     return tier_map
 
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
-                  constraints=None, merged=None, unavailable=(), quality_floors=None) -> dict:
+                  constraints=None, merged=None, unavailable=()) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -814,9 +1113,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     "reason": "the anchor role has no measured ladder",
                 })
             continue
-        floor = floors.get(role)
-        if floor is None:
-            continue
+        floor = floors[role]
         # The floor is the anchor role's measured rung. If that model cannot
         # satisfy this tier's *output family*, its score belongs to a different
         # scale and may not set the bar the compatible members are measured
@@ -842,7 +1139,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                         "contract": contract["version"],
                         "candidates": len(ladders),
                         "kept": [],
-                        "reasons": list(reasons or []),
+                        "reasons": list(reasons),
                         "reason": "the anchor model violates the tier contract",
                     })
                 continue
@@ -862,8 +1159,8 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                         "tier": tier,
                         "role": role,
                         "floor": {
-                            dimension: round(value, 2)
-                            for dimension, value in floor.items()
+                            key: round(value, 2)
+                            for key, value in floor.items()
                         },
                         "candidates": len(ladders),
                         "kept": [],
@@ -885,7 +1182,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     })
                 continue
             floor = {dim: floor[dim] for dim in dimensions}
-        elif dimensions and (measured_dimensions(ladders) & set(TASK_DIMENSIONS)):
+        elif dimensions and measured_dimensions(ladders):
             # The population measures task constructs but the anchor floor is a
             # scalar. A scalar is AA's aggregate index and is not comparable to
             # a construct the tier requires, so the tier is withheld rather
@@ -935,37 +1232,116 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             slack = dimensional_resolution(ladders, floor)
         else:
             slack = assign_resolution(ladders)
-        if quality_floors:
-            floor = dict(floor) if isinstance(floor, dict) else {"intel": float(floor)}
-            slack = dict(slack) if isinstance(slack, dict) else {"intel": float(slack)}
-            for metric, threshold in quality_floors.items():
-                floor[metric] = max(floor.get(metric, threshold), threshold)
-                slack[metric] = 0.0
+        allow_model = lambda model, tier=tier: allow(tier, model)
+        contract_admit = _admits(name, tier, evidence, rejected)
+        avail_admit = _availability_admit(contract_admit, unavailable)
         receipt: list[dict] = []
-        picked = members(
+        # Floor qualification is a solve without the availability row, so a
+        # dead below-floor model cannot be mistaken for a floor member.
+        # (ADR 0002: keep measured and unavailable candidates in the receipt;
+        # trigger on the feasible set, not on a reason string.)
+        qualified = members(
             ladders, floor, mix,
-            allow=lambda model, tier=tier: allow(tier, model),
+            allow=allow_model,
             free_models=free_models,
             caps=(caps or {}).get(role),
             slack=slack,
-            admit=_admits(name, tier, evidence, rejected, unavailable),
+            admit=contract_admit,
             report=receipt,
         )
+        skip = set(unavailable or ())
+        for item in receipt:
+            item["floor_qualified"] = bool(item.get("admitted"))
+            item["available"] = item.get("model") not in skip
+        picked = [
+            (model, effort) for model, effort in qualified
+            if model not in skip
+        ]
+        # When every floor-qualified member has availability 0, lower the
+        # quality floor (not the availability row) to the best live score
+        # and re-solve. A floor that nobody reached — live or dead — stays
+        # infeasible: that is a missing measurement, not a cooldown.
+        relaxed = False
+        relaxed_floor = None
+        relaxation = {}
+        if not picked and qualified:
+            retry, retry_receipt, relaxed_floor = _fill_live_siblings(
+                ladders, floor, mix, allow_model, avail_admit, skip,
+                free_models=free_models,
+                caps=(caps or {}).get(role),
+                slack=0.0,
+            )
+            if retry:
+                picked = retry
+                receipt = retry_receipt
+                relaxed = True
+        # A tier with a single live member has no fallback inside the tier.
+        # Lower the floor by one more measured resolution step (the roster's
+        # own smallest gap) and re-solve, keeping the original members.
+        if len(picked) < 2 and not relaxed:
+            wider = slack
+            if isinstance(slack, dict):
+                wider = {k: (v or 0) + (v or assign_resolution(ladders) or 0) for k, v in slack.items()}
+            elif isinstance(slack, (int, float)):
+                step = assign_resolution(ladders) or 0
+                wider = float(slack) + float(step)
+            # The retry is a second solve. Its receipt is merged onto the
+            # first so a model kept only by the wider slack is admitted in
+            # the stored members, while the original floor qualification
+            # stays on its own fields.
+            retry_receipt: list[dict] = []
+            retry = members(
+                ladders, floor, mix,
+                allow=allow_model,
+                free_models=free_models,
+                caps=(caps or {}).get(role),
+                slack=wider,
+                admit=avail_admit,
+                report=retry_receipt,
+            )
+            merged = []
+            seen = set()
+            for model, effort in list(picked) + list(retry):
+                if model in seen or model in skip:
+                    continue
+                seen.add(model)
+                merged.append((model, effort))
+            if len(merged) > len(picked):
+                picked = merged
+                relaxed = True
+                receipt = _merge_widened_receipt(receipt, retry_receipt, skip)
+                # The widened solve admits every kept member at ``floor - wider``
+                # on each construct, so that is the floor this tier was filled
+                # at. The best live score belongs to the availability relaxation.
+                relaxed_floor = (
+                    {key: floor[key] - wider[key] for key in floor}
+                    if isinstance(floor, dict) else float(floor) - float(wider)
+                )
+                relaxation = {
+                    "relaxed": RESOLUTION_WIDENED,
+                    "reason": RESOLUTION_WIDENED_REASON,
+                }
         if constraints is not None:
             evidence_receipt = {
                 "router": name,
                 "tier": tier,
                 "role": role,
                 "feasible": bool(picked),
-                "floor": (
+                "floor": _jsonable(
                     dict(floor) if isinstance(floor, dict) else floor
                 ),
-                "slack": (
+                "slack": _jsonable(
                     dict(slack) if isinstance(slack, dict) else slack
                 ),
                 "kept": [model for model, _ in picked],
-                "members": receipt,
+                "members": _jsonable(receipt),
             }
+            if relaxed:
+                evidence_receipt.update(_relaxation_note(
+                    name, tier,
+                    [model for model, _ in picked],
+                    relaxed_floor, role=role, **relaxation,
+                ))
             if anchor_contract:
                 # The anchor's vector set the floor, but the anchor itself is
                 # not a member of this tier: keep the per-candidate evidence
@@ -981,6 +1357,12 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             _record_advertised(constraints, name, tier, picked, evidence)
         if picked:
             out[tier] = picked
+            if relaxed and gaps is not None:
+                gaps.append(_relaxation_note(
+                    name, tier,
+                    [model for model, _ in picked],
+                    relaxed_floor, role=role, **relaxation,
+                ))
             continue
         if gaps is not None:
             reported = (
@@ -1005,9 +1387,8 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     "reasons": anchor_contract,
                 }
             gaps.append(gap)
-    # ``--micro`` is an explicit operator choice, separate from automatic
-    # exploration. It remains limited to the light tier and is never added to
-    # complex or reasoning tiers by the unmeasured-candidate report.
+    # ``--micro`` is an operator override, not a template: keep the named light
+    # models in front even when the roster has not measured them yet.
     light = T_SIMPLE if name == "auto" else "SIMPLE"
     if micro and light in out:
         chosen = [model for model in micro if model not in dict(out[light])]
@@ -1028,9 +1409,8 @@ def auto_tiers(
     gaps=None,
     evidence=None,
     merged=None,
-    unavailable=(),
 ):
-    """Build compact custom auto-tier seeds from role models, light models and media groups."""
+    """auto tiers."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     specialized = specialized or {}
     return _compact({
@@ -1041,7 +1421,7 @@ def auto_tiers(
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
-            evidence, None, merged, unavailable,
+            evidence, None, merged,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -1052,7 +1432,7 @@ def auto_tiers(
 
 
 def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
-    """Build the four shipped classifier-tier seeds from role and light-model assignments."""
+    """classify tiers."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     return _compact({
         "SIMPLE": [(budget, "medium"), (micro[0], "low"), (micro[1], "low"), (primary, "low")],
@@ -1248,7 +1628,6 @@ def routers(
     merged=None,
     exploration=(),
     unavailable=(),
-    quality_floors=None,
 ):
     """Map router name -> tier spec.
 
@@ -1257,26 +1636,31 @@ def routers(
     keeps that padding from shrinking a tier's declared window, and
     ``specialized`` supplies the image/video generators that only their own tiers
     may route to. A tier nothing measured supports is withheld, never templated.
+    ``unavailable`` is the set of groups whose availability is 0 this tick:
+    they are compiled at ``x[m] = 0``. A text tier whose floor-qualified
+    members are all unavailable is re-solved at the best live candidate's
+    score so a live sibling can fill it. A floor nobody reached stays
+    withheld.
     """
     media = {name for names in (specialized or {}).values() for name in names}
 
     def allow(tier, name):
         # A text chain must never fall back to an image generator, and a media
         # tier must never fall back to a chat model.
-        """Keep media generators in media tiers and out of text-tier fallback chains."""
+        """allow."""
         return name in media if tier in MEDIA_TIERS else name not in media
 
     task_ladders = task_ladders or {}
     task_floors = task_floors or {}
     task_caps = task_caps or {}
 
-    def score_map(name) -> dict:
+    def score_map(name):
         # The task scale is the measurement when the caller supplied one. The
         # aggregate index is a single published dimension, not a composite of
         # task scores; a dimension a model did not report is missing, never
         # averaged in as a zero.
-        """Use an explicit tier task ladder when supplied, otherwise the aggregate model ladders."""
-        return (task_ladders.get(name) or {}) if name in task_ladders else (ladders or {})
+        """score map."""
+        return task_ladders.get(name) if name in task_ladders else ladders
 
     maps = {
         # The top tier is placed on the same task vector as the rest of the
@@ -1285,7 +1669,7 @@ def routers(
         # on the published aggregate.
         "auto": auto_tiers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
-            specialized, free_models, gaps, evidence, merged, unavailable,
+            specialized, free_models, gaps, evidence, merged,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -1310,10 +1694,9 @@ def routers(
                 gaps=gaps,
                 evidence=evidence,
                 anchors=(anchors or {}).get(name),
-                unavailable=unavailable,
                 constraints=constraints,
                 merged=merged,
-                quality_floors=quality_floors,
+                unavailable=unavailable,
             )
             for name, tier_map in maps.items()
         }
@@ -1325,7 +1708,9 @@ def routers(
                 # cost win for routed work, but the classifier needs stable,
                 # predictable labels, not the cheapest model that answers.
                 () if name == "auto-classify" else free_models,
-                admit=_grow_admit(name, evidence, excluded, unavailable),
+                admit=_availability_admit(
+                    _grow_admit(name, evidence, excluded), unavailable,
+                ),
                 caps=(
                     lambda tier, plan=TIER_FLOORS.get(name, {}),
                     here=task_caps.get(name) or caps or {}:
@@ -1333,10 +1718,22 @@ def routers(
                 ),
                 router=name,
                 constraints=constraints,
-                unavailable=unavailable,
             )
             for name, tier_map in maps.items()
         }
+    # Availability is compiled before the contract pass. A dead template
+    # member may also fail its contract; removing it first would erase the
+    # empty tier and prevent the live-sibling refill from seeing the gap.
+    maps = {
+        name: _enforce_availability(
+            name, tier_map, unavailable,
+            ladders=score_map(name), mix=mix, allow=allow,
+            caps=task_caps.get(name) or caps,
+            evidence=evidence, excluded=excluded, gaps=gaps,
+        )
+        for name, tier_map in maps.items()
+    }
+
     if ladders:
         # The classification group keeps its deliberate order: it needs
         # predictable labels, and its own model is pinned by configuration.
@@ -1352,7 +1749,15 @@ def routers(
     if exploration:
         maps = {
             name: add_exploration(
-                name, tier_map, exploration, constraints,
+                name, tier_map, exploration, evidence, constraints,
+            )
+            for name, tier_map in maps.items()
+        }
+        # Keep the exploration receipt for every text tier, including a seeded
+        # tier; callers need one auditable entry per admitted slot.
+        maps = {
+            name: seed_missing_tiers(
+                name, tier_map, exploration, evidence, constraints,
             )
             for name, tier_map in maps.items()
         }
@@ -1363,9 +1768,7 @@ def routers(
         # tool contract is removed here too, and an emptied tier is withheld
         # rather than published with a fallback that would violate it.
         maps = {
-            name: _enforce_contracts(
-                name, tier_map, evidence, excluded, unavailable
-            )
+            name: _enforce_contracts(name, tier_map, evidence, excluded)
             for name, tier_map in maps.items()
         }
         # The final map is the one written, so it is also the one whose
@@ -1400,31 +1803,79 @@ def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
     return kept
 
 
-def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None,
-                       unavailable=()) -> dict:
-    """Compile contract and availability rows across every published tier."""
-    unavailable = set(unavailable or ())
+def _enforce_availability(
+    router: str, tier_map: dict, unavailable=(), *,
+    ladders=None, mix=None, allow=None, caps=None, evidence=None,
+    excluded=None, gaps=None,
+) -> dict:
+    """Drop availability-0 members; refill an emptied text tier with a live sibling.
+
+    This is the same membership program as :func:`derived_tiers`, applied to
+    template paths that never entered it. Media tiers are left as measured.
+    A text tier that still has a live member keeps those members, in order.
+    A text tier whose selected members all have availability 0 is re-solved
+    at the best live candidate's score; if nothing live remains, or the
+    tier had no members to begin with, it is withheld.
+    """
+    skip = set(unavailable or ())
+    if not skip:
+        return tier_map
+    out = {}
+    for tier, entries in (tier_map or {}).items():
+        if is_media(router, tier):
+            out[tier] = entries
+            continue
+        kept = [
+            entry for entry in (entries or [])
+            if member_name(entry) not in skip
+        ]
+        if kept:
+            out[tier] = kept
+            continue
+        dropped = [
+            entry for entry in (entries or [])
+            if member_name(entry) in skip
+        ]
+        if not dropped or not serves_text(router, tier) or not ladders:
+            continue
+        allow_model = (lambda model, t=tier: allow(t, model)) if allow else None
+        admit = _availability_admit(
+            _admits(router, tier, evidence, excluded), skip,
+        )
+        filled, _, relaxed_floor = _fill_live_siblings(
+            ladders, None, mix, allow_model, admit, skip,
+            caps=(caps or {}).get((TIER_FLOORS.get(router) or {}).get(tier)),
+        )
+        if filled:
+            out[tier] = filled
+            if gaps is not None:
+                gaps.append(_relaxation_note(
+                    router, tier,
+                    [model for model, _ in filled],
+                    relaxed_floor,
+                ))
+    return out
+
+
+def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None) -> dict:
+    """Drop tier entries whose deployment cannot satisfy the tier contract."""
     kept: dict = {}
     for tier, entries in tier_map.items():
         contract = enforced_contract(router, tier)
-        if contract is None and not unavailable:
+        if contract is None:
             kept[tier] = entries
             continue
         survivors = []
         for model, effort in entries:
-            reasons = []
-            if model in unavailable:
-                reasons.append("availability_zero")
-            if contract is not None:
-                reasons.extend(contracts.verdict(contract, evidence.get(model)) or [])
+            reasons = contracts.verdict(contract, evidence.get(model))
             if reasons:
                 if excluded is not None:
                     excluded.append({
                         "router": router,
                         "tier": tier,
                         "model": model,
-                        **({"contract": contract["version"]} if contract else {}),
-                        "reasons": list(reasons or []),
+                        "contract": contract["version"],
+                        "reasons": list(reasons),
                     })
                 continue
             survivors.append((model, effort))
@@ -1501,7 +1952,7 @@ def _cheap_first(tier_map: dict, mix, ladders: dict, free_models=(),
             ordered[tier] = entries
             continue
         def rank(item, mix=mix):
-            """Order already-admitted tier entries by proven-free priority and measured run cost."""
+            """rank."""
             model, effort = item
             cost = _run_cost(
                 model, effort, ladders, prices, measured, scored_via, mix
@@ -1519,16 +1970,8 @@ def clamp_effort(effort: str | None, allowed) -> str | None:
     ladder: a model may only accept low/high/max. Sending medium or xhigh to it
     is a 400 at request time, so an unsupported rung is moved to the nearest
     declared one, preferring the higher rung on a tie.
-    An empty declaration set means this deployment accepts no effort parameter
-    at all, so no solved rung is safe for it.
     """
-    if not effort:
-        return None
-    if allowed is None:
-        return effort
-    if not allowed:
-        return None
-    if effort in allowed:
+    if not effort or not allowed or effort in allowed:
         return effort
     try:
         position = EFFORT_ORDER.index(effort)
@@ -1563,19 +2006,14 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
             public = strip_routing_suffix(model)
             if not public or public in seen:
                 continue
-            if model in supports:
-                allowed = supports[model]
-            else:
-                allowed = supports.get(public)
-            published_effort = clamp_effort(effort, allowed)
-            if effort and allowed is not None and published_effort is None:
-                continue
             seen.add(public)
             published_names.append(public)
             published_configs.append({
                 "model_name": public,
                 "litellm_params": (
-                    {"reasoning_effort": published_effort} if published_effort else {}
+                    {"reasoning_effort": clamp_effort(
+                        effort, supports.get(model) or supports.get(public))}
+                    if effort else {}
                 ),
             })
         tiers[name] = published_names

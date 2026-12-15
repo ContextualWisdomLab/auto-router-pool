@@ -1,6 +1,6 @@
 # 0005. An unmeasured model enters through an exploration slot
 
-- Status: accepted, operational append-to-tier rule superseded by ADR 0011
+- Status: accepted
 - Date: 2026-12-08
 
 ## Context
@@ -21,35 +21,34 @@ explicit rule, never filled with a zero.
 
 ## Decision
 
-`cli.exploration_groups` continues to discover reachable, chat-capable stealth
-and free groups that lack a benchmark ladder. Discovery is bounded in the plan
-receipt by `MAX_EXPLORATION_REPORT_CANDIDATES` and reports candidates separately
-from scored members. It does **not** append them to production tier maps or seed
-empty tiers.
+`tiers.add_exploration` appends unmeasured models to each **text** tier through a
+bounded exploration slot:
 
-LiteLLM selects members within a tier randomly. Appending an unmeasured model
-last therefore does not limit its traffic share or make it a lower-priority
-fallback. Production tier membership requires a measured ladder satisfying the
-tier's full quality vector, effort, capability, and availability constraints.
-The candidate remains registered and can be measured through a separately
-selected direct-model evaluation; no traffic is routed to it automatically.
+- At most `EXPLORATION_PER_TIER` (2) models per tier.
+- Appended last, so they never displace a measured, score-equal member.
+- The tier's output/tool contract is still a hard coefficient: a tool tier
+  admits only a model whose inventory verdict is empty. With no inventory the
+  model is not admitted to a contracted tier.
+- Media tiers (`IMAGE`, `VIDEO`) are never an exploration target.
+- Each admission is written to `constraints` as an `exploration` receipt, with
+  the reason `unmeasured model admitted through the exploration slot; not a
+  score-equal member`.
+- The plan's candidate list stays unchanged: the slot is a tier membership, not
+  a fabricated score, and the next plan can compare the model on real scores
+  once traffic has measured it.
 
-This decision supersedes the operational append-to-tier rule and automatic
-traffic share described when this ADR was first accepted. The no-fabricated-score
-rule, discovery, reachability probe, per-tier capability contracts, bounded
-reporting, and explicit provenance remain in force. Explicit operator `--micro`
-settings and leaf model routes are separate choices and are not rewritten by the
-exploration report.
+The caller (`cli.plan`) supplies stealth groups and unmeasured free groups that
+are chat-capable and absent from the AA ladder. `grow` still maximises the
+measured membership inside the tier's score cell; the exploration slot is added
+after growth, so widening the score band is never the way a tier gets bigger.
 
 ## Consequences
 
-- Unmeasured routes remain visible and reachable for an operator-selected
-evaluation, but cannot take ordinary production tier traffic before they have
-quality evidence.
-- `exploration_candidates` receipts are not tier membership and do not increase
-a tier's redundancy count or create fallback/handoff edges.
-- If measured candidates cannot fill a tier's complete construct floor, the tier
-is withheld and reported; an empty tier is never filled with an unmeasured name.
-- There is no automatic live exploration route in this repository. Adding one
-requires a separate, explicit traffic-cohort design and verification; a custom
-tier in the existing random router is not an isolated cohort.
+- Stealth and unmeasured free models are routable and measurable instead of
+  silently absent.
+- A tier's member count grows by at most two per plan, and only for models that
+  pass the tier's contract.
+- The slot's members are not score-equal. They are named in the receipt, and an
+  operator reading a plan can tell exploration from membership.
+- The first tick routes a share of traffic to an unmeasured model. That is the
+  price of measuring it; the slot is bounded and last.

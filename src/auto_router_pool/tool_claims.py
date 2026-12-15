@@ -198,14 +198,12 @@ def fetch(name: str) -> dict:
 
 
 def _stamp(seconds: float) -> str:
-    """Format a Unix timestamp as the UTC stamp stored in the claims cache."""
     return datetime.datetime.fromtimestamp(
         seconds, datetime.timezone.utc
     ).isoformat()
 
 
 def _age_hours(stamp, now: float) -> float | None:
-    """Return the non-negative cache age in hours, or ``None`` for bad stamps."""
     try:
         value = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
         if value.tzinfo is None:
@@ -216,7 +214,6 @@ def _age_hours(stamp, now: float) -> float | None:
 
 
 def load(home) -> dict:
-    """Read the claims cache and return an empty mapping when it is malformed."""
     cache = jsonstore.read(Path(home) / CACHE_NAME, {}) or {}
     return cache if isinstance(cache, dict) else {}
 
@@ -359,7 +356,6 @@ def refresh(home, *, force: bool = False, prices=None, fetcher=None,
 
 
 def _source_report(cache: dict) -> dict[str, dict]:
-    """Summarize fetched source counts and timestamps for a cache report."""
     report = {}
     sources = cache.get("sources") if isinstance(cache, dict) else None
     if not isinstance(sources, dict):
@@ -467,7 +463,6 @@ def record(client, rows: list[dict], home, *, apply: bool = False,
 
 
 def _quote(identifier: str) -> str:
-    """Percent-encode a model identifier for a URL path segment."""
     return urllib.parse.quote(identifier, safe="")
 
 

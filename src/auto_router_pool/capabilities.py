@@ -41,7 +41,7 @@ MODE_ENDPOINTS = {
 
 
 def _strings(value) -> list[str]:
-    """Normalize a scalar or collection of declared values into nonempty strings."""
+    """ strings."""
     if isinstance(value, str):
         return [value]
     if isinstance(value, (list, tuple, set)):

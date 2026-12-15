@@ -41,7 +41,7 @@ TUNED_KEYS = (
 
 
 def _percentile(values: list[float], fraction: float) -> float | None:
-    """Return a bounded nearest-rank quantile, or None when no samples were observed."""
+    """ percentile."""
     if not values:
         return None
     ordered = sorted(values)
@@ -78,7 +78,7 @@ PERMANENT_WORDS = (
 
 
 def _error_information(entry: dict) -> dict:
-    """Decode structured error metadata, returning no evidence for malformed values."""
+    """ error information."""
     metadata = entry.get("metadata")
     if isinstance(metadata, str):
         try:
@@ -161,7 +161,7 @@ def summarise(entries: list[dict]) -> dict:
 
 
 def _retries(p: float) -> int:
-    """Choose the smallest retry count up to three that reaches the configured survival target."""
+    """ retries."""
     if p <= 0:
         return 0
     for retries in range(0, 4):
@@ -171,7 +171,7 @@ def _retries(p: float) -> int:
 
 
 def _clamp(value: float, low: float, high: float) -> int:
-    """Round a proposed setting and restrict it to the inclusive policy bounds."""
+    """ clamp."""
     return int(min(high, max(low, round(value))))
 
 

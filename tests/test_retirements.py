@@ -18,7 +18,6 @@ class FakeClient:
     def post(self, path, body=None, timeout=None):
         self.calls.append((path, body))
         if path == "/config/update":
-            assert body is not None
             self.aliases = body["router_settings"]["model_group_alias"]
         return {"ok": True}
 

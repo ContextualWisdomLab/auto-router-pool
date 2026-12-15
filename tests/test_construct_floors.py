@@ -14,42 +14,6 @@ def rung(index, **dims):
 class ConstructFloorTest(unittest.TestCase):
     """#51: every required construct is a row of the admission program."""
 
-    def test_independent_quality_floor_is_retained_without_double_slack(self):
-        ladders = {
-            "cheap": {"max": {"index": 50, "in": 0.1, "out": 0.1,
-                                 "dims": {"code": 80, "agentic": 80, "suitability": 79}}},
-            "qualified": {"max": {"index": 50, "in": 1, "out": 1,
-                                     "dims": {"code": 80, "agentic": 80, "suitability": 80}}},
-            "unknown": {"max": {"index": 50, "in": 0, "out": 0,
-                                   "dims": {"code": 80, "agentic": 80}}},
-        }
-        receipt = []
-        built = tiers.derived_tiers(
-            "auto", {tiers.T_CODE: []}, ladders,
-            {"primary": {"code": 80, "agentic": 80}},
-            {"in": 20, "out": 5}, lambda tier, model: True,
-            quality_floors={"suitability": 80}, constraints=receipt,
-        )
-        self.assertEqual(built[tiers.T_CODE], [("qualified", "max")])
-        self.assertEqual(receipt[0]["slack"]["suitability"], 0)
-        grown = assign.grow(built, ladders)
-        self.assertEqual(grown[tiers.T_CODE], [("qualified", "max")])
-
-    def test_independent_evaluations_do_not_invent_a_linked_task_scale(self):
-        """Aggregate plus independent quality can be constrained without a base form."""
-        ladders = {
-            "cheap": {"max": {"index": 50, "in": 0.1, "out": 0.1,
-                                 "dims": {"intel": 50, "suitability": 79}}},
-            "good": {"max": {"index": 50, "in": 1, "out": 1,
-                                "dims": {"intel": 50, "suitability": 80}}},
-        }
-        built = tiers.derived_tiers(
-            "auto", {tiers.T_CODE: []}, ladders, {"primary": 50},
-            {"in": 20, "out": 5}, lambda tier, model: True,
-            quality_floors={"suitability": 80},
-        )
-        self.assertEqual(built[tiers.T_CODE], [("good", "max")])
-
     def test_a_cheap_candidate_that_never_measured_agentic_is_not_admitted(self):
         # The anchor's rung reports code only. The old tier narrowed itself to
         # code and admitted the cheapest candidate, which had measured code but

@@ -17,7 +17,7 @@ def row(name, identifier, route="openai/gpt", mode="chat", **info):
     }
 
 
-def verified(status) -> dict:
+def verified(status):
     return {"tool_calling": {"status": status, "verified": True}}
 
 
@@ -317,13 +317,13 @@ class VerifyTest(unittest.TestCase):
         # round-trip. The denial is re-measured before it is allowed to do
         # that; a denial the whole group agrees on is left alone, because
         # nothing contradicts it.
-        denied: dict = {
+        denied = {
             "tool_calling": {
                 "status": "unsupported", "verified": True, "method": "forced",
                 "reason": "http_400",
             }
         }
-        proven: dict = {
+        proven = {
             "tool_calling": {
                 "status": "supported", "verified": True, "method": "forced",
                 "reason": "ok",
@@ -389,6 +389,7 @@ class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_overlay_maps_verified_results_without_gateway_write(self):
         rows = [
             row("supported", "dep-supported"),
+            row("supported-alias", "dep-supported"),
             row("unsupported", "dep-unsupported"),
             row("unknown", "dep-unknown"),
             row("advertised", "dep-advertised", supports_function_calling=True),
@@ -406,6 +407,7 @@ class PreviewEvidenceTest(unittest.TestCase):
         cli.apply_preview_tool_evidence(rows, report)
         evidence = cli.role_tool_evidence(rows)
         self.assertEqual(evidence["supported"], 1.0)
+        self.assertEqual(evidence["supported-alias"], 1.0)
         self.assertEqual(evidence["unsupported"], 0.0)
         self.assertIsNone(evidence["unknown"])
         self.assertIsNone(evidence["advertised"])

@@ -102,9 +102,8 @@ unsupported and an absent field is unknown. For a reasoning-required contract,
 every unblocked deployment in the group must have affirmative evidence; unknown
 and negative values compile to the named `reasoning_unknown:<deployment>` or
 `reasoning_unsupported:<deployment>` exclusion. No reasoning score is averaged
-into this row, and no model name is used to infer it. Unmeasured exploration
-candidates are reported separately and do not enter production tiers; capability
-claims alone cannot satisfy a tier's measured quality floor.
+into this row, no model name is used to infer it, and exploration does not bypass
+the contract.
 
 `supports_reasoning` and effort options may be copied only from a provider-matched
 models.dev model record. That catalogue is provider-keyed; its record does not

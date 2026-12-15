@@ -160,11 +160,8 @@ class VerdictTest(unittest.TestCase):
     def test_the_probe_payload_is_minimal_and_named(self):
         method, path, body = endpoints.request("m", "tts")
         self.assertEqual(path, "/v1/audio/speech")
-        assert isinstance(body, dict)
         self.assertEqual(body["model"], "m")
-        audio = endpoints.request("m", "stt")[2]
-        assert isinstance(audio, tuple)
-        raw, content_type = audio
+        raw, content_type = endpoints.request("m", "stt")[2]
         self.assertIn("multipart/form-data", content_type)
         self.assertIn(b"RIFF", raw)
 

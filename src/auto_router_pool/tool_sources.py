@@ -53,7 +53,6 @@ from pathlib import Path
 import re
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -110,14 +109,14 @@ ROW_ID_FIELDS = (
 
 
 def _now_iso(now: float | None = None) -> str:
-    """Format the supplied epoch time, or the current time, as an ISO UTC timestamp."""
+    """Auto-generated docstring."""
     return datetime.datetime.fromtimestamp(
         time.time() if now is None else now, datetime.timezone.utc
     ).isoformat()
 
 
 def _atomic(path: Path, value) -> None:
-    """Persist sorted JSON through a temporary sibling and atomically replace the cache file."""
+    """Auto-generated docstring."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
@@ -131,7 +130,7 @@ def _atomic(path: Path, value) -> None:
 
 
 def _get_json(url: str, headers: dict | None = None) -> dict:
-    """Fetch a size-limited JSON object using the catalogue timeout and caller headers."""
+    """Auto-generated docstring."""
     request = urllib.request.Request(
         url, headers={"User-Agent": "auto-router-pool/tool-calling", **(headers or {})}
     )
@@ -146,7 +145,7 @@ def _get_json(url: str, headers: dict | None = None) -> dict:
 
 
 def _cache_path(home: Path, name: str) -> Path:
-    """Locate a named source snapshot beneath the tool-calling cache directory."""
+    """Auto-generated docstring."""
     return Path(home) / "tool-calling-sources" / f"{name}.json"
 
 
@@ -162,7 +161,7 @@ def load_sources(home: Path, *, refresh: bool = False, fetch=None,
     key is not configured is skipped explicitly, not reported as an error.
     """
     fetch = fetch or _get_json
-    configured_keys: dict = dict(os.environ) if keys is None else keys
+    keys = os.environ if keys is None else keys
     timestamp = time.time() if now is None else float(now)
     payloads: dict = {}
     status: dict = {}
@@ -170,7 +169,7 @@ def load_sources(home: Path, *, refresh: bool = False, fetch=None,
         _load_one(name, url, None, home, payloads, status, fetch, timestamp,
                   refresh, "plain")
     for spec in PROVIDER_SOURCES:
-        key = str(configured_keys.get(spec["key_env"]) or "")
+        key = str(keys.get(spec["key_env"]) or "")
         if not key:
             status[spec["name"]] = {
                 "url": spec["url"], "state": "skipped",
@@ -187,7 +186,7 @@ def load_sources(home: Path, *, refresh: bool = False, fetch=None,
 def _load_one(name: str, url: str, headers: dict | None, home: Path,
               payloads: dict, status: dict, fetch, timestamp: float,
               refresh: bool, kind: str) -> None:
-    """Load a fresh source snapshot or retain stale cached evidence when refresh fails."""
+    """Auto-generated docstring."""
     path = _cache_path(home, name)
     cached = None
     cached_at = 0.0
@@ -211,7 +210,7 @@ def _load_one(name: str, url: str, headers: dict | None, home: Path,
         payloads[name] = payload
         status[name] = {"url": url, "state": "fetched", "models": _size(name, payload)}
     except (OSError, ValueError, TypeError, TimeoutError,
-            urllib.error.URLError) as error:
+            urllib.request.URLError) as error:
         if cached is not None:
             payloads[name] = cached
             status[name] = {
@@ -247,7 +246,7 @@ def _fetch_payload(fetch, url: str, headers: dict | None, kind: str) -> dict:
 
 
 def _size(name: str, payload: dict) -> int:
-    """Count model records using the source catalogue's declared container shape."""
+    """Auto-generated docstring."""
     if name == "models_dev":
         return sum(
             len((entry or {}).get("models") or {})
@@ -279,7 +278,7 @@ def _variants(*values) -> set[str]:
 
 def _add(index: dict, keys: set[str], truth: bool, source: str,
          model_id: str) -> None:
-    """Index a source model's tool-support claim under each normalized identity key."""
+    """Auto-generated docstring."""
     for key in keys:
         index.setdefault(key, []).append((truth, source, model_id))
 
@@ -387,7 +386,7 @@ def _lookup(index: dict, keys: set[str]) -> tuple[bool, str, str] | None:
 
 
 def row_keys(row: dict) -> set[str]:
-    """Collect normalized model identities from registry metadata, upstream route and public name."""
+    """Auto-generated docstring."""
     info = row.get("model_info") or {}
     params = row.get("litellm_params") or {}
     values = [info.get(name) for name in ROW_ID_FIELDS]
@@ -536,7 +535,7 @@ def plan(rows: list[dict], payloads: dict, checked_at: str) -> dict:
 
 
 def _patch(row_action: dict) -> dict:
-    """Build a positive advertised-tool metadata patch with source and timestamp provenance."""
+    """Auto-generated docstring."""
     record = {
         "source": row_action["source"],
         "model": row_action["source_model"],

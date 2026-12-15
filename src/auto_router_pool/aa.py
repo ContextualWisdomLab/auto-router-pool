@@ -8,9 +8,7 @@ as an empty result, otherwise a newly registered model would be dropped silently
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 import re
 import time
 import urllib.error
@@ -25,8 +23,8 @@ NEGATIVE_TTL = 24 * 3600
 MARKERS = ('"initialModels":[', '"models":[')
 # Bumped when the parsed shape gains a fact a cached entry may be missing, so an
 # old cache entry is refetched instead of being read as "the fact is absent".
-# 4: reject nonfinite aggregate and task measurements on the routing path.
-CACHE_SCHEMA = 4
+# 2: ``open_weights`` / ``license``.
+CACHE_SCHEMA = 2
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -40,7 +38,7 @@ TASK_FIELDS = (
     "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
     "lcr", "omniscience", "frontierCode", "frontierCode20",
     "frontierphysics", "apexAgents", "analystAgent", "vials",
-    "mkaClimbWsr", "automationBenchPartialScore",
+    "mkaClimbWsr",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
 
@@ -54,51 +52,12 @@ def parse_variants(html: str, slug: str) -> dict[str, dict]:
     return parse_page(html, slug)[0]
 
 
-def _finite(value: object) -> bool:
-    """Return whether ``value`` is a finite numeric scalar, excluding booleans."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+def parse_page(html: str, slug: str) -> tuple[dict[str, dict], int]:
+    """``(variants, listed)`` -- ``listed`` counts entries for this model.
 
-
-def _numeric_fields(value: object, path: str = "") -> list[dict]:
-    """Collect finite numeric leaves with their source paths, without coercion."""
-    if isinstance(value, dict):
-        rows: list[dict] = []
-        for key, child in value.items():
-            child_path = f"{path}.{key}" if path else str(key)
-            rows.extend(_numeric_fields(child, child_path))
-        return rows
-    if isinstance(value, list):
-        rows = []
-        for index, child in enumerate(value):
-            rows.extend(_numeric_fields(child, f"{path}[{index}]"))
-        return rows
-    if _finite(value):
-        return [{"path": path, "value": value}]
-    return []
-
-
-def _field_inventory(value: object, path: str = "") -> list[dict]:
-    """Record null and nonnumeric leaves separately from measured numbers."""
-    if isinstance(value, dict):
-        rows: list[dict] = []
-        for key, child in value.items():
-            child_path = f"{path}.{key}" if path else str(key)
-            rows.extend(_field_inventory(child, child_path))
-        return rows
-    if isinstance(value, list):
-        rows = []
-        for index, child in enumerate(value):
-            rows.extend(_field_inventory(child, f"{path}[{index}]"))
-        return rows
-    if value is None:
-        return [{"path": path, "status": "absent"}]
-    if not _finite(value):
-        return [{"path": path, "status": "unknown"}]
-    return []
-
-
-def _model_rows(html: str) -> list[dict]:
-    """Decode the published comparison population without score eligibility filters."""
+    ``listed`` is non-zero when the page carries the model but no scored rung
+    yet, which is a published-but-unscored model rather than a missing one.
+    """
     text = html.replace("\\", "")
     for marker in MARKERS:
         pos = text.find(marker)
@@ -109,55 +68,7 @@ def _model_rows(html: str) -> list[dict]:
 
     start = pos + text[pos:].index(":[") + 1  # land on '['
     models, _ = json.JSONDecoder().raw_decode(text[start:])
-    if not isinstance(models, list) or any(not isinstance(row, dict) for row in models):
-        raise LayoutError("missing_array")
-    return models
 
-
-def numerical_population(html: str, *, source_url: str | None = None,
-                         fetched_at: float | None = None) -> dict:
-    """Inventory every published numerical row, including unindexed models.
-
-    This is a source-snapshot census, not proof that the publisher's entire
-    catalogue appeared on one page. No routing eligibility or units are inferred.
-    """
-    rows = _model_rows(html)
-    population: dict[str, dict] = {}
-    unresolved = []
-    digest = hashlib.sha256(html.encode()).hexdigest()
-    for position, row in enumerate(rows):
-        slug = row.get("slug")
-        effort_info = row.get("effort")
-        effort = effort_info.get("slug") if isinstance(effort_info, dict) else None
-        if not isinstance(slug, str) or not slug.strip() or not isinstance(effort, str) or not effort.strip():
-            unresolved.append({"row": position, "reason": "measurement_identity_incomplete"})
-            continue
-        if effort in population.get(slug, {}):
-            raise LayoutError("duplicate_measurement_identity")
-        numeric_fields = _numeric_fields(row)
-        population.setdefault(slug, {})[effort] = {
-            "numeric": {key: value for key, value in row.items() if _finite(value)},
-            "numeric_fields": numeric_fields,
-            "tasks": {field: row[field] for field in TASK_FIELDS if _finite(row.get(field))},
-            "field_inventory": _field_inventory(row),
-            "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
-                       "payload_sha256": digest},
-        }
-    return {"population": population, "unresolved": unresolved,
-            "rows_total": len(rows),
-            "rows_identified": sum(len(variants) for variants in population.values()),
-            "scope": "published_comparison_snapshot", "catalogue_complete": False,
-            "payload_sha256": digest}
-
-
-def parse_page(html: str, slug: str, *, source_url: str | None = None,
-               fetched_at: float | None = None) -> tuple[dict[str, dict], int]:
-    """Return scored routing variants and the count of listed unscored rows.
-
-    Use ``numerical_population`` for evidence collection without the aggregate
-    index requirement; this adapter retains the existing routing contract.
-    """
-    models = _model_rows(html)
     variants: dict[str, dict] = {}
     listed = 0
     for model in models:
@@ -175,37 +86,20 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         else:
             continue
         index = model.get("intelligenceIndex")
-        if not _finite(index):
+        if index is None:
             listed += 1
             continue
         effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
         tasks = {
             field: model[field]
             for field in TASK_FIELDS
-            if _finite(model.get(field))
-        }
-        numeric = {
-            field: value for field, value in model.items()
-            if _finite(value)
+            if isinstance(model.get(field), (int, float))
+            and not isinstance(model.get(field), bool)
         }
         variants[effort] = {
             "index": index,
             "in": model.get("price1mInputTokens"),
             "out": model.get("price1mOutputTokens"),
-            "numeric": numeric,
-            "numeric_fields": _numeric_fields(model),
-            "field_inventory": _field_inventory(model) + [
-                {"path": field, "status": "absent"}
-                for field in TASK_FIELDS
-                if field not in model
-            ],
-            "source": {
-                "slug": name,
-                "url": source_url,
-                "fetched_at": fetched_at,
-                "payload_sha256": hashlib.sha256(html.encode()).hexdigest(),
-                "task_fields": sorted(tasks),
-            },
         }
         if tasks:
             variants[effort]["tasks"] = tasks
@@ -250,7 +144,7 @@ def decision_slug(name: str, aliases: dict | None = None) -> str:
 
 
 def _number(pattern, text: str) -> float | None:
-    """Parse one finite decimal from an AA prose pattern."""
+    """ number."""
     match = pattern.search(text)
     if not match:
         return None
@@ -333,7 +227,7 @@ def get_decision_scores(
 
 
 def fetch_page(url: str, timeout: float = 20) -> str:
-    """Fetch one AA page with a bounded timeout."""
+    """fetch page."""
     req = urllib.request.Request(url, headers={"User-Agent": "auto-router-pool/1"})
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.read().decode("utf-8", "replace")
@@ -387,12 +281,7 @@ def get_variants(
         return entry["variants"], None
 
     try:
-        source_url = base + slug
-        fetched_at = time.time()
-        page = fetch(source_url)
-        variants, listed = parse_page(
-            page, slug, source_url=source_url, fetched_at=fetched_at
-        )
+        variants, listed = parse_page(fetch(base + slug), slug)
     except LayoutError:
         return (entry["variants"] if entry else {}), "missing_array"
     except urllib.error.HTTPError as error:
@@ -434,13 +323,6 @@ def get_variants(
 # the two to be equal made a registered model look unmeasured.
 INDEX_TTL = 24 * 3600
 _index_cache: dict[str, object] = {"fetched": 0.0, "slugs": set()}
-
-
-def _cached_slugs() -> set[str]:
-    """Return the cached AA slug set with an explicit structural type."""
-    slugs = _index_cache.get("slugs")
-    return slugs if isinstance(slugs, set) and all(isinstance(x, str) for x in slugs) else set()
-
 # ``registered -> published`` for the slugs this process had to look up, so the
 # tick can report "the page is under another name" instead of leaving the reader
 # to conclude AA never scored the model.
@@ -477,14 +359,12 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     rather than an empty one, because "no slugs" would turn every model into
     ``no_aa_entry``.
     """
-    cached = _cached_slugs()
-    fetched = _index_cache.get("fetched")
-    if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
-        return cached
+    if time.time() - float(_index_cache["fetched"] or 0) < ttl and _index_cache["slugs"]:
+        return _index_cache["slugs"]
     try:
         xml = fetch(base + "/sitemap.xml")
     except Exception:
-        return cached
+        return _index_cache["slugs"] or set()
     slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
     slugs = {slug for slug in slugs if _is_model_page(slug)}

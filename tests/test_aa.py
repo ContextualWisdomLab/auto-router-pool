@@ -1,5 +1,4 @@
 import json
-from email.message import Message
 import unittest
 import urllib.error
 
@@ -14,7 +13,7 @@ def page(models):
 MODELS = [
     {"slug": "brand-2-sol", "effort": {"slug": "max"},
      "intelligenceIndex": 57.3, "price1mInputTokens": 2, "price1mOutputTokens": 10,
-     "livecodebench": 0.81, "tau2": 0.72, "automationBenchPartialScore": 0.66, "name": "ignored text"},
+     "livecodebench": 0.81, "tau2": 0.72, "name": "ignored text"},
     {"slug": "brand-2-sol-high", "effort": {"slug": "high"},
      "intelligenceIndex": 54.9, "price1mInputTokens": 2, "price1mOutputTokens": 10},
     {"slug": "brand-2-sol-low", "effort": {"slug": "low"},
@@ -25,30 +24,6 @@ MODELS = [
 
 
 class ParseTest(unittest.TestCase):
-    def test_numerical_population_keeps_unindexed_and_unroutable_rows(self):
-        """Evidence inventory is independent of the aggregate routing index."""
-        rows = [*MODELS, {"slug": "unindexed", "effort": {"slug": "low"},
-                          "intelligenceIndex": None, "automationBenchPartialScore": 0.8,
-                          "details": {"latency": 12.5}},
-                {"slug": "missing-effort", "gpqa": 0.6}]
-        result = aa.numerical_population(page(rows), source_url="https://example.test/models")
-        entry = result["population"]["unindexed"]["low"]
-        self.assertEqual(entry["tasks"]["automationBenchPartialScore"], 0.8)
-        self.assertIn({"path": "details.latency", "value": 12.5}, entry["numeric_fields"])
-        self.assertFalse(result["catalogue_complete"])
-        self.assertEqual(result["rows_total"], len(rows))
-        self.assertEqual(len(result["unresolved"]), 2)
-
-    def test_duplicate_measurement_identity_is_not_silently_overwritten(self):
-        """Conflicting rows require source reconciliation before census capture."""
-        with self.assertRaises(aa.LayoutError):
-            aa.numerical_population(page([MODELS[0], MODELS[0]]))
-
-    def test_nonfinite_task_scores_are_not_measurements(self):
-        """NaN and infinite values cannot enter task constraints."""
-        variants = aa.parse_variants(page([dict(MODELS[0], gpqa=float("inf"))]), "brand-2-sol")
-        self.assertNotIn("gpqa", variants["max"]["tasks"])
-
     def test_splits_effort_variants(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-sol")
         self.assertEqual(sorted(variants), ["high", "low", "max"])
@@ -57,14 +32,7 @@ class ParseTest(unittest.TestCase):
 
     def test_task_scores_travel_with_each_rung(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-sol")
-        self.assertEqual(variants["max"]["tasks"], {
-            "livecodebench": 0.81, "tau2": 0.72,
-            "automationBenchPartialScore": 0.66,
-        })
-        self.assertEqual(variants["max"]["numeric"]["intelligenceIndex"], 57.3)
-        self.assertEqual(variants["max"]["numeric_fields"][0]["path"], "intelligenceIndex")
-        self.assertIn({"path": "mmmuPro", "status": "absent"}, variants["max"]["field_inventory"])
-        self.assertEqual(variants["max"]["source"]["slug"], "brand-2-sol")
+        self.assertEqual(variants["max"]["tasks"], {"livecodebench": 0.81, "tau2": 0.72})
         self.assertNotIn("tasks", variants["high"])
 
     def test_the_licence_is_copied_from_the_page(self):
@@ -190,7 +158,7 @@ class DecisionFetchTest(unittest.TestCase):
 
     def test_a_404_is_an_unscored_model_not_a_crash(self):
         def fetch(url):
-            raise urllib.error.HTTPError(url, 404, "x", Message(), None)
+            raise urllib.error.HTTPError(url, 404, "x", {}, None)
         scores, errors = aa.get_decision_scores(["clef-flash"], {}, fetch=fetch)
         self.assertEqual(scores, {})
         self.assertEqual(errors, {"clef-flash": "no_aa_entry"})
@@ -208,7 +176,7 @@ class DecisionFetchTest(unittest.TestCase):
 class NotFoundTest(unittest.TestCase):
     def fetch(self, code):
         def call(url):
-            raise urllib.error.HTTPError(url, code, "x", Message(), None)
+            raise urllib.error.HTTPError(url, code, "x", {}, None)
         return call
 
     def test_404_is_a_skip_not_a_layout_break(self):
@@ -324,7 +292,7 @@ class SlugResolutionTest(unittest.TestCase):
         def fetch(url):
             seen.append(url)
             if url.endswith("/nemotron-3-5-super-vl-120b-a12b"):
-                raise urllib.error.HTTPError(url, 404, "missing", Message(), None)
+                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
             return resolved
 
         original = aa.model_index

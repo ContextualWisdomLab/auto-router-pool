@@ -1,6 +1,6 @@
 import unittest
 
-from auto_router_pool import assign, tiers
+from auto_router_pool import assign, contracts, tiers
 
 
 def setUpModule():
@@ -40,8 +40,8 @@ class RedundancyTest(unittest.TestCase):
         self.assertEqual(kept["top"], [("one", "max"), ("two", "high")])
 
     def test_task_anchor_coverage_reports_missing_required_dimensions(self):
-        # Missing constructs are reported per tier; they do not justify using
-        # an unrelated aggregate score as that tier's floor.
+        # A partial task vector must be reported before the caller keeps the
+        # aggregate role program.
         missing = tiers.task_anchor_gaps(
             "auto",
             {"budget": {"agentic": 70.0},
@@ -62,51 +62,6 @@ class RedundancyTest(unittest.TestCase):
                         "science": 70.0},
         }
         self.assertEqual(tiers.task_anchor_gaps("auto", floors), [])
-
-    def test_partial_task_anchors_keep_complete_tiers_and_withhold_incomplete_ones(self):
-        aggregate = {
-            "p": ladder(max=60.0), "m": ladder(max=65.0),
-            "b": ladder(max=30.0), "r": ladder(max=55.0),
-            "task-hero": ladder(max=20.0), "aggregate-hero": ladder(max=99.0),
-        }
-        task = {
-            "p": {"max": {"index": 60.0, "in": 1, "out": 1,
-                           "dims": {"code": 60.0, "agentic": 60.0}}},
-            "m": {"max": {"index": 65.0, "in": 1, "out": 1,
-                           "dims": {"code": 65.0, "agentic": 65.0}}},
-            "b": {"max": {"index": 30.0, "in": 1, "out": 1,
-                           "dims": {"instruction": 30.0}}},
-            "r": {"max": {"index": 55.0, "in": 1, "out": 1,
-                           "dims": {"code": 55.0, "agentic": 55.0}}},
-            "task-hero": {"max": {"index": 20.0, "in": 1, "out": 1,
-                                   "dims": {"code": 90.0, "agentic": 90.0}}},
-            "aggregate-hero": {"max": {"index": 99.0, "in": 1, "out": 1,
-                                        "dims": {"code": 40.0, "agentic": 40.0}}},
-        }
-        gaps, constraints = [], []
-        result = tiers.routers(
-            "p", "m", "b", "r", (), ladders=aggregate, band=2.0,
-            floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
-            task_ladders={"auto": task},
-            task_floors={"auto": {
-                "primary": {"code": 60.0, "agentic": 60.0},
-                "premium": {"code": 65.0, "agentic": 65.0},
-                "budget": {"code": 30.0},
-            }},
-            gaps=gaps, constraints=constraints,
-        )["auto"]
-        code_models = [entry[0] for entry in result[tiers.T_CODE]]
-        self.assertIn("task-hero", code_models)
-        self.assertNotIn("aggregate-hero", code_models)
-        self.assertNotIn(tiers.T_SIMPLE, result)
-        simple_gap = next(gap for gap in gaps if gap["tier"] == tiers.T_SIMPLE)
-        self.assertEqual(simple_gap["missing_evidence"], ["instruction"])
-        code_receipt = next(
-            receipt for receipt in constraints
-            if receipt.get("router") == "auto"
-            and receipt.get("tier") == tiers.T_CODE
-        )
-        self.assertEqual(code_receipt["floor"], {"code": 60.0, "agentic": 60.0})
 
     def test_a_media_tier_is_never_withheld(self):
         # The text fallback tier cannot serve an image request, so withdrawing
@@ -314,30 +269,6 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(self.routers["auto-advisor"]["SIMPLE"][0], ("budget", "medium"))
         self.assertEqual(self.routers["auto-advisor"]["COMPLEX"][0], ("primary", "medium"))
 
-    def test_unavailable_groups_do_not_enter_compiled_tiers(self):
-        ladders = {
-            "p": ladder(max=60.0), "m": ladder(max=65.0),
-            "b": ladder(max=30.0), "r": ladder(max=55.0),
-            "cooling": ladder(max=64.0),
-        }
-        planned = tiers.routers(
-            "p", "m", "b", "r", (), ladders=ladders, band=3.0,
-            floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
-            unavailable={"cooling"},
-        )
-        self.assertNotIn(
-            "cooling",
-            [model for model, _ in tiers.members(
-                ladders, 30.0, unavailable={"cooling"},
-            )],
-        )
-        self.assertFalse(any(
-            model == "cooling"
-            for tier_map in planned.values()
-            for entries in tier_map.values()
-            for model, _ in entries
-        ))
-
     def test_tier_membership_comes_from_the_roster_not_a_template(self):
         ladders = {
             "p": ladder(max=55.0),
@@ -376,6 +307,43 @@ class RoutersTest(unittest.TestCase):
         code = [model for model, _ in routers["auto"][tiers.T_CODE]]
         self.assertIn("near", code)
         self.assertNotIn("far", code)
+
+    def test_best_live_floor_honors_caps_and_task_vectors(self):
+        # A high-scoring rung over the price/index ceiling cannot relax the
+        # floor. When the floor is absent, task dimensions remain a vector.
+        ladders = {
+            "over": {"max": {"index": 90.0, "in": 100.0, "out": 100.0,
+                               "dims": {"code": 90.0, "reasoning": 80.0}}},
+            "live": {"max": {"index": 70.0, "in": 1.0, "out": 1.0,
+                               "dims": {"code": 70.0, "reasoning": 60.0}}},
+        }
+        floor = tiers._best_live_floor(ladders, None, caps=(0.1, 0.1))
+        self.assertEqual(floor, {"code": 70.0, "reasoning": 60.0})
+
+    def test_task_floor_ranks_constructs_before_the_aggregate_index(self):
+        # Without an anchor the bar is a measured construct vector. The model
+        # with the higher aggregate index does not win on index alone: the
+        # index only breaks an exact tie between construct vectors.
+        ladders = {
+            "indexy": {"max": {"index": 90.0, "in": 1.0, "out": 1.0,
+                               "dims": {"code": 60.0, "reasoning": 95.0}}},
+            "codey": {"max": {"index": 70.0, "in": 1.0, "out": 1.0,
+                              "dims": {"code": 80.0, "reasoning": 40.0}}},
+        }
+        floor = tiers._best_live_floor(ladders, None)
+        self.assertEqual(floor, {"code": 80.0, "reasoning": 40.0})
+
+    def test_an_intel_only_rung_cannot_set_a_task_floor(self):
+        # Once the live roster is measured on task constructs, a rung that
+        # reports only the aggregate index cannot set the bar: members would
+        # reject it as a missing measure.
+        ladders = {
+            "intel-only": {"low": {"index": 22.0, "in": 0.1, "out": 0.1}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"coding": 40.0, "reasoning": 40.0}}},
+        }
+        floor = tiers._best_live_floor(ladders, None)
+        self.assertEqual(floor, {"coding": 40.0, "reasoning": 40.0})
 
     def test_a_complete_task_scale_sets_tier_membership(self):
         # Aggregate index says the opposite: hero is weak overall but strongest
@@ -537,14 +505,14 @@ class BuildTest(unittest.TestCase):
             configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
         )
 
-    def test_an_undeclared_solved_effort_is_not_published(self):
+    def test_effort_is_clamped_to_a_model_declared_ladder(self):
         tier_map = {"SIMPLE": [("k-exaone", "medium"), ("other", "medium")]}
-        # Empty allowed set = explicit negative provider evidence: every solved
-        # rung is unsafe for k-exaone, so it is not published at all.
-        _, configs = tiers.build(tier_map, {"k-exaone": set(), "other": {"medium"}})
-        self.assertNotIn("k-exaone", configs["SIMPLE"])
+        _, configs = tiers.build(tier_map, {"k-exaone": {"low", "high", "max"}})
         self.assertEqual(
-            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "medium"}
+            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
+        )
+        self.assertEqual(
+            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "medium"}
         )
 
     def test_unsupported_xhigh_moves_to_max(self):
@@ -564,10 +532,10 @@ class ClampEffortPropertyTest(unittest.TestCase):
         for eff in ("low", "medium", "high", "max"):
             self.assertEqual(clamp_effort(eff, {eff}), eff)
 
-    def test_empty_allowed_rejects_effort(self):
+    def test_empty_allowed_returns_input(self):
         from auto_router_pool.tiers import clamp_effort
         self.assertEqual(clamp_effort("high", None), "high")
-        self.assertIsNone(clamp_effort("high", set()))
+        self.assertEqual(clamp_effort("high", set()), "high")
 
     def test_result_in_allowed(self):
         from auto_router_pool.tiers import clamp_effort
@@ -713,44 +681,68 @@ def chat_row(name, tools=True):
 
 
 class ExplorationSlotTest(unittest.TestCase):
-    """Unmeasured candidates are reported, never random production peers."""
+    """An unmeasured model joins the pool through an explicit slot.
 
-    def test_unmeasured_models_are_reported_but_never_join_production_tiers(self):
+    A stealth listing or a free route has no AA page, so it cannot satisfy a
+    measured floor. It is not given a fabricated score: it enters last, is
+    bounded per tier, and a tool tier still requires the tool contract.
+    """
+
+    def evidence(self, *rows):
+        return contracts.inventory(list(rows))
+
+    def test_two_unmeasured_models_join_each_text_tier_last(self):
         tier_map = {
             tiers.T_SIMPLE: [("measured", "high")],
             tiers.T_CODE: [("measured", "high")],
             tiers.T_IMAGE: [("image", "high")],
         }
         receipts = []
-        result = tiers.add_exploration(
+        tiers.add_exploration(
             "auto", tier_map, ["stealth-a", "stealth-b", "stealth-c"],
-            constraints=receipts,
+            self.evidence(
+                chat_row("stealth-a"), chat_row("stealth-b"), chat_row("stealth-c"),
+            ),
+            receipts,
         )
-        self.assertIs(result, tier_map)
-        self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])
-        self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
+        self.assertEqual(
+            tier_map[tiers.T_SIMPLE],
+            [("measured", "high"), ("stealth-a", "high"), ("stealth-b", "high")],
+        )
+        # Media tiers are never an exploration target.
         self.assertEqual(tier_map[tiers.T_IMAGE], [("image", "high")])
         self.assertEqual(
-            receipts[0]["exploration_candidates"], ["stealth-a", "stealth-b"]
+            [receipt["exploration"] for receipt in receipts],
+            [["stealth-a", "stealth-b"], ["stealth-a", "stealth-b"]],
         )
-        self.assertEqual(receipts[0]["candidate_count"], 3)
-        self.assertTrue(receipts[0]["truncated"])
-        self.assertFalse(receipts[0]["feasible"])
 
-    def test_empty_tier_is_not_populated_by_exploration_report(self):
-        tier_map = {tiers.T_CODE: []}
-        receipts = []
-        tiers.add_exploration(
-            "auto", tier_map, ["stealth-a"], constraints=receipts,
-        )
-        self.assertEqual(tier_map, {tiers.T_CODE: []})
-        self.assertEqual(receipts[0]["exploration_candidates"], ["stealth-a"])
-
-    def test_report_only_candidates_do_not_need_or_bypass_a_contract(self):
+    def test_a_tool_tier_rejects_a_model_without_tool_evidence(self):
         tier_map = {tiers.T_CODE: [("measured", "high")]}
-        receipts = []
         tiers.add_exploration(
-            "auto", tier_map, ["no-tools"], receipts,
+            "auto", tier_map, ["no-tools"],
+            self.evidence(chat_row("no-tools", tools=False)),
         )
         self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
-        self.assertEqual(receipts[0]["exploration_candidates"], ["no-tools"])
+
+    def test_a_plain_tier_admits_the_same_model(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["no-tools"],
+            self.evidence(chat_row("no-tools", tools=False)),
+        )
+        self.assertEqual(
+            tier_map[tiers.T_SIMPLE], [("measured", "high"), ("no-tools", "high")],
+        )
+
+    def test_no_inventory_cannot_prove_a_contracted_tier(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration("auto", tier_map, ["stealth-a"], None)
+        self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])
+
+    def test_an_existing_member_is_not_duplicated(self):
+        tier_map = {tiers.T_SIMPLE: [("measured", "high")]}
+        tiers.add_exploration(
+            "auto", tier_map, ["measured"],
+            self.evidence(chat_row("measured")),
+        )
+        self.assertEqual(tier_map[tiers.T_SIMPLE], [("measured", "high")])

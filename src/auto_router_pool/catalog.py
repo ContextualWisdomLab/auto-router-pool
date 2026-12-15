@@ -27,7 +27,6 @@ import urllib.request
 from . import capabilities
 from . import jsonstore
 from . import retirements
-from . import stored_credentials
 
 API = "https://api.experientiallabs.ai"
 CREDENTIAL = "experientiallabs-shared"
@@ -119,7 +118,7 @@ def strip_routing_suffix(name: str) -> str:
 
 
 def _maker_key(maker) -> str:
-    """Normalize a publisher label, treating explicit unknown markers as absent."""
+    """ maker key."""
     value = maker.strip() if isinstance(maker, str) else ""
     if value.casefold() in {"", "null", "none", "unknown"}:
         return ""
@@ -127,7 +126,7 @@ def _maker_key(maker) -> str:
 
 
 def _publisher(value: str) -> str | None:
-    """Resolve a known publisher label or provider ID without guessing a model family."""
+    """ publisher."""
     key = _maker_key(value)
     if not key:
         return None
@@ -138,7 +137,7 @@ def _publisher(value: str) -> str | None:
 
 
 def _family_publisher(*names: str) -> str | None:
-    """Resolve the first documented publisher family prefix among upstream names."""
+    """ family publisher."""
     for name in names:
         low = str(name or "").casefold().rsplit("/", 1)[-1]
         if not low:
@@ -194,17 +193,25 @@ def load_key(home: Path, environ=None) -> str | None:
 
 
 def _get_json(url: str, key: str | None = None, timeout: float = 60):
-    """Read public or bearer-authenticated JSON before the configured deadline."""
+    """ get json."""
     headers = {"Authorization": "Bearer " + key} if key else {}
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 
-def fetch_public(api: str = API, timeout: float = 60) -> dict[str, dict]:
-    """Fetch the public catalogue without using a host-side credential."""
+def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str], dict]:
+    """The models this account can call, and the public catalogue rows.
+
+    The authenticated list is the authority for what can be called at all: the
+    public catalogue also advertises models the account cannot reach, and
+    registering one of those creates a group that can never answer.
+    """
+    auth = _get_json(api + "/v1/models", key, timeout)
+    ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
+
     def page_at(offset: int) -> dict:
-        """Fetch one bounded public catalogue page."""
+        """page at."""
         page = _get_json(
             api + "/api/models?" + urllib.parse.urlencode({"limit": 500, "offset": offset}),
             timeout=timeout,
@@ -225,6 +232,9 @@ def fetch_public(api: str = API, timeout: float = 60) -> dict[str, dict]:
     offsets = list(range(page_size, total, page_size)) if page_size else []
     pages = [first]
     if offsets:
+        # The catalogue is thousands of rows and each page is independent; a
+        # serial walk takes minutes. Bounded concurrency keeps the public host
+        # from seeing a burst while still finishing well inside the sync window.
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(offsets))) as pool:
             pages.extend(pool.map(page_at, offsets))
 
@@ -234,22 +244,7 @@ def fetch_public(api: str = API, timeout: float = 60) -> dict[str, dict]:
             slug = ((item or {}).get("model") or {}).get("slug")
             if slug:
                 public[slug] = item
-    if not public:
-        raise ValueError("catalogue is empty")
-    return public
-
-
-def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str], dict]:
-    """The models this account can call, and the public catalogue rows.
-
-    The authenticated list is the authority for what can be called at all: the
-    public catalogue also advertises models the account cannot reach, and
-    registering one of those creates a group that can never answer.
-    """
-    auth = _get_json(api + "/v1/models", key, timeout)
-    ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
-    public = fetch_public(api, timeout)
-    if not ids:
+    if not ids or not public:
         raise ValueError("catalogue is empty")
     return ids, public
 
@@ -426,7 +421,7 @@ def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict
 
 
 def _same(previous: dict | None, body: dict) -> bool:
-    """Compare all managed route and metadata fields, excluding the deployment ID."""
+    """ same."""
     if not previous:
         return False
     params = previous.get("litellm_params") or {}
@@ -513,7 +508,6 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     tick is what turned one dead provider into an add/remove loop.
     """
     retired = set(retired) | set(removed)
-    banned = set(banned)
     planned: list[tuple[str, dict]] = []
     planned_names: set[str] = set()
     creates = 0
@@ -597,11 +591,8 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             order = previous.get("litellm_params", {}).get("order", 1)
 
         publisher, transport = resolve_publisher(slug, model, provider_route, prices)
-        if not isinstance(transport, str) or not transport:
-            raise ValueError("catalogue route has no verified provider transport")
         endpoint = decisions_endpoint(entry)
         search = None if endpoint else search_endpoint(entry)
-        params: dict
         if batch:
             # A batch variant is often named after the group (``gpt-5.4-batch``)
             # while the provider route carries the model the batch actually
@@ -728,8 +719,77 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     return planned
 
 
-def apply_plan(client, planned) -> list[dict]:
-    """Write created and updated deployments; report every attempted action."""
+PROBE_BUDGET_SECONDS = 60
+# Where the pending capability pass stopped, so the next refresh resumes there.
+PROBE_CURSOR = "capability-probe-cursor.json"
+
+
+class _PassBudget:
+    """The time left in one capability pass, spent request by request.
+
+    A probe makes several requests in a row, so one that starts just before the
+    deadline would otherwise run for its whole timeout. Each request gets no more
+    than the time left. A request the pass cut short that then failed leaves the
+    measurement partial, which ``spent`` records, and a request after the deadline
+    is refused. Only a complete measurement is written.
+    """
+
+    def __init__(self, client, deadline: float):
+        """Wrap ``client`` so its probe requests count against ``deadline``."""
+        self.client = client
+        self.deadline = deadline
+        self.spent = False
+
+    def expired(self) -> bool:
+        """Whether no time is left for another model."""
+        return time.monotonic() >= self.deadline
+
+    def _send(self, timeout, send):
+        """Run one request with the time left, or refuse it once none is left."""
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            self.spent = True
+            return {"error_status": "budget_exhausted"}
+        limit = remaining if timeout is None else min(timeout, remaining)
+        result = send(limit)
+        if (timeout is not None and limit < timeout and isinstance(result, dict)
+                and result.get("error_status") == "unreachable"):
+            self.spent = True
+        return result
+
+    def get(self, path, timeout=None):
+        """A registry read keeps the client's own timeout: one listing per pass."""
+        return self.client.get(path, timeout=timeout)
+
+    def post(self, path, body, timeout=None):
+        """A probe or delete request, within the time left."""
+        return self._send(
+            timeout, lambda limit: self.client.post(path, body, timeout=limit)
+        )
+
+    def post_with_headers(self, path, body, timeout=None):
+        """A probe request within the time left, returning ``(payload, headers)``."""
+        headers = {}
+
+        def send(limit):
+            from .client import _post_with_headers
+            payload, seen = _post_with_headers(self.client, path, body, limit)
+            headers.update(seen)
+            return payload
+
+        return self._send(timeout, send), headers
+
+    def patch(self, path, body):
+        """Write a finished measurement; one write is not a probe, so it is not capped."""
+        return self.client.patch(path, body)
+
+
+def apply_plan(client, planned, deadline: float | None = None) -> list[dict]:
+    """Write deployments and spend a bounded pass measuring new chat rows.
+
+    Rows not reached before the budget remain without measured capability keys;
+    the pending pass resumes them on a later refresh.
+    """
     results = []
     created: list[str] = []
     for action, body in planned:
@@ -749,13 +809,15 @@ def apply_plan(client, planned) -> list[dict]:
             continue
         if status is not None:
             record["detail"] = f"error_{status}"
-            # An update that answers 404 names a deployment the gateway no
-            # longer has. Nothing to delete, but re-planning it every tick is
-            # the loop this ledger exists to break.
-            if status == 404:
+            # An update that answers 404 or 400 names a deployment the gateway
+            # can no longer serve. Nothing to delete, but re-planning it every
+            # tick is the loop this ledger exists to break.
+            if action == "update" and status == 404:
                 record["removed"] = name
         results.append(record)
-    results.extend(probe_new_deployments(client, created))
+    if deadline is None:
+        deadline = time.monotonic() + PROBE_BUDGET_SECONDS
+    results.extend(probe_new_deployments(client, created, deadline=deadline))
     return results
 
 
@@ -802,7 +864,10 @@ def _capability_rows(client, names, limit: int | None) -> dict:
         name = _row_name(row)
         if name in wanted and name not in by_name:
             by_name[name] = row
-    return by_name
+    # The caller names the order: a resume cursor asks for the models the last
+    # pass did not reach first. Rebuilding the dict in registry order would ask
+    # the same leading models on every refresh.
+    return {name: by_name[name] for name in wanted if name in by_name}
 
 
 def _chat_identifier(row: dict) -> str | None:
@@ -827,6 +892,13 @@ def _attributed(record: dict, identifier: str) -> bool:
     cannot be pinned to the row is ``unknown`` and is not stored; the next tick
     asks again because ``capabilities.missing`` still reports the key.
 
+    A refused first call has no follow-up, so the first call alone names the
+    row. A follow-up that failed or came back empty is not a completed round
+    trip, so the first call is the evidence there too. The follow-up's
+    deployment id, when the gateway reported one, still has to name this row;
+    a missing id on a failed follow-up is an outage, not another deployment.
+    A completed round trip is evidence only when its answer names the row.
+
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.
     """
@@ -836,15 +908,22 @@ def _attributed(record: dict, identifier: str) -> bool:
     served = record.get("served")
     if not served or str(served) != str(identifier):
         return False
+    # A record with no follow-up (a refusal, a first-turn miss) is decided by
+    # the first call. Once a follow-up was sent, a reported deployment id has
+    # to name this row. A failed follow-up that reports no id stays attributed
+    # to the first call; a completed answer with no id does not.
     final = record.get("final_served")
-    if final and str(final) != str(identifier):
+    if final is not None and str(final) != str(identifier):
         return False
-    return True
+    if "roundtrip" not in record:
+        return "final_served" not in record or bool(final)
+    return record["roundtrip"] is False or bool(final)
 
 
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
+        probe_tool_optional,
         probe_tool_roundtrip,
         probe_with_usage,
         supported_endpoints,
@@ -853,10 +932,16 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
     ok, reason, _ = probe_with_usage(client, name)
     if not ok:
-        # A 404 is a withdrawal (the provider stopped serving it); anything else
-        # is a rate limit or an outage, which says nothing about capabilities.
-        return {"remove": reason == "unavailable_404", "reason": reason}
-    measured: dict = {
+        if reason != "unavailable_404":
+            return {"remove": False, "reason": reason}
+        # A group response does not identify a deployment. Require two 404s
+        # pinned to the row that would be deleted; any other result defers it.
+        for _ in range(2):
+            _, pinned_reason, _ = probe_with_usage(client, identifier)
+            if pinned_reason != "unavailable_404":
+                return {"remove": False, "reason": "unconfirmed_404"}
+        return {"remove": True, "reason": reason}
+    measured = {
         "levels": supported_efforts(client, name),
         "endpoints": supported_endpoints(client, name),
     }
@@ -864,6 +949,23 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
     # round-trip is stored; a 429, a shape error or an advertised flag leaves
     # the deployment unknown, which a tool-required tier excludes.
     tool = probe_tool_roundtrip(client, name)
+    # A second, lighter probe (optional tool_choice) recovers deployments that
+    # reject a forced tool_choice but still emit tool calls when the choice is
+    # left to the model. It is only consulted after a verified negative from
+    # the strict probe, so a verified "supported" from the strict probe is never
+    # downgraded.
+    if (tool.get("verified") and tool.get("status") == "unsupported"
+            and _attributed(tool, identifier)):
+        optional = probe_tool_optional(client, name)
+        if optional.get("verified") and optional.get("status") == "supported":
+            if _attributed(optional, identifier):
+                tool = optional
+            else:
+                # The optional call proved something, but not that this row
+                # served it. Keeping the strict refusal would store a negative
+                # the second probe already superseded, and the next pass would
+                # not ask again.
+                tool = {"verified": False, "reason": "unattributed_optional"}
     if tool.get("verified") and _attributed(tool, identifier):
         measured["tool_calling"] = {
             "status": tool["status"],
@@ -871,6 +973,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
             "method": tool.get("method"),
             "reason": tool.get("reason"),
         }
+        # The follow-up's outcome is kept beside the verdict, as tool_verify does.
+        for key in ("roundtrip", "followup"):
+            if key in tool:
+                measured["tool_calling"][key] = tool[key]
     elif tool.get("verified"):
         # The round-trip finished somewhere else in the group; that says
         # nothing about this deployment.
@@ -880,7 +986,7 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
 def _store_capabilities(client, name: str, identifier: str, measured: dict) -> dict:
     """Write the measured keys back, reporting what could not be written."""
-    patch: dict = {"model_info": {"id": identifier}}
+    patch = {"model_info": {"id": identifier}}
     if measured["levels"]:
         patch["model_info"]["reasoning_effort_levels"] = measured["levels"]
     if measured["endpoints"]:
@@ -907,7 +1013,10 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
     return record
 
 
-def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
+def probe_new_deployments(
+    client, names, limit: int | None = None, deadline: float | None = None,
+    completed: list | None = None,
+) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
     Discovery registers what the catalogue claims. The claims are often true of
@@ -922,13 +1031,34 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     does not register it again only to delete it again.
     """
     results = []
+    budget = None if deadline is None else _PassBudget(client, deadline)
+    probing = client if budget is None else budget
     for name, row in _capability_rows(client, names, limit).items():
+        if budget is not None and budget.expired():
+            break
         identifier = _chat_identifier(row)
         if not identifier:
+            if completed is not None:
+                completed.append(name)
             continue
-        measured = _measure_capabilities(client, name, identifier)
+        measured = _measure_capabilities(probing, name, identifier)
+        if budget is not None and budget.spent:
+            # The pass ran out mid-measurement: a partial ladder is not evidence,
+            # so nothing is written and the model stays first in line next time.
+            results.append({"model": name, "action": "capabilities",
+                            "detail": "deferred_budget"})
+            break
+        if completed is not None:
+            # A finished attempt, including a rate limit or an outage, is done
+            # for this pass. Recording it here is what lets the next refresh
+            # start after an unreachable model instead of asking it again. A
+            # model that used up the budget stays unrecorded, so it is first
+            # next time rather than being skipped.
+            completed.append(name)
         if measured.get("remove"):
-            results.append(remove_deployment(client, row, "discovery_404"))
+            results.append(remove_deployment(
+                client, row, measured.get("reason") or "discovery_404"
+            ))
             continue
         if "levels" not in measured:
             # A rate limit or an outage: the next run asks again.
@@ -942,21 +1072,18 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
 PROBE_ROTATION_SECONDS = 1800
 
 
-def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
-                               rotation: int | None = None) -> list[dict]:
-    """Probe registered chat models that still have no capability answer.
+def probe_missing_capabilities(
+    client, rows: list[dict], limit: int | None = None,
+    deadline: float | None = None, completed: list | None = None,
+) -> list[dict]:
+    """Probe every registered chat model that still has no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
     left is a model neither catalogue describes, so the only remaining source
     is the deployment itself; it is asked when it can answer, and a run that
     finds it unreachable leaves the keys absent for the next run instead of
-    writing a guess. ``limit`` keeps one tick from probing the whole registry.
-
-    The window moves one ``limit`` per ``PROBE_ROTATION_SECONDS``. A model that
-    cannot answer (a spent credit, a withdrawn route) stays pending by design, so
-    a window that always started at the first pending name would be filled by
-    the same unreachable models every tick and never reach the healthy ones
-    behind them; their tool-calling record would stay unmeasured forever.
+    writing a guess. The default pass covers every such model. ``limit`` is
+    only a caller-supplied cap, never a hidden batch size.
     """
     pending = []
     for row in rows:
@@ -970,11 +1097,14 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
             pending.append(name)
     if not pending:
         return []
-    if rotation is None:
-        rotation = int(time.time() // PROBE_ROTATION_SECONDS)
-    start = (rotation * limit) % len(pending)
-    window = (pending[start:] + pending[:start])[:limit]
-    return probe_new_deployments(client, window, limit=limit)
+    if limit is None:
+        window = pending
+    else:
+        start = 0
+        window = (pending[start:] + pending[:start])[:limit]
+    return probe_new_deployments(
+        client, window, limit=limit, deadline=deadline, completed=completed,
+    )
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
@@ -1005,71 +1135,25 @@ def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
     }
 
 
-def _stored_auth_ids(client, credential_name: str, provider_base: str) -> set[str]:
-    """Read one stored credential and discover its reachable model IDs."""
-    if client is None:
-        raise RuntimeError("credential_unavailable")
-    response = client.get("/credentials")
-    if response.get("error_status") is not None:
-        raise RuntimeError("credentials_unavailable")
-    credentials = response.get("credentials")
-    if not isinstance(credentials, list):
-        raise RuntimeError("credentials_unavailable")
-    matches = [
-        row for row in credentials
-        if isinstance(row, dict) and row.get("credential_name") == credential_name
-    ]
-    if len(matches) != 1:
-        raise RuntimeError("credential_missing_or_ambiguous")
-    return set(stored_credentials.discover_model_ids(credential_name, provider_base))
-
-
-def _catalog_snapshot(
-    client, key: str | None, api: str, credential_name: str,
-    provider_base: str | None,
-) -> tuple[set[str], dict[str, dict]]:
-    """Get authenticated IDs through the stored boundary for live clients.
-
-    The injectable key remains only for the legacy unit-test seam, where no
-    gateway client exists. A live client can never select a host-side secret.
-    """
-    if key is not None and client is None:
-        return fetch(api, key)
-    if key is not None:
-        raise RuntimeError("host_credential_rejected")
-    auth_ids = _stored_auth_ids(client, credential_name, provider_base or api)
-    return auth_ids, fetch_public(api)
-
-
 def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-               key: str | None = None, api: str = API, apply: bool = False,
-               banned=(), credential_name: str = CREDENTIAL,
-               provider_base: str | None = None) -> dict:
+               key: str | None = None, api: str = API, apply: bool = False) -> dict:
     """Register public batch models without requiring chat authentication.
 
     ``/v1/models`` lists chat models; a batch-only variant is often absent even
     when its batch endpoint and price exist. Only batch entries with a provider
     route are planned, and every one is written as ``mode: batch``.
     """
+    key = key or load_key(home)
+    if not key:
+        return {"source": "experientiallabs", "skipped": "no_credential"}
     try:
-        _, public = _catalog_snapshot(
-            client, key, api, credential_name, provider_base,
-        )
+        _, public = fetch(api, key)
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
-        planned = plan(batch_ids, public, rows, prices, banned=banned)
-    except RuntimeError as error:
-        category = str(error)
-        if category in {"credential_unavailable", "credentials_unavailable",
-                        "credential_missing_or_ambiguous",
-                        "credential_key_unavailable"}:
-            return {"source": "experientiallabs", "skipped": "no_credential"}
-        if category == "host_credential_rejected":
-            return {"source": "experientiallabs", "skipped": category}
-        return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
-    except (OSError, ValueError, urllib.error.URLError):
-        return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+        planned = plan(batch_ids, public, rows, prices)
+    except (OSError, ValueError, urllib.error.URLError) as error:
+        return {"source": "experientiallabs", "error": str(error)[:200]}
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
@@ -1091,34 +1175,25 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
 
 
 def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
-         key: str | None = None, api: str = API, apply: bool = False,
-         banned=()) -> dict:
+         key: str | None = None, api: str = API, apply: bool = False) -> dict:
     """Fetch, plan and (when asked) register missing catalogue models.
 
     A missing key or an unreachable catalogue is reported, not raised: the
     routing run has to continue with the deployments it already has.
     """
+    key = key or load_key(home)
+    if not key:
+        return {"source": "experientiallabs", "skipped": "no_credential"}
     try:
-        auth_ids, public = _catalog_snapshot(
-            client, key, api, CREDENTIAL, None,
-        )
+        auth_ids, public = fetch(api, key)
         retired = sorted(retirements.retired_now(Path(home)))
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
-    except RuntimeError as error:
-        category = str(error)
-        if category in {"credential_unavailable", "credentials_unavailable",
-                        "credential_missing_or_ambiguous",
-                        "credential_key_unavailable"}:
-            return {"source": "experientiallabs", "skipped": "no_credential"}
-        if category == "host_credential_rejected":
-            return {"source": "experientiallabs", "skipped": category}
-        return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
-    except (OSError, ValueError, urllib.error.URLError):
-        return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed)
+    except (OSError, ValueError, urllib.error.URLError) as error:
+        return {"source": "experientiallabs", "error": str(error)[:200]}
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
@@ -1133,16 +1208,43 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "removed_recently": sorted(removed),
     }
     if apply:
-        actions = apply_plan(client, changes)
-        # Registered rows no catalogue could describe are asked directly, a
-        # bounded number per run so one tick cannot probe the whole registry.
-        actions.extend(probe_missing_capabilities(client, rows))
-        gone = sorted(
-            {item["model"] for item in actions
-             if item.get("action") == "removed" and item.get("model")}
-        )
-        if gone:
-            record_removed(Path(home), gone, "discovery_404")
+        # One budget covers the models this run created and the ones already
+        # registered that still have no capability answer. The cursor records
+        # every model the pass finished, so the next refresh starts after it
+        # instead of asking the same unreachable models again.
+        deadline = time.monotonic() + PROBE_BUDGET_SECONDS
+        actions = apply_plan(client, changes, deadline=deadline)
+        cursor = jsonstore.read(Path(home) / PROBE_CURSOR, {})
+        finished = [
+            name for name in ((cursor.get("finished") or []) if isinstance(cursor, dict) else [])
+            if isinstance(name, str)
+        ]
+        known = [
+            name for name in (row.get("model_name") for row in rows) if isinstance(name, str)
+        ]
+        # Start after the last model the previous pass finished, then wrap.
+        # Finished models come last, so an unreachable one is not asked again
+        # until every model behind it has had its turn.
+        start = 0
+        for name in reversed(finished):
+            if name in known:
+                start = known.index(name) + 1
+                break
+        pending = known[start:] + known[:start]
+        ordered = [row for name in pending for row in rows if row.get("model_name") == name]
+        completed = []
+        actions.extend(probe_missing_capabilities(
+            client, ordered, deadline=deadline, completed=completed,
+        ))
+        jsonstore.write_atomic(Path(home) / PROBE_CURSOR, {"finished": completed})
+        removed_reasons = {
+            item["model"]: item.get("reason") or "discovery_404"
+            for item in actions
+            if item.get("action") == "removed" and item.get("model")
+        }
+        gone = sorted(removed_reasons)
+        for model, reason in removed_reasons.items():
+            record_removed(Path(home), [model], reason)
         summary["removed"] = gone
         summary["actions"] = actions
     else:

@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import assign, cli
+from auto_router_pool import assign, cli, optimize
 
 
 def setUpModule():

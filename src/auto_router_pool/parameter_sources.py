@@ -23,7 +23,6 @@ _PREFIXES = ("cursor-",)
 
 
 def normalize(value) -> str:
-    """Canonicalize a model identifier for exact catalogue matching."""
     value = str(value or "").strip().lower().rsplit("/", 1)[-1].split(":", 1)[0]
     changed = True
     while changed:
@@ -40,7 +39,6 @@ def normalize(value) -> str:
 
 
 def _stamp(now: float) -> str:
-    """Format a Unix timestamp as the UTC stamp used in source caches."""
     return datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat()
 
 
@@ -152,7 +150,6 @@ def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit"
 
 
 def load(home, name: str = CACHE_NAME) -> dict:
-    """Read one parameter-source cache, returning an empty mapping if invalid."""
     value = jsonstore.read(Path(home) / name, {}) or {}
     return value if isinstance(value, dict) else {}
 
@@ -160,7 +157,6 @@ def load(home, name: str = CACHE_NAME) -> dict:
 def refresh(home, *, url: str | None = None, ttl: int | None = None,
             force: bool = False, fetcher=None, now: float | None = None,
             name: str = CACHE_NAME, parser=parse) -> dict:
-    """Fetch, validate, and cache a parameter catalogue unless its cache is fresh."""
     path = Path(home) / name
     old = load(home, name)
     stamp = time.time() if now is None else now
@@ -197,7 +193,6 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
 
 def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_source: bool = False,
            url: str | None = None, now: float | None = None, fetcher=None) -> dict:
-    """Match cached capability records to registry rows and optionally persist patches."""
     report = refresh(home, url=url, force=refresh_source, now=now, fetcher=fetcher)
     reasoning_report = refresh(
         home, url=MODELS_DEV_URL, force=refresh_source, now=now, fetcher=fetcher,

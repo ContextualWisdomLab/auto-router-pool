@@ -53,7 +53,6 @@ average.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, cast
 
 # Role names by priority, used only to name a relaxed separation in the report.
 ROLES = {0: "premium", 1: "primary", 2: "runner_up", 3: "budget"}
@@ -145,7 +144,7 @@ class Goal:
                 ]
 
     def _column(self, values):
-        """Align numeric coefficients with candidate names and mark padded cells as missing."""
+        """ column."""
         size = len(self.names)
         column = [float(value) for value in values]
         missing = [False] * min(len(column), size)
@@ -155,11 +154,7 @@ class Goal:
         return column[:size], (missing + [False] * size)[:size]
 
     def _optional(self, values):
-        """``(column, missing)`` where ``None`` stays missing, unlike ``_column``.
-
-        A tool probe that never ran is not a measured 0. Padding with 0 would
-        let a tool floor of 0 admit the unmeasured candidate.
-        """
+        """Return values and missing markers without treating None as measured 0."""
         size = len(self.names)
         column = []
         missing = []
@@ -173,7 +168,7 @@ class Goal:
         return column, missing
 
     def column(self, name: str) -> list[float]:
-        """Return a copy of a named objective or constraint coefficient column."""
+        """column."""
         return list(getattr(self, name))
 
     def run_usd(self) -> list[float]:
@@ -191,7 +186,7 @@ class Goal:
         ]
 
     def __len__(self) -> int:
-        """Return the number of candidate decision variables."""
+        """  len  ."""
         return len(self.names)
 
 
@@ -224,7 +219,7 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """Append one coefficient row and its inclusive lower and upper bounds."""
+        """constrain."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -254,12 +249,7 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     return rows, lows, highs, upper
 
 
-def choose(
-    goal: Goal,
-    floors=None,
-    *,
-    objectives: list[list[float]] | None = None,
-) -> int | None:
+def choose(goal: Goal, floors=None) -> int | None:
     """Index of the cheapest admissible candidate, or ``None`` if infeasible.
 
     One program, one objective (expected USD), all floors as constraints. No
@@ -276,47 +266,13 @@ def choose(
     rows, lows, highs, upper = _constraints(goal, floors)
     if not any(upper):
         return None
-    primary = np.asarray(goal.expected(), dtype=float)
-    requested = [np.asarray(vector, dtype=float) for vector in (objectives or [])]
-    if any(vector.shape != primary.shape or not np.isfinite(vector).all() for vector in requested):
-        raise ValueError("objectives must be finite vectors matching the candidates")
-    base_rows = [np.asarray(row, dtype=float) for row in rows]
-    base_lows = list(lows)
-    base_highs = list(highs)
-    objective = primary
-    for tie_break in [primary, *requested]:
-        result = milp(
-            c=tie_break,
-            constraints=LinearConstraint(
-                np.array(base_rows),
-                cast(Any, np.asarray(base_lows, dtype=float)),
-                cast(Any, np.asarray(base_highs, dtype=float)),
-            ),
-            integrality=np.ones(len(goal), dtype=int),
-            bounds=Bounds(
-                cast(Any, np.zeros(len(goal), dtype=float)),
-                cast(Any, np.asarray(upper, dtype=float)),
-            ),
-        )
-        if not result.success or result.x is None:
-            return None
-        optimum = float(np.dot(tie_break, result.x))
-        base_rows.append(tie_break)
-        base_lows.append(optimum)
-        base_highs.append(optimum)
-        objective = tie_break
     result = milp(
-        c=objective,
-        constraints=LinearConstraint(
-            np.array(base_rows),
-            cast(Any, np.asarray(base_lows, dtype=float)),
-            cast(Any, np.asarray(base_highs, dtype=float)),
-        ),
+        c=np.asarray(goal.expected(), dtype=float),
+        constraints=LinearConstraint(np.array(rows), lows, highs),
         integrality=np.ones(len(goal), dtype=int),
-        bounds=Bounds(cast(Any, np.zeros(len(goal), dtype=float)),
-                      cast(Any, np.asarray(upper, dtype=float))),
+        bounds=Bounds(np.zeros(len(goal)), np.asarray(upper, dtype=float)),
     )
-    if not result.success or result.x is None:
+    if not result.success:
         return None
     return int(np.argmax(result.x))
 
@@ -334,7 +290,7 @@ def _pool_rows(goals: dict, pairs: list):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """Append one coefficient row and its inclusive lower and upper bounds."""
+        """constrain."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -408,6 +364,14 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     rows, lows, highs, constrain = _pool_rows(goals, pairs)
 
     # Every floor is a row of its own, per role and per construct.
+    # Tool support is a hard row here too; choose_pool must enforce the same
+    # contract as single-role choose(), including every relaxation.
+    for role, goal in goals.items():
+        if goal.require_tools:
+            constrain(
+                [goal.tools[index] if owner == role else 0.0
+                 for owner, index in pairs], low=1.0
+            )
     for role, goal in goals.items():
         for name, floor in (goal.floors or {}).items():
             index_column = goal.dims.get(name)
@@ -434,20 +398,16 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             ))
             constrain(row, low=float(need))
 
-    # One row per tool-required role: the selected rung's verified tool bit
-    # must be 1. Money stays the objective.
+    # One row per reasoning-required role: the selected rung's verified bit
+    # must be 1. The tool row is written once, above. Money stays the objective.
     for role, goal in goals.items():
-        for required, column in (
-            (goal.require_tools, goal.tools),
-            (goal.require_reasoning, goal.reasoning),
-        ):
-            if not required:
-                continue
-            row = [0.0] * len(pairs)
-            for position, (owner, index) in enumerate(pairs):
-                if owner == role:
-                    row[position] = column[index]
-            constrain(row, low=1.0)
+        if not goal.require_reasoning:
+            continue
+        row = [0.0] * len(pairs)
+        for position, (owner, index) in enumerate(pairs):
+            if owner == role:
+                row[position] = goal.reasoning[index]
+        constrain(row, low=1.0)
 
     # A model holds one role. The rows are written per *pair* of roles and
     # grouped by how important that separation is, so an infeasible roster can
@@ -492,24 +452,19 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             constrain(row, 1.0, 1.0)
 
     def solve(active_rows, active_lows, active_highs):
-        """Solve the active MILP constraints with the unchanged cost objective."""
+        """solve."""
         result = milp(
             c=cost,
             constraints=LinearConstraint(
-                np.array(active_rows),
-                cast(Any, np.asarray(active_lows, dtype=float)),
-                cast(Any, np.asarray(active_highs, dtype=float)),
+                np.array(active_rows), active_lows, active_highs
             ),
             integrality=integrality,
-            bounds=Bounds(
-                cast(Any, np.zeros(len(pairs), dtype=float).tolist()),
-                cast(Any, np.asarray(upper, dtype=float).tolist()),
-            ),
+            bounds=Bounds(np.zeros(len(pairs)), np.asarray(upper, dtype=float)),
         )
         return result if result.success else None
 
     def without(drop):
-        """Copy the constraint matrix and bounds while omitting the requested row indices."""
+        """without."""
         keep = [index for index in range(len(rows)) if index not in drop]
         return (
             [rows[index] for index in keep],

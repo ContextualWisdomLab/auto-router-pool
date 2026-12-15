@@ -19,11 +19,10 @@ import sys
 try:
     import tomllib
 except ModuleNotFoundError:  # Python < 3.11
-    import tomli as tomllib  # type: ignore[import-not-found]
+    import tomli as tomllib
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import Any, cast
 
 SCHEMA = "http://cyclonedx.org/schema/bom-1.5.schema.json"
 _LOCK_PACKAGE = re.compile(r"^\[\[package\]\]$")
@@ -31,7 +30,7 @@ _LOCK_PACKAGE = re.compile(r"^\[\[package\]\]$")
 
 @dataclass
 class Component:
-    """Pinned Python dependency identity with optional license and SHA-256 evidence."""
+    """Auto-generated docstring."""
     name: str
     version: str
     license: str = ""
@@ -39,7 +38,7 @@ class Component:
 
     def as_dict(self) -> dict:
         """One CycloneDX component, omitting the parts an inventory may not have."""
-        entry: dict[str, Any] = {
+        entry = {
             "type": "library",
             "name": self.name,
             "version": self.version,
@@ -54,14 +53,13 @@ class Component:
 
 def _license_of(dist: metadata.Distribution) -> str:
     """The declared SPDX id, or the classifier it implies."""
-    metadata_map = cast(Any, dist.metadata)
-    declared = metadata_map.get("License-Expression") or ""
+    declared = dist.metadata.get("License-Expression") or ""
     if declared:
-        return str(declared).strip()
-    for classifier in metadata_map.get_all("Classifier") or []:
+        return declared.strip()
+    for classifier in dist.metadata.get_all("Classifier") or []:
         if classifier.startswith("License :: OSI Approved ::"):
             return classifier.rsplit(" :: ", 1)[-1].strip()
-    legacy = str(metadata_map.get("License") or "").strip()
+    legacy = (dist.metadata.get("License") or "").strip()
     # A classifier or a full licence text is not an id; only a short single token
     # is passed through, and everything else is left to the reader.
     return legacy if 0 < len(legacy) <= 24 and " " not in legacy else ""
@@ -71,8 +69,7 @@ def installed() -> list[Component]:
     """Every installed distribution, as the environment says it is."""
     components: dict[tuple[str, str], Component] = {}
     for dist in metadata.distributions():
-        metadata_map = cast(Any, dist.metadata)
-        name = metadata_map.get("Name")
+        name = dist.metadata.get("Name")
         if not name:
             continue
         key = (name.lower(), dist.version or "")
@@ -106,7 +103,7 @@ def build(home: Path | None = None, components: list[Component] | None = None) -
     parts = components if components is not None else installed()
     for part in parts:
         part.hashes = pins.get(part.name, [])
-    body: dict[str, Any] = {
+    body = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
         "$schema": SCHEMA,
@@ -133,7 +130,7 @@ def build(home: Path | None = None, components: list[Component] | None = None) -
 
 
 def _project_version(root: Path) -> str:
-    """Read the project version from pyproject.toml, falling back to zero when unavailable."""
+    """ project version."""
     try:
         return str(tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"])
     except (OSError, KeyError, tomllib.TOMLDecodeError):

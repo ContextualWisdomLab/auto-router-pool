@@ -95,7 +95,7 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
     # A rung backed by a single model is that model's task mix, not the effort
     # ladder, so it needs at least two agreeing models to be a measurement.
     backed = {effort: len(values) >= 2 for effort, values in ratios.items()}
-    chosen: dict[str, float | None] = {"medium": 1.0}
+    chosen = {"medium": 1.0}
     running = 1.0
     for effort in EFFORTS:
         if effort == "medium":
@@ -143,7 +143,7 @@ def recent(entries, hours: float = LIMIT_HOURS, now: float | None = None) -> lis
 
 
 def _page(client, days: int, page_size: int, page: int, model: str | None):
-    """Fetch one dated spend-log page, excluding internal checks and including today."""
+    """ page."""
     end = datetime.now(timezone.utc).date()
     start = end - timedelta(days=days)
     params = {
@@ -165,10 +165,10 @@ def _page(client, days: int, page_size: int, page: int, model: str | None):
 
 def _pages(client, days: int, page_size: int, max_pages: int, model: str | None = None,
            spread: bool = False):
-    """Collect bounded spend-log pages; return collected rows alongside any fetch error."""
+    """ pages."""
     payload, error = _page(client, days, page_size, 1, model)
-    if error or payload is None:
-        return [], error or "bad_payload"
+    if error:
+        return [], error
     entries = list(payload.get("data") or [])
     if len(entries) < page_size:
         return entries, None
@@ -183,8 +183,8 @@ def _pages(client, days: int, page_size: int, max_pages: int, model: str | None 
         if page < 2:
             continue
         payload, error = _page(client, days, page_size, page, model)
-        if error or payload is None:
-            return entries, error or "bad_payload"
+        if error:
+            return entries, error
         data = payload.get("data") or []
         entries.extend(data)
         if len(data) < page_size:
