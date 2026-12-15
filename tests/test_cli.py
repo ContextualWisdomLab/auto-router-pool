@@ -61,6 +61,24 @@ def info_row(name, blocked=False):
     return {"model_name": name, "model_info": {"blocked": blocked}}
 
 
+class ExcludedModelsTest(unittest.TestCase):
+    def test_removed_group_is_kept_when_a_sibling_deployment_survives(self):
+        rows = [info_row("model-a"), info_row("model-b")]
+        excluded = {"model-a", "model-removed"}
+        names = cli.filter_excluded_models(
+            ("model-a", "model-b", "model-removed"), excluded, rows
+        )
+        self.assertEqual(names, ["model-a", "model-b"])
+
+    def test_removed_group_without_a_registry_row_is_excluded(self):
+        rows = [info_row("model-a")]
+        excluded = {"model-removed"}
+        names = cli.filter_excluded_models(
+            ("model-a", "model-removed"), excluded, rows
+        )
+        self.assertEqual(names, ["model-a"])
+
+
 class CatalogueTest(unittest.TestCase):
     ROWS = [
         info_row("brand-2-sol"), info_row("brand-2-astra"),
