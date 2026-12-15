@@ -941,7 +941,8 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             floor = dict(floor) if isinstance(floor, dict) else {"intel": float(floor)}
             slack = dict(slack) if isinstance(slack, dict) else {"intel": float(slack)}
             for metric, threshold in quality_floors.items():
-                floor[metric] = max(floor.get(metric, threshold), threshold)
+                existing = floor.get(metric)
+                floor[metric] = threshold if existing is None else max(existing, threshold)
                 slack[metric] = 0.0
         receipt: list[dict] = []
         picked = members(
@@ -1308,7 +1309,7 @@ def routers(
     if ladders and (floors or task_floors):
         maps = {
             name: derived_tiers(
-                name, tier_map, score_map(name), task_floors.get(name, floors),
+                name, tier_map, score_map(name), task_floors.get(name, floors) or {},
                 mix, allow, micro,
                 () if name == "auto-classify" else free_models,
                 caps=task_caps.get(name, caps),

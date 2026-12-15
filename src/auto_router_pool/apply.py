@@ -716,7 +716,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             contracts.text(tools=True), inventory.get(model)
         )
 
-    active_unavailable = set(unavailable or ())
+    active_unavailable: set[str] = set(unavailable or ())
     grouped_rows: dict[str, list[dict]] = {}
     for row in rows:
         name = row.get("model_name")

@@ -263,7 +263,7 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
     for slug, entry in (cache or {}).items():
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue
-        canonical = alias_slugs.get(slug, slug)
+        canonical = alias_slugs.get(slug) or slug
         population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
     for name, variants in (candidates or {}).items():
         if name in redirected:
