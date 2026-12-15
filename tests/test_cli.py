@@ -1054,17 +1054,98 @@ class RefreshTest(unittest.TestCase):
                 observed.append(kwargs["planned_tiers"])
             return {"added": [], "pruned": [], "written": False}
 
+        cli.save_state(self.state_path, "previous", {}, tiers={
+            "auto": {"SIMPLE": [("pool-primary", "max"), ("pool-budget", "max")]},
+        })
+        before = self.state_path.read_bytes()
         with mock.patch.object(cli, "plan", side_effect=refuse), \
                 mock.patch.object(cli, "ensure_tier_fallbacks", side_effect=reconcile):
-            code, _ = self.refresh("--apply")
-        self.assertEqual(code, 0)
-        self.assertTrue(observed)
-        expected = {"SIMPLE": [("pool-primary", "max"), ("pool-budget", "max")]}
-        self.assertTrue(all(item["auto"] == expected for item in observed))
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "routing_plan_infeasible")
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertEqual(observed, [])
         saved = json.loads(self.state_path.read_text())
         self.assertEqual(saved["tiers"]["auto"]["SIMPLE"],
                          [["pool-primary", "max"], ["pool-budget", "max"]])
         self.assertEqual(self.patch_count, 0)
+
+    def test_one_refused_router_prevents_partial_router_application(self):
+        """A sibling plan cannot make an incomplete required router program succeed."""
+        original = cli.plan
+        self.rows.append({"model_name": "auto-advisor", "model_info": {"id": "advisor"},
+                          "litellm_params": {"complexity_router_config": {"tiers": {}}}})
+        cli.save_state(self.state_path, "previous", {})
+        before = self.state_path.read_bytes()
+
+        def partial(*args, **kwargs):
+            changes = original(*args, **kwargs)
+            self.assertTrue(changes)
+            kwargs["refused"]["auto-advisor"] = {"reason": "no_text_tier"}
+            return changes
+
+        with mock.patch.object(cli, "plan", side_effect=partial):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "routing_plan_infeasible")
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.state_path.read_bytes(), before)
+
+    def test_refused_plan_cannot_be_verified_as_successful_live_routing(self):
+        """A healthy incumbent is not evidence that the proposed program solved."""
+        def refuse(*args, **kwargs):
+            kwargs["refused"]["auto"] = {"reason": "no_text_tier"}
+            return []
+
+        with mock.patch.object(cli, "plan", side_effect=refuse), \
+                mock.patch.object(cli, "verification") as verify:
+            code, output = self.refresh("--verify")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "routing_plan_infeasible")
+        verify.assert_not_called()
+        self.assertEqual(self.patch_count, 0)
+
+    def test_watch_retries_measurement_refusal_with_matching_saved_fingerprint(self):
+        """A refusal must bypass watch even when only measurements changed."""
+        self.assertEqual(self.refresh("--apply")[0], 0)
+        before = self.state_path.read_bytes()
+        self.patch_count = 0
+
+        def refuse(*args, **kwargs):
+            kwargs["refused"]["auto"] = {"reason": "no_text_tier"}
+            return []
+
+        with mock.patch.object(cli, "plan", side_effect=refuse):
+            self.assertEqual(self.refresh("--apply")[0], 1)
+        marker = self.home / "auto-pool-replan-pending"
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.state_path.read_bytes(), before)
+        with mock.patch.object(cli, "plan", side_effect=refuse) as program:
+            code, output = self.refresh("--watch", "--apply")
+        program.assert_called_once()
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.refresh("--watch", "--apply")[0], 0)
+        self.assertFalse(marker.exists())
+
+    def test_missing_specialist_is_not_a_required_router(self):
+        """A science-only specialist gap cannot veto a deployed conversational router."""
+        def measured(name, *args, **kwargs):
+            variants, error = self.variants(name)
+            return {effort: {**entry, "tasks": {
+                "ifbench": 80.0, "omniscience": 80.0,
+                "terminalBenchScience": entry["index"],
+            }} for effort, entry in variants.items()}, error
+
+        population = {name: measured(name)[0] for name in ("pool-primary", "pool-budget")}
+        base = psychometrics.capture(population, cli.TASK_DIMENSIONS)
+        (self.home / "auto-pool-score-base-form.json").write_text(json.dumps(base))
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("auto-strix", output["task_anchor_gaps"])
+        self.assertNotIn("auto-strix", output["refused_routers"])
+        self.assertGreater(self.patch_count, 0)
 
     def test_tier_fallbacks_are_reconciled_after_the_router_plan_is_applied(self):
         observed = []
@@ -1429,7 +1510,8 @@ class RefreshTest(unittest.TestCase):
         (self.home / "auto-pool-score-base-form.json").write_text(json.dumps(base_form))
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps(cache))
         code, output = self.refresh("--apply")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "routing_plan_infeasible")
         self.assertIn("auto", output["refused_routers"])
         self.assertEqual(
             output["refused_routers"]["auto"]["reason"],
