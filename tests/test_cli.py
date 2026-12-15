@@ -1234,6 +1234,8 @@ class RefreshTest(unittest.TestCase):
             code, report = self.refresh("--apply")
 
         self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "routing_plan_infeasible")
+        self.assertTrue((self.home / "auto-pool-replan-pending").exists())
         self.assertTrue(
             report["error"].startswith("role_assignment_no_solution:")
         )
