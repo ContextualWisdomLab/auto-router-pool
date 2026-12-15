@@ -40,6 +40,12 @@ class FIMLResult:
     routing_admissible: bool
     routing_reasons: tuple[str, ...]
     raw_observed: tuple[dict[str, float | None], ...]
+    parameter_names: tuple[str, ...]
+    parameter_covariance: tuple[tuple[float, ...], ...]
+    parameter_standard_errors: dict[str, float]
+    identification_rank: int
+    factor_conditional_variances: tuple[dict[str, float | None], ...]
+    factor_parameter_variances: tuple[dict[str, float | None], ...]
 
     def as_dict(self) -> dict:
         """Return a JSON-compatible evidence receipt without discarding raw data."""
@@ -61,6 +67,12 @@ class FIMLResult:
             "routing_admissible": self.routing_admissible,
             "routing_reasons": list(self.routing_reasons),
             "raw_observed": list(self.raw_observed),
+            "parameter_names": list(self.parameter_names),
+            "parameter_covariance": [list(row) for row in self.parameter_covariance],
+            "parameter_standard_errors": self.parameter_standard_errors,
+            "identification_rank": self.identification_rank,
+            "factor_conditional_variances": list(self.factor_conditional_variances),
+            "factor_parameter_variances": list(self.factor_parameter_variances),
         }
 
 
@@ -251,6 +263,54 @@ def _conditional(
     return scores, variances, estimates
 
 
+def _parameter_uncertainty(
+    row: Mapping[str, float | None], point: np.ndarray, covariance: np.ndarray,
+    factors: tuple[str, ...], indicators: tuple[str, ...],
+    loadings: dict[str, dict[str, float]],
+) -> tuple[dict[str, float | None], dict[str, float]]:
+    """Propagate fitted-parameter covariance through conditional means by delta method.
+
+    This first-order asymptotic correction is reported separately from conditional
+    residual uncertainty; it is not empirical invariance or MNAR certification.
+    """
+    nf, ni = len(factors), len(indicators)
+
+    def conditional_at(vector: np.ndarray):
+        """Evaluate conditional factor and indicator means at one parameter vector."""
+        phi = {name: math.exp(float(vector[i])) for i, name in enumerate(factors)}
+        theta = {name: math.exp(float(vector[nf+i])) for i, name in enumerate(indicators)}
+        means = {name: float(vector[nf+ni+i]) for i, name in enumerate(indicators)}
+        return _conditional(row, factors, indicators, loadings, means, phi, theta)
+
+    scores, _, estimates = conditional_at(point)
+    names = [name for name in factors if scores[name] is not None]
+    missing = [name for name in indicators if estimates[name]["status"] == "estimated"]
+    gradients = np.zeros((len(names) + len(missing), len(point)))
+    for column in range(len(point)):
+        step = np.cbrt(np.finfo(float).eps) * max(1.0, abs(float(point[column])))
+        shift = np.zeros(len(point))
+        shift[column] = step
+        plus, _, plus_est = conditional_at(point + shift)
+        minus, _, minus_est = conditional_at(point - shift)
+        for index, name in enumerate(names):
+            gradients[index, column] = (
+                _observed(plus[name], name) - _observed(minus[name], name)
+            ) / (2 * step)
+        for index, name in enumerate(missing, len(names)):
+            gradients[index, column] = (
+                _number(plus_est[name]["value"], name) - _number(minus_est[name]["value"], name)
+            ) / (2 * step)
+    variances = np.einsum("ij,jk,ik->i", gradients, covariance, gradients)
+    if not np.all(np.isfinite(variances)) or np.any(variances < -1e-10):
+        raise SEMError("parameter_uncertainty_invalid")
+    factor: dict[str, float | None] = dict.fromkeys(factors)
+    for index, name in enumerate(names):
+        factor[name] = max(0.0, float(variances[index]))
+    prediction = {name: max(0.0, float(variances[index]))
+                  for index, name in enumerate(missing, len(names))}
+    return factor, prediction
+
+
 def fit_fiml(
     rows: Sequence[Mapping[str, object]],
     model: Mapping[str, Mapping[str, object]],
@@ -268,6 +328,9 @@ def fit_fiml(
     Missing entries are integrated out by each row's observed covariance pattern.
     Optional held-out RMSE and prespecified MNAR shifts are evidence gates; a
     failed gate returns ``routing_admissible=False`` rather than an imputed route.
+    Parameter covariance and standard errors use log-variance/mean coordinates in
+    ``parameter_names``. Prediction variances add a first-order delta correction
+    for uncertainty in fitted conditional means, not a calibrated coverage claim.
     """
     prepared, factors, indicators, loadings = _prepare(rows, model)
     if min_rows is not None and len(prepared) < min_rows:
@@ -305,6 +368,21 @@ def fit_fiml(
     eigenvalues = np.linalg.eigvalsh(information)
     if not np.all(np.isfinite(eigenvalues)) or float(np.min(eigenvalues)) <= 0:
         raise SEMError("information_not_positive_definite")
+    identification_rank = int(np.linalg.matrix_rank(information))
+    if identification_rank != len(result.x):
+        raise SEMError("information_rank_deficient")
+    parameter_covariance = np.linalg.inv(information)
+    if not np.all(np.isfinite(parameter_covariance)):
+        raise SEMError("parameter_covariance_nonfinite")
+    parameter_names = tuple(
+        [f"log_factor_variance:{name}" for name in factors]
+        + [f"log_residual_variance:{name}" for name in indicators]
+        + [f"mean:{name}" for name in indicators]
+    )
+    parameter_standard_errors = {
+        name: math.sqrt(float(parameter_covariance[index, index]))
+        for index, name in enumerate(parameter_names)
+    }
     nf = len(factors)
     ni = len(indicators)
     phi = {factor: math.exp(float(result.x[index])) for index, factor in enumerate(factors)}
@@ -337,15 +415,30 @@ def fit_fiml(
     scores: list[dict[str, float | None]] = []
     score_variances: list[dict[str, float | None]] = []
     estimates: list[dict[str, dict[str, float | str]]] = []
+    conditional_variances: list[dict[str, float | None]] = []
+    parameter_variances: list[dict[str, float | None]] = []
     for row in prepared:
         score, variance, estimate = _conditional(row, factors, indicators, loadings, means, phi, theta)
+        factor_parameter, predicted_parameter = _parameter_uncertainty(
+            row, np.asarray(result.x), parameter_covariance, factors, indicators, loadings,
+        )
+        conditional_variances.append(dict(variance))
+        parameter_variances.append(factor_parameter)
+        for factor, conditional in variance.items():
+            extra = factor_parameter[factor]
+            if conditional is not None and extra is not None:
+                variance[factor] = conditional + extra
+        for name, extra in predicted_parameter.items():
+            conditional = _number(estimate[name]["variance"], name)
+            estimate[name].update(conditional_variance=conditional,
+                                  parameter_variance=extra, variance=conditional + extra)
         scores.append(score)
         score_variances.append(variance)
         estimates.append(estimate)
     gate = dict(routing_gate or {})
     # Caller-supplied booleans are not empirical invariance or MNAR validation.
-    # This estimator remains an offline diagnostic until those analyses and
-    # parameter-uncertainty propagation have independently been implemented.
+    # Delta propagation does not replace empirical invariance, MNAR analysis or
+    # calibrated interval coverage. Keep all estimates offline pending certification.
     reasons: list[str] = ["validation_not_certified"]
     if heldout_rmse is None:
         reasons.append("heldout_validation_missing")
@@ -378,4 +471,11 @@ def fit_fiml(
         factor_scores=tuple(scores), factor_score_variances=tuple(score_variances),
         estimates=tuple(estimates), routing_admissible=not reasons,
         routing_reasons=tuple(reasons), raw_observed=tuple(prepared),
+        parameter_names=parameter_names,
+        parameter_covariance=tuple(tuple(float(value) for value in row)
+                                   for row in parameter_covariance),
+        parameter_standard_errors=parameter_standard_errors,
+        identification_rank=identification_rank,
+        factor_conditional_variances=tuple(conditional_variances),
+        factor_parameter_variances=tuple(parameter_variances),
     )
