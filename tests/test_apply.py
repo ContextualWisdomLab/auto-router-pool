@@ -53,6 +53,18 @@ class FrozenClient(FakeClient):
 
 
 class ReadbackTest(unittest.TestCase):
+    def test_absent_output_cap_fails_closed_before_patch(self):
+        client = FakeClient([model("auto", 400000, tiers={"SIMPLE": ["small"]})])
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "model_info": {"max_input_tokens": 500000, "max_output_tokens": 16384},
+            "previous_max_input_tokens": 400000,
+            "previous_max_output_tokens": None,
+        }
+        with self.assertRaisesRegex(RuntimeError, "supported rollback removal"):
+            apply.apply(client, [change])
+        self.assertEqual(client.patches, [])
+
     def test_max_output_token_drift_is_rejected_and_rolled_back(self):
         row = model("auto", 400000, tiers={"SIMPLE": ["small"]}, max_output_tokens=8192)
 

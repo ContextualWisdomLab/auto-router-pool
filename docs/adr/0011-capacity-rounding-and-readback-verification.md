@@ -9,7 +9,9 @@ The capacity measurement program produces integer RPM and TPM limits. Its no-sol
 closed-form path calculated fractional window rates, but converting them with
 `int` rounded down and could publish a limit below traffic already served. The
 apply readback path also checked only `max_input_tokens`, allowing an output-cap
-write to drift without rollback.
+write to drift without rollback. LiteLLM's `/model/{id}/update` implementation
+merges supplied `model_info` keys and excludes null values; it has no field-removal
+operation, so an absent prior output cap cannot be restored by partial PATCH.
 
 ## Decision
 
