@@ -1105,6 +1105,30 @@ class RefreshTest(unittest.TestCase):
         verify.assert_not_called()
         self.assertEqual(self.patch_count, 0)
 
+    def test_membership_solver_failure_is_reported_without_writing_router(self):
+        """Numerical solver failure preserves ownership and forces a watch retry."""
+        cli.save_state(self.state_path, "previous", {})
+        before = self.state_path.read_bytes()
+        with mock.patch.object(cli, "routers", side_effect=RuntimeError("membership_solver_failed:fixture")):
+            code, output = self.refresh("--apply")
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertEqual(output["error"], "membership_solver_failed:fixture")
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertTrue((self.home / "auto-pool-replan-pending").exists())
+        self.assertEqual(self.patch_count, 0)
+
+    def test_underlying_membership_failure_in_frontier_is_reported(self):
+        """The earlier descriptive frontier must not bypass the refusal boundary."""
+        cli.save_state(self.state_path, "previous", {})
+        before = self.state_path.read_bytes()
+        with mock.patch("auto_router_pool.assign.optimize.choose", return_value=None):
+            code, output = self.refresh("--apply")
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertTrue(output["error"].startswith("membership_solver_failed:"))
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertTrue((self.home / "auto-pool-replan-pending").exists())
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_retries_measurement_refusal_with_matching_saved_fingerprint(self):
         """A refusal must bypass watch even when only measurements changed."""
         self.assertEqual(self.refresh("--apply")[0], 0)

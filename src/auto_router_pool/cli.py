@@ -67,7 +67,7 @@ from .client import (
     probe_with_usage,
     verify_deployment,
 )
-from .apply import DECISION_CLASSIFIER
+from .apply import DECISION_CLASSIFIER, effort_supports
 from .catalog import sync as sync_catalog
 from .catalog import sync_batch
 from .dedupe import run as dedupe_run
@@ -1808,9 +1808,17 @@ def run(args) -> int:
     pricing = measured_pricing(rows, observed_usage, base_models)
     free, measured_prices = pricing["free"], pricing["measured"]
     scored_via = pricing["scored_via"]
-    frontier = place(
-        [premium[0], primary[0], runner_up], candidates, free_models=free
-    )
+    try:
+        frontier = place(
+            [premium[0], primary[0], runner_up], candidates, free_models=free,
+            effort_support=effort_supports(rows),
+        )
+    except RuntimeError as error:
+        if not str(error).startswith("membership_solver_failed:"):
+            raise
+        replan_path.touch()
+        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}, ensure_ascii=False))
+        return 1
     # Fewest score-equal tiers that cover every measured level of this roster.
     # This scalar schedule is descriptive only. Its published AA index must
     # not be compared to the linked task coordinates used by actual tiers.
@@ -1968,31 +1976,39 @@ def run(args) -> int:
     cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     units = live_units(rows, cooled_ids)
     unavailable = unavailable_groups(rows, cooled_ids)
-    router_map = routers(
-        primary[0], premium[0], budget[0], runner_up, micro,
-        ladders=candidates,
-        windows={name: input_window(rows, name) for name in candidates},
-        specialized=media_specialized,
-        free_models=free,
-        floors=anchor_floors,
-        caps=anchor_caps,
-        task_ladders=task_ladders,
-        task_floors=task_floors,
-        task_caps=task_caps,
-        anchors=task_anchors,
-        prices=group_prices,
-        measured=measured_prices,
-        scored_via=scored_via,
-        gaps=tier_gaps,
-        mix=token_mix,
-        evidence=capability_evidence,
-        excluded=contract_excluded,
-        constraints=tier_constraints,
-        merged=merged_survivors,
-        exploration=exploration,
-        unavailable=unavailable,
-        quality_floors=quality_floors,
-    )
+    try:
+        router_map = routers(
+            primary[0], premium[0], budget[0], runner_up, micro,
+            ladders=candidates,
+            windows={name: input_window(rows, name) for name in candidates},
+            specialized=media_specialized,
+            free_models=free,
+            floors=anchor_floors,
+            caps=anchor_caps,
+            task_ladders=task_ladders,
+            task_floors=task_floors,
+            task_caps=task_caps,
+            anchors=task_anchors,
+            prices=group_prices,
+            measured=measured_prices,
+            scored_via=scored_via,
+            gaps=tier_gaps,
+            mix=token_mix,
+            evidence=capability_evidence,
+            excluded=contract_excluded,
+            constraints=tier_constraints,
+            merged=merged_survivors,
+            exploration=exploration,
+            unavailable=unavailable,
+            quality_floors=quality_floors,
+            effort_support=effort_supports(rows),
+        )
+    except RuntimeError as error:
+        if not str(error).startswith("membership_solver_failed:"):
+            raise
+        replan_path.touch()
+        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}, ensure_ascii=False))
+        return 1
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
     # deployment is a single point of failure, and `auto` has no separate
