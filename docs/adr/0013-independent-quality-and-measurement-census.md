@@ -40,6 +40,8 @@ The experimental fixed-loading Gaussian model fits observed-data likelihood and 
 
 Every result remains `validation_not_certified`, regardless of caller assertions. No SEM estimate may enter routing until identification, convergence, fitted-parameter uncertainty, held-out validation, empirical invariance and prespecified MNAR sensitivity establish safe floor eligibility. The current implementation does not satisfy that certification.
 
+The offline fit now reports the full-rank observed-information inverse, parameter covariance and standard errors in explicitly named log-variance/mean coordinates. A first-order delta-method correction propagates parameter covariance through conditional factor and missing-indicator means. Conditional residual variance, parameter-mean variance and their sum remain distinct. This is an asymptotic approximation, not calibrated interval coverage, a correction for all same-sample dependence, or an integration over parameter uncertainty in the conditional variance. A synthetic MAR recovery test and positive covariance checks support this implementation boundary only; they do not establish invariance, MNAR robustness or routing certification.
+
 ## Consequences
 
 - Independent quality cannot be traded for a cheaper price through a weighted composite, and one measured deployment cannot stand in for an unknown sibling.

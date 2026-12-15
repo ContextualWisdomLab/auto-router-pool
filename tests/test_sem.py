@@ -35,6 +35,93 @@ class FIMLTest(TestCase):
         assert isinstance(variance, float)
         self.assertGreater(variance, 0)
 
+    def test_mar_sample_recovers_population_parameters_with_uncertainty(self):
+        """Observed-data fitting handles missingness driven by an observed indicator."""
+        import numpy as np
+
+        rng = np.random.default_rng(2048)
+        latent = rng.normal(size=180)
+        observations = {
+            name: mean + loading * latent + rng.normal(scale=0.6, size=len(latent))
+            for name, loading, mean in (("a", 0.8, 2.0), ("b", 1.0, -1.0), ("c", 1.2, 0.5))
+        }
+        sample = []
+        for index in range(len(latent)):
+            entry: dict[str, float | None] = {name: float(value[index]) for name, value in observations.items()}
+            observed_a = entry["a"]
+            assert observed_a is not None
+            if rng.random() < (0.65 if observed_a > 2.0 else 0.15):
+                entry["c"] = None
+            sample.append(entry)
+        result = fit_fiml(sample, MODEL)
+        for name, expected in (("a", 2.0), ("b", -1.0), ("c", 0.5)):
+            self.assertAlmostEqual(result.means[name], expected, delta=0.3)
+        self.assertAlmostEqual(result.factor_variances["quality"], 1.0, delta=0.35)
+        self.assertTrue(all(estimate["a"]["status"] == "observed" for estimate in result.estimates))
+        self.assertTrue(any(estimate["c"]["status"] == "estimated" for estimate in result.estimates))
+        self.assertFalse(result.routing_admissible)
+
+    def test_observed_information_reports_parameter_uncertainty(self):
+        """Likelihood curvature, not optimizer history, defines parameter SEs."""
+        import math
+        import numpy as np
+
+        result = fit_fiml(rows(), MODEL)
+        self.assertEqual(result.identification_rank, len(result.parameter_names))
+        covariance = np.asarray(result.parameter_covariance)
+        self.assertEqual(covariance.shape, (7, 7))
+        self.assertTrue(np.all(np.linalg.eigvalsh(covariance) > 0))
+        self.assertTrue(all(math.isfinite(value) and value > 0
+                            for value in result.parameter_standard_errors.values()))
+        parameter = result.factor_parameter_variances[3]["quality"]
+        total = result.factor_score_variances[3]["quality"]
+        conditional = result.factor_conditional_variances[3]["quality"]
+        assert parameter is not None and total is not None and conditional is not None
+        self.assertGreater(parameter, 0)
+        self.assertGreater(total, conditional)
+        estimate = result.estimates[3]["c"]
+        prediction_variance = estimate["variance"]
+        residual_variance = estimate["conditional_variance"]
+        parameter_variance = estimate["parameter_variance"]
+        assert isinstance(prediction_variance, float)
+        assert isinstance(residual_variance, float)
+        assert isinstance(parameter_variance, float)
+        self.assertGreater(parameter_variance, 0)
+        self.assertAlmostEqual(prediction_variance, residual_variance + parameter_variance)
+        self.assertFalse(result.routing_admissible)
+        self.assertIn("parameter_covariance", result.as_dict())
+
+    def test_delta_correction_matches_single_observation_derivatives(self):
+        """Conditional-mean propagation agrees with the closed-form Gaussian gradient."""
+        import math
+        import numpy as np
+        from auto_router_pool.sem import _parameter_uncertainty
+
+        factors, indicators = ("quality",), ("a", "b", "c")
+        phi, theta, loading, value = 2.0, 0.5, 0.8, 3.0
+        point = np.array([math.log(phi), *([math.log(theta)] * 3), 0.0, 0.0, 0.0])
+        factor, prediction = _parameter_uncertainty(
+            {"a": value, "b": None, "c": None}, point, np.eye(7),
+            factors, indicators, MODEL,
+        )
+        denominator = theta + phi * loading**2
+        gain = phi * loading / denominator
+        derivative_log_phi = gain * value * theta / denominator
+        expected = 2 * derivative_log_phi**2 + gain**2
+        variance = factor["quality"]
+        assert variance is not None
+        self.assertAlmostEqual(variance, expected, places=8)
+        self.assertAlmostEqual(prediction["c"], 1 + 1.2**2 * expected, places=8)
+
+    def test_all_missing_row_has_no_factor_or_prediction_uncertainty(self):
+        """Parameter covariance cannot fabricate evidence for an unobserved model."""
+        result = fit_fiml([*rows(), {"a": None, "b": None, "c": None}], MODEL)
+        self.assertIsNone(result.factor_scores[-1]["quality"])
+        self.assertIsNone(result.factor_conditional_variances[-1]["quality"])
+        self.assertIsNone(result.factor_parameter_variances[-1]["quality"])
+        self.assertIsNone(result.factor_score_variances[-1]["quality"])
+        self.assertTrue(all(item["status"] == "unmeasured" for item in result.estimates[-1].values()))
+
     def test_asserted_validation_flags_cannot_certify_routing(self):
         result = fit_fiml(
             rows(), MODEL, heldout_fraction=0.25,
