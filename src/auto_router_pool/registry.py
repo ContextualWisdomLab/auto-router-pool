@@ -31,15 +31,20 @@ def load_guests(path: Path) -> list[dict]:
         return []
     payload = json.loads(path.read_text() or "[]")
     guests = payload.get("models", []) if isinstance(payload, dict) else payload
+    if not isinstance(guests, list):
+        raise ValueError("guest entries must be a list")
     out = []
     for guest in guests:
         if not isinstance(guest, dict):
-            raise ValueError(f"guest entry must be an object: {guest!r}")
+            raise ValueError("guest entry must be an object")
         for key in REQUIRED:
             if not guest.get(key):
-                raise ValueError(f"guest entry needs {key}: {guest!r}")
-        if not (guest["litellm_params"] or {}).get("model"):
-            raise ValueError(f"guest entry needs litellm_params.model: {guest!r}")
+                raise ValueError(f"guest entry needs {key}")
+        params = guest.get("litellm_params")
+        if not isinstance(params, dict) or not params.get("model"):
+            raise ValueError("guest entry needs litellm_params.model")
+        if not str(params.get("litellm_credential_name") or "").strip():
+            raise ValueError("guest entry needs litellm_params.litellm_credential_name")
         out.append(guest)
     return out
 

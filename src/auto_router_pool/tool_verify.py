@@ -38,7 +38,7 @@ from .tool_sources import _atomic
 
 
 def _now_iso(now: float | None = None) -> str:
-    """Auto-generated docstring."""
+    """Format the supplied epoch time, or the current time, as an ISO UTC timestamp."""
     return datetime.datetime.fromtimestamp(
         time.time() if now is None else now, datetime.timezone.utc
     ).isoformat()
@@ -130,7 +130,7 @@ def _missing(answer: dict) -> bool:
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
-    """Auto-generated docstring."""
+    """Create verified tool-evidence patches only for supported or explicitly unsupported verdicts."""
     patches = []
     for entry in answers:
         if entry["status"] not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
@@ -156,7 +156,7 @@ def _patches(answers: list[dict], checked_at: str) -> list[dict]:
 
 
 def _write(client, patch: dict) -> bool:
-    """Auto-generated docstring."""
+    """Patch one deployment's tool evidence and record a structured gateway rejection on failure."""
     identifier = patch.get("deployment")
     if not identifier:
         return False
@@ -250,6 +250,24 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             and (not item["declared"] or (include_claims and item["advertised"]))
         )
     ]
+    # A verified denial removes the whole group from every tool role, so one
+    # stale denial outweighs a sibling that proved a round-trip. Re-measure a
+    # denial only when the same group has a deployment that already proved
+    # support: the two disagree, and the denial is the one the program will
+    # believe. A group whose every deployment denies tools has nothing to
+    # contradict it, and is left alone.
+    proven = {
+        item["group"] for item in items
+        if item["verified"] == contracts.SUPPORTED
+    }
+    contradicted = [
+        item for item in items
+        if item["verified"] == contracts.UNSUPPORTED
+        and not item["stale"]
+        and item["group"] in proven
+    ]
+    seen = {item["deployment"] for item in missing}
+    missing.extend(item for item in contradicted if item["deployment"] not in seen)
     with_claim = sum(
         1 for item in items
         if item["verified"] == contracts.UNKNOWN and item["declared"]

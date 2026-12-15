@@ -34,6 +34,7 @@ class OutputContractTest(unittest.TestCase):
             row("mixed", "video-1", mode="video_generation"),
         ])
         reasons = contracts.verdict(contracts.text(), inventory["mixed"])
+        assert reasons is not None
         self.assertTrue(reasons)
         self.assertTrue(any(item.startswith("output_mismatch:video-1") for item in reasons))
 
@@ -45,6 +46,7 @@ class OutputContractTest(unittest.TestCase):
         reasons = contracts.verdict(
             contracts.media(contracts.VIDEO, contracts.VIDEOS), inventory["mixed"]
         )
+        assert reasons is not None
         self.assertTrue(any(item.startswith("output_mismatch:chat-1") for item in reasons))
 
     def test_a_chat_deployment_is_a_text_deployment(self):
@@ -67,10 +69,12 @@ class OutputContractTest(unittest.TestCase):
             row("ambiguous", "chat-1", output_modalities=["text", "image"])
         ])
         reasons = contracts.verdict(contracts.text(), inventory["ambiguous"])
+        assert reasons is not None
         self.assertTrue(any("output_mismatch" in item for item in reasons))
 
     def test_a_group_with_no_deployment_evidence_is_unknown(self):
         reasons = contracts.verdict(contracts.text(), {"deployments": []})
+        assert reasons is not None
         self.assertEqual(reasons, ["no_deployment_evidence"])
 
     def test_an_unaudited_group_does_not_pass_an_active_contract(self):
@@ -100,6 +104,7 @@ class ToolContractTest(unittest.TestCase):
             row("flag", "chat-1", supports_function_calling=True)
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["flag"])
+        assert reasons is not None
         self.assertEqual(reasons, [])
         self.assertEqual(
             inventory["flag"]["deployments"][0]["tool_evidence"],
@@ -122,6 +127,7 @@ class ToolContractTest(unittest.TestCase):
             row("no-tools", "chat-1", tool_calling=verified("unsupported"))
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["no-tools"])
+        assert reasons is not None
         self.assertEqual(reasons, ["tools_unsupported:chat-1"])
 
     def test_plain_text_tier_does_not_require_tools(self):
@@ -134,6 +140,7 @@ class ToolContractTest(unittest.TestCase):
             row("mixed", "bad"),
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["mixed"])
+        assert reasons is not None
         self.assertEqual(reasons, ["tools_unknown:bad"])
 
 
@@ -147,7 +154,9 @@ class SolverConstraintTest(unittest.TestCase):
             row("video", "video-1", mode="video_generation"),
         ])
         contract = contracts.text()
-        admit = lambda model: contracts.verdict(contract, inventory.get(model))
+        def admit(model):
+            return contracts.verdict(contract, inventory.get(model))
+
         placed = assign.place(["chat", "video"], ladders, admit=admit)
         self.assertEqual([model for model, _, _ in placed["entries"]], ["chat"])
         self.assertEqual(placed["target"], 10.0)
@@ -198,6 +207,29 @@ class SolverConstraintTest(unittest.TestCase):
             evidence=inventory,
         )
         self.assertEqual(built[tiers.T_CODE], [("verified", "high")])
+
+    def test_reasoning_tier_rejects_cheaper_high_score_model_without_capability(self):
+        ladders = {
+            "capable": {"high": {"index": 50.0, "in": 10, "out": 10}},
+            "cheap": {"high": {"index": 99.0, "in": 1, "out": 1}},
+        }
+        inventory = contracts.inventory([
+            row("capable", "capable-1", tool_calling=verified(), supports_reasoning=True),
+            row("cheap", "cheap-1", tool_calling=verified()),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto-classify",
+            {"REASONING": [("cheap", "high"), ("capable", "high")]},
+            ladders, {"premium": 40.0}, {"in": 24.0, "out": 6.0},
+            lambda tier, model: True, gaps=gaps, evidence=inventory,
+        )
+        self.assertEqual(built["REASONING"], [("capable", "high")])
+        reasons = contracts.verdict(
+            tiers.tier_contract("auto-classify", "REASONING"), inventory["cheap"],
+        )
+        assert reasons is not None
+        self.assertTrue(any(reason.startswith("reasoning_unknown") for reason in reasons))
 
     def test_a_dedicated_plain_text_tier_keeps_a_text_only_model(self):
         # A tier that is not a fallback destination only has to answer text, so
@@ -282,15 +314,42 @@ class SolverConstraintTest(unittest.TestCase):
             ),
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["card"])
+        assert reasons is not None
         self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
         self.assertEqual(
             contracts.group_tool_evidence(inventory["card"]),
             contracts.UNSUPPORTED,
         )
 
+    def test_reasoning_requirement_requires_every_live_deployment(self):
+        inventory = contracts.inventory([
+            row("mix", "yes", supports_reasoning=True),
+            row("mix", "unknown"),
+        ])
+        reasons = contracts.verdict(
+            contracts.text(reasoning=True), inventory["mix"]
+        )
+        assert reasons is not None
+        self.assertTrue(any(item.startswith("reasoning_unknown") for item in reasons))
+
+    def test_explicit_reasoning_false_is_a_measured_negative(self):
+        inventory = contracts.inventory([
+            row("no", "no-1", supports_reasoning=False),
+        ])
+        reasons = contracts.verdict(
+            contracts.text(reasoning=True), inventory["no"]
+        )
+        assert reasons is not None
+        self.assertEqual(reasons, ["reasoning_unsupported:no-1"])
+
+    def test_reasoning_is_not_required_by_quality_only_text_contract(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["plain"]), [])
+
     def test_an_unadvertised_unknown_tool_capability_is_still_rejected(self):
         inventory = contracts.inventory([row("plain", "chat-1")])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["plain"])
+        assert reasons is not None
         self.assertTrue(any(item.startswith("tools_unknown") for item in reasons))
         self.assertEqual(
             contracts.group_tool_evidence(inventory["plain"]), contracts.UNKNOWN
@@ -314,6 +373,7 @@ class SolverConstraintTest(unittest.TestCase):
         deployment = evidence["card"]["deployments"][0]
         self.assertEqual(deployment["tool_evidence"], contracts.UNSUPPORTED)
         reasons = contracts.verdict(contracts.text(tools=True), evidence["card"])
+        assert reasons is not None
         self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
 
     def test_a_tier_reports_a_member_admitted_on_its_model_card(self):
@@ -350,7 +410,8 @@ class SolverConstraintTest(unittest.TestCase):
             "budget": ladder(60.0),
         }
         inventory = contracts.inventory([
-            row(name, name + "-1", supports_function_calling=True)
+            row(name, name + "-1", supports_function_calling=True,
+                supports_reasoning=True)
             for name in ladders
         ])
         constraints = []
@@ -672,12 +733,14 @@ class ToolRoundtripProbeTest(unittest.TestCase):
                 ("http_500", "http_500"),
         }
         for message, (reason, cause) in cases.items():
-            server = type("Server", (), {"post":
-                lambda self, path, body, timeout=None, _m=message: {
-                    "error_status": int(reason.split("_")[-1]),
-                    "error_body": {"error": {"message": _m}},
-                },
-            })()
+            class Server:
+                def post(self, path, body, timeout=None):
+                    return {
+                        "error_status": int(reason.split("_")[-1]),
+                        "error_body": {"error": {"message": message}},
+                    }
+
+            server = Server()
             record = client.probe_tool_roundtrip(server, "model")
             self.assertEqual(record["reason"], reason, message)
             self.assertEqual(record["cause"], cause, message)

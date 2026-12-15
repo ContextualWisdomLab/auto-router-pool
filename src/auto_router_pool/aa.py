@@ -23,8 +23,9 @@ NEGATIVE_TTL = 24 * 3600
 MARKERS = ('"initialModels":[', '"models":[')
 # Bumped when the parsed shape gains a fact a cached entry may be missing, so an
 # old cache entry is refetched instead of being read as "the fact is absent".
-# 3: ``calendarBench`` task scores.
-CACHE_SCHEMA = 3
+# 4: reject nonfinite aggregate and task measurements on the routing path.
+# Includes CalendarBench and automation benchmark task scores.
+CACHE_SCHEMA = 4
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -38,7 +39,7 @@ TASK_FIELDS = (
     "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
     "lcr", "omniscience", "frontierCode", "frontierCode20",
     "frontierphysics", "apexAgents", "analystAgent", "vials",
-    "mkaClimbWsr", "calendarBench",
+    "mkaClimbWsr", "calendarBench", "automationBenchPartialScore",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
 

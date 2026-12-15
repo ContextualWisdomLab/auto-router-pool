@@ -13,7 +13,7 @@ def setUpModule():
 
 
 def goal(**overrides):
-    base = dict(
+    base: dict = dict(
         names=["a"],
         in_usd=[1.0],
         reason_usd=[0.0],
@@ -27,6 +27,23 @@ def goal(**overrides):
 
 
 class ChooseTest(unittest.TestCase):
+    def test_explicit_objective_keeps_primary_cost_optimum(self):
+        target = goal(names=["cheap", "dear"], in_usd=[1.0, 2.0], out_usd=[1.0, 2.0],
+                      dims={"intel": [58.0, 58.0]})
+        self.assertEqual(optimize.choose(target, objectives=[[0.0, -1.0]]), 0)
+
+    def test_explicit_objective_breaks_an_equal_cost_tie(self):
+        target = goal(names=["first", "second"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+                      dims={"intel": [58.0, 58.0]})
+        self.assertEqual(optimize.choose(target, objectives=[[0.0, -1.0]]), 1)
+
+    def test_objective_shape_and_finiteness_are_validated(self):
+        target = goal(names=["one"], dims={"intel": [58.0]})
+        with self.assertRaises(ValueError):
+            optimize.choose(target, objectives=[[float("nan")]])
+        with self.assertRaises(ValueError):
+            optimize.choose(target, objectives=[[1.0, 2.0]])
+
     """One program, one objective: expected USD per answered request."""
 
     def test_the_cheapest_expected_run_wins(self):
@@ -98,9 +115,48 @@ class ChooseTest(unittest.TestCase):
             names=[], in_usd=[], out_usd=[], success=[], dims={}
         )))
 
+    def test_tool_required_goal_rejects_unmeasured_and_unsupported(self):
+        chosen = optimize.choose_model(goal(
+            names=["unmeasured", "unsupported", "supported"],
+            in_usd=[0.1, 0.2, 2.0], out_usd=[0.1, 0.2, 2.0],
+            tools=[None, 0.0, 1.0], require_tools=True,
+            dims={"intel": [60.0, 60.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "supported")
+
+    def test_reasoning_requirement_is_a_separate_binary_row(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-unsupported", "unknown", "qualified"],
+            in_usd=[0.1, 0.2, 5.0], out_usd=[0.1, 0.2, 5.0],
+            reasoning=[0.0, None, 1.0], require_reasoning=True,
+            dims={"reasoning": [99.0, 99.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "qualified")
+
+    def test_reasoning_requirement_is_not_applied_to_quality_only_roles(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-no-reasoning", "dear-reasoning"],
+            in_usd=[0.1, 5.0], out_usd=[0.1, 5.0],
+            reasoning=[0.0, 1.0],
+            dims={"intel": [60.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "cheap-no-reasoning")
+
 
 class PoolTest(unittest.TestCase):
     """The whole pool, priced by total expected spend instead of one role."""
+
+    def test_pool_reasoning_row_selects_cheapest_qualified_model(self):
+        candidates = goal(
+            names=["unsupported", "qualified"],
+            in_usd=[0.1, 3.0], out_usd=[0.1, 3.0],
+            reasoning=[0.0, 1.0], require_reasoning=True,
+            dims={"intel": [60.0, 60.0]},
+        )
+        self.assertEqual(
+            optimize.choose_pool({"premium": candidates}),
+            {"premium": "qualified"},
+        )
 
     def test_the_cheap_model_goes_to_the_role_that_serves_more_calls(self):
         # Both roles would take the cheap model on their own; distinctness means
@@ -132,6 +188,8 @@ class PoolTest(unittest.TestCase):
             dims={"intel": [58.0, 58.0]},
         )
         picked = optimize.choose_pool({"primary": single, "runner_up": single})
+        self.assertIsNotNone(picked)
+        assert picked is not None
         self.assertEqual(sorted(picked.values()), ["only", "other"])
 
     def test_a_roster_too_thin_for_four_roles_reports_the_relaxation(self):
@@ -247,6 +305,42 @@ class PoolTest(unittest.TestCase):
 
     def test_an_empty_pool_returns_nothing(self):
         self.assertIsNone(optimize.choose_pool({}))
+
+
+class ToolConstraintTest(unittest.TestCase):
+    """Tool calling is a row of the same program, not a list filtered first."""
+
+    def test_a_cheap_model_without_tools_loses_a_tool_role(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-no-tools", "dear-tools"],
+            in_usd=[1.0, 5.0],
+            out_usd=[1.0, 5.0],
+            dims={"intel": [60.0, 60.0]},
+            tools=[0.0, 1.0],
+            require_tools=True,
+        ))
+        self.assertEqual(chosen, "dear-tools")
+
+    def test_an_unmeasured_tool_column_cannot_fill_a_tool_role(self):
+        chosen = optimize.choose_model(goal(
+            names=["unknown", "verified"],
+            in_usd=[1.0, 5.0],
+            out_usd=[1.0, 5.0],
+            dims={"intel": [60.0, 60.0]},
+            tools=[None, 1.0],
+            require_tools=True,
+        ))
+        self.assertEqual(chosen, "verified")
+
+    def test_tools_are_not_required_unless_the_role_asks(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-no-tools", "dear-tools"],
+            in_usd=[1.0, 5.0],
+            out_usd=[1.0, 5.0],
+            dims={"intel": [60.0, 60.0]},
+            tools=[0.0, 1.0],
+        ))
+        self.assertEqual(chosen, "cheap-no-tools")
 
 
 class SplitCostTest(unittest.TestCase):

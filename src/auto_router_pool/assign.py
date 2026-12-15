@@ -350,7 +350,7 @@ def reliability(entries) -> dict[str, dict]:
 
 
 def _rate(rates: dict | None, name: str) -> float | None:
-    """Auto-generated docstring."""
+    """Read a group's measured success rate, leaving missing evidence as None."""
     fact = (rates or {}).get(name)
     return fact.get("rate") if isinstance(fact, dict) else None
 
@@ -395,7 +395,8 @@ def split_cost(rung: dict, mix=None) -> tuple[float, float, float]:
     rescaled.
     """
     mix = token_mix() if mix is None else mix
-    multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
+    effort = rung.get("effort")
+    multiplier = REASONING_MULTIPLIER.get(effort, 1.0) if isinstance(effort, str) else 1.0
     if REASONING_BASELINE and REASONING_BASELINE > 0:
         multiplier = multiplier / REASONING_BASELINE
     output_usd = (rung.get("out") or 0) * mix["out"] * multiplier / 1000
@@ -447,6 +448,8 @@ def measured_mix(figures, keys=("in_per_turn", "out_per_turn")) -> dict | None:
     ]
     if not all(ok) or (not inside and not outside):
         return None
+    assert isinstance(inside, (int, float)) and not isinstance(inside, bool)
+    assert isinstance(outside, (int, float)) and not isinstance(outside, bool)
     return {"in": float(inside) / 1000.0, "out": float(outside) / 1000.0}
 
 
@@ -578,8 +581,11 @@ def require_role_optimizer() -> None:
 
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
+          tools: dict | None = None, require_tools: dict | None = None,
+          reasoning: dict | None = None, require_reasoning: dict | None = None,
           gaps: list | None = None,
-          sources: dict | None = None) -> dict[str, tuple | None]:
+          sources: dict | None = None,
+          quality_floors: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -623,14 +629,35 @@ def roles(ladders: dict, previous: dict | None = None,
         return plans
     require_role_optimizer()
 
+    # base_model also records a group's own canonical benchmark identity. Only
+    # a genuinely different source is borrowed evidence; excluding every key in
+    # that metadata map leaves a normal live catalogue with no selectable rung.
+    sources = {
+        name: source for name, source in (sources or {}).items()
+        if _score_source(name, None) != _score_source(name, {name: source})
+    }
     excluded = unreliable(rates)
-    dimensions = sorted({name for peak in peaks.values() for name in peak})
-    steps = dimensional_resolution(ladders, dimensions)
+    # Borrower-only groups cannot be selected, so their ladders must not
+    # widen the quality population or shrink the measured resolution.
+    selectable_ladders = {
+        name: choices for name, choices in ladders.items()
+        if name not in (sources or {})
+    }
+    selectable_peaks = {
+        name: peak for name, peak in peaks.items()
+        if name not in (sources or {})
+    }
+    # Borrower-only groups are not selectable evidence: exclude them from the
+    # quality population as well as the resolution calculation. Otherwise a
+    # borrower's peak can raise a role floor that no selectable group can meet.
+    population = selectable_peaks or peaks
+    dimensions = sorted({name for peak in population.values() for name in peak})
+    steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of
     # one benchmark while failing another that defines the same role.
     ranked = sorted(
-        peaks, key=lambda name: (min(peaks[name].values()), name), reverse=True
+        population, key=lambda name: (min(population[name].values()), name), reverse=True
     )
     # A floor derived from a model the reliability reading excluded would ask
     # the roster for quality nothing admissible can deliver. The ranking is
@@ -665,11 +692,41 @@ def roles(ladders: dict, previous: dict | None = None,
         # falls to the weakest measured model and distinctness -- the relaxable
         # constraint -- decides whether it may share a model with another role.
         rank = min(rank, len(ranked) - 1)
-        anchor = ranked[rank]
+        # A role that requires tools can only be held by a model the probe
+        # verified, so its floor is derived from those models alone. A model
+        # barred from the role -- verified incapable, or never measured -- keeps
+        # its rank for every role that can take it, but its peak must not set a
+        # floor no admissible model can reach: that is an infeasible program
+        # whose cause is a model the role was never allowed to choose.
+        required = {
+            key for key, enabled in (
+                ("tools", (require_tools or {}).get(role)),
+                ("reasoning", (require_reasoning or {}).get(role)),
+            ) if enabled
+        }
+        if required:
+            eligible = []
+            for name in ranked:
+                values = {
+                    "tools": (tools or {}).get(name),
+                    "reasoning": (reasoning or {}).get(name),
+                }
+                if all(values[key] == 1 for key in required):
+                    eligible.append(name)
+            anchor = eligible[min(rank, len(eligible) - 1)] if eligible else ranked[rank]
+        else:
+            anchor = ranked[rank]
         floors = {
             name: peaks[anchor][name] - steps.get(name, 0.0)
             for name in peaks[anchor]
         }
+        # Offline Lens floors are additional measured constraints. Missing
+        # coordinates stay absent and are rejected by Goal rather than zeroed.
+        for name, floor in (quality_floors or {}).items():
+            if name not in floors:
+                floors[name] = float(floor)
+            else:
+                floors[name] = max(floors[name], float(floor))
         # A rung that another rung of the same model beats on price *and* on
         # every construct is never the answer, and its dominator is available
         # to the same role, so removing it costs the program nothing. Two rungs
@@ -677,8 +734,8 @@ def roles(ladders: dict, previous: dict | None = None,
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
+            if name not in (sources or {})
             for rung in _undominated(choices, _role_mix(capacities, role, held))
-            if all(dimension in _scores(rung) for dimension in floors)
         ]
         if not candidates:
             continue
@@ -719,7 +776,14 @@ def roles(ladders: dict, previous: dict | None = None,
             usable_proven = [
                 name for name, rung in proven
                 if name not in excluded
-                and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and all(dim in _scores(rung) and _scores(rung)[dim] >= floors[dim] for dim in floors)
+                and all(
+                    not required_flag or evidence_map.get(name) == 1
+                    for required_flag, evidence_map in (
+                        ((require_tools or {}).get(role), tools or {}),
+                        ((require_reasoning or {}).get(role), reasoning or {}),
+                    )
+                )
             ]
             if usable_proven:
                 # A column the program may not pick, not a shorter list: the
@@ -747,7 +811,14 @@ def roles(ladders: dict, previous: dict | None = None,
                 name for name, rung in candidates
                 if name not in excluded
                 and _capacity_measured((capacities or {}).get(name))
-                and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and all(dim in _scores(rung) and _scores(rung)[dim] >= floors[dim] for dim in floors)
+                and all(
+                    not required_flag or evidence_map.get(name) == 1
+                    for required_flag, evidence_map in (
+                        ((require_tools or {}).get(role), tools or {}),
+                        ((require_reasoning or {}).get(role), reasoning or {}),
+                    )
+                )
             }
             if measured_ok:
                 unproven |= {name for name, _ in candidates} - measured_ok
@@ -776,12 +847,14 @@ def roles(ladders: dict, previous: dict | None = None,
             ],
             success=[_rate(rates, name) for name, _ in candidates],
             dims={
-                dimension: [_scores(rung)[dimension] for _, rung in candidates]
+                dimension: [_scores(rung).get(dimension, 0.0) for _, rung in candidates]
                 for dimension in floors
             },
             floors=floors,
             banned=[
-                name in excluded or name in unproven for name, _ in candidates
+                name in excluded or name in unproven
+                or any(dimension not in _scores(rung) for dimension in floors)
+                for name, rung in candidates
             ],
             # An exploration slot is not held to the capacity its predecessor
             # proved: the point is to measure a candidate nothing has measured.
@@ -803,6 +876,18 @@ def roles(ladders: dict, previous: dict | None = None,
                 float(figures[name].get("out_tokens") or 0)
                 for name, _ in candidates
             ],
+            tools=[
+                None if (tools or {}).get(name) is None
+                else float((tools or {})[name])
+                for name, _ in candidates
+            ],
+            require_tools=bool((require_tools or {}).get(role)),
+            reasoning=[
+                None if (reasoning or {}).get(name) is None
+                else float((reasoning or {})[name])
+                for name, _ in candidates
+            ],
+            require_reasoning=bool((require_reasoning or {}).get(role)),
         )
         goals[role] = (candidates, goal)
 
@@ -888,8 +973,8 @@ def roles(ladders: dict, previous: dict | None = None,
 
 
 def members(ladders: dict, floor, mix=None, allow=None,
-            free_models=(), caps=None, slack=0.0, ceiling=None,
-            admit=None, excluded=None, report=None) -> list[tuple]:
+            free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
+            admit=None, excluded=None, report=None, unavailable=()) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -935,8 +1020,19 @@ def members(ladders: dict, floor, mix=None, allow=None,
     room = _vector(slack)
     ceil = None if ceiling is None else _vector(ceiling)
     drawn = []
+    unavailable = set(unavailable or ())
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
+            continue
+        if name in unavailable:
+            if excluded is not None:
+                excluded.append({"model": name, "reasons": ["availability_zero"]})
+            if report is not None:
+                report.append({
+                    "model": name,
+                    "admitted": False,
+                    "reason": "availability_zero",
+                })
             continue
         rungs = _rungs(variants or {})
         if admit is not None:
@@ -954,7 +1050,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 continue
         eligible = []
         missing: set[str] = set()
-        below: dict[str, float] = {}
+        below: dict[str, dict[str, float]] = {}
         capped = False
         for rung in rungs:
             scores = _scores(rung)
@@ -969,7 +1065,10 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 if scores[dimension] < asked[dimension] - room.get(dimension, 0.0)
             }
             if short:
-                below[rung["effort"]] = {
+                effort = rung.get("effort")
+                if not isinstance(effort, str):
+                    effort = "unknown"
+                below[effort] = {
                     dimension: round(value, 3)
                     for dimension, value in short.items()
                 }
@@ -1001,7 +1100,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     "reason": reason,
                     "missing": sorted(missing),
                     "below": sorted(
-                        {name for short in below.values() for name in short}
+                        {name for shortfall in below.values() for name in shortfall}
                     ),
                     "shortfall": below,
                 })
@@ -1214,6 +1313,7 @@ def grow(
     caps=None,
     router=None,
     constraints=None,
+    unavailable=(),
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -1233,13 +1333,15 @@ def grow(
     }
     grown = {}
     # ``admit`` is called as ``admit(tier, model)``; a contract is per tier.
+    unavailable = set(unavailable or ())
     per_tier_admit = admit
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
-        if per_tier_admit is not None:
+        if per_tier_admit is not None or unavailable:
             kept = [
                 (model, effort) for model, effort in kept
-                if not per_tier_admit(tier, model)
+                if model not in unavailable
+                and (per_tier_admit is None or not per_tier_admit(tier, model))
             ]
         if not rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
@@ -1380,9 +1482,9 @@ def schedule(models, ladders: dict, band: float | None = None,
                 coverage[index, position] = 1.0
     result = milp(
         c=np.ones(len(columns), dtype=float),
-        constraints=LinearConstraint(coverage, np.ones(len(levels)), np.full(len(levels), np.inf)),
+        constraints=LinearConstraint(coverage, 1.0, np.inf),
         integrality=np.ones(len(columns), dtype=int),
-        bounds=Bounds(np.zeros(len(columns)), np.ones(len(columns))),
+        bounds=Bounds(0.0, 1.0),
     )
     if not result.success:
         raise RuntimeError("no tier schedule covers every measured level")

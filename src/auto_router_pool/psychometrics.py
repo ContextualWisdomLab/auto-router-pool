@@ -63,6 +63,307 @@ from . import jsonstore
 
 BASE_FORM_VERSION = 2
 LEGACY_BASE_FORM_VERSION = 1
+CENSUS_FORM_VERSION = 2
+
+
+def _sample_id(model: str, effort: str) -> str:
+    """Return the stable identity for one model/rung measurement."""
+    if any(not isinstance(value, str) or not value.strip() or "::" in value
+           for value in (model, effort)):
+        raise ValueError("census_identity_invalid")
+    return f"{model}::{effort}"
+
+
+def _census_digest(form: dict) -> str:
+    """Hash census content for accidental-change detection, not authorization."""
+    payload = {key: value for key, value in form.items() if key != "digest"}
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+
+
+def _field_value(entry: dict, field: str) -> float | None:
+    """Read one finite field from tasks or the full source numeric inventory.
+
+    Conflicting repeated paths are withheld rather than resolved by precedence.
+    """
+    values = [
+        _numeric((entry.get(section) or {}).get(field))
+        for section in ("tasks", "numeric")
+    ]
+    values.extend(
+        _numeric(item.get("value"))
+        for item in entry.get("numeric_fields") or []
+        if isinstance(item, dict) and item.get("path") == field
+    )
+    measured = {value for value in values if value is not None}
+    return measured.pop() if len(measured) == 1 else None
+
+
+def _orientation_value(value: float, orientation: str) -> float | None:
+    """Put a finite score on the increasing-is-better scale."""
+    if orientation == "higher_is_better":
+        return value
+    if orientation == "lower_is_better":
+        return -value
+    return None
+
+
+def capture_census(
+    population,
+    dimensions: dict[str, str],
+    *,
+    units: dict[str, str] | None = None,
+    orientation: dict[str, str] | None = None,
+    source: dict | None = None,
+    expected_samples: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    """Capture every measured model/rung observation in an immutable v2 census.
+
+    ``population`` is the pre-filter score population, shaped as
+    ``{model: {effort: entry}}``. No rung is selected over another and raw values
+    remain beside the oriented value. ``units`` and ``orientation`` are recorded
+    as measurement receipts; an unknown orientation is retained but withheld by
+    :func:`link_census` rather than guessed. ``expected_samples`` is an optional
+    source-manifest census; missing IDs are recorded instead of disappearing.
+    """
+    units = dict(units or {})
+    orientation = dict(orientation or {})
+    observations: dict[str, dict[str, dict]] = {name: {} for name in dimensions}
+    samples: list[dict] = []
+    for model, variants in (population or {}).items():
+        for effort, entry in (variants or {}).items():
+            sample = _sample_id(model, effort)
+            sample_receipt = {"sample_id": sample, "model": model, "effort": effort, "dimensions": {}}
+            for name, field in dimensions.items():
+                numeric = _field_value(entry or {}, field)
+                if numeric is None:
+                    sample_receipt["dimensions"][name] = "missing"
+                    continue
+                sample_receipt["dimensions"][name] = "measured"
+                observations[name][sample] = {
+                    "sample_id": sample,
+                    "model": str(model),
+                    "effort": str(effort),
+                    "raw": numeric,
+                    "oriented": _orientation_value(
+                        numeric, orientation.get(name, "")
+                    ),
+                    "units": units.get(name, "unknown"),
+                    "source": (entry or {}).get("source") or source or {},
+                }
+            samples.append(sample_receipt)
+    actual = {sample["sample_id"] for sample in samples}
+    expected = set(expected_samples or ())
+    if any(not isinstance(sample, str) or not sample for sample in expected):
+        raise ValueError("census_manifest_invalid")
+    form = {
+        "version": CENSUS_FORM_VERSION,
+        "kind": "psychometric-census",
+        "fields": dict(dimensions),
+        "units": units,
+        "orientation": orientation,
+        "source": source or {},
+        "expected_samples": sorted(expected),
+        "missing_samples": sorted(expected - actual),
+        "unexpected_samples": sorted(actual - expected) if expected else [],
+        "samples": sorted(samples, key=lambda item: item["sample_id"]),
+        "observations": {
+            name: dict(sorted(values.items()))
+            for name, values in observations.items() if values
+        },
+    }
+    form["digest"] = _census_digest(form)
+    return form
+
+
+def load_census(
+    path,
+    population,
+    dimensions: dict[str, str],
+    *,
+    complete: bool = False,
+    units: dict[str, str] | None = None,
+    orientation: dict[str, str] | None = None,
+    source: dict | None = None,
+    expected_samples: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> tuple[dict, str]:
+    """Load or create the immutable all-rung v2 census and return its status.
+
+    Existing files are never rewritten. A missing file is created only from a
+    complete, routing-independent population; mismatched schema or receipts are
+    withheld instead of being silently reused.
+    """
+    target = Path(path) if path else None
+    stored = jsonstore.read(target) if target else None
+    expected_units = dict(units or {})
+    expected_orientation = dict(orientation or {})
+    manifest = set(expected_samples or ())
+    if not complete or not manifest:
+        return {}, "deferred: complete expected sample manifest is required"
+    if target is not None and target.exists():
+        if not isinstance(stored, dict) or stored.get("version") != CENSUS_FORM_VERSION:
+            return {}, "version_mismatch: census is not an immutable v2 form"
+        try:
+            intact = stored.get("digest") == _census_digest(stored)
+        except (ValueError, TypeError):
+            intact = False
+        if not intact:
+            return {}, "digest_mismatch: census content changed"
+        if stored.get("missing_samples") or stored.get("unexpected_samples"):
+            return {}, "manifest_mismatch: stored census is incomplete"
+        if stored.get("fields") != dict(dimensions):
+            return {}, "fields_mismatch: census measures different constructs"
+        if stored.get("units", {}) != expected_units or stored.get("orientation", {}) != expected_orientation:
+            return {}, "receipt_mismatch: census units or orientation changed"
+        if not isinstance(stored.get("observations"), dict) or not stored.get("observations"):
+            return {}, "unreadable: census has no observations"
+        return stored, "reused"
+    if not population or not complete:
+        return {}, "deferred: population is not a complete measured census"
+    form = capture_census(
+        population, dimensions, units=expected_units,
+        orientation=expected_orientation, source=source,
+        expected_samples=manifest,
+    )
+    if form["missing_samples"] or form["unexpected_samples"]:
+        return {}, "manifest_mismatch: population differs from expected sample census"
+    if not form["observations"]:
+        return {}, "deferred: census has no finite observations"
+    if target is not None:
+        jsonstore.write_atomic(target, form)
+    return form, "captured"
+
+
+def link_census(
+    ladders: dict,
+    dimensions: dict[str, str],
+    base: dict,
+    population=None,
+    *,
+    units: dict[str, str] | None = None,
+    orientation: dict[str, str] | None = None,
+    expected_samples: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> tuple[dict, dict]:
+    """Link every current model/rung in a v2 census, with withholding receipts.
+
+    The returned pair is ``(linked_ladders, report)``. Each dimension is linked
+    independently from all exact model/rung sample IDs shared with the immutable
+    base. Missing anchors, invalid receipts, and non-finite values are reported
+    in ``report["withheld"]``; they never become zero or a fabricated score.
+    """
+    report = {"version": CENSUS_FORM_VERSION, "linked": [], "withheld": []}
+    if not isinstance(base, dict) or base.get("version") != CENSUS_FORM_VERSION:
+        report["withheld"].append({"reason": "missing_v2_base"})
+        return {}, report
+    try:
+        intact = base.get("digest") == _census_digest(base)
+    except (ValueError, TypeError):
+        intact = False
+    if not intact:
+        report["withheld"].append({"reason": "base_digest_mismatch"})
+        return {}, report
+    if not expected_samples:
+        report["withheld"].append({"reason": "current_manifest_required"})
+        return {}, report
+    if units is None or orientation is None:
+        report["withheld"].append({"reason": "current_measurement_receipts_required"})
+        return {}, report
+    if (base.get("fields") != dimensions or base.get("units") != units
+            or base.get("orientation") != orientation):
+        report["withheld"].append({"reason": "current_measurement_receipt_mismatch"})
+        return {}, report
+    current = capture_census(
+        population if population is not None else ladders,
+        dimensions, units=units, orientation=orientation,
+        expected_samples=expected_samples,
+    )
+    if current["missing_samples"] or current["unexpected_samples"]:
+        report["withheld"].append({"reason": "current_manifest_mismatch",
+                                  "missing": current["missing_samples"],
+                                  "unexpected": current["unexpected_samples"]})
+        return {}, report
+    base_obs = base.get("observations") or {}
+    maps = {}
+    base_samples = {
+        item["sample_id"] for item in (base.get("samples") or [])
+        if isinstance(item, dict) and isinstance(item.get("sample_id"), str)
+    }
+    current_samples = {
+        item["sample_id"] for item in (current.get("samples") or [])
+        if isinstance(item, dict) and isinstance(item.get("sample_id"), str)
+    }
+    report["samples"] = {"base": len(base_samples), "current": len(current_samples)}
+    for name in dimensions:
+        before = base_obs.get(name) or {}
+        now = current["observations"].get(name) or {}
+        orientation = (base.get("orientation") or {}).get(name, "")
+        if orientation not in {"higher_is_better", "lower_is_better"}:
+            report["withheld"].append({"dimension": name, "reason": "unknown_orientation"})
+            continue
+        pairs = [
+            (before[sample]["oriented"], item["oriented"])
+            for sample, item in now.items()
+            if sample in before and isinstance(item.get("oriented"), (int, float))
+            and isinstance(before[sample].get("oriented"), (int, float))
+        ]
+        if not (base.get("units") or {}).get(name) or (base.get("units") or {}).get(name) == "unknown":
+            report["withheld"].append({"dimension": name, "reason": "unknown_units"})
+            continue
+        if not pairs:
+            report["withheld"].append({
+                "dimension": name,
+                "reason": "no_common_sample_ids",
+                "sample_ids": sorted(base_samples & current_samples),
+            })
+            continue
+        transform = equate(
+            [item["oriented"] for item in before.values() if isinstance(item.get("oriented"), (int, float))],
+            [item["oriented"] for item in now.values() if isinstance(item.get("oriented"), (int, float))],
+            pairs,
+        )
+        if transform is None:
+            report["withheld"].append({"dimension": name, "reason": "unidentified"})
+            continue
+        base_values = [
+            item["oriented"] for item in before.values()
+            if isinstance(item.get("oriented"), (int, float))
+        ]
+        reversed_pairs = inversions(pairs, base_values)
+        if reversed_pairs:
+            report["withheld"].append({
+                "dimension": name,
+                "reason": "anchor_inversion",
+                "count": reversed_pairs,
+            })
+            continue
+        maps[name] = transform
+        report["linked"].append({"dimension": name, "sample_ids": sorted(now)})
+    out: dict[str, dict] = {}
+    for model, variants in (ladders or {}).items():
+        converted = {}
+        for effort, entry in (variants or {}).items():
+            sample = _sample_id(str(model), str(effort))
+            dims = {}
+            for name, transform in maps.items():
+                observed = (current["observations"].get(name) or {}).get(sample)
+                if observed and isinstance(observed.get("oriented"), (int, float)):
+                    dims[name] = transform(observed["oriented"])
+            if dims:
+                converted[effort] = {**entry, "dims": dims}
+        if converted:
+            out[model] = converted
+    return out, report
+
+
+def _numeric(value) -> float | None:
+    """Return a finite numeric measurement, or ``None`` when it is absent."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    numeric = float(value)
+    if numeric != numeric or numeric in (float("inf"), float("-inf")):
+        return None
+    return numeric
 
 
 def _measured(value) -> bool:

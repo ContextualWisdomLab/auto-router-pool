@@ -11,7 +11,7 @@ GUEST = {"model": {"slug": "m", "status": "active", "output_modalities": ["text"
          "providers": [{"provider": "gemini", "provider_model_id": "m", "routable": True}]}
 
 
-def entry(slug, *, maker="Google", description="Chat model", status="active",
+def entry(slug, *, maker: str | None = "Google", description="Chat model", status="active",
           outputs=("text",), routes=(("gemini", True),), **model):
     return {
         "model": {
@@ -86,6 +86,28 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(body["litellm_params"]["model"], "openai/gemini-4-neon")
         self.assertEqual(body["litellm_params"]["litellm_credential_name"], catalog.CREDENTIAL)
         self.assertEqual(body["model_info"]["mode"], "chat")
+
+    def test_provider_qualified_auth_id_uses_canonical_public_slug(self):
+        # The endpoint may list ``openai/gpt-6-neon`` while the catalogue keys
+        # the same model as ``gpt-6-neon``. The raw id matched nothing, so the
+        # model was served but never registered.
+        planned = catalog.plan(
+            {"openai/gpt-6-neon"}, {"gpt-6-neon": entry("gpt-6-neon", maker="OpenAI")}, []
+        )
+        action, body = by_name(planned, "gpt-6-neon")
+        self.assertEqual(action, "create")
+        self.assertEqual(body["model_info"]["catalog_slug"], "gpt-6-neon")
+
+    def test_provider_qualified_id_cannot_resurrect_a_retired_group(self):
+        # The ledger stores group names, so the canonical name has to be the
+        # thing checked; the raw id would pass and re-create the group.
+        planned = catalog.plan(
+            {"openai/gpt-6-neon"},
+            {"gpt-6-neon": entry("gpt-6-neon", maker="OpenAI")},
+            [],
+            retired={"gpt-6-neon"},
+        )
+        self.assertEqual(planned, [])
 
     def test_an_anthropic_model_uses_the_anthropic_transport(self):
         planned = catalog.plan(
@@ -596,10 +618,51 @@ class RemovalTest(unittest.TestCase):
 
 
 class SyncTest(unittest.TestCase):
-    def test_a_missing_key_is_reported(self):
+    def test_a_missing_stored_credential_is_reported(self):
         with tempfile.TemporaryDirectory() as home:
             self.assertEqual(catalog.sync(None, [], Path(home)),
                              {"source": "experientiallabs", "skipped": "no_credential"})
+
+    def test_sync_uses_the_named_stored_credential_for_auth_ids(self):
+        class Credentials:
+            def get(self, path, timeout=None):
+                self.path = path
+                return {"credentials": [{"credential_name": catalog.CREDENTIAL}]}
+
+        entry_data = entry("gpt-6.2-sol")
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog.stored_credentials, "discover_model_ids",
+                                  return_value=["gpt-6.2-sol"]) as discover, \
+                mock.patch.object(catalog, "fetch_public",
+                                  return_value={"gpt-6.2-sol": entry_data}):
+            result = catalog.sync(Credentials(), [], Path(home))
+        self.assertEqual(result["models"], 1)
+        discover.assert_called_once_with(catalog.CREDENTIAL, catalog.API)
+
+    def test_ambiguous_stored_credentials_fail_closed(self):
+        class Credentials:
+            def get(self, path, timeout=None):
+                return {"credentials": [
+                    {"credential_name": catalog.CREDENTIAL},
+                    {"credential_name": catalog.CREDENTIAL},
+                ]}
+
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog, "fetch_public") as fetch_public:
+            result = catalog.sync(Credentials(), [], Path(home))
+        self.assertEqual(result, {"source": "experientiallabs", "skipped": "no_credential"})
+        fetch_public.assert_not_called()
+
+    def test_host_credential_is_rejected_when_a_gateway_client_exists(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"credentials": [{"credential_name": catalog.CREDENTIAL}]}
+
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog, "fetch") as fetch:
+            result = catalog.sync(Client(), [], Path(home), key="host-secret")
+        self.assertEqual(result, {"source": "experientiallabs", "skipped": "host_credential_rejected"})
+        fetch.assert_not_called()
 
     def test_preview_plans_without_writing(self):
         planned = [("create", {"model_name": "a", "litellm_params": {}, "model_info": {}})]

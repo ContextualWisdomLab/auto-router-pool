@@ -41,7 +41,7 @@ MODE_ENDPOINTS = {
 
 
 def _strings(value) -> list[str]:
-    """Auto-generated docstring."""
+    """Normalize a scalar or collection of declared values into nonempty strings."""
     if isinstance(value, str):
         return [value]
     if isinstance(value, (list, tuple, set)):
@@ -76,6 +76,11 @@ def _endpoints(source: dict) -> list[str]:
 def _efforts(source: dict) -> list[str]:
     """Effort rungs a catalogue row names, or infers from its capability flags."""
     stated = [item for item in _strings(source.get("reasoning_effort_levels"))]
+    options = source.get("reasoning_options")
+    if isinstance(options, list):
+        for option in options:
+            if isinstance(option, dict) and option.get("type") == "effort":
+                stated.extend(_strings(option.get("values")))
     if stated:
         return [rung for rung in EFFORT_ORDER if rung in stated]
     if not source.get("supports_reasoning"):
@@ -103,9 +108,14 @@ def from_catalogues(entry: dict | None, price_entry: dict | None = None) -> dict
     for source in sources:
         endpoints = endpoints or _endpoints(source)
         efforts = efforts or _efforts(source)
+    for source in sources:
+        if isinstance(source.get("reasoning"), bool):
+            found["supports_reasoning"] = source["reasoning"]
+            break
     if endpoints:
         found["supported_endpoints"] = endpoints
     if efforts:
+        found.setdefault("supports_reasoning", True)
         found["reasoning_effort_levels"] = efforts
         default = str(
             model.get("default_reasoning_effort")

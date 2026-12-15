@@ -1,4 +1,4 @@
-from pathlib import Path
+import json
 import unittest
 
 from auto_router_pool import quarantine
@@ -15,6 +15,10 @@ class FakeClient:
     def patch(self, path, body):
         self.calls.append(("PATCH", path, body))
         return {}
+
+    def get(self, path):
+        self.calls.append(("GET", path, {}))
+        return {"data": []}
 
 
 def row(name, mid, blocked=False, marked=False, window=400000):
@@ -427,16 +431,111 @@ class LiveFailureSweepTest(unittest.TestCase):
         self.assertEqual(quarantine.spend_failure_stats(runner=lambda *a, **k: Fail()), [])
 
     def test_spend_failure_window_reads_start_time_as_utc(self):
-        """A naive UTC column must not be compared in the session's zone.
-
-        ``LiteLLM_SpendLogs.startTime`` is naive UTC while the gateway session
-        runs in local time; a plain comparison shifts the window by the offset,
-        so a 30 minute window matches nothing and a deployment returning 500 on
-        every call is never quarantined.
-        """
+        """The naive UTC start-time column is compared in UTC."""
         self.assertIn('"startTime" AT TIME ZONE $$UTC$$', quarantine.SPEND_FAILURE_QUERY)
         self.assertNotIn('"startTime" >= CURRENT_TIMESTAMP', quarantine.SPEND_FAILURE_QUERY)
 
+    def test_spend_failure_query_returns_fixed_categories_without_raw_errors(self):
+        query = quarantine.SPEND_FAILURE_QUERY
+        for category in (
+            "permanent", "unsupported_effort", "rate_limited",
+            "upstream_error", "timeout", "unknown",
+        ):
+            self.assertIn(f"AS {category}", query)
+        self.assertNotIn("SELECT error_message", query)
+        self.assertIn("default_transaction_read_only=on", query)
+        self.assertIn("AS requests", query)
+        self.assertIn("NOT ILIKE '%%context_length_exceeded%%'", query)
+        self.assertIn("NOT ILIKE '%%maximum context length%%'", query)
+
+    def test_spend_failure_report_separates_empty_window_from_unavailable(self):
+        class Complete:
+            returncode = 0
+            stdout = "[]"
+
+        class Broken:
+            returncode = 1
+            stdout = ""
+
+        self.assertEqual(
+            quarantine.spend_failure_report(runner=lambda *a, **k: Complete()),
+            {"available": True, "rows": []},
+        )
+        self.assertEqual(
+            quarantine.spend_failure_report(runner=lambda *a, **k: Broken()),
+            {"available": False, "rows": []},
+        )
+
+    def test_failure_stats_from_report_drops_unsupported_and_transient_failures(self):
+        report = {
+            "available": True,
+            "rows": [{
+                "model_id": "dep-effort", "model": "provider/model",
+                "call_type": "acompletion", "requests": 27,
+                "ok": 0, "permanent": 0, "unsupported_effort": 10,
+                "rate_limited": 8, "upstream_error": 4,
+                "timeout": 3, "unknown": 2,
+            }, {
+                "model_id": "dep-permanent", "model": "provider/other",
+                "call_type": "anthropic_messages", "requests": 10,
+                "ok": 1, "permanent": 3, "unsupported_effort": 2,
+                "rate_limited": 1, "upstream_error": 2,
+                "timeout": 1, "unknown": 0,
+            }],
+        }
+
+        self.assertEqual(quarantine.failure_stats_from_report(report), [{
+            "model_id": "dep-permanent", "model": "provider/other",
+            "call_type": "anthropic_messages", "requests": 10,
+            "ok": 1, "bad": 3,
+        }])
+        self.assertEqual(
+            quarantine.failure_stats_from_report({"available": False, "rows": []}), []
+        )
+
+    def test_permanent_sql_count_is_not_reduced_by_unsupported_effort_again(self):
+        """A distinct effort-shape failure cannot cancel a permanent HTTP failure."""
+        class Complete:
+            returncode = 0
+            stdout = json.dumps([{
+                "model_id": "dep", "model": "provider/model", "call_type": "acompletion",
+                "requests": 9, "ok": 0, "permanent": 8, "unsupported_effort": 1,
+                "rate_limited": 0, "upstream_error": 0, "timeout": 0, "unknown": 0,
+            }])
+
+        stats = quarantine.spend_failure_stats(runner=lambda *args, **kwargs: Complete())
+        self.assertEqual(stats, [{
+            "model_id": "dep", "model": "provider/model", "call_type": "acompletion",
+            "requests": 9, "ok": 0, "bad": 8,
+        }])
+        # These are disjoint SQL predicates: the adapter must not reinterpret
+        # permanent as a pre-exclusion total when building legacy sweep input.
+        self.assertIn("AND NOT (COALESCE", quarantine.SPEND_FAILURE_QUERY)
+        permanent_predicate = quarantine.SPEND_FAILURE_QUERY.split("AS permanent", 1)[0]
+        self.assertIn("UnsupportedParamsError", permanent_predicate)
+        self.assertIn("reasoning_effort", permanent_predicate)
+
+    def test_spend_failure_report_discards_malformed_rows_and_bounds_categories(self):
+        class Complete:
+            returncode = 0
+            stdout = json.dumps([
+                {
+                    "model_id": "d1", "model": "provider/model", "call_type": "acompletion",
+                    "requests": 12, "ok": 2, "permanent": 3,
+                    "unsupported_effort": 5, "effort_attempts": 5,
+                    "rate_limited": 1, "upstream_error": 1,
+                    "timeout": 0, "unknown": 0,
+                    "error_message": "secret must not escape",
+                },
+                {"model_id": None, "model": "bad", "call_type": "acompletion"},
+                "not-a-row",
+            ])
+
+        result = quarantine.spend_failure_report(runner=lambda *a, **k: Complete())
+        self.assertTrue(result["available"])
+        self.assertEqual(len(result["rows"]), 1)
+        self.assertEqual(result["rows"][0]["unsupported_effort"], 5)
+        self.assertNotIn("error_message", result["rows"][0])
 
 class CliproxyRecoverySweepTest(unittest.TestCase):
     def _cp_row(self, name, dep_id, upstream, *, blocked=True, extra_info=None):
@@ -466,24 +565,31 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
             probed.append(mid)
             return "ok" if mid == "cp-1" else "rate_limited"
 
-        client = FakeClient()
+        class RecoveryClient(FakeClient):
+            def get(self, path):
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: False,
+                }}]}
+
+        client = RecoveryClient()
+
+        def direct(mid):
+            return {"ok": mid == "cp-1", "deployment_id": mid}
         actions = quarantine.cliproxy_recovery_sweep(
             client, rows, fake_health,
             catalog_ids={"claude-sonnet-5-5", "gpt-6-astra"},
-            retired=set(),
-            apply=True,
-            workers=1,
+            retired=set(), apply=True, workers=1, direct_verify=direct,
         )
-        # cp-1 and cp-2 share anthropic/claude-sonnet-5-5 -> probed once, both unblocked.
-        self.assertEqual(probed, ["cp-1", "cp-3"])
-        self.assertEqual([a["deployment"] for a in actions], ["cp-1", "cp-2"])
-        self.assertTrue(all(a["action"] == "unblocked" for a in actions))
+        # Every deployment ID is probed independently; no shared group result.
+        self.assertEqual(probed, ["cp-1"])
+        self.assertEqual([a["deployment"] for a in actions], ["cp-1"])
+        self.assertEqual(actions[0]["action"], "unblocked")
         self.assertFalse(rows[0]["model_info"]["blocked"])
         self.assertFalse(rows[0]["model_info"][quarantine.MARKER])
-        self.assertFalse(rows[1]["model_info"]["blocked"])
+        self.assertTrue(rows[1]["model_info"]["blocked"])
         self.assertTrue(rows[2]["model_info"]["blocked"])
         unblocks = [c[2]["model_id"] for c in client.calls if c[1] == "/model/unblock"]
-        self.assertEqual(unblocks, ["cp-1", "cp-2"])
+        self.assertEqual(unblocks, ["cp-1"])
 
     def test_respects_safety_exclusions_and_catalog_membership(self):
         rows = [
@@ -514,130 +620,69 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertEqual(client.calls, [])
 
-    def test_only_permanent_failures_back_off_and_oauth_change_resets_backoff(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            oauth = home / "oauth"
-            oauth.mkdir()
-            (oauth / "devin.json").write_text("{}")
+    def test_health_is_pinned_per_deployment_and_no_state_backoff_is_written(self):
+        rows = [
+            self._cp_row("gpt-6-astra", "cp-rl", "openai/gpt-6-astra",
+                         extra_info={quarantine.MARKER: True}),
+            self._cp_row("deepseek-v4-pro", "cp-nf", "deepseek/devin/deepseek-v4-pro",
+                         extra_info={quarantine.MARKER: True}),
+        ]
+        probed = []
+        def health(mid):
+            probed.append(mid)
+            return "rate_limited"
+        actions = quarantine.cliproxy_recovery_sweep(
+            FakeClient(), rows, health,
+            catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro"},
+            retired=set(), apply=True,
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(probed, ["cp-nf", "cp-rl"])
+        self.assertTrue(all(item["action"] == "kept" for item in actions))
 
-            rows = [
-                self._cp_row("gpt-6-astra", "cp-rl", "openai/gpt-6-astra"),
-                self._cp_row("deepseek-v4-pro", "cp-nf", "deepseek/devin/deepseek-v4-pro"),
-                self._cp_row("temporary", "cp-500", "openai/temporary"),
-            ]
-            probed_1 = []
-            def h1(mid):
-                probed_1.append(mid)
-                return {
-                    "cp-rl": ("rate_limited", ""),
-                    "cp-nf": ("unhealthy", "model_not_found"),
-                    "cp-500": ("unhealthy", "503 service unavailable"),
-                }[mid]
+    def test_alias_projection_is_probed_once_and_foreign_blocks_veto_recovery(self):
+        """Repeated registry IDs do not repeat writes or bypass manual evidence."""
+        from copy import deepcopy
 
-            client = FakeClient()
-            quarantine.cliproxy_recovery_sweep(
-                client, rows, h1, home=home,
-                catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro", "temporary"},
-                retired=set(), apply=True, workers=1, now=1000.0,
-            )
-            self.assertEqual(sorted(probed_1), ["cp-500", "cp-nf", "cp-rl"])
+        owned = self._cp_row("canonical", "cp-id", "openai/upstream",
+                             extra_info={quarantine.MARKER: True})
+        alias = deepcopy(owned)
+        alias["model_name"] = "redirect"
+        probed = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            FakeClient(), [owned, alias],
+            lambda mid: (probed.append(mid), "ok")[1],
+            catalog_ids={"upstream"},
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(probed, ["cp-id"])
+        self.assertEqual(len(actions), 1)
+        alias["model_info"][quarantine.CLIPROXY_MANUAL_BLOCK] = True
+        probed.clear()
+        actions = quarantine.cliproxy_recovery_sweep(
+            FakeClient(), [owned, alias],
+            lambda mid: (probed.append(mid), "ok")[1],
+            catalog_ids={"upstream"},
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(probed, [])
 
-            # Second run 15 min later (no oauth change): cp-nf is backed off, cp-rl IS retried!
-            probed_2 = []
-            def h2(mid):
-                probed_2.append(mid)
-                return "ok"
-            actions_2 = quarantine.cliproxy_recovery_sweep(
-                client, rows, h2, home=home,
-                catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro", "temporary"},
-                retired=set(), apply=True, workers=1, now=1900.0,
-            )
-            self.assertEqual(probed_2, ["cp-rl", "cp-500"])
-            self.assertEqual([a["deployment"] for a in actions_2], ["cp-rl", "cp-500"])
-
-            # Adding a new credential file in oauth/ immediately clears backoff for cp-nf!
-            (oauth / "devin-new.json").write_text('{"new": true}')
-            probed_3 = []
-            actions_3 = quarantine.cliproxy_recovery_sweep(
-                client, rows, lambda mid: (probed_3.append(mid), "ok")[1], home=home,
-                catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro", "temporary"},
-                retired=set(), apply=True, workers=1, now=2000.0,
-            )
-            self.assertEqual(probed_3, ["cp-nf"])
-            self.assertEqual([a["deployment"] for a in actions_3], ["cp-nf"])
-            self.assertFalse(rows[1]["model_info"]["blocked"])
-
-    def test_clears_stale_cliproxy_cooldown_and_reprobes_to_unblock(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            rows = [
-                self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2"),
-                self._cp_row("gpt-6-astra", "cp-codex", "openai/gpt-6-astra"),
-            ]
-            reset_calls = []
-
-            def fake_reset():
-                reset_calls.append(True)
-                return "service_restart"
-
-            def fake_health(mid):
-                if not reset_calls:
-                    return ("rate_limited", "all credentials for model are cooling down")
-                if mid == "cp-claude":
-                    return ("ok", "")
-                return ("rate_limited", "usage_limit_reached: the usage limit has been reached")
-
-            client = FakeClient()
-            actions = quarantine.cliproxy_recovery_sweep(
-                client, rows, fake_health,
-                home=home,
-                catalog_ids={"claude-fable-5-2", "gpt-6-astra"},
-                retired=set(),
-                apply=True,
-                workers=1,
-                now=1000.0,
-                reset_cooldowns=fake_reset,
-                reset_min_interval=600.0,
-            )
-            self.assertEqual(len(reset_calls), 1)
-            self.assertEqual(len(actions), 1)
-            self.assertEqual(actions[0]["deployment"], "cp-claude")
-            self.assertEqual(actions[0]["reason"], "cliproxy_recovered_after_service_restart")
-            self.assertFalse(rows[0]["model_info"]["blocked"])
-            self.assertTrue(rows[1]["model_info"]["blocked"])
-
-            # Within reset_min_interval (2 min later) without oauth change: no second reset
-            quarantine.cliproxy_recovery_sweep(
-                client, rows,
-                lambda _mid: ("rate_limited", "all credentials are cooling down"),
-                home=home,
-                catalog_ids={"claude-fable-5-2", "gpt-6-astra"},
-                retired=set(),
-                apply=True,
-                workers=1,
-                now=1120.0,
-                reset_cooldowns=fake_reset,
-                reset_min_interval=600.0,
-            )
-            self.assertEqual(len(reset_calls), 1)
-
-            # After reset_min_interval (15 min later): resets and re-probes again!
-            quarantine.cliproxy_recovery_sweep(
-                client, rows,
-                lambda _mid: ("rate_limited", "all credentials are cooling down"),
-                home=home,
-                catalog_ids={"claude-fable-5-2", "gpt-6-astra"},
-                retired=set(),
-                apply=True,
-                workers=1,
-                now=1900.0,
-                reset_cooldowns=fake_reset,
-                reset_min_interval=600.0,
-            )
-            self.assertEqual(len(reset_calls), 2)
+    def test_cooldown_is_never_reset_or_reprobed_globally(self):
+        rows = [self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+        reset_calls = []
+        client = FakeClient()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows,
+            lambda _mid: ("rate_limited", "all credentials for model are cooling down"),
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            reset_cooldowns=lambda: reset_calls.append(True),
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(reset_calls, [])
+        self.assertEqual(actions[0]["reason"], "health_rate_limited")
+        self.assertEqual(client.calls, [])
 
     def test_preview_never_resets_cliproxy_cooldowns(self):
         rows = [self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2")]
