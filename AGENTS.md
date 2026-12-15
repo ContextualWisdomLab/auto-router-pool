@@ -88,6 +88,15 @@ Rules that follow:
    or concentrate traffic on the model that won the last tie. Incumbency is not
    a price cap: a model below the floor is still replaced.
 
+6. A caller that has a task contract passes its required construct names to
+   `assign.roles(required_constructs=...)`. Only rungs with finite measurements
+   for every named construct enter that program; those same constructs alone
+   rank anchors, derive floors, and determine resolution. An empty contract or
+   the aggregate `intel` coordinate is invalid, and a contract with no complete
+   rung fails explicitly as `role_assignment_incomplete_constructs`; it never
+   falls back to an aggregate score or a hand-picked model. Callers without a
+   construct contract retain the legacy all-measured-dimensions behavior.
+
 Provider guidance agrees on the shape of the policy: OpenAI's model-selection
 guide starts most work on the mid model (Sol at medium effort) and reserves
 Astra for demanding engineering, Anthropic calls its approach
