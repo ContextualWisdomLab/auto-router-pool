@@ -2229,6 +2229,9 @@ def _run_locked(args, settings: Settings) -> int:
     task_anchors: dict = {}
     task_anchor_gaps: dict[str, list[dict]] = {}
     score_link: dict = {}
+    task_anchors: dict = {}
+    task_anchor_gaps: dict[str, list[dict]] = {}
+    score_link: dict = {}
     merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
         # A merged construct is linked under its survivor, before the ladder is
