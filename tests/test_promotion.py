@@ -53,6 +53,18 @@ class PlanTest(unittest.TestCase):
         ):
             promotion.validate_plan(broken)
 
+    def test_a_malformed_promotion_time_is_refused(self):
+        with self.assertRaisesRegex(
+            promotion.PromotionError, "promotion_start_invalid"
+        ):
+            promotion.validate_plan(plan(promoted_at="invalid"))
+
+    def test_a_naive_promotion_time_is_refused(self):
+        with self.assertRaisesRegex(
+            promotion.PromotionError, "promotion_start_invalid"
+        ):
+            promotion.validate_plan(plan(promoted_at="2026-12-06T10:00:00"))
+
 
 class CheckoutTest(unittest.TestCase):
     def make_repo(self):
@@ -100,6 +112,20 @@ class PromoteTest(unittest.TestCase):
         )
         self.assertFalse(result["applied"])
         self.assertEqual(result["reason"], "incumbent_changed")
+        self.assertEqual(calls, [])
+
+    def test_an_invalid_promotion_time_aborts_before_any_io(self):
+        calls = []
+        broken = plan(promoted_at="2026-12-06T10:00:00")
+        with self.assertRaisesRegex(
+            promotion.PromotionError, "promotion_start_invalid"
+        ):
+            promotion.promote(
+                None, broken,
+                read=lambda client: calls.append("read"),
+                write=lambda client, p: calls.append("write"),
+                restore=lambda client, p: calls.append("restore"),
+            )
         self.assertEqual(calls, [])
 
     def test_a_readback_mismatch_restores_the_incumbent(self):
@@ -192,6 +218,44 @@ class ScheduledReceiptTest(unittest.TestCase):
         )
         self.assertTrue(result["verified"])
         self.assertEqual(result["receipt"]["started_at"], "2026-12-06T10:01:00Z")
+
+
+    def test_first_scheduled_run_uses_instant_not_timestamp_text(self):
+        result = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T10:01:00.100Z"),
+                self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+            ],
+            plan(),
+        )
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["reason"], "exit_status")
+
+    def test_aware_offset_is_ordered_by_same_utc_instant(self):
+        result = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+                self.receipt(started_at="2026-12-06T19:01:00+09:00"),
+            ],
+            plan(),
+        )
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["reason"], "exit_status")
+
+    def test_undated_scheduled_row_cannot_be_hidden_by_later_success(self):
+        for bad in (None, "invalid", "2026-12-06T10:01:00"):
+            with self.subTest(started_at=bad):
+                result = promotion.scheduled_receipt(
+                    [self.receipt(started_at=bad), self.receipt()], plan()
+                )
+                self.assertFalse(result["verified"])
+                self.assertEqual(result["reason"], "scheduled_start_invalid")
+
+    def test_promotion_time_requires_a_timezone(self):
+        with self.assertRaisesRegex(promotion.PromotionError, "promotion_start_invalid"):
+            promotion.scheduled_receipt(
+                [self.receipt()], plan(promoted_at="2026-12-06T10:00:00")
+            )
 
 
 class CohortTest(unittest.TestCase):
