@@ -357,6 +357,13 @@ def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
                 row.setdefault("model_info", {})["tool_calling"] = dict(record)
 
 
+def filter_excluded_models(names, excluded, rows) -> list[str]:
+    """Exclude retired groups only when no registry deployment survives."""
+    live_groups = {row.get("model_name") for row in rows}
+    excluded_groups = set(excluded) - live_groups
+    return [name for name in names if name not in excluded_groups]
+
+
 def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
     """Tier members whose every deployment is blocked right now.
 
@@ -1174,7 +1181,11 @@ def run(args) -> int:
     clock.mark("names")
     excluded_models = set(retired_models) | set(removed_models)
     if excluded_models:
-        kept = [name for name in names if name not in excluded_models]
+        # A removed deployment is not enough to remove its whole group: another
+        # registered deployment may still serve the same model name. Keep the
+        # ledger for preventing re-registration, but only exclude groups with no
+        # surviving row in the current registry.
+        kept = filter_excluded_models(names, excluded_models, rows)
         if len(kept) != len(names):
             retirement_report["excluded_from_pool"] = sorted(
                 set(names) - set(kept)
