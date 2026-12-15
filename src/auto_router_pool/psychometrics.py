@@ -590,14 +590,13 @@ def load_base_form(path, population, dimensions: dict,
             name: field for name, field in requested_fields.items()
             if name not in stored_fields
         }
-        if (
-            added
-            and complete
-            and all(
-                name in requested_fields and requested_fields[name] == field
-                for name, field in stored_fields.items()
-            )
-        ):
+        compatible = bool(added) and all(
+            name in requested_fields and requested_fields[name] == field
+            for name, field in stored_fields.items()
+        )
+        if compatible and not complete:
+            return stored, "deferred: the population is still the routing shortlist, not the measured in-scope population"
+        if compatible and complete:
             additions = capture_missing(added)
             if set(additions) != set(added):
                 return stored, "deferred: added dimensions are not fully observed"
