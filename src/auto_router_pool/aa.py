@@ -233,6 +233,18 @@ def fetch_page(url: str, timeout: float = 20) -> str:
         return response.read().decode("utf-8", "replace")
 
 
+def cache_complete(cache: dict) -> bool:
+    """Whether every cached population entry has the current parser schema."""
+    entries = list((cache or {}).values())
+    return bool(entries) and all(
+        isinstance(entry, dict)
+        and entry.get("schema", 1) >= CACHE_SCHEMA
+        and isinstance(entry.get("variants"), dict)
+        and bool(entry.get("variants"))
+        for entry in entries
+    )
+
+
 def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
                   ttl: float = DEFAULT_TTL) -> int:
     """Refetch cached entries whose shape predates the current parser.

@@ -105,6 +105,31 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
         self.assertNotIn("schema", cache["brand-2-sol"])
 
+    def test_stale_population_stays_incomplete_until_retry_succeeds(self):
+        cache = {
+            "brand-2-sol": {"fetched": 10, "variants": {
+                "max": {"index": 1, "in": 1, "out": 1}}},
+            "brand-2-astra": {"fetched": 11, "schema": aa.CACHE_SCHEMA,
+                               "variants": {"max": {"index": 2}}},
+        }
+        self.assertFalse(aa.cache_complete(cache))
+        attempts = []
+
+        def failing(url):
+            attempts.append(url)
+            raise OSError("offline")
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=failing), 0)
+        self.assertFalse(aa.cache_complete(cache))
+
+        def succeeding(url):
+            attempts.append(url)
+            return page([dict(MODELS[0], isOpenWeights=True)])
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=succeeding), 1)
+        self.assertTrue(aa.cache_complete(cache))
+        self.assertEqual(len(attempts), 2)
+
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
         self.assertEqual(variants, {})

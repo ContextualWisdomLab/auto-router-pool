@@ -61,7 +61,8 @@ from pathlib import Path
 
 from . import jsonstore
 
-BASE_FORM_VERSION = 1
+BASE_FORM_VERSION = 2
+LEGACY_BASE_FORM_VERSION = 1
 
 
 def _measured(value) -> bool:
@@ -246,46 +247,67 @@ def load_base_form(path, population, dimensions: dict,
         if target is not None and form["observed"]:
             jsonstore.write_atomic(target, form)
         return form, "captured"
-    if stored.get("version") != BASE_FORM_VERSION:
+    if stored.get("version") not in (LEGACY_BASE_FORM_VERSION, BASE_FORM_VERSION):
         return {}, "version_mismatch: base form was written by another version"
-    current_fields = dict(dimensions)
     stored_fields = stored.get("fields") or {}
-    if stored_fields == current_fields:
-        return stored, "reused"
-    # A new construct is an additive schema change. Keep the published form's
-    # existing measurements fixed, and capture only the missing constructs from
-    # the complete population. A changed mapping is not compatible: reusing its
-    # old observations would equate different measurements on one scale.
-    if any(
-        name not in current_fields or current_fields[name] != field
-        for name, field in stored_fields.items()
-    ):
-        return {}, "fields_mismatch: base form measures different constructs"
-    missing = {
-        name: field for name, field in current_fields.items()
-        if name not in stored_fields
+    requested_fields = dict(dimensions)
+    observed = {
+        name: dict(scores)
+        for name, scores in (stored.get("observed") or {}).items()
     }
-    if not complete:
-        return stored, "migrated: deferred capture until the population is complete"
-    additions = capture(population, missing)
-    observed_additions = additions.get("observed") or {}
-    measurable = {
-        name: field for name, field in missing.items()
-        if observed_additions.get(name)
-    }
-    if not measurable:
-        return stored, "migrated: deferred capture until new dimensions are measured"
-    migrated = {
-        **stored,
-        "fields": {**stored_fields, **measurable},
-        "observed": {
-            **(stored.get("observed") or {}),
-            **{name: observed_additions[name] for name in measurable},
-        },
-    }
-    if target is not None and not jsonstore.write_atomic(target, migrated):
-        return stored, "migration_failed: could not persist migrated base form"
-    return migrated, "migrated"
+
+    def capture_missing(names):
+        """Capture only newly observed constructs, never rewrite old scores."""
+        additions = capture(population, {
+            name: requested_fields[name] for name in names
+        }).get("observed") or {}
+        return {
+            name: scores for name, scores in additions.items() if scores
+        }
+
+    if stored_fields == requested_fields:
+        missing = [
+            name for name in requested_fields
+            if not observed.get(name)
+        ]
+        additions = capture_missing(missing) if complete and missing else {}
+        if additions:
+            updated = dict(stored)
+            updated["observed"] = {**observed, **additions}
+            if target is not None:
+                jsonstore.write_atomic(target, updated)
+            return updated, "updated: captured previously unobserved dimensions"
+        return stored, "reused" if not missing else (
+            "deferred: requested dimensions remain unobserved"
+        )
+    if stored.get("version") == LEGACY_BASE_FORM_VERSION:
+        # CalendarBench was added after version 1. Preserve every observed
+        # legacy dimension and append the new field only after a complete,
+        # measured population supplies the added observations. Otherwise keep
+        # the legacy file untouched so a later refresh can retry safely.
+        added = {
+            name: field for name, field in requested_fields.items()
+            if name not in stored_fields
+        }
+        if (
+            added
+            and complete
+            and all(
+                name in requested_fields and requested_fields[name] == field
+                for name, field in stored_fields.items()
+            )
+        ):
+            additions = capture_missing(added)
+            if set(additions) != set(added):
+                return stored, "deferred: added dimensions are not fully observed"
+            migrated = dict(stored)
+            migrated["version"] = BASE_FORM_VERSION
+            migrated["fields"] = requested_fields
+            migrated["observed"] = {**observed, **additions}
+            if target is not None:
+                jsonstore.write_atomic(target, migrated)
+            return migrated, "migrated: appended new dimensions to the fixed base form"
+    return {}, "fields_mismatch: base form measures different constructs"
 
 
 def equate(base_scores, current_scores, pairs):
