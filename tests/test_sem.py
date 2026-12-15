@@ -163,6 +163,29 @@ class FIMLTest(TestCase):
         self.assertFalse(result.routing_admissible)
         self.assertIn("heldout_error_exceeds_gate", result.routing_reasons)
 
+    def test_measurement_model_and_sample_boundaries_are_rejected(self):
+        """Fitting cannot certify empty, under-observed or unidentified input."""
+        cases = [
+            ([], MODEL, {}, "no_rows"),
+            (rows(), {}, {}, "no_measurement_model"),
+            (rows()[:3], MODEL, {}, "insufficient_rows"),
+            (rows(), MODEL, {"min_rows": 100}, "insufficient_rows"),
+            (rows()[:4], MODEL, {"heldout_fraction": 0.25}, "insufficient_indicator_observations"),
+            (rows(), {"quality": {"a": 0, "b": 1, "c": 1}}, {}, "invalid_loading"),
+            (rows(), {"quality": {"a": float("inf"), "b": 1, "c": 1}}, {}, "invalid_loading"),
+            (rows(), {**MODEL, "other": {"a": 1, "d": 1, "e": 1}}, {}, "indicator_shared"),
+        ]
+        for sample, model, options, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(SEMError, reason):
+                fit_fiml(sample, model, **options)
+
+    def test_nonoverlapping_indicators_do_not_identify_a_measurement_model(self):
+        """Enough marginal observations do not replace covariance overlap."""
+        sample = [{"a": float(i), "b": float(i), "c": None} for i in range(4)]
+        sample += [{"a": None, "b": None, "c": float(i)} for i in range(4)]
+        with self.assertRaisesRegex(SEMError, "insufficient_indicator_overlap"):
+            fit_fiml(sample, MODEL)
+
     def test_invalid_heldout_fraction_is_rejected(self):
         with self.assertRaisesRegex(SEMError, "heldout"):
             fit_fiml(rows(), MODEL, heldout_fraction=0.5)
