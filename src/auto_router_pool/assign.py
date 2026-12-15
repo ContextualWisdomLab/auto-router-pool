@@ -587,7 +587,8 @@ def roles(ladders: dict, previous: dict | None = None,
           reasoning: dict | None = None, require_reasoning: dict | None = None,
           gaps: list | None = None,
           sources: dict | None = None,
-          quality_floors: dict | None = None) -> dict[str, tuple | None]:
+          quality_floors: dict | None = None,
+          effort_support: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -729,15 +730,13 @@ def roles(ladders: dict, previous: dict | None = None,
                 floors[name] = float(floor)
             else:
                 floors[name] = max(floors[name], float(floor))
-        # A rung that another rung of the same model beats on price *and* on
-        # every construct is never the answer, and its dominator is available
-        # to the same role, so removing it costs the program nothing. Two rungs
-        # of different models are not interchangeable and are never compared.
+        # Keep every measured rung: a cheaper dominator can be unavailable at
+        # this provider, so dominance cannot remove a supported alternative.
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
             if name not in (sources or {})
-            for rung in _undominated(choices, _role_mix(capacities, role, held))
+            for rung in choices
         ]
         if not candidates:
             continue
@@ -778,6 +777,8 @@ def roles(ladders: dict, previous: dict | None = None,
             usable_proven = [
                 name for name, rung in proven
                 if name not in excluded
+                and ((levels := (effort_support or {}).get(name)) is None
+                     or rung["effort"] in levels)
                 and all(dim in _scores(rung) and _scores(rung)[dim] >= floors[dim] for dim in floors)
                 and all(
                     not required_flag or evidence_map.get(name) == 1
@@ -812,6 +813,8 @@ def roles(ladders: dict, previous: dict | None = None,
             measured_ok = {
                 name for name, rung in candidates
                 if name not in excluded
+                and ((levels := (effort_support or {}).get(name)) is None
+                     or rung["effort"] in levels)
                 and _capacity_measured((capacities or {}).get(name))
                 and all(dim in _scores(rung) and _scores(rung)[dim] >= floors[dim] for dim in floors)
                 and all(
@@ -855,6 +858,8 @@ def roles(ladders: dict, previous: dict | None = None,
             floors=floors,
             banned=[
                 name in excluded or name in unproven
+                or ((levels := (effort_support or {}).get(name)) is not None
+                    and rung["effort"] not in levels)
                 or any(dimension not in _scores(rung) for dimension in floors)
                 for name, rung in candidates
             ],
@@ -1178,39 +1183,6 @@ def members(ladders: dict, floor, mix=None, allow=None,
         )
     )
     return [(name, rung["effort"]) for name, rung in drawn]
-
-
-def _undominated(rungs: list[dict], mix=None) -> list[dict]:
-    """Drop a rung that another rung of the *same model* no dearer and stronger.
-
-    Dominance is a statement about interchangeable rungs: the dominator belongs
-    to the same model and the same role, so it is always available and removing
-    the dominated rung cannot remove the last feasible answer.
-    """
-    return [
-        rung for rung in rungs
-        if not any(_dominates(other, rung, mix) for other in rungs)
-    ]
-
-
-def _dominates(a: dict, b: dict, mix=None) -> bool:
-    """Whether rung ``a`` is no dearer and no weaker on any construct than ``b``.
-
-    Compared coordinate by coordinate, never as a sum: a cheaper rung that is
-    weaker on one construct is a different offer, not a dominating one. The
-    comparison is strict somewhere, so two identical rungs do not remove each
-    other.
-    """
-    if run_cost(a, mix) > run_cost(b, mix):
-        return False
-    left, right = _scores(a), _scores(b)
-    if any(name not in left for name in right):
-        return False
-    if any(left[name] < right[name] for name in right):
-        return False
-    return run_cost(a, mix) < run_cost(b, mix) or any(
-        left[name] > right[name] for name in right
-    )
 
 
 def _within_caps(rung: dict, caps) -> bool:

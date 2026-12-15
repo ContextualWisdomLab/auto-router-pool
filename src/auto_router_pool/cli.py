@@ -1751,6 +1751,7 @@ def run(args) -> int:
             # A group scored from another's ladder is the same evidence.
             sources=base_models,
             quality_floors=quality_floors,
+            effort_support=effort_supports(rows),
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
