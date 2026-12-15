@@ -14,7 +14,7 @@ These are distinct evidence contracts. A routing shortlist is not a measurement 
 
 ### Independent quality and cost
 
-Import a frozen, independently digest-pinned Lens-compatible export. Require exact model, deployment and effort identity, dataset/rubric revisions, positive sample counts and finite uncertainty bounds. Require the three independent quality dimensions and reject concision as a routing metric.
+Import a frozen, independently digest-pinned Lens-compatible export. Require exact model, deployment and effort identity, dataset/rubric revisions, positive sample counts and finite uncertainty bounds. The general importer enforces those numerical boundaries too: NaN, infinity, unrepresentable oversized integers, boolean sample counts, malformed identities and intervals that do not contain the score produce controlled evidence refusals before either ladder attachment or independent-metric compilation. Require the three independent quality dimensions and reject concision as a routing metric.
 
 A public model group receives a coefficient only when every live deployment has evidence at that exact effort. Its conservative coefficient is the minimum lower confidence bound across those deployments. Missing evidence remains absent and produces an explicit ineligibility constraint; it is not filled from another deployment.
 

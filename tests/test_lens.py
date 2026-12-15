@@ -98,6 +98,29 @@ class LensTest(unittest.TestCase):
             with self.assertRaisesRegex(lens.LensScoreError, error):
                 lens.strict_dimensions(lens.validate(value), {"suitability": "suit"})
 
+    def test_all_ingestion_paths_reject_nonfinite_measurements_and_floors(self):
+        """The general loader must be as strict as the routing-dimension adapter."""
+        for field, bad, reason in (
+            ("score", float("nan"), "metric_uncertainty_invalid"),
+            ("score", float("inf"), "metric_uncertainty_invalid"),
+            ("score", 10**400, "metric_uncertainty_invalid"),
+            ("uncertainty", {"low": 75, "high": 10**400}, "metric_uncertainty_invalid"),
+            ("sample_count", True, "metric_sample_invalid"),
+            ("uncertainty", {"low": 90, "high": 80}, "metric_uncertainty_invalid"),
+            ("deployment_id", ["invalid"], "metric_identity_invalid"),
+        ):
+            value = export()
+            value["scores"][0][field] = bad
+            value["file_hash"] = lens.content_hash(value)
+            with self.subTest(field=field, bad=bad), self.assertRaisesRegex(lens.LensScoreError, reason):
+                lens.validate(value)
+        for floor in (float("nan"), float("inf"), True, 10**400):
+            value = export()
+            value["quality_floors"] = {"code": floor}
+            value["file_hash"] = lens.content_hash(value)
+            with self.subTest(floor=floor), self.assertRaisesRegex(lens.LensScoreError, "quality_floor_invalid"):
+                lens.validate(value)
+
     def test_ladder_attachment_never_adds_missing_scores(self):
         result = lens.apply_to_ladders({"m": {"high": {"index": 50, "deployment_id": "dep-1"}}}, lens.validate(export()))
         self.assertEqual(result["m"]["high"]["dims"], {"code": 80})
