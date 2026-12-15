@@ -134,7 +134,13 @@ class QualityEvidenceTest(unittest.TestCase):
             path = home / "config.json"
             path.write_text(json.dumps(config))
             self.assertEqual(quality.load(path).digest, payload["file_hash"])
+            path.write_text(json.dumps({**config, "export": str(home / "scores.json")}))
+            self.assertEqual(quality.load(path).digest, payload["file_hash"])
             for changes, error in (({"file_hash": "sha256:other"}, "file_hash_unexpected"),
+                                   ({"file_hash": ""}, "quality_identity_unpinned"),
+                                   ({"export": None}, "quality_identity_unpinned"),
+                                   ({"dataset": []}, "dataset_identity_missing"),
+                                   ({"rubric": None}, "rubric_identity_missing"),
                                    ({"metrics": {"a": "a", "b": "b", "c": "c"}}, "independent_metrics_missing"),
                                    ({"dataset": {}}, "dataset_identity_missing"),
                                    ({"metrics": dict(METRICS, concision="brief")}, "concision")):
@@ -142,6 +148,9 @@ class QualityEvidenceTest(unittest.TestCase):
                     path.write_text(json.dumps(dict(config, **changes)))
                     with self.assertRaisesRegex(quality.QualityEvidenceError, error):
                         quality.load(path)
+            path.write_text("[]")
+            with self.assertRaisesRegex(quality.QualityEvidenceError, "quality_config_invalid"):
+                quality.load(path)
             path.write_text("{")
             with self.assertRaisesRegex(quality.QualityEvidenceError, "unreadable"):
                 quality.load(path)
