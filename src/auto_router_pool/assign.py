@@ -34,6 +34,8 @@ which model looks cheap, so the caller gets ``TokenMixUnmeasured`` instead.
 """
 from __future__ import annotations
 
+from math import isfinite
+
 from . import optimize
 from .limits import MIN_TURNS
 
@@ -582,7 +584,8 @@ def roles(ladders: dict, previous: dict | None = None,
           reasoning: dict | None = None, require_reasoning: dict | None = None,
           gaps: list | None = None,
           sources: dict | None = None,
-          quality_floors: dict | None = None) -> dict[str, tuple | None]:
+          quality_floors: dict | None = None,
+          *, required_constructs: tuple[str, ...] | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -603,12 +606,16 @@ def roles(ladders: dict, previous: dict | None = None,
     pool's measured floor: the weakest model's peak, so the light tiers are
     served at the cheapest rung that still reaches what the roster measured.
 
-    Every rung of every model is a candidate, so the effort level is decided by
-    the same program instead of a per-role constant. An incumbent is offered to
-    the program as a pin: it keeps its role only when it belongs to a
-    minimum-cost assignment, so a tie does not churn traffic and a cheaper pool
-    still wins. A group the spend log measured at a zero success rate may not be
-    chosen at all: both are constraints, and both are reported.
+    With ``required_constructs``, only rungs with finite scores for every
+    required construct contribute to the peaks and resolution or enter the
+    program. Only those constructs determine the anchor order and derived floors.
+
+    The same program chooses the effort level from the qualifying rungs instead
+    of using a per-role constant. An incumbent is offered to the program as a pin:
+    it keeps its role only when it belongs to a minimum-cost assignment, so a tie
+    does not churn traffic and a cheaper pool still wins. A group the spend log
+    measured at a zero success rate may not be chosen at all: both are constraints,
+    and both are reported.
 
     Infeasibility is settled in a fixed, reported order by ``choose_pool``:
     dominance pairs first, then the capacity floors, then distinctness. A role
@@ -621,10 +628,39 @@ def roles(ladders: dict, previous: dict | None = None,
     rungs = {
         name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
     }
+    dimensions = None
+    if required_constructs is not None:
+        dimensions = sorted(set(required_constructs))
+        if not dimensions or "intel" in dimensions:
+            raise RoleAssignmentFailed("role_assignment_invalid_constructs")
+        rungs = {
+            name: [
+                rung for rung in choices
+                if all(
+                    dim in rung.get("dims", {}) and isfinite(rung["dims"][dim])
+                    for dim in dimensions
+                )
+            ]
+            for name, choices in rungs.items()
+        }
+        ladders = {
+            name: {rung["effort"]: rung for rung in choices}
+            for name, choices in rungs.items()
+        }
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
+        if dimensions is not None:
+            raise RoleAssignmentFailed(
+                "role_assignment_incomplete_constructs:" + "+".join(dimensions)
+            )
         return plans
     require_role_optimizer()
+
+    if dimensions is not None:
+        peaks = {
+            name: {dim: peak[dim] for dim in dimensions}
+            for name, peak in peaks.items()
+        }
 
     excluded = unreliable(rates)
     # Borrower-only groups cannot be selected, so their ladders must not
@@ -641,7 +677,8 @@ def roles(ladders: dict, previous: dict | None = None,
     # quality population as well as the resolution calculation. Otherwise a
     # borrower's peak can raise a role floor that no selectable group can meet.
     population = selectable_peaks or peaks
-    dimensions = sorted({name for peak in population.values() for name in peak})
+    if dimensions is None:
+        dimensions = sorted({name for peak in population.values() for name in peak})
     steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of

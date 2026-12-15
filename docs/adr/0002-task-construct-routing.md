@@ -47,6 +47,14 @@ same program. Keep measured and unavailable candidates in the decision receipt.
 - Report equivalent optima when they exist. Retain an incumbent only if it
   still satisfies every constraint and belongs to the same minimum-cost
   solution set. Do not invent a quality or price margin to justify keeping it.
+- Role assignment callers may provide an explicit `required_constructs` contract.
+  When they do, a rung is eligible only if it has a finite measurement for every
+  named construct; the same construct set is used for anchor ranking, derived
+  floors and resolution. An empty contract or the aggregate `intel` coordinate
+  is invalid, and no complete rung is an explicit infeasibility rather than a
+  fallback to an aggregate score. Callers without a contract retain the
+  all-measured-dimensions behavior until their workload taxonomy supplies the
+  required set.
 
 ## Define the task categories before optimizing
 
