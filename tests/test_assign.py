@@ -638,6 +638,46 @@ class RolesTest(unittest.TestCase):
         self.assertIsNotNone(chosen["primary"])
         self.assertNotEqual(chosen["primary"][0], "borrower")
 
+    def test_a_borrowed_ladder_can_fill_a_role_without_its_base_group(self):
+        roster = {
+            "carrier": ladder(max=60.0, high=58.0),
+            "mid": ladder(max=50.0),
+            "low": ladder(max=40.0),
+            "floor": ladder(max=30.0),
+        }
+        chosen = assign.roles(roster, sources={"carrier": "provider/xs-42"})
+        self.assertEqual((chosen["premium"] or (None,))[0], "carrier")
+        self.assertEqual((chosen["primary"] or (None,))[0], "mid")
+
+    def test_two_borrowers_of_an_unregistered_source_share_one_family(self):
+        roster = {
+            "cheap-carrier": {"max": {"index": 60.0, "in": 0.1, "out": 0.1}},
+            "dear-carrier": {"max": {"index": 60.0, "in": 0.2, "out": 0.2}},
+            "mid": ladder(max=50.0),
+            "low": ladder(max=40.0),
+            "floor": ladder(max=30.0),
+        }
+        chosen = assign.roles(roster, sources={
+            "cheap-carrier": "provider/xs-4.2", "dear-carrier": "xs-4-2",
+        })
+        self.assertEqual((chosen["premium"] or (None,))[0], "cheap-carrier")
+        self.assertEqual((chosen["primary"] or (None,))[0], "mid")
+
+    def test_tool_role_can_use_the_verified_carrier_of_a_shared_ladder(self):
+        roster = {
+            "z-unverified": ladder(max=60.0),
+            "a-verified": ladder(max=60.0),
+            "mid": ladder(max=50.0),
+            "low": ladder(max=40.0),
+            "floor": ladder(max=30.0),
+        }
+        chosen = assign.roles(
+            roster, sources={"z-unverified": "xs-42", "a-verified": "xs-42"},
+            tools={"a-verified": 1.0, "mid": 1.0}, require_tools={"premium": True},
+            capacities={"mid": {"tpm": 1000, "rpm": 10, "turns": assign.MIN_TURNS}},
+        )
+        self.assertEqual((chosen["premium"] or (None,))[0], "a-verified")
+
     def test_a_model_barred_from_a_tool_role_does_not_set_its_floor(self):
         # The live roster failed here: the two strongest models were the only
         # ones above the premium and primary floors, and both were barred from

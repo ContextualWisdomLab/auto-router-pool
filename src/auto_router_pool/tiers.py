@@ -204,7 +204,7 @@ def _availability_admit(base, unavailable):
         """admit."""
         model = args[-1] if args else None
         if model in skip:
-            return ["no_deployment_evidence"]
+            return [assign.AVAILABILITY_ZERO]
         if base is None:
             return None
         return base(*args)

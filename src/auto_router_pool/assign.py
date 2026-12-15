@@ -590,7 +590,7 @@ def roles(ladders: dict, previous: dict | None = None,
         s.t.       one rung per role
                    every role's quality vector           one row per construct
                    every role's proven capacity          TPM, RPM
-                   a model holds only one role
+                   a benchmark source holds only one role
                    the measurement slot is an unmeasured candidate
                    an incumbent keeps its role only at the same minimum cost
 
@@ -626,35 +626,30 @@ def roles(ladders: dict, previous: dict | None = None,
     require_role_optimizer()
 
     excluded = unreliable(rates)
-    # Borrower-only groups cannot be selected, so their ladders must not
-    # widen the quality population or shrink the measured resolution.
-    selectable_ladders = {
-        name: choices for name, choices in ladders.items()
-        if name not in (sources or {})
+    sources = sources or {}
+    score_sources = {name: _score_source(name, sources) for name in peaks}
+    native_sources = {
+        source for name, source in score_sources.items()
+        if name not in sources and name not in excluded
     }
-    selectable_peaks = {
-        name: peak for name, peak in peaks.items()
-        if name not in (sources or {})
+    borrowers = sources.keys() & peaks.keys()
+    borrowed_sources = {score_sources[name] for name in borrowers}
+    # Keep the native carrier when it can serve. Without it, borrowed routes
+    # can carry the measurement and share its rank and solver family.
+    excluded |= {name for name in borrowers if score_sources[name] in native_sources}
+    families = {
+        name: source for name, source in score_sources.items()
+        if source in borrowed_sources
     }
-    # Borrower-only groups are not selectable evidence: exclude them from the
-    # quality population as well as the resolution calculation. Otherwise a
-    # borrower's peak can raise a role floor that no selectable group can meet.
-    population = selectable_peaks or peaks
-    dimensions = sorted({name for peak in population.values() for name in peak})
-    steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
-    # A maximin order: the model whose weakest construct is strongest leads. No
-    # construct is added to another, so a model cannot lead on the strength of
-    # one benchmark while failing another that defines the same role.
-    ranked = sorted(
-        population, key=lambda name: (min(population[name].values()), name), reverse=True
+    # Rank the usable carriers by their weakest construct. One representative
+    # per source supplies both the quality floor and its measured resolution.
+    ranked_carriers = sorted(
+        (peaks.keys() - excluded) or peaks,
+        key=lambda name: (min(peaks[name].values()), name), reverse=True,
     )
-    # A floor derived from a model the reliability reading excluded would ask
-    # the roster for quality nothing admissible can deliver. The ranking is
-    # taken over the models the program may actually choose.
-    ranked = [name for name in ranked if name not in excluded] or ranked
-    # A group that borrows another's ladder (``base_model``) is the same
-    # measurement, so the two take one rank between them.
-    ranked = _distinct_sources(ranked, sources)
+    ranked = _distinct_sources(ranked_carriers, sources)
+    dimensions = sorted({dimension for name in ranked for dimension in peaks[name]})
+    steps = dimensional_resolution({name: ladders[name] for name in ranked}, dimensions)
     anchors = {
         "premium": 0,
         "primary": 1,
@@ -687,24 +682,20 @@ def roles(ladders: dict, previous: dict | None = None,
         # its rank for every role that can take it, but its peak must not set a
         # floor no admissible model can reach: that is an infeasible program
         # whose cause is a model the role was never allowed to choose.
-        required = {
-            key for key, enabled in (
-                ("tools", (require_tools or {}).get(role)),
-                ("reasoning", (require_reasoning or {}).get(role)),
-            ) if enabled
-        }
-        if required:
-            eligible = []
-            for name in ranked:
-                values = {
-                    "tools": (tools or {}).get(name),
-                    "reasoning": (reasoning or {}).get(name),
-                }
-                if all(values[key] == 1 for key in required):
-                    eligible.append(name)
-            anchor = eligible[min(rank, len(eligible) - 1)] if eligible else ranked[rank]
-        else:
-            anchor = ranked[rank]
+        required = [
+            values or {} for required_flag, values in (
+                ((require_tools or {}).get(role), tools),
+                ((require_reasoning or {}).get(role), reasoning),
+            ) if required_flag
+        ]
+        # Pick the source representative after checking role eligibility: an
+        # unverified sibling cannot erase another carrier's verified evidence.
+        eligible = _distinct_sources([
+            name for name in ranked_carriers
+            if all(values.get(name) == 1 for values in required)
+        ], sources) if required else ranked
+        role_rank = eligible or ranked
+        anchor = role_rank[min(rank, len(role_rank) - 1)]
         floors = {
             name: peaks[anchor][name] - steps.get(name, 0.0)
             for name in peaks[anchor]
@@ -713,11 +704,11 @@ def roles(ladders: dict, previous: dict | None = None,
         # every construct is never the answer, and its dominator is available
         # to the same role, so removing it costs the program nothing. Two rungs
         # of different models are not interchangeable and are never compared.
+        mix = _role_mix(capacities, role, held)
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
-            if name not in (sources or {})
-            for rung in _undominated(choices, _role_mix(capacities, role, held))
+            for rung in _undominated(choices, mix)
             if all(dimension in _scores(rung) for dimension in floors)
         ]
         if not candidates:
@@ -760,13 +751,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 name for name, rung in proven
                 if name not in excluded
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
-                and all(
-                    not required_flag or evidence_map.get(name) == 1
-                    for required_flag, evidence_map in (
-                        ((require_tools or {}).get(role), tools or {}),
-                        ((require_reasoning or {}).get(role), reasoning or {}),
-                    )
-                )
+                and all(values.get(name) == 1 for values in required)
             ]
             if usable_proven:
                 # A column the program may not pick, not a shorter list: the
@@ -795,13 +780,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 if name not in excluded
                 and _capacity_measured((capacities or {}).get(name))
                 and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
-                and all(
-                    not required_flag or evidence_map.get(name) == 1
-                    for required_flag, evidence_map in (
-                        ((require_tools or {}).get(role), tools or {}),
-                        ((require_reasoning or {}).get(role), reasoning or {}),
-                    )
-                )
+                and all(values.get(name) == 1 for values in required)
             }
             if measured_ok:
                 unproven |= {name for name, _ in candidates} - measured_ok
@@ -812,11 +791,6 @@ def roles(ladders: dict, previous: dict | None = None,
                     "reason": "no measured candidate reaches the floor",
                     "roles": sorted(anchors),
                 })
-        # The role is priced at the token mix its own incumbent served. A role
-        # that has never been measured falls back to the pool's measured mix,
-        # and a pool with no measurement at all cannot price a run -- that is a
-        # refusal, not a profile constant.
-        mix = _role_mix(capacities, role, held)
         goal = optimize.Goal(
             names=[name for name, _ in candidates],
             in_usd=[
@@ -871,18 +845,6 @@ def roles(ladders: dict, previous: dict | None = None,
             require_reasoning=bool((require_reasoning or {}).get(role)),
         )
         goals[role] = (candidates, goal)
-
-    # A borrowed ladder is one measurement, so clones and their source cannot
-    # both hold a role: they share one family for distinctness even though the
-    # clone keeps its own name in the result.
-    families = {}
-    for name in rungs:
-        if name in (sources or {}):
-            base = _score_source(name, sources)
-            if base in rungs:
-                families[name] = base
-                continue
-        families[name] = name
 
     volumes = {}
     for role in goals:
@@ -1267,16 +1229,12 @@ def place(models, ladders: dict, band=None, mix=None,
     }
 
 
-def _without_availability(reasons):
-    """Contract reasons with the availability-0 row removed.
+AVAILABILITY_ZERO = "availability_zero"
 
-    ``grow`` must not treat ``no_deployment_evidence`` as a membership miss.
-    Deleting that member empties a template tier before the caller can refill
-    it with a live sibling. A real contract reason still excludes it.
-    """
-    if not reasons:
-        return []
-    return [reason for reason in reasons if reason != "no_deployment_evidence"]
+
+def _without_availability(reasons):
+    """Keep contract failures separate from an unavailable template seed."""
+    return [reason for reason in (reasons or ()) if reason != AVAILABILITY_ZERO]
 
 
 def grow(

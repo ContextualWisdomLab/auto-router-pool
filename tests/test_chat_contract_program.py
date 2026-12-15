@@ -577,6 +577,24 @@ class UnavailableCapacityTest(unittest.TestCase):
         chat = built["auto"][tiers.T_CHAT]
         self.assertEqual([model for model, _ in chat], ["sibling"])
 
+    def test_missing_deployment_evidence_does_not_mask_an_unavailable_seed(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "unregistered": {"medium": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        verified = {"status": contracts.SUPPORTED, "verified": True}
+        evidence = contracts.inventory([
+            {"model_name": name, "model_info": {
+                "id": name, "mode": "chat", "tool_calling": verified,
+            }} for name in ("dead", "sibling")
+        ])
+        built = tiers.routers(
+            "unregistered", "dead", "dead", "dead",
+            ladders=ladders, unavailable={"dead"}, evidence=evidence,
+        )
+        self.assertEqual(built["auto"].get(tiers.T_CHAT), [("sibling", "low")])
+
     def test_routers_refills_a_tier_grow_would_empty(self):
         # floors is None and evidence is None, so derived_tiers never runs.
         # The template names only an unavailable member. grow must not delete

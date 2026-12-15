@@ -483,14 +483,50 @@ def _patch_body(change: dict, *, rollback: bool = False) -> dict:
     return body
 
 
+def _readback(client) -> dict:
+    """Read the registry by the deployment id used for writes."""
+    result = client.get("/model/info")
+    if not isinstance(result, dict) or result.get("error_status") is not None:
+        return {}
+    return {
+        (row.get("model_info") or {}).get("id"): row
+        for row in result.get("data") or []
+    }
+
+
+def _rollback(client, changes: list[dict]) -> None:
+    """Restore the changed routers and report whether the restore was observed."""
+    for change in changes:
+        client.patch(f"/model/{change['id']}/update", _patch_body(change, rollback=True))
+    restored = _readback(client)
+    for change in changes:
+        row = restored.get(change["id"])
+        before = _patch_body(change, rollback=True)
+        if row is None or any(
+            (row.get(section) or {}).get(key) != before[section].get(key)
+            for section, fields in _patch_body(change).items()
+            for key in fields
+        ):
+            raise RuntimeError("verification failed; rollback could not be verified")
+    raise RuntimeError("verification failed; rolled back")
+
+
 def apply(client, changes: list[dict]):
     """Patch every changed router, then re-read and verify; roll back on drift."""
+    # A partial update cannot clear a newly added output limit. Refuse it
+    # before the first write so one failed router cannot leave another changed.
+    if any(
+        "max_output_tokens" in (change.get("model_info") or {})
+        and change.get("previous_max_output_tokens") is None
+        for change in changes
+    ):
+        raise RuntimeError("cannot apply the output limit: no previous output limit to restore")
     for change in changes:
         client.patch(f"/model/{change['id']}/update", _patch_body(change))
 
-    after = {row["model_name"]: row for row in client.get("/model/info").get("data", [])}
+    after = _readback(client)
     for change in changes:
-        got = after.get(change["model_name"], {})
+        got = after.get(change["id"], {})
         if "config" in change:
             actual = got.get("litellm_params", {}).get("complexity_router_config", {})
             classifier = change.get("classifier")
@@ -507,16 +543,12 @@ def apply(client, changes: list[dict]):
                 and classifier_shape(actual)
                 != (classifier["type"], classifier["model"])
             ):
-                for old in changes:
-                    client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
-                raise RuntimeError("verification failed; rolled back")
+                _rollback(client, changes)
         if "model_info" in change:
             expected_info = change["model_info"] or {}
             actual_info = got.get("model_info") or {}
             if any(actual_info.get(key) != value for key, value in expected_info.items()):
-                for old in changes:
-                    client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
-                raise RuntimeError("verification failed; rolled back")
+                _rollback(client, changes)
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:

@@ -488,12 +488,13 @@ class BlockedModelProbeTest(unittest.TestCase):
         self.assertFalse(result.get("remove"))
         self.assertEqual(result.get("reason"), "unavailable_400_blocked")
 
-    def test_plain_bad_request_is_not_removed(self):
-        from auto_router_pool import catalog
-        client = self._probe("bad request")
-        result = catalog._measure_capabilities(client, "m", "id-m")
-        self.assertFalse(result.get("remove"))
-        self.assertEqual(result.get("reason"), "unavailable_400")
+    def test_bad_requests_do_not_remove_a_deployment(self):
+        for message in ("bad request", "Budget has been exceeded", "max_tokens must be positive"):
+            with self.subTest(message=message):
+                client = self._probe(message)
+                result = catalog._measure_capabilities(client, "m", "id-m")
+                self.assertEqual(result, {"remove": False, "reason": "unavailable_400"})
+                self.assertEqual(len(client.calls), 1)
 
 
 
@@ -587,7 +588,32 @@ class RemovalTest(unittest.TestCase):
             catalog.probe_new_deployments(client, ["gone"]),
             [{"model": "gone", "action": "removed", "reason": "unavailable_404"}],
         )
-        self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
+        probes = [body["model"] for _, path, body in client.calls
+                  if path == "/v1/chat/completions"]
+        self.assertEqual(probes, ["gone", "id-gone", "id-gone"])
+        self.assertEqual(client.calls[-1], ("POST", "/model/delete", {"id": "id-gone"}))
+
+    def test_a_group_404_does_not_delete_a_deployment_that_can_answer(self):
+        class Recovered(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {"model_name": "m", "model_info": {"id": "id-m", "mode": "chat"}},
+                ]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    if len(self.calls) < 3:
+                        return {"error_status": 404}
+                    return {"model": "id-m"}
+                return {}
+
+        client = Recovered()
+        result = catalog.probe_new_deployments(client, ["m"])
+        self.assertEqual(result, [
+            {"model": "m", "action": "capabilities", "detail": "deferred_unconfirmed_404"},
+        ])
+        self.assertEqual([body["model"] for _, _, body in client.calls], ["m", "id-m", "id-m"])
 
     def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
         class Busy(FakeClient):

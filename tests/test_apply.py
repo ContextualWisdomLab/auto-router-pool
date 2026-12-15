@@ -301,11 +301,64 @@ class ApplyTest(unittest.TestCase):
         # output check can see the drift, and the input change is rolled back.
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
                 model("small", 131072, max_output_tokens=4096)]
+        rows[0]["model_info"]["max_output_tokens"] = 16000
         client = InputOnlyClient(rows)
         changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "verification failed; rolled back"):
             apply.apply(client, changes)
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
+        self.assertEqual(rows[0]["model_info"]["max_output_tokens"], 16000)
+
+    def test_apply_restores_the_output_cap_after_an_input_cap_drift(self):
+        class OutputOnlyClient(FakeClient):
+            def patch(self, path, body):
+                super().patch(path, {"model_info": {"max_output_tokens":
+                    body["model_info"]["max_output_tokens"]}})
+
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]})
+        row["model_info"]["max_output_tokens"] = 16000
+        rows = [row, model("small", 131072, max_output_tokens=4096)]
+        client = OutputOnlyClient(rows)
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        with self.assertRaisesRegex(RuntimeError, "verification failed; rolled back"):
+            apply.apply(client, changes)
+        self.assertEqual(client.patches, [
+            {"model_info": {"max_output_tokens": 4096}},
+            {"model_info": {"max_output_tokens": 16000}},
+        ])
+        self.assertEqual(row["model_info"]["max_output_tokens"], 16000)
+
+    def test_apply_does_not_report_a_rollback_if_the_output_cap_stays_live(self):
+        class DropsRollback(FakeClient):
+            def patch(self, path, body):
+                if body.get("model_info") == {"max_output_tokens": 4096}:
+                    super().patch(path, {"model_info": {"max_output_tokens": 2048}})
+                else:
+                    self.patches.append(body)
+
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]})
+        row["model_info"]["max_output_tokens"] = 16000
+        client = DropsRollback([row])
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "model_info": {"max_output_tokens": 4096},
+            "previous_max_output_tokens": 16000,
+        }
+        with self.assertRaisesRegex(RuntimeError, "rollback could not be verified"):
+            apply.apply(client, [change])
+        self.assertEqual(row["model_info"]["max_output_tokens"], 2048)
+
+    def test_a_new_output_cap_without_a_reversible_patch_refuses_the_batch(self):
+        client = FakeClient([])
+        changes = [
+            {"model_name": "auto", "id": "auto-id", "previous_max_input_tokens": 500000,
+             "model_info": {"max_input_tokens": 131072}},
+            {"model_name": "auto-advisor", "id": "auto-advisor-id",
+             "previous_max_output_tokens": None, "model_info": {"max_output_tokens": 4096}},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "no previous output limit"):
+            apply.apply(client, changes)
+        self.assertEqual(client.patches, [])
 
     def test_verification_failure_rolls_back(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]

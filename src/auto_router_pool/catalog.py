@@ -932,15 +932,15 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
     ok, reason, _ = probe_with_usage(client, name)
     if not ok:
-        # A 404 is a withdrawal (the provider stopped serving it) and a 400 is
-        # a request the provider rejects for this model (wrong transport, missing
-        # capability, withdrawn route): neither can be served, so the deployment
-        # is removed instead of retried forever. Other statuses are a rate limit
-        # or an outage and say nothing about the model.
-        return {
-            "remove": reason == "unavailable_404",
-            "reason": reason,
-        }
+        if reason != "unavailable_404":
+            return {"remove": False, "reason": reason}
+        # A group response does not identify a deployment. Require two 404s
+        # pinned to the row that would be deleted; any other result defers it.
+        for _ in range(2):
+            _, pinned_reason, _ = probe_with_usage(client, identifier)
+            if pinned_reason != "unavailable_404":
+                return {"remove": False, "reason": "unconfirmed_404"}
+        return {"remove": True, "reason": reason}
     measured = {
         "levels": supported_efforts(client, name),
         "endpoints": supported_endpoints(client, name),
