@@ -34,6 +34,8 @@ which model looks cheap, so the caller gets ``TokenMixUnmeasured`` instead.
 """
 from __future__ import annotations
 
+import math
+
 from . import optimize
 from .limits import MIN_TURNS
 
@@ -350,7 +352,7 @@ def reliability(entries) -> dict[str, dict]:
 
 
 def _rate(rates: dict | None, name: str) -> float | None:
-    """Auto-generated docstring."""
+    """Read a group's measured success rate, leaving missing evidence as None."""
     fact = (rates or {}).get(name)
     return fact.get("rate") if isinstance(fact, dict) else None
 
@@ -395,7 +397,8 @@ def split_cost(rung: dict, mix=None) -> tuple[float, float, float]:
     rescaled.
     """
     mix = token_mix() if mix is None else mix
-    multiplier = REASONING_MULTIPLIER.get(rung.get("effort"), 1.0)
+    effort = rung.get("effort")
+    multiplier = REASONING_MULTIPLIER.get(effort, 1.0) if isinstance(effort, str) else 1.0
     if REASONING_BASELINE and REASONING_BASELINE > 0:
         multiplier = multiplier / REASONING_BASELINE
     output_usd = (rung.get("out") or 0) * mix["out"] * multiplier / 1000
@@ -447,6 +450,8 @@ def measured_mix(figures, keys=("in_per_turn", "out_per_turn")) -> dict | None:
     ]
     if not all(ok) or (not inside and not outside):
         return None
+    assert isinstance(inside, (int, float)) and not isinstance(inside, bool)
+    assert isinstance(outside, (int, float)) and not isinstance(outside, bool)
     return {"in": float(inside) / 1000.0, "out": float(outside) / 1000.0}
 
 
@@ -626,6 +631,13 @@ def roles(ladders: dict, previous: dict | None = None,
         return plans
     require_role_optimizer()
 
+    # base_model also records a group's own canonical benchmark identity. Only
+    # a genuinely different source is borrowed evidence; excluding every key in
+    # that metadata map leaves a normal live catalogue with no selectable rung.
+    sources = {
+        name: source for name, source in (sources or {}).items()
+        if _score_source(name, None) != _score_source(name, {name: source})
+    }
     excluded = unreliable(rates)
     # Borrowed ladders are not a second quality measurement, so they must not
     # widen the quality population or shrink the measured resolution. The
@@ -726,7 +738,6 @@ def roles(ladders: dict, previous: dict | None = None,
             (name, rung)
             for name, choices in rungs.items()
             for rung in _undominated(choices, _role_mix(capacities, role, held))
-            if all(dimension in _scores(rung) for dimension in floors)
         ]
         if not candidates:
             continue
@@ -767,7 +778,7 @@ def roles(ladders: dict, previous: dict | None = None,
             usable_proven = [
                 name for name, rung in proven
                 if name not in excluded
-                and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and all(dim in _scores(rung) and _scores(rung)[dim] >= floors[dim] for dim in floors)
                 and all(
                     not required_flag or evidence_map.get(name) == 1
                     for required_flag, evidence_map in (
@@ -802,7 +813,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 name for name, rung in candidates
                 if name not in excluded
                 and _capacity_measured((capacities or {}).get(name))
-                and all(_scores(rung)[dim] >= floors[dim] for dim in floors)
+                and all(dim in _scores(rung) and _scores(rung)[dim] >= floors[dim] for dim in floors)
                 and all(
                     not required_flag or evidence_map.get(name) == 1
                     for required_flag, evidence_map in (
@@ -838,12 +849,14 @@ def roles(ladders: dict, previous: dict | None = None,
             ],
             success=[_rate(rates, name) for name, _ in candidates],
             dims={
-                dimension: [_scores(rung)[dimension] for _, rung in candidates]
+                dimension: [_scores(rung).get(dimension, 0.0) for _, rung in candidates]
                 for dimension in floors
             },
             floors=floors,
             banned=[
-                name in excluded or name in unproven for name, _ in candidates
+                name in excluded or name in unproven
+                or any(dimension not in _scores(rung) for dimension in floors)
+                for name, rung in candidates
             ],
             # An exploration slot is not held to the capacity its predecessor
             # proved: the point is to measure a candidate nothing has measured.
@@ -962,8 +975,9 @@ def roles(ladders: dict, previous: dict | None = None,
 
 
 def members(ladders: dict, floor, mix=None, allow=None,
-            free_models=(), caps=None, slack=0.0, ceiling=None,
-            admit=None, excluded=None, report=None) -> list[tuple]:
+            free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
+            admit=None, excluded=None, report=None, unavailable=(),
+            effort_support=None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -979,12 +993,14 @@ def members(ladders: dict, floor, mix=None, allow=None,
                    score[d] <= ceiling[d]             when the cell has a top
                    price per index <= cap             when the tier is capped
 
-    The cheapest rung of a model that satisfies those rows is the exact optimum
-    of that one-variable program, so a tier's rung is a solved value rather than
-    a written-down effort. A rung that is no cheaper and no stronger than
-    another rung of the same model is removed by dominance, not by a second
-    objective; what is left is a price and a score vector, and the cheaper one
-    wins.
+    Every measured rung remains a binary solver column with ``sum(x) = 1``.
+    Unsupported efforts and missing required measurements set their column's
+    upper bound to zero. Floors, ceilings and price ratios are linear rows.
+    The solver minimizes split run USD, then fixes that optimum before comparing
+    individual quality coordinates and effort. No dominance pruning or ranked
+    fallback substitutes for a failed solve. ``effort_support`` is group-level
+    provider evidence; an absent declaration is unconstrained, an empty set
+    forbids every effort, and supported rungs are never clamped after selection.
 
     A model that does not report a required coordinate is ineligible. Missing
     evidence is not a zero and is never imputed: imputation would fabricate the
@@ -1009,8 +1025,19 @@ def members(ladders: dict, floor, mix=None, allow=None,
     room = _vector(slack)
     ceil = None if ceiling is None else _vector(ceiling)
     drawn = []
+    unavailable = set(unavailable or ())
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
+            continue
+        if name in unavailable:
+            if excluded is not None:
+                excluded.append({"model": name, "reasons": ["availability_zero"]})
+            if report is not None:
+                report.append({
+                    "model": name,
+                    "admitted": False,
+                    "reason": "availability_zero",
+                })
             continue
         rungs = _rungs(variants or {})
         if admit is not None:
@@ -1027,10 +1054,15 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     })
                 continue
         eligible = []
+        supported = (effort_support or {}).get(name)
+        unsupported = False
         missing: set[str] = set()
-        below: dict[str, float] = {}
+        below: dict[str, dict[str, float]] = {}
         capped = False
         for rung in rungs:
+            if supported is not None and rung["effort"] not in supported:
+                unsupported = True
+                continue
             scores = _scores(rung)
             absent = [dimension for dimension in asked if dimension not in scores]
             if absent:
@@ -1043,7 +1075,10 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 if scores[dimension] < asked[dimension] - room.get(dimension, 0.0)
             }
             if short:
-                below[rung["effort"]] = {
+                effort = rung.get("effort")
+                if not isinstance(effort, str):
+                    effort = "unknown"
+                below[effort] = {
                     dimension: round(value, 3)
                     for dimension, value in short.items()
                 }
@@ -1067,6 +1102,8 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     reason = "missing_measure"
                 elif capped:
                     reason = "price_cap"
+                elif unsupported:
+                    reason = "unsupported_effort"
                 else:
                     reason = "ceiling"
                 report.append({
@@ -1075,16 +1112,47 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     "reason": reason,
                     "missing": sorted(missing),
                     "below": sorted(
-                        {name for short in below.values() for name in short}
+                        {name for shortfall in below.values() for name in shortfall}
                     ),
                     "shortfall": below,
                 })
             continue
-        keep = [
-            rung for rung in eligible
-            if not any(_dominates(other, rung, mix) for other in eligible)
-        ]
-        chosen = min(keep, key=lambda rung: run_cost(rung, mix))
+        prices = [split_cost(rung, mix) for rung in rungs]
+        dimensions = {dimension: [_scores(rung).get(dimension, 0.0) for rung in rungs]
+                      for dimension in asked}
+        floors = {dimension: value - room.get(dimension, 0.0)
+                  for dimension, value in asked.items() if math.isfinite(value)}
+        for dimension, value in (ceil or {}).items():
+            key = "ceiling:" + dimension
+            dimensions[key] = [-_scores(rung).get(dimension, 0.0) for rung in rungs]
+            floors[key] = -value
+        if caps:
+            for index, axis in enumerate(("in", "out")):
+                key = "cap:" + axis
+                dimensions[key] = [-efficiency(rung)[index] if rung["index"] > 0 else 0.0
+                                   for rung in rungs]
+                floors[key] = -caps[index]
+        goal = optimize.Goal(
+            names=[rung["effort"] for rung in rungs],
+            in_usd=[price[0] for price in prices],
+            out_usd=[price[1] for price in prices],
+            reason_usd=[price[2] for price in prices],
+            dims=dimensions, floors=floors,
+            banned=[
+                (supported is not None and rung["effort"] not in supported)
+                or any(dimension not in _scores(rung) for dimension in asked)
+                or bool(caps and rung["index"] <= 0)
+                for rung in rungs
+            ],
+        )
+        picked = optimize.choose(goal, objectives=[
+            *[[-_scores(rung).get(dimension, 0.0) for rung in rungs]
+              for dimension in sorted(asked)],
+            [_effort_rank(rung["effort"]) for rung in rungs],
+        ])
+        if picked is None:
+            raise RuntimeError(f"membership_solver_failed:{name}")
+        chosen = rungs[picked]
         if report is not None:
             scores = _scores(chosen)
             report.append({
@@ -1152,7 +1220,8 @@ def _within_caps(rung: dict, caps) -> bool:
 
 
 def place(models, ladders: dict, band=None, mix=None,
-          free_models=(), dimensions=None, admit=None, excluded=None) -> dict:
+          free_models=(), dimensions=None, admit=None, excluded=None,
+          effort_support=None) -> dict:
     """Frontier placement as a vector program with the roster's own floor.
 
     The tier's floor is the best measured coordinate minus one measured
@@ -1230,22 +1299,14 @@ def place(models, ladders: dict, band=None, mix=None,
         - steps.get(name, 0.0)
         for name in dimensions
     }
-    chosen = {}
-    for model in rated:
-        eligible = [
-            rung for rung in rungs[model]
-            if all(
-                name in _scores(rung) and _scores(rung)[name] >= floor[name]
-                for name in dimensions
-            )
-        ]
-        if not eligible:
-            continue
-        keep = [
-            rung for rung in eligible
-            if not any(_dominates(other, rung, mix) for other in eligible)
-        ]
-        chosen[model] = min(keep, key=lambda rung: run_cost(rung, mix))
+    placements = dict(members(
+        {model: ladders[model] for model in rated}, floor, mix,
+        effort_support=effort_support,
+    ))
+    chosen = {
+        model: next(rung for rung in rungs[model] if rung["effort"] == effort)
+        for model, effort in placements.items()
+    }
     if not chosen:
         return {**empty, "skipped": list(rated)}
     entries = [
@@ -1288,6 +1349,8 @@ def grow(
     caps=None,
     router=None,
     constraints=None,
+    unavailable=(),
+    effort_support=None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -1307,13 +1370,17 @@ def grow(
     }
     grown = {}
     # ``admit`` is called as ``admit(tier, model)``; a contract is per tier.
+    unavailable = set(unavailable or ())
     per_tier_admit = admit
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
-        if per_tier_admit is not None:
+        if per_tier_admit is not None or unavailable or effort_support:
             kept = [
                 (model, effort) for model, effort in kept
-                if not per_tier_admit(tier, model)
+                if model not in unavailable
+                and (per_tier_admit is None or not per_tier_admit(tier, model))
+                and ((levels := (effort_support or {}).get(model)) is None
+                     or effort in levels)
             ]
         if not rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
@@ -1363,6 +1430,7 @@ def grow(
             free_models=free_models, slack=0.0,
             ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
             caps=cap,
+            effort_support=effort_support,
             admit=(
                 (lambda model, t=tier: per_tier_admit(t, model))
                 if per_tier_admit else None
@@ -1454,9 +1522,9 @@ def schedule(models, ladders: dict, band: float | None = None,
                 coverage[index, position] = 1.0
     result = milp(
         c=np.ones(len(columns), dtype=float),
-        constraints=LinearConstraint(coverage, np.ones(len(levels)), np.full(len(levels), np.inf)),
+        constraints=LinearConstraint(coverage, 1.0, np.inf),
         integrality=np.ones(len(columns), dtype=int),
-        bounds=Bounds(np.zeros(len(columns)), np.ones(len(columns))),
+        bounds=Bounds(0.0, 1.0),
     )
     if not result.success:
         raise RuntimeError("no tier schedule covers every measured level")

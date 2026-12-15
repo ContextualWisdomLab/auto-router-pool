@@ -144,7 +144,7 @@ def _endpoints(info: dict) -> list[str]:
 
 
 def _modalities(info: dict) -> set[str]:
-    """Auto-generated docstring."""
+    """Collect normalized output modalities from either supported registry field."""
     values = []
     for key in ("output_modalities", "supported_output_modalities"):
         stated = info.get(key)

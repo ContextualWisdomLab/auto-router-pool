@@ -20,7 +20,10 @@ VARIANTS = {
 
 class ScoreTest(unittest.TestCase):
     def test_missing_effort_falls_back_to_max(self):
-        index, value, entry = pool.score(VARIANTS, "xhigh")
+        result = pool.score(VARIANTS, "xhigh")
+        if result is None:
+            self.fail("expected a scored rung")
+        index, value, entry = result
         self.assertEqual(index, 57.3)
         self.assertAlmostEqual(value, 57.3 / 6)
 
@@ -412,10 +415,40 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
         self.assertEqual(picked, "solid")
 
-    def test_an_unreachable_floor_is_relaxed_rather_than_failing(self):
+    def test_an_unreachable_floor_is_infeasible(self):
         tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
-        picked, _ = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
-        self.assertEqual(picked, "tiny")
+        picked, note = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
+        self.assertEqual(picked, "")
+        self.assertEqual(note["basis"], "infeasible")
+
+    def test_separate_quality_floors_keep_a_cheaper_qualifying_model(self):
+        cheap = {"low": {"index": 40.0, "dims": {"suitability": 0.8,
+                          "task_completion": 0.9, "instruction_adherence": 0.85},
+                          "in": 0.1, "out": 0.1}}
+        premium = {"low": {"index": 60.0, "dims": {"suitability": 0.95,
+                            "task_completion": 0.98, "instruction_adherence": 0.97},
+                            "in": 10.0, "out": 30.0}}
+        picked, _ = pool.pick_default(
+            [], {"premium": premium, "cheap": cheap}, [],
+            quality_floors={"suitability": 0.8, "task_completion": 0.8,
+                           "instruction_adherence": 0.8},
+        )
+        self.assertEqual(picked, "cheap")
+
+    def test_missing_quality_is_infeasible_even_at_zero_floor(self):
+        picked, note = pool.pick_default(
+            [], {"missing": {"low": {"index": 40.0, "in": 1, "out": 1}}}, [],
+            quality_floors={"suitability": 0.0},
+        )
+        self.assertEqual(picked, "")
+        self.assertEqual(note["basis"], "infeasible")
+
+    def test_an_unmeasured_candidate_cannot_fill_an_infeasible_default_slot(self):
+        picked, note = pool.pick_default(
+            [], {"unmeasured": {}}, ["unmeasured"], floor=30.0
+        )
+        self.assertEqual(picked, "")
+        self.assertEqual(note["basis"], "infeasible")
 
 
 class ClassifierPickTest(unittest.TestCase):
@@ -427,9 +460,42 @@ class ClassifierPickTest(unittest.TestCase):
             "cheap",
         )
 
+    def test_separate_quality_floors_select_the_cheapest_qualifying_classifier(self):
+        cheap = {"low": {"index": 40.0, "dims": {"suitability": 0.8,
+                          "task_completion": 0.9, "instruction_adherence": 0.85},
+                          "in": 0.1, "out": 0.1}}
+        expensive = {"low": {"index": 60.0, "dims": {"suitability": 0.95,
+                              "task_completion": 0.98, "instruction_adherence": 0.97},
+                              "in": 10.0, "out": 30.0}}
+        self.assertEqual(
+            pool.pick_classifier(
+                [], {"expensive": expensive, "cheap": cheap},
+                quality_floors={"suitability": 0.8, "task_completion": 0.8,
+                           "instruction_adherence": 0.8},
+            ), "cheap"
+        )
+
     def test_nothing_above_the_floor_returns_none(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
         self.assertIsNone(pool.pick_classifier([], {"low": low}, 30.0))
+
+    def test_unavailable_candidate_cannot_be_the_classifier(self):
+        cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
+        solid = {"low": {"index": 45.0, "in": 1.0, "out": 1.0}}
+        self.assertEqual(
+            pool.pick_classifier(
+                [], {"blocked": cheap, "live": solid}, 30.0,
+                unavailable={"blocked"},
+            ),
+            "live",
+        )
+
+    def test_no_available_classifier_returns_none(self):
+        cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
+        self.assertIsNone(
+            pool.pick_classifier([], {"blocked": cheap}, 30.0,
+                                 unavailable={"blocked"})
+        )
 
     def test_vision_breaks_a_cost_tie(self):
         same = {"low": {"index": 40.0, "in": 1.0, "out": 1.0}}

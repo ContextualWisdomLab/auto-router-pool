@@ -259,9 +259,11 @@ operator's data:
   the host owns, not nine named models.
 - `aa.decision_slug` looks a model up under its own slug; the caller supplies the
   alias map as data, and the built-in table is gone.
-- The CLIProxyAPI route (`CLIPROXY_ARGON_PUBLIC` / `CLIPROXY_ARGON_UPSTREAMS`) is
+- The CLIProxyAPI route (`CLIPROXY_PUBLIC_MODEL` / `CLIPROXY_UPSTREAM_MODELS`) is
   operator configuration; with no value the pass does nothing instead of
-  registering a guessed model.
+  registering a guessed model. Its endpoint/provider must be explicitly configured
+  or recovered from an owned, trusted local deployment; stored LiteLLM credentials
+  remain the credential authority, and secrets never leave the LiteLLM container.
 - What is left is naming *grammar* (`live.FAMILIES` maps a prefix to a vendor),
   not a choice of model.
 

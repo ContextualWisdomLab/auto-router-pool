@@ -1,4 +1,3 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -163,6 +162,8 @@ class RefreshTest(unittest.TestCase):
         claim = tool_claims.claim_for(row("gpt-4o"), tool_claims.index(
             tool_claims.load(self.home)
         ))
+        self.assertIsNotNone(claim)
+        assert claim is not None
         self.assertEqual(claim["status"], "supported")
         self.assertFalse(claim["verified"])
         self.assertEqual(claim["sources"], ["models.dev", "openrouter"])

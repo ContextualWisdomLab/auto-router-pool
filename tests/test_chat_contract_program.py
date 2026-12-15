@@ -188,7 +188,7 @@ class UnavailableCapacityTest(unittest.TestCase):
             unavailable={"gpt-6-luna", "other"},
         )
         self.assertEqual(picked, "")
-        self.assertEqual(note["basis"], "unavailable")
+        self.assertEqual(note["basis"], "infeasible")
 
     def test_cooled_deployments_make_the_group_unavailable(self):
         from auto_router_pool import pool

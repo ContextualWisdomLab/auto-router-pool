@@ -110,7 +110,7 @@ class ApplyTest(unittest.TestCase):
             self.posts = []
             self.fail = fail
 
-        def get(self, path, timeout=None):
+        def get(self, path, timeout=None) -> dict:
             if path.startswith("/spend/logs/v2"):
                 raise AssertionError("logs are injected")
             return {"current_values": dict(self.values)}

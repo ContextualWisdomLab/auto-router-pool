@@ -15,9 +15,10 @@ class FakeClient:
     def get(self, path, timeout=None):
         return {"current_values": {"model_group_alias": dict(self.aliases)}}
 
-    def post(self, path, body=None, timeout=None):
+    def post(self, path, body=None, timeout=None) -> dict:
         self.calls.append((path, body))
         if path == "/config/update":
+            assert body is not None
             self.aliases = body["router_settings"]["model_group_alias"]
         return {"ok": True}
 

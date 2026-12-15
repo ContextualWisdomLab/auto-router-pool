@@ -282,7 +282,7 @@ ROUTING_NAME_SUFFIXES = ("-openrouter", "-nim")
 
 
 def _finite_nonneg(value) -> float | None:
-    """Auto-generated docstring."""
+    """Accept finite nonnegative numeric values while rejecting booleans and missing data."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     val = float(value)
@@ -292,7 +292,7 @@ def _finite_nonneg(value) -> float | None:
 
 
 def _extract_costs(entry: dict) -> dict[str, float]:
-    """Auto-generated docstring."""
+    """Collect recognized finite cost fields without inventing missing prices."""
     costs: dict[str, float] = {}
     for field in ALL_COST_FIELDS:
         val = _finite_nonneg(entry.get(field))
@@ -302,13 +302,13 @@ def _extract_costs(entry: dict) -> dict[str, float]:
 
 
 def _has_any_cost(info: dict) -> bool:
-    """Auto-generated docstring."""
+    """Check whether registry metadata contains at least one usable cost measurement."""
     return any(_finite_nonneg(info.get(field)) is not None for field in ALL_COST_FIELDS)
 
 
 def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
                   tail_index: dict[str, list[tuple[str, dict]]]) -> tuple[str | None, dict[str, float] | None]:
-    """Auto-generated docstring."""
+    """Resolve route prices from configured zero-cost rules or ordered catalogue matches."""
     params = row.get("litellm_params") or {}
     info = row.get("model_info") or {}
     model_str = str(params.get("model") or "").strip()
@@ -529,7 +529,7 @@ def cooldown_key(identifier: str) -> str:
 
 
 def redis_config(path: Path | None = None) -> dict:
-    """Auto-generated docstring."""
+    """Parse Redis directives with shell quoting and comments, retaining argument lists."""
     path = path or REDIS_CONF
     config = {}
     for line in path.read_text().splitlines():
@@ -609,7 +609,7 @@ def cooldown_ids(rows: list[dict], config: dict | None = None) -> set[str]:
 
 
 def _probe_fixture(client, model: str, prompt: str, expected: str) -> dict:
-    """Auto-generated docstring."""
+    """Check a small completion for expected text and report malformed or unavailable answers."""
     result = client.post(
         "/v1/chat/completions",
         {
@@ -834,7 +834,10 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
     # created it. Shortening the key keeps the backoff (the deployment still
     # waits the cap) without letting one bad response bench the model for a week.
     capped = []
-    for identifier in sorted(selected):
+    identifiers = sorted(
+        identifier for identifier in selected if isinstance(identifier, str)
+    )
+    for identifier in identifiers:
         cache_key = cooldown_key(identifier)
         try:
             ttl = redis_command("TTL", cache_key, config=config)
@@ -892,7 +895,7 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
 
 
 def _health(client, deployment: dict, redact: str = "") -> dict:
-    """Auto-generated docstring."""
+    """Probe one eligible deployment and return classified health without exposing raw error text."""
     record = dict(deployment)
     if deployment["mode"] not in HEALTH_MODES:
         return {**record, "tested": False, "reason": "media/decisions excluded from text health"}
@@ -910,7 +913,7 @@ def _health(client, deployment: dict, redact: str = "") -> dict:
                 "reason": "health API could not test deployment"}
 
     def scoped(key):
-        """Auto-generated docstring."""
+        """Select the requested deployment's health rows, allowing ID-less scoped responses only."""
         rows = body.get(key) or []
         selected = [row for row in rows if row.get("model_id") == deployment["id"]]
         if selected:
