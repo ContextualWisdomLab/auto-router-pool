@@ -60,6 +60,10 @@ def validate_plan(plan: dict) -> dict:
     missing = [name for name in STOP_FIELDS if name not in plan["stop"]]
     if missing:
         raise PromotionError("stop_missing:" + ",".join(missing))
+    try:
+        _utc(plan["promoted_at"])
+    except (ValueError, OverflowError):
+        raise PromotionError("promotion_start_invalid") from None
     if plan["revision"] == plan["incumbent_revision"]:
         raise PromotionError("revision_not_forward")
     if plan["config_digest"] == plan["incumbent_config_digest"]:
