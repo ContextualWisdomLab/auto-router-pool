@@ -801,6 +801,31 @@ class SlugResolutionTest(unittest.TestCase):
         self.assertEqual(aa.resolve_slug("known-model-provider", set(urls)), ("known-model", "resolved"))
         with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set(urls)}, clear=True):
             self.assertEqual(aa.model_index(fetch=lambda _: "<urlset/>"), {"known-model"})
+    def test_successful_alias_refresh_updates_the_stale_alias_cache(self):
+        resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        alias = "nemotron-3-5-super-vl-120b-a12b"
+        canonical = "nemotron-3-5-super-vl"
+        cache = {alias: {"fetched": 10, "variants": {"old": {"index": 1}}}}
+        seen = []
+
+        def fetch(url):
+            seen.append(url)
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
+            return resolved
+
+        original = aa.model_index
+        aa.model_index = lambda *args, **kwargs: self.INDEX
+        try:
+            variants, error = aa.get_variants(alias, cache, fetch=fetch)
+        finally:
+            aa.model_index = original
+        self.assertIsNone(error)
+        self.assertEqual(cache[alias]["variants"], variants)
+        self.assertEqual(cache[alias]["schema"], aa.CACHE_SCHEMA)
+        self.assertEqual(cache[canonical], cache[alias])
+        self.assertEqual(seen[-1].split("/")[-1], canonical)
 
     def test_a_404_retries_the_resolved_slug(self):
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,

@@ -698,11 +698,17 @@ def get_variants(
         # not scored it, or the page carries no entry for this name at all. Only
         # the first is a published-but-unscored model.
         return {}, ("aa_unscored" if listed else "no_aa_entry")
-    cache[slug] = {
+    refreshed = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
     }
     # The name now serves its own page, so an earlier redirect no longer holds.
     _resolved.pop(slug, None)
+    cache[slug] = refreshed
+    # A provider alias may have been fetched under its canonical AA slug. Keep
+    # the original key current too, so coverage sees the successful refresh.
+    for alias, canonical in list(_resolved.items()):
+        if canonical == slug and alias in cache:
+            cache[alias] = {**refreshed, "resolved_slug": slug}
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway
