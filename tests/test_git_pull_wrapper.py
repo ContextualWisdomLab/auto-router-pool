@@ -142,6 +142,24 @@ class GitPullWrapperTest(unittest.TestCase):
             ["pip install --python .venv/bin/python --quiet -e ."],
         )
 
+    def test_recorded_manifest_reinstall_proves_the_fast_forward(self):
+        """A successful manifest reinstall records the exact moved checkout."""
+        before = self.head(self.work)
+        self.publish("pyproject.toml", 'dependencies = ["scipy>=1.11", "numpy"]\n')
+        after = self.head(self.upstream)
+
+        result = self.pull(args=("--record-receipt",))
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("reinstalled editable package", result.stdout)
+        self.assertEqual(
+            self.installs(),
+            ["pip install --python .venv/bin/python --quiet -e ."],
+        )
+        row = self.receipt()
+        self.assertEqual((row["before"], row["after"]), (before, after))
+        self.assertEqual((row["status"], row["exit_code"]), ("completed", "0"))
+
     def test_a_failed_reinstall_is_reported_not_swallowed(self):
         self.publish("pyproject.toml", 'requires-python = ">=3.10"\n')
 
@@ -215,18 +233,20 @@ class GitPullWrapperTest(unittest.TestCase):
         self.assertEqual(row["after"], self.head(self.upstream))
 
     def test_gateway_publishes_full_revision_after_fast_forward(self):
-        before = self.head(self.work)
+        """A gateway receipt identifies the pre-CLI and post-exit checkouts."""
+        initial = self.head(self.work)
         self.publish("README.md", "gateway revision\n")
+        expected = self.head(self.upstream)
         result = self.pull(args=("--record-receipt",), script="gateway-task.sh")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.git("remote", "remove", "origin", cwd=self.work)
         row = self.receipt("gateway-task.sh")
         self.assertEqual(row["status"], "completed")
         self.assertEqual(row["exit_code"], "0")
-        # before and after are the checkouts observed at wrapper start and exit;
-        # they normally differ when a fast-forward occurs.
-        self.assertIsNotNone(row.get("before"))
-        self.assertIsNotNone(row.get("after"))
+        # Gateway ``before`` is the post-fast-forward checkout immediately
+        # before the CLI starts; ``after`` is the checkout at wrapper exit.
+        self.assertEqual((row["before"], row["after"]), (expected, expected))
+        self.assertNotEqual(initial, expected)
 
     def test_recorded_gateway_exit_does_not_overwrite_pull_or_echo_task_arguments(self):
         self.assertEqual(self.pull(args=("--record-receipt",)).returncode, 0)
