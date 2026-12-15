@@ -108,6 +108,30 @@ class RedundancyTest(unittest.TestCase):
         )
         self.assertEqual(code_receipt["floor"], {"code": 60.0, "agentic": 60.0})
 
+    def test_explicit_empty_task_caps_do_not_inherit_aggregate_price_ratios(self):
+        """Task winners compete on USD without an unrelated aggregate ratio ceiling."""
+        aggregate = {
+            "p": ladder(max=60.0), "m": ladder(max=65.0),
+            "b": ladder(max=30.0), "r": ladder(max=55.0),
+            "winner": ladder(max=20.0),
+        }
+        task = {
+            name: {"max": {**rungs["max"], "dims": {
+                "instruction": 90.0 if name == "winner" else 40.0,
+            }}}
+            for name, rungs in aggregate.items()
+        }
+        result = tiers.routers(
+            "p", "m", "b", "r", (), ladders=aggregate,
+            floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
+            caps={role: (0.01, 0.01)
+                  for role in ("budget", "primary", "premium")},
+            task_ladders={"auto": task}, task_caps={"auto": {}},
+            task_floors={"auto": {role: {"instruction": 90.0}
+                                  for role in ("budget", "primary", "premium")}},
+        )["auto"]
+        self.assertEqual(result[tiers.T_SIMPLE], [("winner", "max")])
+
     def test_a_media_tier_is_never_withheld(self):
         # The text fallback tier cannot serve an image request, so withdrawing
         # the modality tier would reject the request instead of degrading it.

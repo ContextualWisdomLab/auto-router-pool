@@ -20,6 +20,7 @@ Review also found that a refused map could be used as fallback ownership, exact 
 - Publish exact solved efforts unchanged. Refuse unsupported choices, canonical-name collisions that change solved membership, or serialized maps without usable text tiers. Do not clamp a certified rung to an unmeasured one.
 - Reconcile fallbacks and persist ownership from the effective map: accepted serialized changes plus actual live tiers for unchanged or refused routers. Proposed but unapplied maps have no ownership.
 - Retain aggregate benchmark quality when independent evaluations add dimensions, and distinguish independent dimensions from linked task constructs. Independent evaluation is additional evidence, not a signal that an unavailable task scale exists.
+- Preserve explicitly empty task cost ceilings during membership compilation and growth. An empty task ceiling is not a request to inherit an aggregate USD/index ratio from a different measurement scale. Expected USD remains the task program's objective; task floors and other explicit constraints remain unchanged.
 - Use the SQL permanent-failure category directly; its unsupported-effort exclusion is already applied in the query.
 - Report invalid guest fields without echoing the guest object or any authentication data.
 - Construct CLIProxy model discovery independently of a serving `/v1` or `/v1beta` suffix. Read bans and effective retirements before discovery and report omitted canonical identities; do not create them or consume the bounded create allowance.

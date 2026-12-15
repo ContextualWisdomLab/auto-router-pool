@@ -1306,7 +1306,7 @@ def routers(
                 name, tier_map, score_map(name), task_floors.get(name, floors),
                 mix, allow, micro,
                 () if name == "auto-classify" else free_models,
-                caps=task_caps.get(name) or caps,
+                caps=task_caps.get(name, caps),
                 gaps=gaps,
                 evidence=evidence,
                 anchors=(anchors or {}).get(name),
@@ -1328,7 +1328,7 @@ def routers(
                 admit=_grow_admit(name, evidence, excluded, unavailable),
                 caps=(
                     lambda tier, plan=TIER_FLOORS.get(name, {}),
-                    here=task_caps.get(name) or caps or {}:
+                    here=task_caps.get(name, caps) or {}:
                     here.get(plan.get(tier))
                 ),
                 router=name,
