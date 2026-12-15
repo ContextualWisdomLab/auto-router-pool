@@ -157,27 +157,32 @@ def enforced_contract(router: str, tier: str) -> dict | None:
     return tier_contract(router, tier)
 
 
-def _admits(router: str, tier: str, evidence, excluded=None):
-    """A per-tier admissibility callable, or ``None`` without evidence.
+def _admits(router: str, tier: str, evidence, excluded=None, unavailable=()):
+    """Per-tier contract and live-availability rows for the membership program.
 
-    ``evidence`` is the deployment inventory from :mod:`contracts`. With no
-    inventory supplied the contract is not enforced: a caller that has not
-    audited the registry cannot claim a deployment is incompatible.
+    ``evidence`` is the deployment inventory from :mod:`contracts`. An
+    unavailable group has availability fixed at zero even when it has a valid
+    score vector, so it cannot set a placement floor or re-enter during growth.
     """
     contract = enforced_contract(router, tier)
-    if contract is None or evidence is None:
+    unavailable = set(unavailable or ())
+    if (contract is None or evidence is None) and not unavailable:
         return None
 
-    def admit(model):
-        """Auto-generated docstring."""
-        reasons = contracts.verdict(contract, evidence.get(model))
+    def admit(model: str) -> list[str]:
+        """Return contract and availability reasons for a candidate model."""
+        reasons: list[str] = []
+        if model in unavailable:
+            reasons.append("availability_zero")
+        if contract is not None and evidence is not None:
+            reasons.extend(contracts.verdict(contract, evidence.get(model)) or [])
         if reasons and excluded is not None:
             excluded.append({
                 "router": router,
                 "tier": tier,
                 "model": model,
-                "contract": contract["version"],
-                "reasons": list(reasons),
+                **({"contract": contract["version"]} if contract else {}),
+                "reasons": list(dict.fromkeys(reasons)),
             })
         return reasons
 
@@ -240,14 +245,14 @@ def _record_advertised(constraints, router: str, tier: str, entries,
     })
 
 
-def _grow_admit(router: str, evidence, excluded=None):
-    """``admit(tier, model)`` for ``assign.grow`` when evidence exists."""
-    if evidence is None:
+def _grow_admit(router: str, evidence, excluded=None, unavailable=()):
+    """``admit(tier, model)`` for grow across contracts and availability."""
+    if evidence is None and not unavailable:
         return None
 
     def admit(tier, model):
-        """Auto-generated docstring."""
-        check = _admits(router, tier, evidence, excluded)
+        """Return a candidate's contract rejection reasons when this tier has an admission check."""
+        check = _admits(router, tier, evidence, excluded, unavailable)
         return None if check is None else check(model)
 
     return admit
@@ -410,7 +415,10 @@ def survivor(name: str, merged=None) -> str:
     seen: set[str] = set()
     while name in (merged or {}) and name not in seen:
         seen.add(name)
-        name = merged[name]
+        next_name = (merged or {}).get(name)
+        if not isinstance(next_name, str):
+            break
+        name = next_name
     return name
 
 
@@ -452,8 +460,8 @@ def _compact(tier_map: dict) -> dict:
 
 
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
-         gaps=None, router=None, tier=None, evidence=None, excluded=None,
-         merged=None):
+         gaps=None, router="auto", tier=FRONTIER, evidence=None, excluded=None,
+         merged=None, unavailable=()):
     """Top tier: equal-score placement, or no tier at all.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -474,8 +482,9 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     # ladder that measures some constructs but not this tier's is a different
     # case: publishing the tier on the aggregate instead would rank the models
     # on something the tier is not defined by, so the tier is withheld.
-    if asked and measured_dimensions(ladders):
-        absent = sorted(set(asked) - measured_dimensions(ladders))
+    task_dimensions = measured_dimensions(ladders) & set(TASK_DIMENSIONS)
+    if asked and task_dimensions:
+        absent = sorted(set(asked) - task_dimensions)
         if absent:
             # The tier is defined on the whole construct vector. A ladder that
             # did not measure one of them cannot certify a floor for the tier
@@ -503,7 +512,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
         asked = None
     placed = place(
         models, ladders, band, mix, free_models, dimensions=asked,
-        admit=_admits(router, tier, evidence, excluded),
+        admit=_admits(router, tier, evidence, excluded, unavailable),
     )
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
@@ -647,14 +656,14 @@ def redundant(
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
-              gaps=None, router=None, evidence=None, excluded=None,
-              merged=None):
-    """Auto-generated docstring."""
+              gaps=None, router="auto", evidence=None, excluded=None,
+              merged=None, unavailable=()):
+    """Compile the frontier tier from premium, primary and runner-up roles with admission evidence."""
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
-        evidence, excluded, merged,
+        evidence, excluded, merged, unavailable,
     )
 
 
@@ -738,134 +747,41 @@ TIER_DIMENSIONS = {
 }
 
 
-# An unmeasured model may still be worth routing: a stealth listing, a free
-# tier, or a freshly registered route has no Artificial Analysis page yet. It
-# cannot satisfy a measured floor, so it enters through an explicit exploration
-# slot instead of a fabricated score. The slot is bounded per tier and appended
-# last; the membership receipt names it so a plan never pretends the model is
-# score-equal to the measured members.
-EXPLORATION_PER_TIER = 2
+# Bound the number of candidates listed in each router's discovery receipt.
+# Unmeasured candidates are never published into production tiers: LiteLLM
+# randomly selects tier members, so list order cannot isolate them from peers.
+MAX_EXPLORATION_REPORT_CANDIDATES = 2
 
 
-def add_exploration(router: str, tier_map: dict, models, evidence=None,
-                    constraints=None) -> dict:
-    """Append unmeasured models to text tiers through the exploration slot.
+def add_exploration(router: str, tier_map: dict, models, constraints=None) -> dict:
+    """Report reachable unmeasured candidates without adding them to tiers.
 
-    A model is admitted only when it passes the tier's output/tool contract
-    (``contracts.verdict`` empty). A tier with a contract and no evidence for
-    the model is left alone: an unproven tool route may not enter a tool tier.
-    Media tiers are never touched, and ``EXPLORATION_PER_TIER`` bounds the slot.
+    A normal tier is a set of fallback candidates selected at random. Passing
+    candidates here therefore records discovery only; production membership
+    remains governed by measured floors and the tier's capability contract.
     """
-    if not models:
-        return tier_map
-    for tier, entries in list((tier_map or {}).items()):
-        if tier in MEDIA_TIERS:
-            continue
-        if entries is None:
-            entries = []
-            tier_map[tier] = entries
-        contract = enforced_contract(router, tier)
-        have = {member_name(entry) for entry in entries}
-        added = []
-        for model in models:
-            if len(added) >= EXPLORATION_PER_TIER:
-                break
-            if not model or model in have:
-                continue
-            if contract is not None:
-                if evidence is None:
-                    continue
-                if contracts.verdict(contract, evidence.get(model)):
-                    continue
-            # Inherit the tier's reasoning effort instead of dropping it:
-            # an exploration model that lands in a tier whose members run at
-            # "max" must not silently lose that effort (and an empty
-            # litellm_params for it would let the gateway default take over).
-            tier_effort = next((eff for _, eff in entries if eff), None)
-            entries.append((model, tier_effort))
-            have.add(model)
-            added.append(model)
-        if added and constraints is not None:
-            constraints.append({
-                "router": router,
-                "tier": tier,
-                "feasible": True,
-                "members": [],
-                "exploration": list(added),
-                "reason": (
-                    "unmeasured model admitted through the exploration slot; "
-                    "not a score-equal member"
-                ),
-            })
-    return tier_map
-
-
-def seed_missing_tiers(router: str, tier_map: dict, models, evidence=None,
-                       constraints=None) -> dict:
-    """Seed text tiers the roster could not fill with contract-safe exploration.
-
-    A tier withheld for missing measurements leaves the router with no route for
-    that class of request. Unmeasured models (stealth/free) cannot satisfy a
-    measured floor, but they may still be usable; when a model passes the tier's
-    output/tool contract it is admitted through the same bounded exploration
-    slot so the tier is not empty. No score is fabricated and the receipt names
-    the slot as exploration, not a score-equal member.
-    """
-    if not models:
-        return tier_map
-    for tier in (TIER_FLOORS.get(router) or {}):
-        if tier in MEDIA_TIERS or not reachable(router, tier):
-            continue
-        if (tier_map or {}).get(tier):
-            continue
-        contract = enforced_contract(router, tier)
-        added: list[str] = []
-        for model in models:
-            if len(added) >= EXPLORATION_PER_TIER:
-                break
-            if not model:
-                continue
-            if contract is not None:
-                if evidence is None:
-                    continue
-                if contracts.verdict(contract, evidence.get(model)):
-                    continue
-            added.append(model)
-        if not added:
-            continue
-        # An empty tier has no members to inherit an effort from, so take
-        # the router's dominant effort over its populated text tiers. A
-        # seeded model must never publish with {} litellm_params while its
-        # siblings carry a tier effort (the same class of bug as an
-        # exploration slot that dropped the tier effort).
-        seeded_effort = None
-        counts: dict[str, int] = {}
-        for entries in (tier_map or {}).values():
-            for _, eff in entries or []:
-                if eff:
-                    counts[eff] = counts.get(eff, 0) + 1
-        if counts:
-            seeded_effort = max(sorted(counts), key=counts.__getitem__)
-        tier_map[tier] = [(model, seeded_effort) for model in added]
-        if constraints is not None:
-            constraints.append({
-                "router": router,
-                "tier": tier,
-                "feasible": True,
-                "members": [],
-                "exploration": list(added),
-                "reason": (
-                    "unmeasured model admitted through the exploration slot; "
-                    "seeded an empty tier, not a score-equal member"
-                ),
-            })
+    candidates = list(dict.fromkeys(model for model in models or () if model))
+    if constraints is not None and candidates:
+        constraints.append({
+            "router": router,
+            "tier": None,
+            "feasible": False,
+            "members": [],
+            "exploration_candidates": candidates[:MAX_EXPLORATION_REPORT_CANDIDATES],
+            "candidate_count": len(candidates),
+            "truncated": len(candidates) > MAX_EXPLORATION_REPORT_CANDIDATES,
+            "reason": (
+                "unmeasured candidates are reported but not published to "
+                "production tiers; tier members are selected at random"
+            ),
+        })
     return tier_map
 
 
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
-                  constraints=None, merged=None) -> dict:
+                  constraints=None, merged=None, unavailable=(), quality_floors=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -898,7 +814,9 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     "reason": "the anchor role has no measured ladder",
                 })
             continue
-        floor = floors[role]
+        floor = floors.get(role)
+        if floor is None:
+            continue
         # The floor is the anchor role's measured rung. If that model cannot
         # satisfy this tier's *output family*, its score belongs to a different
         # scale and may not set the bar the compatible members are measured
@@ -924,7 +842,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                         "contract": contract["version"],
                         "candidates": len(ladders),
                         "kept": [],
-                        "reasons": list(reasons),
+                        "reasons": list(reasons or []),
                         "reason": "the anchor model violates the tier contract",
                     })
                 continue
@@ -944,8 +862,8 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                         "tier": tier,
                         "role": role,
                         "floor": {
-                            key: round(value, 2)
-                            for key, value in floor.items()
+                            dimension: round(value, 2)
+                            for dimension, value in floor.items()
                         },
                         "candidates": len(ladders),
                         "kept": [],
@@ -967,7 +885,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     })
                 continue
             floor = {dim: floor[dim] for dim in dimensions}
-        elif dimensions and measured_dimensions(ladders):
+        elif dimensions and (measured_dimensions(ladders) & set(TASK_DIMENSIONS)):
             # The population measures task constructs but the anchor floor is a
             # scalar. A scalar is AA's aggregate index and is not comparable to
             # a construct the tier requires, so the tier is withheld rather
@@ -1017,6 +935,12 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             slack = dimensional_resolution(ladders, floor)
         else:
             slack = assign_resolution(ladders)
+        if quality_floors:
+            floor = dict(floor) if isinstance(floor, dict) else {"intel": float(floor)}
+            slack = dict(slack) if isinstance(slack, dict) else {"intel": float(slack)}
+            for metric, threshold in quality_floors.items():
+                floor[metric] = max(floor.get(metric, threshold), threshold)
+                slack[metric] = 0.0
         receipt: list[dict] = []
         picked = members(
             ladders, floor, mix,
@@ -1024,7 +948,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             free_models=free_models,
             caps=(caps or {}).get(role),
             slack=slack,
-            admit=_admits(name, tier, evidence, rejected),
+            admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
         )
         if constraints is not None:
@@ -1081,8 +1005,9 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     "reasons": anchor_contract,
                 }
             gaps.append(gap)
-    # ``--micro`` is an operator override, not a template: keep the named light
-    # models in front even when the roster has not measured them yet.
+    # ``--micro`` is an explicit operator choice, separate from automatic
+    # exploration. It remains limited to the light tier and is never added to
+    # complex or reasoning tiers by the unmeasured-candidate report.
     light = T_SIMPLE if name == "auto" else "SIMPLE"
     if micro and light in out:
         chosen = [model for model in micro if model not in dict(out[light])]
@@ -1103,8 +1028,9 @@ def auto_tiers(
     gaps=None,
     evidence=None,
     merged=None,
+    unavailable=(),
 ):
-    """Auto-generated docstring."""
+    """Build compact custom auto-tier seeds from role models, light models and media groups."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     specialized = specialized or {}
     return _compact({
@@ -1115,7 +1041,7 @@ def auto_tiers(
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
-            evidence, None, merged,
+            evidence, None, merged, unavailable,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -1126,7 +1052,7 @@ def auto_tiers(
 
 
 def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
-    """Auto-generated docstring."""
+    """Build the four shipped classifier-tier seeds from role and light-model assignments."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     return _compact({
         "SIMPLE": [(budget, "medium"), (micro[0], "low"), (micro[1], "low"), (primary, "low")],
@@ -1321,6 +1247,8 @@ def routers(
     constraints=None,
     merged=None,
     exploration=(),
+    unavailable=(),
+    quality_floors=None,
 ):
     """Map router name -> tier spec.
 
@@ -1335,20 +1263,20 @@ def routers(
     def allow(tier, name):
         # A text chain must never fall back to an image generator, and a media
         # tier must never fall back to a chat model.
-        """Auto-generated docstring."""
+        """Keep media generators in media tiers and out of text-tier fallback chains."""
         return name in media if tier in MEDIA_TIERS else name not in media
 
     task_ladders = task_ladders or {}
     task_floors = task_floors or {}
     task_caps = task_caps or {}
 
-    def score_map(name):
+    def score_map(name) -> dict:
         # The task scale is the measurement when the caller supplied one. The
         # aggregate index is a single published dimension, not a composite of
         # task scores; a dimension a model did not report is missing, never
         # averaged in as a zero.
-        """Auto-generated docstring."""
-        return task_ladders.get(name) if name in task_ladders else ladders
+        """Use an explicit tier task ladder when supplied, otherwise the aggregate model ladders."""
+        return (task_ladders.get(name) or {}) if name in task_ladders else (ladders or {})
 
     maps = {
         # The top tier is placed on the same task vector as the rest of the
@@ -1357,7 +1285,7 @@ def routers(
         # on the published aggregate.
         "auto": auto_tiers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
-            specialized, free_models, gaps, evidence, merged,
+            specialized, free_models, gaps, evidence, merged, unavailable,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -1382,8 +1310,10 @@ def routers(
                 gaps=gaps,
                 evidence=evidence,
                 anchors=(anchors or {}).get(name),
+                unavailable=unavailable,
                 constraints=constraints,
                 merged=merged,
+                quality_floors=quality_floors,
             )
             for name, tier_map in maps.items()
         }
@@ -1395,7 +1325,7 @@ def routers(
                 # cost win for routed work, but the classifier needs stable,
                 # predictable labels, not the cheapest model that answers.
                 () if name == "auto-classify" else free_models,
-                admit=_grow_admit(name, evidence, excluded),
+                admit=_grow_admit(name, evidence, excluded, unavailable),
                 caps=(
                     lambda tier, plan=TIER_FLOORS.get(name, {}),
                     here=task_caps.get(name) or caps or {}:
@@ -1403,6 +1333,7 @@ def routers(
                 ),
                 router=name,
                 constraints=constraints,
+                unavailable=unavailable,
             )
             for name, tier_map in maps.items()
         }
@@ -1421,13 +1352,7 @@ def routers(
     if exploration:
         maps = {
             name: add_exploration(
-                name, tier_map, exploration, evidence, constraints,
-            )
-            for name, tier_map in maps.items()
-        }
-        maps = {
-            name: seed_missing_tiers(
-                name, tier_map, exploration, evidence, constraints,
+                name, tier_map, exploration, constraints,
             )
             for name, tier_map in maps.items()
         }
@@ -1438,7 +1363,9 @@ def routers(
         # tool contract is removed here too, and an emptied tier is withheld
         # rather than published with a fallback that would violate it.
         maps = {
-            name: _enforce_contracts(name, tier_map, evidence, excluded)
+            name: _enforce_contracts(
+                name, tier_map, evidence, excluded, unavailable
+            )
             for name, tier_map in maps.items()
         }
         # The final map is the one written, so it is also the one whose
@@ -1473,25 +1400,31 @@ def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
     return kept
 
 
-def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None) -> dict:
-    """Drop tier entries whose deployment cannot satisfy the tier contract."""
+def _enforce_contracts(router: str, tier_map: dict, evidence, excluded=None,
+                       unavailable=()) -> dict:
+    """Compile contract and availability rows across every published tier."""
+    unavailable = set(unavailable or ())
     kept: dict = {}
     for tier, entries in tier_map.items():
         contract = enforced_contract(router, tier)
-        if contract is None:
+        if contract is None and not unavailable:
             kept[tier] = entries
             continue
         survivors = []
         for model, effort in entries:
-            reasons = contracts.verdict(contract, evidence.get(model))
+            reasons = []
+            if model in unavailable:
+                reasons.append("availability_zero")
+            if contract is not None:
+                reasons.extend(contracts.verdict(contract, evidence.get(model)) or [])
             if reasons:
                 if excluded is not None:
                     excluded.append({
                         "router": router,
                         "tier": tier,
                         "model": model,
-                        "contract": contract["version"],
-                        "reasons": list(reasons),
+                        **({"contract": contract["version"]} if contract else {}),
+                        "reasons": list(reasons or []),
                     })
                 continue
             survivors.append((model, effort))
@@ -1568,7 +1501,7 @@ def _cheap_first(tier_map: dict, mix, ladders: dict, free_models=(),
             ordered[tier] = entries
             continue
         def rank(item, mix=mix):
-            """Auto-generated docstring."""
+            """Order already-admitted tier entries by proven-free priority and measured run cost."""
             model, effort = item
             cost = _run_cost(
                 model, effort, ladders, prices, measured, scored_via, mix
@@ -1586,8 +1519,16 @@ def clamp_effort(effort: str | None, allowed) -> str | None:
     ladder: a model may only accept low/high/max. Sending medium or xhigh to it
     is a 400 at request time, so an unsupported rung is moved to the nearest
     declared one, preferring the higher rung on a tie.
+    An empty declaration set means this deployment accepts no effort parameter
+    at all, so no solved rung is safe for it.
     """
-    if not effort or not allowed or effort in allowed:
+    if not effort:
+        return None
+    if allowed is None:
+        return effort
+    if not allowed:
+        return None
+    if effort in allowed:
         return effort
     try:
         position = EFFORT_ORDER.index(effort)
@@ -1622,14 +1563,19 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
             public = strip_routing_suffix(model)
             if not public or public in seen:
                 continue
+            if model in supports:
+                allowed = supports[model]
+            else:
+                allowed = supports.get(public)
+            published_effort = clamp_effort(effort, allowed)
+            if effort and allowed is not None and published_effort is None:
+                continue
             seen.add(public)
             published_names.append(public)
             published_configs.append({
                 "model_name": public,
                 "litellm_params": (
-                    {"reasoning_effort": clamp_effort(
-                        effort, supports.get(model) or supports.get(public))}
-                    if effort else {}
+                    {"reasoning_effort": published_effort} if published_effort else {}
                 ),
             })
         tiers[name] = published_names

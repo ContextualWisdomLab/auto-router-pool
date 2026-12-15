@@ -17,7 +17,7 @@ def row(name, identifier, route="openai/gpt", mode="chat", **info):
     }
 
 
-def verified(status):
+def verified(status) -> dict:
     return {"tool_calling": {"status": status, "verified": True}}
 
 
@@ -317,13 +317,13 @@ class VerifyTest(unittest.TestCase):
         # round-trip. The denial is re-measured before it is allowed to do
         # that; a denial the whole group agrees on is left alone, because
         # nothing contradicts it.
-        denied = {
+        denied: dict = {
             "tool_calling": {
                 "status": "unsupported", "verified": True, "method": "forced",
                 "reason": "http_400",
             }
         }
-        proven = {
+        proven: dict = {
             "tool_calling": {
                 "status": "supported", "verified": True, "method": "forced",
                 "reason": "ok",

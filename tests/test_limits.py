@@ -58,6 +58,7 @@ class ObservedLimitsTest(unittest.TestCase):
             entry(2, prompt=8000, completion=600),
             entry(3),
         ])
+        assert mix is not None
         self.assertAlmostEqual(mix["in"], 5.0)
         self.assertAlmostEqual(mix["out"], 0.4)
         self.assertIsNone(limits.log_mix([entry(3)]))

@@ -773,6 +773,8 @@ class RefreshTest(unittest.TestCase):
             return {"error_status": 503}
         if path == "/model/info":
             return {"data": self.rows}
+        if path == "/credentials":
+            return {"credentials": []}
         if path == "/router/settings":
             return {"current_values": {"fallbacks": self.fallbacks}}
         raise AssertionError(path)
@@ -930,8 +932,9 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         code_link = output["score_link"]["auto"]
         self.assertEqual(code_link["population"]["code"], 3)
-        self.assertEqual(code_link["base_form"], "captured")
-        self.assertIn("code", code_link["comparable"])
+        self.assertTrue(code_link["base_form"].startswith("deferred"))
+        self.assertEqual(code_link["comparable"], [])
+        self.assertFalse((self.home / "auto-pool-score-base-form.json").exists())
 
     def test_a_blocked_tier_member_forces_a_replan(self):
         # The block is live the moment it is written, while a tier only changes
@@ -983,11 +986,101 @@ class RefreshTest(unittest.TestCase):
             output["score_link"]["auto"]["base_form"].startswith("deferred")
         )
 
+    def test_frozen_quality_is_attached_before_role_program(self):
+        """The role solver receives separate pinned metrics, not a judge average."""
+        from auto_router_pool import quality_evidence
+
+        metrics = {metric: metric + "-task" for metric in quality_evidence.REQUIRED_METRICS}
+        evidence = quality_evidence.Evidence(
+            metrics,
+            {("pool-primary", "pool-primary", "max"): {
+                metric: {"low": 80.0, "score": 82.0, "high": 84.0} for metric in metrics
+            }},
+            "sha256:fixture", {"name": "holdout", "revision": "d1"},
+            {"name": "outcome", "revision": "r1"},
+        )
+        settings = cli.Settings(home=self.home, key="test", quality_config=self.home / "quality.json")
+        with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                mock.patch.object(quality_evidence, "load", return_value=evidence), \
+                mock.patch.object(cli, "roles", side_effect=RuntimeError("infeasible")) as program:
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["error"], "infeasible")
+        coefficients = program.call_args.args[0]
+        self.assertEqual(coefficients["pool-primary"]["max"]["dims"],
+                         {"intel": 60, **dict.fromkeys(metrics, 80)})
+        self.assertEqual(coefficients["pool-budget"]["max"]["dims"], {"intel": 30})
+        self.assertEqual(program.call_args.kwargs["quality_floors"], dict.fromkeys(metrics, 80))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_invalid_frozen_evidence_keeps_previous_router(self):
+        """A mismatched offline evidence pin refuses before the role program."""
+        from auto_router_pool import quality_evidence
+
+        settings = cli.Settings(home=self.home, key="test", quality_config=self.home / "quality.json")
+        with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                mock.patch.object(quality_evidence, "load", side_effect=quality_evidence.QualityEvidenceError("file_hash_unexpected")), \
+                mock.patch.object(cli, "roles") as program:
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "quality_evidence_refused")
+        program.assert_not_called()
+        self.assertEqual(self.patch_count, 0)
+
     def refresh(self, *flags):
         out = io.StringIO()
         with redirect_stdout(out):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
+
+    def test_refused_router_keeps_live_fallbacks_and_ownership(self):
+        """An unapplied proposed map must never claim or prune live handoffs."""
+        old = {"SIMPLE": ["pool-primary", "pool-budget"]}
+        self.router["litellm_params"]["complexity_router_config"] = {
+            "tiers": old,
+            "tier_model_configs": {"SIMPLE": [
+                {"model_name": "pool-primary", "litellm_params": {"reasoning_effort": "max"}},
+                {"model_name": "pool-budget", "litellm_params": {"reasoning_effort": "max"}},
+            ]},
+        }
+        observed = []
+
+        def refuse(*args, **kwargs):
+            kwargs["refused"]["auto"] = {"reason": "test_refusal"}
+            return []
+
+        def reconcile(client, rows, **kwargs):
+            if kwargs.get("planned_tiers") is not None:
+                observed.append(kwargs["planned_tiers"])
+            return {"added": [], "pruned": [], "written": False}
+
+        with mock.patch.object(cli, "plan", side_effect=refuse), \
+                mock.patch.object(cli, "ensure_tier_fallbacks", side_effect=reconcile):
+            code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(observed)
+        expected = {"SIMPLE": [("pool-primary", "max"), ("pool-budget", "max")]}
+        self.assertTrue(all(item["auto"] == expected for item in observed))
+        saved = json.loads(self.state_path.read_text())
+        self.assertEqual(saved["tiers"]["auto"]["SIMPLE"],
+                         [["pool-primary", "max"], ["pool-budget", "max"]])
+        self.assertEqual(self.patch_count, 0)
+
+    def test_tier_fallbacks_are_reconciled_after_the_router_plan_is_applied(self):
+        observed = []
+        original = cli.ensure_tier_fallbacks
+
+        def inspect_plan(client, rows, **kwargs):
+            if kwargs.get("apply"):
+                config = self.router["litellm_params"]["complexity_router_config"]
+                observed.append(dict(config.get("tiers") or {}))
+            return original(client, rows, **kwargs)
+
+        with mock.patch.object(cli, "ensure_tier_fallbacks", side_effect=inspect_plan):
+            code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(observed)
+        self.assertTrue(observed[0])
 
     def test_subfloor_solver_result_preserves_router_and_state(self):
         cli.save_state(self.state_path, "old-fingerprint", {"primary": "pool-primary"})
@@ -1050,6 +1143,110 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.patch_count, 1)
         self.assertEqual(self.fallbacks, [{"other": ["keep"]}])
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
+
+    def test_watch_reconciles_stale_tier_handoffs_without_router_changes(self):
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.patch_count = 0
+        saved = json.loads(self.state_path.read_text())
+        current = saved["tiers"]
+        router = next(iter(current))
+        tier = next(iter(current[router]))
+        members = current[router][tier]
+        stale = "stale-former-member"
+        previous = json.loads(json.dumps(current))
+        previous[router][tier].append([stale, None])
+        saved["tiers"] = previous
+        self.state_path.write_text(json.dumps(saved))
+        source = members[0][0]
+        self.fallbacks = [{source: [stale]}, {"other": ["keep"]}]
+
+        code, output = self.refresh("--apply", "--watch")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.patch_count, 0)
+        self.assertNotIn(stale, json.dumps(self.fallbacks))
+        self.assertIn({"other": ["keep"]}, self.fallbacks)
+        self.assertTrue(output["tier_fallbacks"]["pruned"])
+
+    def test_watch_reports_fallback_failure_with_nonzero_status(self):
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.fallback_error_at = "/router/settings"
+
+        code, output = self.refresh("--apply", "--watch")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "fallbacks_failed")
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_unchanged_apply_reconciles_stale_tier_handoffs(self):
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.patch_count = 0
+        state = json.loads(self.state_path.read_text())
+        tiers = state["tiers"]
+        router = next(iter(tiers))
+        tier = next(iter(tiers[router]))
+        members = tiers[router][tier]
+        source = members[0][0]
+        stale = "stale-former-member"
+        old_tiers = json.loads(json.dumps(tiers))
+        old_tiers[router][tier].append([stale, None])
+        state["tiers"] = old_tiers
+        self.state_path.write_text(json.dumps(state))
+        self.fallbacks = [{source: [stale]}, {"other": ["keep"]}]
+
+        code, output = self.refresh("--apply")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.patch_count, 0)
+        self.assertNotIn(stale, json.dumps(self.fallbacks))
+        self.assertIn({"other": ["keep"]}, self.fallbacks)
+        self.assertTrue(output["tier_fallbacks"]["pruned"])
+
+    def test_applied_tick_exits_nonzero_when_fallback_reconciliation_fails(self):
+        with mock.patch.object(
+            cli, "ensure_tier_fallbacks", return_value={"error": "update_503"},
+        ):
+            code, output = self.refresh("--apply")
+
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "fallbacks_failed")
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_failed_fallback_reconcile_keeps_prior_tier_ownership_for_retry(self):
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        state_before = self.state_path.read_bytes()
+        tiers = json.loads(state_before)["tiers"]
+        router = next(iter(tiers))
+        tier = next(iter(tiers[router]))
+        members = tiers[router][tier]
+        source = members[0][0]
+        stale = "stale-former-member"
+        previous = json.loads(json.dumps(tiers))
+        previous[router][tier].append([stale, None])
+        state = json.loads(state_before)
+        state["tiers"] = previous
+        self.state_path.write_text(json.dumps(state))
+        old_state = self.state_path.read_bytes()
+        self.fallbacks = [{source: [stale]}, {"other": ["keep"]}]
+        self.fallback_error_at = "/config/update"
+
+        code, output = self.refresh("--apply")
+
+        self.assertEqual((code, output["result"]), (1, "fallbacks_failed"))
+        self.assertEqual(self.state_path.read_bytes(), old_state)
+        self.assertIn(stale, json.dumps(self.fallbacks))
+        self.fallback_error_at = None
+
+        code, output = self.refresh("--apply")
+
+        self.assertEqual(code, 0)
+        self.assertNotIn(stale, json.dumps(self.fallbacks))
+        self.assertIn({"other": ["keep"]}, self.fallbacks)
+        self.assertTrue(output["tier_fallbacks"]["pruned"])
 
     def test_micro_reuses_candidate_failure_and_keeps_recovered_and_standalone_models(self):
         for name in ("pool-failed", "pool-recovered", "standalone"):
@@ -1148,12 +1345,108 @@ class RefreshTest(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn(cli.MIN_TIERS, seen_min_tiers)
-        definitions = self.router["litellm_params"]["complexity_router_config"]["tier_definitions"]
-        self.assertEqual(len(definitions), 3)
-        self.assertTrue(any(
-            gap.get("tier") == "*" and "fewer than" in gap.get("reason", "")
-            for gap in output["tier_gaps"]
-        ))
+
+    def test_incomplete_task_evidence_keeps_the_live_router(self):
+        self.rows.append({
+            "model_name": "pool-premium",
+            "model_info": {
+                "id": "pool-premium",
+                "max_input_tokens": 400000,
+                "mode": "chat",
+                "supports_reasoning": True,
+                "tool_calling": {
+                    "status": "supported", "verified": True,
+                    "method": "tool_roundtrip",
+                },
+            },
+            "litellm_params": {"model": "openai/pool-premium"},
+        })
+        self.router["litellm_params"]["complexity_router_config"] = {
+            "tiers": {"SIMPLE": ["pool-budget"]},
+            "tier_model_configs": {"SIMPLE": [{
+                "model_name": "pool-budget",
+                "litellm_params": {"reasoning_effort": "medium"},
+            }]},
+            "default_model": "pool-budget",
+        }
+        code_score = {"pool-primary": 80.0, "pool-budget": 40.0, "pool-premium": 90.0}
+        cache = {
+            model: {"variants": {"max": {
+                "index": score,
+                "in": 1.0,
+                "out": 2.0,
+                "tasks": {"frontierCode20": score},
+            }}}
+            for model, score in code_score.items()
+        }
+        # Keep task measurements in the refresh response as well as the seed
+        # cache; AA refreshes replace a stale cache entry with this live result.
+        def variants_with_code(name, *args, **kwargs):
+            return {
+                "max": {
+                    "index": code_score[name], "in": 1.0, "out": 2.0,
+                    "tasks": {"frontierCode20": code_score[name]},
+                }
+            }, None
+        self.addCleanup(mock.patch.object(
+            cli.aa, "get_variants", side_effect=variants_with_code
+        ).stop)
+        patcher = mock.patch.object(
+            cli.aa, "get_variants", side_effect=variants_with_code
+        )
+        patcher.start()
+        # The fixed reference includes the task fields absent from the refresh.
+        # The comparable current code vector therefore leaves all other required
+        # dimensions uncovered, which should refuse this router instead of
+        # substituting aggregate scores.
+        from auto_router_pool.psychometrics import capture
+        all_fields = dict(cli.TASK_DIMENSIONS)
+        population = {
+            model: {"max": {
+                "index": score,
+                "in": 1.0,
+                "out": 2.0,
+                "tasks": {
+                    "frontierCode20": score,
+                    "terminalBench41": score,
+                    "omniscience": score,
+                    "ifbench": score,
+                    "gdpval": score,
+                    "mmmuPro": score,
+                    "hleDiamond": score,
+                    "terminalBenchScience": score,
+                },
+            }}
+            for model, score in code_score.items()
+        }
+        population.update({
+            name: {"max": {"tasks": {
+                field: score for field in all_fields.values()
+            }}}
+            for name, score in (("reference-a", 55.0), ("reference-b", 65.0))
+        })
+        base_form = capture(population, all_fields)
+        (self.home / "auto-pool-score-base-form.json").write_text(json.dumps(base_form))
+        (self.home / "auto-pool-aa-cache.json").write_text(json.dumps(cache))
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("auto", output["refused_routers"])
+        self.assertEqual(
+            output["refused_routers"]["auto"]["reason"],
+            "incomplete_task_evidence",
+        )
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_config"]["tiers"],
+            {"SIMPLE": ["pool-budget"]},
+        )
+        self.assertNotIn(
+            "tier_definitions",
+            self.router["litellm_params"]["complexity_router_config"],
+        )
+        self.assertEqual(output["refused_routers"]["auto"]["tiers"],
+                         output["task_anchor_gaps"]["auto"])
+        self.assertEqual(output["tier_plan"]["task_scale"]["auto"], 0)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import contextlib
+from email.message import Message
 import io
 import json
 import os
@@ -45,6 +46,32 @@ class FakeClient:
     def patch(self, path, body):
         self.calls.append(("PATCH", path, body))
         return {}
+
+
+class CursorStoredCredentialTest(unittest.TestCase):
+    """A bridge key file cannot replace LiteLLM's credential authority."""
+
+    def test_missing_credential_refuses_before_authenticated_discovery(self):
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("auto_router_pool.stored_credentials.discover_model_ids") as discover:
+            result = extra.sync_cursor_chat(FakeClient(), Path(home), [])
+        self.assertEqual(result, {"skipped": "credential_missing_or_ambiguous"})
+        discover.assert_not_called()
+
+    def test_stored_credential_discovers_without_reading_a_key_file(self):
+        gateway = mock.Mock()
+        gateway.get.return_value = {"credentials": [{"credential_name": extra.CURSOR_CREDENTIAL}]}
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch("auto_router_pool.stored_credentials.discover_model_ids", return_value=["grok-4.6"]) as discover, \
+                mock.patch.object(extra, "litellm_container", return_value="gateway"), \
+                mock.patch.object(extra, "request", return_value=PRICES) as public_fetch, \
+                mock.patch.dict(os.environ, {"CURSOR_BRIDGE_BASE": "http://host.docker.internal:8319"}):
+            result = extra.sync_cursor_chat(gateway, Path(home), [])
+        self.assertEqual(result["discovered"], 1)
+        discover.assert_called_once_with(extra.CURSOR_CREDENTIAL, "http://host.docker.internal:8319", container="gateway")
+        public_fetch.assert_called_once_with(extra.PRICE_URL)
+        gateway.post.assert_not_called()
+        gateway.patch.assert_not_called()
 
 
 class CursorMatchTest(unittest.TestCase):
@@ -199,44 +226,416 @@ class AnthropicCeilingTest(unittest.TestCase):
         self.assertEqual([action for action, _ in planned], ["create"])
 
 
-class ArgonTest(unittest.TestCase):
+class CLIProxyConfiguredRouteTest(unittest.TestCase):
     def setUp(self):
         # The published name and its upstreams are operator configuration, so the
         # test supplies them the way an operator's environment would.
         patcher = mock.patch.multiple(
             extra,
-            ARGON_PUBLIC="gemini-4-argon",
-            ARGON_UPSTREAMS=("gemini-4-argon", "gemini-4-argon-high"),
+            CLIPROXY_PUBLIC_MODEL="public-model",
+            CLIPROXY_UPSTREAM_MODELS=("vendor/public-model", "vendor/public-model-high"),
         )
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_the_client_key_is_read_without_a_yaml_dependency(self):
-        yaml_text = "port: 8317\napi-keys:\n  - 'secret-key'\n  - other\n"
-        self.assertEqual(extra.config_api_keys(yaml_text), ["secret-key", "other"])
-        json_text = json.dumps({"port": 8317, "api-keys": ["secret-key"]})
-        self.assertEqual(extra.config_api_keys(json_text), ["secret-key"])
-        self.assertEqual(extra.config_api_keys("api-keys: []\n"), [])
+    def test_proxy_discovery_requires_the_stored_litellm_key_and_local_transport(self):
+        for base in ("https://proxy.example", "http://user:pass@127.0.0.1:8317",
+                     "http://127.0.0.1:8317?token=x", "http://192.168.68.3:8317"):
+            with self.subTest(base=base), self.assertRaisesRegex(ValueError, "CLIProxyAPI"):
+                extra.proxy_models(base)
+
+    def test_versioned_serving_bases_use_the_canonical_discovery_path(self):
+        """The embedded authenticated script must not append a second version."""
+        from contextlib import redirect_stdout
+        from io import BytesIO, StringIO
+        from types import ModuleType, SimpleNamespace
+
+        psycopg = ModuleType("psycopg")
+        connect = mock.MagicMock()
+        connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [
+            ({"api_key": "fixture-secret"},),
+        ]
+        setattr(psycopg, "connect", connect)
+        nacl = ModuleType("nacl")
+        secret = ModuleType("nacl.secret")
+        setattr(secret, "SecretBox", lambda _: SimpleNamespace(
+            decrypt=mock.Mock(side_effect=ValueError("plaintext fixture"))))
+        setattr(nacl, "secret", secret)
+        for suffix in ("", "/v1", "/v1beta"):
+            with self.subTest(suffix=suffix):
+                opener = mock.Mock()
+                opener.open.return_value = BytesIO(b'{"data":[{"id":"model"}]}')
+                out = StringIO()
+                with mock.patch.dict("sys.modules", {"psycopg": psycopg, "nacl": nacl, "nacl.secret": secret}), \
+                        mock.patch.dict(os.environ, {"TARGET_CREDENTIAL_NAME": "fixture",
+                            "DATABASE_URL": "postgresql://localhost/fixture", "LITELLM_SALT_KEY": "fixture-salt",
+                            "CLIPROXY_BASE": "http://host.docker.internal:8317" + suffix}), \
+                        mock.patch("urllib.request.build_opener", return_value=opener), redirect_stdout(out):
+                    exec(compile(extra.CLIPROXY_DISCOVERY, "proxy-discovery", "exec"), {})
+                self.assertEqual(opener.open.call_args.args[0].full_url,
+                                 "http://host.docker.internal:8317/v1/models")
+                self.assertEqual(json.loads(out.getvalue()), ["model"])
+                self.assertNotIn("fixture-secret", out.getvalue())
 
     def test_the_preferred_upstream_is_chosen(self):
         self.assertEqual(
-            extra.choose_argon(["other", "gemini-4-argon-high"]),
-            "gemini-4-argon-high",
+            extra.choose_cliproxy_upstream(["other", "vendor/public-model-high"]),
+            "vendor/public-model-high",
         )
-        self.assertIsNone(extra.choose_argon(["other"]))
+        self.assertIsNone(extra.choose_cliproxy_upstream(["other"]))
+
+    def test_plan_refuses_unconfigured_provider_and_transport(self):
+        credentials = [{"credential_name": extra.CLIPROXY_CREDENTIAL}]
+        self.assertEqual(
+            extra.plan_cliproxy_route(
+                [], "vendor/public-model", credentials=credentials,
+                api_base="http://127.0.0.1:8317",
+            ),
+            (extra.CLIPROXY_CREDENTIAL_UNAVAILABLE, None),
+        )
+        self.assertEqual(
+            extra.plan_cliproxy_route(
+                [], "vendor/public-model",
+                credentials=[{"credential_name": extra.CLIPROXY_CREDENTIAL,
+                              "credential_values": {"provider": "openai"}}],
+            ),
+            (extra.CLIPROXY_TRANSPORT_UNAVAILABLE, None),
+        )
+
+    def test_plan_accepts_host_gateway_transport_from_litellm_container(self):
+        action, body = extra.plan_cliproxy_route(
+            [], "vendor/public-model", api_base="http://host.docker.internal:8317",
+            credentials=[{
+                "credential_name": extra.CLIPROXY_CREDENTIAL,
+                "credential_values": {"provider": "openai"},
+            }],
+        )
+        self.assertEqual(action, "create")
+        self.assertEqual(
+            body["litellm_params"]["api_base"],
+            "http://host.docker.internal:8317/v1",
+        )
+
+    def test_plan_rejects_a_nontrusted_container_transport(self):
+        with self.assertRaisesRegex(ValueError, "trusted local transport"):
+            extra.plan_cliproxy_route(
+                [], "vendor/public-model", api_base="http://192.168.68.3:8317",
+                credentials=[{
+                    "credential_name": extra.CLIPROXY_CREDENTIAL,
+                    "credential_values": {"provider": "openai"},
+                }],
+            )
 
     def test_plan_creates_with_sibling_metadata(self):
-        rows = [{"model_name": "gemini-4-argon", "litellm_params": {"order": 2},
-                 "model_info": {"supports_reasoning": True, "id": "sibling"}}]
-        action, body = extra.plan_argon(rows, "gemini-4-argon-high")
+        rows = [{"model_name": "public-model", "litellm_params": {"order": 2},
+                 "model_info": {"supports_reasoning": True, "id": "sibling",
+                                "max_input_tokens": 400000,
+                                "max_output_tokens": 128000}}]
+        action, body = extra.plan_cliproxy_route(
+            rows, "vendor/public-model-high", api_base="http://127.0.0.1:8317",
+            credentials=[{"credential_name": extra.CLIPROXY_CREDENTIAL,
+                          "credential_values": {"provider": "gemini"}}],
+        )
         self.assertEqual(action, "create")
+        self.assertIsNotNone(body)
         self.assertEqual(body["litellm_params"]["order"], 1)
-        self.assertEqual(body["litellm_params"]["model"], "gemini/gemini-4-argon-high")
+        self.assertEqual(body["litellm_params"]["model"], "gemini/vendor/public-model-high")
         self.assertTrue(body["model_info"]["supports_reasoning"])
-        self.assertEqual(body["model_info"]["max_input_tokens"], extra.ARGON_INPUT_LIMIT)
+        self.assertEqual(body["model_info"]["max_input_tokens"], 400000)
+        self.assertEqual(body["model_info"]["max_output_tokens"], 128000)
+
+    def test_legacy_model_specific_owner_is_adopted_under_generic_marker(self):
+        row = {
+            "model_name": "public-model",
+            "litellm_params": {
+                "model": "gemini/vendor/public-model",
+                "custom_llm_provider": "gemini",
+                "api_base": "http://127.0.0.1:8317/v1beta",
+                "litellm_credential_name": "cliproxyapi-shared",
+                "order": 1,
+            },
+            "model_info": {
+                "id": "deployment-1",
+                "mode": "chat",
+                "cliproxy_argon_sync": "cliproxy-argon-sync-v1",
+            },
+        }
+        action, body = extra.plan_cliproxy_route(
+            [row], "vendor/public-model-high", api_base="http://127.0.0.1:8317",
+            credentials=[{
+                "credential_name": extra.CLIPROXY_CREDENTIAL,
+                "credential_values": {"provider": "gemini"},
+            }],
+        )
+        self.assertEqual(action, "update")
+        self.assertIsNotNone(body)
+        self.assertEqual(body["model_info"]["id"], "deployment-1")
+        self.assertEqual(body["model_info"]["cliproxy_route_sync"], extra.CLIPROXY_ROUTE_OWNER)
 
     def test_an_absent_upstream_plans_nothing(self):
-        self.assertEqual(extra.plan_argon([], None), ("absent", None))
+        self.assertEqual(
+            extra.plan_cliproxy_route(
+                [], None, credentials=[{"credential_name": extra.CLIPROXY_CREDENTIAL}],
+            ),
+            ("absent", None),
+        )
+
+    def test_plan_refuses_a_missing_or_ambiguous_saved_model_credential(self):
+        for credentials in ([], [{"credential_name": "different-name"}], [
+            {"credential_name": extra.CLIPROXY_CREDENTIAL},
+            {"credential_name": extra.CLIPROXY_CREDENTIAL},
+        ]):
+            with self.subTest(credentials=len(credentials)):
+                action, body = extra.plan_cliproxy_route(
+                    [], "vendor/public-model", credentials=credentials,
+                    api_base="http://127.0.0.1:8317",
+                )
+                self.assertEqual(action, extra.CLIPROXY_CREDENTIAL_UNAVAILABLE)
+                self.assertIsNone(body)
+
+    def test_owned_marker_on_another_credential_is_not_modified(self):
+        foreign = {
+            "model_name": "public-model",
+            "litellm_params": {"litellm_credential_name": "operator-key", "order": 1},
+            "model_info": {"id": "foreign", "cliproxy_route_sync": extra.CLIPROXY_ROUTE_OWNER},
+        }
+        with self.assertRaisesRegex(ValueError, "credential"):
+            extra.plan_cliproxy_route(
+                [foreign], "vendor/public-model", api_base="http://host.docker.internal:8317",
+                credentials=[{"credential_name": extra.CLIPROXY_CREDENTIAL,
+                              "credential_values": {"provider": "openai"}}],
+            )
+
+    def test_private_owned_endpoint_is_not_rewritten_to_docker_host(self):
+        row = {"litellm_params": {"api_base": "http://10.20.30.40:8317/v1",
+                                  "custom_llm_provider": "openai"}}
+        self.assertIsNone(extra._cliproxy_base_from_owned_route(row))
+
+    def test_plan_preserves_existing_blocks_and_operator_metadata(self):
+        credentials = [{"credential_name": extra.CLIPROXY_CREDENTIAL,
+                        "credential_values": {"provider": "openai"}}]
+        _, row = extra.plan_cliproxy_route(
+            [], "vendor/public-model", api_base="http://host.docker.internal:8317",
+            credentials=credentials,
+        )
+        assert row is not None
+        row["model_info"].update({"id": "owned", "blocked": True,
+                                  "operator_note": "do not lift"})
+        action, body = extra.plan_cliproxy_route(
+            [row], "vendor/public-model", api_base="http://host.docker.internal:8317",
+            credentials=credentials,
+        )
+        self.assertEqual(action, "unchanged")
+        assert body is not None
+        self.assertTrue(body["model_info"]["blocked"])
+        self.assertEqual(body["model_info"]["operator_note"], "do not lift")
+
+    def test_plan_uses_saved_credential_id_and_proxy_openai_compatibility(self):
+        action, body = extra.plan_cliproxy_route(
+            [], "vendor/public-model", api_base="http://127.0.0.1:8317",
+            credentials=[{
+                "credential_name": extra.CLIPROXY_CREDENTIAL,
+                "credential_values": {"provider": "openai"},
+            }],
+        )
+        self.assertEqual(action, "create")
+        self.assertEqual(body["litellm_params"]["litellm_credential_name"],
+                         extra.CLIPROXY_CREDENTIAL)
+        self.assertEqual(body["litellm_params"]["model"], "openai/vendor/public-model")
+        self.assertEqual(body["litellm_params"]["custom_llm_provider"], "openai")
+        self.assertEqual(body["litellm_params"]["api_base"],
+                         "http://127.0.0.1:8317/v1")
+        self.assertEqual(body["model_info"]["litellm_provider"], "openai")
+
+    def test_cli_proxy_credential_is_never_taken_over_by_generic_discovery(self):
+        credentials = [{
+            "credential_name": extra.CLIPROXY_CREDENTIAL,
+            "credential_values": {"custom_llm_provider": "openai"},
+        }]
+        self.assertEqual(
+            extra.unused_credential_names(credentials, []), []
+        )
+
+    def test_sync_recovers_transport_from_unique_owned_route(self):
+        class CredentialClient:
+            def get(self, path):
+                if path != "/credentials":
+                    raise AssertionError(path)
+                return {"credentials": [{
+                    "credential_name": extra.CLIPROXY_CREDENTIAL,
+                    "credential_values": {"api_key": "[redacted]"},
+                }]}
+
+        row = {
+            "model_name": "public-model",
+            "litellm_params": {
+                "litellm_credential_name": extra.CLIPROXY_CREDENTIAL,
+                "custom_llm_provider": "gemini",
+                "api_base": "http://host.docker.internal:8317/v1beta",
+            },
+            "model_info": {
+                "id": "owned-route",
+                "cliproxy_argon_sync": "cliproxy-argon-sync-v1",
+            },
+        }
+        with tempfile.TemporaryDirectory() as home, mock.patch.multiple(
+            extra,
+            CLIPROXY_PUBLIC_MODEL="public-model",
+            CLIPROXY_UPSTREAM_MODELS=("vendor/public-model",),
+            CLIPROXY_PROVIDER="",
+            CLIPROXY_BASE="",
+        ), mock.patch.object(
+            extra, "proxy_models", return_value=["vendor/public-model"]
+        ) as discovery, mock.patch.object(
+            extra, "litellm_container", return_value="litellm-test"
+        ):
+            report = extra.sync_cliproxy_route(CredentialClient(), Path(home), [row])
+
+        self.assertEqual(report["action"], "update")
+        discovery.assert_called_once_with(
+            "http://host.docker.internal:8317", container="litellm-test"
+        )
+
+    def test_sync_refuses_missing_or_ambiguous_saved_credentials_without_registering(self):
+        class CredentialClient:
+            def __init__(self, credentials):
+                self.credentials = credentials
+                self.posts = []
+
+            def get(self, path):
+                if path != "/credentials":
+                    raise AssertionError(path)
+                return {"credentials": self.credentials}
+
+            def post(self, path, body):
+                self.posts.append((path, body))
+                return {"model_id": "unexpected"}
+
+        credentials = [
+            [],
+            [
+                {"credential_name": extra.CLIPROXY_CREDENTIAL},
+                {"credential_name": extra.CLIPROXY_CREDENTIAL},
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as home, mock.patch.multiple(
+            extra,
+            CLIPROXY_PUBLIC_MODEL="public-model",
+            CLIPROXY_UPSTREAM_MODELS=("vendor/public-model",),
+            CLIPROXY_PROVIDER="openai",
+            CLIPROXY_BASE="http://127.0.0.1:8317",
+        ), mock.patch.object(
+            extra, "proxy_models", return_value=["vendor/public-model"]
+        ) as discovery, mock.patch.object(
+            extra, "litellm_container", return_value="litellm-test"
+        ):
+            for entries in credentials:
+                client = CredentialClient(entries)
+                report = extra.sync_cliproxy_route(client, Path(home), [], apply=True)
+                self.assertEqual(report["skipped"], "credential_missing_or_ambiguous")
+                self.assertEqual(client.posts, [])
+            discovery.assert_not_called()
+
+    def test_sync_does_not_record_success_without_exact_deployment_readback(self):
+        credentials = [{"credential_name": extra.CLIPROXY_CREDENTIAL,
+                        "credential_values": {"provider": "openai"}}]
+        for response in ({"error_status": 503}, {"data": []}, {"data": [{
+            "model_name": "public-model", "litellm_params": {},
+            "model_info": {"id": "different-id"},
+        }]}):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as home, \
+                    mock.patch.multiple(extra, CLIPROXY_PROVIDER="openai",
+                                        CLIPROXY_BASE="http://host.docker.internal:8317"), \
+                    mock.patch.object(extra, "proxy_models", return_value=["vendor/public-model"]), \
+                    mock.patch.object(extra, "litellm_container", return_value="litellm-test"):
+                client = mock.Mock()
+                client.get.side_effect = [{"credentials": credentials}, response]
+                client.post.return_value = {"model_id": "created-id"}
+                report = extra.sync_cliproxy_route(client, Path(home), [], apply=True)
+                self.assertFalse(report["verified"])
+                self.assertEqual(report["error"], "deployment_readback_mismatch")
+                self.assertFalse((Path(home) / "cliproxy-route-sync-state.json").exists())
+                saved = json.loads((Path(home) / "cliproxy-route-sync-report.json").read_text())
+                self.assertEqual(saved["deployment_id"], "created-id")
+                self.assertFalse(saved["verified"])
+                client.post.assert_called_once()
+
+    def test_runtime_environment_settings_are_used_after_module_import(self):
+        class CredentialClient:
+            def get(self, path):
+                if path != "/credentials":
+                    raise AssertionError(path)
+                return {"credentials": [{
+                    "credential_name": extra.CLIPROXY_CREDENTIAL,
+                    "credential_values": {"provider": "openai"},
+                }]}
+
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(
+            "os.environ", {
+                "CLIPROXY_PUBLIC_MODEL": "runtime-public",
+                "CLIPROXY_UPSTREAM_MODELS": "vendor/runtime-model",
+                "CLIPROXY_PROVIDER": "openai",
+                "CLIPROXY_BASE": "http://host.docker.internal:8317",
+            }, clear=False,
+        ), mock.patch.object(extra, "CLIPROXY_PUBLIC_MODEL", ""), \
+                mock.patch.object(extra, "CLIPROXY_UPSTREAM_MODELS", ()), \
+                mock.patch.object(extra, "CLIPROXY_PROVIDER", ""), \
+                mock.patch.object(extra, "CLIPROXY_BASE", ""), \
+                mock.patch.object(extra, "proxy_models", return_value=["vendor/runtime-model"]) as discovery, \
+                mock.patch.object(extra, "litellm_container", return_value="litellm-test"):
+            report = extra.sync_cliproxy_route(CredentialClient(), Path(home), [])
+
+        self.assertEqual(report["action"], "create")
+        self.assertEqual(report["public_model"], "runtime-public")
+        discovery.assert_called_once_with(
+            "http://host.docker.internal:8317", container="litellm-test"
+        )
+
+    def test_sync_registers_with_saved_litellm_credential(self):
+        class CredentialClient:
+            def __init__(self):
+                self.posts = []
+
+            def get(self, path):
+                if path == "/model/info":
+                    body = self.posts[-1][1]
+                    return {"data": [{**body, "model_info": {
+                        **body["model_info"], "id": "deployment-1",
+                    }}]}
+                if path != "/credentials":
+                    raise AssertionError(path)
+                return {"credentials": [{
+                    "credential_name": extra.CLIPROXY_CREDENTIAL,
+                    "credential_values": {"provider": "openai"},
+                }]}
+
+            def post(self, path, body):
+                self.posts.append((path, body))
+                return {"model_id": "deployment-1"}
+
+        client = CredentialClient()
+        with tempfile.TemporaryDirectory() as home, mock.patch.multiple(
+            extra,
+            CLIPROXY_PUBLIC_MODEL="public-model",
+            CLIPROXY_UPSTREAM_MODELS=("vendor/public-model",),
+            CLIPROXY_PROVIDER="openai",
+            CLIPROXY_BASE="http://127.0.0.1:8317",
+        ), mock.patch.object(extra, "proxy_models", return_value=["vendor/public-model"]):
+            report = extra.sync_cliproxy_route(client, Path(home), [], apply=True)
+
+        self.assertEqual(report["action"], "create")
+        self.assertTrue(report["verified"])
+        self.assertEqual(client.posts[0][0], "/model/new")
+        payload = client.posts[0][1]
+        self.assertEqual(payload["litellm_params"]["litellm_credential_name"],
+                         extra.CLIPROXY_CREDENTIAL)
+        self.assertEqual(payload["litellm_params"]["model"], "openai/vendor/public-model")
+        self.assertEqual(payload["litellm_params"]["custom_llm_provider"], "openai")
+        self.assertEqual(payload["litellm_params"]["api_base"],
+                         "http://127.0.0.1:8317/v1")
+        self.assertFalse(any(
+            key in payload["litellm_params"] for key in ("api_key", "headers", "extra_headers")
+        ))
 
 
 class AnthropicTest(unittest.TestCase):
@@ -469,14 +868,15 @@ class LMStudioTest(unittest.TestCase):
     def test_discovery_timeout_preserves_other_provider_results(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.multiple(
             extra, sync_cursor_cloud=mock.DEFAULT, sync_cursor_chat=mock.DEFAULT,
-            sync_anthropic=mock.DEFAULT, sync_argon=mock.DEFAULT,
+            sync_anthropic=mock.DEFAULT,
             litellm_container=mock.DEFAULT,
-        ) as mocks, mock.patch.object(
+        ), mock.patch.object(
             extra.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 60)
-        ):
-            mocks["sync_argon"].return_value = {"action": "unchanged"}
+        ), mock.patch("auto_router_pool.cliproxy_catalog.sync", return_value={"actions": []}) as proxy:
             result = extra.sync_all(FakeClient(), Path(home), [])
-        self.assertEqual(result["argon"], {"action": "unchanged"})
+        self.assertEqual(result["cliproxy_catalog"], {"actions": []})
+        proxy.assert_called_once()
+        self.assertNotIn("cliproxy_route", result)
         self.assertEqual(result["lmstudio"], {"error": "RuntimeError: LM Studio catalog discovery timed out"})
 
     def test_transformed_names_avoid_registry_and_plan_collisions(self):
@@ -614,15 +1014,18 @@ class ContainerDiscoveryTest(unittest.TestCase):
 
         for script, db_rows in scripts:
             with self.subTest(dedicated=len(db_rows) == 1):
-                psycopg = types.ModuleType("psycopg")
+                psycopg = types.SimpleNamespace()
                 psycopg.connect = mock.MagicMock()
                 psycopg.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = db_rows
-                nacl = types.ModuleType("nacl")
-                nacl.secret = types.ModuleType("nacl.secret")
+                nacl = types.SimpleNamespace()
+                nacl.secret = types.SimpleNamespace()
                 nacl.secret.SecretBox = mock.Mock()
                 nacl.secret.SecretBox.return_value.decrypt.side_effect = ValueError
                 response_body = mock.Mock()
-                error = lambda req: urllib.error.HTTPError(req.full_url, 302, "redirect", {}, response_body)
+                def error(req):
+                    return urllib.error.HTTPError(
+                        req.full_url, 302, "redirect", Message(), response_body
+                    )
 
                 def open_request(req, **kwargs):
                     if req.full_url.endswith("/v1/models"):
@@ -670,28 +1073,25 @@ class ContainerDiscoveryTest(unittest.TestCase):
         # is gone, and deleting on it would remove a live embedding deployment.
         vals = {"api_base": "https://catalog.example.test/v1", "api_key": "t",
                 "custom_llm_provider": "lm_studio"}
-        psycopg = types.ModuleType("psycopg")
+        psycopg = types.SimpleNamespace()
         psycopg.connect = mock.MagicMock()
         psycopg.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [(vals,)]
-        nacl = types.ModuleType("nacl")
-        nacl.secret = types.ModuleType("nacl.secret")
+        nacl = types.SimpleNamespace()
+        nacl.secret = types.SimpleNamespace()
         nacl.secret.SecretBox = mock.Mock()
         nacl.secret.SecretBox.return_value.decrypt.side_effect = ValueError
-        class Body:
+        class Body(io.BytesIO):
             # urllib closes the response on an HTTPError; a real body stays
             # readable, so this one ignores close().
-            def read(self, *args):
-                return b'{"error": "Model bge-small is not an LLM"}'
-
             def close(self):
                 pass
 
-        body = Body()
+        body = Body(b'{"error": "Model bge-small is not an LLM"}')
 
         def open_request(req, **kwargs):
             if req.full_url.endswith("/v1/models"):
                 return io.StringIO(json.dumps({"data": [{"id": "bge-small"}]}))
-            raise urllib.error.HTTPError(req.full_url, 400, "bad request", {}, body)
+            raise urllib.error.HTTPError(req.full_url, 400, "bad request", Message(), body)
 
         def build_opener(handler):
             return types.SimpleNamespace(open=open_request)
@@ -747,6 +1147,7 @@ class OpenRouterStealthTest(unittest.TestCase):
         self.assertIn("create", kinds)
         self.assertIn("remove", kinds)
         created = [body for action, body in actions if action == "create"][0]
+        assert created is not None
         info = created["model_info"]
         self.assertEqual(created["model_name"], "tinsel-alpha")
         self.assertEqual(info["max_input_tokens"], 131072)
@@ -757,7 +1158,7 @@ class OpenRouterStealthTest(unittest.TestCase):
         self.assertEqual(created["litellm_params"]["input_cost_per_token"], 0.0)
         removed = {
             (body.get("model_info") or {}).get("id")
-            for action, body in actions if action == "remove"
+            for action, body in actions if action == "remove" and body is not None
         }
         self.assertEqual(removed, {"dep-gone", "dep-old"})
 
@@ -917,7 +1318,7 @@ class UnusedCredentialsTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as home, mock.patch.multiple(
             extra, sync_cursor_cloud=mock.DEFAULT, sync_cursor_chat=mock.DEFAULT,
-            sync_anthropic=mock.DEFAULT, sync_argon=mock.DEFAULT, CREDENTIAL_MAX=1,
+            sync_anthropic=mock.DEFAULT, sync_cliproxy_route=mock.DEFAULT, CREDENTIAL_MAX=1,
             sync_lmstudio=mock.Mock(side_effect=sync_lmstudio), litellm_container=mock.DEFAULT,
         ):
             with mock.patch.object(
@@ -945,8 +1346,9 @@ class UnusedCredentialsTest(unittest.TestCase):
                 client = FakeClient()
                 client.get = mock.Mock(return_value={"credentials": [{"credential_name": "new"}]})
                 client.post = mock.Mock(return_value={"model_id": "dep"})
-                discover = lambda _: [{"credential": "new", "provider": "openai",
-                                      "models": [{"id": "bad"}]}]
+                def discover(_):
+                    return [{"credential": "new", "provider": "openai",
+                             "models": [{"id": "bad"}]}]
                 first = extra.sync_unused_credentials(
                     client, home, [], apply=True, discover=discover,
                     probe=lambda *_: health, now=1000,
@@ -1257,13 +1659,14 @@ class StealthRefreshTest(unittest.TestCase):
             seen["rows"] = rows
             return {}
 
-        noop = lambda *args, **kwargs: {}
+        def noop(*args, **kwargs):
+            return {}
         with tempfile.TemporaryDirectory() as home, \
                 mock.patch.object(extra, "sync_openrouter_stealth", capture), \
                 mock.patch.object(extra, "sync_cursor_cloud", noop), \
                 mock.patch.object(extra, "sync_cursor_chat", noop), \
                 mock.patch.object(extra, "sync_anthropic", noop), \
-                mock.patch.object(extra, "sync_argon", noop), \
+                mock.patch.object(extra, "sync_cliproxy_route", noop), \
                 mock.patch.object(extra, "sync_lmstudio", noop), \
                 mock.patch.object(extra, "sync_unused_credentials", noop):
             extra.sync_all(client, Path(home), [{"model_name": "stale"}], {}, apply=True)

@@ -28,6 +28,7 @@ def load(path: Path) -> set[str]:
 
 
 def matching(rows: list[dict], banned: set[str]) -> list[dict]:
+    """Return only rows whose exact public model name is operator-banned."""
     return [row for row in rows if row.get("model_name") in banned]
 
 
