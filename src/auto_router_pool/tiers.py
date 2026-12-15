@@ -701,6 +701,7 @@ TASK_DIMENSIONS = {
     "instruction": "ifbench",
     "multimodal": "mmmuPro",
     "operations": "itBenchSre",
+    "calendar": "calendarBench",
 }
 
 # Which constructs a tier is defined on. A tier's floor is the anchor rung's
@@ -713,7 +714,7 @@ TIER_DIMENSIONS = {
         T_SIMPLE: ("instruction",),
         T_CHAT: ("broad",),
         T_CODE: ("code", "agentic"),
-        T_OPS: ("code", "agentic", "knowledge"),
+        T_OPS: ("code", "agentic", "knowledge", "calendar"),
         FRONTIER: ("reasoning", "science", "agentic"),
         T_VISION: ("multimodal",),
     },

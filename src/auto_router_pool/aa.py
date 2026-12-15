@@ -23,8 +23,8 @@ NEGATIVE_TTL = 24 * 3600
 MARKERS = ('"initialModels":[', '"models":[')
 # Bumped when the parsed shape gains a fact a cached entry may be missing, so an
 # old cache entry is refetched instead of being read as "the fact is absent".
-# 2: ``open_weights`` / ``license``.
-CACHE_SCHEMA = 2
+# 3: ``calendarBench`` task scores.
+CACHE_SCHEMA = 3
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -38,7 +38,7 @@ TASK_FIELDS = (
     "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
     "lcr", "omniscience", "frontierCode", "frontierCode20",
     "frontierphysics", "apexAgents", "analystAgent", "vials",
-    "mkaClimbWsr",
+    "mkaClimbWsr", "calendarBench",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
 
@@ -233,6 +233,18 @@ def fetch_page(url: str, timeout: float = 20) -> str:
         return response.read().decode("utf-8", "replace")
 
 
+def cache_complete(cache: dict) -> bool:
+    """Whether every cached population entry has the current parser schema."""
+    entries = list((cache or {}).values())
+    return bool(entries) and all(
+        isinstance(entry, dict)
+        and entry.get("schema", 1) >= CACHE_SCHEMA
+        and isinstance(entry.get("variants"), dict)
+        and bool(entry.get("variants"))
+        for entry in entries
+    )
+
+
 def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
                   ttl: float = DEFAULT_TTL) -> int:
     """Refetch cached entries whose shape predates the current parser.
@@ -278,6 +290,9 @@ def get_variants(
         and entry.get("schema", 1) >= CACHE_SCHEMA
         and time.time() - entry["fetched"] < ttl
     ):
+        canonical = entry.get("resolved_slug")
+        if canonical and canonical != slug:
+            _resolved[slug] = str(canonical)
         return entry["variants"], None
 
     try:
@@ -297,9 +312,14 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                return get_variants(
+                variants, retry_error = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
+                if retry_error is None and slug in cache:
+                    cache[slug] = {
+                        **cache[published], "resolved_slug": published,
+                    }
+                return variants, retry_error
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
@@ -312,9 +332,15 @@ def get_variants(
         # not scored it, or the page carries no entry for this name at all. Only
         # the first is a published-but-unscored model.
         return {}, ("aa_unscored" if listed else "no_aa_entry")
-    cache[slug] = {
+    refreshed = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
     }
+    cache[slug] = refreshed
+    # A provider alias may have been fetched under its canonical AA slug. Keep
+    # the original key current too, so coverage sees the successful refresh.
+    for alias, canonical in list(_resolved.items()):
+        if canonical == slug and alias in cache:
+            cache[alias] = dict(refreshed)
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway

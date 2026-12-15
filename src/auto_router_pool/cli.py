@@ -1719,7 +1719,7 @@ def run(args) -> int:
     # holds from a previous AA read.
     base_form, base_status = load_base_form(
         settings.home / "auto-pool-score-base-form.json", population,
-        dict(TASK_DIMENSIONS), complete=bool(cache),
+        dict(TASK_DIMENSIONS), complete=aa.cache_complete(cache),
     )
     task_ladders, task_floors, task_caps = {}, {}, {}
     task_anchors: dict = {}

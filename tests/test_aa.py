@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 import urllib.error
 
@@ -13,7 +14,7 @@ def page(models):
 MODELS = [
     {"slug": "brand-2-sol", "effort": {"slug": "max"},
      "intelligenceIndex": 57.3, "price1mInputTokens": 2, "price1mOutputTokens": 10,
-     "livecodebench": 0.81, "tau2": 0.72, "name": "ignored text"},
+     "livecodebench": 0.81, "tau2": 0.72, "calendarBench": 0.88, "name": "ignored text"},
     {"slug": "brand-2-sol-high", "effort": {"slug": "high"},
      "intelligenceIndex": 54.9, "price1mInputTokens": 2, "price1mOutputTokens": 10},
     {"slug": "brand-2-sol-low", "effort": {"slug": "low"},
@@ -32,8 +33,18 @@ class ParseTest(unittest.TestCase):
 
     def test_task_scores_travel_with_each_rung(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-sol")
-        self.assertEqual(variants["max"]["tasks"], {"livecodebench": 0.81, "tau2": 0.72})
+        self.assertEqual(variants["max"]["tasks"], {"livecodebench": 0.81, "tau2": 0.72, "calendarBench": 0.88})
         self.assertNotIn("tasks", variants["high"])
+
+    def test_calendarbench_is_preserved_when_measured(self):
+        variants = aa.parse_variants(page(MODELS), "brand-2-sol")
+        self.assertEqual(variants["max"]["tasks"]["calendarBench"], 0.88)
+
+    def test_missing_calendarbench_is_not_fabricated(self):
+        models = [dict(MODELS[0])]
+        models[0].pop("calendarBench")
+        variants = aa.parse_variants(page(models), "brand-2-sol")
+        self.assertNotIn("calendarBench", variants["max"].get("tasks", {}))
 
     def test_the_licence_is_copied_from_the_page(self):
         models = [dict(MODELS[0], isOpenWeights=True, licenseName=" Apache-2.0 ")]
@@ -94,6 +105,31 @@ class ParseTest(unittest.TestCase):
 
         self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
         self.assertNotIn("schema", cache["brand-2-sol"])
+
+    def test_stale_population_stays_incomplete_until_retry_succeeds(self):
+        cache = {
+            "brand-2-sol": {"fetched": 10, "variants": {
+                "max": {"index": 1, "in": 1, "out": 1}}},
+            "brand-2-astra": {"fetched": 11, "schema": aa.CACHE_SCHEMA,
+                               "variants": {"max": {"index": 2}}},
+        }
+        self.assertFalse(aa.cache_complete(cache))
+        attempts = []
+
+        def failing(url):
+            attempts.append(url)
+            raise OSError("offline")
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=failing), 0)
+        self.assertFalse(aa.cache_complete(cache))
+
+        def succeeding(url):
+            attempts.append(url)
+            return page([dict(MODELS[0], isOpenWeights=True)])
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=succeeding), 1)
+        self.assertTrue(aa.cache_complete(cache))
+        self.assertEqual(len(attempts), 2)
 
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
@@ -283,6 +319,58 @@ class SlugResolutionTest(unittest.TestCase):
 
     def test_a_model_aa_does_not_list_is_not_resolved(self):
         self.assertEqual(aa.resolve_slug("toolcall", self.INDEX), (None, None))
+
+    def test_successful_alias_refresh_updates_the_stale_alias_cache(self):
+        resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        alias = "nemotron-3-5-super-vl-120b-a12b"
+        canonical = "nemotron-3-5-super-vl"
+        cache = {alias: {"fetched": 10, "variants": {"old": {"index": 1}}}}
+        seen = []
+
+        def fetch(url):
+            seen.append(url)
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "missing", {}, None)
+            return resolved
+
+        original = aa.model_index
+        aa.model_index = lambda *args, **kwargs: self.INDEX
+        try:
+            variants, error = aa.get_variants(alias, cache, fetch=fetch)
+        finally:
+            aa.model_index = original
+        self.assertIsNone(error)
+        self.assertEqual(cache[alias]["variants"], variants)
+        self.assertEqual(cache[alias]["schema"], aa.CACHE_SCHEMA)
+        self.assertEqual(cache[canonical]["variants"], cache[alias]["variants"])
+        self.assertEqual(cache[alias]["resolved_slug"], canonical)
+        self.assertEqual(seen[-1].split("/")[-1], canonical)
+
+    def test_restart_restores_alias_resolution_for_population(self):
+        resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        alias = "nemotron-3-5-super-vl-120b-a12b"
+        canonical = "nemotron-3-5-super-vl"
+        cache = {alias: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
+                         "variants": {"max": {"index": 50, "tasks": {"index": 50}}},
+                         "resolved_slug": canonical},
+                 canonical: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
+                            "variants": {"max": {"index": 50, "tasks": {"index": 50}}}},
+                }
+        serialized = json.loads(json.dumps(cache))
+        aa._resolved.clear()
+        variants, error = aa.get_variants(alias, serialized, ttl=3600,
+                                          fetch=lambda url: resolved)
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["index"], 50)
+        self.assertEqual(aa.resolved_slug(alias), canonical)
+        from auto_router_pool import cli, psychometrics
+        population = cli.reference_population(serialized, {
+            alias: variants, canonical: variants,
+        })
+        observed = psychometrics.capture(population, {"code": "index"})["observed"]["code"]
+        self.assertEqual(len(observed), 1)
 
     def test_a_404_retries_the_resolved_slug(self):
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
