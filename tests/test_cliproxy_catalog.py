@@ -59,6 +59,48 @@ def test_plan_uses_exact_identity_not_public_name():
     assert body["litellm_params"]["api_base"] == "http://host.docker.internal:8317/v1"
 
 
+def test_chat_route_does_not_inherit_a_batch_public_group():
+    """The same upstream on a batch route is not a chat-group identity."""
+    chat = {"model_name": "model", "litellm_params": {"model": "openai/model"},
+            "model_info": {"id": "chat", "mode": "chat", "base_model": "model"}}
+    batch = {"model_name": "model-batch", "litellm_params": {"model": "openai/model"},
+             "model_info": {"id": "batch", "mode": "batch", "base_model": "model-batch"}}
+    for existing in ([chat, batch], [batch, chat]):
+        result = plan(existing, ["model"], CREDENTIAL, CONFIG)
+        assert result["actions"][0]["body"]["model_name"] == "model"
+        assert batch["model_info"]["mode"] == "batch"
+
+
+def test_batch_only_upstream_does_not_define_the_new_chat_group():
+    """An operator's non-chat group is not silently given a chat sibling."""
+    existing = [{"model_name": "batch-only", "litellm_params": {"model": "openai/model"},
+                 "model_info": {"id": "batch", "mode": "batch", "base_model": "batch-only"}}]
+    result = plan(existing, ["model"], CREDENTIAL, CONFIG)
+    assert result["actions"][0]["body"]["model_name"] == "model"
+
+
+def test_id_only_listing_does_not_claim_chat_operation():
+    """Discovery of an identifier is not evidence that its endpoint serves chat."""
+    result = plan([], ["unknown"], CREDENTIAL, CONFIG)
+    assert "mode" not in result["actions"][0]["body"]["model_info"]
+
+
+def test_explicit_card_operation_is_preserved_without_name_inference():
+    """Operation comes from a card field, including for misleading public IDs."""
+    result = plan([], [{"id": "sounds-like-chat", "mode": "image_generation"}], CREDENTIAL, CONFIG)
+    assert result["actions"][0]["body"]["model_info"]["mode"] == "image_generation"
+
+
+def test_nonchat_card_cannot_reuse_existing_chat_public_group():
+    """Matching upstream IDs do not make incompatible operation groups interchangeable."""
+    existing = [{"model_name": "model", "litellm_params": {"model": "openai/model"},
+                 "model_info": {"id": "chat", "mode": "chat", "base_model": "model"}}]
+    result = plan(existing, [{"id": "model", "mode": "image_generation"}], CREDENTIAL, CONFIG)
+    body = result["actions"][0]["body"]
+    assert body["model_name"] == "model-2"
+    assert body["model_info"]["mode"] == "image_generation"
+
+
 def test_plan_preserves_manual_same_transport_route():
     """A manual route with exact identity is left untouched and not duplicated."""
     existing = [{
