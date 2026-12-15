@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -450,6 +451,33 @@ class MultidimensionalTest(unittest.TestCase):
         drawn = assign.members(ladders, {"code": 70.0, "reasoning": 70.0})
         # The coder is stronger on the mean and on code; it still misses.
         self.assertEqual([name for name, _ in drawn], ["balanced"])
+
+    def test_membership_solves_supported_rungs_without_clamping_or_pruning(self):
+        """Unsupported measured rungs remain solver columns fixed unavailable."""
+        ladders = {"m": {
+            "low": {"index": 80.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 90.0, "in": 1.0, "out": 1.0},
+        }}
+        with mock.patch.object(assign.optimize, "choose", wraps=assign.optimize.choose) as solver:
+            result = assign.members(ladders, 70.0, effort_support={"m": {"high"}})
+        self.assertEqual(result, [("m", "high")])
+        goal = solver.call_args.args[0]
+        self.assertEqual(goal.names, ["low", "high"])
+        self.assertEqual(goal.banned, [True, False])
+        self.assertEqual(assign.members(ladders, 70.0, effort_support={"m": set()}), [])
+
+    def test_frontier_placement_solves_supported_alternative_before_growth(self):
+        """An unsupported cheap seed cannot hide a score-equal supported rung."""
+        ladders = {"m": {"low": {"index": 80.0, "in": 0.1, "out": 0.1},
+                         "high": {"index": 80.0, "in": 1.0, "out": 1.0}}}
+        result = assign.place(["m"], ladders, effort_support={"m": {"high"}})
+        self.assertEqual(result["entries"], [("m", "high", 80.0)])
+
+    def test_membership_solver_failure_never_uses_a_ranked_fallback(self):
+        """A failed optimization with measured feasible rungs is a reported failure."""
+        with mock.patch.object(assign.optimize, "choose", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "membership_solver_failed"):
+                assign.members({"m": self.vector(code=80.0)}, {"code": 70.0})
 
     def test_placement_keeps_only_the_members_the_band_can_hold(self):
         ladders = {
@@ -1114,6 +1142,18 @@ class GrowTest(unittest.TestCase):
         )
         self.assertEqual(set(plain["frontier"]), set(boosted["frontier"]))
         self.assertEqual(plain["frontier"][0], ("paid", "max"))
+
+    def test_growth_cannot_add_unsupported_rungs(self):
+        ladders = {
+            "base": ladder(high=80.0),
+            "extra": ladder(low=80.0, high=80.0),
+            "unsupported": ladder(low=80.0),
+        }
+        result = assign.grow(
+            {"tier": [("base", "high"), ("unsupported", "low")]}, ladders,
+            effort_support={"base": {"high"}, "extra": {"high"}, "unsupported": set()},
+        )
+        self.assertEqual(result["tier"], [("base", "high"), ("extra", "high")])
 
     def test_padding_cannot_shrink_the_window(self):
         tier_map = {"tier": [("old", "max")]}

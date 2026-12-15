@@ -461,7 +461,7 @@ def _compact(tier_map: dict) -> dict:
 
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
          gaps=None, router="auto", tier=FRONTIER, evidence=None, excluded=None,
-         merged=None, unavailable=()):
+         merged=None, unavailable=(), effort_support=None):
     """Top tier: equal-score placement, or no tier at all.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -513,6 +513,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     placed = place(
         models, ladders, band, mix, free_models, dimensions=asked,
         admit=_admits(router, tier, evidence, excluded, unavailable),
+        effort_support=effort_support,
     )
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
@@ -657,13 +658,13 @@ def redundant(
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
               gaps=None, router="auto", evidence=None, excluded=None,
-              merged=None, unavailable=()):
+              merged=None, unavailable=(), effort_support=None):
     """Compile the frontier tier from premium, primary and runner-up roles with admission evidence."""
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
-        evidence, excluded, merged, unavailable,
+        evidence, excluded, merged, unavailable, effort_support,
     )
 
 
@@ -781,7 +782,8 @@ def add_exploration(router: str, tier_map: dict, models, constraints=None) -> di
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
-                  constraints=None, merged=None, unavailable=(), quality_floors=None) -> dict:
+                  constraints=None, merged=None, unavailable=(), quality_floors=None,
+                  effort_support=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -950,6 +952,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             slack=slack,
             admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
+            effort_support=effort_support,
         )
         if constraints is not None:
             evidence_receipt = {
@@ -1029,6 +1032,7 @@ def auto_tiers(
     evidence=None,
     merged=None,
     unavailable=(),
+    effort_support=None,
 ):
     """Build compact custom auto-tier seeds from role models, light models and media groups."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
@@ -1041,7 +1045,7 @@ def auto_tiers(
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
-            evidence, None, merged, unavailable,
+            evidence, None, merged, unavailable, effort_support,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -1249,6 +1253,7 @@ def routers(
     exploration=(),
     unavailable=(),
     quality_floors=None,
+    effort_support=None,
 ):
     """Map router name -> tier spec.
 
@@ -1285,7 +1290,7 @@ def routers(
         # on the published aggregate.
         "auto": auto_tiers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
-            specialized, free_models, gaps, evidence, merged, unavailable,
+            specialized, free_models, gaps, evidence, merged, unavailable, effort_support,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -1314,6 +1319,7 @@ def routers(
                 constraints=constraints,
                 merged=merged,
                 quality_floors=quality_floors,
+                effort_support=effort_support,
             )
             for name, tier_map in maps.items()
         }
@@ -1334,6 +1340,7 @@ def routers(
                 router=name,
                 constraints=constraints,
                 unavailable=unavailable,
+                effort_support=effort_support,
             )
             for name, tier_map in maps.items()
         }

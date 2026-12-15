@@ -132,6 +132,23 @@ class RedundancyTest(unittest.TestCase):
         )["auto"]
         self.assertEqual(result[tiers.T_SIMPLE], [("winner", "max")])
 
+    def test_provider_effort_constraints_reach_compilation_and_growth(self):
+        """A measured low rung is not publishable when live deployments only accept high."""
+        ladders = {
+            name: {"low": {"index": 80.0, "in": 0.1, "out": 0.1},
+                   "high": {"index": 90.0, "in": 1.0, "out": 1.0}}
+            for name in ("p", "m", "b", "r", "extra")
+        }
+        result = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders,
+            floors={"budget": 70.0, "primary": 70.0, "premium": 70.0},
+            effort_support={name: {"high"} for name in ladders},
+        )
+        simple = result["auto"][tiers.T_SIMPLE]
+        self.assertTrue(simple)
+        self.assertTrue(all(effort == "high" for _, effort in simple))
+        self.assertIn(("extra", "high"), simple)
+
     def test_a_media_tier_is_never_withheld(self):
         # The text fallback tier cannot serve an image request, so withdrawing
         # the modality tier would reject the request instead of degrading it.
