@@ -1277,10 +1277,12 @@ def grow(
             # template tier emptied by unavailability has to stay visible so
             # the later refill can tell it from a tier that was already
             # empty. A contract miss still removes the member.
-            kept = [
-                (model, effort) for model, effort in kept
-                if not _without_availability(per_tier_admit(tier, model))
-            ]
+            retained = []
+            for model, effort in kept:
+                reasons = per_tier_admit(tier, model) or ()
+                if not _without_availability(reasons) or AVAILABILITY_ZERO in reasons:
+                    retained.append((model, effort))
+            kept = retained
         if not rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
             continue
