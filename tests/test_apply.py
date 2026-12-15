@@ -625,6 +625,21 @@ class RoutingCheckTest(unittest.TestCase):
         self.assertEqual(client.posts[0][1]["model"], "auto")
         self.assertTrue(client.posts[0][1]["cache"]["no-cache"])
 
+    def test_classifier_fallback_is_not_proof_of_successful_classification(self):
+        """A tier member may answer even though the classifier failed its job."""
+        client = RoutingClient(
+            [live_router(self.TIERS)],
+            [{"model": "budget", "choices": [{"finish_reason": "stop"}],
+              "_headers": {"x-litellm-complexity-router-cause": "classifier_fallback"}}],
+        )
+        result = apply.routing_check(client)
+        entry = result["routers"][0]
+        self.assertFalse(result["ok"])
+        self.assertTrue(entry["dispatch_ok"])
+        self.assertFalse(entry["classifier_ok"])
+        self.assertEqual(entry["reason"], "classifier_fallback")
+        self.assertEqual(entry["served"], "budget")
+
     def test_an_answer_outside_the_tiers_is_not_a_working_router(self):
         client = RoutingClient([live_router(self.TIERS)], [{"model": "foreign"}])
         result = apply.routing_check(client)

@@ -1016,6 +1016,9 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         entry.update(ok=False, reason="router_name_echoed")
     else:
         entry.update(ok=False, reason="served_outside_tiers")
+    if entry["cause"] == "classifier_fallback":
+        entry.update(dispatch_ok=entry["ok"], classifier_ok=False,
+                     ok=False, reason="classifier_fallback")
     return entry
 
 
@@ -1034,7 +1037,9 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     landed on a tier member, which is stronger evidence than one test call.
 
     Returns ``{"ok": bool, "routers": [...]}``; a router is ``ok`` only when the
-    served group is one of its tier members (or its declared default model).
+    served group is one of its tier members (or its declared default model),
+    and the gateway does not report a classifier failure. A classifier fallback
+    can prove dispatch, but it cannot certify the classification path as healthy.
     """
     from .tiers import ROUTERS
 
