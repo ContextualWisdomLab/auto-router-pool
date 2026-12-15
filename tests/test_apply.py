@@ -52,6 +52,31 @@ class FrozenClient(FakeClient):
         self.patches.append(body)
 
 
+class ReadbackTest(unittest.TestCase):
+    def test_max_output_token_drift_is_rejected_and_rolled_back(self):
+        row = model("auto", 400000, tiers={"SIMPLE": ["small"]}, max_output_tokens=8192)
+
+        class OutputDriftClient(FakeClient):
+            def patch(self, path, body):
+                super().patch(path, body)
+                if body.get("model_info", {}).get("max_output_tokens") == 16384:
+                    self.rows[0]["model_info"]["max_output_tokens"] = 8192
+
+        client = OutputDriftClient([row])
+        change = {
+            "model_name": "auto",
+            "id": "auto-id",
+            "model_info": {"max_input_tokens": 500000, "max_output_tokens": 16384},
+            "previous_max_input_tokens": 400000,
+            "previous_max_output_tokens": 8192,
+        }
+        with self.assertRaisesRegex(RuntimeError, "verification failed"):
+            apply.apply(client, [change])
+        self.assertEqual(client.patches[-1]["model_info"], {
+            "max_input_tokens": 400000, "max_output_tokens": 8192,
+        })
+
+
 class MediaOnlyPlanTest(unittest.TestCase):
     """``auto`` is a chat router; a media tier never makes a map publishable."""
 

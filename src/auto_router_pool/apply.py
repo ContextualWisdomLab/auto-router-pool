@@ -366,6 +366,9 @@ def plan(rows: list[dict], routers: dict, default: str, classifier=None,
             "previous_max_input_tokens": (row.get("model_info") or {}).get(
                 "max_input_tokens"
             ),
+            "previous_max_output_tokens": (row.get("model_info") or {}).get(
+                "max_output_tokens"
+            ),
         }
         if classifier:
             change["classifier"] = classifier
@@ -448,7 +451,8 @@ def backup(changes: list[dict], root: Path) -> Path:
                 {"model_name": c["model_name"], "previous": c["previous"],
                  "config": c.get("config"),
                  "model_info": c.get("model_info"),
-                 "previous_max_input_tokens": c.get("previous_max_input_tokens")}
+                 "previous_max_input_tokens": c.get("previous_max_input_tokens"),
+                 "previous_max_output_tokens": c.get("previous_max_output_tokens")}
                 for c in changes
             ],
             ensure_ascii=False,
@@ -465,11 +469,13 @@ def _patch_body(change: dict, *, rollback: bool = False) -> dict:
     if "litellm_params" in change:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
     if "model_info" in change:
-        body["model_info"] = (
-            {"max_input_tokens": change.get("previous_max_input_tokens")}
-            if rollback
-            else change["model_info"]
-        )
+        if rollback:
+            info = {"max_input_tokens": change.get("previous_max_input_tokens")}
+            if change.get("previous_max_output_tokens") is not None:
+                info["max_output_tokens"] = change["previous_max_output_tokens"]
+            body["model_info"] = info
+        else:
+            body["model_info"] = change["model_info"]
     return body
 
 
@@ -501,9 +507,9 @@ def apply(client, changes: list[dict]):
                     client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
                 raise RuntimeError("verification failed; rolled back")
         if "model_info" in change:
-            if (got.get("model_info") or {}).get("max_input_tokens") != change["model_info"][
-                "max_input_tokens"
-            ]:
+            expected = change["model_info"]
+            actual = got.get("model_info") or {}
+            if any(actual.get(field) != value for field, value in expected.items()):
                 for old in changes:
                     client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
                 raise RuntimeError("verification failed; rolled back")
