@@ -239,7 +239,8 @@ class ScheduledReceiptTest(unittest.TestCase):
             ],
             plan(),
         )
-        self.assertTrue(result["verified"])
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["reason"], "exit_status")
 
     def test_undated_scheduled_row_cannot_be_hidden_by_later_success(self):
         for bad in (None, "invalid", "2026-12-06T10:01:00"):
