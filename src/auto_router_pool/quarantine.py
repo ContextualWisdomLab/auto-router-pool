@@ -1031,12 +1031,13 @@ def cliproxy_recovery_sweep(
     public model-group response, a shared health result, or a missing serving-ID
     header is not recovery evidence. Writes are allowed only after both probes
     pass; every unblock, marker update, and exact registry readback must pass
-    before the local row is changed. Legacy cooldown/reset arguments are kept in
+    before the local row is changed. Independent health reads use bounded
+    parallelism; direct verification and every write remain ordered. Legacy cooldown/reset arguments are kept in
     the signature for callers but are intentionally ignored: this sweep never
     restarts CLIProxyAPI or clears its global cooldown state.
     """
     del cliproxy_base, cliproxy_key, management_key
-    del workers, now, reset_cooldowns, reset_min_interval
+    del now, reset_cooldowns, reset_min_interval
     retired_set = set(retired or ())
     if home is not None:
         retired_set.update(retired_names(home))
@@ -1101,12 +1102,14 @@ def cliproxy_recovery_sweep(
         seen.add(deployment)
         candidates.append(row)
 
-    for row in sorted(candidates, key=lambda item: str((item.get("model_info") or {}).get("id"))):
+    ordered = sorted(candidates, key=lambda item: str((item.get("model_info") or {}).get("id")))
+    readings = health_many(health, [row["model_info"]["id"] for row in ordered], workers=workers)
+    for row, reading in zip(ordered, readings):
         info = row.get("model_info") or {}
         if not isinstance(info, dict):
             continue
         deployment = info["id"]
-        health_result = _parse_health(health(deployment))
+        health_result = _parse_health(reading)
         if health_result[0] != "ok":
             actions.append({
                 "model": row.get("model_name"),
