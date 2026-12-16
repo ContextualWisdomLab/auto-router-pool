@@ -347,3 +347,13 @@ class CrossFamilyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SeedUnblockTest(unittest.TestCase):
+    def test_manual_block_marker_survives_missing_ban_list(self):
+        deployment = row("alpha", blocked=True)
+        deployment["model_info"]["id"] = "a"
+        deployment["model_info"]["auto_pool_manual_block"] = True
+        class Client:
+            def post(self, *args):
+                raise AssertionError("manual block must not be cleared")
+        self.assertEqual(live.seed_unblock(Client(), [deployment], {"alpha": "a"}), [])
