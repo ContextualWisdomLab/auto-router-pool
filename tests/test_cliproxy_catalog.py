@@ -59,6 +59,41 @@ def test_plan_uses_exact_identity_not_public_name():
     assert body["litellm_params"]["api_base"] == "http://host.docker.internal:8317/v1"
 
 
+def test_alias_projection_cannot_rename_or_retire_a_live_canonical_group():
+    """An alias sharing a deployment UUID cannot become another model's public identity."""
+    real = {"model_name": "current", "litellm_params": {"model": "openai/current"},
+            "model_info": {"id": "shared", "mode": "chat"}}
+    alias = {**real, "model_name": "retired-name"}
+    for rows in ([alias, real], [real, alias]):
+        report = plan(rows, ["current"], CREDENTIAL, CONFIG, retired={"retired-name"})
+        assert report["actions"][0]["body"]["model_name"] == "current"
+        assert report["omitted"] == []
+    declared = plan([alias], ["current"], CREDENTIAL, CONFIG, aliases={"retired-name"})
+    assert declared["actions"][0]["body"]["model_name"] == "current"
+
+
+def test_public_sync_reads_alias_sources_once_and_refuses_unreadable_settings():
+    """Canonical naming must use the gateway redirect map, never a projected alias row."""
+    alias = {"model_name": "retired-name", "litellm_params": {"model": "openai/current"},
+             "model_info": {"id": "shared", "mode": "chat"}}
+    for settings in ({"current_values": {"model_group_alias": {"retired-name": "current"}}},
+                     {"error_status": 503}):
+        client = Mock()
+        client.get.side_effect = lambda path: {"credentials": CREDENTIAL} if path == "/credentials" else settings
+        discover = Mock(return_value=["current"])
+        with TemporaryDirectory() as home, patch.dict("os.environ", {
+                "CLIPROXY_CREDENTIAL": "shared", "CLIPROXY_PROVIDER": "openai",
+                "CLIPROXY_BASE": CONFIG.api_base}):
+            report = sync(client, Path(home), [alias], discover=discover)
+        if "error_status" in settings:
+            assert report == {"skipped": "router_settings_unavailable"}
+            discover.assert_not_called()
+        else:
+            assert report["actions"][0]["body"]["model_name"] == "current"
+        assert [call.args[0] for call in client.get.call_args_list].count("/router/settings") == 1
+        client.post.assert_not_called()
+
+
 def test_chat_route_does_not_inherit_a_batch_public_group():
     """The same upstream on a batch route is not a chat-group identity."""
     chat = {"model_name": "model", "litellm_params": {"model": "openai/model"},

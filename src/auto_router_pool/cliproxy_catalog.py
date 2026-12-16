@@ -221,6 +221,7 @@ def plan(
     cursor: int = 0,
     banned: Iterable[str] = (),
     retired: Iterable[str] = (),
+    aliases: Iterable[str] = (),
 ) -> dict:
     """Plan bounded creates and owned missing-operation updates.
 
@@ -259,6 +260,7 @@ def plan(
     if not ids:
         raise CatalogSyncError("model_list_empty")
     occupied = {str(row.get("model_name")) for row in existing if row.get("model_name")}
+    alias_sources = set(aliases) | set(retirements.derived_aliases([dict(row) for row in existing]))
     canonical_by_upstream: dict[str, str] = {}
     for row in existing:
         name = row.get("model_name")
@@ -274,6 +276,7 @@ def plan(
             and (info.get("mode") == modes[upstream] if upstream in modes
                  else info.get("mode") in (None, "chat"))
             and name == str(info.get("base_model") or name)
+            and name not in alias_sources
             and name not in canonical_by_upstream
         ):
             canonical_by_upstream[upstream] = name
@@ -401,6 +404,7 @@ def _reconcile(
     targets: Iterable[str] | None = None,
     banned: Iterable[str] = (),
     retired: Iterable[str] = (),
+    aliases: Iterable[str] = (),
 ) -> dict:
     """Preview or apply bounded operations and verify exact identity and requested mode."""
     credential_row(credentials, config.credential)
@@ -431,7 +435,7 @@ def _reconcile(
                 "applied": 0,
             }
     report = plan(rows, items, credentials, config, cursor=cursor,
-                  banned=banned, retired=retired)
+                  banned=banned, retired=retired, aliases=aliases)
     report["advertised"] = advertised_count
     report["verified"] = []
     report["errors"] = list(report["conflicts"])
@@ -537,6 +541,9 @@ def sync(
         # Validate all routing inputs before invoking Docker or the proxy.
         _provider(selected.provider)
         _base(selected.api_base)
+        aliases = retirements.current_aliases(client)
+        if aliases is None:
+            return sync_report(home, {"skipped": "router_settings_unavailable"})
         if discover is None:
             from .extra_catalogs import proxy_models
 
@@ -545,7 +552,7 @@ def sync(
             discovered = list(discover())
         report = _reconcile(
             client, rows, credentials, selected, discovered,
-            apply=apply, targets=targets, banned=banned, retired=retired,
+            apply=apply, targets=targets, banned=banned, retired=retired, aliases=aliases,
         )
     except CatalogSyncError as error:
         report = {"skipped": _safe_error(str(error))}
