@@ -39,6 +39,23 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(result["rows_total"], len(rows))
         self.assertEqual(len(result["unresolved"]), 2)
 
+    def test_unresolved_source_rows_retain_numbers_without_a_fabricated_effort(self):
+        """Missing routing identity cannot erase a published benchmark observation."""
+        rows = [{"id": "source-uuid", "slug": "nonreasoner", "effort": None,
+                 "isReasoning": False, "scores": {"gpqa": 0.7}, "contextWindowTokens": 12000},
+                {"id": "leaderboard-uuid", "name": "Display name", "scores": {"code": 0.8}},
+                dict(MODELS[0], id="explicit-uuid")]
+        result = aa.numerical_population(page(rows), source_url="https://example.test/source")
+        self.assertEqual(len(result["measurements"]), 3)
+        unlabelled = result["measurements"][0]
+        self.assertEqual(unlabelled["source_id"], "source-uuid")
+        self.assertIsNone(unlabelled["effort"])
+        self.assertIn({"path": "scores.gpqa", "value": 0.7}, unlabelled["numeric_fields"])
+        self.assertEqual(result["unresolved"][1]["source_id"], "leaderboard-uuid")
+        self.assertEqual(result["measurements"][2]["effort"], "max")
+        self.assertEqual(result["population"]["brand-2-sol"]["max"]["source_id"], "explicit-uuid")
+        self.assertFalse(result["catalogue_complete"])
+
     def test_duplicate_measurement_identity_is_not_silently_overwritten(self):
         """Conflicting rows require source reconciliation before census capture."""
         with self.assertRaises(aa.LayoutError):
