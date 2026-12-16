@@ -61,7 +61,10 @@ class EffortEvidenceTest(unittest.TestCase):
         self.assertEqual(tiers_map, {"SIMPLE": ["supported"]})
         self.assertEqual(
             configs["SIMPLE"],
-            [{"model_name": "supported", "litellm_params": {"reasoning_effort": "low"}}],
+            [{"model_name": "supported", "litellm_params": {
+                "reasoning_effort": "low",
+                "allowed_openai_params": ["reasoning_effort"],
+            }}],
         )
 
     def test_plan_refuses_a_solved_effort_rejected_by_the_provider(self):

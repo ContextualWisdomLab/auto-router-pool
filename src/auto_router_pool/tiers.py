@@ -1583,7 +1583,14 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
             published_configs.append({
                 "model_name": public,
                 "litellm_params": (
-                    {"reasoning_effort": published_effort} if published_effort else {}
+                    {
+                        "reasoning_effort": published_effort,
+                        # LiteLLM validates request params against its static
+                        # model map; a new model missing from that map would
+                        # refuse the effort this tier solved for it.
+                        "allowed_openai_params": ["reasoning_effort"],
+                    }
+                    if published_effort else {}
                 ),
             })
         tiers[name] = published_names

@@ -552,6 +552,23 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
             "model_info": info,
         }
 
+    def test_recovery_health_probes_use_bounded_parallelism_before_writes(self):
+        """Independent deployment probes must not hold the controller lock one timeout at a time."""
+        from threading import Barrier
+
+        rows = [self._cp_row("first", "cp-1", "openai/first", extra_info={quarantine.MARKER: True}),
+                self._cp_row("second", "cp-2", "openai/second", extra_info={quarantine.MARKER: True})]
+        barrier = Barrier(2)
+        def health(identifier):
+            barrier.wait(timeout=3)
+            return "unhealthy"
+        client = FakeClient()
+        actions = quarantine.cliproxy_recovery_sweep(client, rows, health, workers=2, apply=True)
+        self.assertEqual([row["deployment"] for row in actions], ["cp-1", "cp-2"])
+        self.assertTrue(all(row["reason"] == "health_unhealthy" for row in actions))
+        self.assertEqual(client.calls, [])
+        self.assertTrue(all(row["model_info"]["blocked"] for row in rows))
+
     def test_unblocks_recovered_cliproxy_deployments_and_deduplicates_probes(self):
         rows = [
             self._cp_row("claude-sonnet-5-5", "cp-1", "anthropic/claude-sonnet-5-5",
