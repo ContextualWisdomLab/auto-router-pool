@@ -565,7 +565,10 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(built, {"SIMPLE": ["a", "b"]})
         self.assertEqual(
             configs["SIMPLE"][1],
-            {"model_name": "b", "litellm_params": {"reasoning_effort": "medium"}},
+            {"model_name": "b", "litellm_params": {
+                "reasoning_effort": "medium",
+                "allowed_openai_params": ["reasoning_effort"],
+            }},
         )
 
     def test_build_strips_routing_suffix_from_existing_tier_entries(self):
@@ -577,10 +580,16 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(
             configs["SIMPLE"][0],
             {"model_name": "lfm-3-1.7b",
-             "litellm_params": {"reasoning_effort": "max"}},
+             "litellm_params": {
+                 "reasoning_effort": "max",
+                 "allowed_openai_params": ["reasoning_effort"],
+             }},
         )
         self.assertEqual(
-            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "high"}
+            configs["SIMPLE"][1]["litellm_params"], {
+                "reasoning_effort": "high",
+                "allowed_openai_params": ["reasoning_effort"],
+            }
         )
 
     def test_build_supports_fall_back_to_canonical_name(self):
@@ -588,7 +597,10 @@ class BuildTest(unittest.TestCase):
         _, configs = tiers.build(
             tier_map, {"lfm-3-1.7b": {"low", "high", "max"}})
         self.assertEqual(
-            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
+            configs["SIMPLE"][0]["litellm_params"], {
+                "reasoning_effort": "high",
+                "allowed_openai_params": ["reasoning_effort"],
+            }
         )
 
     def test_an_undeclared_solved_effort_is_not_published(self):
@@ -598,7 +610,10 @@ class BuildTest(unittest.TestCase):
         _, configs = tiers.build(tier_map, {"k-exaone": set(), "other": {"medium"}})
         self.assertNotIn("k-exaone", configs["SIMPLE"])
         self.assertEqual(
-            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "medium"}
+            configs["SIMPLE"][0]["litellm_params"], {
+                "reasoning_effort": "medium",
+                "allowed_openai_params": ["reasoning_effort"],
+            }
         )
 
     def test_unsupported_xhigh_moves_to_max(self):
