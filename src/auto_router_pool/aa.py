@@ -498,7 +498,7 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
         _index_cache.update(fetched=time.time(), slugs=slugs)
-    return slugs
+    return slugs or cached
 
 
 def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:
