@@ -61,6 +61,24 @@ def info_row(name, blocked=False):
     return {"model_name": name, "model_info": {"blocked": blocked}}
 
 
+class ExcludedModelsTest(unittest.TestCase):
+    def test_removed_group_is_kept_when_a_sibling_deployment_survives(self):
+        rows = [info_row("model-a"), info_row("model-b")]
+        excluded = {"model-a", "model-removed"}
+        names = cli.filter_excluded_models(
+            ("model-a", "model-b", "model-removed"), excluded, rows
+        )
+        self.assertEqual(names, ["model-a", "model-b"])
+
+    def test_removed_group_without_a_registry_row_is_excluded(self):
+        rows = [info_row("model-a")]
+        excluded = {"model-removed"}
+        names = cli.filter_excluded_models(
+            ("model-a", "model-removed"), excluded, rows
+        )
+        self.assertEqual(names, ["model-a"])
+
+
 class CatalogueTest(unittest.TestCase):
     ROWS = [
         info_row("brand-2-sol"), info_row("brand-2-astra"),
@@ -816,6 +834,35 @@ class RefreshTest(unittest.TestCase):
             else:
                 self.router[key] = value
         self.patch_count += 1
+
+    def test_refresh_passes_verified_tool_evidence_to_the_role_program(self):
+        self.rows.append({
+            "model_name": "other-unmeasured",
+            "model_info": {"id": "other-unmeasured", "mode": "chat",
+                           "supports_function_calling": True},
+        })
+        with mock.patch.object(cli, "roles", wraps=cli.roles) as role_program:
+            code, _ = self.refresh()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(role_program.call_count, 1)
+        options = role_program.call_args.kwargs
+        self.assertEqual(options["tools"], {
+            "pool-primary": 1.0,
+            "pool-budget": 1.0,
+            "other-unmeasured": None,
+            "auto": None,
+        })
+        self.assertEqual(options["require_tools"], {
+            "premium": True, "primary": True, "runner_up": True,
+            "budget": False,
+        })
+
+    def test_role_tool_requirements_follow_enforced_contracts(self):
+        self.assertEqual(cli.role_tool_requirements(), {
+            "premium": True, "primary": True, "runner_up": True,
+            "budget": False,
+        })
 
     def test_a_tick_reports_missing_cooldown_evidence(self):
         # Redis unreachable or malformed: the lookup fails open with no ids, and

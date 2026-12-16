@@ -21,8 +21,8 @@ tool support. The verified record is ``model_info.tool_calling``::
 An advertised claim without that record is weaker evidence, not verified proof:
 when the deployment is unverified and its model card affirmatively advertises
 function calling -- or a public model directory records a positive claim in
-``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- a tool-required
-tier may admit it and the receipt names it as ``advertised``. A verified
+``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- the claim is
+retained for audit receipts but cannot satisfy a tool-required tier. A verified
 ``unsupported`` result always wins, and a deployment with neither a verified
 record nor an affirmative claim stays ``unknown`` and is excluded.
 
@@ -80,14 +80,16 @@ ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
-         version: int = CONTRACT_VERSION, reasoning: bool = False) -> dict:
-    """A text-output contract with optional tool and reasoning rows."""
+         version: int = CONTRACT_VERSION, vision: bool = False,
+         reasoning: bool = False) -> dict:
+    """A text-output contract with optional capability requirements."""
     return {
         "version": version,
         "operation": operation,
         "output": TEXT,
         "forbidden": (IMAGE, VIDEO, EMBEDDING),
         "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
+        "vision": vision,
         "reasoning": reasoning,
     }
 
@@ -225,6 +227,14 @@ def deployment(row: dict) -> dict:
     return {
         "deployment": identifier,
         "blocked": blocked,
+        "vision": bool(
+            info.get("supports_vision") is True
+            or "image" in {
+                str(item).strip().lower()
+                for item in (info.get("input_modalities") or [])
+                if item
+            }
+        ),
         "operations": operations,
         "tools": tools,
         "reasoning": reasoning_status,
@@ -310,6 +320,8 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
+        if contract.get("vision") and not item.get("vision"):
+            reasons.append(f"vision_unsupported:{identifier}")
         if contract.get("reasoning") is True and item.get("reasoning") != SUPPORTED:
             reasons.append(
                 "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier)
@@ -317,12 +329,10 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
         if (
             contract["tools"] == TOOLS_REQUIRED
             and item.get("tools") != SUPPORTED
-            and item.get("tool_evidence") != ADVERTISED
         ):
-            # Verified > advertised > unknown. A model card or a public model
-            # directory that says the model supports function calling resolves
-            # an unverified deployment; a verified ``unsupported`` result (or
-            # no affirmative claim) does not.
+            # Tool-required contracts accept only a verified round-trip. A
+            # model-card claim is retained as evidence, but cannot satisfy the
+            # operational routing contract without a successful probe.
             reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
     return reasons
 

@@ -2,6 +2,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from auto_router_pool import assign, cli, contracts, psychometrics, tiers
 
@@ -688,16 +689,43 @@ class RolesTest(unittest.TestCase):
         names = [required_assignment(chosen[role])[0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
-    def test_borrower_only_ladder_does_not_raise_selectable_role_floors(self):
-        source = ladder(max=60.0, high=58.0)
-        borrower = ladder(max=100.0, high=98.0)
-        chosen = assign.roles(
-            {"source": source, "borrower": borrower, "other": ladder(max=55.0)},
-            sources={"borrower": "source"},
+    def test_borrower_ladder_is_a_candidate_but_not_a_second_rank(self):
+        source = {
+            "max": {"index": 60.0, "in": 5, "out": 5},
+            "high": {"index": 58.0, "in": 5, "out": 5},
+        }
+        borrower = {
+            "max": {"index": 60.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 58.0, "in": 0.1, "out": 0.1},
+        }
+        goals = {}
+        choose_pool = assign.optimize.choose_pool
+
+        def capture(programs, *args, **kwargs):
+            goals.update(programs)
+            return choose_pool(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            assign.roles(
+                {
+                    "source": source,
+                    "borrower": borrower,
+                    "other-a": ladder(max=55.0),
+                    "other-b": ladder(max=50.0),
+                    "other-c": ladder(max=45.0),
+                },
+                sources={"borrower": "source"},
+            )
+
+        self.assertEqual(
+            assign._distinct_sources(
+                ["borrower", "source", "other-a"], {"borrower": "source"}
+            ),
+            ["source", "other-a"],
         )
-        self.assertEqual(required_assignment(chosen["premium"])[0], "source")
-        self.assertIsNotNone(chosen["primary"])
-        self.assertNotEqual(required_assignment(chosen["primary"])[0], "borrower")
+        self.assertEqual(goals["primary"].floors["intel"], 53.0)
+        self.assertEqual(goals["runner_up"].floors["intel"], 48.0)
+        self.assertEqual(goals["budget"].floors["intel"], 43.0)
 
     def test_own_benchmark_identity_does_not_turn_every_model_into_a_borrower(self):
         """Registry base_model metadata can explicitly identify the model itself."""
@@ -764,9 +792,70 @@ class RolesTest(unittest.TestCase):
         with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
         self.assertIsNotNone(without["primary"])
         self.assertIsNotNone(with_tools["primary"])
-        self.assertEqual(required_assignment(without["primary"])[0], "cheap-unverified")
-        self.assertNotEqual(required_assignment(with_tools["primary"])[0], "cheap-unverified")
+        # Both models score 60 and, at the fixture mix, cost the same per run,
+        # and choose_pool has no secondary objective. Either assignment is an
+        # equal-cost optimum; pinning one of them fails when variable order or
+        # the solver changes, which is not a regression. The contract is the
+        # tool row: the required solve may not buy the unmeasured model.
+        self.assertIn(
+            without["primary"][0], ("cheap-unverified", "dear-verified")
+        )
+        self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
 
+    def test_every_required_role_receives_the_tool_constraint(self):
+        roster = {
+            "cheap-unverified": ladder(max=60.0),
+            "verified-a": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "verified-b": {"max": {"index": 59.0, "in": 5, "out": 5}},
+            "verified-c": {"max": {"index": 58.0, "in": 5, "out": 5}},
+        }
+        chosen = assign.roles(
+            roster,
+            tools={
+                "cheap-unverified": None,
+                "verified-a": 1.0,
+                "verified-b": 1.0,
+                "verified-c": 1.0,
+            },
+            require_tools={
+                "premium": True,
+                "primary": True,
+                "runner_up": True,
+            },
+        )
+        for role in ("premium", "primary", "runner_up"):
+            self.assertIsNotNone(chosen[role])
+            self.assertNotEqual(chosen[role][0], "cheap-unverified")
+
+    def test_tool_required_role_keeps_tool_verified_unmeasured_candidate(self):
+        roster = {
+            "measured-tool": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "fresh-tool": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "filler": {"max": {"index": 40.0, "in": 1, "out": 1}},
+        }
+        capacities = {
+            "measured-tool": {"tpm": 9000, "rpm": 10, "turns": 100},
+        }
+        tools = {name: 1.0 for name in roster}
+        captured = {}
+        choose_pool = assign.optimize.choose_pool
+
+        def capture(goals, *args, **kwargs):
+            captured.update(goals)
+            return choose_pool(goals, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            assign.roles(
+                roster,
+                capacities=capacities,
+                tools=tools,
+                require_tools={"primary": True},
+            )
+
+        primary = captured["primary"]
+        self.assertIn("fresh-tool", primary.names)
+        fresh_index = primary.names.index("fresh-tool")
+        self.assertFalse(primary.banned[fresh_index])
     def test_a_model_barred_from_a_tool_role_does_not_set_its_floor(self):
         # The live roster failed here: the two strongest models were the only
         # ones above the premium and primary floors, and both were barred from

@@ -129,8 +129,9 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    TIER_FLOORS, dimension_map, policies, publishable, redundant, routers, survivor,
+    FRONTIER, MIN_TIERS, ROUTERS, T_CODE, T_OPS, TASK_DIMENSIONS,
+    TIER_DIMENSIONS, TIER_FLOORS, dimension_map, enforced_contract, policies,
+    publishable, redundant, routers, survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -365,6 +366,25 @@ def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
     return tools
 
 
+def role_tool_requirements() -> dict[str, bool]:
+    """Derive role tool rows from the contracts of the tiers they serve."""
+    role_tiers = {
+        "premium": (FRONTIER, "REASONING"),
+        "primary": (T_CODE, T_OPS, "MEDIUM", "COMPLEX", "REASONING"),
+        "runner_up": (T_CODE, T_OPS, "MEDIUM", "COMPLEX", "REASONING"),
+        "budget": (),
+    }
+    return {
+        role: any(
+            (contract := enforced_contract(router, tier)) is not None
+            and contract.get("tools") == contracts.TOOLS_REQUIRED
+            for router in ROUTERS
+            for tier in tiers
+        )
+        for role, tiers in role_tiers.items()
+    }
+
+
 def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
     """Overlay this run's verified probe answers onto in-memory rows only.
 
@@ -386,6 +406,13 @@ def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
         record = dict(patch.get("model_info", {}).get("tool_calling") or {})
         if record.get("verified") is True:
             row.setdefault("model_info", {})["tool_calling"] = record
+
+
+def filter_excluded_models(names, excluded, rows) -> list[str]:
+    """Exclude retired groups only when no registry deployment survives."""
+    live_groups = {row.get("model_name") for row in rows}
+    excluded_groups = set(excluded) - live_groups
+    return [name for name in names if name not in excluded_groups]
 
 
 def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
@@ -1312,7 +1339,11 @@ def run(args) -> int:
         rows, retired=retired_models, removed=removed_models,
     )
     if excluded_models:
-        kept = [name for name in names if name not in excluded_models]
+        # A removed deployment is not enough to remove its whole group: another
+        # registered deployment may still serve the same model name. Keep the
+        # ledger for preventing re-registration, but only exclude groups with no
+        # surviving row in the current registry.
+        kept = filter_excluded_models(names, excluded_models, rows)
         if len(kept) != len(names):
             retirement_report["excluded_from_pool"] = sorted(
                 set(names) - set(kept)
@@ -1742,9 +1773,7 @@ def run(args) -> int:
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
             tools=tools,
-            require_tools={
-                "premium": True, "primary": True, "runner_up": True,
-            },
+            require_tools=role_tool_requirements(),
             reasoning=reasoning,
             require_reasoning={"premium": True},
             gaps=role_gaps,
