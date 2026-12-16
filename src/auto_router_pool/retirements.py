@@ -33,6 +33,7 @@ import os
 import re
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -175,20 +176,94 @@ def notice_from_item(item: dict) -> dict:
     return notice
 
 
-def collect(discovered) -> list[dict]:
+def _catalogue_source(record: dict, *, trusted_source: str | None = None) -> str | None:
+    """Trust lifecycle evidence only from a call-site-approved catalogue origin."""
+    raw_provider = record.get("provider")
+    provider = (raw_provider.strip().lower().replace("-", "_")
+                if isinstance(raw_provider, str) else "")
+    # LiteLLM's metadata is authoritative only when this function's caller
+    # proves it came from the pinned official fetch, never from a record label.
+    if provider == "litellm":
+        return provider if trusted_source == LITELLM_CATALOG_URL else None
+    if provider == "google_ai_studio":
+        provider = "gemini"
+    base = record.get("api_base")
+    # Provider-confirmed discovery records may omit transport metadata.
+    if base is None:
+        return provider if provider in {"openai", "anthropic", "gemini", "azure", "azure_openai"} else None
+    if not isinstance(base, str) or not base.strip():
+        return None
+    try:
+        parsed = urllib.parse.urlparse(base)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except (ValueError, UnicodeError):
+        return None
+    if (parsed.scheme.lower() != "https" or port not in (None, 443)
+            or parsed.username is not None or parsed.password is not None):
+        return None
+    canonical = {
+        "openai": {"api.openai.com"},
+        "anthropic": {"api.anthropic.com"},
+        "gemini": {"generativelanguage.googleapis.com"},
+    }
+    if provider in {"azure", "azure_openai"}:
+        # Azure uses resource-scoped hosts; the suffix boundary prevents
+        # attacker-controlled ``openai.azure.com.example`` lookalikes.
+        if any(host.endswith("." + suffix) for suffix in
+               ("openai.azure.com", "services.ai.azure.com")):
+            return provider
+        return None
+    # A blank provider is acceptable only when the TLS origin independently
+    # identifies a canonical provider; arbitrary endpoints still fail closed.
+    if not provider:
+        for candidate, hosts in canonical.items():
+            if host in hosts:
+                return candidate
+        return None
+    return provider if host in canonical.get(provider, set()) else None
+
+
+def _same_authority(left: str, right: str) -> bool:
+    """Compare URL authorities while treating an omitted HTTPS port as 443."""
+    try:
+        a, b = urllib.parse.urlparse(left), urllib.parse.urlparse(right)
+        if a.scheme.lower() != b.scheme.lower() or a.username or a.password or b.username or b.password:
+            return False
+        return ((a.hostname or "").lower().rstrip(".") == (b.hostname or "").lower().rstrip(".")
+                and (a.port or (443 if a.scheme.lower() == "https" else None)) ==
+                (b.port or (443 if b.scheme.lower() == "https" else None)))
+    except (ValueError, UnicodeError):
+        return False
+
+
+class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that would make pinned catalogue data untrusted."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_authority(req.full_url, newurl):
+            raise ValueError("LiteLLM catalogue redirected to another authority")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def collect(discovered, *, trusted_source: str | None = None) -> list[dict]:
     """Notices from credential catalogue discovery records."""
     notices: list[dict] = []
     for record in discovered or []:
         if not isinstance(record, dict) or record.get("error"):
             continue
-        provider = str(record.get("provider") or "").strip().lower()
+        provider = _catalogue_source(record, trusted_source=trusted_source)
+        if provider is None:
+            continue
         for item in record.get("notices") or []:
             if not isinstance(item, dict):
                 continue
             model = str(item.get("model") or "").strip()
             if not model or len(model) > 256:
                 continue
-            notice = {"model": model, "source": provider or "credential"}
+            notice = {"model": model}
+            if provider:
+                notice["source"] = provider
             for key in ("retires_at", "deprecated_at", "stage", "replacement", "source_url"):
                 value = item.get(key)
                 if isinstance(value, str) and value.strip():
@@ -294,9 +369,10 @@ def merge(entries: dict, notices: list[dict], now: str) -> int:
     return added
 
 
-def absorb(home: Path, discovered, now: str | None = None) -> dict:
-    """Record the notices a catalogue discovery just published."""
-    notices = collect(discovered)
+def absorb(home: Path, discovered, now: str | None = None,
+           *, trusted_source: str | None = None) -> dict:
+    """Record notices from a discovery with explicitly bound provenance."""
+    notices = collect(discovered, trusted_source=trusted_source)
     if not notices:
         return {"recorded": 0, "added": 0, "tracked": len(load_ledger(home / LEDGER_FILE)["models"])}
     stamp = now or datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -870,7 +946,8 @@ def litellm_catalog_notices(home: Path, *, refresh: bool = False, fetcher=None,
                     LITELLM_CATALOG_URL,
                     headers={"Accept": "application/json", "User-Agent": "auto-router-pool"},
                 )
-                with urllib.request.urlopen(request, timeout=45) as response:
+                opener = urllib.request.build_opener(_PinnedRedirectHandler)
+                with opener.open(request, timeout=45) as response:
                     raw = response.read(CATALOG_MAX_BYTES + 1)
                 if len(raw) > CATALOG_MAX_BYTES:
                     raise ValueError("LiteLLM catalogue exceeds 64 MiB")
@@ -921,7 +998,7 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
     absorbed = absorb(home, [{
         "provider": "litellm",
         "notices": catalogue["notices"],
-    }])
+    }], trusted_source=LITELLM_CATALOG_URL)
     result = report(home, today)
     result["litellm_catalog"] = {
         key: value for key, value in catalogue.items() if key != "notices"

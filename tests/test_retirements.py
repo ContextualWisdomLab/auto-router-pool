@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
@@ -51,11 +52,62 @@ class NoticeParsingTest(unittest.TestCase):
             self.assertEqual(notice["source_url"], "https://provider.example/lifecycle")
             self.assertNotIn("retires_at", notice)
             self.assertEqual(retirements.retired_now(home, date(2026, 12, 14)), set())
-            retirements.absorb(home, [{"provider": "litellm", "notices": notices}])
+            retirements.absorb(home, [{"provider": "litellm", "notices": notices}],
+                               trusted_source=retirements.LITELLM_CATALOG_URL)
             lifecycle = retirements.report(home, date(2026, 12, 14))
             self.assertEqual(lifecycle["deprecated"][0]["deprecated_at"], "2027-02-01")
             self.assertEqual(lifecycle["deprecated"][0]["source_url"],
                              "https://provider.example/lifecycle")
+
+    def test_catalogue_source_requires_tls_default_port_and_provider(self):
+        item = {"notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([{**item, "provider": "openai", "api_base": "http://api.openai.com/v1"}]), [])
+        self.assertEqual(retirements.collect([{**item, "provider": "openai", "api_base": "https://api.openai.com:8443/v1"}]), [])
+        self.assertEqual(retirements.collect([{**item, "api_base": "https://evil.example/v1"}]), [])
+
+    def test_catalogue_source_accepts_scoped_azure_and_google_alias(self):
+        azure = {"provider": "azure", "api_base": "https://contoso.openai.azure.com/v1",
+                 "notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        google = {"provider": "google_ai_studio", "api_base": "https://generativelanguage.googleapis.com/v1",
+                  "notices": [{"model": "g", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([azure])[0]["source"], "azure")
+        self.assertEqual(retirements.collect([google])[0]["source"], "gemini")
+        lookalike = {**azure, "api_base": "https://contoso.openai.azure.com.example/v1"}
+        self.assertEqual(retirements.collect([lookalike]), [])
+
+    def test_litellm_requires_pinned_source_authority(self):
+        record = {"provider": "litellm", "api_base": "https://evil.example/v1",
+                  "notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([record]), [])
+        self.assertEqual(retirements.collect([record], trusted_source=retirements.LITELLM_CATALOG_URL)[0]["source"], "litellm")
+
+    def test_litellm_catalogue_rejects_cross_authority_redirect_without_caching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            handler = retirements._PinnedRedirectHandler()
+            request = retirements.urllib.request.Request(retirements.LITELLM_CATALOG_URL)
+            with self.assertRaisesRegex(ValueError, "another authority"):
+                handler.redirect_request(
+                    request, mock.Mock(), 302, "Found", mock.Mock(),
+                    "https://attacker.example/catalog.json",
+                )
+            with mock.patch.object(retirements.urllib.request, "build_opener") as build:
+                opener = build.return_value
+                opener.open.side_effect = ValueError("redirect rejected")
+                report = retirements.litellm_catalog_notices(home, now=100)
+            self.assertIn("error", report)
+            self.assertFalse((home / retirements.LITELLM_CATALOG_CACHE).exists())
+
+    def test_blank_provider_canonical_openai_notice_reaches_retirement_ledger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            discovered = [{
+                "api_base": "https://api.openai.com/v1",
+                "notices": [{"model": "gpt-retired", "retires_at": "2026-01-01"}],
+            }]
+            result = retirements.absorb(home, discovered, now="2025-12-01T00:00:00+00:00")
+            self.assertEqual(result["recorded"], 1)
+            self.assertIn("gpt-retired", retirements.retired_now(home, date(2026, 2, 1)))
 
     def test_litellm_catalogue_empty_response_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
