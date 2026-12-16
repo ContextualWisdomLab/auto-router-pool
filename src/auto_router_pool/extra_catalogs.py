@@ -18,6 +18,7 @@ import re
 import subprocess
 import tempfile
 import time
+from typing import Literal, overload
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -855,8 +856,16 @@ rows = payload.get("data") if isinstance(payload, dict) else None
 if not isinstance(rows, list):
     print(json.dumps({"error": "model_list_invalid"}))
     raise SystemExit(0)
-models = [row["id"] for row in rows
-          if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]]
+models = []
+for row in rows:
+    if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+        continue
+    card = {"id": row["id"]}
+    if isinstance(row.get("mode"), str) and row["mode"] in {
+            "chat", "embedding", "image_generation", "video_generation",
+            "audio_transcription", "audio_speech", "rerank"}:
+        card["mode"] = row["mode"]
+    models.append(card)
 print(json.dumps(models))
 '''
 
@@ -869,11 +878,29 @@ def _is_loopback_host(hostname: str) -> bool:
         return False
 
 
+@overload
 def proxy_models(
     base: str | None = None, *, container: str | None = None,
-    credential: str | None = None,
+    credential: str | None = None, include_cards: Literal[False] = False,
 ) -> list[str]:
-    """Discover proxy models with the LiteLLM-stored credential in-container."""
+    """Return upstream IDs for availability and configured-route callers."""
+    ...
+
+
+@overload
+def proxy_models(
+    base: str | None = None, *, container: str | None = None,
+    credential: str | None = None, include_cards: Literal[True],
+) -> list[dict[str, str]]:
+    """Return minimal upstream cards for catalogue reconciliation."""
+    ...
+
+
+def proxy_models(
+    base: str | None = None, *, container: str | None = None,
+    credential: str | None = None, include_cards: bool = False,
+) -> list[str] | list[dict[str, str]]:
+    """Discover proxy models, optionally retaining sanitized operation cards."""
     _, _, configured_base, _ = _cliproxy_settings()
     base = base or configured_base
     if not base:
@@ -915,9 +942,21 @@ def proxy_models(
         if reason in {"credential_key_unavailable", "proxy_unreachable", "model_list_invalid"}:
             raise RuntimeError(reason)
         raise RuntimeError("CLIProxyAPI discovery failed")
-    if not isinstance(payload, list) or any(not isinstance(item, str) for item in payload):
+    if not isinstance(payload, list):
         raise ValueError("CLIProxyAPI discovery response is malformed")
-    return payload
+    cards: list[dict[str, str]] = []
+    for item in payload:
+        if isinstance(item, str) and item:
+            cards.append({"id": item})
+        elif (isinstance(item, dict) and set(item) <= {"id", "mode"}
+              and isinstance(item.get("id"), str) and item["id"]
+              and ("mode" not in item or isinstance(item["mode"], str) and item["mode"] in {
+                  "chat", "embedding", "image_generation", "video_generation",
+                  "audio_transcription", "audio_speech", "rerank"})):
+            cards.append(item)
+        else:
+            raise ValueError("CLIProxyAPI discovery response is malformed")
+    return cards if include_cards else [card["id"] for card in cards]
 
 
 def _cliproxy_route_owned(info: dict) -> bool:

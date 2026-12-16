@@ -646,6 +646,44 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(required_assignment(chosen["runner_up"])[0], "sol")
         self.assertEqual(required_assignment(chosen["budget"])[0], "budget")
 
+    def test_provider_effort_support_is_a_role_program_constraint(self):
+        """The role solver keeps unsupported measured rungs but cannot choose them."""
+        support = {name: {"max"} for name in self.ladders}
+        with mock.patch.object(assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool) as solver:
+            chosen = assign.roles(self.ladders, effort_support=support)
+        self.assertTrue(all(required_assignment(item)[3]["effort"] == "max"
+                            for item in chosen.values()))
+        goals = solver.call_args.args[0]
+        self.assertTrue(any(any(goal.banned) for goal in goals.values()))
+        self.assertTrue(all(len(goal.names) > len(self.ladders) for goal in goals.values()))
+
+    def test_unsupported_dominator_cannot_remove_supported_role_rungs(self):
+        roster = {name: {
+            "low": {"index": 90.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 85.0, "in": 1.0, "out": 1.0},
+        } for name in ("a", "b", "c", "d")}
+        roster["anchor-step"] = {"high": {"index": 85.0, "in": 2.0, "out": 2.0}}
+        chosen = assign.roles(roster, effort_support={name: {"high"} for name in roster})
+        self.assertTrue(all(required_assignment(item)[3]["effort"] == "high"
+                            for item in chosen.values()))
+
+    def test_unsupported_capacity_evidence_cannot_exclude_supported_alternatives(self):
+        roster = {
+            "measured": {"low": {"index": 90.0, "in": 0.1, "out": 0.1},
+                         "high": {"index": 10.0, "in": 1.0, "out": 1.0}},
+            **{name: {"high": {"index": 89.0, "in": 1.0, "out": 1.0},
+                      "max": {"index": 88.0, "in": 1.0, "out": 1.0}}
+               for name in ("a", "b", "c", "d")},
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, previous={"premium": "measured"},
+            capacities={"measured": {"tpm": 1000, "rpm": 10, "turns": 100}},
+            effort_support={name: {"high"} for name in roster}, gaps=gaps,
+        )
+        self.assertNotEqual(required_assignment(chosen["premium"])[0], "measured")
+        self.assertTrue(any(gap.get("relaxed") == "capacity_unmeasured:premium" for gap in gaps))
+
     def test_roles_never_reuse_a_model(self):
         chosen = assign.roles(self.ladders)
         names = [required_assignment(chosen[role])[0] for role in ("premium", "primary", "runner_up", "budget")]

@@ -1,6 +1,6 @@
 """Validated offline imports of LiteLLM Lens evaluation exports.
 
-Lens evaluates; this package only consumes a signed-by-digest, offline export.
+Lens evaluates; this package consumes independently digest-pinned offline exports.
 The importer deliberately accepts no response text and never fills a missing
 measurement.  A validated result can be translated into the dimension columns
 used by :mod:`auto_router_pool.optimize`.
@@ -60,8 +60,18 @@ def content_hash(export: Mapping) -> str:
     return "sha256:" + hashlib.sha256(_canonical(body).encode()).hexdigest()
 
 
+def _finite_number(value: object) -> bool:
+    """Recognize finite representable evidence numbers without conversion overflow."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _required(value: Mapping, fields: tuple[str, ...], prefix: str) -> None:
-    """Raise a stable error when a signed evidence object lacks a field."""
+    """Raise a stable error when a pinned evidence object lacks a field."""
     missing = [name for name in fields if not value.get(name)]
     if missing:
         raise LensScoreError(prefix + ":" + ",".join(missing))
@@ -108,6 +118,8 @@ def validate(export: Mapping, *, expected_run_id: str | None = None,
         if not isinstance(row, Mapping):
             raise LensScoreError("score_row_not_an_object")
         _required(row, fields, "score_missing")
+        if any(not isinstance(row[field], str) or not row[field].strip() for field in fields):
+            raise LensScoreError("metric_identity_invalid")
         key = (row["task_id"], row["model"], row["deployment_id"], row["inference_effort"])
         if key in seen:
             raise LensScoreError("duplicate_score")
@@ -123,15 +135,29 @@ def validate(export: Mapping, *, expected_run_id: str | None = None,
         score = row.get("score")
         if not isinstance(score, (int, float)) or isinstance(score, bool):
             raise LensScoreError("score_missing_value")
+        if not _finite_number(score):
+            raise LensScoreError("metric_uncertainty_invalid")
         if low is not None and score < low or high is not None and score > high:
             raise LensScoreError("score_out_of_scale")
+        if isinstance(row.get("sample_count"), bool):
+            raise LensScoreError("metric_sample_invalid")
         if "sample_count" not in row or not isinstance(row["sample_count"], int) or row["sample_count"] <= 0:
             raise LensScoreError("sample_count_missing")
         if "uncertainty" not in row:
             raise LensScoreError("uncertainty_missing")
+        uncertainty = row["uncertainty"]
+        if not isinstance(uncertainty, Mapping):
+            raise LensScoreError("metric_uncertainty_invalid")
+        bounds = (uncertainty.get("low"), uncertainty.get("high"))
+        if not all(_finite_number(value) for value in bounds):
+            raise LensScoreError("metric_uncertainty_invalid")
+        lower, upper = bounds
+        assert isinstance(lower, (int, float)) and isinstance(upper, (int, float))
+        if lower > score or upper < score:
+            raise LensScoreError("metric_uncertainty_invalid")
         clean.append(dict(row))
     quality_floors = {str(k): v for k, v in floor_values.items()}
-    if any(not isinstance(v, (int, float)) or isinstance(v, bool) for v in quality_floors.values()):
+    if not all(_finite_number(value) for value in quality_floors.values()):
         raise LensScoreError("quality_floor_invalid")
     return LensScores(str(export["run_id"]), dict(dataset), dict(rubric), tuple(clean), str(export["file_hash"]), quality_floors)
 

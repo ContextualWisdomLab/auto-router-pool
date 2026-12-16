@@ -39,6 +39,42 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(result["rows_total"], len(rows))
         self.assertEqual(len(result["unresolved"]), 2)
 
+    def test_unresolved_source_rows_retain_numbers_without_a_fabricated_effort(self):
+        """Missing routing identity cannot erase a published benchmark observation."""
+        rows = [{"id": "source-uuid", "slug": "nonreasoner", "effort": None,
+                 "isReasoning": False, "scores": {"gpqa": 0.7}, "contextWindowTokens": 12000},
+                {"id": "leaderboard-uuid", "name": "Display name", "scores": {"code": 0.8}},
+                dict(MODELS[0], id="explicit-uuid")]
+        result = aa.numerical_population(page(rows), source_url="https://example.test/source")
+        self.assertEqual(len(result["measurements"]), 3)
+        unlabelled = result["measurements"][0]
+        self.assertEqual(unlabelled["source_id"], "source-uuid")
+        self.assertIsNone(unlabelled["effort"])
+        self.assertIn({"path": "scores.gpqa", "value": 0.7}, unlabelled["numeric_fields"])
+        self.assertEqual(result["unresolved"][1]["source_id"], "leaderboard-uuid")
+        self.assertEqual(result["measurements"][2]["effort"], "max")
+        self.assertEqual(result["population"]["brand-2-sol"]["max"]["source_id"], "explicit-uuid")
+        self.assertFalse(result["catalogue_complete"])
+
+    def test_creator_prefixed_comparison_and_unrelated_slug_are_distinguished(self):
+        """A creator prefix can identify the requested page; unrelated rows cannot."""
+        row = dict(MODELS[0], slug="creator-brand-2-sol")
+        unscored = {"slug": "brand-2-sol-low", "intelligenceIndex": None}
+        variants = aa.parse_variants(page([row, MODELS[-1], unscored]), "brand-2-sol")
+        self.assertEqual(set(variants), {"max"})
+        self.assertEqual(variants["max"]["index"], 57.3)
+
+    def test_nested_source_arrays_and_malformed_comparison_rows_are_explicit(self):
+        """Arrays preserve numeric paths, nulls and unknowns without scalar coercion."""
+        row = dict(MODELS[0], nested=[1.5, None, "unknown", True])
+        entry = aa.numerical_population(page([row]))["measurements"][0]
+        self.assertIn({"path": "nested[0]", "value": 1.5}, entry["numeric_fields"])
+        self.assertIn({"path": "nested[1]", "status": "absent"}, entry["field_inventory"])
+        self.assertIn({"path": "nested[2]", "status": "unknown"}, entry["field_inventory"])
+        for invalid in ("not-an-array", [1]):
+            with self.subTest(invalid=invalid), self.assertRaises(aa.LayoutError):
+                aa.numerical_population(page(invalid))
+
     def test_duplicate_measurement_identity_is_not_silently_overwritten(self):
         """Conflicting rows require source reconciliation before census capture."""
         with self.assertRaises(aa.LayoutError):
@@ -173,6 +209,42 @@ class DecisionPageTest(unittest.TestCase):
 
 
 class DecisionFetchTest(unittest.TestCase):
+    def test_cached_negative_and_scoreless_rows_do_not_invent_scores(self):
+        """Recent missing evidence is reusable without another network request."""
+        import time
+        from unittest.mock import Mock
+
+        for entry, expected in (({"score": None, "error": "no_aa_entry"}, {"missing": "no_aa_entry"}),
+                                ({"score": None}, {})):
+            fetch = Mock(side_effect=AssertionError("unexpected request"))
+            cache = {"missing": {**entry, "fetched": time.time()}}
+            scores, errors = aa.get_decision_scores(["missing"], cache, fetch=fetch)
+            self.assertEqual(scores, {})
+            self.assertEqual(errors, expected)
+            fetch.assert_not_called()
+
+    def test_failed_refresh_reports_layout_and_transport_outcomes_separately(self):
+        """A layout failure reuses prior evidence; a transport failure stays unresolved."""
+        from unittest.mock import Mock
+
+        for failure in (aa.LayoutError("missing_score"), OSError("offline"),
+                        urllib.error.HTTPError("https://example.test", 503, "x", Message(), None)):
+            with self.subTest(failure=type(failure).__name__):
+                cached = {"score": 42, "fetched": 0}
+                scores, errors = aa.get_decision_scores(["old"], {"old": cached},
+                    fetch=Mock(side_effect=failure), force=True)
+                expected = "missing_score" if isinstance(failure, aa.LayoutError) else "fetch_error"
+                self.assertEqual(errors, {"old": expected})
+                self.assertEqual(scores, {"old": cached} if isinstance(failure, aa.LayoutError) else {})
+        scores, errors = aa.get_decision_scores(["new"], {}, fetch=Mock(side_effect=aa.LayoutError("missing_score")))
+        self.assertEqual(scores, {})
+        self.assertEqual(errors, {"new": "missing_score"})
+
+    def test_invalid_prose_number_is_not_a_score(self):
+        """Malformed decimal text remains missing rather than reaching the solver."""
+        with self.assertRaises(aa.LayoutError):
+            aa.parse_decision_page("scores 1.2.3 on the Artificial Analysis Decision Index")
+
     def test_scores_are_cached_by_slug(self):
         calls = []
 
@@ -315,6 +387,49 @@ class SlugResolutionTest(unittest.TestCase):
 
     def test_a_model_aa_does_not_list_is_not_resolved(self):
         self.assertEqual(aa.resolve_slug("toolcall", self.INDEX), (None, None))
+
+    def test_a_404_with_multiple_published_matches_preserves_the_prior_measurement(self):
+        """Ambiguous identities remain unresolved instead of selecting a convenient page."""
+        from unittest.mock import patch
+
+        cached = {"variants": {"max": {"index": 10}}, "fetched": 0}
+        def missing(url):
+            raise urllib.error.HTTPError(url, 404, "missing", Message(), None)
+        with patch.object(aa, "model_index", return_value=self.INDEX):
+            result, error = aa.get_variants("nemotron-3-5-bolt-e4b", {"nemotron-3-5-bolt-e4b": cached},
+                                            fetch=missing, force=True)
+        self.assertEqual(error, "aa_ambiguous")
+        self.assertEqual(result, cached["variants"])
+
+    def test_model_page_index_cache_and_failed_refresh_preserve_known_slugs(self):
+        """Empty or failed sitemap reads cannot erase a previously measured URL index."""
+        import time
+        from unittest.mock import Mock, patch
+
+        for fetched, fetch in ((time.time(), Mock(side_effect=AssertionError("not due"))),
+                               (0, Mock(side_effect=OSError("offline"))),
+                               (0, Mock(return_value="<urlset/>"))):
+            with self.subTest(fetched=fetched), patch.dict(aa._index_cache,
+                    {"fetched": fetched, "slugs": {"known-model"}}, clear=True):
+                self.assertEqual(aa.model_index(fetch=fetch), {"known-model"})
+        self.assertIsInstance(aa.resolved_slugs(), dict)
+        with patch.dict(aa._resolved, {"provider-name": "canonical-name"}, clear=True):
+            self.assertEqual(aa.resolved_slug("provider-name"), "canonical-name")
+            self.assertEqual(aa.resolved_slug("unknown-model"), "unknown-model")
+
+    def test_provider_subpages_are_not_model_candidates_or_cached_identities(self):
+        """A providers URL must not create ambiguity with its actual model page."""
+        from unittest.mock import patch
+
+        urls = ("known-model", "known-model/providers", "known-model/benchmarks")
+        xml = "<urlset>" + "".join(
+            f"<url><loc>https://example.test/models/{slug}</loc></url>" for slug in urls
+        ) + "</urlset>"
+        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True):
+            self.assertEqual(aa.model_index(fetch=lambda _: xml), {"known-model"})
+        self.assertEqual(aa.resolve_slug("known-model-provider", set(urls)), ("known-model", "resolved"))
+        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set(urls)}, clear=True):
+            self.assertEqual(aa.model_index(fetch=lambda _: "<urlset/>"), {"known-model"})
 
     def test_a_404_retries_the_resolved_slug(self):
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
