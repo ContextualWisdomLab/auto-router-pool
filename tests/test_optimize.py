@@ -26,6 +26,40 @@ def goal(**overrides):
     return optimize.Goal(**base)
 
 
+class QualityConflictTest(unittest.TestCase):
+    """Explain refused quality intersections without authorizing a relaxed assignment."""
+
+    def test_individually_feasible_dimensions_can_have_an_infeasible_intersection(self):
+        target = goal(names=["coder", "reasoner"], in_usd=[1, 2], out_usd=[1, 2],
+                      dims={"code": [10, 1], "reasoning": [1, 10], "other": [5, 5]},
+                      floors={"code": 9, "reasoning": 9, "other": 4})
+        report = optimize.quality_conflict(target)
+        self.assertEqual(report["status"], "infeasible")
+        self.assertEqual(report["constraints"], ["quality:code", "quality:reasoning"])
+        self.assertEqual(target.floors, {"code": 9, "reasoning": 9, "other": 4})
+
+    def test_feasible_quality_is_distinguished_from_fixed_admission_failure(self):
+        self.assertEqual(optimize.quality_conflict(goal())["status"], "feasible")
+        report = optimize.quality_conflict(goal(banned=[True]))
+        self.assertEqual(report["constraints"], ["admission_or_capability"])
+        self.assertEqual(report["status"], "infeasible")
+
+    def test_numerical_failure_is_not_labelled_as_a_quality_conflict(self):
+        from unittest.mock import Mock, patch
+        from scipy.optimize import Bounds, LinearConstraint
+
+        failed = Mock(return_value=Mock(status=4, success=False))
+        with patch.object(optimize, "_solver", return_value=(failed, Bounds, LinearConstraint)):
+            self.assertEqual(optimize.quality_conflict(goal()),
+                             {"status": "unresolved", "constraints": []})
+        with patch.object(optimize, "_solver", return_value=None):
+            self.assertEqual(optimize.quality_conflict(goal())["status"], "unresolved")
+        failed.side_effect = [Mock(status=2), Mock(status=4)]
+        with patch.object(optimize, "_solver", return_value=(failed, Bounds, LinearConstraint)):
+            self.assertEqual(optimize.quality_conflict(goal(floors={"intel": 60}))["status"], "unresolved")
+        self.assertEqual(optimize.quality_conflict(goal(names=[]))["status"], "infeasible")
+
+
 class ChooseTest(unittest.TestCase):
     def test_explicit_objective_keeps_primary_cost_optimum(self):
         target = goal(names=["cheap", "dear"], in_usd=[1.0, 2.0], out_usd=[1.0, 2.0],
