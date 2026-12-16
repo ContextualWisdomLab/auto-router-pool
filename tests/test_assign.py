@@ -645,6 +645,18 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(required_assignment(chosen["runner_up"])[0], "sol")
         self.assertEqual(required_assignment(chosen["budget"])[0], "budget")
 
+    def test_unavailable_group_is_fixed_out_of_the_role_program(self):
+        """A blocked/depleted group cannot set a floor or win a role."""
+        chosen = assign.roles(self.ladders, unavailable={"astra"})
+        names = {
+            item[0] for item in chosen.values() if item is not None
+        }
+        self.assertNotIn("astra", names)
+        self.assertIsNotNone(chosen["premium"])
+        self.assertIsNotNone(chosen["primary"])
+        self.assertIsNotNone(chosen["runner_up"])
+        self.assertIsNotNone(chosen["budget"])
+
     def test_provider_effort_support_is_a_role_program_constraint(self):
         """The role solver keeps unsupported measured rungs but cannot choose them."""
         support = {name: {"max"} for name in self.ladders}

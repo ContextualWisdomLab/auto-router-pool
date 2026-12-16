@@ -283,6 +283,10 @@ MODALITY_COST_FIELDS = (
     "input_cost_per_audio_per_second",
 )
 ALL_COST_FIELDS = TOKEN_COST_FIELDS + MODALITY_COST_FIELDS
+
+def _cost_key(key: str) -> bool:
+    """Any LiteLLM cost field, including OCR/page and video resolution rates."""
+    return isinstance(key, str) and "cost" in key.lower()
 ROUTING_NAME_SUFFIXES = ("-openrouter", "-nim")
 
 
@@ -297,10 +301,18 @@ def _finite_nonneg(value) -> float | None:
 
 
 def _extract_costs(entry: dict) -> dict[str, float]:
-    """Collect recognized finite cost fields without inventing missing prices."""
+    """Collect every finite cost field the catalogue publishes.
+
+    The old allow-list dropped OCR (``ocr_cost_per_page``), annotation and
+    resolution-specific video rates, so a priced deployment stayed unpriced
+    solely because its unit was not per token.  Any numeric cost key is a
+    measurement; non-cost metadata is ignored.
+    """
     costs: dict[str, float] = {}
-    for field in ALL_COST_FIELDS:
-        val = _finite_nonneg(entry.get(field))
+    for field, raw in entry.items():
+        if not _cost_key(field):
+            continue
+        val = _finite_nonneg(raw)
         if val is not None:
             costs[field] = val
     return costs
@@ -308,7 +320,10 @@ def _extract_costs(entry: dict) -> dict[str, float]:
 
 def _has_any_cost(info: dict) -> bool:
     """Check whether registry metadata contains at least one usable cost measurement."""
-    return any(_finite_nonneg(info.get(field)) is not None for field in ALL_COST_FIELDS)
+    return any(
+        _cost_key(field) and _finite_nonneg(raw) is not None
+        for field, raw in info.items()
+    )
 
 
 def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
@@ -374,7 +389,12 @@ def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
         if not costs:
             continue
         if mode in ("chat", "responses", "embedding") and not any(k in costs for k in TOKEN_COST_FIELDS):
-            continue
+            # A modality model registered without its real mode (OCR under the
+            # default chat mode, for example) still has a priced catalogue row;
+            # its page/second unit is the price, not a reason to skip it.
+            entry_mode = str(entry.get("mode") or "chat").lower()
+            if entry_mode in ("chat", "responses", "embedding"):
+                continue
         return orig_key, costs
     return None, None
 

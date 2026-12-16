@@ -89,7 +89,7 @@ class RedundancyTest(unittest.TestCase):
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
             task_ladders={"auto": task},
             task_floors={"auto": {
-                "primary": {"code": 60.0, "agentic": 60.0},
+                "primary": {"code": 88.0, "agentic": 88.0},
                 "premium": {"code": 65.0, "agentic": 65.0},
                 "budget": {"code": 30.0},
             }},
@@ -106,7 +106,7 @@ class RedundancyTest(unittest.TestCase):
             if receipt.get("router") == "auto"
             and receipt.get("tier") == tiers.T_CODE
         )
-        self.assertEqual(code_receipt["floor"], {"code": 60.0, "agentic": 60.0})
+        self.assertEqual(code_receipt["floor"], {"code": 88.0, "agentic": 88.0})
 
     def test_explicit_empty_task_caps_do_not_inherit_aggregate_price_ratios(self):
         """Task winners compete on USD without an unrelated aggregate ratio ceiling."""
@@ -141,7 +141,7 @@ class RedundancyTest(unittest.TestCase):
         }
         result = tiers.routers(
             "p", "m", "b", "r", (), ladders=ladders,
-            floors={"budget": 70.0, "primary": 70.0, "premium": 70.0},
+            floors={"budget": 80.0, "primary": 80.0, "premium": 80.0},
             effort_support={name: {"high"} for name in ladders},
         )
         simple = result["auto"][tiers.T_SIMPLE]
@@ -407,7 +407,10 @@ class RoutersTest(unittest.TestCase):
         )
         code = [model for model, _ in routers["auto"][tiers.T_CODE]]
         self.assertIn("extra", code)
-        self.assertIn("p", code)
+        self.assertIn("r", code)
+        # p is 5 points above the primary floor, beyond the roster's measured
+        # resolution of 2: it is not a same-score fallback for this cell.
+        self.assertNotIn("p", code)
         self.assertNotIn("weak", code)
 
     def test_a_rung_within_the_roster_resolution_joins_the_tier(self):
@@ -446,7 +449,7 @@ class RoutersTest(unittest.TestCase):
             "p", "m", "b", "r", (), ladders=aggregate, band=3.0,
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
             task_ladders={"auto": task},
-            task_floors={"auto": {"budget": 30.0, "primary": 60.0, "premium": 65.0}},
+            task_floors={"auto": {"budget": 30.0, "primary": 90.0, "premium": 65.0}},
         )
         code = [model for model, _ in routers["auto"][tiers.T_CODE]]
         self.assertIn("hero", code)

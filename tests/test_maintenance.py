@@ -687,3 +687,25 @@ class SupportedParametersTest(unittest.TestCase):
             parameter_sources.refresh(home, fetcher=fetch, now=100)
             parameter_sources.refresh(home, fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS + 1)
             self.assertEqual(len(calls), 2)
+
+
+class NonTokenCostSyncTest(unittest.TestCase):
+    """OCR/page and video rates are valid cost measurements, not missing prices."""
+
+    def test_price_sync_backfills_ocr_page_cost(self):
+        from auto_router_pool import maintenance
+        row = {
+            "model_name": "mistral-ocr-2512",
+            "litellm_params": {"model": "openai/mistral-ocr-2512"},
+            "model_info": {"id": "ocr1", "mode": "ocr"},
+        }
+        prices = {
+            "mistral/mistral-ocr-2512": {
+                "litellm_provider": "mistral",
+                "mode": "ocr",
+                "ocr_cost_per_page": 0.002,
+            }
+        }
+        changes = maintenance.price_sync_pass(object(), [row], prices, apply=False)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["costs"], {"ocr_cost_per_page": 0.002})

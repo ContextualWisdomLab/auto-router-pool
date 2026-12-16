@@ -779,6 +779,25 @@ def add_exploration(router: str, tier_map: dict, models, constraints=None) -> di
     return tier_map
 
 
+def _score_spread(ladders: dict, dimensions) -> dict[str, float]:
+    """Finest positive adjacent gap across all measured roster values."""
+    out: dict[str, float] = {}
+    for dimension in dimensions:
+        values = []
+        for variants in (ladders or {}).values():
+            for entry in (variants or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                dims = entry.get("dims") or {}
+                value = entry.get("index") if dimension == "intel" and not dims else dims.get(dimension)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    values.append(float(value))
+        values = sorted(set(values))
+        gaps = [right - left for left, right in zip(values, values[1:]) if right > left]
+        out[dimension] = min(gaps) if gaps else 0.0
+    return out
+
+
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
@@ -935,8 +954,19 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         # rungs has no resolution and no slack, so the inequality stays exact.
         if isinstance(floor, dict):
             slack = dimensional_resolution(ladders, floor)
+            # The tier is one score cell, not an open-ended lower bound. Bound
+            # the upper side by the finest positive gap between measured values
+            # across the roster on the same coordinate. A coordinate with one
+            # observed value has no spread evidence and gets no ceiling.
+            spread = _score_spread(ladders, floor)
+            ceiling = {
+                dimension: floor[dimension] + spread[dimension]
+                for dimension in floor if spread.get(dimension, 0.0) > 0
+            } or None
         else:
             slack = assign_resolution(ladders)
+            spread = _score_spread(ladders, {"intel": floor}).get("intel", 0.0)
+            ceiling = floor + spread if spread > 0 else None
         if quality_floors:
             floor = dict(floor) if isinstance(floor, dict) else {"intel": float(floor)}
             slack = dict(slack) if isinstance(slack, dict) else {"intel": float(slack)}
@@ -951,6 +981,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             free_models=free_models,
             caps=(caps or {}).get(role),
             slack=slack,
+            ceiling=ceiling,
             admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
             effort_support=effort_support,
