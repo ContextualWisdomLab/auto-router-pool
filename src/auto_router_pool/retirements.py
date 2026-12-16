@@ -178,10 +178,9 @@ def notice_from_item(item: dict) -> dict:
 
 def _catalogue_source(record: dict, *, trusted_source: str | None = None) -> str | None:
     """Trust lifecycle evidence only from a call-site-approved catalogue origin."""
-    provider = record.get("provider")
-    if not isinstance(provider, str) or not provider.strip():
-        return None
-    provider = provider.strip().lower().replace("-", "_")
+    raw_provider = record.get("provider")
+    provider = (raw_provider.strip().lower().replace("-", "_")
+                if isinstance(raw_provider, str) else "")
     # LiteLLM's metadata is authoritative only when this function's caller
     # proves it came from the pinned official fetch, never from a record label.
     if provider == "litellm":
@@ -189,8 +188,7 @@ def _catalogue_source(record: dict, *, trusted_source: str | None = None) -> str
     if provider == "google_ai_studio":
         provider = "gemini"
     base = record.get("api_base")
-    # Provider-confirmed discovery records may omit transport metadata. An
-    # explicitly supplied base, however, must pass the origin checks below.
+    # Provider-confirmed discovery records may omit transport metadata.
     if base is None:
         return provider if provider in {"openai", "anthropic", "gemini", "azure", "azure_openai"} else None
     if not isinstance(base, str) or not base.strip():
@@ -216,7 +214,36 @@ def _catalogue_source(record: dict, *, trusted_source: str | None = None) -> str
                ("openai.azure.com", "services.ai.azure.com")):
             return provider
         return None
+    # A blank provider is acceptable only when the TLS origin independently
+    # identifies a canonical provider; arbitrary endpoints still fail closed.
+    if not provider:
+        for candidate, hosts in canonical.items():
+            if host in hosts:
+                return candidate
+        return None
     return provider if host in canonical.get(provider, set()) else None
+
+
+def _same_authority(left: str, right: str) -> bool:
+    """Compare URL authorities while treating an omitted HTTPS port as 443."""
+    try:
+        a, b = urllib.parse.urlparse(left), urllib.parse.urlparse(right)
+        if a.scheme.lower() != b.scheme.lower() or a.username or a.password or b.username or b.password:
+            return False
+        return ((a.hostname or "").lower().rstrip(".") == (b.hostname or "").lower().rstrip(".")
+                and (a.port or (443 if a.scheme.lower() == "https" else None)) ==
+                (b.port or (443 if b.scheme.lower() == "https" else None)))
+    except (ValueError, UnicodeError):
+        return False
+
+
+class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that would make pinned catalogue data untrusted."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_authority(req.full_url, newurl):
+            raise ValueError("LiteLLM catalogue redirected to another authority")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def collect(discovered, *, trusted_source: str | None = None) -> list[dict]:
@@ -919,7 +946,8 @@ def litellm_catalog_notices(home: Path, *, refresh: bool = False, fetcher=None,
                     LITELLM_CATALOG_URL,
                     headers={"Accept": "application/json", "User-Agent": "auto-router-pool"},
                 )
-                with urllib.request.urlopen(request, timeout=45) as response:
+                opener = urllib.request.build_opener(_PinnedRedirectHandler)
+                with opener.open(request, timeout=45) as response:
                     raw = response.read(CATALOG_MAX_BYTES + 1)
                 if len(raw) > CATALOG_MAX_BYTES:
                     raise ValueError("LiteLLM catalogue exceeds 64 MiB")

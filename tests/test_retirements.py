@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
@@ -79,6 +80,34 @@ class NoticeParsingTest(unittest.TestCase):
                   "notices": [{"model": "m", "retires_at": "2027-01-01"}]}
         self.assertEqual(retirements.collect([record]), [])
         self.assertEqual(retirements.collect([record], trusted_source=retirements.LITELLM_CATALOG_URL)[0]["source"], "litellm")
+
+    def test_litellm_catalogue_rejects_cross_authority_redirect_without_caching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            handler = retirements._PinnedRedirectHandler()
+            request = retirements.urllib.request.Request(retirements.LITELLM_CATALOG_URL)
+            with self.assertRaisesRegex(ValueError, "another authority"):
+                handler.redirect_request(
+                    request, mock.Mock(), 302, "Found", mock.Mock(),
+                    "https://attacker.example/catalog.json",
+                )
+            with mock.patch.object(retirements.urllib.request, "build_opener") as build:
+                opener = build.return_value
+                opener.open.side_effect = ValueError("redirect rejected")
+                report = retirements.litellm_catalog_notices(home, now=100)
+            self.assertIn("error", report)
+            self.assertFalse((home / retirements.LITELLM_CATALOG_CACHE).exists())
+
+    def test_blank_provider_canonical_openai_notice_reaches_retirement_ledger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            discovered = [{
+                "api_base": "https://api.openai.com/v1",
+                "notices": [{"model": "gpt-retired", "retires_at": "2026-01-01"}],
+            }]
+            result = retirements.absorb(home, discovered, now="2025-12-01T00:00:00+00:00")
+            self.assertEqual(result["recorded"], 1)
+            self.assertIn("gpt-retired", retirements.retired_now(home, date(2026, 2, 1)))
 
     def test_litellm_catalogue_empty_response_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
