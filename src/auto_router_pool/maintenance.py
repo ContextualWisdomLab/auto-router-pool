@@ -124,6 +124,178 @@ def routing_suffix_pass(client, rows: list[dict], apply: bool = False) -> list[d
     return changes
 
 
+
+def case_normalize_pass(client, rows: list[dict], apply: bool = False,
+                        aliases=()) -> list[dict]:
+    """Rename mixed-case model groups to lowercase and report the rename.
+
+    LiteLLM routes one group by its exact ``model_name``: two rows that differ
+    only by case are two groups, so a request is not load-balanced across their
+    deployments. This pass lowercases the public group name; a lowercase group
+    that already exists is merged into on purpose. Router names and group
+    aliases are configuration, not deployments, and are left alone.
+    """
+    skip = set(ROUTERS) | {str(alias) for alias in (aliases or ())}
+    existing = {
+        str(row.get("model_name") or ""): row.get("model_name")
+        for row in rows if isinstance(row, dict) and row.get("model_name")
+    }
+    changes = []
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        if not name or name in skip or name.lower() == name:
+            continue
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier:
+            continue
+        public = name.lower()
+        merged = public in existing and existing[public] != name
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"model_name": public},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": name, "deployment": identifier,
+                    "action": "failed", "to": public, "merged": merged,
+                    "detail": f"error_{result['error_status']}",
+                })
+                continue
+        existing[public] = public
+        changes.append({
+            "model": name, "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "from": name, "to": public, "merged": merged,
+        })
+    return changes
+
+
+def router_member_names(row: dict) -> list[str]:
+    """Return the model groups a complexity router can dispatch to."""
+    params = row.get("litellm_params") or {}
+    config = params.get("complexity_router_config")
+    if not isinstance(config, dict):
+        config = {}
+    members: list[str] = []
+    tiers = config.get("tiers")
+    if isinstance(tiers, dict):
+        for value in tiers.values():
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for item in values:
+                if isinstance(item, str) and item:
+                    members.append(item)
+                elif isinstance(item, dict):
+                    name = item.get("model") or item.get("model_name")
+                    if isinstance(name, str) and name:
+                        members.append(name)
+    for key in ("default_model", "fallback_tier"):
+        value = config.get(key)
+        if isinstance(value, str) and value and key == "default_model":
+            members.append(value)
+    value = params.get("complexity_router_default_model")
+    if isinstance(value, str) and value:
+        members.append(value)
+    return list(dict.fromkeys(members))
+
+
+def router_metadata_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
+    """Neutralize foreign model metadata on routers and maximize router limits.
+
+    A router is not a model deployment: directory tool claims, parameter-source
+    fields and measured traffic rates describe some other row. LiteLLM's update
+    endpoint merges ``model_info`` and ignores null deletion, so foreign fields
+    are overwritten with neutral values instead of removed: no tool support, an
+    unknown tool claim with a router reason, and no parameter list. Its ``rpm``
+    and ``tpm`` are the maximized capacity of the groups it dispatches to (the
+    largest stated or measured rate among its members), never the router's own
+    summed traffic.
+    """
+    from .limits import is_router
+
+    neutral = {
+        "tool_calling_advertised": {
+            "status": "unknown", "verified": False,
+            "reason": "router_metadata_not_model",
+        },
+        "supports_function_calling": False,
+        "supports_function_calling_source": {},
+        "supported_parameters": [],
+        "supported_openai_params": [],
+        "supported_parameters_source": {},
+        "supported_parameters_fetched_at": [],
+        "supported_parameters_match_confidence": [],
+        "pricing_overrides": [],
+    }
+    by_group: dict[str, list[dict]] = {}
+    for row in rows:
+        if isinstance(row, dict) and not is_router(row):
+            name = str(row.get("model_name") or "")
+            if name:
+                by_group.setdefault(name, []).append(row)
+    changes = []
+    for row in rows:
+        if not isinstance(row, dict) or not is_router(row):
+            continue
+        info = row.get("model_info") or {}
+        identifier = info.get("id")
+        if not identifier:
+            continue
+        members = router_member_names(row)
+        member_rows = [
+            member for group in members for member in by_group.get(group, [])
+        ]
+        clean = {
+            key: value for key, value in info.items()
+            if value is not None and key not in neutral
+        }
+        changed_fields: list[str] = []
+        for field, value in neutral.items():
+            if field in info and info.get(field) != value:
+                clean[field] = value
+                changed_fields.append(field)
+        for field in ("rpm", "tpm"):
+            values = []
+            for member in member_rows:
+                value = (member.get("model_info") or {}).get(field)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                    values.append(value)
+            if not values:
+                continue
+            best = max(values)
+            target = int(best) if float(best).is_integer() else best
+            if info.get(field) != target:
+                clean[field] = target
+                changed_fields.append(field)
+            else:
+                clean[field] = info.get(field)
+        out_cap = info.get("max_output_tokens")
+        if isinstance(out_cap, int) and not isinstance(out_cap, bool) and out_cap > 0:
+            if info.get("max_tokens") != out_cap:
+                clean["max_tokens"] = out_cap
+                changed_fields.append("max_tokens")
+        if not changed_fields:
+            continue
+        if clean.get("id") != identifier:
+            clean["id"] = identifier
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"model_info": clean},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": row.get("model_name"), "deployment": identifier,
+                    "action": "failed", "detail": f"error_{result['error_status']}",
+                })
+                continue
+        changes.append({
+            "model": row.get("model_name"), "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "fields": sorted(set(changed_fields)), "members": members,
+        })
+    return changes
+
 def provider_prefix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
     """Ensure every deployment's model string names a provider.
 

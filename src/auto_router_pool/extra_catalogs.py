@@ -2074,9 +2074,19 @@ for name, raw_vals, info in rows:
             base = bytez_models_base(api_base)
             record["api_base"] = base
             headers["Authorization"] = "Key " + api_key
-            req = urllib.request.Request(base + "/list/models", headers=headers)
-            with opener.open(req, timeout=20) as resp:
-                body = json.load(resp)
+            try:
+                req = urllib.request.Request(base + "/list/models", headers=headers)
+                with opener.open(req, timeout=20) as resp:
+                    body = json.load(resp)
+            except urllib.error.HTTPError as exc:
+                # Bytez' list endpoint can route the slash-less path into its
+                # model-run handler ("Expected parameter(s): modelId"). The
+                # trailing-slash path answers the catalogue shape instead.
+                if exc.code != 500:
+                    raise
+                req = urllib.request.Request(base + "/list/models/", headers=headers)
+                with opener.open(req, timeout=20) as resp:
+                    body = json.load(resp)
             models = []
             for item in body.get("output") or []:
                 if not isinstance(item, dict):
