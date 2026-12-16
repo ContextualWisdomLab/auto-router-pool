@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,6 +13,12 @@ def setUpModule():
     mix a log would have produced: no module writes a default of its own.
     """
     assign.set_token_mix({"in": 24.0, "out": 6.0})
+
+
+def required_assignment(value: tuple | None) -> tuple:
+    """Assert that a test expecting a filled role actually received one."""
+    assert value is not None, "expected a feasible role assignment"
+    return value
 
 
 def ladder(**pairs):
@@ -199,8 +206,8 @@ class EffortIsADecisionTest(unittest.TestCase):
             },
         }
         roles = assign.roles(ladders)
-        self.assertEqual(roles["premium"][0], "a")
-        self.assertNotEqual(roles["premium"][3]["effort"], "max")
+        self.assertEqual(required_assignment(roles["premium"])[0], "a")
+        self.assertNotEqual(required_assignment(roles["premium"])[3]["effort"], "max")
 
 
 class EfficiencyTest(unittest.TestCase):
@@ -445,6 +452,33 @@ class MultidimensionalTest(unittest.TestCase):
         # The coder is stronger on the mean and on code; it still misses.
         self.assertEqual([name for name, _ in drawn], ["balanced"])
 
+    def test_membership_solves_supported_rungs_without_clamping_or_pruning(self):
+        """Unsupported measured rungs remain solver columns fixed unavailable."""
+        ladders = {"m": {
+            "low": {"index": 80.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 90.0, "in": 1.0, "out": 1.0},
+        }}
+        with mock.patch.object(assign.optimize, "choose", wraps=assign.optimize.choose) as solver:
+            result = assign.members(ladders, 70.0, effort_support={"m": {"high"}})
+        self.assertEqual(result, [("m", "high")])
+        goal = solver.call_args.args[0]
+        self.assertEqual(goal.names, ["low", "high"])
+        self.assertEqual(goal.banned, [True, False])
+        self.assertEqual(assign.members(ladders, 70.0, effort_support={"m": set()}), [])
+
+    def test_frontier_placement_solves_supported_alternative_before_growth(self):
+        """An unsupported cheap seed cannot hide a score-equal supported rung."""
+        ladders = {"m": {"low": {"index": 80.0, "in": 0.1, "out": 0.1},
+                         "high": {"index": 80.0, "in": 1.0, "out": 1.0}}}
+        result = assign.place(["m"], ladders, effort_support={"m": {"high"}})
+        self.assertEqual(result["entries"], [("m", "high", 80.0)])
+
+    def test_membership_solver_failure_never_uses_a_ranked_fallback(self):
+        """A failed optimization with measured feasible rungs is a reported failure."""
+        with mock.patch.object(assign.optimize, "choose", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "membership_solver_failed"):
+                assign.members({"m": self.vector(code=80.0)}, {"code": 70.0})
+
     def test_placement_keeps_only_the_members_the_band_can_hold(self):
         ladders = {
             "top": self.vector(code=90.0, reasoning=90.0),
@@ -464,6 +498,66 @@ class MultidimensionalTest(unittest.TestCase):
         }
         drawn = assign.members(ladders, {"code": 70.0, "reasoning": 70.0})
         self.assertEqual([name for name, _ in drawn], ["complete"])
+
+    def test_v2_census_preserves_every_rung_and_receipts(self):
+        population = {
+            "a": {"low": {"tasks": {"eval": 10}}, "high": {"tasks": {"eval": 20}}},
+            "b": {"max": {"tasks": {"eval": 30}}},
+        }
+        form = psychometrics.capture_census(
+            population, {"quality": "eval"},
+            units={"quality": "percent"},
+            orientation={"quality": "higher_is_better"},
+            source={"dataset": "fixture", "revision": "1"},
+        )
+        self.assertEqual(form["version"], psychometrics.CENSUS_FORM_VERSION)
+        self.assertEqual(len(form["samples"]), 3)
+        self.assertEqual(set(form["observations"]["quality"]), {"a::low", "a::high", "b::max"})
+        self.assertEqual(form["observations"]["quality"]["a::low"]["units"], "percent")
+
+    def test_v2_census_is_immutable_and_links_exact_rungs(self):
+        population = {
+            "a": {"low": {"tasks": {"eval": 10}}, "high": {"tasks": {"eval": 20}}},
+            "b": {"max": {"tasks": {"eval": 30}}},
+        }
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "census.json"
+            first, status = psychometrics.load_census(
+                path, population, {"quality": "eval"},
+                complete=True, expected_samples={"a::low", "a::high", "b::max"},
+                units={"quality": "percent"},
+                orientation={"quality": "higher_is_better"},
+            )
+            self.assertEqual(status, "captured")
+            changed = {"new": {"max": {"tasks": {"eval": 99}}}}
+            again, status = psychometrics.load_census(
+                path, changed, {"quality": "eval"},
+                complete=True, expected_samples={"a::low", "a::high", "b::max"},
+                units={"quality": "percent"},
+                orientation={"quality": "higher_is_better"},
+            )
+            self.assertEqual(status, "reused")
+            self.assertEqual(again["samples"], first["samples"])
+            linked, report = psychometrics.link_census(
+                population, {"quality": "eval"}, first, population,
+                units={"quality": "percent"},
+                orientation={"quality": "higher_is_better"},
+                expected_samples={"a::low", "a::high", "b::max"},
+            )
+            self.assertEqual(set(linked["a"]), {"low", "high"})
+            self.assertEqual(set(linked["b"]), {"max"})
+            self.assertEqual(report["withheld"], [])
+
+    def test_v2_census_withholds_unknown_orientation(self):
+        form = psychometrics.capture_census(
+            {"a": {"max": {"tasks": {"eval": 1}}}}, {"quality": "eval"}
+        )
+        linked, report = psychometrics.link_census(
+            {"a": {"max": {"tasks": {"eval": 1}}}}, {"quality": "eval"}, form,
+            units={}, orientation={}, expected_samples={"a::max"},
+        )
+        self.assertEqual(linked, {})
+        self.assertEqual(report["withheld"][0]["reason"], "unknown_orientation")
 
     def test_open_and_closed_entries_share_one_equating_population(self):
         # Nothing in the equating filters by creator or by weights: every
@@ -545,15 +639,53 @@ class RolesTest(unittest.TestCase):
         # The floors are the roster's own measured levels, one resolution step
         # below each model's peak; every role is filled by the cheapest rung
         # that clears its vector.
-        self.assertEqual(chosen["premium"][0], "astra")
-        self.assertEqual(chosen["premium"][3]["effort"], "xhigh")
-        self.assertEqual(chosen["primary"][0], "opus")
-        self.assertEqual(chosen["runner_up"][0], "sol")
-        self.assertEqual(chosen["budget"][0], "budget")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "astra")
+        self.assertEqual(required_assignment(chosen["premium"])[3]["effort"], "xhigh")
+        self.assertEqual(required_assignment(chosen["primary"])[0], "opus")
+        self.assertEqual(required_assignment(chosen["runner_up"])[0], "sol")
+        self.assertEqual(required_assignment(chosen["budget"])[0], "budget")
+
+    def test_provider_effort_support_is_a_role_program_constraint(self):
+        """The role solver keeps unsupported measured rungs but cannot choose them."""
+        support = {name: {"max"} for name in self.ladders}
+        with mock.patch.object(assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool) as solver:
+            chosen = assign.roles(self.ladders, effort_support=support)
+        self.assertTrue(all(required_assignment(item)[3]["effort"] == "max"
+                            for item in chosen.values()))
+        goals = solver.call_args.args[0]
+        self.assertTrue(any(any(goal.banned) for goal in goals.values()))
+        self.assertTrue(all(len(goal.names) > len(self.ladders) for goal in goals.values()))
+
+    def test_unsupported_dominator_cannot_remove_supported_role_rungs(self):
+        roster = {name: {
+            "low": {"index": 90.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 85.0, "in": 1.0, "out": 1.0},
+        } for name in ("a", "b", "c", "d")}
+        roster["anchor-step"] = {"high": {"index": 85.0, "in": 2.0, "out": 2.0}}
+        chosen = assign.roles(roster, effort_support={name: {"high"} for name in roster})
+        self.assertTrue(all(required_assignment(item)[3]["effort"] == "high"
+                            for item in chosen.values()))
+
+    def test_unsupported_capacity_evidence_cannot_exclude_supported_alternatives(self):
+        roster = {
+            "measured": {"low": {"index": 90.0, "in": 0.1, "out": 0.1},
+                         "high": {"index": 10.0, "in": 1.0, "out": 1.0}},
+            **{name: {"high": {"index": 89.0, "in": 1.0, "out": 1.0},
+                      "max": {"index": 88.0, "in": 1.0, "out": 1.0}}
+               for name in ("a", "b", "c", "d")},
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, previous={"premium": "measured"},
+            capacities={"measured": {"tpm": 1000, "rpm": 10, "turns": 100}},
+            effort_support={name: {"high"} for name in roster}, gaps=gaps,
+        )
+        self.assertNotEqual(required_assignment(chosen["premium"])[0], "measured")
+        self.assertTrue(any(gap.get("relaxed") == "capacity_unmeasured:premium" for gap in gaps))
 
     def test_roles_never_reuse_a_model(self):
         chosen = assign.roles(self.ladders)
-        names = [chosen[role][0] for role in ("premium", "primary", "runner_up", "budget")]
+        names = [required_assignment(chosen[role])[0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
     def test_borrower_only_ladder_does_not_raise_selectable_role_floors(self):
@@ -563,9 +695,21 @@ class RolesTest(unittest.TestCase):
             {"source": source, "borrower": borrower, "other": ladder(max=55.0)},
             sources={"borrower": "source"},
         )
-        self.assertEqual(chosen["premium"][0], "source")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "source")
         self.assertIsNotNone(chosen["primary"])
-        self.assertNotEqual(chosen["primary"][0], "borrower")
+        self.assertNotEqual(required_assignment(chosen["primary"])[0], "borrower")
+
+    def test_own_benchmark_identity_does_not_turn_every_model_into_a_borrower(self):
+        """Registry base_model metadata can explicitly identify the model itself."""
+        expected = assign.roles(self.ladders)
+        explicit = assign.roles(self.ladders, sources={name: name for name in self.ladders})
+        self.assertEqual(explicit, expected)
+
+    def test_equivalent_benchmark_slug_is_an_own_measurement(self):
+        """Provider namespaces and AA dot spelling do not imply borrowed quality."""
+        candidates = {"provider/model-1.5": ladder(max=50)}
+        solved = assign.roles(candidates, sources={"provider/model-1.5": "model-1-5"})
+        self.assertTrue(all(value is not None for value in solved.values()))
 
     def test_operational_tool_evidence_requires_verified_roundtrip(self):
         def row(name, status=None, verified=False, advertised=False):
@@ -620,8 +764,8 @@ class RolesTest(unittest.TestCase):
         with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
         self.assertIsNotNone(without["primary"])
         self.assertIsNotNone(with_tools["primary"])
-        self.assertEqual(without["primary"][0], "cheap-unverified")
-        self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
+        self.assertEqual(required_assignment(without["primary"])[0], "cheap-unverified")
+        self.assertNotEqual(required_assignment(with_tools["primary"])[0], "cheap-unverified")
 
     def test_a_model_barred_from_a_tool_role_does_not_set_its_floor(self):
         # The live roster failed here: the two strongest models were the only
@@ -649,8 +793,8 @@ class RolesTest(unittest.TestCase):
             roster, tools=tools,
             require_tools={"premium": True, "primary": True}, gaps=gaps,
         )
-        self.assertEqual(chosen["premium"][0], "proven")
-        self.assertEqual(chosen["primary"][0], "cheap")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "proven")
+        self.assertEqual(required_assignment(chosen["primary"])[0], "cheap")
         self.assertIsNotNone(chosen["budget"])
         self.assertNotIn("infeasible", [gap["relaxed"] for gap in gaps])
 
@@ -664,7 +808,7 @@ class RolesTest(unittest.TestCase):
             },
         )
         self.assertIsNotNone(chosen["primary"])
-        self.assertEqual(chosen["primary"][0], "cheap-unverified")
+        self.assertEqual(required_assignment(chosen["primary"])[0], "cheap-unverified")
 
     def test_a_thin_roster_reports_the_separation_it_gave_up(self):
         chosen = assign.roles(
@@ -672,7 +816,7 @@ class RolesTest(unittest.TestCase):
              "mid": ladder(max=50.0)},
             gaps=[],
         )
-        self.assertEqual(chosen["premium"][0], "free")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "free")
         self.assertIsNotNone(chosen["budget"])
 
     def test_the_measurement_slot_takes_a_candidate_with_no_capacity_evidence(self):
@@ -688,11 +832,11 @@ class RolesTest(unittest.TestCase):
         measured = {name: {"tpm": 1000, "rpm": 10}
                     for name in ("top", "mid", "other")}
         exploring = assign.roles(roster, capacities=measured)
-        self.assertEqual(exploring["budget"][0], "unknown")
+        self.assertEqual(required_assignment(exploring["budget"])[0], "unknown")
         # Once the log has measured every candidate the slot is empty, so the
         # ordinary program decides it instead of the rotation.
         full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
-        self.assertIn(assign.roles(roster, capacities=full)["budget"][0], roster)
+        self.assertIn(required_assignment(assign.roles(roster, capacities=full)["budget"])[0], roster)
 
     def test_a_role_with_proven_traffic_needs_a_model_whose_capacity_was_measured(self):
         # The incumbent proved 30 RPM and no candidate can meet it, so the
@@ -723,14 +867,14 @@ class RolesTest(unittest.TestCase):
         # The excluded incumbent still defines the rate the role has to serve
         # (30 RPM), which no candidate reaches, so that floor is relaxed; the
         # role still goes to a model whose rate is known.
-        self.assertEqual(chosen["premium"][0], "known")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "known")
         self.assertTrue(
             any(note.get("relaxed", "").startswith("capacity:")
                 for note in gaps)
         )
         # The fresh model is still eligible for the slot that exists to measure
         # it, so it is not excluded from the pool.
-        self.assertEqual(chosen["budget"][0], "fresh")
+        self.assertEqual(required_assignment(chosen["budget"])[0], "fresh")
 
     def test_an_unmeasured_candidate_stays_when_no_measured_one_is_selectable(self):
         # Narrowing a role to a set the program may not choose would make the
@@ -767,7 +911,7 @@ class RolesTest(unittest.TestCase):
         chosen = assign.roles(
             roster, previous={"budget": "other"}, capacities=measured
         )
-        self.assertEqual(chosen["budget"][0], "unknown")
+        self.assertEqual(required_assignment(chosen["budget"])[0], "unknown")
 
     def test_cheapest_model_inside_the_floor_wins(self):
         cheap = {"max": {"index": 56.5, "in": 1, "out": 2}}
@@ -776,7 +920,7 @@ class RolesTest(unittest.TestCase):
         # Both clear the premium floor. The roles are solved together for total
         # spend, so what is pinned is the pair the money buys, not which of the
         # two wears the premium label: the assignment is a tie on price.
-        self.assertEqual({chosen["premium"][0], chosen["primary"][0]}, {"cheap", "dear"})
+        self.assertEqual({required_assignment(chosen["premium"])[0], required_assignment(chosen["primary"])[0]}, {"cheap", "dear"})
 
     def test_an_admissible_incumbent_keeps_its_role(self):
         # Equal measurement, and the incumbent is dearer: a candidate that is
@@ -789,11 +933,11 @@ class RolesTest(unittest.TestCase):
         # premium and primary, and which label each wears is a tie the program
         # may settle either way.
         self.assertEqual(
-            {assign.roles(roster)["premium"][0], assign.roles(roster)["primary"][0]},
+            {required_assignment(assign.roles(roster)["premium"])[0], required_assignment(assign.roles(roster)["primary"])[0]},
             {"cheap", "dear"},
         )
         self.assertEqual(
-            assign.roles(roster, previous={"premium": "dear"})["premium"][0], "dear"
+            required_assignment(assign.roles(roster, previous={"premium": "dear"})["premium"])[0], "dear"
         )
 
     def test_an_incumbent_below_the_floor_is_replaced(self):
@@ -803,12 +947,12 @@ class RolesTest(unittest.TestCase):
             {"cheap": cheap, "stale": stale, "other": ladder(max=50.0)},
             previous={"premium": "stale"},
         )
-        self.assertEqual(chosen["premium"][0], "cheap")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "cheap")
 
     def test_single_effort_ladder_still_competes(self):
         chosen = assign.roles({"only": ladder(low=9.0)})
-        self.assertEqual(chosen["premium"][0], "only")
-        self.assertEqual(chosen["budget"][0], "only")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "only")
+        self.assertEqual(required_assignment(chosen["budget"])[0], "only")
 
     def test_empty_roster_assigns_nothing(self):
         self.assertEqual(set(assign.roles({}).values()), {None})
@@ -822,8 +966,8 @@ class RolesTest(unittest.TestCase):
             "free": {"max": {"index": 30.0, "in": 0, "out": 0}},
         }
         chosen = assign.roles(roster)
-        self.assertEqual(chosen["premium"][0], "prem")
-        self.assertEqual(chosen["budget"][0], "free")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "prem")
+        self.assertEqual(required_assignment(chosen["budget"])[0], "free")
 
     def test_budget_avoids_a_model_the_log_measured_as_never_answering(self):
         roster = {
@@ -832,7 +976,7 @@ class RolesTest(unittest.TestCase):
         }
         rates = {"dead": {"rate": 0.0, "samples": 40}}
         chosen = assign.roles(roster, rates=rates)
-        self.assertNotEqual(chosen["budget"][0], "dead")
+        self.assertNotEqual(required_assignment(chosen["budget"])[0], "dead")
 
     def test_an_excluded_incumbent_does_not_block_its_replacement(self):
         # The incumbent never answered, so it is no evidence of what the role
@@ -842,7 +986,7 @@ class RolesTest(unittest.TestCase):
         roster = {"cheap": cheap, "dead": ladder(max=57.0), "other": ladder(max=50.0)}
         rates = {"dead": {"rate": 0.0, "samples": 40}}
         chosen = assign.roles(roster, previous={"premium": "dead"}, rates=rates)
-        self.assertEqual(chosen["premium"][0], "cheap")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "cheap")
 
     def test_a_failing_model_is_charged_its_retries_in_the_objective(self):
         # No written-down floor decides this. The failing model's run bill is
@@ -855,7 +999,7 @@ class RolesTest(unittest.TestCase):
         }
         rates = {"flaky": {"rate": 0.4, "samples": 40}}
         chosen = assign.roles(roster, rates=rates)
-        self.assertEqual(chosen["budget"][0], "steady")
+        self.assertEqual(required_assignment(chosen["budget"])[0], "steady")
 
     def test_a_failing_model_loses_the_role_it_would_have_won_on_price(self):
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
@@ -865,7 +1009,7 @@ class RolesTest(unittest.TestCase):
         chosen = assign.roles(
             {"cheap": cheap, "dear": dear, "other": ladder(max=50.0)}, rates=rates
         )
-        self.assertEqual(chosen["premium"][0], "dear")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "dear")
 
     def test_a_thin_log_does_not_disqualify_a_model(self):
         # One call is one call: nothing was written down to say how many
@@ -875,7 +1019,7 @@ class RolesTest(unittest.TestCase):
         chosen = assign.roles(
             {"cheap": cheap, "other": ladder(max=50.0)}, rates=rates
         )
-        self.assertEqual(chosen["premium"][0], "cheap")
+        self.assertEqual(required_assignment(chosen["premium"])[0], "cheap")
 
     def test_a_roster_where_everyone_fails_still_assigns_roles(self):
         cheap = {"max": {"index": 57.0, "in": 1, "out": 2}}
@@ -909,6 +1053,7 @@ class ReliabilityTest(unittest.TestCase):
             "silent": {"turns": 30},
         }
         mix = assign.traffic_mix(figures)
+        assert mix is not None
         self.assertAlmostEqual(mix["in"], (2000 * 90 + 200 * 10) / 100 / 1000)
         self.assertAlmostEqual(mix["out"], (400 * 90 + 1000 * 10) / 100 / 1000)
         self.assertIsNone(assign.traffic_mix({"silent": {"turns": 30}}))
@@ -1035,6 +1180,18 @@ class GrowTest(unittest.TestCase):
         )
         self.assertEqual(set(plain["frontier"]), set(boosted["frontier"]))
         self.assertEqual(plain["frontier"][0], ("paid", "max"))
+
+    def test_growth_cannot_add_unsupported_rungs(self):
+        ladders = {
+            "base": ladder(high=80.0),
+            "extra": ladder(low=80.0, high=80.0),
+            "unsupported": ladder(low=80.0),
+        }
+        result = assign.grow(
+            {"tier": [("base", "high"), ("unsupported", "low")]}, ladders,
+            effort_support={"base": {"high"}, "extra": {"high"}, "unsupported": set()},
+        )
+        self.assertEqual(result["tier"], [("base", "high"), ("extra", "high")])
 
     def test_padding_cannot_shrink_the_window(self):
         tier_map = {"tier": [("old", "max")]}

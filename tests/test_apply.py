@@ -89,6 +89,95 @@ class ReadbackTest(unittest.TestCase):
         })
 
 
+class EffortEvidenceTest(unittest.TestCase):
+    def test_explicitly_unsupported_effort_does_not_leave_a_dangling_tier_member(self):
+        tiers_map, configs = tiers.build(
+            {"SIMPLE": [("unsupported", "max"), ("supported", "low")]},
+            {"unsupported": set(), "supported": {"low"}},
+        )
+        self.assertEqual(tiers_map, {"SIMPLE": ["supported"]})
+        self.assertEqual(
+            configs["SIMPLE"],
+            [{"model_name": "supported", "litellm_params": {"reasoning_effort": "low"}}],
+        )
+
+    def test_plan_refuses_a_solved_effort_rejected_by_the_provider(self):
+        """Serialization must not drop the only measured text-tier member."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model("small", 400000, supported_openai_params=["temperature"]),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+        self.assertEqual(refused[0]["members"], [
+            {"tier": tiers.T_CODE, "model": "small", "effort": "max", "allowed": []},
+        ])
+
+    def test_plan_never_clamps_a_solved_rung_to_an_unmeasured_rung(self):
+        """An accepted nearby effort is not evidence for the selected effort."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model("small", 400000, reasoning_effort_levels=["low", "high"]),
+        ]
+        refused = {}
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused["auto"]["reason"], "unsupported_solved_effort")
+        self.assertEqual(refused["auto"]["members"][0]["effort"], "max")
+
+    def test_one_unsupported_rung_refuses_the_router_instead_of_shrinking_it(self):
+        """A safe sibling cannot hide an invalid solved member during publication."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000, reasoning_effort_levels=["low"]),
+            model("small", 400000, reasoning_effort_levels=["high"]),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("safe", "low"), ("small", "max")]}},
+            "safe", refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+
+    def test_canonical_name_collision_cannot_drop_a_distinct_solved_rung(self):
+        """Two different measured rungs cannot collapse into one serialized member."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("small-openrouter", "low"), ("small", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+
+    def test_publication_checks_availability_after_canonical_serialization(self):
+        """A routing suffix must not hide that the serialized group is unavailable."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small-openrouter", "high")]}},
+            "safe", refused=refused, unavailable={"small"},
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
+
+
 class MediaOnlyPlanTest(unittest.TestCase):
     """``auto`` is a chat router; a media tier never makes a map publishable."""
 
@@ -263,7 +352,27 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(apply.classifier_drift(rows), ["auto"])
 
     def test_classifier_drift_ignores_matching_config(self):
-        rows = [self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS)]
+        rows = [
+            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
+            model("small", 400000),
+        ]
+        self.assertEqual(apply.classifier_drift(rows), [])
+
+    def test_a_fully_blocked_llm_judge_is_classifier_drift(self):
+        rows = [
+            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
+            model("small", 400000, blocked=True),
+        ]
+
+        self.assertEqual(apply.classifier_drift(rows), ["auto"])
+
+    def test_a_partly_available_llm_judge_is_not_classifier_drift(self):
+        rows = [
+            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
+            model("small", 400000, blocked=True),
+            model("small", 400000),
+        ]
+
         self.assertEqual(apply.classifier_drift(rows), [])
 
     def test_classifier_change_is_verified(self):
@@ -553,6 +662,21 @@ class RoutingCheckTest(unittest.TestCase):
         self.assertEqual(client.posts[0][1]["model"], "auto")
         self.assertTrue(client.posts[0][1]["cache"]["no-cache"])
 
+    def test_classifier_fallback_is_not_proof_of_successful_classification(self):
+        """A tier member may answer even though the classifier failed its job."""
+        client = RoutingClient(
+            [live_router(self.TIERS)],
+            [{"model": "budget", "choices": [{"finish_reason": "stop"}],
+              "_headers": {"x-litellm-complexity-router-cause": "classifier_fallback"}}],
+        )
+        result = apply.routing_check(client)
+        entry = result["routers"][0]
+        self.assertFalse(result["ok"])
+        self.assertTrue(entry["dispatch_ok"])
+        self.assertFalse(entry["classifier_ok"])
+        self.assertEqual(entry["reason"], "classifier_fallback")
+        self.assertEqual(entry["served"], "budget")
+
     def test_an_answer_outside_the_tiers_is_not_a_working_router(self):
         client = RoutingClient([live_router(self.TIERS)], [{"model": "foreign"}])
         result = apply.routing_check(client)
@@ -723,7 +847,7 @@ class TierIntegrityTest(unittest.TestCase):
 
 class TierFallbackClient:
     def __init__(self, fallbacks):
-        self.settings = {"current_values": {"fallbacks": fallbacks}}
+        self.settings: dict = {"current_values": {"fallbacks": fallbacks}}
         self.posts = []
 
     def get(self, path):
@@ -797,6 +921,39 @@ class TierFallbackTest(unittest.TestCase):
         self.assertIn({"source": "old-eol", "target": "cheap"}, result["pruned"])
         self.assertEqual(result["added"], [])
         self.assertTrue(result["written"])
+
+    def test_a_blocked_tier_model_is_not_added_as_a_fallback_target(self):
+        rows = self.rows(["cheap", "blocked"])
+        rows.append({
+            "model_name": "cheap",
+            "model_info": {"id": "cheap-live", "mode": "chat", "blocked": False},
+            "litellm_params": {},
+        })
+        rows.append({
+            "model_name": "blocked",
+            "model_info": {"id": "blocked-id", "mode": "chat", "blocked": True},
+            "litellm_params": {},
+        })
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
+        self.assertEqual(result["added"], [])
+        self.assertFalse(client.posts)
+
+    def test_old_tier_handoffs_are_reconciled_to_the_new_plan(self):
+        rows = self.rows(["cheap", "mid"])
+        previous_tiers = {"auto": {"SIMPLE": [["cheap", "low"], ["old", "low"]]}}
+        planned_tiers = {"auto": {"SIMPLE": [("cheap", "low"), ("mid", "low")]}}
+        client = TierFallbackClient([{"cheap": ["old", "operator-spare"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, rows, apply=True, previous_tiers=previous_tiers,
+            planned_tiers=planned_tiers,
+        )
+        self.assertIn({"source": "cheap", "target": "old"}, result["pruned"])
+        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
+        self.assertEqual(
+            client.posts[0][1]["router_settings"]["fallbacks"],
+            [{"cheap": ["operator-spare", "mid"]}],
+        )
 
     def test_an_edge_into_another_request_family_is_pruned(self):
         # LiteLLM does not compare families, so an image group pointed at the
@@ -888,6 +1045,20 @@ class TierFallbackTest(unittest.TestCase):
         self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
         written = client.posts[0][1]["router_settings"]["fallbacks"]
         self.assertEqual(written, [{"cheap": ["mid"]}])
+
+    def test_an_unmeasured_former_member_loses_its_tier_edge(self):
+        client = TierFallbackClient([{"cheap": ["unmeasured"]}])
+        result = apply.ensure_tier_fallbacks(
+            client,
+            self.rows(["cheap", "mid"]),
+            apply=True,
+            exploration_candidates={"unmeasured"},
+        )
+        self.assertEqual(
+            result["pruned"], [{"source": "cheap", "target": "unmeasured"}]
+        )
+        written = client.posts[0][1]["router_settings"]["fallbacks"]
+        self.assertNotIn("unmeasured", written[0]["cheap"])
 
     def test_existing_edges_are_preserved_and_not_duplicated(self):
         client = TierFallbackClient([{"cheap": ["other"]}])

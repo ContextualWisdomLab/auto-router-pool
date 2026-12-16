@@ -38,7 +38,7 @@ from .tool_sources import _atomic
 
 
 def _now_iso(now: float | None = None) -> str:
-    """Auto-generated docstring."""
+    """Format the supplied epoch time, or the current time, as an ISO UTC timestamp."""
     return datetime.datetime.fromtimestamp(
         time.time() if now is None else now, datetime.timezone.utc
     ).isoformat()
@@ -130,7 +130,7 @@ def _missing(answer: dict) -> bool:
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
-    """Auto-generated docstring."""
+    """Create verified tool-evidence patches only for supported or explicitly unsupported verdicts."""
     patches = []
     for entry in answers:
         if entry["status"] not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
@@ -156,7 +156,7 @@ def _patches(answers: list[dict], checked_at: str) -> list[dict]:
 
 
 def _write(client, patch: dict) -> bool:
-    """Auto-generated docstring."""
+    """Patch one deployment's tool evidence and record a structured gateway rejection on failure."""
     identifier = patch.get("deployment")
     if not identifier:
         return False

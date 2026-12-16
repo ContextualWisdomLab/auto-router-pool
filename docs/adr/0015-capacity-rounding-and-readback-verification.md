@@ -1,4 +1,4 @@
-# ADR 0011 — Preserve integer capacity ceilings and verify both token caps
+# ADR 0015 — Preserve integer capacity ceilings and verify both token caps
 
 - Status: accepted
 - Date: 2026-12-15
@@ -17,13 +17,15 @@ operation, so an absent prior output cap cannot be restored by partial PATCH.
 
 Round each no-solver capacity rate upward with the integer ceiling. Verify every
 `model_info` field in an applied change, including `max_output_tokens`, and retain
-both previous token caps for truthful rollback.
+both previous token caps for rollback. Reject the entire batch before sending any
+PATCH if it would set an output cap that was previously absent.
 
 ## Consequences
 
 Offline operation preserves the measured lower-bound invariant. Apply detects
-input or output cap drift and restores the prior values. Existing changes that do
-not include an output cap retain their previous rollback payload shape.
+input or output cap drift and rolls back to the recorded values when available.
+An apply batch cannot introduce a new output cap on an uncapped router because
+PATCH cannot undo that change.
 
 ## Alternatives considered
 

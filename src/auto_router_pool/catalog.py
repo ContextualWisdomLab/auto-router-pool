@@ -27,6 +27,7 @@ import urllib.request
 from . import capabilities
 from . import jsonstore
 from . import retirements
+from . import stored_credentials
 
 API = "https://api.experientiallabs.ai"
 CREDENTIAL = "experientiallabs-shared"
@@ -118,7 +119,7 @@ def strip_routing_suffix(name: str) -> str:
 
 
 def _maker_key(maker) -> str:
-    """Auto-generated docstring."""
+    """Normalize a publisher label, treating explicit unknown markers as absent."""
     value = maker.strip() if isinstance(maker, str) else ""
     if value.casefold() in {"", "null", "none", "unknown"}:
         return ""
@@ -126,7 +127,7 @@ def _maker_key(maker) -> str:
 
 
 def _publisher(value: str) -> str | None:
-    """Auto-generated docstring."""
+    """Resolve a known publisher label or provider ID without guessing a model family."""
     key = _maker_key(value)
     if not key:
         return None
@@ -137,7 +138,7 @@ def _publisher(value: str) -> str | None:
 
 
 def _family_publisher(*names: str) -> str | None:
-    """Auto-generated docstring."""
+    """Resolve the first documented publisher family prefix among upstream names."""
     for name in names:
         low = str(name or "").casefold().rsplit("/", 1)[-1]
         if not low:
@@ -193,25 +194,17 @@ def load_key(home: Path, environ=None) -> str | None:
 
 
 def _get_json(url: str, key: str | None = None, timeout: float = 60):
-    """Auto-generated docstring."""
+    """Read public or bearer-authenticated JSON before the configured deadline."""
     headers = {"Authorization": "Bearer " + key} if key else {}
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 
-def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str], dict]:
-    """The models this account can call, and the public catalogue rows.
-
-    The authenticated list is the authority for what can be called at all: the
-    public catalogue also advertises models the account cannot reach, and
-    registering one of those creates a group that can never answer.
-    """
-    auth = _get_json(api + "/v1/models", key, timeout)
-    ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
-
+def fetch_public(api: str = API, timeout: float = 60) -> dict[str, dict]:
+    """Fetch the public catalogue without using a host-side credential."""
     def page_at(offset: int) -> dict:
-        """Auto-generated docstring."""
+        """Fetch one bounded public catalogue page."""
         page = _get_json(
             api + "/api/models?" + urllib.parse.urlencode({"limit": 500, "offset": offset}),
             timeout=timeout,
@@ -232,9 +225,6 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
     offsets = list(range(page_size, total, page_size)) if page_size else []
     pages = [first]
     if offsets:
-        # The catalogue is thousands of rows and each page is independent; a
-        # serial walk takes minutes. Bounded concurrency keeps the public host
-        # from seeing a burst while still finishing well inside the sync window.
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(offsets))) as pool:
             pages.extend(pool.map(page_at, offsets))
 
@@ -244,7 +234,22 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
             slug = ((item or {}).get("model") or {}).get("slug")
             if slug:
                 public[slug] = item
-    if not ids or not public:
+    if not public:
+        raise ValueError("catalogue is empty")
+    return public
+
+
+def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str], dict]:
+    """The models this account can call, and the public catalogue rows.
+
+    The authenticated list is the authority for what can be called at all: the
+    public catalogue also advertises models the account cannot reach, and
+    registering one of those creates a group that can never answer.
+    """
+    auth = _get_json(api + "/v1/models", key, timeout)
+    ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
+    public = fetch_public(api, timeout)
+    if not ids:
         raise ValueError("catalogue is empty")
     return ids, public
 
@@ -421,7 +426,7 @@ def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict
 
 
 def _same(previous: dict | None, body: dict) -> bool:
-    """Auto-generated docstring."""
+    """Compare all managed route and metadata fields, excluding the deployment ID."""
     if not previous:
         return False
     params = previous.get("litellm_params") or {}
@@ -592,8 +597,11 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             order = previous.get("litellm_params", {}).get("order", 1)
 
         publisher, transport = resolve_publisher(slug, model, provider_route, prices)
+        if not isinstance(transport, str) or not transport:
+            raise ValueError("catalogue route has no verified provider transport")
         endpoint = decisions_endpoint(entry)
         search = None if endpoint else search_endpoint(entry)
+        params: dict
         if batch:
             # A batch variant is often named after the group (``gpt-5.4-batch``)
             # while the provider route carries the model the batch actually
@@ -848,7 +856,7 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
         return {"remove": reason == "unavailable_404", "reason": reason}
-    measured = {
+    measured: dict = {
         "levels": supported_efforts(client, name),
         "endpoints": supported_endpoints(client, name),
     }
@@ -872,7 +880,7 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
 def _store_capabilities(client, name: str, identifier: str, measured: dict) -> dict:
     """Write the measured keys back, reporting what could not be written."""
-    patch = {"model_info": {"id": identifier}}
+    patch: dict = {"model_info": {"id": identifier}}
     if measured["levels"]:
         patch["model_info"]["reasoning_effort_levels"] = measured["levels"]
     if measured["endpoints"]:
@@ -997,26 +1005,71 @@ def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
     }
 
 
+def _stored_auth_ids(client, credential_name: str, provider_base: str) -> set[str]:
+    """Read one stored credential and discover its reachable model IDs."""
+    if client is None:
+        raise RuntimeError("credential_unavailable")
+    response = client.get("/credentials")
+    if response.get("error_status") is not None:
+        raise RuntimeError("credentials_unavailable")
+    credentials = response.get("credentials")
+    if not isinstance(credentials, list):
+        raise RuntimeError("credentials_unavailable")
+    matches = [
+        row for row in credentials
+        if isinstance(row, dict) and row.get("credential_name") == credential_name
+    ]
+    if len(matches) != 1:
+        raise RuntimeError("credential_missing_or_ambiguous")
+    return set(stored_credentials.discover_model_ids(credential_name, provider_base))
+
+
+def _catalog_snapshot(
+    client, key: str | None, api: str, credential_name: str,
+    provider_base: str | None,
+) -> tuple[set[str], dict[str, dict]]:
+    """Get authenticated IDs through the stored boundary for live clients.
+
+    The injectable key remains only for the legacy unit-test seam, where no
+    gateway client exists. A live client can never select a host-side secret.
+    """
+    if key is not None and client is None:
+        return fetch(api, key)
+    if key is not None:
+        raise RuntimeError("host_credential_rejected")
+    auth_ids = _stored_auth_ids(client, credential_name, provider_base or api)
+    return auth_ids, fetch_public(api)
+
+
 def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = None,
                key: str | None = None, api: str = API, apply: bool = False,
-               banned=()) -> dict:
+               banned=(), credential_name: str = CREDENTIAL,
+               provider_base: str | None = None) -> dict:
     """Register public batch models without requiring chat authentication.
 
     ``/v1/models`` lists chat models; a batch-only variant is often absent even
     when its batch endpoint and price exist. Only batch entries with a provider
     route are planned, and every one is written as ``mode: batch``.
     """
-    key = key or load_key(home)
-    if not key:
-        return {"source": "experientiallabs", "skipped": "no_credential"}
     try:
-        _, public = fetch(api, key)
+        _, public = _catalog_snapshot(
+            client, key, api, credential_name, provider_base,
+        )
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         planned = plan(batch_ids, public, rows, prices, banned=banned)
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        return {"source": "experientiallabs", "error": str(error)[:200]}
+    except RuntimeError as error:
+        category = str(error)
+        if category in {"credential_unavailable", "credentials_unavailable",
+                        "credential_missing_or_ambiguous",
+                        "credential_key_unavailable"}:
+            return {"source": "experientiallabs", "skipped": "no_credential"}
+        if category == "host_credential_rejected":
+            return {"source": "experientiallabs", "skipped": category}
+        return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {"source": "experientiallabs", "error": "catalogue_unavailable"}
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
@@ -1045,19 +1098,27 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
     A missing key or an unreachable catalogue is reported, not raised: the
     routing run has to continue with the deployments it already has.
     """
-    key = key or load_key(home)
-    if not key:
-        return {"source": "experientiallabs", "skipped": "no_credential"}
     try:
-        auth_ids, public = fetch(api, key)
+        auth_ids, public = _catalog_snapshot(
+            client, key, api, CREDENTIAL, None,
+        )
         retired = sorted(retirements.retired_now(Path(home)))
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
         planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        return {"source": "experientiallabs", "error": str(error)[:200]}
+    except RuntimeError as error:
+        category = str(error)
+        if category in {"credential_unavailable", "credentials_unavailable",
+                        "credential_missing_or_ambiguous",
+                        "credential_key_unavailable"}:
+            return {"source": "experientiallabs", "skipped": "no_credential"}
+        if category == "host_credential_rejected":
+            return {"source": "experientiallabs", "skipped": category}
+        return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {"source": "experientiallabs", "error": "catalogue_unavailable"}
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {

@@ -10,6 +10,31 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Protocol
+
+
+class RegistryReader(Protocol):
+    """Read registry JSON through either HTTP transport or an in-memory gateway."""
+
+    def get(self, path: str) -> dict:
+        """Return one decoded gateway response."""
+        ...
+
+
+class HealthReader(Protocol):
+    """Read a deployment health sample with an explicit timeout."""
+
+    def get(self, path: str, timeout: float | None = None) -> dict:
+        """Return the health response before the caller's deadline."""
+        ...
+
+
+class ProbeWriter(Protocol):
+    """Submit bounded probe requests without requiring a concrete HTTP client."""
+
+    def post(self, path: str, body: dict, timeout: float | None = None) -> dict:
+        """Return a probe response or the gateway's structured failure."""
+        ...
 
 # One token should not take a full admin timeout; a hung deployment must not
 # stall a scheduled refresh. Long enough for a slow reasoning first token.
@@ -22,15 +47,15 @@ NO_CACHE = {"no-cache": True, "no-store": True}
 
 
 class Client:
-    """Auto-generated docstring."""
+    """Authenticated JSON gateway transport with structured HTTP and reachability failures."""
     def __init__(self, base: str, key: str, timeout: float = 120):
-        """Auto-generated docstring."""
+        """Store the gateway origin, bearer credential and default request timeout."""
         self.base = base.rstrip("/")
         self.key = key
         self.timeout = timeout
 
     def request(self, path: str, body=None, method=None, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """Return the decoded response or structured transport failure without response headers."""
         return self.request_with_headers(path, body, method, timeout)[0]
 
     def request_with_headers(
@@ -67,19 +92,19 @@ class Client:
             return {"error_status": "unreachable"}, {}
 
     def get(self, path: str, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """Read a gateway path using the optional per-request timeout."""
         return self.request(path, timeout=timeout)
 
     def post(self, path: str, body, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """Send a JSON POST and return the decoded response or structured failure."""
         return self.request(path, body, "POST", timeout)
 
     def post_with_headers(self, path: str, body, timeout: float | None = None):
-        """Auto-generated docstring."""
+        """Send a JSON POST and retain lower-cased serving and routing response headers."""
         return self.request_with_headers(path, body, "POST", timeout)
 
     def patch(self, path: str, body):
-        """Auto-generated docstring."""
+        """Send a partial JSON update using the default gateway timeout."""
         return self.request(path, body, "PATCH")
 
 
@@ -221,7 +246,7 @@ def not_a_chat_model(result: dict) -> bool:
 
 
 def deployment_health_detail(
-    client: Client, model_id: str, timeout: float = 25
+    client: HealthReader, model_id: str, timeout: float = 25
 ) -> tuple[str, str]:
     """One health sample plus the lower-cased upstream error snippet, if any."""
     result = client.get(
@@ -232,8 +257,13 @@ def deployment_health_detail(
         body = result
 
     def reported(key: str) -> list[dict]:
-        """Auto-generated docstring."""
-        endpoints = body.get(key) or []
+        """Select endpoints for the requested deployment without borrowing another ID's report."""
+        endpoints = body.get(key)
+        if not isinstance(endpoints, list) or any(
+            not isinstance(endpoint, dict) for endpoint in endpoints
+        ):
+            return []
+        endpoints = [endpoint for endpoint in endpoints if isinstance(endpoint, dict)]
         # ``?model_id=`` already scopes the report, and LiteLLM omits the id
         # from each endpoint. Only filter when ids are actually present.
         scoped = [
@@ -300,7 +330,7 @@ def deployment_health_detail(
     return "unknown", ""
 
 
-def deployment_health(client: Client, model_id: str, timeout: float = 25) -> str:
+def deployment_health(client: HealthReader, model_id: str, timeout: float = 25) -> str:
     """One health sample for a single deployment.
 
     ``ok`` means the endpoint answered; ``rate_limited`` means it was a 429 or
@@ -350,7 +380,7 @@ DECISION_SYSTEMONE = {
 }
 
 
-def probe_decision_choice(client: Client, model: str):
+def probe_decision_choice(client: ProbeWriter, model: str):
     """Whether a deployment answers a real choice question.
 
     Two routes exist for the same capability: the OpenAI-shaped ``/v1/decisions``
@@ -378,7 +408,7 @@ def probe_decision_choice(client: Client, model: str):
     return False, last
 
 
-def probe_decision(client: Client, model: str):
+def probe_decision(client: ProbeWriter, model: str):
     """Whether a decision endpoint serves this model.
 
     A decision model answers a schema, not a chat turn, and the schema differs
@@ -403,10 +433,13 @@ def probe_decision(client: Client, model: str):
     return False, last
 
 
-def models(client: Client) -> list[dict]:
-    """Auto-generated docstring."""
+def models(client: RegistryReader) -> list[dict]:
+    """Read registry rows, returning no inventory when the response has an invalid shape."""
     payload = client.get("/model/info")
-    return payload.get("data", [])
+    rows = payload.get("data")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def _number(value) -> float | None:
@@ -455,7 +488,7 @@ def usage_free(usage: dict | None) -> bool | None:
     return True
 
 
-def probe_with_usage(client: Client, model: str):
+def probe_with_usage(client: ProbeWriter, model: str):
     """``probe`` plus the free/paid signal from the probe's ``usage`` object.
 
     The one-token probe is already the cheapest point at which the gateway
@@ -522,7 +555,7 @@ def measured_price(usage: dict | None) -> float | None:
 REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
-def supported_efforts(client: Client, model: str, levels=REASONING_LEVELS):
+def supported_efforts(client: ProbeWriter, model: str, levels=REASONING_LEVELS):
     """Effort rungs this deployment accepts, measured one tiny call at a time.
 
     A catalogue advertises the rungs a *model* is documented to take, while the
@@ -556,7 +589,7 @@ def supported_efforts(client: Client, model: str, levels=REASONING_LEVELS):
     return supported
 
 
-def supported_endpoints(client: Client, model: str):
+def supported_endpoints(client: ProbeWriter, model: str):
     """Which of the routed endpoints this deployment actually answers.
 
     Only chat and embeddings are probed: both are a single cheap round trip. An
@@ -599,6 +632,33 @@ def _post_with_headers(client, path: str, body, timeout: float):
     if isinstance(result, tuple) and len(result) == 2:
         return result
     return result, {}
+
+
+def verify_deployment(client, model_id: str) -> dict:
+    """Prove a no-cache chat answer came from the exact requested deployment.
+
+    A public group name or HTTP 200 is insufficient. Recovery requires the
+    gateway's serving-ID header and a nonempty choice, with no fallback or
+    unverifiable response allowed to authorize a write.
+    """
+    payload, headers = _post_with_headers(
+        client, "/v1/chat/completions",
+        {"model": model_id, "messages": [{"role": "user", "content": "Reply OK."}],
+         "max_tokens": 8, "cache": dict(NO_CACHE), "num_retries": 0},
+        timeout=PROBE_TIMEOUT,
+    )
+    if not isinstance(payload, dict) or payload.get("error_status") is not None:
+        return {"ok": False, "reason": "direct_request_failed"}
+    seen = {str(key).lower(): value for key, value in headers.items()} if isinstance(headers, dict) else {}
+    if seen.get("x-litellm-model-id") != model_id:
+        return {"ok": False, "reason": "deployment_identity_unproven"}
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {"ok": False, "reason": "direct_response_empty"}
+    message = choices[0].get("message")
+    if not isinstance(message, dict) or not message.get("content"):
+        return {"ok": False, "reason": "direct_response_empty"}
+    return {"ok": True, "deployment_id": model_id, "reason": "direct_pinned_response"}
 
 
 TOOL_PROBE_NAME = "auto_pool_probe"
@@ -672,7 +732,7 @@ def _better_unknown(current, candidate):
     )
 
 
-def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NONCE,
+def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROBE_NONCE,
                          methods=None):
     """Prove this deployment accepts tools and can emit a valid call.
 
@@ -876,7 +936,7 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
             "cause": "behaviour_unproven", "attempts": tried}
 
 
-def probe(client: Client, model: str):
+def probe(client: ProbeWriter, model: str):
     """One-token round trip that must be served by ``model`` itself.
 
     Returns ``(ok, reason)``. Any error (429/5xx/timeout), or a 200 answered by a
