@@ -1195,6 +1195,17 @@ def run(args) -> int:
     )
     if args.apply and tool_claim_report.get("patched"):
         rows = models(litellm)
+    # Missing cost metadata is repaired on every applied refresh, not only on
+    # the separate maintenance tick: a deployment without prices cannot be
+    # priced by the role/tier LP and stays unpriced until the next maintenance
+    # slot. The pass only fills deployments that carry no cost at all.
+    price_sync = price_sync_pass(
+        litellm, rows, catalog, apply=args.apply
+    )
+    if args.apply and any(
+        change.get("action") == "updated" for change in price_sync
+    ):
+        rows = models(litellm)
     clock.mark("tool_claims")
 
     # A one-token probe is a sample, not the truth about a busy model. Read the
@@ -1203,7 +1214,7 @@ def run(args) -> int:
     # log could not be read, which is treated as "possibly in use" so an outage
     # cannot silently empty the router.
     clock.mark("register")
-    in_use = in_use_models(recent_traffic(litellm))
+    in_use = in_use_models(recent_traffic(litellm, use_db=True))
     clock.mark("traffic")
 
     # Blocks are capacity, so the same probe that chooses a model keeps the flags
@@ -1557,9 +1568,11 @@ def run(args) -> int:
             if reason == "not_chat":
                 status[name] = "not_chat"
                 continue
-            if in_use is None or name in in_use:
+            if in_use is not None and name in in_use:
                 # Real traffic proves the model serves; a failed probe while it
                 # is busy must not move its role or narrow its deployments.
+                # Unknown traffic (unreadable log) is not evidence of life: a
+                # failed probe still removes the model from this run's pool.
                 status[name] = f"in_use;{reason}"
                 ok = True
             else:
@@ -1671,7 +1684,7 @@ def run(args) -> int:
         and (model := (row.get("litellm_params") or {}).get("model"))
     })
     clock.mark("aa")
-    effort_calibration = calibrate_effort(litellm, models=upstream)
+    effort_calibration = calibrate_effort(litellm, models=upstream, db=True)
     set_reasoning_multipliers(
         effort_calibration["multipliers"],
         effort_calibration.get("effort_baseline"),
@@ -1689,7 +1702,7 @@ def run(args) -> int:
         if (model := (row.get("litellm_params") or {}).get("model"))
         and not limits_is_router(row)
     })
-    limit_measurement = measure_limits(litellm, limit_upstream)
+    limit_measurement = measure_limits(litellm, limit_upstream, db=True)
     measured_limits = limit_measurement["limits"]
     deployment_limits = limit_measurement["deployment_limits"]
     # Every price in this run is weighted by what the log measured, not by a
@@ -1707,6 +1720,12 @@ def run(args) -> int:
         litellm, rows, measured_limits,
         deployments=deployment_limits, measured_wins=True,
     )
+    # Availability is a constraint of the role program too, not only of tier
+    # membership. A blocked or cooled group must not set a role floor or win a
+    # role on price; it is compiled to x=0 before any solve.
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
+    units = live_units(rows, cooled_ids)
+    unavailable = unavailable_groups(rows, cooled_ids)
     clock.mark("effort")
 
     # Link the measured population before any role is solved. Routing eligibility
@@ -1730,7 +1749,15 @@ def run(args) -> int:
         for effort, entry in variants.items():
             candidates[name][effort] = entry
     linked_population = link(population, role_dimensions, base_form, population)
-    _, measured_task_anchors = quality_evidence.dimension_anchors(linked_population)
+    # Task anchors are measured over the groups available this tick, not over
+    # cached models that are blocked, cooled down or depleted. The benchmark
+    # reference population above still drives the equating transform; the
+    # floor may not be set by a model no request can reach.
+    available_roles = {
+        name: variants for name, variants in linked_roles.items()
+        if name not in unavailable
+    }
+    _, measured_task_anchors = quality_evidence.dimension_anchors(available_roles)
 
     # Roles are one program, not four rankings: the pool's expected spend per
     # answered request is minimised with each role's measured quality vector,
@@ -1772,6 +1799,7 @@ def run(args) -> int:
             sources=base_models,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            unavailable=unavailable,
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
@@ -2001,9 +2029,7 @@ def run(args) -> int:
     exploration = exploration_groups(
         names, candidates, set(scored), stealth, free, rows, catalog,
     )
-    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
-    units = live_units(rows, cooled_ids)
-    unavailable = unavailable_groups(rows, cooled_ids)
+    task_tier_gaps: list[dict] = []
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2020,7 +2046,7 @@ def run(args) -> int:
             prices=group_prices,
             measured=measured_prices,
             scored_via=scored_via,
-            gaps=tier_gaps,
+            gaps=task_tier_gaps,
             mix=token_mix,
             evidence=capability_evidence,
             excluded=contract_excluded,
@@ -2031,6 +2057,70 @@ def run(args) -> int:
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
         )
+        # A partial task-scale link can certify some dimensions but leave a
+        # required construct unmeasured (for example an anchor inversion).
+        # Withholding every text tier then preserves an old live map that may
+        # contain blocked, depleted and score-unequal models. When task evidence
+        # exists but cannot fill the router's text tiers, relax explicitly to
+        # the measured aggregate dimension and report the withheld tiers; never
+        # keep a dead stale tier map silently.
+        task_relaxed = {}
+        if task_ladders:
+            for router_name in TIER_FLOORS:
+                if not task_ladders.get(router_name):
+                    continue
+                expected = set(TIER_FLOORS[router_name])
+                missing = sorted(expected - set(router_map.get(router_name, {})))
+                if missing:
+                    task_relaxed[router_name] = missing
+        if task_relaxed:
+            tier_gaps.extend(task_tier_gaps)
+            fallback_gaps: list[dict] = []
+            router_map = routers(
+                primary[0], premium[0], budget[0], runner_up, micro,
+                ladders=aggregate_ladders,
+                windows={name: input_window(rows, name) for name in aggregate_ladders},
+                specialized=media_specialized,
+                free_models=free,
+                floors=anchor_floors,
+                caps=anchor_caps,
+                task_ladders={},
+                task_floors={},
+                task_caps={},
+                anchors={},
+                prices=group_prices,
+                measured=measured_prices,
+                scored_via=scored_via,
+                gaps=fallback_gaps,
+                mix=token_mix,
+                evidence=capability_evidence,
+                excluded=contract_excluded,
+                constraints=tier_constraints,
+                merged=merged_survivors,
+                exploration=exploration,
+                unavailable=unavailable,
+                quality_floors=quality_floors,
+                effort_support=effort_supports(rows),
+            )
+            tier_gaps.extend(fallback_gaps)
+            for router_name, missing in task_relaxed.items():
+                tier_gaps.append({
+                    "router": router_name,
+                    "tier": None,
+                    "kept": sorted(router_map.get(router_name, {})),
+                    "relaxed": "task_scale_incomplete",
+                    "missing_tiers": missing,
+                    "reason": (
+                        "linked task scale could not fill every text tier; "
+                        "solved on the measured aggregate dimension instead"
+                    ),
+                })
+            task_anchor_gaps = {
+                name: gaps for name, gaps in task_anchor_gaps.items()
+                if name not in task_relaxed
+            }
+        else:
+            tier_gaps.extend(task_tier_gaps)
     except RuntimeError as error:
         if not str(error).startswith("membership_solver_failed:"):
             raise
@@ -2406,6 +2496,7 @@ def run(args) -> int:
             ],
         },
         "effort_calibration": effort_calibration,
+        "price_sync": price_sync,
         # A model measured under a different AA slug is named here, so "the
         # registry name and the benchmark page differ" is visible instead of
         # looking like a model AA never scored.

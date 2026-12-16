@@ -796,6 +796,22 @@ class RecentTrafficTest(unittest.TestCase):
         self.assertIn("end_date=2026-12-02", client.paths[0])
         self.assertIn("start_date=2026-11-30", client.paths[0])
 
+    def test_failed_attempts_are_not_live_traffic(self):
+        from datetime import datetime, timezone
+
+        client = self.SpendClient({"data": [
+            {"model_group": "depleted", "status": "failure",
+             "startTime": "2026-12-01T11:59:00+00:00"},
+            {"model_group": "depleted", "status": "failure",
+             "startTime": "2026-12-01T11:58:00+00:00"},
+            {"model_group": "healthy", "status": "success",
+             "startTime": "2026-12-01T11:58:00+00:00"},
+        ]})
+        traffic = quarantine.recent_traffic(
+            client, now=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual([item["model_group"] for item in traffic], ["healthy"])
+
     def test_an_unreadable_log_is_unknown_not_empty(self):
         class Broken:
             def get(self, path):

@@ -482,7 +482,10 @@ sql = (
     "    AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_effort%%') "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%prompt is too long%%' "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%context_length_exceeded%%' "
-    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%') AS permanent, "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%' "
+    "  AND NOT (COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
+    "    AND (COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%tool_choice%%' "
+    "      OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_content%%'))) AS permanent, "
     "COUNT(*) FILTER (WHERE status = 'failure' AND "
     "  COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%UnsupportedParamsError%%' "
@@ -626,9 +629,10 @@ def spend_failure_stats(
 def recent_traffic(
     client,
     window_minutes: int = IN_USE_WINDOW_MINUTES,
-    page_size: int = 1000,
-    max_pages: int = 5,
+    page_size: int = 500,
+    max_pages: int = 1,
     now: datetime | None = None,
+    use_db: bool = False,
 ) -> list[dict] | None:
     """Model groups that served real requests inside the window.
 
@@ -644,13 +648,28 @@ def recent_traffic(
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     cutoff = current - timedelta(minutes=window_minutes)
-    entries = _recent_entries(client, cutoff, page_size, max_pages, current)
+    entries = None
+    if use_db:
+        from .spend_logs import fetch, recent as recent_rows
+
+        rows = fetch(days=1, limit=2000, mode="traffic")
+        if rows is not None:
+            entries = recent_rows(rows, cutoff)
+    if entries is None:
+        entries = _recent_entries(client, cutoff, page_size, max_pages, current)
     if entries is None:
         return None
     groups: dict[str, dict] = {}
     for entry in entries:
         group = entry.get("model_group")
         if not group:
+            continue
+        # Failed attempts are not proof that the group is serving. A depleted
+        # model can be retried every minute and still fail every call; counting
+        # those rows as in-use protected it from the probe that should have
+        # quarantined it. Only successful completions are live traffic.
+        status = str(entry.get("status") or "success").lower()
+        if status not in ("success", "successful"):
             continue
         fact = groups.setdefault(
             group, {"model_group": group, "requests": 0, "last": ""}
@@ -693,7 +712,8 @@ def recent_routes(
 
 
 def _recent_entries(
-    client, cutoff: datetime, page_size: int, max_pages: int, current: datetime
+    client, cutoff: datetime, page_size: int, max_pages: int, current: datetime,
+    timeout: float = 8.0,
 ) -> list[dict] | None:
     """Spend-log rows newer than ``cutoff``, newest-first pages until exhausted."""
     found: list[dict] = []
@@ -705,7 +725,10 @@ def _recent_entries(
             "page_size": page_size,
             "exclude_internal_health_checks": "true",
         })
-        payload = client.get("/spend/logs/v2?" + params)
+        try:
+            payload = client.get("/spend/logs/v2?" + params, timeout=timeout)
+        except TypeError:
+            payload = client.get("/spend/logs/v2?" + params)
         if not isinstance(payload, dict) or payload.get("error_status") is not None:
             return None
         rows = payload.get("data") or []

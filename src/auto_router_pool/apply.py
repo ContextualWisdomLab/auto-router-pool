@@ -496,10 +496,12 @@ def validate(client, changes: list[dict]):
             {"complexity_router_config": change["config"]},
         )
         if result.get("valid") is not True:
-            detail = result.get("error") or result.get("detail")
-            message = f"server rejected {change['model_name']}"
-            if detail:
-                message = f"{message}: {detail}"
+            detail = (
+                result.get("error") or result.get("detail")
+                or result.get("errors") or result.get("message")
+                or json.dumps(result, ensure_ascii=False)
+            )
+            message = f"server rejected {change['model_name']}: {detail}"
             raise ValueError(message)
 
 

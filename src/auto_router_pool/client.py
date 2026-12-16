@@ -7,6 +7,7 @@ blocked or rate-limited model is a data point rather than a crash.
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -104,8 +105,25 @@ class Client:
         return self.request_with_headers(path, body, "POST", timeout)
 
     def patch(self, path: str, body):
-        """Send a partial JSON update using the default gateway timeout."""
-        return self.request(path, body, "PATCH")
+        """Send a partial JSON update, retrying a lost or stalled worker.
+
+        The public gateway balances across three LiteLLM workers.  A worker can
+        hold a stale update lock long enough to exceed the client timeout while
+        its siblings answer normally; a single timed-out PATCH therefore looked
+        like the router rejected the change.  Retry only transport/5xx failures
+        so a 4xx validation error still fails immediately.
+        """
+        last = {"error_status": "unreachable"}
+        for attempt in range(3):
+            last = self.request(path, body, "PATCH", timeout=45)
+            status = last.get("error_status") if isinstance(last, dict) else None
+            if status is None:
+                return last
+            if status not in ("unreachable", 502, 503, 504, 500):
+                return last
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        return last
 
 
 BUDGET_WORDS = (
@@ -714,6 +732,24 @@ def _tool_choice(method: str):
     return None
 
 
+def _request_shape_rejection(body) -> bool:
+    """A 400/422 caused by the request shape, not by missing tool support.
+
+    Kimi, for example, refuses a specified ``tool_choice`` while thinking is
+    enabled (``tool_choice 'specified' is incompatible with thinking enabled``)
+    and requires ``reasoning_content`` on assistant tool-call history. This is
+    an incompatibility of one probe method with the request, not evidence that
+    the deployment cannot call tools; another method may succeed and an all-
+    methods rejection stays unknown rather than a verified denial.
+    """
+    message = str(error_message(body) or "").lower()
+    if "reasoning_content" in message:
+        return True
+    return "tool_choice" in message and (
+        "thinking" in message or "incompatible" in message
+    )
+
+
 BEHAVIOUR_RANK = {
     "no_tool_call": 1,
     "missing_call_id": 2,
@@ -802,6 +838,14 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
             if status in (400, 422):
                 # This method's shape was refused. Another method may still be
                 # accepted, so keep the rejection as the verdict of last resort.
+                if _request_shape_rejection(first.get("error_body")):
+                    unknown = {"status": "unknown", "verified": False,
+                               "method": "tool_roundtrip",
+                               "probe_method": method,
+                               "reason": "request_shape_incompatible",
+                               "cause": "client_parameter_incompatible",
+                               **served}
+                    continue
                 rejected = {"status": "unsupported", "verified": True,
                             "method": "tool_roundtrip", "probe_method": method,
                             "reason": f"http_{status}", **served}

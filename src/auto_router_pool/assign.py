@@ -588,7 +588,8 @@ def roles(ladders: dict, previous: dict | None = None,
           gaps: list | None = None,
           sources: dict | None = None,
           quality_floors: dict | None = None,
-          effort_support: dict | None = None) -> dict[str, tuple | None]:
+          effort_support: dict | None = None,
+          unavailable=()) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -624,6 +625,7 @@ def roles(ladders: dict, previous: dict | None = None,
     plans: dict[str, tuple | None] = {
         role: None for role in ("premium", "primary", "runner_up", "budget")
     }
+    unavailable = set(unavailable or ())
     rungs = {
         name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
     }
@@ -644,11 +646,11 @@ def roles(ladders: dict, previous: dict | None = None,
     # widen the quality population or shrink the measured resolution.
     selectable_ladders = {
         name: choices for name, choices in ladders.items()
-        if name not in (sources or {})
+        if name not in (sources or {}) and name not in unavailable
     }
     selectable_peaks = {
         name: peak for name, peak in peaks.items()
-        if name not in (sources or {})
+        if name not in (sources or {}) and name not in unavailable
     }
     # Borrower-only groups are not selectable evidence: exclude them from the
     # quality population as well as the resolution calculation. Otherwise a
@@ -857,7 +859,7 @@ def roles(ladders: dict, previous: dict | None = None,
             },
             floors=floors,
             banned=[
-                name in excluded or name in unproven
+                name in excluded or name in unproven or name in unavailable
                 or ((levels := (effort_support or {}).get(name)) is not None
                     and rung["effort"] not in levels)
                 or any(dimension not in _scores(rung) for dimension in floors)
