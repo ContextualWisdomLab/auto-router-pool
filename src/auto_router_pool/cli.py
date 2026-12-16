@@ -114,6 +114,7 @@ from .pool import (
     free_models,
 )
 from .quarantine import (
+    blocked_recovery_sweep,
     TRIAGE_MARKER,
     budget_sweep,
     cliproxy_recovery_sweep,
@@ -1144,8 +1145,15 @@ def run(args) -> int:
     # later stage. A preview stays read-only unless the flag asks for the plan.
     catalog_sync = None
     if args.sync_catalog or args.apply:
+        # A group alias repeats its target's deployment row under the alias
+        # name; counting it inflates the registry ceiling and replans redirects.
+        alias_names = set(group_aliases or ())
+        catalog_rows = [
+            row for row in rows
+            if row.get("model_name") not in alias_names
+        ]
         catalog_sync = sync_catalog(
-            litellm, rows, settings.home, prices=catalog, apply=args.apply,
+            litellm, catalog_rows, settings.home, prices=catalog, apply=args.apply,
             banned=banned_models
         )
         if args.apply and catalog_sync.get("actions"):
@@ -1205,6 +1213,7 @@ def run(args) -> int:
     quarantine: list[dict] = []
     structure_quarantine: list[dict] = []
     live_failure_quarantine: list[dict] = []
+    blocked_recovery: list[dict] = []
     managed: set[str] = set()
     failure_report = spend_failure_report() if args.quarantine else {"available": False, "rows": []}
     if args.quarantine:
@@ -1218,6 +1227,17 @@ def run(args) -> int:
         if budget_quarantine and args.apply:
             rows = models(litellm)
         clock.mark("budget_quarantine")
+
+        # A recovered account or provider must not stay dark behind a stale
+        # credit/plain block. Only a direct ok health answer clears it.
+        blocked_recovery = blocked_recovery_sweep(
+            litellm, rows,
+            lambda model_id: deployment_health(litellm, model_id),
+            apply=args.apply, operator_bans=banned_models,
+        )
+        if blocked_recovery and args.apply:
+            rows = models(litellm)
+        clock.mark("blocked_recovery")
 
         # CLIProxyAPI multiplexes OAuth accounts behind one shared credential:
         # unblock deployments once new credentials or quota resets restore them.
@@ -2334,6 +2354,7 @@ def run(args) -> int:
         "structure_quarantine": structure_quarantine,
         "router_cooldowns": router_cooldowns,
         "budget_quarantine": budget_quarantine,
+        "blocked_recovery": blocked_recovery,
         "cliproxy_recovery": cliproxy_recovery,
         "live_failure_quarantine": live_failure_quarantine,
         "spend_failure_evidence": {

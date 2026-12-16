@@ -357,6 +357,31 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             catalog.plan({"m"}, {"m": entry("m")}, rows)
 
+    def test_non_strict_plan_skips_ambiguous_route_and_keeps_the_rest(self):
+        rows = [{"model_name": "m", "litellm_params": {},
+                 "model_info": {catalog.OWNER: catalog.OWNER}}] * 2
+        ambiguous = []
+        planned = catalog.plan(
+            {"m", "other"}, {"m": entry("m"), "other": entry("other")}, rows,
+            strict=False, ambiguous=ambiguous,
+        )
+        self.assertEqual([body["model_name"] for _, body in planned], ["other"])
+        self.assertEqual(ambiguous, ["m"])
+
+    def test_registry_ceiling_is_reported_separately_from_an_outage(self):
+        planned = [
+            ("create", {"model_name": "m", "litellm_params": {}, "model_info": {}}),
+        ]
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog, "fetch", return_value=({"a"}, {"a": {}})), \
+                mock.patch.object(catalog, "plan", return_value=planned), \
+                mock.patch.object(catalog, "MAX_DEPLOYMENTS", 0):
+            # Ceiling is checked in plan normally; sync must not hide a plan
+            # failure as catalogue_unavailable.
+            with mock.patch.object(catalog, "plan", side_effect=ValueError("registry ceiling would be exceeded")):
+                result = catalog.sync(None, [], Path(home), key="k")
+        self.assertEqual(result["error"], "registry_ceiling")
+
 
 class BatchTest(unittest.TestCase):
     def test_a_batch_named_model_is_registered_as_batch(self):

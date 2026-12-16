@@ -156,6 +156,70 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
     return actions
 
 
+STALE_CREDIT_MARKER = "experientiallabs_credit_blocked"
+
+
+def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False, *,
+                           operator_bans: AbstractSet[str] = frozenset(),
+                           workers: int = 8) -> list[dict]:
+    """Unblock deployments a direct health probe proves are answering.
+
+    Old credit sweeps wrote ``experientiallabs_credit_blocked`` and a plain
+    block, and several older automation paths left plain blocks behind. When
+    the account or endpoint recovers, those flags outlive the outage and remove
+    capacity an ``ok`` probe proves is available.
+
+    Only a deployment whose own health probe answers ``ok`` is recovered. A
+    credential-level budget is owned by ``budget_sweep``, and every other
+    marker is left to the sweep that wrote it; an operator ban and the manual
+    block marker are never cleared.
+    """
+    candidates: list[tuple[dict, dict]] = []
+    owned_markers = (
+        MARKER, TRIAGE_MARKER, BUDGET_MARKER, STRUCTURE_MARKER,
+        LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
+    )
+    for row in rows:
+        info = row.get("model_info") or {}
+        if not info.get("blocked") or not info.get("id"):
+            continue
+        if row.get("model_name") in operator_bans:
+            continue
+        if any(info.get(marker) for marker in owned_markers):
+            continue
+        candidates.append((row, info))
+    if not candidates:
+        return []
+    states = health_many(health, [info["id"] for _, info in candidates], workers=workers)
+    actions: list[dict] = []
+    for (row, info), state in zip(candidates, states):
+        if state != "ok":
+            continue
+        deployment = info["id"]
+        if apply:
+            result = client.post("/model/unblock", {"model_id": deployment})
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                actions.append({
+                    "model": row.get("model_name"), "deployment": deployment,
+                    "action": "failed",
+                    "detail": f"unblock_{result['error_status']}",
+                })
+                continue
+            if info.get(STALE_CREDIT_MARKER):
+                client.patch(
+                    f"/model/{deployment}/update",
+                    {"model_info": {STALE_CREDIT_MARKER: False}},
+                )
+        info["blocked"] = False
+        if info.get(STALE_CREDIT_MARKER) is not None:
+            info[STALE_CREDIT_MARKER] = False
+        actions.append({
+            "model": row.get("model_name"), "deployment": deployment,
+            "action": "unblocked", "reason": "health_recovered",
+        })
+    return actions
+
+
 STRUCTURE_MARKER = "auto_pool_structure_blocked"
 
 # An upstream that refuses the *model id itself* is not a flaky deployment: the
