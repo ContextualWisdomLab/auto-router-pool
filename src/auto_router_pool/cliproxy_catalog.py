@@ -516,7 +516,10 @@ def sync(
         retired = retirements.retired_now(home)
     except (OSError, ValueError):
         return sync_report(home, {"skipped": "retirements_unreadable"})
-    selected = Config.from_env()
+    try:
+        selected = Config.from_env()
+    except CatalogSyncError as error:
+        return sync_report(home, {"skipped": _safe_error(str(error))})
     credentials_response = client.get("/credentials")
     credentials = (
         credentials_response.get("credentials")
