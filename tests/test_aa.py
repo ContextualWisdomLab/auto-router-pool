@@ -417,6 +417,20 @@ class SlugResolutionTest(unittest.TestCase):
             self.assertEqual(aa.resolved_slug("provider-name"), "canonical-name")
             self.assertEqual(aa.resolved_slug("unknown-model"), "unknown-model")
 
+    def test_provider_subpages_are_not_model_candidates_or_cached_identities(self):
+        """A providers URL must not create ambiguity with its actual model page."""
+        from unittest.mock import patch
+
+        urls = ("known-model", "known-model/providers", "known-model/benchmarks")
+        xml = "<urlset>" + "".join(
+            f"<url><loc>https://example.test/models/{slug}</loc></url>" for slug in urls
+        ) + "</urlset>"
+        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True):
+            self.assertEqual(aa.model_index(fetch=lambda _: xml), {"known-model"})
+        self.assertEqual(aa.resolve_slug("known-model-provider", set(urls)), ("known-model", "resolved"))
+        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set(urls)}, clear=True):
+            self.assertEqual(aa.model_index(fetch=lambda _: "<urlset/>"), {"known-model"})
+
     def test_a_404_retries_the_resolved_slug(self):
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
                           "price1mInputTokens": 1, "price1mOutputTokens": 4}])

@@ -470,10 +470,11 @@ def _is_model_page(slug: str) -> bool:
 
     The sitemap lists ``/models/nvidia`` alongside ``/models/nvidia-...``, and the
     prefix rule below would read a registered ``nvidia-nemotron-nano-3-30b`` as an
-    extension of the creator overview. A model page is always ``creator-model``,
-    so a dash-less slug is a creator index and never carries a score.
+    extension of the creator overview. The existing creator-disambiguation rule
+    requires a hyphenated slug. Nested provider/benchmark URLs are not model
+    identity pages and cannot enter resolution or its cached index.
     """
-    return "-" in slug
+    return "-" in slug and "/" not in slug
 
 
 def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
@@ -485,7 +486,7 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     rather than an empty one, because "no slugs" would turn every model into
     ``no_aa_entry``.
     """
-    cached = _cached_slugs()
+    cached = {slug for slug in _cached_slugs() if _is_model_page(slug)}
     fetched = _index_cache.get("fetched")
     if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
         return cached
