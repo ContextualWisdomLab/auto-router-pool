@@ -173,6 +173,7 @@ def search_endpoint(entry: dict) -> str | None:
 DROP_PARAM = "prompt_cache_key"
 DROP_PROVIDERS = frozenset({"gemini", "anthropic", "zai", "xai"})
 DROP_NAME_TOKENS = ("gemini", "claude", "glm", "grok")
+REASONING_PARAM = "reasoning_effort"
 
 
 def load_key(home: Path, environ=None) -> str | None:
@@ -378,6 +379,31 @@ def prompt_cache_drop(params: dict) -> dict:
     if DROP_PARAM in drop:
         return params
     return {**params, "additional_drop_params": drop + [DROP_PARAM]}
+
+
+def reasoning_effort_allowed(params: dict, info: dict) -> dict:
+    """Let LiteLLM pass ``reasoning_effort`` when metadata declares it.
+
+    LiteLLM validates a request parameter against its static provider/model
+    map and raises ``UnsupportedParamsError`` for a model it does not know,
+    even when the model card and the public catalogue record its effort levels.
+    Registering that metadata without allowing the parameter leaves a tier
+    whose every request fails. An explicit ``supported_openai_params`` list
+    without ``reasoning_effort`` is negative evidence and stays respected.
+    """
+    declared = info.get("supported_openai_params")
+    if isinstance(declared, list) and declared:
+        if REASONING_PARAM not in {str(item) for item in declared}:
+            return params
+    elif info.get("supports_reasoning") is not True and not info.get("reasoning_effort_levels"):
+        return params
+    allowed = [
+        item for item in (params.get("allowed_openai_params") or [])
+        if isinstance(item, str)
+    ]
+    if REASONING_PARAM in allowed:
+        return params
+    return {**params, "allowed_openai_params": allowed + [REASONING_PARAM]}
 
 
 def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict | None):
@@ -710,6 +736,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             value = model.get(field)
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 info[field] = value
+        params = reasoning_effort_allowed(params, info)
         if previous:
             info["id"] = previous.get("model_info", {}).get("id")
         if public_slug in planned_names:
@@ -845,10 +872,10 @@ def _attributed(record: dict, identifier: str) -> bool:
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
+        effort_probe,
         probe_tool_roundtrip,
         probe_with_usage,
         supported_endpoints,
-        supported_efforts,
     )
 
     ok, reason, _ = probe_with_usage(client, name)
@@ -856,8 +883,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
         return {"remove": reason == "unavailable_404", "reason": reason}
+    effort = effort_probe(client, name)
     measured: dict = {
-        "levels": supported_efforts(client, name),
+        "levels": effort["levels"],
+        "levels_complete": effort["complete"],
         "endpoints": supported_endpoints(client, name),
     }
     # Text output and tool calling are independent dimensions. Only a verified
@@ -881,7 +910,9 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 def _store_capabilities(client, name: str, identifier: str, measured: dict) -> dict:
     """Write the measured keys back, reporting what could not be written."""
     patch: dict = {"model_info": {"id": identifier}}
-    if measured["levels"]:
+    if measured.get("levels_complete", True):
+        # An empty list is measured negative evidence: this deployment accepts
+        # no effort rung and must replace any inherited catalogue ladder.
         patch["model_info"]["reasoning_effort_levels"] = measured["levels"]
     if measured["endpoints"]:
         patch["model_info"]["supported_endpoints"] = measured["endpoints"]
@@ -891,6 +922,8 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
     record = {"model": name, "action": "capabilities",
               "effort_levels": measured["levels"],
               "endpoints": measured["endpoints"]}
+    if not measured.get("levels_complete", True):
+        record["effort_detail"] = "deferred_transient"
     if tool.get("verified"):
         record["tool_calling"] = tool["status"]
     if measured.get("tool_attribution"):

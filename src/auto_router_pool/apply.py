@@ -47,7 +47,8 @@ def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
         info = row.get("model_info") or {}
         levels = info.get("reasoning_effort_levels")
         params = info.get("supported_openai_params")
-        if isinstance(levels, list) and levels:
+        if isinstance(levels, list):
+            # An explicit empty list is measured negative evidence, not absence.
             values = {
                 str(level)
                 for level in levels

@@ -357,22 +357,23 @@ def plan(
     selected = eligible[:max(0, config.max_per_run - len(actions))]
     creates = 0
     for upstream, public in selected:
+        info = {
+            **({"mode": modes[upstream]} if upstream in modes else {}),
+            "base_model": public,
+            "litellm_provider": provider,
+            OWNER_MARKER: OWNER_VALUE,
+            "cliproxy_upstream_model": upstream,
+        }
         body = {
             "model_name": public,
-            "litellm_params": catalog.prompt_cache_drop({
+            "litellm_params": catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
                 "model": _route_model(provider, upstream),
                 "custom_llm_provider": provider,
                 "api_base": transport_base,
                 "litellm_credential_name": config.credential,
                 "order": 1,
-            }),
-            "model_info": {
-                **({"mode": modes[upstream]} if upstream in modes else {}),
-                "base_model": public,
-                "litellm_provider": provider,
-                OWNER_MARKER: OWNER_VALUE,
-                "cliproxy_upstream_model": upstream,
-            },
+            }), info),
+            "model_info": info,
         }
         actions.append({"action": "create", "upstream": upstream, "body": body})
         creates += 1

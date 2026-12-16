@@ -41,18 +41,23 @@ def prompt_cache_drop_pass(client, rows: list[dict], apply: bool = False) -> lis
     changes = []
     for row in rows:
         params = row.get("litellm_params") or {}
+        info = row.get("model_info") or {}
         dropped = catalog.prompt_cache_drop(params)
-        if dropped is params:
+        allowed = catalog.reasoning_effort_allowed(dropped, info)
+        fields: dict = {}
+        if dropped is not params:
+            fields["additional_drop_params"] = dropped["additional_drop_params"]
+        if allowed is not dropped:
+            fields["allowed_openai_params"] = allowed["allowed_openai_params"]
+        if not fields:
             continue
-        identifier = (row.get("model_info") or {}).get("id")
+        identifier = info.get("id")
         if not identifier:
             continue
         if apply:
             result = client.patch(
                 f"/model/{urllib.parse.quote(identifier, safe='')}/update",
-                {"litellm_params": {
-                    "additional_drop_params": dropped["additional_drop_params"],
-                }},
+                {"litellm_params": fields},
             )
             if result.get("error_status") is not None:
                 changes.append({

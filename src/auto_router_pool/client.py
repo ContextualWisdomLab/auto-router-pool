@@ -555,16 +555,16 @@ def measured_price(usage: dict | None) -> float | None:
 REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
-def supported_efforts(client: ProbeWriter, model: str, levels=REASONING_LEVELS):
-    """Effort rungs this deployment accepts, measured one tiny call at a time.
+def effort_probe(client: ProbeWriter, model: str, levels=REASONING_LEVELS):
+    """Measured effort rungs plus whether the whole ladder was answered.
 
     A catalogue advertises the rungs a *model* is documented to take, while the
     deployment in front of it may be an older build, a proxy that drops the
     field, or a provider that rejects ``xhigh``. A rung is recorded only when a
     one-token call with that effort answered; a validation error means this
     deployment does not take it. Any other failure (429, 5xx, timeout) says
-    nothing about the remaining rungs, so the loop stops instead of recording
-    a false negative from a rate limit.
+    nothing about the remaining rungs, so ``complete`` is false and the caller
+    must not store the partial list as a negative measurement.
     """
     supported = []
     for level in levels:
@@ -585,8 +585,13 @@ def supported_efforts(client: ProbeWriter, model: str, levels=REASONING_LEVELS):
             continue
         if status in (400, 422):
             continue
-        break
-    return supported
+        return {"levels": supported, "complete": False, "status": status}
+    return {"levels": supported, "complete": True}
+
+
+def supported_efforts(client: ProbeWriter, model: str, levels=REASONING_LEVELS):
+    """Effort rungs this deployment accepts, measured one tiny call at a time."""
+    return effort_probe(client, model, levels)["levels"]
 
 
 def supported_endpoints(client: ProbeWriter, model: str):
