@@ -738,6 +738,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
         name for name, group in grouped_rows.items()
         if group and all((row.get("model_info") or {}).get("blocked") for row in group)
     )
+
     intended_tiers = planned_tiers or {
         row["model_name"]: {
             tier: [(member, None) for member in members]
@@ -773,7 +774,13 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             edge = (source, target)
             stale_managed = edge in old_owned and edge not in wanted_handoffs
             unavailable_edge = source in active_unavailable or target in active_unavailable
-            if stale_managed or unavailable_edge:
+            # A fallback endpoint or source with no deployment at all is a dead
+            # edge: LiteLLM resolves the name, finds nothing and returns a
+            # routing error on every retry. Remove it like an unavailable group.
+            missing_deployment = (
+                not grouped_rows.get(source) or not grouped_rows.get(target)
+            )
+            if stale_managed or unavailable_edge or missing_deployment:
                 targets.remove(target)
                 pruned.append({"source": source, "target": target})
         if not targets:

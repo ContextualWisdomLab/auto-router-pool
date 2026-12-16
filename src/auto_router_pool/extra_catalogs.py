@@ -2495,7 +2495,7 @@ def plan_credential_models(
     max_per_credential: int = CREDENTIAL_PER_CAP,
 ) -> list[tuple[str, dict]]:
     """Plan LiteLLM deployments for eligible models discovered on a credential."""
-    if not isinstance(existing, list) or len(existing) > CREDENTIAL_MAX:
+    if not isinstance(existing, list):
         raise ValueError("invalid registry or registry exceeds its ceiling")
     prices = prices or {}
     retired = retired or set()
@@ -2706,7 +2706,15 @@ def plan_credential_models(
             creates += 1
         planned.append((action, body))
 
-    if len(existing) + creates > CREDENTIAL_MAX:
+    # The ceiling bounds this credential's own auto-synced family. Comparing it
+    # with the whole registry disabled discovery once the pool grew past the
+    # limit: every new credential reported the ceiling error and added nothing.
+    owned_total = sum(
+        1 for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and (row.get("model_info") or {}).get("credential_auto_sync") == CREDENTIAL_OWNER
+    )
+    if owned_total + creates > CREDENTIAL_MAX:
         raise ValueError("registry ceiling would be exceeded")
     return planned
 
