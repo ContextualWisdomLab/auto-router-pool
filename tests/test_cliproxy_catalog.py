@@ -332,6 +332,23 @@ def test_invalid_transport_refuses_before_using_saved_credential():
     discover.assert_not_called()
 
 
+def test_invalid_runtime_limits_persist_a_refusal_before_credential_access():
+    """Bad operator configuration cannot crash the tick or leave a stale success report."""
+    import json
+
+    for variable in ("CLIPROXY_MAX_PER_RUN", "CLIPROXY_MAX_REGISTRY"):
+        for value in ("zero", "0", "-1"):
+            client = Mock()
+            discover = Mock()
+            with TemporaryDirectory() as home, patch.dict("os.environ", {variable: value}):
+                report = sync(client, Path(home), [], discover=discover)
+                assert report == {"skipped": "catalogue_validation_failed"}
+                assert json.loads((Path(home) / "cliproxy-catalog-sync-report.json").read_text()) == report
+            client.get.assert_not_called()
+            client.post.assert_not_called()
+            discover.assert_not_called()
+
+
 def test_runtime_limits_are_positive_integers_and_have_defaults():
     """Bad work limits refuse configuration rather than silently changing scope."""
     assert Config.from_env({}).max_per_run == 32
