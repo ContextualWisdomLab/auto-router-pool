@@ -316,13 +316,13 @@ def cursor_payload(match: dict, prices: dict) -> dict:
         "pricing_estimate": "Publisher API estimate; not Cursor invoice",
         "cap_origin": "Bridge current registry defaults, conservatively bounded; not upstream guarantee",
     })
-    params = catalog.prompt_cache_drop({
+    params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
         "model": handler + "/" + match["upstream"],
         "custom_llm_provider": handler,
         "api_base": endpoint,
         "litellm_credential_name": CURSOR_CREDENTIAL,
         "order": 3,
-    })
+    }), info)
     return {"model_name": match["public"], "litellm_params": params, "model_info": info}
 
 
@@ -710,13 +710,13 @@ def plan_anthropic(models, existing, prices, retired):
             for field in ("input_cost_per_token", "output_cost_per_token"):
                 if isinstance(price.get(field), (int, float)) and not isinstance(price[field], bool):
                     info[field] = price[field]
-        params = catalog.prompt_cache_drop({
+        params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
             "model": "anthropic/" + identifier,
             "custom_llm_provider": "anthropic",
             "api_base": ANTHROPIC_API,
             "litellm_credential_name": ANTHROPIC_CREDENTIAL,
             "order": order,
-        })
+        }), info)
         if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
             raise ValueError("official route contains a static credential for " + identifier)
         body = {"model_name": identifier, "litellm_params": params, "model_info": info}
@@ -1128,13 +1128,13 @@ def plan_cliproxy_route(
     })
     if previous:
         info["id"] = previous["model_info"]["id"]
-    params = catalog.prompt_cache_drop({
+    params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
         "model": provider + "/" + upstream,
         "custom_llm_provider": provider,
         "api_base": configured_base + api_path,
         "litellm_credential_name": CLIPROXY_CREDENTIAL,
         "order": order,
-    })
+    }), info)
     if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
         raise ValueError("CLIProxyAPI route contains a static credential")
     body = {"model_name": public_model, "litellm_params": params, "model_info": info}
@@ -1642,7 +1642,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         if isinstance(caps, list) and "tool_use" in caps:
             info["supports_function_calling"] = True
 
-        params = catalog.prompt_cache_drop({
+        params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
             "model": "lm_studio/" + upstream_id,
             "custom_llm_provider": "lm_studio",
             "api_base": api_base,
@@ -1650,7 +1650,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "order": order,
-        })
+        }), info)
         if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
             raise ValueError("LM Studio route contains a static credential for " + upstream_id)
 
@@ -2660,7 +2660,7 @@ def plan_credential_models(
         }
         if effective_base and custom_provider not in ("openrouter", "gemini"):
             params_raw["api_base"] = effective_base
-        params = catalog.prompt_cache_drop(params_raw)
+        params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop(params_raw), info)
         if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
             raise ValueError("credential route contains a static credential for " + uid)
 
@@ -3009,6 +3009,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             }
             if credential:
                 create_params["litellm_credential_name"] = credential
+            create_params = catalog.reasoning_effort_allowed(create_params, info)
             actions.append(("create", {
                 "model_name": public,
                 "litellm_params": create_params,
@@ -3033,6 +3034,10 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             if params.get(key) != value:
                 params[key] = value
                 changed = True
+        allowed = catalog.reasoning_effort_allowed(params, merged)
+        if allowed is not params:
+            params = allowed
+            changed = True
         actions.append(("update" if changed else "unchanged",
                         {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
                          "litellm_params": params, "model_info": merged}
