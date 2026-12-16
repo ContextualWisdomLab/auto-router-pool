@@ -963,6 +963,10 @@ def roles(ladders: dict, previous: dict | None = None,
                 "program": "roles",
                 "relaxed": "infeasible",
                 "roles": sorted(goals),
+                "quality_diagnostics": {
+                    role: optimize.quality_conflict(goal)
+                    for role, goal in programs.items()
+                },
             })
         raise RoleAssignmentFailed(
             "role_assignment_no_solution:" + "+".join(sorted(goals))
