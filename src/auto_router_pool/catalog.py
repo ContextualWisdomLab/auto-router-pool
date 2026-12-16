@@ -529,7 +529,8 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=(), removed=(), banned=()) -> list[tuple[str, dict]]:
+         retired=(), removed=(), banned=(), *, strict: bool = True,
+         ambiguous: list[str] | None = None) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones
@@ -541,13 +542,23 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     retired = set(retired) | set(removed)
     banned = set(banned)
     planned: list[tuple[str, dict]] = []
-    planned_names: set[str] = set()
+    planned_names: set[tuple[str, str]] = set()
+    planned_orders: dict[str, int] = {}
     creates = 0
     for slug in sorted(auth_ids):
         if slug in retired:
             continue
         entry = public.get(slug)
-        public_slug = strip_routing_suffix(slug)
+        free = slug.endswith(":free")
+        # A free route for a model already served under its base slug belongs
+        # to the same group: suffix is not identity, and ``order`` picks the
+        # first route. The base slug supplies the canonical group name.
+        base_slug = slug.removesuffix(":free") if free else ""
+        public_slug = (
+            strip_routing_suffix(base_slug)
+            if free and base_slug in auth_ids
+            else strip_routing_suffix(slug)
+        )
         # The authenticated endpoint may qualify an id with its provider
         # (``openai/gpt-5``) while the public catalogue keys the same model by
         # its canonical slug (``gpt-5``). Resolve the public row before the
@@ -570,7 +581,6 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
         # and the base entry supplies the metadata, so only derive that case.
-        free = slug.endswith(":free")
         if entry is None:
             if not free or slug.removesuffix(":free") not in public:
                 continue
@@ -591,17 +601,30 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             continue
 
         same = [row for row in rows if row.get("model_name") == public_slug]
+
+        def route_for(row):
+            route = str((row.get("litellm_params") or {}).get("model") or "")
+            return not route or route == slug or route.endswith("/" + slug)
+
         owned = [
             row for row in same
-            if (row.get("model_info") or {}).get(OWNER) == OWNER
+            if (row.get("model_info") or {}).get(OWNER) == OWNER and route_for(row)
         ]
         legacy = [
             row for row in same
             if (row.get("model_info") or {}).get("experientiallabs_sync") == LEGACY_OWNER
             and (row.get("litellm_params") or {}).get("litellm_credential_name") == CREDENTIAL
+            and route_for(row)
         ]
         if len(owned) > 1 or len(legacy) > 1:
-            raise ValueError("ambiguous owned route for " + slug)
+            if strict:
+                raise ValueError("ambiguous owned route for " + slug)
+            # Duplicate owned rows are registry debt, not a reason to abandon
+            # every other catalogue model. Report the group so dedupe can
+            # resolve it; a strict caller still gets the error.
+            if ambiguous is not None:
+                ambiguous.append(slug)
+            continue
         # Media deployments are not probed, so a second route cannot be proven
         # alive the way a chat guest is. A media group registered by someone
         # else is left alone; one this stage owns is still updated in place.
@@ -613,14 +636,16 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         previous = (owned or legacy or (same if batch else []) or [None])[0]
         if previous is None:
             order = max(
-                (
+                [
                     row.get("litellm_params", {}).get("order", 1)
                     for row in same
-                ),
+                ]
+                + [planned_orders.get(public_slug, 0)],
                 default=0,
             ) + 1
         else:
             order = previous.get("litellm_params", {}).get("order", 1)
+        planned_orders[public_slug] = max(planned_orders.get(public_slug, 0), int(order))
 
         publisher, transport = resolve_publisher(slug, model, provider_route, prices)
         if not isinstance(transport, str) or not transport:
@@ -739,9 +764,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         params = reasoning_effort_allowed(params, info)
         if previous:
             info["id"] = previous.get("model_info", {}).get("id")
-        if public_slug in planned_names:
+        route_key = (public_slug, str(params.get("model") or ""))
+        if route_key in planned_names:
             continue
-        planned_names.add(public_slug)
+        planned_names.add(route_key)
         body = {"model_name": public_slug, "litellm_params": params, "model_info": info}
         if previous and info.get("id"):
             action = "unchanged" if _same(previous, body) else "update"
@@ -1140,7 +1166,6 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
     except RuntimeError as error:
         category = str(error)
         if category in {"credential_unavailable", "credentials_unavailable",
@@ -1152,6 +1177,23 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
     except (OSError, ValueError, urllib.error.URLError):
         return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+    ambiguous: list[str] = []
+    try:
+        planned = plan(
+            set(auth_ids) | batch_ids, public, rows, prices, retired, removed,
+            banned, strict=False, ambiguous=ambiguous,
+        )
+    except ValueError as error:
+        detail = str(error)
+        if detail == "registry ceiling would be exceeded":
+            return {
+                "source": "experientiallabs", "error": "registry_ceiling",
+                "rows": len(rows), "ceiling": MAX_DEPLOYMENTS,
+            }
+        return {
+            "source": "experientiallabs", "error": "catalogue_plan_failed",
+            "detail": detail,
+        }
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
@@ -1162,6 +1204,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "create": sum(action == "create" for action, _ in planned),
         "update": sum(action == "update" for action, _ in planned),
         "unchanged": sum(action == "unchanged" for action, _ in planned),
+        "ambiguous": sorted(set(ambiguous)),
         # Kept out of discovery because the upstream answered 404 for them.
         "removed_recently": sorted(removed),
     }

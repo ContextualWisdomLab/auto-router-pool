@@ -136,6 +136,56 @@ class BudgetSweepTest(unittest.TestCase):
         self.assertEqual(client.calls, [])
 
 
+class BlockedRecoverySweepTest(unittest.TestCase):
+    def test_a_healthy_stale_credit_block_is_unblocked_and_marker_cleared(self):
+        stale = row("a", "1", blocked=True)
+        stale["model_info"]["experientiallabs_credit_blocked"] = True
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True
+        )
+        self.assertEqual([item["action"] for item in actions], ["unblocked"])
+        self.assertFalse(stale["model_info"]["blocked"])
+        self.assertFalse(stale["model_info"]["experientiallabs_credit_blocked"])
+        self.assertEqual([call[1] for call in client.calls if call[0] == "POST"],
+                         ["/model/unblock"])
+        self.assertEqual(client.calls[-1][0], "PATCH")
+
+    def test_a_healthy_plain_block_is_unblocked_but_failed_probe_is_kept(self):
+        blocked = row("a", "1", blocked=True)
+        blocked["model_info"]["experientiallabs_credit_blocked"] = False
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], lambda _: "unhealthy", apply=True
+        )
+        self.assertEqual(actions, [])
+        self.assertTrue(blocked["model_info"]["blocked"])
+        self.assertNotIn("POST", [call[0] for call in client.calls])
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], lambda _: "ok", apply=True
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")
+        self.assertFalse(blocked["model_info"]["blocked"])
+        self.assertEqual(client.calls[-1][1], "/model/unblock")
+
+    def test_operator_bans_and_other_sweeps_are_not_overridden(self):
+        manual = row("a", "1", blocked=True)
+        manual["model_info"]["auto_pool_manual_block"] = True
+        budget = budget_row("b", "2", blocked=True, marked=True)
+        banned = row("c", "3", blocked=True)
+        calls = []
+        def healthy(mid):
+            calls.append(mid)
+            return "ok"
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [manual, budget, banned], healthy, apply=True,
+            operator_bans={"c"},
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(calls, [])
+        self.assertTrue(all(r["model_info"]["blocked"] for r in (manual, budget, banned)))
+
+
 class SweepTest(unittest.TestCase):
     def test_group_success_only_clears_synthetic_until_triage_health_recovers(self):
         triaged = row("g", "triage", blocked=True)

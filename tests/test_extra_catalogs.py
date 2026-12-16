@@ -1239,6 +1239,39 @@ class UnusedCredentialsTest(unittest.TestCase):
         self.assertEqual(result[0][0], "create")
         self.assertNotIn(result[0][1]["model_name"], names)
 
+    def test_openrouter_utc_pricing_overrides_choose_the_active_rate(self):
+        from datetime import datetime, timezone
+
+        card = {
+            "id": "deepseek/deepseek-v4.1-flash-1214",
+            "mode": "chat",
+            "pricing": {
+                "prompt": "0.00000015",
+                "completion": "0.0000006",
+                "input_cache_read": "0.000000003",
+                "overrides": [{
+                    "utc_days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                    "utc_start": 100, "utc_end": 400,
+                    "prompt": "0.0000003", "completion": "0.0000012",
+                    "input_cache_read": "0.000000006",
+                }],
+            },
+        }
+        monday_peak = datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc)
+        with mock.patch.object(
+            extra.pricing, "_utc_moment", return_value=monday_peak,
+        ):
+            planned = extra.plan_credential_models(
+                "OpenRouter", "openrouter", "", [card], [],
+            )
+        _, body = planned[0]
+        params = body["litellm_params"]
+        self.assertEqual(params["input_cost_per_token"], 0.0000003)
+        self.assertEqual(params["output_cost_per_token"], 0.0000012)
+        self.assertEqual(params["cache_read_input_token_cost"], 0.000000006)
+        schedule = body["model_info"]["pricing_overrides"]
+        self.assertEqual(schedule["overrides"][0]["utc_start"], 100)
+
     def test_routing_suffixes_are_stripped_from_discovered_names(self):
         models = [
             {"id": "openai/gpt-4o-openrouter", "mode": "chat"},
