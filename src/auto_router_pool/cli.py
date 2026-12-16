@@ -74,6 +74,7 @@ from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
 from .maintenance import (
     chat_only_transport_pass,
+    case_normalize_pass,
     context_sync_pass,
     effort_suffix_pass,
     health_report,
@@ -81,6 +82,7 @@ from .maintenance import (
     prompt_cache_drop_pass,
     provider_prefix_pass,
     routing_suffix_pass,
+    router_metadata_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
     cooldown_lookup,
@@ -965,8 +967,15 @@ def run(args) -> int:
             output["routing_suffix"] = routing_suffix_pass(
                 litellm, rows, apply=args.apply
             )
+            output["case_normalize"] = case_normalize_pass(
+                litellm, rows, apply=args.apply
+            )
+            output["router_metadata"] = router_metadata_pass(
+                litellm, rows, apply=args.apply
+            )
             if args.apply and any(
-                change["action"] == "updated" for change in output["routing_suffix"]
+                change["action"] == "updated"
+                for change in output["routing_suffix"] + output["case_normalize"]
             ):
                 rows = models(litellm)
             output["context_sync"] = context_sync_pass(
@@ -1144,10 +1153,20 @@ def run(args) -> int:
     # upstream catalogue carries but the gateway does not is invisible to every
     # later stage. A preview stays read-only unless the flag asks for the plan.
     catalog_sync = None
+    case_changes: list[dict] = []
+    router_changes: list[dict] = []
     if args.sync_catalog or args.apply:
         # A group alias repeats its target's deployment row under the alias
         # name; counting it inflates the registry ceiling and replans redirects.
         alias_names = set(group_aliases or ())
+        case_changes = case_normalize_pass(
+            litellm, rows, apply=args.apply, aliases=alias_names,
+        )
+        if args.apply and any(change.get("action") == "updated" for change in case_changes):
+            rows = models(litellm)
+        router_changes = router_metadata_pass(litellm, rows, apply=args.apply)
+        if args.apply and any(change.get("action") == "updated" for change in router_changes):
+            rows = models(litellm)
         catalog_rows = [
             row for row in rows
             if row.get("model_name") not in alias_names
@@ -1384,6 +1403,13 @@ def run(args) -> int:
     # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
     # cannot see either: rebuild it under the canonical name (ADR 0008).
     routing_suffix_drift = bool(suffix_drift(rows, ROUTERS))
+    case_drift = any(
+        isinstance(row, dict)
+        and row.get("model_name") not in ROUTERS
+        and str(row.get("model_name") or "") not in set(group_aliases or ())
+        and str(row.get("model_name") or "").lower() != str(row.get("model_name") or "")
+        for row in rows
+    )
     if (
         args.watch
         and frozen_quality is None
@@ -1396,6 +1422,7 @@ def run(args) -> int:
         and not retirement_drift
         and not alias_drift
         and not routing_suffix_drift
+        and not case_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
@@ -2067,7 +2094,7 @@ def run(args) -> int:
         task_relaxed = {}
         if task_ladders:
             for router_name in TIER_FLOORS:
-                if not task_ladders.get(router_name):
+                if router_name not in task_ladders:
                     continue
                 expected = set(TIER_FLOORS[router_name])
                 missing = sorted(expected - set(router_map.get(router_name, {})))
@@ -2427,6 +2454,8 @@ def run(args) -> int:
         "batch_models": batch_models(rows),
         "guests": guest_results,
         "catalog_sync": catalog_sync,
+        "case_normalize": case_changes,
+        "router_metadata": router_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
         "default_model": {"model": default, **default_note},

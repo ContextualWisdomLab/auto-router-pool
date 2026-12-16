@@ -709,3 +709,65 @@ class NonTokenCostSyncTest(unittest.TestCase):
         changes = maintenance.price_sync_pass(object(), [row], prices, apply=False)
         self.assertEqual(len(changes), 1)
         self.assertEqual(changes[0]["costs"], {"ocr_cost_per_page": 0.002})
+
+
+class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
+    def test_mixed_case_group_is_lowercased_and_collision_merges(self):
+        rows = [
+            row("DeepSeek-V4", "upper", model="openai/DeepSeek-V4"),
+            row("deepseek-v4", "lower", model="openai/deepseek-v4"),
+            row("auto", "router", model="auto_router/complexity_router",
+                complexity_router_config={"tiers": {"T": ["deepseek-v4"]}}),
+        ]
+        client = FakeClient()
+        changes = maintenance.case_normalize_pass(
+            client, rows, apply=True, aliases=("alias-route",)
+        )
+        self.assertEqual(changes, [{
+            "model": "DeepSeek-V4", "deployment": "upper",
+            "action": "updated", "from": "DeepSeek-V4",
+            "to": "deepseek-v4", "merged": True,
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/upper/update", {"model_name": "deepseek-v4"}),
+        ])
+
+    def test_router_metadata_neutralizes_claims_and_maximizes_limits(self):
+        rows = [
+            row("member", "m1", model="openai/member"),
+            row("auto", "r1", model="auto_router/complexity_router",
+                complexity_router_config={
+                    "tiers": {"T": ["member", "missing"]},
+                    "default_model": "member",
+                }),
+        ]
+        rows[0]["model_info"].update({"rpm": 90, "tpm": 9000})
+        rows[1]["model_info"].update({
+            "rpm": 2, "tpm": 20, "max_output_tokens": 64000,
+            "max_tokens": 128000, "supports_function_calling": True,
+            "tool_calling_advertised": {"status": "supported"},
+            "supports_function_calling_source": {"model": "other"},
+        })
+
+        class Client(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                rows[1]["model_info"].update(body["model_info"])
+                return {}
+
+        client = Client()
+        changes = maintenance.router_metadata_pass(client, rows, apply=True)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["model"], "auto")
+        self.assertEqual(
+            set(changes[0]["fields"]),
+            {"rpm", "tpm", "max_tokens", "supports_function_calling",
+             "tool_calling_advertised", "supports_function_calling_source"},
+        )
+        sent = client.calls[0][2]["model_info"]
+        self.assertEqual(sent["rpm"], 90)
+        self.assertEqual(sent["tpm"], 9000)
+        self.assertEqual(sent["max_tokens"], 64000)
+        self.assertFalse(sent["supports_function_calling"])
+        self.assertEqual(sent["tool_calling_advertised"]["status"], "unknown")
+        self.assertEqual(maintenance.router_metadata_pass(client, rows), [])

@@ -184,8 +184,15 @@ def context_drift(rows: list[dict], names=()) -> list[str]:
         tiers = config.get("tiers")
         if not isinstance(tiers, dict) or not tiers:
             continue
+        info = row.get("model_info") or {}
         cap = context_cap(rows, tiers)
-        if cap is not None and (row.get("model_info") or {}).get("max_input_tokens") != cap:
+        out_cap = context_output_cap(rows, tiers)
+        if cap is not None and info.get("max_input_tokens") != cap:
+            drift.append(row["model_name"])
+        elif out_cap is not None and (
+            info.get("max_output_tokens") != out_cap
+            or info.get("max_tokens") != out_cap
+        ):
             drift.append(row["model_name"])
     return drift
 
@@ -420,7 +427,8 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             (cap is not None
              and (row.get("model_info") or {}).get("max_input_tokens") != cap)
             or (out_cap is not None
-                and (row.get("model_info") or {}).get("max_output_tokens") != out_cap)
+                and ((row.get("model_info") or {}).get("max_output_tokens") != out_cap
+                     or (row.get("model_info") or {}).get("max_tokens") != out_cap))
         )
         if not params_changed and not cap_changed and not classifier_changed:
             continue
@@ -481,6 +489,7 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                 info["max_input_tokens"] = cap
             if out_cap is not None:
                 info["max_output_tokens"] = out_cap
+                info["max_tokens"] = out_cap
             change["model_info"] = info
         changes.append(change)
     return changes

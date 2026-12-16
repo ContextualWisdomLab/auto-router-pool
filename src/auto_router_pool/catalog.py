@@ -545,10 +545,14 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     planned_names: set[tuple[str, str]] = set()
     planned_orders: dict[str, int] = {}
     creates = 0
+    public_folded = {str(key).lower(): value for key, value in public.items()}
+    auth_folded = {str(value).lower() for value in auth_ids}
     for slug in sorted(auth_ids):
         if slug in retired:
             continue
         entry = public.get(slug)
+        if entry is None:
+            entry = public_folded.get(str(slug).lower())
         free = slug.endswith(":free")
         # A free route for a model already served under its base slug belongs
         # to the same group: suffix is not identity, and ``order`` picks the
@@ -556,9 +560,9 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         base_slug = slug.removesuffix(":free") if free else ""
         public_slug = (
             strip_routing_suffix(base_slug)
-            if free and base_slug in auth_ids
+            if free and base_slug.lower() in auth_folded
             else strip_routing_suffix(slug)
-        )
+        ).lower()
         # The authenticated endpoint may qualify an id with its provider
         # (``openai/gpt-5``) while the public catalogue keys the same model by
         # its canonical slug (``gpt-5``). Resolve the public row before the
@@ -567,10 +571,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if entry is None and "/" in str(slug):
             tail = str(slug).rsplit("/", 1)[-1]
             matches = [key for key in public
-                       if str(key).rsplit("/", 1)[-1] == tail]
+                       if str(key).rsplit("/", 1)[-1].lower() == tail.lower()]
             if len(matches) == 1:
                 entry = public[matches[0]]
-                public_slug = strip_routing_suffix(matches[0])
+                public_slug = strip_routing_suffix(matches[0]).lower()
         if public_slug in banned or slug in banned:
             continue
         # The retirement and removal ledgers name groups, not upstream ids, so a
@@ -582,9 +586,12 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         # the public catalogue. The authenticated list proves it can be called,
         # and the base entry supplies the metadata, so only derive that case.
         if entry is None:
-            if not free or slug.removesuffix(":free") not in public:
+            base_key = slug.removesuffix(":free")
+            if not free or (base_key not in public and base_key.lower() not in public_folded):
                 continue
-            entry = public[slug.removesuffix(":free")]
+            entry = public.get(base_key) or public_folded.get(base_key.lower())
+        if entry is None:
+            continue
         model = entry.get("model") or {}
         batch = batch_endpoint(entry)
         provider_route = batch_route(entry) if batch else route(entry)
@@ -600,7 +607,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if media is None and "text" not in outputs:
             continue
 
-        same = [row for row in rows if row.get("model_name") == public_slug]
+        same = [
+            row for row in rows
+            if str(row.get("model_name") or "").casefold() == public_slug.casefold()
+        ]
 
         def route_for(row):
             route = str((row.get("litellm_params") or {}).get("model") or "")
