@@ -51,11 +51,34 @@ class NoticeParsingTest(unittest.TestCase):
             self.assertEqual(notice["source_url"], "https://provider.example/lifecycle")
             self.assertNotIn("retires_at", notice)
             self.assertEqual(retirements.retired_now(home, date(2026, 12, 14)), set())
-            retirements.absorb(home, [{"provider": "litellm", "notices": notices}])
+            retirements.absorb(home, [{"provider": "litellm", "notices": notices}],
+                               trusted_source=retirements.LITELLM_CATALOG_URL)
             lifecycle = retirements.report(home, date(2026, 12, 14))
             self.assertEqual(lifecycle["deprecated"][0]["deprecated_at"], "2027-02-01")
             self.assertEqual(lifecycle["deprecated"][0]["source_url"],
                              "https://provider.example/lifecycle")
+
+    def test_catalogue_source_requires_tls_default_port_and_provider(self):
+        item = {"notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([{**item, "provider": "openai", "api_base": "http://api.openai.com/v1"}]), [])
+        self.assertEqual(retirements.collect([{**item, "provider": "openai", "api_base": "https://api.openai.com:8443/v1"}]), [])
+        self.assertEqual(retirements.collect([{**item, "api_base": "https://evil.example/v1"}]), [])
+
+    def test_catalogue_source_accepts_scoped_azure_and_google_alias(self):
+        azure = {"provider": "azure", "api_base": "https://contoso.openai.azure.com/v1",
+                 "notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        google = {"provider": "google_ai_studio", "api_base": "https://generativelanguage.googleapis.com/v1",
+                  "notices": [{"model": "g", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([azure])[0]["source"], "azure")
+        self.assertEqual(retirements.collect([google])[0]["source"], "gemini")
+        lookalike = {**azure, "api_base": "https://contoso.openai.azure.com.example/v1"}
+        self.assertEqual(retirements.collect([lookalike]), [])
+
+    def test_litellm_requires_pinned_source_authority(self):
+        record = {"provider": "litellm", "api_base": "https://evil.example/v1",
+                  "notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([record]), [])
+        self.assertEqual(retirements.collect([record], trusted_source=retirements.LITELLM_CATALOG_URL)[0]["source"], "litellm")
 
     def test_litellm_catalogue_empty_response_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:

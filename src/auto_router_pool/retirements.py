@@ -176,33 +176,57 @@ def notice_from_item(item: dict) -> dict:
     return notice
 
 
-def _catalogue_source(record: dict) -> str | None:
-    """Trust lifecycle evidence only from canonical catalogue origins."""
+def _catalogue_source(record: dict, *, trusted_source: str | None = None) -> str | None:
+    """Trust lifecycle evidence only from a call-site-approved catalogue origin."""
     provider = record.get("provider")
-    if not isinstance(provider, str):
+    if not isinstance(provider, str) or not provider.strip():
         return None
-    provider = provider.strip().lower()
-    base = record.get("api_base")
+    provider = provider.strip().lower().replace("-", "_")
+    # LiteLLM's metadata is authoritative only when this function's caller
+    # proves it came from the pinned official fetch, never from a record label.
     if provider == "litellm":
-        return provider
-    if not isinstance(base, str):
-        return provider if provider.replace("-", "_") in {"openai", "anthropic", "gemini", "azure", "azure_openai"} else None
-    host = (urllib.parse.urlparse(base).hostname or "").lower().rstrip(".")
-    canonical = {"openai": {"api.openai.com"}, "anthropic": {"api.anthropic.com"},
-                 "gemini": {"generativelanguage.googleapis.com"},
-                 "azure": {"openai.azure.com", "services.ai.azure.com"},
-                 "azure_openai": {"openai.azure.com", "services.ai.azure.com"}}
-    return provider if host in canonical.get(provider.replace("-", "_"), set()) else None
+        return provider if trusted_source == LITELLM_CATALOG_URL else None
+    if provider == "google_ai_studio":
+        provider = "gemini"
+    base = record.get("api_base")
+    # Provider-confirmed discovery records may omit transport metadata. An
+    # explicitly supplied base, however, must pass the origin checks below.
+    if base is None:
+        return provider if provider in {"openai", "anthropic", "gemini", "azure", "azure_openai"} else None
+    if not isinstance(base, str) or not base.strip():
+        return None
+    try:
+        parsed = urllib.parse.urlparse(base)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except (ValueError, UnicodeError):
+        return None
+    if (parsed.scheme.lower() != "https" or port not in (None, 443)
+            or parsed.username is not None or parsed.password is not None):
+        return None
+    canonical = {
+        "openai": {"api.openai.com"},
+        "anthropic": {"api.anthropic.com"},
+        "gemini": {"generativelanguage.googleapis.com"},
+    }
+    if provider in {"azure", "azure_openai"}:
+        # Azure uses resource-scoped hosts; the suffix boundary prevents
+        # attacker-controlled ``openai.azure.com.example`` lookalikes.
+        if any(host.endswith("." + suffix) for suffix in
+               ("openai.azure.com", "services.ai.azure.com")):
+            return provider
+        return None
+    return provider if host in canonical.get(provider, set()) else None
 
 
-def collect(discovered) -> list[dict]:
+def collect(discovered, *, trusted_source: str | None = None) -> list[dict]:
     """Notices from credential catalogue discovery records."""
     notices: list[dict] = []
     for record in discovered or []:
         if not isinstance(record, dict) or record.get("error"):
             continue
-        provider = _catalogue_source(record)
-        if record.get("provider") and provider is None:
+        provider = _catalogue_source(record, trusted_source=trusted_source)
+        if provider is None:
             continue
         for item in record.get("notices") or []:
             if not isinstance(item, dict):
@@ -318,9 +342,10 @@ def merge(entries: dict, notices: list[dict], now: str) -> int:
     return added
 
 
-def absorb(home: Path, discovered, now: str | None = None) -> dict:
-    """Record the notices a catalogue discovery just published."""
-    notices = collect(discovered)
+def absorb(home: Path, discovered, now: str | None = None,
+           *, trusted_source: str | None = None) -> dict:
+    """Record notices from a discovery with explicitly bound provenance."""
+    notices = collect(discovered, trusted_source=trusted_source)
     if not notices:
         return {"recorded": 0, "added": 0, "tracked": len(load_ledger(home / LEDGER_FILE)["models"])}
     stamp = now or datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -945,7 +970,7 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
     absorbed = absorb(home, [{
         "provider": "litellm",
         "notices": catalogue["notices"],
-    }])
+    }], trusted_source=LITELLM_CATALOG_URL)
     result = report(home, today)
     result["litellm_catalog"] = {
         key: value for key, value in catalogue.items() if key != "notices"
