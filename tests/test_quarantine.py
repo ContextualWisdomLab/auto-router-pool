@@ -185,6 +185,28 @@ class BlockedRecoverySweepTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertTrue(all(r["model_info"]["blocked"] for r in (manual, budget, banned)))
 
+    def test_a_wrongly_blocked_live_failure_deployment_recovers_on_healthy_probe(self):
+        stale = row("a", "1", blocked=True)
+        stale["model_info"].update({
+            quarantine.LIVE_FAILURE_MARKER: True,
+            quarantine.LIVE_FAILURE_AT: "2026-12-16T10:42:26Z",
+            quarantine.LIVE_FAILURE_REASON: "anthropic_messages:12/12",
+        })
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True
+        )
+        self.assertEqual([item["action"] for item in actions], ["unblocked"])
+        self.assertFalse(stale["model_info"]["blocked"])
+        self.assertFalse(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
+        self.assertIsNone(stale["model_info"][quarantine.LIVE_FAILURE_AT])
+        posts = [call for call in client.calls if call[0] == "POST"]
+        patches = [call for call in client.calls if call[0] == "PATCH"]
+        self.assertEqual([call[1] for call in posts], ["/model/unblock"])
+        self.assertEqual(
+            patches[0][2]["model_info"][quarantine.LIVE_FAILURE_MARKER], False
+        )
+
 
 class SweepTest(unittest.TestCase):
     def test_group_success_only_clears_synthetic_until_triage_health_recovers(self):
@@ -484,6 +506,12 @@ class LiveFailureSweepTest(unittest.TestCase):
         """The naive UTC start-time column is compared in UTC."""
         self.assertIn('"startTime" AT TIME ZONE $$UTC$$', quarantine.SPEND_FAILURE_QUERY)
         self.assertNotIn('"startTime" >= CURRENT_TIMESTAMP', quarantine.SPEND_FAILURE_QUERY)
+
+    def test_spend_failure_query_ignores_fallback_and_context_window_errors(self):
+        query = quarantine.SPEND_FAILURE_QUERY
+        self.assertIn("NOT ILIKE '%%unknown provider%%'", query)
+        self.assertIn("NOT ILIKE '%%Context Window exceeded%%'", query)
+        self.assertIn("NOT ILIKE '%%No models have context window%%'", query)
 
     def test_spend_failure_query_returns_fixed_categories_without_raw_errors(self):
         query = quarantine.SPEND_FAILURE_QUERY

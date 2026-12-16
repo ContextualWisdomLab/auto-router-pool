@@ -845,7 +845,18 @@ class AutoFallbackEdgesTest(unittest.TestCase):
 
 class TierFallbackTest(unittest.TestCase):
     def rows(self, entries):
-        return [live_router({"SIMPLE": entries})]
+        deployed = {
+            "cheap", "mid", "premium", "old", "outside", "other",
+            "solo", "operator-spare",
+        }
+        deployment_rows = [
+            {"model_name": name, "litellm_params": {}, "model_info": {
+                "id": f"dep-{name}", "mode": "chat", "blocked": False,
+                "max_input_tokens": 200000,
+            }}
+            for name in sorted(deployed)
+        ]
+        return [live_router({"SIMPLE": entries}), *deployment_rows]
 
     def test_every_tier_member_gets_the_next_member_as_a_fallback(self):
         client = TierFallbackClient([])
@@ -862,6 +873,15 @@ class TierFallbackTest(unittest.TestCase):
             ],
         )
         self.assertEqual(client.posts[0][0], "/config/update")
+
+    def test_an_edge_with_a_missing_deployment_group_is_pruned(self):
+        client = TierFallbackClient([{"ghost": ["cheap"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertIn({"source": "ghost", "target": "cheap"}, result["pruned"])
+        self.assertTrue(result["written"])
+        self.assertNotIn("ghost", [list(entry)[0] for entry in client.settings["current_values"]["fallbacks"]])
 
     def test_the_last_tier_member_gets_no_wrapping_edge(self):
         # Wrapping to the tier start closes a loop. The last member already has

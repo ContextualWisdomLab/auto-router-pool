@@ -26,6 +26,29 @@
 5. `dedupe` never deletes a router row: routers are updated configuration, not duplicate
    deployments to delete and re-register.
 
+6. Wrong model bans come from two misattributions found in the live spend log:
+   a missing-provider fallback (`unknown provider for model grok-3`) and pre-call
+   `Context Window exceeded` rejections were counted as that deployment's permanent
+   failures, so `live_failure_sweep` blocked five healthy `k-exaone*` deployments for
+   24 hours. The spend query now excludes those routing/request-shape errors, and
+   `blocked_recovery_sweep` lifts a live-failure block when a direct health probe
+   proves the deployment answers (clearing the marker fields). A fallback edge whose
+   source or target group has no deployment is pruned by `ensure_tier_fallbacks`.
+7. Credential discovery applies the registry ceiling to the credential's own owned
+   rows, not the whole registry: with 1038 rows the old check rejected every
+   credential with `invalid registry or registry exceeds its ceiling` and the new
+   API key discovered nothing. `plan_credential_models` now plans new models while
+   the global registry exceeds the per-family limit.
+8. Live recovery: auto tiers were moved back to verified `k-exaone` /
+   `k-exaone_v2.5` after unblocking the five healthy deployments and blocking the
+   dead `grok-3-mini` fallback; `kimi-k3.1-pro` was appended to the complex and
+   highest-difficulty tiers after a live HTTP 200 probe. The LLM classifier was
+   moved from `k-exaone` (repeated 15s timeout) to `qwen4-35b-a3b` with a 3s
+   timeout, and the `command-r7b-12-2024` / `deepseek-chat` OpenRouter fallback
+   tails returning HTTP 402 (insufficient credits) were removed from router
+   settings. The two crash-looping headroom replicas (exit 137, no published
+   port) were stopped while headroom-3 stays healthy on 8689.
+
 ## Verification
 
 Focused tests cover the lowercase merge, router metadata neutralization/maximization,

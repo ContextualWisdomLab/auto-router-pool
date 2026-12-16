@@ -1239,6 +1239,17 @@ class UnusedCredentialsTest(unittest.TestCase):
         self.assertEqual(result[0][0], "create")
         self.assertNotIn(result[0][1]["model_name"], names)
 
+    def test_credential_plan_is_not_blocked_by_the_whole_registry_size(self):
+        unrelated = [
+            {"model_name": f"m{i}", "litellm_params": {}, "model_info": {}}
+            for i in range(extra.CREDENTIAL_MAX + 5)
+        ]
+        planned = extra.plan_credential_models(
+            "cred", "openai", "", [{"id": "vendor/model"}], unrelated,
+        )
+        self.assertEqual(planned[0][0], "create")
+        self.assertEqual(planned[0][1]["model_name"], "model")
+
     def test_openrouter_utc_pricing_overrides_choose_the_active_rate(self):
         from datetime import datetime, timezone
 
@@ -1386,6 +1397,15 @@ class UnusedCredentialsTest(unittest.TestCase):
                              {"error": "RuntimeError: credential catalog discovery timed out"})
 
             client.info.clear()
+            client.info.append({
+                "model_name": "existing-owned",
+                "litellm_params": {"litellm_credential_name": "new"},
+                "model_info": {
+                    "id": "old-id",
+                    "credential_auto_sync": extra.CREDENTIAL_OWNER,
+                    "credential_auto_sync_model_id": "existing",
+                },
+            })
             with mock.patch.object(extra, "discover_credentials", return_value=[
                 {"credential": "new", "provider": "openai", "models": [{"id": "example"}]},
             ]):

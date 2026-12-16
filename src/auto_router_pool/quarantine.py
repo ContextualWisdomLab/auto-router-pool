@@ -177,7 +177,7 @@ def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False
     candidates: list[tuple[dict, dict]] = []
     owned_markers = (
         MARKER, TRIAGE_MARKER, BUDGET_MARKER, STRUCTURE_MARKER,
-        LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
+        CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
     )
     for row in rows:
         info = row.get("model_info") or {}
@@ -205,14 +205,24 @@ def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False
                     "detail": f"unblock_{result['error_status']}",
                 })
                 continue
+            metadata = {}
             if info.get(STALE_CREDIT_MARKER):
-                client.patch(
-                    f"/model/{deployment}/update",
-                    {"model_info": {STALE_CREDIT_MARKER: False}},
-                )
+                metadata[STALE_CREDIT_MARKER] = False
+            if info.get(LIVE_FAILURE_MARKER):
+                metadata.update({
+                    LIVE_FAILURE_MARKER: False,
+                    LIVE_FAILURE_AT: None,
+                    LIVE_FAILURE_REASON: None,
+                })
+            if metadata:
+                client.patch(f"/model/{deployment}/update", {"model_info": metadata})
         info["blocked"] = False
         if info.get(STALE_CREDIT_MARKER) is not None:
             info[STALE_CREDIT_MARKER] = False
+        if info.get(LIVE_FAILURE_MARKER) is not None:
+            info[LIVE_FAILURE_MARKER] = False
+            info[LIVE_FAILURE_AT] = None
+            info[LIVE_FAILURE_REASON] = None
         actions.append({
             "model": row.get("model_name"), "deployment": deployment,
             "action": "unblocked", "reason": "health_recovered",
@@ -483,6 +493,9 @@ sql = (
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%prompt is too long%%' "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%context_length_exceeded%%' "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%unknown provider%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%Context Window exceeded%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%No models have context window%%' "
     "  AND NOT (COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
     "    AND (COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%tool_choice%%' "
     "      OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_content%%'))) AS permanent, "
