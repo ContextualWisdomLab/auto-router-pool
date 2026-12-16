@@ -264,7 +264,10 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
         for suffix in ("", "/v1", "/v1beta"):
             with self.subTest(suffix=suffix):
                 opener = mock.Mock()
-                opener.open.return_value = BytesIO(b'{"data":[{"id":"model"}]}')
+                opener.open.return_value = BytesIO(json.dumps({"data": [
+                    {"id": "model", "mode": "image_generation", "api_key": "fixture-secret"},
+                    {"id": "unknown", "mode": "untrusted-secret"},
+                ]}).encode())
                 out = StringIO()
                 with mock.patch.dict("sys.modules", {"psycopg": psycopg, "nacl": nacl, "nacl.secret": secret}), \
                         mock.patch.dict(os.environ, {"TARGET_CREDENTIAL_NAME": "fixture",
@@ -274,8 +277,28 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
                     exec(compile(extra.CLIPROXY_DISCOVERY, "proxy-discovery", "exec"), {})
                 self.assertEqual(opener.open.call_args.args[0].full_url,
                                  "http://host.docker.internal:8317/v1/models")
-                self.assertEqual(json.loads(out.getvalue()), ["model"])
+                self.assertEqual(json.loads(out.getvalue()), [
+                    {"id": "model", "mode": "image_generation"}, {"id": "unknown"},
+                ])
                 self.assertNotIn("fixture-secret", out.getvalue())
+                self.assertNotIn("untrusted-secret", out.getvalue())
+
+    def test_card_discovery_keeps_operation_while_legacy_callers_receive_ids(self):
+        """Only full catalogue reconciliation opts into sanitized operation cards."""
+        cards = [{"id": "model", "mode": "image_generation"}, {"id": "unknown"}]
+        response = subprocess.CompletedProcess([], 0, json.dumps(cards), "")
+        with mock.patch.object(extra.subprocess, "run", return_value=response):
+            self.assertEqual(extra.proxy_models("http://127.0.0.1:8317"), ["model", "unknown"])
+            self.assertEqual(extra.proxy_models("http://127.0.0.1:8317", include_cards=True), cards)
+
+    def test_card_discovery_rejects_unapproved_fields_at_the_process_boundary(self):
+        """A malformed container response cannot export arbitrary provider metadata."""
+        for card in ({"id": "model", "api_key": "fixture-secret"},
+                     {"id": "model", "mode": "not-an-operation"}, {"id": 1}, {"mode": "chat"}):
+            with self.subTest(card=card), mock.patch.object(extra.subprocess, "run", return_value=
+                    subprocess.CompletedProcess([], 0, json.dumps([card]), "")), \
+                    self.assertRaisesRegex(ValueError, "malformed"):
+                extra.proxy_models("http://127.0.0.1:8317", include_cards=True)
 
     def test_the_preferred_upstream_is_chosen(self):
         self.assertEqual(

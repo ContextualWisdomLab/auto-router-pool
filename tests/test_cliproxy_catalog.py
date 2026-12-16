@@ -115,6 +115,84 @@ def test_plan_preserves_manual_same_transport_route():
     assert result["actions"] == []
 
 
+def test_owned_missing_operation_is_reconciled_without_recreating_or_erasing_metadata():
+    """Only an owned exact deployment can receive a newly observed operation."""
+    card = {"id": "image", "mode": "image_generation"}
+    body = plan([], ["image"], CREDENTIAL, CONFIG)["actions"][0]["body"]
+    row = dict(body, model_info=dict(body["model_info"], id="old-id", blocked=True, note="preserve"))
+    result = plan([row], [card], CREDENTIAL, CONFIG)
+    action = result["actions"][0]
+    assert action["action"] == "update"
+    assert result["created"] == 0
+    assert "blocked" not in action["body"]["model_info"]
+    client = Mock()
+    client.patch.return_value = {}
+    updated = dict(row, model_info=dict(row["model_info"], mode="image_generation"))
+    client.get.return_value = {"data": [updated]}
+    applied = _reconcile(client, [row], CREDENTIAL, CONFIG, [card], apply=True)
+    assert applied["applied"] == 1
+    client.post.assert_not_called()
+    client.patch.assert_called_once_with("/model/old-id/update", {"model_info": {"mode": "image_generation"}})
+    assert plan([updated], [card], CREDENTIAL, CONFIG)["actions"] == []
+    assert "mode" not in row["model_info"]
+
+
+def test_operation_updates_are_bounded_and_do_not_overwrite_group_contracts():
+    """An unknown owned sibling cannot change the meaning of a pinned chat group."""
+    cards = [{"id": name, "mode": "image_generation"} for name in ("a", "b", "c")]
+    initial = plan([], ["a", "b", "c"], CREDENTIAL,
+                   Config("shared", "openai", CONFIG.api_base, 3, 10))
+    rows = [dict(action["body"], model_info=dict(action["body"]["model_info"], id=str(i)))
+            for i, action in enumerate(initial["actions"])]
+    result = plan(rows, cards, CREDENTIAL, CONFIG)
+    assert result["selected"] == 2
+    assert result["created"] == 0
+    assert result["pending"] == 1
+    sibling = {"model_name": "a", "model_info": {"id": "manual", "mode": "chat"}}
+    blocked = plan(rows + [sibling], cards, CREDENTIAL, CONFIG)
+    assert not any(action["upstream"] == "a" for action in blocked["actions"])
+    assert blocked["conflicts"][0]["upstream"] == "a"
+    assert plan(rows, cards, CREDENTIAL, CONFIG, banned={"a", "b", "c"})["actions"] == []
+    conflicting = [cards[0], {"id": "b", "mode": "chat"}]
+    siblings = [rows[0], dict(rows[1], model_name="a")]
+    proposed_conflict = plan(siblings, conflicting, CREDENTIAL, CONFIG)
+    assert proposed_conflict["actions"] == []
+    assert len(proposed_conflict["conflicts"]) == 2
+
+
+def test_manual_and_conflicting_operations_are_reported_without_rewrites():
+    """A card cannot authorize taking ownership or changing a declared operation."""
+    card = {"id": "image", "mode": "image_generation"}
+    body = plan([], ["image"], CREDENTIAL, CONFIG)["actions"][0]["body"]
+    for owned, mode in ((False, None), (False, "chat"), (True, "chat")):
+        info = dict(body["model_info"], id="existing")
+        if not owned:
+            info.pop(cliproxy_catalog.OWNER_MARKER)
+        if mode:
+            info["mode"] = mode
+        row = dict(body, model_info=info)
+        client = Mock()
+        report = _reconcile(client, [row], CREDENTIAL, CONFIG, [card], apply=True)
+        assert report["actions"] == []
+        assert report["errors"][0]["error"] == "operation_metadata_conflict"
+        client.post.assert_not_called()
+        client.patch.assert_not_called()
+
+
+def test_owned_operation_update_failure_does_not_count_as_applied():
+    """A refused PATCH is reported without retrying registration or deleting the route."""
+    body = plan([], ["image"], CREDENTIAL, CONFIG)["actions"][0]["body"]
+    row = dict(body, model_info=dict(body["model_info"], id="old-id"))
+    client = Mock()
+    client.patch.return_value = {"error_status": 503}
+    report = _reconcile(client, [row], CREDENTIAL, CONFIG,
+                        [{"id": "image", "mode": "image_generation"}], apply=True)
+    assert report["applied"] == 0
+    assert report["errors"][0]["error"] == "update_503"
+    client.post.assert_not_called()
+    client.get.assert_not_called()
+
+
 def test_plan_rotates_bounded_window_and_reports_pending():
     """A small cap eventually visits every discovered ID instead of dropping the tail."""
     result = plan([], ["a", "b", "c"], CREDENTIAL, CONFIG, cursor=0)
@@ -170,6 +248,24 @@ def test_sync_verifies_exact_created_route():
     report = _reconcile(client, [], CREDENTIAL, CONFIG, ["gpt-6.2-sol"], apply=True)
     assert report["applied"] == 1
     assert report["verified"] == ["new-id"]
+
+
+def test_created_route_requires_readback_of_the_declared_operation():
+    """A matching transport cannot certify an image card read back as chat or unknown."""
+    card = {"id": "image", "mode": "image_generation"}
+    body = plan([], [card], CREDENTIAL, CONFIG)["actions"][0]["body"]
+    for mode in (None, "chat", "image_generation"):
+        row = dict(body, model_info=dict(body["model_info"], id="new-id"))
+        if mode is None:
+            row["model_info"].pop("mode")
+        else:
+            row["model_info"]["mode"] = mode
+        client = Mock()
+        client.post.return_value = {"model_id": "new-id"}
+        client.get.return_value = {"data": [row]}
+        report = _reconcile(client, [], CREDENTIAL, CONFIG, [card], apply=True)
+        assert report["applied"] == int(mode == "image_generation")
+        assert bool(report["errors"]) == (mode != "image_generation")
 
 
 def test_sync_rechecks_readback_without_repeating_create():
@@ -368,12 +464,15 @@ def test_saved_transport_overrides_environment_and_default_discovery_stays_crede
     with TemporaryDirectory() as home, patch.dict("os.environ", {
         "CLIPROXY_CREDENTIAL": "shared", "CLIPROXY_PROVIDER": "openai",
         "CLIPROXY_BASE": "http://localhost:9999",
-    }), patch("auto_router_pool.extra_catalogs.proxy_models", return_value=["new"]) as discover:
+    }), patch("auto_router_pool.extra_catalogs.proxy_models", return_value=[
+        {"id": "new", "mode": "image_generation"},
+    ]) as discover:
         report = sync(client, Path(home), [])
+    assert report["actions"][0]["body"]["model_info"]["mode"] == "image_generation"
     params = report["actions"][0]["body"]["litellm_params"]
     assert params["custom_llm_provider"] == "gemini"
     assert params["api_base"] == CONFIG.api_base + "/v1beta"
-    discover.assert_called_once_with(CONFIG.api_base + "/v1beta", credential="shared")
+    discover.assert_called_once_with(CONFIG.api_base + "/v1beta", credential="shared", include_cards=True)
 
 
 def test_consistent_existing_transport_is_used_only_when_saved_and_runtime_hints_absent():
