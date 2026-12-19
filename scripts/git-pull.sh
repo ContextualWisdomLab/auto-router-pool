@@ -30,6 +30,12 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 cd "$root" || exit 1
 
 gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || gitdir="$root/.git"
+record_tick=false
+if [[ "${1:-}" == --read-receipt || "${1:-}" == --record-receipt ]]; then
+    source "$root/scripts/tick-receipt.sh" || exit 1
+    tick_option "$gitdir/auto-router-pool-pull.receipt" "$@"
+    shift
+fi
 
 # A task run holds this lock from its fetch until the process exits (fd 9
 # survives the exec in gateway-task.sh), which is minutes. Waiting briefly and
@@ -38,6 +44,10 @@ exec 9>"$gitdir/auto-router-pool-repo.lock" || exit 1
 if ! flock -w 30 9; then
     echo "git-pull: skipped (a task run holds the repository lock)"
     exit 0
+fi
+
+if "$record_tick"; then
+    tick_begin || { echo "tick receipt: could not observe checkout" >&2; exit 1; }
 fi
 
 branch="$(git branch --show-current 2>/dev/null || true)"
@@ -54,18 +64,31 @@ fi
 before="$(git rev-parse --short HEAD 2>/dev/null)"
 
 # stderr stays attached: on a pull tick a failed fetch is the finding, not noise.
-if ! git fetch --quiet origin main; then
-    echo "git-pull: failed (git fetch origin main)"
-    exit 1
+if "$record_tick"; then
+    if ! tick_pin_fetch; then
+        echo "git-pull: failed (git fetch origin main)" >&2
+        exit 1
+    fi
+    if ! tick_validate_fetch; then
+        echo "git-pull: failed (checkout is not an ancestor of fetched main)" >&2
+        exit 1
+    fi
+else
+    if ! git fetch --quiet origin main; then
+        echo "git-pull: failed (git fetch origin main)"
+        exit 1
+    fi
+    tick_target=origin/main
 fi
-
-if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
+if ! git merge --ff-only --quiet "$tick_target" 2>/dev/null; then
     echo "git-pull: failed (main has diverged from origin/main; not fast-forwarding)"
     exit 1
 fi
+if "$record_tick"; then tick_cleanup_fetch; fi
 
 after="$(git rev-parse --short HEAD 2>/dev/null)"
 if [ "$before" = "$after" ]; then
+    tick_status=completed
     echo "git-pull: up to date ($after)"
     exit 0
 fi
@@ -102,3 +125,5 @@ if [ -n "$(git diff --name-only "$before" "$after" -- pyproject.toml 2>/dev/null
         exit 1
     fi
 fi
+
+tick_status=completed
