@@ -280,6 +280,80 @@ class GitPullWrapperTest(unittest.TestCase):
         self.assertEqual(self.pull(script="gateway-task.sh").returncode, 0)
         self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
 
+    def race_with_unrelated_fetch(self):
+        # The unrelated topic is a sibling of origin/main: HEAD is an ancestor
+        # of both, so validating FETCH_HEAD is insufficient if the wrapper later
+        # merges the mutable origin/main ref.
+        self.git("checkout", "-q", "main", cwd=self.work)
+        self.git("checkout", "-q", "-b", "unrelated-topic", cwd=self.upstream)
+        path = self.upstream / "README.md"
+        path.write_text(path.read_text() + "topic-only\n")
+        self.commit_upstream("topic")
+        self.git("push", "-q", "origin", "unrelated-topic", cwd=self.upstream)
+        self.git("checkout", "-q", "main", cwd=self.upstream)
+        path.write_text(path.read_text() + "main-only\n")
+        self.commit_upstream("main")
+        self.git("push", "-q", "origin", "main", cwd=self.upstream)
+        expected_main = self.head(self.upstream)
+
+        marker = self.base / "competing-fetch-ran"
+        real_git = shutil.which("git")
+        shim = self.bin / "git"
+        shim.write_text(
+            "#!/bin/bash\n"
+            f"real_git={real_git!r}\n"
+            f"marker={str(marker)!r}\n"
+            'if [[ "$1" == fetch && ! -e "$marker" ]]; then\n'
+            '  : > "$marker"\n'
+            '  "$real_git" "$@" || exit $?\n'
+            '  "$real_git" fetch --quiet origin +unrelated-topic:refs/remotes/origin/main\n'
+            '  exit $?\n'
+            'fi\n'
+            'exec "$real_git" "$@"\n'
+        )
+        shim.chmod(0o755)
+        return expected_main, marker
+
+    def assert_no_private_fetch_refs(self):
+        refs = self.git(
+            "for-each-ref", "--format=%(refname)", "refs/auto-router-pool/tick-fetch",
+            cwd=self.work,
+        ).stdout.splitlines()
+        self.assertEqual(refs, [])
+
+    def test_recorded_pull_merges_the_exact_fetch_despite_a_competing_fetch(self):
+        expected_main, marker = self.race_with_unrelated_fetch()
+
+        result = self.pull(args=("--record-receipt",))
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.head(self.work), expected_main)
+        self.assertNotIn("topic-only", (self.work / "README.md").read_text())
+        self.assert_no_private_fetch_refs()
+
+    def test_recorded_gateway_merges_the_exact_fetch_despite_a_competing_fetch(self):
+        expected_main, marker = self.race_with_unrelated_fetch()
+
+        result = self.pull(args=("--record-receipt",), script="gateway-task.sh")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.head(self.work), expected_main)
+        self.assertNotIn("topic-only", (self.work / "README.md").read_text())
+        self.assert_no_private_fetch_refs()
+
+    def test_successful_gateway_fails_if_required_receipt_cannot_be_published(self):
+        receipt = self.work / ".git/auto-router-pool-gateway.receipt"
+        receipt.mkdir()
+
+        result = self.pull(args=("--record-receipt",), script="gateway-task.sh")
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("tick receipt: write failed", result.stderr)
+        unreadable = self.pull(args=("--read-receipt",), script="gateway-task.sh")
+        self.assertNotEqual(unreadable.returncode, 0)
+
     def test_recording_refuses_a_local_only_commit_on_main(self):
         path = self.work / "README.md"
         path.write_text(path.read_text() + "local commit\n")
@@ -293,6 +367,7 @@ class GitPullWrapperTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(self.receipt(script)["status"], "failed")
                 self.assertEqual(self.head(self.work), local)
+                self.assert_no_private_fetch_refs()
 
     def test_terminating_recorded_gateway_cannot_publish_success(self):
         started = self.base / "fake-gateway-started"

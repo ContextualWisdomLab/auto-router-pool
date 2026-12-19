@@ -64,20 +64,27 @@ fi
 before="$(git rev-parse --short HEAD 2>/dev/null)"
 
 # stderr stays attached: on a pull tick a failed fetch is the finding, not noise.
-if ! git fetch --quiet origin main; then
-    echo "git-pull: failed (git fetch origin main)"
-    exit 1
-fi
-
-tick_target=origin/main
-if "$record_tick" && ! tick_pin_fetch; then
-    echo "git-pull: failed (checkout is not an ancestor of fetched main)" >&2
-    exit 1
+if "$record_tick"; then
+    if ! tick_pin_fetch; then
+        echo "git-pull: failed (git fetch origin main)" >&2
+        exit 1
+    fi
+    if ! tick_validate_fetch; then
+        echo "git-pull: failed (checkout is not an ancestor of fetched main)" >&2
+        exit 1
+    fi
+else
+    if ! git fetch --quiet origin main; then
+        echo "git-pull: failed (git fetch origin main)"
+        exit 1
+    fi
+    tick_target=origin/main
 fi
 if ! git merge --ff-only --quiet "$tick_target" 2>/dev/null; then
     echo "git-pull: failed (main has diverged from origin/main; not fast-forwarding)"
     exit 1
 fi
+if "$record_tick"; then tick_cleanup_fetch; fi
 
 after="$(git rev-parse --short HEAD 2>/dev/null)"
 if [ "$before" = "$after" ]; then

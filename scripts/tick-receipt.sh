@@ -56,14 +56,28 @@ tick_begin() {
     tick_before="$(git rev-parse --verify HEAD 2>/dev/null)" || return 1
     tick_started="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" || return 1
     tick_status=skipped
-    trap 'tick_rc=$?; trap - EXIT; tick_publish "$tick_rc" || echo "tick receipt: write failed" >&2; exit "$tick_rc"' EXIT
+    trap 'tick_rc=$?; trap - EXIT; if ! tick_publish "$tick_rc"; then echo "tick receipt: write failed" >&2; [ "$tick_rc" -ne 0 ] || tick_rc=1; fi; tick_cleanup_fetch; exit "$tick_rc"' EXIT
+}
+
+tick_cleanup_fetch() {
+    if [[ -n "${tick_target_ref:-}" ]]; then
+        git update-ref -d "$tick_target_ref" >/dev/null 2>&1 || :
+        tick_target_ref=
+    fi
+}
+
+# Keep each recording-mode fetch private; FETCH_HEAD and origin/main are shared
+# refs that another process can replace between validation and merge.
+tick_pin_fetch() {
+    tick_target_ref="refs/auto-router-pool/tick-fetch/$$-${RANDOM}-${RANDOM}"
+    git fetch --quiet --no-write-fetch-head origin "main:$tick_target_ref" || return 1
+    tick_target="$(git rev-parse --verify "$tick_target_ref^{commit}" 2>/dev/null)" || return 1
 }
 
 # A successful --ff-only merge also accepts a local tip that is *ahead*.
-# Recording mode must not treat that as the fetched revision.
-tick_pin_fetch() {
-    tick_target="$(git rev-parse --verify 'FETCH_HEAD^{commit}' 2>/dev/null)" &&
-        git merge-base --is-ancestor HEAD "$tick_target" 2>/dev/null
+# Validate only after a wrapper has established it is on a clean main checkout.
+tick_validate_fetch() {
+    git merge-base --is-ancestor HEAD "$tick_target" 2>/dev/null
 }
 
 tick_stop() {

@@ -962,9 +962,13 @@ which scheduler launched it, a changed routing map, or deployment success.
 For that, require [scheduled configuration readback](docs/promotion-runbook.md).
 Removing the opt-in flag leaves the original cron behavior unchanged.
 Recording mode refuses a local-only revision and stops before starting the
-gateway CLI if its Git fetch failed. A successful pull receipt describes the
-checkout and exit for that tick, not installed dependency health. Check an
-earlier install failure separately even when a later no-op pull succeeds.
+gateway CLI if its Git fetch failed. It validates and merges the exact commit
+fetched for that invocation, even if another Git process updates shared fetch
+refs concurrently. If the task succeeds but its required receipt cannot be
+written, the wrapper exits nonzero instead of reporting a recorded success. A
+successful pull receipt describes the checkout and exit for that tick, not
+installed dependency health. Check an earlier install failure separately even
+when a later no-op pull succeeds.
 
 An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
 minutes but a 2.7-day maximum, and only 7% of 15-minute windows held one), so

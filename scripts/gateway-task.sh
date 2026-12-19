@@ -44,7 +44,12 @@ if "$record_tick"; then
     tick_begin || { echo "tick receipt: could not observe checkout" >&2; exit 1; }
 fi
 
-if ! git fetch --quiet origin main 2>/dev/null && "$record_tick"; then
+if "$record_tick"; then
+    if ! tick_pin_fetch; then
+        echo "gateway-task: failed (git fetch origin main)" >&2
+        exit 1
+    fi
+elif ! git fetch --quiet origin main 2>/dev/null; then
     echo "gateway-task: failed (git fetch origin main)" >&2
     exit 1
 fi
@@ -60,15 +65,16 @@ if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     exit 0
 fi
 
-tick_target=origin/main
-if "$record_tick" && ! tick_pin_fetch; then
+if "$record_tick" && ! tick_validate_fetch; then
     echo "gateway-task: failed (checkout is not an ancestor of fetched main)" >&2
     exit 1
 fi
+if ! "$record_tick"; then tick_target=origin/main; fi
 if ! git merge --ff-only --quiet "$tick_target" 2>/dev/null; then
     echo "gateway-task: skipped (main is not a fast-forward of origin/main)"
     exit 0
 fi
+if "$record_tick"; then tick_cleanup_fetch; fi
 
 # The interpreter is whatever environment the install used: a virtualenv at the
 # repository root when there is one, otherwise the system interpreter with the
