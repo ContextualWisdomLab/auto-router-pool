@@ -139,7 +139,61 @@ class ToolContractTest(unittest.TestCase):
         self.assertEqual(reasons, ["tools_advertised:bad"])
 
 
+class ReasoningContractTest(unittest.TestCase):
+    def test_reasoning_requirement_requires_every_live_deployment(self):
+        inventory = contracts.inventory([
+            row("mixed", "yes", supports_reasoning=True),
+            row("mixed", "unknown"),
+        ])
+        reasons = contracts.verdict(
+            contracts.text(reasoning=True), inventory["mixed"]
+        )
+        assert reasons is not None
+        self.assertTrue(any(
+            item.startswith("reasoning_unknown:unknown") for item in reasons
+        ))
+
+    def test_explicit_reasoning_false_is_a_measured_negative(self):
+        inventory = contracts.inventory([
+            row("no", "no-1", supports_reasoning=False),
+        ])
+        self.assertEqual(
+            contracts.verdict(contracts.text(reasoning=True), inventory["no"]),
+            ["reasoning_unsupported:no-1"],
+        )
+
+    def test_reasoning_is_not_required_by_quality_only_text_contract(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["plain"]), [])
+
+
 class SolverConstraintTest(unittest.TestCase):
+    def test_reasoning_tier_rejects_cheaper_high_score_model_without_capability(self):
+        ladders = {
+            "capable": {"high": {"index": 50.0, "in": 10, "out": 10}},
+            "cheap": {"high": {"index": 99.0, "in": 1, "out": 1}},
+        }
+        inventory = contracts.inventory([
+            row("capable", "capable-1", tool_calling=verified(),
+                supports_reasoning=True),
+            row("cheap", "cheap-1", tool_calling=verified()),
+        ])
+        gaps = []
+        built = tiers.derived_tiers(
+            "auto-classify",
+            {"REASONING": [("cheap", "high"), ("capable", "high")]},
+            ladders, {"premium": 40.0}, {"in": 24.0, "out": 6.0},
+            lambda tier, model: True, gaps=gaps, evidence=inventory,
+        )
+        self.assertEqual(built["REASONING"], [("capable", "high")])
+        reasons = contracts.verdict(
+            tiers.tier_contract("auto-classify", "REASONING"), inventory["cheap"],
+        )
+        assert reasons is not None
+        self.assertTrue(any(
+            reason.startswith("reasoning_unknown") for reason in reasons
+        ))
+
     def test_an_incompatible_cheaper_higher_scoring_model_is_not_placed(self):
         # The video deployment is cheaper and scores higher, but it cannot
         # return text. It must not set the frontier floor either.
