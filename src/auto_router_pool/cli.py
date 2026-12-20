@@ -98,6 +98,7 @@ from .pool import (
     flaky_deployments,
     group_state,
     input_window,
+    classifier_demand_rpm,
     pick_classifier,
     pick_default,
     pick_micro,
@@ -2408,11 +2409,14 @@ def _run_locked(args, settings: Settings) -> int:
         # Classification runs on every request. The cheapest model above the
         # same floor beats the runner-up: an Opus judge on each turn costs more
         # than the tiering it saves.
+        min_classifier_rpm = classifier_demand_rpm(measured_limits, router_names)
         classifier = {
             "type": "llm",
             "model": pick_classifier(
                 rows, candidates, budget[2], unavailable=unavailable,
                 quality_floors=quality_floors,
+                min_rpm=min_classifier_rpm,
+                cooled_ids=cooled_ids,
             ),
         }
     if frozen_quality is not None and (not default or not classifier.get("model")):

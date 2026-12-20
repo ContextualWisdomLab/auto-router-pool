@@ -497,6 +497,69 @@ class ClassifierPickTest(unittest.TestCase):
                                  unavailable={"blocked"})
         )
 
+    def test_classifier_skips_group_whose_bounded_rpm_is_below_demand(self):
+        cheap = {"low": {"index": 40.0, "in": 0.0, "out": 0.0}}
+        high_cap = {"low": {"index": 42.0, "in": 0.5, "out": 1.0}}
+        rows = [
+            {"model_name": "cheap", "model_info": {"id": "c1", "rpm": 48}, "litellm_params": {}},
+            {"model_name": "cheap", "model_info": {"id": "c2", "rpm": 31}, "litellm_params": {}},
+            {"model_name": "high_cap", "model_info": {"id": "h1", "rpm": 2000}, "litellm_params": {}},
+            {"model_name": "high_cap", "model_info": {"id": "h2", "rpm": 2000}, "litellm_params": {}},
+        ]
+        self.assertEqual(
+            pool.pick_classifier(
+                rows, {"cheap": cheap, "high_cap": high_cap}, 30.0, min_rpm=367.0,
+            ),
+            "high_cap",
+        )
+
+    def test_classifier_allows_unbounded_rpm_group_under_demand(self):
+        cheap = {"low": {"index": 40.0, "in": 0.0, "out": 0.0}}
+        high_cap = {"low": {"index": 42.0, "in": 0.5, "out": 1.0}}
+        rows = [
+            {"model_name": "cheap", "model_info": {"id": "c1"}, "litellm_params": {}},
+            {"model_name": "high_cap", "model_info": {"id": "h1", "rpm": 2000}, "litellm_params": {}},
+        ]
+        self.assertEqual(
+            pool.pick_classifier(
+                rows, {"cheap": cheap, "high_cap": high_cap}, 30.0, min_rpm=367.0,
+            ),
+            "cheap",
+        )
+
+    def test_classifier_falls_back_when_no_group_meets_min_rpm(self):
+        cheap = {"low": {"index": 40.0, "in": 0.0, "out": 0.0}}
+        other = {"low": {"index": 45.0, "in": 1.0, "out": 2.0}}
+        rows = [
+            {"model_name": "cheap", "model_info": {"id": "c1", "rpm": 50}, "litellm_params": {}},
+            {"model_name": "other", "model_info": {"id": "o1", "rpm": 80}, "litellm_params": {}},
+        ]
+        self.assertEqual(
+            pool.pick_classifier(
+                rows, {"cheap": cheap, "other": other}, 30.0, min_rpm=367.0,
+            ),
+            "cheap",
+        )
+
+    def test_group_rpm_capacity_excludes_blocked_and_cooled_deployments(self):
+        rows = [
+            {"model_name": "g", "model_info": {"id": "d1", "rpm": 40}, "litellm_params": {}},
+            {"model_name": "g", "model_info": {"id": "d2", "rpm": 30, "blocked": True}, "litellm_params": {}},
+            {"model_name": "g", "model_info": {"id": "d3", "rpm": 50}, "litellm_params": {}},
+        ]
+        self.assertEqual(pool.group_rpm_capacity(rows, "g", cooled_ids={"d3"}), 40.0)
+
+    def test_classifier_demand_rpm_sums_router_groups_from_measured_limits(self):
+        measured = {
+            "auto": {"rpm": 367, "turns": 6979},
+            "auto-strix": {"rpm": 12, "turns": 100},
+            "gpt-6-luna": {"rpm": 200, "turns": 500},
+        }
+        self.assertEqual(
+            pool.classifier_demand_rpm(measured, {"auto", "auto-strix", "auto-advisor"}),
+            379.0,
+        )
+
     def test_vision_breaks_a_cost_tie(self):
         same = {"low": {"index": 40.0, "in": 1.0, "out": 1.0}}
         rows = [{"model_name": "text", "model_info": {}},
