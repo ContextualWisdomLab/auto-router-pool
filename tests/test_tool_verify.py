@@ -17,7 +17,7 @@ def row(name, identifier, route="openai/gpt", mode="chat", **info):
     }
 
 
-def verified(status):
+def verified(status) -> dict:
     return {"tool_calling": {"status": status, "verified": True}}
 
 
@@ -317,13 +317,13 @@ class VerifyTest(unittest.TestCase):
         # round-trip. The denial is re-measured before it is allowed to do
         # that; a denial the whole group agrees on is left alone, because
         # nothing contradicts it.
-        denied = {
+        denied: dict = {
             "tool_calling": {
                 "status": "unsupported", "verified": True, "method": "forced",
                 "reason": "http_400",
             }
         }
-        proven = {
+        proven: dict = {
             "tool_calling": {
                 "status": "supported", "verified": True, "method": "forced",
                 "reason": "ok",
@@ -343,6 +343,38 @@ class VerifyTest(unittest.TestCase):
             )
         probed = [patch["deployment"] for patch in report["patches"]]
         self.assertEqual(probed, ["dep-old"])
+        self.assertNotIn("dep-only", probed)
+
+    def test_a_blocked_proven_sibling_still_contradicts_a_live_denial(self):
+        # Live claude-opus-5-5 and claude-fable-5-2 each had a stale http_400
+        # denial on their unblocked deployment while a temporarily blocked
+        # sibling already proved a tool round-trip.
+        denied: dict = {
+            "tool_calling": {
+                "status": "unsupported", "verified": True, "method": "tool_roundtrip",
+                "reason": "http_400",
+            }
+        }
+        proven: dict = {
+            "tool_calling": {
+                "status": "supported", "verified": True, "method": "tool_roundtrip",
+                "reason": "ok",
+            }
+        }
+        rows = [
+            row("opus", "dep-live", **denied),
+            row("opus", "dep-blocked", blocked=True, **proven),
+            row("uniform", "dep-only", **denied),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({
+                    "dep-live": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        probed = [patch["deployment"] for patch in report["patches"]]
+        self.assertEqual(probed, ["dep-live"])
         self.assertNotIn("dep-only", probed)
 
     def test_a_negative_claim_is_not_re_probed_for_admission(self):

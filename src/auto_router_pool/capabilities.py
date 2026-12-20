@@ -41,7 +41,7 @@ MODE_ENDPOINTS = {
 
 
 def _strings(value) -> list[str]:
-    """ strings."""
+    """Normalize a scalar or collection of declared values into nonempty strings."""
     if isinstance(value, str):
         return [value]
     if isinstance(value, (list, tuple, set)):
@@ -136,10 +136,12 @@ def missing(info: dict) -> list[str]:
     record counts, which also re-asks a deployment whose stored verdict is
     ``unknown``.
     """
+    # An explicit empty list is an answer (measured negative evidence), so
+    # only absence or null is unanswered.
     absent = [
         key
         for key in ("reasoning_effort_levels", "supported_endpoints")
-        if not info.get(key)
+        if info.get(key) is None
     ]
     tool = info.get("tool_calling")
     if not (isinstance(tool, dict) and tool.get("verified") is True):

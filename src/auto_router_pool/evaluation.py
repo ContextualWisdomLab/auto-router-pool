@@ -119,11 +119,11 @@ class Ledger:
     )
 
     def __init__(self):
-        """  init  ."""
+        """Initialize an empty in-memory attempt ledger."""
         self.records: list[dict] = []
 
     def add(self, **record) -> dict:
-        """add."""
+        """Require every attempt field before appending a copied record to the ledger."""
         missing = [name for name in self.FIELDS if name not in record]
         if missing:
             raise ValueError("record_missing:" + ",".join(missing))
@@ -142,7 +142,7 @@ class Ledger:
 
 
 def _percentile(values, fraction):
-    """ percentile."""
+    """Interpolate a sample quantile, returning None when no values were observed."""
     if not values:
         return None
     ordered = sorted(values)
@@ -168,7 +168,7 @@ def _bootstrap_mean(values, resamples, seed):
 
 
 def _arm_summary(records: list[dict], tasks: int) -> dict:
-    """ arm summary."""
+    """Summarize final task outcomes and all billed attempts, keeping unpriced counts visible."""
     final = {}
     for record in records:
         current = final.get(record["task"])

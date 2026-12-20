@@ -68,7 +68,7 @@ def validate_plan(plan: dict) -> dict:
 
 
 def _git(repo, *args) -> subprocess.CompletedProcess:
-    """ git."""
+    """Run Git in the selected repository and capture output without raising on a nonzero exit."""
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True, text=True, check=False,
@@ -146,7 +146,7 @@ def promote(client, plan: dict, read, write, restore) -> dict:
 
 
 def _utc(value: str) -> datetime:
-    """ utc."""
+    """Parse an ISO timestamp, accepting a trailing Z as the UTC offset."""
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 

@@ -10,7 +10,7 @@ import time
 import urllib.request
 import urllib.parse
 
-from . import jsonstore
+from . import catalog, jsonstore
 
 DEFAULT_URL = "https://openrouter.ai/api/v1/models"
 MODELS_DEV_URL = "https://models.dev/api.json"
@@ -23,6 +23,7 @@ _PREFIXES = ("cursor-",)
 
 
 def normalize(value) -> str:
+    """Canonicalize a model identifier for exact catalogue matching."""
     value = str(value or "").strip().lower().rsplit("/", 1)[-1].split(":", 1)[0]
     changed = True
     while changed:
@@ -39,6 +40,7 @@ def normalize(value) -> str:
 
 
 def _stamp(now: float) -> str:
+    """Format a Unix timestamp as the UTC stamp used in source caches."""
     return datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat()
 
 
@@ -150,6 +152,7 @@ def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit"
 
 
 def load(home, name: str = CACHE_NAME) -> dict:
+    """Read one parameter-source cache, returning an empty mapping if invalid."""
     value = jsonstore.read(Path(home) / name, {}) or {}
     return value if isinstance(value, dict) else {}
 
@@ -157,6 +160,7 @@ def load(home, name: str = CACHE_NAME) -> dict:
 def refresh(home, *, url: str | None = None, ttl: int | None = None,
             force: bool = False, fetcher=None, now: float | None = None,
             name: str = CACHE_NAME, parser=parse) -> dict:
+    """Fetch, validate, and cache a parameter catalogue unless its cache is fresh."""
     path = Path(home) / name
     old = load(home, name)
     stamp = time.time() if now is None else now
@@ -193,6 +197,7 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
 
 def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_source: bool = False,
            url: str | None = None, now: float | None = None, fetcher=None) -> dict:
+    """Match cached capability records to registry rows and optionally persist patches."""
     report = refresh(home, url=url, force=refresh_source, now=now, fetcher=fetcher)
     reasoning_report = refresh(
         home, url=MODELS_DEV_URL, force=refresh_source, now=now, fetcher=fetcher,
@@ -222,7 +227,10 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
             for row in rows
         ),
     }
+    from .limits import is_router
     for row in rows:
+        if is_router(row):
+            continue
         info = row.get("model_info") or {}
         params = row.get("litellm_params") or {}
         route = str(params.get("model") or "")
@@ -286,10 +294,18 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                 if levels and "reasoning_effort_levels" not in info:
                     patch["reasoning_effort_levels"] = list(dict.fromkeys(levels))
                 identifier = info.get("id")
+                allowed = catalog.reasoning_effort_allowed(
+                    params, {**info, **patch}
+                )
                 if identifier and apply:
+                    request = {"model_info": patch}
+                    if allowed is not params:
+                        request["litellm_params"] = {
+                            "allowed_openai_params": allowed["allowed_openai_params"],
+                        }
                     result = client.patch(
                         f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
-                        {"model_info": patch},
+                        request,
                     )
                     if result.get("error_status") is not None:
                         changes.append({"model": row.get("model_name"), "action": "failed_reasoning"})
@@ -297,7 +313,9 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                     written.setdefault(str(identifier), set()).update(patch)
                 changes.append({"model": row.get("model_name"), "deployment": identifier,
                                 "action": "reasoning_updated" if apply else "would_update_reasoning",
-                                **patch})
+                                **patch,
+                                **({"allowed_openai_params": allowed["allowed_openai_params"]}
+                                   if allowed is not params else {})})
         elif not reasoning_unique:
             reasoning_unmatched += 1
         if provider != "openrouter":

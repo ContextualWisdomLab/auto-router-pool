@@ -81,6 +81,8 @@ OWNER_MARKERS = (
     ("cursor_chat_sync", "cursor-chat-base-sync-v1"),
     ("anthropic_api_sync", "anthropic-api-sync-v1"),
     ("lmstudio_sync", "lmstudio-sync-v1"),
+    ("cliproxy_route_sync", "cliproxy-route-sync-v1"),
+    # Existing deployments from the former model-specific sync remain owned.
     ("cliproxy_argon_sync", "cliproxy-argon-sync-v1"),
     ("credential_auto_sync", "credential-auto-sync-v1"),
 )
@@ -93,7 +95,7 @@ _DEPRECATED_STAGES = frozenset({"deprecated", "deprecating", "legacy", "sunset"}
 
 
 def _first(mapping: dict, keys) -> object:
-    """ first."""
+    """Return the first alias value that is neither missing nor an empty string or list."""
     for key in keys:
         value = mapping.get(key)
         if value not in (None, "", []):
@@ -236,7 +238,7 @@ def load_declared(path: Path) -> list[dict]:
 
 
 def load_ledger(path: Path) -> dict:
-    """load ledger."""
+    """Read and validate retirement records, returning an empty model ledger when absent."""
     if not path.exists():
         return {"models": {}}
     payload = json.loads(path.read_text() or "{}")
@@ -250,7 +252,7 @@ def load_ledger(path: Path) -> dict:
 
 
 def write_atomic(path: Path, payload) -> None:
-    """write atomic."""
+    """Write sorted JSON through a temporary sibling and replace the destination atomically."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")
     try:
@@ -328,7 +330,7 @@ def effective_stage(entry: dict, today: datetime.date) -> str:
 
 
 def today_utc() -> datetime.date:
-    """today utc."""
+    """Return today's calendar date in UTC for lifecycle comparisons."""
     return datetime.datetime.now(datetime.timezone.utc).date()
 
 
@@ -346,7 +348,7 @@ def report(home: Path, today: datetime.date | None = None,
             continue
         if stage == "active":
             stage = "deprecated"
-        record = {"model": model, "stage": stage}
+        record: dict = {"model": model, "stage": stage}
         if entry.get("source"):
             record["source"] = entry["source"]
         if entry.get("replacement"):
@@ -403,12 +405,12 @@ def retired_now(home: Path, today: datetime.date | None = None) -> set[str]:
 
 def _tokens(name: str) -> set[str]:
     # Family words only: a version number in the name is not a family signal.
-    """ tokens."""
+    """Extract lowercase alphabetic family tokens while excluding version numbers."""
     return {part for part in re.split(r"[^a-z]+", name.lower()) if part}
 
 
 def _version_key(name: str) -> tuple[int, ...]:
-    """ version key."""
+    """Extract numeric version components in their order of appearance in the name."""
     return tuple(int(part) for part in re.findall(r"\d+", name))
 
 
@@ -532,7 +534,7 @@ def load_replacements(home: Path) -> dict[str, str]:
 
 
 def save_replacements(home: Path, decisions: dict[str, str]) -> None:
-    """save replacements."""
+    """Atomically persist the sorted retired-model replacement decisions."""
     write_atomic(home / REPLACEMENT_FILE, dict(sorted(decisions.items())))
 
 
@@ -662,11 +664,12 @@ def redirect_plan(
         str(row.get("model_name") or "")
         for row in rows
         if str(row.get("model_name") or "") not in alias_names
-        and len(id_names.get((row.get("model_info") or {}).get("id"), ())) == 1
+        and isinstance(identifier := (row.get("model_info") or {}).get("id"), str)
+        and len(id_names.get(identifier, ())) == 1
     }
 
     def resolve(name: str) -> str | None:
-        """resolve."""
+        """Follow recorded successor links to a live non-retired group, rejecting cycles."""
         seen = {name}
         target = _successor(by_model.get(name) or {"model": name}, saved)
         while target:
@@ -763,7 +766,7 @@ def _owned(info: dict) -> bool:
 
 
 def _router_groups(rows: list[dict]) -> set[str]:
-    """Model groups a built-in router still offers as a tier entry."""
+    """Model groups a managed complexity router still offers as a tier entry."""
     groups: set[str] = set()
     for row in rows:
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}

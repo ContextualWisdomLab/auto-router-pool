@@ -63,7 +63,7 @@ DIMENSION_TOOLS = "tools"
 
 
 def utc_now() -> str:
-    """utc now."""
+    """Timestamp an audit receipt in UTC with second precision."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
@@ -84,14 +84,14 @@ def _binding(row: dict) -> str | None:
 
 
 def _provider(row: dict) -> str:
-    """ provider."""
+    """Read the explicit transport provider, falling back to the route prefix."""
     params = row.get("litellm_params") or {}
     prefix = str(params.get("model") or "").split("/", 1)[0]
     return str(params.get("custom_llm_provider") or prefix or "")
 
 
 def _declared(info: dict) -> dict:
-    """ declared."""
+    """Snapshot declared operations, output modalities and tool evidence for audit."""
     return {
         "mode": info.get("mode"),
         "endpoints": list(info.get("supported_endpoints") or []),
@@ -179,7 +179,7 @@ def _call(client, path: str, body: dict) -> tuple[dict, dict]:
 
 
 def _transport_failure(payload: dict):
-    """ transport failure."""
+    """Classify transport errors as explicit unsupported shapes or unresolved evidence."""
     status = payload.get("error_status")
     if status is None:
         return None
@@ -484,12 +484,12 @@ def apply(rows: list[dict], receipt: dict) -> tuple[list[dict], int]:
 
 
 def load(path) -> dict:
-    """load."""
+    """Decode an audit receipt from a local JSON file, propagating read and parse errors."""
     return json.loads(Path(path).read_text())
 
 
 def write(receipt: dict, path) -> Path:
-    """write."""
+    """Write an indented audit receipt, creating its parent directory when necessary."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
@@ -497,7 +497,7 @@ def write(receipt: dict, path) -> Path:
 
 
 def main(argv=None) -> int:
-    """main."""
+    """Inventory registered deployments, optionally probe them, and emit the audit receipt."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=os.environ.get("LITELLM_BASE_URL"))
     parser.add_argument("--env-file", type=Path, default=None)

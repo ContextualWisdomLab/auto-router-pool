@@ -7,9 +7,35 @@ blocked or rate-limited model is a data point rather than a crash.
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Protocol
+
+
+class RegistryReader(Protocol):
+    """Read registry JSON through either HTTP transport or an in-memory gateway."""
+
+    def get(self, path: str) -> dict:
+        """Return one decoded gateway response."""
+        ...
+
+
+class HealthReader(Protocol):
+    """Read a deployment health sample with an explicit timeout."""
+
+    def get(self, path: str, timeout: float | None = None) -> dict:
+        """Return the health response before the caller's deadline."""
+        ...
+
+
+class ProbeWriter(Protocol):
+    """Submit bounded probe requests without requiring a concrete HTTP client."""
+
+    def post(self, path: str, body: dict, timeout: float | None = None) -> dict:
+        """Return a probe response or the gateway's structured failure."""
+        ...
 
 # One token should not take a full admin timeout; a hung deployment must not
 # stall a scheduled refresh. Long enough for a slow reasoning first token.
@@ -22,15 +48,15 @@ NO_CACHE = {"no-cache": True, "no-store": True}
 
 
 class Client:
-    """Auto-generated docstring."""
+    """Authenticated JSON gateway transport with structured HTTP and reachability failures."""
     def __init__(self, base: str, key: str, timeout: float = 120):
-        """  init  ."""
+        """Store the gateway origin, bearer credential and default request timeout."""
         self.base = base.rstrip("/")
         self.key = key
         self.timeout = timeout
 
     def request(self, path: str, body=None, method=None, timeout: float | None = None):
-        """request."""
+        """Return the decoded response or structured transport failure without response headers."""
         return self.request_with_headers(path, body, method, timeout)[0]
 
     def request_with_headers(
@@ -67,20 +93,37 @@ class Client:
             return {"error_status": "unreachable"}, {}
 
     def get(self, path: str, timeout: float | None = None):
-        """get."""
+        """Read a gateway path using the optional per-request timeout."""
         return self.request(path, timeout=timeout)
 
     def post(self, path: str, body, timeout: float | None = None):
-        """post."""
+        """Send a JSON POST and return the decoded response or structured failure."""
         return self.request(path, body, "POST", timeout)
 
     def post_with_headers(self, path: str, body, timeout: float | None = None):
-        """post with headers."""
+        """Send a JSON POST and retain lower-cased serving and routing response headers."""
         return self.request_with_headers(path, body, "POST", timeout)
 
     def patch(self, path: str, body):
-        """patch."""
-        return self.request(path, body, "PATCH")
+        """Send a partial JSON update, retrying a lost or stalled worker.
+
+        The public gateway balances across three LiteLLM workers.  A worker can
+        hold a stale update lock long enough to exceed the client timeout while
+        its siblings answer normally; a single timed-out PATCH therefore looked
+        like the router rejected the change.  Retry only transport/5xx failures
+        so a 4xx validation error still fails immediately.
+        """
+        last = {"error_status": "unreachable"}
+        for attempt in range(3):
+            last = self.request(path, body, "PATCH", timeout=45)
+            status = last.get("error_status") if isinstance(last, dict) else None
+            if status is None:
+                return last
+            if status not in ("unreachable", 502, 503, 504, 500):
+                return last
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        return last
 
 
 BUDGET_WORDS = (
@@ -174,8 +217,10 @@ CAUSE_RULES = (
     ("auth_unavailable",
      ("auth_unavailable", "no auth available", "unauthorized", "authentication")),
     ("credits_exhausted",
-     ("insufficient_credits", "no credits", "no available platform credits",
-      "credit balance", "out of credits", "payment required")),
+     ("insufficient_credits", "insufficient credits", "openrouter_credits",
+      "no credits", "no available platform credits", "credit balance",
+      "out of credits", "payment required", "spending-limit",
+      "you need a subscription", "subscription to access")),
     ("model_not_found",
      ("model_not_found", "does not exist", "not found")),
     ("usage_limit",
@@ -221,7 +266,7 @@ def not_a_chat_model(result: dict) -> bool:
 
 
 def deployment_health_detail(
-    client: Client, model_id: str, timeout: float = 25
+    client: HealthReader, model_id: str, timeout: float = 25
 ) -> tuple[str, str]:
     """One health sample plus the lower-cased upstream error snippet, if any."""
     result = client.get(
@@ -232,8 +277,13 @@ def deployment_health_detail(
         body = result
 
     def reported(key: str) -> list[dict]:
-        """reported."""
-        endpoints = body.get(key) or []
+        """Select endpoints for the requested deployment without borrowing another ID's report."""
+        endpoints = body.get(key)
+        if not isinstance(endpoints, list) or any(
+            not isinstance(endpoint, dict) for endpoint in endpoints
+        ):
+            return []
+        endpoints = [endpoint for endpoint in endpoints if isinstance(endpoint, dict)]
         # ``?model_id=`` already scopes the report, and LiteLLM omits the id
         # from each endpoint. Only filter when ids are actually present.
         scoped = [
@@ -265,6 +315,10 @@ def deployment_health_detail(
         # that outrank a budget.
         if budget_exceeded(error) and not explicit_limit(error):
             return "budget_exceeded", error
+        if not explicit_limit(error) and (
+            failure_cause(result.get("error_status"), error) == "credits_exhausted"
+        ):
+            return "credits_exhausted", error
         if rate_limited(error, numeric=False):
             return "rate_limited", error
         # The report answered 429 itself: a bare ``429`` string is not a rate
@@ -293,6 +347,10 @@ def deployment_health_detail(
             return "rate_limited", text[:400]
         if budget_exceeded(text):
             return "budget_exceeded", text[:400]
+        if not (status == 429 and explicit_limit(text)) and (
+            failure_cause(status, text) == "credits_exhausted"
+        ):
+            return "credits_exhausted", text[:400]
         if status == 429 and rate_limited(text, numeric=False):
             return "rate_limited", text[:400]
         if status == 429:
@@ -300,7 +358,7 @@ def deployment_health_detail(
     return "unknown", ""
 
 
-def deployment_health(client: Client, model_id: str, timeout: float = 25) -> str:
+def deployment_health(client: HealthReader, model_id: str, timeout: float = 25) -> str:
     """One health sample for a single deployment.
 
     ``ok`` means the endpoint answered; ``rate_limited`` means it was a 429 or
@@ -350,7 +408,7 @@ DECISION_SYSTEMONE = {
 }
 
 
-def probe_decision_choice(client: Client, model: str):
+def probe_decision_choice(client: ProbeWriter, model: str):
     """Whether a deployment answers a real choice question.
 
     Two routes exist for the same capability: the OpenAI-shaped ``/v1/decisions``
@@ -378,7 +436,7 @@ def probe_decision_choice(client: Client, model: str):
     return False, last
 
 
-def probe_decision(client: Client, model: str):
+def probe_decision(client: ProbeWriter, model: str):
     """Whether a decision endpoint serves this model.
 
     A decision model answers a schema, not a chat turn, and the schema differs
@@ -403,10 +461,13 @@ def probe_decision(client: Client, model: str):
     return False, last
 
 
-def models(client: Client) -> list[dict]:
-    """models."""
+def models(client: RegistryReader) -> list[dict]:
+    """Read registry rows, returning no inventory when the response has an invalid shape."""
     payload = client.get("/model/info")
-    return payload.get("data", [])
+    rows = payload.get("data")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def _number(value) -> float | None:
@@ -455,7 +516,7 @@ def usage_free(usage: dict | None) -> bool | None:
     return True
 
 
-def probe_with_usage(client: Client, model: str):
+def probe_with_usage(client: ProbeWriter, model: str):
     """``probe`` plus the free/paid signal from the probe's ``usage`` object.
 
     The one-token probe is already the cheapest point at which the gateway
@@ -527,16 +588,16 @@ def measured_price(usage: dict | None) -> float | None:
 REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
-def supported_efforts(client: Client, model: str, levels=REASONING_LEVELS):
-    """Effort rungs this deployment accepts, measured one tiny call at a time.
+def effort_probe(client: ProbeWriter, model: str, levels=REASONING_LEVELS):
+    """Measured effort rungs plus whether the whole ladder was answered.
 
     A catalogue advertises the rungs a *model* is documented to take, while the
     deployment in front of it may be an older build, a proxy that drops the
     field, or a provider that rejects ``xhigh``. A rung is recorded only when a
     one-token call with that effort answered; a validation error means this
     deployment does not take it. Any other failure (429, 5xx, timeout) says
-    nothing about the remaining rungs, so the loop stops instead of recording
-    a false negative from a rate limit.
+    nothing about the remaining rungs, so ``complete`` is false and the caller
+    must not store the partial list as a negative measurement.
     """
     supported = []
     for level in levels:
@@ -557,11 +618,16 @@ def supported_efforts(client: Client, model: str, levels=REASONING_LEVELS):
             continue
         if status in (400, 422):
             continue
-        break
-    return supported
+        return {"levels": supported, "complete": False, "status": status}
+    return {"levels": supported, "complete": True}
 
 
-def supported_endpoints(client: Client, model: str):
+def supported_efforts(client: ProbeWriter, model: str, levels=REASONING_LEVELS):
+    """Effort rungs this deployment accepts, measured one tiny call at a time."""
+    return effort_probe(client, model, levels)["levels"]
+
+
+def supported_endpoints(client: ProbeWriter, model: str):
     """Which of the routed endpoints this deployment actually answers.
 
     Only chat and embeddings are probed: both are a single cheap round trip. An
@@ -604,6 +670,33 @@ def _post_with_headers(client, path: str, body, timeout: float):
     if isinstance(result, tuple) and len(result) == 2:
         return result
     return result, {}
+
+
+def verify_deployment(client, model_id: str) -> dict:
+    """Prove a no-cache chat answer came from the exact requested deployment.
+
+    A public group name or HTTP 200 is insufficient. Recovery requires the
+    gateway's serving-ID header and a nonempty choice, with no fallback or
+    unverifiable response allowed to authorize a write.
+    """
+    payload, headers = _post_with_headers(
+        client, "/v1/chat/completions",
+        {"model": model_id, "messages": [{"role": "user", "content": "Reply OK."}],
+         "max_tokens": 8, "cache": dict(NO_CACHE), "num_retries": 0},
+        timeout=PROBE_TIMEOUT,
+    )
+    if not isinstance(payload, dict) or payload.get("error_status") is not None:
+        return {"ok": False, "reason": "direct_request_failed"}
+    seen = {str(key).lower(): value for key, value in headers.items()} if isinstance(headers, dict) else {}
+    if seen.get("x-litellm-model-id") != model_id:
+        return {"ok": False, "reason": "deployment_identity_unproven"}
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {"ok": False, "reason": "direct_response_empty"}
+    message = choices[0].get("message")
+    if not isinstance(message, dict) or not message.get("content"):
+        return {"ok": False, "reason": "direct_response_empty"}
+    return {"ok": True, "deployment_id": model_id, "reason": "direct_pinned_response"}
 
 
 TOOL_PROBE_NAME = "auto_pool_probe"
@@ -654,6 +747,24 @@ def _tool_choice(method: str):
     return None
 
 
+def _request_shape_rejection(body) -> bool:
+    """A 400/422 caused by the request shape, not by missing tool support.
+
+    Kimi, for example, refuses a specified ``tool_choice`` while thinking is
+    enabled (``tool_choice 'specified' is incompatible with thinking enabled``)
+    and requires ``reasoning_content`` on assistant tool-call history. This is
+    an incompatibility of one probe method with the request, not evidence that
+    the deployment cannot call tools; another method may succeed and an all-
+    methods rejection stays unknown rather than a verified denial.
+    """
+    message = str(error_message(body) or "").lower()
+    if "reasoning_content" in message:
+        return True
+    return "tool_choice" in message and (
+        "thinking" in message or "incompatible" in message
+    )
+
+
 BEHAVIOUR_RANK = {
     "no_tool_call": 1,
     "missing_call_id": 2,
@@ -677,7 +788,7 @@ def _better_unknown(current, candidate):
     )
 
 
-def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NONCE,
+def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROBE_NONCE,
                          methods=None):
     """Prove this deployment accepts tools and can emit a valid call.
 
@@ -742,6 +853,14 @@ def probe_tool_roundtrip(client: Client, model: str, nonce: str = TOOL_PROBE_NON
             if status in (400, 422):
                 # This method's shape was refused. Another method may still be
                 # accepted, so keep the rejection as the verdict of last resort.
+                if _request_shape_rejection(first.get("error_body")):
+                    unknown = {"status": "unknown", "verified": False,
+                               "method": "tool_roundtrip",
+                               "probe_method": method,
+                               "reason": "request_shape_incompatible",
+                               "cause": "client_parameter_incompatible",
+                               **served}
+                    continue
                 rejected = {"status": "unsupported", "verified": True,
                             "method": "tool_roundtrip", "probe_method": method,
                             "reason": f"http_{status}", **served}
@@ -992,7 +1111,7 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
     return {**record, "roundtrip": True}
 
 
-def probe(client: Client, model: str):
+def probe(client: ProbeWriter, model: str):
     """One-token round trip that must be served by ``model`` itself.
 
     Returns ``(ok, reason)``. Any error (429/5xx/timeout), or a 200 answered by a

@@ -111,7 +111,7 @@ PUBLIC_FIELDS = (
 
 
 def utc_now() -> str:
-    """utc now."""
+    """Timestamp a ledger export in UTC with second precision."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
@@ -145,19 +145,19 @@ def _moment(value) -> datetime | None:
 
 
 def _epoch(value) -> float | None:
-    """ epoch."""
+    """Convert a recognized timestamp into epoch seconds, or None when invalid."""
     moment = _moment(value)
     return moment.timestamp() if moment else None
 
 
 def _stamp(value) -> str | None:
-    """ stamp."""
+    """Normalize a recognized timestamp to an ISO string with millisecond precision."""
     moment = _moment(value)
     return moment.isoformat(timespec="milliseconds") if moment else None
 
 
 def _int(value) -> int:
-    """ int."""
+    """Read a positive finite numeric count as an integer, using zero for invalid counts."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
     if not math.isfinite(value) or value <= 0:
@@ -166,7 +166,7 @@ def _int(value) -> int:
 
 
 def _number(value) -> float | None:
-    """ number."""
+    """Read a finite nonnegative numeric amount, preserving missing values as None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if not math.isfinite(value) or value < 0:
@@ -200,7 +200,7 @@ def _slug(value, allowed: tuple[str, ...] | None = None, limit: int = 32) -> str
 
 
 def _first(mapping: dict, keys: tuple[str, ...]):
-    """ first."""
+    """Return the first present, non-None alias value from a mapping."""
     for key in keys:
         if key in mapping and mapping[key] is not None:
             return mapping[key]
@@ -208,7 +208,7 @@ def _first(mapping: dict, keys: tuple[str, ...]):
 
 
 def _details(usage: dict, *names: str) -> dict:
-    """ details."""
+    """Return the first dictionary-valued usage-details alias, or an empty dictionary."""
     for name in names:
         value = usage.get(name)
         if isinstance(value, dict):
@@ -229,7 +229,8 @@ def normalize_usage(entry: dict) -> dict:
     reasoning memo. It is not a cost: prices differ per bucket, and a provider's
     invoice is the only actual charge.
     """
-    usage = entry.get("usage") if isinstance(entry.get("usage"), dict) else entry
+    raw_usage = entry.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else entry
     prompt = _int(usage.get("prompt_tokens"))
     if not prompt:
         prompt = _int(entry.get("prompt_tokens"))
@@ -274,7 +275,7 @@ def normalize_usage(entry: dict) -> dict:
 
 
 def _status(entry: dict) -> str:
-    """ status."""
+    """Normalize known success and failure labels while leaving uncertain statuses unknown."""
     raw = str(entry.get("status") or "").strip().lower()
     if raw in ("success", "succeeded", "ok", "complete"):
         return SUCCESS
@@ -307,7 +308,7 @@ def _cost(entry: dict) -> tuple[float | None, str | None]:
 
 
 def _duration(entry: dict) -> int | None:
-    """ duration."""
+    """Read explicit milliseconds or derive elapsed time from an ordered timestamp pair."""
     value = entry.get("request_duration_ms")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
         return int(value)
@@ -327,7 +328,8 @@ def record(entry: dict, *, task=None, stage=None, ordinal=None, parent=None,
     rather than given the session id, because a session can hold several tasks
     and merging them would pay one task's attempts into another's total.
     """
-    meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    raw_meta = entry.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
     raw_task = task if task is not None else _first(meta, META_TASK)
     raw_parent = parent if parent is not None else _first(meta, META_PARENT)
     raw_attempt = ordinal if ordinal is not None else _first(meta, META_ATTEMPT)
@@ -380,7 +382,7 @@ def record(entry: dict, *, task=None, stage=None, ordinal=None, parent=None,
 
 
 def _currency(entry: dict) -> str:
-    """ currency."""
+    """Normalize a three-letter currency code, falling back to the ledger currency."""
     text = str(entry.get("currency") or CURRENCY).strip().upper()
     return text if len(text) == 3 and text.isalpha() else CURRENCY
 
@@ -418,7 +420,7 @@ def dedupe(records) -> tuple[list[dict], int, int]:
 
 
 def _overlap(left: dict, right: dict) -> bool:
-    """ overlap."""
+    """Test whether two timestamped attempt intervals overlap strictly in time."""
     start = _moment(left.get("started"))
     other = _moment(right.get("started"))
     if start is None or other is None:
@@ -486,7 +488,7 @@ def join(records) -> dict:
 
 
 def _task_report(chain: dict) -> dict:
-    """ task report."""
+    """Summarize a joined attempt chain with separate invoice, estimate and missing-cost totals."""
     attempts = chain["chain"]
     cost = {INVOICE: 0.0, PRICE_ESTIMATE: 0.0}
     priced = unpriced = 0
@@ -633,7 +635,7 @@ def write(records, path) -> Path:
 
 
 def _rows(payload) -> tuple[list[dict], int | None, str | None]:
-    """ rows."""
+    """Decode spend-log rows and pagination metadata, returning transport errors separately."""
     if isinstance(payload, list):
         return payload, None, None
     if not isinstance(payload, dict):
@@ -649,13 +651,13 @@ def _rows(payload) -> tuple[list[dict], int | None, str | None]:
 
 
 def _truncated(headers: dict) -> bool:
-    """ truncated."""
+    """Read the gateway header indicating that a spend-log export was truncated."""
     value = str((headers or {}).get("x-litellm-spend-logs-truncated") or "").lower()
     return value in ("1", "true", "yes")
 
 
 def _window(days: int, now: datetime | None) -> tuple[str, str]:
-    """ window."""
+    """Build an inclusive-through-today date window with an exclusive end date."""
     today = (now or datetime.now(timezone.utc)).date()
     start = today - timedelta(days=max(0, days))
     # ``end_date`` is exclusive, and today's traffic must be included.
@@ -760,7 +762,7 @@ def export(client, path, *, days: int = 1, page_size: int = 1000,
 
 
 def main(argv=None) -> int:
-    """main."""
+    """Optionally export spend logs, reconcile the local ledger and emit a cost/outcome report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", type=Path, required=True,
                         help="redacted JSONL trace ledger (read, or written by --export)")

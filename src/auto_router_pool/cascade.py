@@ -65,7 +65,7 @@ class Candidate:
     context_tokens: int = 0
 
     def eligible(self, request: "Request") -> bool:
-        """eligible."""
+        """Check output family, tool support and context capacity against the request."""
         return (
             request.output in self.outputs
             and (not request.requires_tools or self.tools)
@@ -99,7 +99,7 @@ class Call:
 
 @dataclass
 class Result:
-    """Auto-generated docstring."""
+    """Outcome of a draft or escalation, including billed cost, attempts and stage trace."""
     status: str
     output: str | None = None
     stage: str | None = None
@@ -142,7 +142,7 @@ class Runner:
     def __init__(self, mode: str = "single", budget: Budget | None = None,
                  check=None, invoke=None, judge=None, integrity=None,
                  cancelled=None):
-        """  init  ."""
+        """Configure execution mode, budget and injected invocation and validation callbacks."""
         if mode not in ("single", "cascade"):
             raise ValueError("mode must be 'single' or 'cascade'")
         self.mode = mode
@@ -156,7 +156,7 @@ class Runner:
     def run(self, request: Request, draft: Candidate,
             escalation: Candidate | None = None,
             judge_agent: Candidate | None = None) -> Result:
-        """run."""
+        """Execute a checked draft and permitted escalation while accounting for all attempts."""
         result = Result(status="failed")
         state = {"cost": 0.0, "attempts": 0, "tools": 0}
         baseline = (
@@ -166,7 +166,7 @@ class Runner:
         )
 
         def stop(reason: str) -> bool:
-            """stop."""
+            """Record cancellation when the injected cancellation check requests it."""
             if self.cancelled is not None and self.cancelled():
                 result.status = "cancelled"
                 result.reason = reason
@@ -174,7 +174,7 @@ class Runner:
             return False
 
         def record(stage, candidate, call, outcome, reason=None):
-            """record."""
+            """Append a stage outcome with token, tool and cost usage to the execution trace."""
             result.cost_usd = round(state["cost"], 10)
             result.attempts = state["attempts"]
             result.trace.append({
@@ -191,7 +191,7 @@ class Runner:
 
         def attempt(stage: str, candidate: Candidate,
                     feedback: str = "") -> Call:
-            """attempt."""
+            """Enforce caps, invoke a candidate and account for usage even when the call fails."""
             if stop("cancelled_before_%s" % stage):
                 raise Cancelled(result.reason)
             if self.budget.max_attempts is not None and state[
@@ -217,8 +217,11 @@ class Runner:
             ):
                 raise CapExceeded("max_tool_calls")
             state["attempts"] += 1
+            invoke = self.invoke
+            if invoke is None:
+                raise ValueError("invoke callback is required")
             try:
-                call = self.invoke(candidate, stage, request, feedback)
+                call = invoke(candidate, stage, request, feedback)
             except TimeoutError:
                 call = Call(timeout=True, error="timeout")
             except Cancelled:
@@ -245,10 +248,11 @@ class Runner:
             return call
 
         def tampered(stage: str, agent: Candidate) -> bool:
-            """tampered."""
-            if baseline is None:
+            """Reject execution if protected-path integrity differs from the pre-run snapshot."""
+            integrity = self.integrity
+            if baseline is None or integrity is None:
                 return False
-            if self.integrity(request) != baseline:
+            if integrity(request) != baseline:
                 result.status = "rejected"
                 result.reason = "protected_paths_modified"
                 result.trace.append({
@@ -266,7 +270,7 @@ class Runner:
             return False
 
         def accepted(call: Call, stage: str) -> Result:
-            """accepted."""
+            """Finalize an accepted output and its accumulated cost and attempt count."""
             result.status = "accepted"
             result.output = call.output
             result.stage = stage
@@ -276,7 +280,7 @@ class Runner:
             return result
 
         def checked(call: Call, stage: str) -> bool:
-            """checked."""
+            """Apply the output checker, or accept when no checker was configured."""
             return self.check is None or bool(self.check(request, call.output))
 
         if not draft.eligible(request):
@@ -418,7 +422,7 @@ class Runner:
 
     def _fallback(self, result, request, escalation, failed_call, state,
                   record, attempt, checked, tampered, accepted):
-        """ fallback."""
+        """Escalate a failed draft only when the fallback satisfies the request contract."""
         if escalation is None or not escalation.eligible(request):
             result.status = "failed"
             result.reason = "no_eligible_fallback"
@@ -432,7 +436,7 @@ class Runner:
 
     def _escalate(self, result, request, escalation, previous, state, record,
                   attempt, checked, tampered, accepted, fallback_reason):
-        """ escalate."""
+        """Run one eligible escalation and accept it only after checks and integrity validation."""
         if escalation is None or not escalation.eligible(request):
             result.status = "rejected"
             result.reason = "no_eligible_escalation"

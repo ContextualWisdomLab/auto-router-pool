@@ -15,8 +15,10 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
-import re
+import os
 from pathlib import Path
+import re
+from typing import AbstractSet
 import subprocess
 import time
 import urllib.error
@@ -24,12 +26,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from .extra_catalogs import (
-    atomic,
-    config_api_keys,
-    litellm_container,
-    retired_names,
-)
+from . import jsonstore
+from .extra_catalogs import litellm_container, retired_names
+from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, batch_models, input_window
 
 MARKER = "auto_pool_quarantined"
@@ -65,45 +64,115 @@ def health_many(health, model_ids, workers: int = 8) -> list:
         return list(pool.map(health, ids))
 
 
-def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
-    """Align whole credentials with LiteLLM's budget verdict.
+def _billing_class(row: dict) -> str:
+    """Classify a deployment's billing bucket from declared token prices.
 
-    A budget is enforced per key, so one budget-exceeded deployment proves every
-    deployment sharing that credential is unusable -- including ones a sibling
-    model group would otherwise hide, because a probe of the group may be served
-    by a different key. ``health`` is called with a deployment id; the health
-    route answers for blocked deployments too, so nothing has to be unblocked
-    just to learn the credential's state.
+    Never inspect a name suffix such as ``:free`` (ADR 0003). Only explicitly
+    zero input and output prices form the ``free`` bucket so a mixed credential
+    like OpenRouter cannot let a zero-cost canary hide paid 402 exhaustion, nor
+    let paid exhaustion block zero-cost routes.
+    """
+    info = row.get("model_info") or {}
+    pin = info.get("input_cost_per_token")
+    pout = info.get("output_cost_per_token")
+    if (
+        isinstance(pin, (int, float)) and not isinstance(pin, bool)
+        and isinstance(pout, (int, float)) and not isinstance(pout, bool)
+        and pin == 0 and pout == 0
+    ):
+        return "free"
+    return "paid"
+
+
+BUDGET_CANARY_LIMIT = 3
+DEFINITIVE_BUDGET_STATES = frozenset(
+    {"ok", "budget_exceeded", "credits_exhausted", "rate_limited"}
+)
+
+
+def _budget_canaries(group: list[dict], limit: int = BUDGET_CANARY_LIMIT) -> list[str]:
+    """Choose ordered fallback canaries for a credential billing bucket.
+
+    A mis-registered audio or OCR model labeled ``mode=chat`` (e.g.,
+    ``deepgram-nova-2`` or ``mistral-ocr-3``) answers 400 ``unhealthy`` and
+    previously masked credential-wide credit exhaustion for hundreds of live
+    chat models. Prefer real chat models declaring the pool context floor, and
+    keep up to ``limit`` distinct groups so an inconclusive ``unhealthy``
+    answer falls through to another model in the same bucket.
+    """
+    ordered = sorted(
+        group,
+        key=lambda row: (
+            str((row.get("model_info") or {}).get("mode") or "chat")
+            not in ("chat", "completion"),
+            input_window(
+                [row], str(row.get("model_name") or ""), include_blocked=True
+            ) < MIN_INPUT_TOKENS,
+            bool((row.get("model_info") or {}).get("blocked")),
+            (row.get("litellm_params") or {}).get("order", 1),
+            str(row.get("model_name") or ""),
+            str((row.get("model_info") or {}).get("id") or ""),
+        ),
+    )
+    selected: list[str] = []
+    seen_groups: set[str] = set()
+    for row in ordered:
+        name = str(row.get("model_name") or "")
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier or name in seen_groups:
+            continue
+        seen_groups.add(name)
+        selected.append(identifier)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
+    """Align credential billing buckets with LiteLLM's budget/credit verdict.
+
+    A budget or credit balance is enforced per key (and for mixed providers like
+    OpenRouter, only paid routes consume credits while zero-cost routes keep
+    answering). Partition each credential by ``_billing_class(row)`` derived
+    from ``model_info`` pricing (never from a ``:free`` suffix) so one
+    exhausted canary blocks every sibling in that billing bucket without hiding
+    exhaustion behind a free canary or blocking zero-cost routes.
 
     Only this sweep's own marker is lifted on recovery. A deployment blocked for
     another reason without the marker is adopted into the budget marker (the
     proof is direct), so its recovery can be automated as well.
     """
-    groups: dict[str, list[dict]] = {}
+    groups: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
         credential = (row.get("litellm_params") or {}).get("litellm_credential_name")
         if credential and (row.get("model_info") or {}).get("id"):
-            groups.setdefault(credential, []).append(row)
+            groups.setdefault((credential, _billing_class(row)), []).append(row)
 
-    credentials = sorted(groups)
-    canaries = {
-        credential: min(
-            groups[credential],
-            key=lambda row: (
-                str((row.get("model_info") or {}).get("mode") or "chat")
-                not in ("chat", "completion"),
-                bool((row.get("model_info") or {}).get("blocked")),
-                (row.get("litellm_params") or {}).get("order", 1),
-            ),
-        )["model_info"]["id"]
-        for credential in credentials
-    }
-    states = health_many(health, [canaries[c] for c in credentials])
+    buckets = sorted(groups)
+    canary_lists = {bucket: _budget_canaries(groups[bucket]) for bucket in buckets}
+    states_by_bucket: dict[tuple[str, str], str] = {}
+    pending = list(buckets)
+    for round_index in range(BUDGET_CANARY_LIMIT):
+        round_buckets = [
+            bucket for bucket in pending if round_index < len(canary_lists[bucket])
+        ]
+        if not round_buckets:
+            break
+        round_states = health_many(
+            health, [canary_lists[bucket][round_index] for bucket in round_buckets]
+        )
+        next_pending: list[tuple[str, str]] = []
+        for bucket, state in zip(round_buckets, round_states):
+            states_by_bucket[bucket] = state
+            if state not in DEFINITIVE_BUDGET_STATES:
+                next_pending.append(bucket)
+        pending = next_pending
+    states = [states_by_bucket.get(bucket, "unknown") for bucket in buckets]
 
     actions: list[dict] = []
-    for credential, state in zip(credentials, states):
-        group = groups[credential]
-        if state == "budget_exceeded":
+    for bucket, state in zip(buckets, states):
+        group = groups[bucket]
+        if state in ("budget_exceeded", "credits_exhausted"):
             for row in group:
                 info = row.get("model_info") or {}
                 deployment = info.get("id")
@@ -132,7 +201,7 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
                 actions.append({
                     "model": row["model_name"], "deployment": deployment,
                     "action": "adopted" if was_blocked else "blocked",
-                    "reason": "budget_exceeded",
+                    "reason": state,
                 })
         elif state == "ok":
             for row in group:
@@ -160,6 +229,80 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
     return actions
 
 
+STALE_CREDIT_MARKER = "experientiallabs_credit_blocked"
+
+
+def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False, *,
+                           operator_bans: AbstractSet[str] = frozenset(),
+                           workers: int = 8) -> list[dict]:
+    """Unblock deployments a direct health probe proves are answering.
+
+    Old credit sweeps wrote ``experientiallabs_credit_blocked`` and a plain
+    block, and several older automation paths left plain blocks behind. When
+    the account or endpoint recovers, those flags outlive the outage and remove
+    capacity an ``ok`` probe proves is available.
+
+    Only a deployment whose own health probe answers ``ok`` is recovered. A
+    credential-level budget is owned by ``budget_sweep``, and every other
+    marker is left to the sweep that wrote it; an operator ban and the manual
+    block marker are never cleared.
+    """
+    candidates: list[tuple[dict, dict]] = []
+    owned_markers = (
+        MARKER, TRIAGE_MARKER, BUDGET_MARKER, STRUCTURE_MARKER,
+        CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
+    )
+    for row in rows:
+        info = row.get("model_info") or {}
+        if not info.get("blocked") or not info.get("id"):
+            continue
+        if row.get("model_name") in operator_bans:
+            continue
+        if any(info.get(marker) for marker in owned_markers):
+            continue
+        candidates.append((row, info))
+    if not candidates:
+        return []
+    states = health_many(health, [info["id"] for _, info in candidates], workers=workers)
+    actions: list[dict] = []
+    for (row, info), state in zip(candidates, states):
+        if state != "ok":
+            continue
+        deployment = info["id"]
+        if apply:
+            result = client.post("/model/unblock", {"model_id": deployment})
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                actions.append({
+                    "model": row.get("model_name"), "deployment": deployment,
+                    "action": "failed",
+                    "detail": f"unblock_{result['error_status']}",
+                })
+                continue
+            metadata = {}
+            if info.get(STALE_CREDIT_MARKER):
+                metadata[STALE_CREDIT_MARKER] = False
+            if info.get(LIVE_FAILURE_MARKER):
+                metadata.update({
+                    LIVE_FAILURE_MARKER: False,
+                    LIVE_FAILURE_AT: None,
+                    LIVE_FAILURE_REASON: None,
+                })
+            if metadata:
+                client.patch(f"/model/{deployment}/update", {"model_info": metadata})
+        info["blocked"] = False
+        if info.get(STALE_CREDIT_MARKER) is not None:
+            info[STALE_CREDIT_MARKER] = False
+        if info.get(LIVE_FAILURE_MARKER) is not None:
+            info[LIVE_FAILURE_MARKER] = False
+            info[LIVE_FAILURE_AT] = None
+            info[LIVE_FAILURE_REASON] = None
+        actions.append({
+            "model": row.get("model_name"), "deployment": deployment,
+            "action": "unblocked", "reason": "health_recovered",
+        })
+    return actions
+
+
 STRUCTURE_MARKER = "auto_pool_structure_blocked"
 
 # An upstream that refuses the *model id itself* is not a flaky deployment: the
@@ -167,6 +310,10 @@ STRUCTURE_MARKER = "auto_pool_structure_blocked"
 STRUCTURE_ERRORS = (
     "unexpected model name format",
     "model not found",
+    "model_not_found",
+    "unknown provider for model",
+    "no longer available for your account",
+    "unavailable for free",
     "no such model",
     "invalid model",
     "does not exist",
@@ -180,7 +327,7 @@ def structure_error(error: str) -> bool:
 
 
 def verify_deployments(client, rows: list[dict], names, health, apply: bool = False,
-                       in_use=None) -> list[dict]:
+                       in_use=None, operator_bans: AbstractSet[str] = frozenset()) -> list[dict]:
     """Ask every deployment of each managed group for its own answer.
 
     A group probe is answered by whichever deployment the router picks, so one
@@ -213,6 +360,8 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                 continue
             state, error = health(deployment)
             if state == "ok":
+                if info.get(MARKER) or row.get("model_name") in operator_bans:
+                    continue
                 if not info.get(STRUCTURE_MARKER):
                     continue
                 if apply:
@@ -263,7 +412,7 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
 
 
 def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health=None,
-          in_use=frozenset()) -> list[dict]:
+          in_use: AbstractSet[str] | None = frozenset()) -> list[dict]:
     """Probe every named group and align its block flags with the answer.
 
     ``probe(name)`` returns ``(ok, reason)``. A failing group keeps its last live
@@ -410,19 +559,50 @@ window_minutes = int(sys.argv[1])
 u = urlsplit(os.environ["DATABASE_URL"])
 sql = (
     'SELECT model_id, model, call_type, '
+    "COUNT(*) AS requests, "
     "COUNT(*) FILTER (WHERE status = 'success') AS ok, "
-    "COUNT(*) FILTER ("
-    "  WHERE status = 'failure' "
-    "    AND COALESCE(metadata->'error_information'->>'error_code', '') <> '429' "
-    "    AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%prompt is too long%%' "
-    "    AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%context_length_exceeded%%' "
-    "    AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%'"
-    ") AS bad "
+    "COUNT(*) FILTER (WHERE status = 'failure' AND "
+    "  COALESCE(metadata->'error_information'->>'error_code', '') IN "
+    "  ('400', '404', '413', '422') "
+    "  AND NOT (COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
+    "    AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%UnsupportedParamsError%%' "
+    "    AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_effort%%') "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%prompt is too long%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%context_length_exceeded%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%unknown provider%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%Context Window exceeded%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%No models have context window%%' "
+    "  AND NOT (COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
+    "    AND (COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%tool_choice%%' "
+    "      OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_content%%'))) AS permanent, "
+    "COUNT(*) FILTER (WHERE status = 'failure' AND "
+    "  COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%UnsupportedParamsError%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_effort%%') AS unsupported_effort, "
+    "COUNT(*) FILTER (WHERE status = 'failure' AND "
+    "  COALESCE(metadata->'error_information'->>'error_code', '') = '429' "
+    "  AND ("
+    "    COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%rate limit%%' "
+    "    OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%rate_limit%%' "
+    "    OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%cooling down%%' "
+    "  ) "
+    ") AS rate_limited, "
+    "COUNT(*) FILTER (WHERE status = 'failure' AND "
+    "  COALESCE(metadata->'error_information'->>'error_code', '') IN ('500','502','503','504')) AS upstream_error, "
+    "COUNT(*) FILTER (WHERE status = 'failure' AND ("
+    "  COALESCE(metadata->'error_information'->>'error_code', '') IN ('408','timeout','TimeoutError') "
+    "  OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%timeout%%')) AS timeout, "
+    "COUNT(*) FILTER (WHERE status = 'failure' AND "
+    "  COALESCE(metadata->'error_information'->>'error_code', '') NOT IN "
+    "  ('400','401','402','403','404','408','413','422','429','500','502','503','504','timeout','TimeoutError') "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%prompt is too long%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%context_length_exceeded%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%') AS unknown "
     'FROM "LiteLLM_SpendLogs" '
     # ``startTime`` is a naive UTC column and the gateway's session runs in
     # local time, so comparing it with ``CURRENT_TIMESTAMP`` shifts the whole
-    # window by the UTC offset -- a 30 minute window then matches nothing and
-    # a 5xx that repeats every call is never quarantined.
+    # window by the UTC offset -- a 30 minute window then matches nothing.
     'WHERE "startTime" AT TIME ZONE $$UTC$$ >= CURRENT_TIMESTAMP - make_interval(mins => %s) '
     "  AND model_id IS NOT NULL AND model_id <> '' "
     "  AND call_type IN ('anthropic_messages', 'acompletion', 'aresponses') "
@@ -441,24 +621,28 @@ with psycopg.connect(
     rows = conn.execute(sql, (window_minutes,)).fetchall()
 print(json.dumps([
     {
-        "model_id": str(model_id),
-        "model": str(model or ""),
-        "call_type": str(call_type or ""),
-        "ok": int(ok or 0),
-        "bad": int(bad or 0),
+        "model_id": str(model_id), "model": str(model or ""),
+        "call_type": str(call_type or ""), "requests": int(requests or 0),
+        "ok": int(ok or 0), "permanent": int(permanent or 0),
+        "unsupported_effort": int(unsupported_effort or 0),
+        "rate_limited": int(rate_limited or 0),
+        "upstream_error": int(upstream_error or 0),
+        "timeout": int(timeout or 0), "unknown": int(unknown or 0),
     }
-    for model_id, model, call_type, ok, bad in rows
+    for model_id, model, call_type, requests, ok, permanent, unsupported_effort, rate_limited, upstream_error, timeout, unknown in rows
 ]))
 """
 
-def spend_failure_stats(
+
+def spend_failure_report(
     window_minutes: int = LIVE_FAILURE_WINDOW_MINUTES,
     runner=subprocess.run,
-) -> list[dict]:
-    """Read recent per-(deployment, call_type) real-traffic outcomes from SpendLogs.
+) -> dict:
+    """Read bounded, categorized per-deployment outcomes without error text.
 
-    Fails closed (empty list) when Docker or PostgreSQL is unreachable so a
-    monitoring outage never blocks router maintenance.
+    ``available`` distinguishes an empty window from a failed database read.
+    Categories are numeric aggregates only; unsupported-parameter evidence is
+    kept distinct from transient rates, provider errors and unknown metadata.
     """
     try:
         completed = runner(
@@ -469,22 +653,76 @@ def spend_failure_stats(
             timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return {"available": False, "rows": []}
     if completed.returncode != 0:
-        return []
+        return {"available": False, "rows": []}
     try:
         parsed = json.loads(completed.stdout)
     except ValueError:
+        return {"available": False, "rows": []}
+    if not isinstance(parsed, list):
+        return {"available": False, "rows": []}
+    rows = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("model_id")
+        model = item.get("model")
+        call_type = item.get("call_type")
+        if not all(isinstance(value, str) and value for value in (model_id, model, call_type)):
+            continue
+        clean = {key: item[key] for key in ("model_id", "model", "call_type")}
+        numeric_fields = (
+            "requests", "ok", "permanent", "unsupported_effort",
+            "rate_limited", "upstream_error", "timeout", "unknown",
+        )
+        numeric_fields += ("effort_attempts",) if "effort_attempts" in item else ()
+        for category in numeric_fields:
+            value = item.get(category)
+            clean[category] = (
+                value if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                else 0
+            )
+        rows.append(clean)
+    return {"available": True, "rows": rows}
+
+
+def failure_stats_from_report(report: dict) -> list[dict]:
+    """Legacy per-deployment counts derived from an already-read report."""
+    if not isinstance(report, dict) or report.get("available") is not True:
         return []
-    return parsed if isinstance(parsed, list) else []
+    rows = []
+    for item in report["rows"]:
+        ok = item["ok"]
+        # The SQL permanent predicate already excludes unsupported-effort
+        # failures. Subtracting their separate count again hides real failures.
+        bad = item["permanent"]
+        if ok or bad:
+            rows.append({**{key: item[key] for key in ("model_id", "model", "call_type")},
+                         "requests": item["requests"], "ok": ok, "bad": bad})
+    return rows
+
+
+def spend_failure_stats(
+    window_minutes: int = LIVE_FAILURE_WINDOW_MINUTES,
+    runner=subprocess.run,
+) -> list[dict]:
+    """Read recent per-(deployment, call_type) permanent failures for legacy quarantine.
+
+    Only explicit permanent HTTP classes feed the old quarantine sweep. A query
+    outage returns no rows here for compatibility; callers that need to reason
+    about absence must use :func:`spend_failure_report`.
+    """
+    return failure_stats_from_report(spend_failure_report(window_minutes, runner))
 
 
 def recent_traffic(
     client,
     window_minutes: int = IN_USE_WINDOW_MINUTES,
-    page_size: int = 1000,
-    max_pages: int = 5,
+    page_size: int = 500,
+    max_pages: int = 1,
     now: datetime | None = None,
+    use_db: bool = False,
 ) -> list[dict] | None:
     """Model groups that served real requests inside the window.
 
@@ -500,13 +738,28 @@ def recent_traffic(
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     cutoff = current - timedelta(minutes=window_minutes)
-    entries = _recent_entries(client, cutoff, page_size, max_pages, current)
+    entries = None
+    if use_db:
+        from .spend_logs import fetch, recent as recent_rows
+
+        rows = fetch(days=1, limit=2000, mode="traffic")
+        if rows is not None:
+            entries = recent_rows(rows, cutoff)
+    if entries is None:
+        entries = _recent_entries(client, cutoff, page_size, max_pages, current)
     if entries is None:
         return None
     groups: dict[str, dict] = {}
     for entry in entries:
         group = entry.get("model_group")
         if not group:
+            continue
+        # Failed attempts are not proof that the group is serving. A depleted
+        # model can be retried every minute and still fail every call; counting
+        # those rows as in-use protected it from the probe that should have
+        # quarantined it. Only successful completions are live traffic.
+        status = str(entry.get("status") or "success").lower()
+        if status not in ("success", "successful"):
             continue
         fact = groups.setdefault(
             group, {"model_group": group, "requests": 0, "last": ""}
@@ -549,7 +802,8 @@ def recent_routes(
 
 
 def _recent_entries(
-    client, cutoff: datetime, page_size: int, max_pages: int, current: datetime
+    client, cutoff: datetime, page_size: int, max_pages: int, current: datetime,
+    timeout: float = 8.0,
 ) -> list[dict] | None:
     """Spend-log rows newer than ``cutoff``, newest-first pages until exhausted."""
     found: list[dict] = []
@@ -561,7 +815,10 @@ def _recent_entries(
             "page_size": page_size,
             "exclude_internal_health_checks": "true",
         })
-        payload = client.get("/spend/logs/v2?" + params)
+        try:
+            payload = client.get("/spend/logs/v2?" + params, timeout=timeout)
+        except TypeError:
+            payload = client.get("/spend/logs/v2?" + params)
         if not isinstance(payload, dict) or payload.get("error_status") is not None:
             return None
         rows = payload.get("data") or []
@@ -592,7 +849,7 @@ def in_use_models(traffic: list[dict] | None) -> set[str] | None:
 
 
 def _parse_iso(value: str | None) -> datetime | None:
-    """ parse iso."""
+    """Parse an ISO timestamp into UTC; invalid or absent input stays unknown."""
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -605,13 +862,14 @@ def _parse_iso(value: str | None) -> datetime | None:
 
 
 def _eligible_live_models(rows: list[dict]) -> set[str]:
-    """ eligible live models."""
+    """Return unblocked non-router chat groups that prove the minimum input window."""
     eligible = [
         row
         for row in rows
         if not (row.get("model_info") or {}).get("blocked")
         and str((row.get("model_info") or {}).get("mode") or "chat") in ("chat", "completion")
-        and not str(row.get("model_name") or "").startswith(("__", "auto"))
+        and not is_router(row)
+        and not str(row.get("model_name") or "").startswith("__")
     ]
     names = {row["model_name"] for row in eligible} - set(batch_models(rows))
     return {name for name in names if input_window(eligible, name) >= MIN_INPUT_TOKENS}
@@ -791,19 +1049,21 @@ CLIPROXY_CREDENTIAL = "cliproxyapi-shared"
 CLIPROXY_MANUAL_BLOCK = "auto_pool_manual_block"
 CLIPROXY_UNAVAILABLE_RETRY_SECONDS = 6 * 3600
 CLIPROXY_COOLDOWN_RESET_MIN_INTERVAL = 600
+CLIPROXY_RATE_LIMIT_STATE = "cliproxy-rate-limit-state.json"
+CLIPROXY_RATE_LIMIT_GRACE_SECONDS = 60.0
 CLIPROXY_SERVICE = "agent-gateway-core.service"
 CLIPROXY_RECOVERY_MODES = frozenset({"chat", "completion", "responses"})
 
 
 def _parse_health(raw) -> tuple[str, str]:
-    """ parse health."""
+    """Normalize a health verdict and optional lower-cased diagnostic detail."""
     if isinstance(raw, tuple) and len(raw) == 2:
         return str(raw[0]), str(raw[1] or "").lower()
     return str(raw), ""
 
 
 def _is_cliproxy_cooldown(verdict: str, detail: str) -> bool:
-    """ is cliproxy cooldown."""
+    """Recognize an explicit cooldown verdict or rate-limit cooldown diagnostic."""
     if verdict == "model_cooldown":
         return True
     if verdict == "rate_limited" and any(
@@ -813,8 +1073,275 @@ def _is_cliproxy_cooldown(verdict: str, detail: str) -> bool:
     return False
 
 
+def _duration_seconds(value) -> float | None:
+    """Seconds from a CLIProxyAPI reset duration such as ``51h4m13s``."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0.0, float(value))
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    seconds = 0.0
+    matched = False
+    for number, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", text):
+        matched = True
+        seconds += float(number) * {"h": 3600.0, "m": 60.0, "s": 1.0}[unit]
+    return seconds if matched else None
+
+
+def _cooldown_response(status, body, headers=None) -> dict:
+    """Classify one direct CLIProxyAPI response and read its cooldown reset."""
+    text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    try:
+        payload = json.loads(text) if text else {}
+    except ValueError:
+        payload = {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {}
+    code = str(error.get("code") or "").lower()
+    message = str(error.get("message") or "").lower()
+    cooling = (
+        status == 429 or code == "model_cooldown"
+        or "cooling down" in message or "rate limit" in message
+    )
+    if not cooling:
+        return {"state": "error" if status != 200 else "ok", "status": status}
+    lower_headers = {
+        str(key).lower(): value
+        for key, value in dict(headers or {}).items()
+    }
+    reset_seconds = _duration_seconds(error.get("reset_seconds"))
+    if reset_seconds is None:
+        reset_seconds = _duration_seconds(lower_headers.get("retry-after"))
+    if reset_seconds is None:
+        reset_seconds = _duration_seconds(error.get("reset_time"))
+    return {
+        "state": "cooldown",
+        "status": status,
+        "reset_seconds": reset_seconds,
+        "retry_after": lower_headers.get("retry-after"),
+        "detail": message[:240],
+        "model": error.get("model"),
+    }
+
+
+def probe_cliproxy_cooldown(
+    base: str, api_key: str, model: str, *, timeout: float = 10.0, opener=None
+) -> dict:
+    """Ask CLIProxyAPI directly for one upstream model's current cooldown state.
+
+    The direct response carries ``Retry-After`` and ``reset_seconds`` while
+    LiteLLM's health report only carries the error text, so this is the only
+    place the expected release time can be measured. Only an already cooling
+    model is probed; a healthy model is never used to create a request.
+    """
+    root = str(base or "").strip().rstrip("/")
+    if not root:
+        return {"state": "unavailable", "detail": "cliproxy_base_missing"}
+    # The gateway container reaches the host proxy through this name; a host
+    # process must use loopback for the same listener.
+    parsed = urllib.parse.urlsplit(root)
+    if parsed.hostname == "host.docker.internal":
+        netloc = "127.0.0.1" + ((":" + str(parsed.port)) if parsed.port else "")
+        root = urllib.parse.urlunsplit((parsed.scheme or "http", netloc, parsed.path, "", ""))
+    url = root if root.endswith("/v1") else root + "/v1"
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "stream": False,
+    }).encode()
+    request = urllib.request.Request(
+        url + "/chat/completions",
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + str(api_key or ""),
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            body = response.read() if hasattr(response, "read") else b""
+            return _cooldown_response(status, body, getattr(response, "headers", {}))
+    except urllib.error.HTTPError as error:
+        try:
+            body = error.read()
+        except Exception:
+            body = b""
+        return _cooldown_response(error.code, body, error.headers or {})
+    except (OSError, urllib.error.URLError, TimeoutError) as error:
+        return {"state": "unreachable", "detail": str(error)[:160]}
+
+
+def cliproxy_rate_limit_watch(
+    rows: list[dict],
+    health,
+    direct_probe,
+    *,
+    home: Path | None = None,
+    apply: bool = False,
+    now: float | None = None,
+    workers: int = 4,
+    grace_seconds: float = CLIPROXY_RATE_LIMIT_GRACE_SECONDS,
+) -> dict:
+    """Detect a CLIProxyAPI cooldown that outlived its own release time.
+
+    Every blocked CLIProxyAPI-owned group is checked through LiteLLM health to
+    find the ones currently reporting a cooldown. Only those are asked directly
+    for their reset seconds. State remembers the measured expected release per
+    upstream model; when a later run finds the same model still cooling after
+    that time (plus a small grace), it is reported as stuck instead of waiting
+    forever behind the blocking flag. The watcher only detects and reports; it
+    never resets the proxy or unblocks a LiteLLM deployment by itself.
+    """
+    now_ts = time.time() if now is None else float(now)
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for row in rows:
+        params = row.get("litellm_params") or {}
+        info = row.get("model_info") or {}
+        if params.get("litellm_credential_name") != credential:
+            continue
+        if not info.get("blocked") or not isinstance(info.get("id"), str):
+            continue
+        name = str(row.get("model_name") or "")
+        upstream = str(params.get("model") or "").split("/", 1)[-1]
+        if not name or not upstream:
+            continue
+        groups.setdefault(name, []).append((info["id"], upstream))
+    ordered = sorted(groups)
+    canaries = [groups[name][0][0] for name in ordered]
+    readings = health_many(health, canaries, workers=workers)
+    cooled: dict[str, dict] = {}
+    for name, reading in zip(ordered, readings):
+        verdict, detail = _parse_health(reading)
+        if not _is_cliproxy_cooldown(verdict, detail):
+            continue
+        for deployment, upstream in groups[name]:
+            entry = cooled.setdefault(upstream, {
+                "upstream": upstream, "groups": [], "deployments": [],
+            })
+            if name not in entry["groups"]:
+                entry["groups"].append(name)
+            if deployment not in entry["deployments"]:
+                entry["deployments"].append(deployment)
+
+    state_path = (Path(home) / CLIPROXY_RATE_LIMIT_STATE) if home is not None else None
+    stored = jsonstore.read(state_path, {}) if state_path is not None else {}
+    models_state = stored.get("models") if isinstance(stored, dict) else None
+    if not isinstance(models_state, dict):
+        models_state = {}
+    report = {
+        "checked_groups": len(ordered),
+        "cooling": [], "stuck": [], "cleared": [], "unmeasured": [],
+    }
+    for upstream in sorted(cooled):
+        found = cooled[upstream]
+        reading = direct_probe(upstream)
+        if not isinstance(reading, dict):
+            reading = {"state": "unmeasured"}
+        state = str(reading.get("state") or "unmeasured")
+        if state == "ok":
+            report["cleared"].append({
+                "upstream": upstream, "models": found["groups"],
+                "reason": "direct_probe_answered",
+            })
+            models_state.pop(upstream, None)
+            continue
+        if state != "cooldown":
+            report["unmeasured"].append({
+                "upstream": upstream, "models": found["groups"],
+                "reason": state,
+                "detail": reading.get("detail"),
+            })
+            continue
+        reset_seconds = reading.get("reset_seconds")
+        if isinstance(reset_seconds, (int, float)) and not isinstance(reset_seconds, bool):
+            reset_seconds = max(0.0, float(reset_seconds))
+        else:
+            reset_seconds = None
+        previous = models_state.get(upstream)
+        previous_expected = None
+        previous_last = None
+        previous_reset = None
+        if isinstance(previous, dict):
+            value = previous.get("expected_release")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                previous_expected = float(value)
+            value = previous.get("last_seen")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                previous_last = float(value)
+            value = previous.get("reset_seconds")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                previous_reset = float(value)
+        stuck = False
+        reason = None
+        overdue = None
+        if reset_seconds is not None and reset_seconds <= 0:
+            stuck = True
+            reason = "reset_already_elapsed"
+            overdue = 0.0
+        elif previous_expected is not None and now_ts > previous_expected + grace_seconds:
+            stuck = True
+            reason = "expected_release_passed_still_cooling"
+            overdue = now_ts - previous_expected
+        elif (
+            previous_last is not None and previous_reset is not None
+            and reset_seconds is not None
+        ):
+            elapsed = now_ts - previous_last
+            decrease = previous_reset - reset_seconds
+            if elapsed >= grace_seconds and decrease < elapsed - grace_seconds:
+                stuck = True
+                reason = "cooldown_countdown_not_advancing"
+                overdue = elapsed - max(0.0, decrease)
+        expected = (now_ts + reset_seconds) if reset_seconds is not None else None
+        entry = {
+            "upstream": upstream,
+            "models": found["groups"],
+            "deployments": found["deployments"],
+            "first_seen": (previous or {}).get("first_seen", now_ts)
+            if isinstance(previous, dict) else now_ts,
+            "last_seen": now_ts,
+            "reset_seconds": reset_seconds,
+            "expected_release": expected,
+            "expected_release_at": (
+                datetime.fromtimestamp(expected, timezone.utc).isoformat()
+                if expected is not None else None
+            ),
+            "stuck": stuck,
+        }
+        if reason:
+            entry["reason"] = reason
+            entry["overdue_seconds"] = overdue
+        report["cooling"].append(entry)
+        if stuck:
+            report["stuck"].append(entry)
+        models_state[upstream] = entry
+
+    stale = [key for key in models_state if key not in cooled]
+    for upstream in sorted(stale):
+        item = models_state.pop(upstream)
+        report["cleared"].append({
+            "upstream": upstream,
+            "models": (item.get("models") if isinstance(item, dict) else None) or [],
+            "reason": "no_longer_blocked",
+        })
+    report["stuck_count"] = len(report["stuck"])
+    report["state_file"] = str(state_path) if state_path is not None else None
+    if apply and state_path is not None:
+        jsonstore.write_atomic(state_path, {
+            "models": models_state,
+            "updated_at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),
+        })
+    return report
+
+
 def _wait_cliproxy_ready(base: str, timeout: float = 10.0) -> bool:
-    """ wait cliproxy ready."""
+    """Wait until the proxy serves HTTP, including an authentication refusal."""
     deadline = time.monotonic() + timeout
     url = base.rstrip("/") + "/v1/models"
     while time.monotonic() < deadline:
@@ -917,34 +1444,14 @@ def cliproxy_catalog_ids(
     Returns ``None`` if CLIProxyAPI is not configured or unreachable, so the
     recovery sweep fails closed without probing a dead proxy.
     """
-    key = (api_key or "").strip()
-    if not key:
-        cfg = Path(home) / "core-config.yaml"
-        if cfg.exists():
-            try:
-                keys = config_api_keys(cfg.read_text())
-                key = keys[0] if keys else ""
-            except OSError:
-                key = ""
-    if not key:
-        return None
-    req = urllib.request.Request(
-        base.rstrip("/") + "/v1/models",
-        headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
-    )
+    # Keys from the proxy config are no longer used for catalogue discovery.
+    del home, api_key, timeout
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.load(resp)
-    except (OSError, urllib.error.URLError, ValueError):
+        from .extra_catalogs import proxy_models
+
+        return set(proxy_models(base))
+    except (OSError, ValueError, RuntimeError):
         return None
-    items = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
-        return None
-    return {
-        str(item["id"]).strip()
-        for item in items
-        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
-    }
 
 
 def cliproxy_recovery_sweep(
@@ -963,207 +1470,196 @@ def cliproxy_recovery_sweep(
     now: float | None = None,
     reset_cooldowns=None,
     reset_min_interval: float = CLIPROXY_COOLDOWN_RESET_MIN_INTERVAL,
+    direct_verify=None,
 ) -> list[dict]:
-    """Re-probe blocked CLIProxyAPI deployments and unblock recovered ones.
+    """Report or safely release owned CLIProxy blocks one deployment at a time.
 
-    CLIProxyAPI multiplexes multiple upstream OAuth accounts behind the single
-    ``cliproxyapi-shared`` credential. When an account hits a usage outage, its
-    deployments are blocked (either by quarantine, triage, or an earlier health
-    pass). Once new credentials are added or quotas reset, this sweep verifies
-    recovery via LiteLLM's ``/health?model_id=...`` (which probes blocked
-    deployments directly) and lifts the block automatically.
-
-    Safety boundaries:
-    - Never touches deployments outside ``cliproxyapi-shared``.
-    - Never lifts ``auto_pool_live_failure_blocked`` (owned by 24h live-failure
-      quarantine), ``auto_pool_manual_block``, retired models, internal ``__*``
-      aliases, or ``*-blocked`` aliases.
-    - Deduplicates probes by ``(litellm_params.model, api_base)``.
-    - Rate-limit/cooldown failures are retried every sync so quota resets are
-      picked up promptly; permanent non-rate-limit errors (e.g. account
-      ``not_found``) back off for 6 hours, and any change in ``<home>/oauth``
-      immediately clears all backoff.
+    Health and the no-cache request are both pinned to each deployment ID. A
+    public model-group response, a shared health result, or a missing serving-ID
+    header is not recovery evidence. Writes are allowed only after both probes
+    pass; every unblock, marker update, and exact registry readback must pass
+    before the local row is changed. Independent health reads use bounded
+    parallelism; direct verification and every write remain ordered. Legacy cooldown/reset arguments are kept in
+    the signature for callers but are intentionally ignored: this sweep never
+    restarts CLIProxyAPI or clears its global cooldown state.
     """
-    retired_set = retired if retired is not None else (
-        retired_names(home) if home is not None else set()
-    )
+    del cliproxy_base, cliproxy_key, management_key
+    del now, reset_cooldowns, reset_min_interval
+    retired_set = set(retired or ())
+    if home is not None:
+        retired_set.update(retired_names(home))
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    actions: list[dict] = []
+
+    def upstream(row: dict) -> str:
+        """Return the upstream ID from one deployment's route."""
+        params = row.get("litellm_params") or {}
+        model = str(params.get("model") or "")
+        return model.split("/", 1)[-1]
 
     candidates: list[dict] = []
+    protected: set[str] = set()
+    seen: set[str] = set()
+    for row in rows:
+        info = row.get("model_info")
+        if not isinstance(info, dict) or not isinstance(info.get("id"), str):
+            continue
+        if info.get(LIVE_FAILURE_MARKER) or info.get(CLIPROXY_MANUAL_BLOCK) or any(
+            key.endswith("_blocked") and value
+            and key not in {MARKER, TRIAGE_MARKER, BUDGET_MARKER}
+            for key, value in info.items()
+        ) or row.get("model_name") in retired_set:
+            protected.add(info["id"])
     for row in rows:
         params = row.get("litellm_params") or {}
         info = row.get("model_info") or {}
-        if params.get("litellm_credential_name") != CLIPROXY_CREDENTIAL:
+        if not isinstance(params, dict) or not isinstance(info, dict):
             continue
-        if not info.get("blocked") or not info.get("id"):
+        deployment = info.get("id")
+        if params.get("litellm_credential_name") != credential:
+            continue
+        if not info.get("blocked") or not isinstance(deployment, str) or not deployment:
+            continue
+        if deployment in protected or deployment in seen:
+            continue
+        if not any(info.get(marker) for marker in (MARKER, TRIAGE_MARKER, BUDGET_MARKER)):
+            continue
+        if info.get(LIVE_FAILURE_MARKER) or info.get(CLIPROXY_MANUAL_BLOCK):
+            continue
+        if any(
+            key.endswith("_blocked") and value
+            and key not in {
+                MARKER, TRIAGE_MARKER, BUDGET_MARKER,
+                LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK,
+            }
+            for key, value in info.items()
+        ):
             continue
         name = str(row.get("model_name") or "")
         if not name or name.startswith("__") or name.endswith("-blocked"):
             continue
         if name in retired_set:
             continue
-        if info.get(LIVE_FAILURE_MARKER) or info.get(CLIPROXY_MANUAL_BLOCK):
-            continue
-        mode = str(info.get("mode") or "chat").lower()
-        if mode not in CLIPROXY_RECOVERY_MODES:
+        if str(info.get("mode") or "chat").lower() not in CLIPROXY_RECOVERY_MODES:
             continue
         if not str(params.get("model") or "").strip():
             continue
+        if catalog_ids is not None and upstream(row) not in catalog_ids:
+            continue
+        seen.add(deployment)
         candidates.append(row)
 
-    if not candidates:
-        return []
-
-    if catalog_ids is None:
-        if home is None:
-            return []
-        catalog_ids = cliproxy_catalog_ids(
-            home, base=cliproxy_base, api_key=cliproxy_key
-        )
-        if not catalog_ids:
-            return []
-
-    now_ts = time.time() if now is None else float(now)
-    state_path = Path(home) / "cliproxy-recovery-state.json" if home is not None else None
-    state = {}
-    if state_path and state_path.exists():
-        try:
-            state = json.loads(state_path.read_text())
-        except (OSError, ValueError):
-            state = {}
-    current_oauth_fp = oauth_fingerprint(home) if home is not None else ""
-    oauth_changed = bool(current_oauth_fp) and current_oauth_fp != state.get("oauth_fingerprint")
-    backoff: dict[str, dict] = {} if oauth_changed else dict(state.get("backoff") or {})
-    # Prune expired backoff entries.
-    backoff = {
-        k: v for k, v in backoff.items()
-        if isinstance(v, dict)
-        and v.get("verdict") == "permanent"
-        and now_ts - float(v.get("ts") or 0) < CLIPROXY_UNAVAILABLE_RETRY_SECONDS
-    }
-
-    groups: dict[tuple[str, str], list[dict]] = {}
-    for row in candidates:
-        params = row.get("litellm_params") or {}
-        model_str = str(params.get("model") or "").strip()
-        upstream = model_str.split("/", 1)[-1] if "/" in model_str else model_str
-        if upstream not in catalog_ids:
+    ordered = sorted(candidates, key=lambda item: str((item.get("model_info") or {}).get("id")))
+    readings = health_many(health, [row["model_info"]["id"] for row in ordered], workers=workers)
+    for row, reading in zip(ordered, readings):
+        info = row.get("model_info") or {}
+        if not isinstance(info, dict):
             continue
-        api_base = str(params.get("api_base") or "").strip()
-        key = (model_str, api_base)
-        state_key = f"{model_str}@{api_base}"
-        if state_key in backoff:
-            continue
-        groups.setdefault(key, []).append(row)
-
-    if not groups:
-        if state_path and apply:
-            atomic(state_path, {
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "oauth_fingerprint": current_oauth_fp,
-                "backoff": backoff,
+        deployment = info["id"]
+        health_result = _parse_health(reading)
+        if health_result[0] != "ok":
+            actions.append({
+                "model": row.get("model_name"),
+                "deployment": deployment,
+                "action": "kept",
+                "reason": f"health_{health_result[0]}",
             })
-        return []
-
-    def _probe_keys(keys_to_probe: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[str, str]]:
-        """ probe keys."""
-        rep_ids = [groups[k][0]["model_info"]["id"] for k in keys_to_probe]
-        if workers > 1 and len(rep_ids) > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(rep_ids))) as pool:
-                raw_results = list(pool.map(health, rep_ids))
-        else:
-            raw_results = [health(mid) for mid in rep_ids]
-        return {k: _parse_health(r) for k, r in zip(keys_to_probe, raw_results)}
-
-    ordered_keys = sorted(groups)
-    probed = _probe_keys(ordered_keys)
-
-    # CLIProxyAPI caches multi-day force-cooldowns in RAM, so probes return 429
-    # model_cooldown in 1ms without ever calling the upstream API. When any
-    # blocked deployment hits model_cooldown, clear CLIProxyAPI's stale cooldown
-    # once per sync window and immediately re-probe those models live.
-    cooldown_keys = [
-        k for k in ordered_keys if _is_cliproxy_cooldown(*probed[k])
-    ]
-    last_reset_ts = float(state.get("last_cooldown_reset_ts") or 0.0)
-    reset_method = None
-    if (
-        cooldown_keys
-        and apply
-        and (oauth_changed or (now_ts - last_reset_ts) >= reset_min_interval)
-    ):
-        resetter = reset_cooldowns or (
-            lambda: reset_cliproxy_cooldowns(
-                cliproxy_base, management_key=management_key
-            )
+            continue
+        if direct_verify is None:
+            actions.append({
+                "model": row.get("model_name"),
+                "deployment": deployment,
+                "action": "kept",
+                "reason": "identity_unproven",
+            })
+            continue
+        evidence = direct_verify(deployment)
+        exact = (
+            isinstance(evidence, dict)
+            and evidence.get("ok") is True
+            and evidence.get("deployment_id") == deployment
         )
-        reset_method = resetter()
-        if reset_method:
-            last_reset_ts = now_ts
-            probed.update(_probe_keys(cooldown_keys))
+        if not exact:
+            reason = evidence.get("reason") if isinstance(evidence, dict) else "identity_unproven"
+            actions.append({
+                "model": row.get("model_name"),
+                "deployment": deployment,
+                "action": "kept",
+                "reason": str(reason or "identity_unproven"),
+            })
+            continue
+        if not apply:
+            actions.append({
+                "model": row.get("model_name"),
+                "deployment": deployment,
+                "upstream": str((row.get("litellm_params") or {}).get("model") or ""),
+                "action": "would_unblock",
+                "reason": "exact_deployment_verified",
+            })
+            continue
 
-    actions: list[dict] = []
-    for key in ordered_keys:
-        verdict, detail = probed[key]
-        model_str, api_base = key
-        state_key = f"{model_str}@{api_base}"
-        if verdict == "ok":
-            backoff.pop(state_key, None)
-            for row in groups[key]:
-                info = row.get("model_info") or {}
-                deployment = info["id"]
-                if (
-                    info.get(TRIAGE_MARKER)
-                    and row is not groups[key][0]
-                    and _parse_health(health(deployment))[0] != "ok"
-                ):
-                    continue
-                if apply:
-                    res = client.post("/model/unblock", {"model_id": deployment})
-                    if res.get("error_status") is not None:
-                        actions.append({
-                            "model": row["model_name"],
-                            "deployment": deployment,
-                            "upstream": model_str,
-                            "action": "failed",
-                            "detail": f"unblock_{res['error_status']}",
-                        })
-                        continue
-                    clear_fields = {}
-                    for marker in (MARKER, TRIAGE_MARKER, BUDGET_MARKER):
-                        if info.get(marker):
-                            clear_fields[marker] = False
-                    if clear_fields:
-                        client.patch(
-                            f"/model/{deployment}/update",
-                            {"model_info": clear_fields},
-                        )
-                info["blocked"] = False
-                for marker in (MARKER, TRIAGE_MARKER, BUDGET_MARKER):
-                    if info.get(marker):
-                        info[marker] = False
-                reason = (
-                    f"cliproxy_recovered_after_{reset_method}"
-                    if reset_method and key in cooldown_keys
-                    else "cliproxy_recovered"
+        unblock = client.post("/model/unblock", {"model_id": deployment})
+        if unblock.get("error_status") is not None:
+            actions.append({
+                "model": row.get("model_name"), "deployment": deployment,
+                "action": "failed", "detail": f"unblock_{unblock['error_status']}",
+            })
+            continue
+        clear_fields = {
+            marker: False
+            for marker in (MARKER, TRIAGE_MARKER, BUDGET_MARKER)
+            if info.get(marker)
+        }
+        if clear_fields:
+            marker_patch = client.patch(
+                f"/model/{deployment}/update", {"model_info": clear_fields}
+            )
+            if marker_patch.get("error_status") is not None:
+                rollback = client.post("/model/block", {"model_id": deployment})
+                rollback_detail = (
+                    "reblocked" if rollback.get("error_status") is None
+                    else f"reblock_{rollback['error_status']}"
                 )
                 actions.append({
-                    "model": row["model_name"],
-                    "deployment": deployment,
-                    "upstream": model_str,
-                    "action": "unblocked" if apply else "would_unblock",
-                    "reason": reason,
+                    "model": row.get("model_name"), "deployment": deployment,
+                    "action": "failed",
+                    "detail": f"metadata_{marker_patch['error_status']};{rollback_detail}",
                 })
-        elif verdict == "unhealthy" and re.search(
-            r"\b(?:not_found|model_not_found|account_not_found)\b", detail
-        ):
-            # Only explicit unavailable model/account errors warrant a long delay.
-            backoff[state_key] = {"ts": now_ts, "verdict": "permanent"}
-
-    if state_path and apply:
-        atomic(state_path, {
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "oauth_fingerprint": current_oauth_fp,
-            "last_cooldown_reset_ts": last_reset_ts,
-            "backoff": backoff,
+                continue
+        readback = client.get("/model/info")
+        live_rows = readback.get("data") if isinstance(readback, dict) else None
+        matches = [
+            item["model_info"] for item in live_rows if isinstance(item, dict)
+            and isinstance(item.get("model_info"), dict)
+            and item["model_info"].get("id") == deployment
+        ] if isinstance(live_rows, list) else []
+        # Alias projections repeat an ID. Every projection must agree on the
+        # cleared state; their count is not a count of physical deployments.
+        verified = bool(matches) and all(
+            live_info.get("blocked") is False
+            and all(live_info.get(marker) is False for marker in clear_fields)
+            for live_info in matches
+        )
+        if not verified:
+            rollback = client.post("/model/block", {"model_id": deployment})
+            rollback_detail = (
+                "reblocked" if rollback.get("error_status") is None
+                else f"reblock_{rollback['error_status']}"
+            )
+            actions.append({
+                "model": row.get("model_name"), "deployment": deployment,
+                "action": "failed",
+                "detail": f"deployment_readback_mismatch;{rollback_detail}",
+            })
+            continue
+        info["blocked"] = False
+        for marker in clear_fields:
+            info[marker] = False
+        actions.append({
+            "model": row.get("model_name"),
+            "deployment": deployment,
+            "upstream": str((row.get("litellm_params") or {}).get("model") or ""),
+            "action": "unblocked",
+            "reason": "exact_deployment_verified",
         })
     return actions

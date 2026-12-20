@@ -95,7 +95,7 @@ def multipliers(entries, min_samples: int = MIN_SAMPLES) -> dict:
     # A rung backed by a single model is that model's task mix, not the effort
     # ladder, so it needs at least two agreeing models to be a measurement.
     backed = {effort: len(values) >= 2 for effort, values in ratios.items()}
-    chosen = {"medium": 1.0}
+    chosen: dict[str, float | None] = {"medium": 1.0}
     running = 1.0
     for effort in EFFORTS:
         if effort == "medium":
@@ -143,7 +143,7 @@ def recent(entries, hours: float = LIMIT_HOURS, now: float | None = None) -> lis
 
 
 def _page(client, days: int, page_size: int, page: int, model: str | None):
-    """ page."""
+    """Fetch one dated spend-log page, excluding internal checks and including today."""
     end = datetime.now(timezone.utc).date()
     start = end - timedelta(days=days)
     params = {
@@ -165,10 +165,10 @@ def _page(client, days: int, page_size: int, page: int, model: str | None):
 
 def _pages(client, days: int, page_size: int, max_pages: int, model: str | None = None,
            spread: bool = False):
-    """ pages."""
+    """Collect bounded spend-log pages; return collected rows alongside any fetch error."""
     payload, error = _page(client, days, page_size, 1, model)
-    if error:
-        return [], error
+    if error or payload is None:
+        return [], error or "bad_payload"
     entries = list(payload.get("data") or [])
     if len(entries) < page_size:
         return entries, None
@@ -183,8 +183,8 @@ def _pages(client, days: int, page_size: int, max_pages: int, model: str | None 
         if page < 2:
             continue
         payload, error = _page(client, days, page_size, page, model)
-        if error:
-            return entries, error
+        if error or payload is None:
+            return entries, error or "bad_payload"
         data = payload.get("data") or []
         entries.extend(data)
         if len(data) < page_size:
@@ -194,7 +194,7 @@ def _pages(client, days: int, page_size: int, max_pages: int, model: str | None 
 
 def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
                max_pages: int = MAX_PAGES, models=None, spread: bool = False,
-               workers: int = LOG_WORKERS):
+               workers: int = LOG_WORKERS, db: bool = False):
     """``(entries, error)`` from ``/spend/logs/v2`` over the last ``days``.
 
     The route caps a single query at 10,000 rows, which on a busy gateway covers
@@ -203,6 +203,15 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
     fill the window. Results are deduplicated because the discovery page and the
     per-model pages overlap.
     """
+    if db:
+        from .spend_logs import fetch
+
+        mode = db if isinstance(db, str) else "all"
+        limit = 5000 if mode == "calibrate" else (12000 if mode == "limits" else 4000)
+        entries = fetch(days=days, models=models, limit=limit, mode=mode)
+        if entries is None:
+            return [], "db_unavailable"
+        return entries, None
     if not models:
         return _pages(client, days, page_size, max_pages, spread=spread)
     entries = []
@@ -229,7 +238,7 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
 
 
 def measure_limits(client, models, days: int = 1, max_pages: int = 2,
-                   workers: int = LOG_WORKERS) -> dict:
+                   workers: int = LOG_WORKERS, db: bool = False) -> dict:
     """``{"limits", "deployment_limits", ...}`` measured over the whole registry.
 
     A limit is a property of a deployment, not of the candidate shortlist, so the
@@ -243,7 +252,7 @@ def measure_limits(client, models, days: int = 1, max_pages: int = 2,
     roster = sorted({str(model) for model in models or () if model})
     entries, error = fetch_logs(
         client, days=days, max_pages=max_pages, models=roster,
-        workers=workers,
+        workers=workers, db=("limits" if db else False),
     )
     recent_entries = recent(entries)
     result = {
@@ -261,7 +270,7 @@ def measure_limits(client, models, days: int = 1, max_pages: int = 2,
 
 def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
               max_pages_per_model: int = 4, max_models: int = 40,
-              models=None) -> dict:
+              models=None, db: bool = False) -> dict:
     """Calibrated multipliers, with the policy defaults as an explicit fallback.
 
     ``models`` is the roster to measure. The caller knows the candidates it can
@@ -273,12 +282,15 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
         chosen = sorted({str(model) for model in models if model})[:max_models]
         entries, error = fetch_logs(
             client, days=days, max_pages=max_pages_per_model, models=chosen,
-            spread=True,
+            spread=True, db=("calibrate" if db else False),
         )
     else:
         # One page is one moment; spreading the discovery pages finds the
         # models that ran earlier in the week too, not only the current burst.
-        discovery, error = fetch_logs(client, days=days, max_pages=8, spread=True)
+        discovery, error = fetch_logs(
+            client, days=days, max_pages=8, spread=True,
+            db=("calibrate" if db else False),
+        )
         entries = list(discovery)
         if not error:
             chosen = sorted({
@@ -287,7 +299,7 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
             if chosen:
                 scoped, error = fetch_logs(
                     client, days=days, max_pages=max_pages_per_model, models=chosen,
-                    spread=True,
+                    spread=True, db=("calibrate" if db else False),
                 )
                 entries.extend(scoped)
     result = multipliers(entries, min_samples=min_samples)

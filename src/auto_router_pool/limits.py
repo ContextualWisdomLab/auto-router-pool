@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
+from typing import Any, cast
 
 WINDOW_SECONDS = 60
 # A single busy minute can be a burst on a quiet group; three minutes of traffic
@@ -58,7 +59,7 @@ def _split_tokens(entry: dict) -> tuple[int, int]:
 
 
 def _tokens(entry: dict) -> int:
-    """ tokens."""
+    """Read a nonnegative total token count, falling back to prompt plus completion counts."""
     for key in ("total_tokens", "total_tokens_used"):
         value = entry.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -103,7 +104,7 @@ def _ttft_ms(entry: dict) -> float | None:
 
 
 def _median(values: list[float]) -> float | None:
-    """ median."""
+    """Return the middle observed value or the midpoint of the two middle values."""
     ordered = sorted(values)
     if not ordered:
         return None
@@ -182,10 +183,10 @@ def _capacity(times: list[float], tokens: list[float]) -> tuple[int, int] | None
     result = milp(
         c=np.asarray([1.0 / tokens_peak, 1.0 / turns_peak], dtype=float),
         constraints=LinearConstraint(
-            np.asarray(rows, dtype=float), -np.inf, np.asarray(rhs, dtype=float)
+            np.asarray(rows, dtype=float), -np.inf, cast(Any, np.asarray(rhs, dtype=float))
         ),
         integrality=np.ones(2, dtype=int),
-        bounds=Bounds(np.ones(2), np.asarray([np.inf, np.inf])),
+        bounds=Bounds(1.0, np.inf),
     )
     if not result.success:
         return None
@@ -270,7 +271,7 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
                 max(_window_totals(times, tokens, window, times) or [0.0]) * 60 / window
                 for window in _windows()
             )
-            solved = (max(1, int(tpm)), max(1, int(rpm)))
+            solved = (max(1, math.ceil(tpm)), max(1, math.ceil(rpm)))
         tpm, rpm = solved
         # The rate is a count of turns; the tokens are turns times tokens per
         # turn. Recording the factors keeps the figure checkable: a peak that
@@ -361,9 +362,11 @@ def is_router(row: dict) -> bool:
     from .tiers import ROUTERS
 
     params = row.get("litellm_params") or {}
+    model = str(params.get("model") or "")
     return (
         row.get("model_name") in ROUTERS
         or isinstance(params.get("complexity_router_config"), dict)
+        or model.startswith("auto_router/")
     )
 
 
