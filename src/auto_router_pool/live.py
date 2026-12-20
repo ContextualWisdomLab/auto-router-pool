@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from collections import Counter
 from pathlib import Path
 
+from .apply import VERIFY_DELAYS
 from .cli import Settings
 from .client import Client, models
 from .limits import is_router
@@ -538,6 +540,44 @@ def seed_unblock(
     return unblocked
 
 
+def _verify_readback(
+    client,
+    alive: dict,
+    terminals: dict[str, str],
+    *,
+    verify_delays: tuple[float, ...] | None = None,
+    sleep=time.sleep,
+) -> tuple[dict[str, list[str]] | None, dict | None]:
+    """Read back ``/router/settings`` with bounded retries for multi-replica sync."""
+    delays = (
+        VERIFY_DELAYS
+        if verify_delays is None and isinstance(getattr(client, "base", None), str)
+        else tuple(verify_delays or ())
+    )
+    last_error: Exception | None = None
+    for attempt in range(len(delays) + 1):
+        after = client.get("/router/settings")
+        if after.get("error_status"):
+            if attempt < len(delays):
+                sleep(delays[attempt])
+                continue
+            return None, {"error": "readback failed", "status": after["error_status"]}
+        after_values = after.get("current_values", after)
+        if not isinstance(after_values, dict):
+            return None, {"error": "router settings readback malformed"}
+        raw_fallbacks = after_values.get("fallbacks")
+        fallback_rows = raw_fallbacks if isinstance(raw_fallbacks, list) else []
+        try:
+            verify(fallback_rows, alive, terminals)
+            return edges_from(fallback_rows), None
+        except ValueError as error:
+            last_error = error
+            if attempt < len(delays):
+                sleep(delays[attempt])
+    assert last_error is not None
+    raise last_error
+
+
 def main(argv=None) -> int:
     """Preview or apply family-safe fallback reconciliation and verify the resulting graph."""
     parser = argparse.ArgumentParser(description="Keep every fallback chain live.")
@@ -598,19 +638,15 @@ def main(argv=None) -> int:
         print(json.dumps({"applied": False, "changed": len(result["changes"]), **report}))
         return 0
 
-    client.post("/config/update", {"router_settings": {"fallbacks": result["fallbacks"]}})
-    after = client.get("/router/settings")
-    if after.get("error_status"):
-        print(json.dumps({"error": "readback failed", "status": after["error_status"]}))
+    written = client.post("/config/update", {"router_settings": {"fallbacks": result["fallbacks"]}})
+    if isinstance(written, dict) and written.get("error_status") is not None:
+        print(json.dumps({"error": "fallback update failed", "status": written["error_status"]}))
         return 1
-    after_values = after.get("current_values", after)
-    if not isinstance(after_values, dict):
-        print(json.dumps({"error": "router settings readback malformed"}))
+    actual, err = _verify_readback(client, result["alive"], result["terminals"])
+    if err is not None:
+        print(json.dumps(err))
         return 1
-    raw_fallbacks = after_values.get("fallbacks")
-    fallback_rows = raw_fallbacks if isinstance(raw_fallbacks, list) else []
-    actual = edges_from(fallback_rows)
-    verify(fallback_rows, result["alive"], result["terminals"])
+    assert actual is not None
     print(json.dumps({
         "applied": True,
         "changed": len(result["changes"]),

@@ -566,17 +566,19 @@ same-mode deployment into the existing canonical group (`merged=True`, matching
 `case_normalize_pass` and `rename_numeric_suffix_groups`) and skips only a
 router collision or an incompatible `mode`.
 
-## Retry multi-replica `/model/info` readback before rolling back router updates
+## Retry multi-replica `/model/info` and `/router/settings` readbacks
 
 LiteLLM runs three replicas behind Traefik with
 `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS = 30`. `apply.apply()` previously ignored
 `client.patch` error responses and performed a single immediate `GET /model/info`
 readback, so a readback landing on a sibling replica before DB reload triggered
 false rollbacks (`verification failed; rolled back`) on consecutive live
-refreshes (`07:56:34Z` and `08:24:50Z`). `apply.apply()` now checks every PATCH
-response immediately, retries readback across `VERIFY_DELAYS` (31.5s total) on
-real HTTP clients until convergence, and reports the exact drifted router and
-field (`<router>:<field>`) if drift persists.
+refreshes (`07:56:34Z` and `08:24:50Z`). The same single-readback race also
+affected `/config/update` -> `/router/settings` in `apply.ensure_tier_fallbacks`
+(`fallbacks_failed`) and `live._verify_readback` (`--live-fallbacks --apply`).
+All three now check write errors immediately and retry readback across
+`apply.VERIFY_DELAYS` (31.5s total) on real HTTP clients until replicas
+converge, reporting exact `<router>:<field>` drift if failure persists.
 
 ## Pick real chat canaries and fall through on inconclusive `unhealthy` in `budget_sweep`
 

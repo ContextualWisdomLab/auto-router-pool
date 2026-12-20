@@ -932,21 +932,36 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     if result.get("error_status") is not None:
         return {"added": added, "pruned": pruned, "written": False,
                 "error": f"update_{result['error_status']}"}
-    after = client.get("/router/settings")
-    if after.get("error_status") is not None:
-        # A failed read is not an empty graph: the prune this pass made cannot be
-        # proven, so report it rather than calling the write verified.
-        return {"added": added, "pruned": pruned, "written": False,
-                "error": f"readback_{after['error_status']}"}
-    actual = _fallback_edges((after.get("current_values") or after) if isinstance(after, dict) else {})
-    missing = [
-        item for item in added
-        if item["target"] not in (actual.get(item["source"]) or [])
-    ]
-    lingering = [
-        item for item in pruned
-        if item["target"] in (actual.get(item["source"]) or [])
-    ]
+    delays = (
+        VERIFY_DELAYS
+        if isinstance(getattr(client, "base", None), str)
+        else ()
+    )
+    missing: list[dict] = []
+    lingering: list[dict] = []
+    for attempt in range(len(delays) + 1):
+        after = client.get("/router/settings")
+        if after.get("error_status") is not None:
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            # A failed read is not an empty graph: the prune this pass made cannot be
+            # proven, so report it rather than calling the write verified.
+            return {"added": added, "pruned": pruned, "written": False,
+                    "error": f"readback_{after['error_status']}"}
+        actual = _fallback_edges((after.get("current_values") or after) if isinstance(after, dict) else {})
+        missing = [
+            item for item in added
+            if item["target"] not in (actual.get(item["source"]) or [])
+        ]
+        lingering = [
+            item for item in pruned
+            if item["target"] in (actual.get(item["source"]) or [])
+        ]
+        if not missing and not lingering:
+            break
+        if attempt < len(delays):
+            time.sleep(delays[attempt])
     return {"added": added, "pruned": pruned, "written": not missing and not lingering,
             "missing": missing, "lingering": lingering}
 
