@@ -324,7 +324,9 @@ def get_decision_scores(
             errors[name] = str(error)
             continue
         except urllib.error.HTTPError as error:
-            if error.code == 404:
+            code = error.code
+            error.close()
+            if code == 404:
                 cache[slug] = {
                     "fetched": now, "score": None, "error": "no_aa_entry",
                 }
@@ -404,9 +406,11 @@ def get_variants(
     except LayoutError:
         return (entry["variants"] if entry else {}), "missing_array"
     except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
         # A 404 is the page saying "no such model", which is a skip, not a
         # layout break; 5xx and 429 stay structural so they are retried.
-        if error.code == 404:
+        if code == 404:
             # A provider identifier is not a slug: the gateway registers
             # ``nemotron-3.5-super-vl-120b-a12b`` while AA publishes one page per
             # comparison entry (``nemotron-3-5-super-vl``). One lookup against

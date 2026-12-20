@@ -72,6 +72,7 @@ from .catalog import sync as sync_catalog
 from .catalog import sync_batch
 from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
+from .limits import is_router, router_names as discover_router_names
 from .maintenance import (
     chat_only_transport_pass,
     case_normalize_pass,
@@ -340,7 +341,7 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
     redirected = set(aliases or ())
     names: set[str] = set()
     for row in rows:
-        if row["model_name"] not in ROUTERS:
+        if not is_router(row):
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         for tier_names in (config.get("tiers") or {}).values():
@@ -493,12 +494,13 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     Ownership and fallback reconciliation must describe configuration that can
     really be served, never a proposed map the writer refused to publish.
     """
+    known_routers = discover_router_names(rows) | set(ROUTERS)
     configs = {
         row["model_name"]: (row.get("litellm_params") or {}).get("complexity_router_config") or {}
-        for row in rows if row.get("model_name") in ROUTERS
+        for row in rows if is_router(row)
     }
     for change in changes:
-        if change.get("model_name") in ROUTERS and "config" in change:
+        if change.get("model_name") in known_routers and "config" in change:
             configs[change["model_name"]] = change["config"]
     effective = {}
     for router, config in configs.items():
@@ -1163,7 +1165,8 @@ def _run_locked(args, settings: Settings) -> int:
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes
     # them measures the config rather than the pool.
-    not_routed = set(ROUTERS) | set(group_aliases or ())
+    managed_routers = discover_router_names(rows) | set(ROUTERS)
+    not_routed = managed_routers | set(group_aliases or ())
 
     # Registration metadata is a claim; the external price catalogue is the
     # reference for which upstream models can actually answer a decision request.
@@ -1443,10 +1446,10 @@ def _run_locked(args, settings: Settings) -> int:
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
     # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
     # cannot see either: rebuild it under the canonical name (ADR 0008).
-    routing_suffix_drift = bool(suffix_drift(rows, ROUTERS))
+    routing_suffix_drift = bool(suffix_drift(rows, managed_routers))
     case_drift = any(
         isinstance(row, dict)
-        and row.get("model_name") not in ROUTERS
+        and not is_router(row)
         and str(row.get("model_name") or "") not in set(group_aliases or ())
         and str(row.get("model_name") or "").lower() != str(row.get("model_name") or "")
         for row in rows
@@ -1458,8 +1461,8 @@ def _run_locked(args, settings: Settings) -> int:
         and not replan_path.exists()
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
-        and not context_drift(rows, ROUTERS)
-        and not classifier_drift(rows, ROUTERS, catalog)
+        and not context_drift(rows, managed_routers)
+        and not classifier_drift(rows, managed_routers, catalog)
         and not retirement_drift
         and not alias_drift
         and not routing_suffix_drift
@@ -2398,7 +2401,7 @@ def _run_locked(args, settings: Settings) -> int:
                               "violations": quality_violations}))
             return 1
     refused_routers: dict[str, dict] = {}
-    deployed_routers = {row.get("model_name") for row in rows} & set(ROUTERS)
+    deployed_routers = discover_router_names(rows)
     for router_name, gaps in task_anchor_gaps.items():
         if (router_name in deployed_routers and router_name in task_ladders
                 and not task_ladders[router_name]):

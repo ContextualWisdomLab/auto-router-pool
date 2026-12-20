@@ -1174,3 +1174,39 @@ class TierFallbackTest(unittest.TestCase):
         result = apply.ensure_tier_fallbacks(client, self.rows(["a", "b"]))
         self.assertEqual(result["added"], [{"source": "a", "target": "b"}])
         self.assertEqual(client.posts, [])
+
+    def test_custom_operator_router_name_is_discovered_structurally(self):
+        rows = [
+            {
+                "model_name": "smart-pool",
+                "model_info": {"id": "smart-pool-id"},
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "tiers": {"SIMPLE": ["cheap", "mid"]},
+                        "default_model": "cheap",
+                        "classifier_type": "llm",
+                        "classifier_llm_config": {"model": "cheap"},
+                    },
+                },
+            },
+            {
+                "model_name": "cheap",
+                "model_info": {
+                    "id": "cheap-id", "mode": "chat", "max_input_tokens": 200000,
+                    "tool_calling": {"status": "supported", "verified": True},
+                },
+                "litellm_params": {"model": "openai/cheap"},
+            },
+            {
+                "model_name": "mid",
+                "model_info": {"id": "mid-id", "mode": "chat", "max_input_tokens": 200000},
+                "litellm_params": {"model": "openai/mid"},
+            },
+        ]
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(client, rows)
+        self.assertEqual(result["added"], [{"source": "cheap", "target": "mid"}])
+        integrity = apply.tier_integrity(rows)
+        self.assertIn("smart-pool", integrity["routers"])
+        self.assertTrue(integrity["ok"])

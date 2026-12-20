@@ -1,3 +1,4 @@
+import io
 import json
 from email.message import Message
 import unittest
@@ -228,7 +229,7 @@ class DecisionFetchTest(unittest.TestCase):
         from unittest.mock import Mock
 
         for failure in (aa.LayoutError("missing_score"), OSError("offline"),
-                        urllib.error.HTTPError("https://example.test", 503, "x", Message(), None)):
+                        urllib.error.HTTPError("https://example.test", 503, "x", Message(), io.BytesIO(b""))):
             with self.subTest(failure=type(failure).__name__):
                 cached = {"score": 42, "fetched": 0}
                 scores, errors = aa.get_decision_scores(["old"], {"old": cached},
@@ -262,7 +263,7 @@ class DecisionFetchTest(unittest.TestCase):
 
     def test_a_404_is_an_unscored_model_not_a_crash(self):
         def fetch(url):
-            raise urllib.error.HTTPError(url, 404, "x", Message(), None)
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
         scores, errors = aa.get_decision_scores(["clef-flash"], {}, fetch=fetch)
         self.assertEqual(scores, {})
         self.assertEqual(errors, {"clef-flash": "no_aa_entry"})
@@ -280,7 +281,7 @@ class DecisionFetchTest(unittest.TestCase):
 class NotFoundTest(unittest.TestCase):
     def fetch(self, code):
         def call(url):
-            raise urllib.error.HTTPError(url, code, "x", Message(), None)
+            raise urllib.error.HTTPError(url, code, "x", Message(), io.BytesIO(b""))
         return call
 
     def test_404_is_a_skip_not_a_layout_break(self):
@@ -394,7 +395,7 @@ class SlugResolutionTest(unittest.TestCase):
 
         cached = {"variants": {"max": {"index": 10}}, "fetched": 0}
         def missing(url):
-            raise urllib.error.HTTPError(url, 404, "missing", Message(), None)
+            raise urllib.error.HTTPError(url, 404, "missing", Message(), io.BytesIO(b""))
         with patch.object(aa, "model_index", return_value=self.INDEX):
             result, error = aa.get_variants("nemotron-3-5-bolt-e4b", {"nemotron-3-5-bolt-e4b": cached},
                                             fetch=missing, force=True)
@@ -439,7 +440,7 @@ class SlugResolutionTest(unittest.TestCase):
         def fetch(url):
             seen.append(url)
             if url.endswith("/nemotron-3-5-super-vl-120b-a12b"):
-                raise urllib.error.HTTPError(url, 404, "missing", Message(), None)
+                raise urllib.error.HTTPError(url, 404, "missing", Message(), io.BytesIO(b""))
             return resolved
 
         original = aa.model_index

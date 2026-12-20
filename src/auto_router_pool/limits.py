@@ -370,6 +370,15 @@ def is_router(row: dict) -> bool:
     )
 
 
+def router_names(rows) -> set[str]:
+    """Public group names of complexity routers declared in ``rows``."""
+    return {
+        str(row["model_name"])
+        for row in (rows or ())
+        if isinstance(row, dict) and is_router(row) and row.get("model_name")
+    }
+
+
 def unknown(rows, include_stated: bool = False) -> dict[str, list[dict]]:
     """Deployments whose limits the registry does not state, by model group.
 
