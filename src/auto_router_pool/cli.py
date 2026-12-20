@@ -39,7 +39,10 @@ from .psychometrics import link, load_base_form, scale_report
 from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
-from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
+from .limits import (
+    MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits, usable_capacity,
+)
+from .policy import CURRENT as POLICY
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
@@ -2127,6 +2130,18 @@ def _run_locked(args, settings: Settings) -> int:
         names, candidates, set(scored), stealth, free, rows, catalog,
     )
     task_tier_gaps: list[dict] = []
+    # Proven RPM/TPM per candidate group over its live deployments: the
+    # relaxation program admits larger capacity first among equally relaxed
+    # members, and the router's usable capacity is reported below.
+    group_capacity = {
+        name: (float(figure["rpm"]), float(figure["tpm"]))
+        for name in candidates
+        for figure in (usable_capacity(rows, [name]),)
+    }
+    # Every relaxation any program had to make, in the order it was made, so
+    # the plan and the apply receipt name which constraint gave way and by how
+    # much instead of a tier silently shrinking.
+    membership_relaxations: list[dict] = []
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2153,6 +2168,8 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            capacity=group_capacity,
+            relaxations=membership_relaxations,
         )
         # A partial task-scale link can certify some dimensions but leave a
         # required construct unmeasured (for example an anchor inversion).
@@ -2198,6 +2215,8 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                capacity=group_capacity,
+                relaxations=membership_relaxations,
             )
             tier_gaps.extend(fallback_gaps)
             for router_name, missing in task_relaxed.items():
@@ -2635,6 +2654,24 @@ def _run_locked(args, settings: Settings) -> int:
         # Constraints the role program had to relax: the roster could not meet
         # every separation or capacity floor it asked for.
         "role_gaps": role_gaps,
+        # Every relaxation of every program in one ordered list: which
+        # constraint, by how much, why, and any shortfall no relaxation could
+        # close (with the safety rule behind it). Printed with the plan and
+        # with the apply receipt.
+        "relaxations": relaxation_report(
+            role_gaps, tier_gaps, membership_relaxations,
+        ),
+        # Total usable RPM/TPM per router over the planned members
+        # (``limits.usable_capacity``): the quantity the membership program
+        # widens tiers to raise.
+        "router_capacity": {
+            router: usable_capacity(rows, sorted({
+                model for entries in tier_map.values() for model, _ in entries
+                if model
+            }))
+            for router, tier_map in router_map.items()
+        },
+        "policy": POLICY.as_dict(),
         # Deterministic receipts: the plan diff against the previous compiled
         # tick, per-role slack and feasibility, each tier's admission reasons,
         # and the authority behind every price in the plan.
@@ -2818,6 +2855,35 @@ def _run_locked(args, settings: Settings) -> int:
     return 1 if output.get("result") in (
         "limits_failed", "routing_failed", "fallbacks_failed",
     ) else 0
+
+
+def relaxation_report(role_gaps, tier_gaps, membership) -> list[dict]:
+    """One ordered list of every relaxation the plan made.
+
+    The role program reports ``relaxed`` names in ``role_gaps``; the task-scale
+    fallback reports ``relaxed`` in ``tier_gaps``; the membership program
+    reports its own entries with amounts. Nothing is summarised away: each
+    entry keeps its program, the constraint and the reason.
+    """
+    out = []
+    for gap in role_gaps or ():
+        if gap.get("relaxed"):
+            out.append({
+                "program": gap.get("program") or "roles",
+                "constraint": gap["relaxed"],
+                "reason": gap.get("reason"),
+            })
+    for gap in tier_gaps or ():
+        if gap.get("relaxed"):
+            out.append({
+                "program": "tier_scale",
+                "router": gap.get("router"),
+                "constraint": gap["relaxed"],
+                "missing_tiers": gap.get("missing_tiers"),
+                "reason": gap.get("reason"),
+            })
+    out.extend(membership or ())
+    return out
 
 
 def main(argv=None) -> int:

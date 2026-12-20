@@ -368,6 +368,257 @@ def quality_conflict(goal: Goal) -> dict:
         [f"quality:{name}" for name in sorted(active)] or ["admission_or_capability"])}
 
 
+@dataclass
+class Rung:
+    """One candidate column of the membership relaxation: a model at one effort.
+
+    ``scores`` holds the measured coordinates; ``cost`` is the run USD;
+    ``capacity`` is the proven (rpm, tpm) of the model's live deployments;
+    ``banned`` names the safety rule that fixes the column at zero (contract,
+    availability, unsupported effort, missing measurement). A banned column is
+    never relaxed.
+    """
+
+    model: str
+    effort: str
+    scores: dict
+    cost: float = 0.0
+    capacity: tuple = (0.0, 0.0)
+    banned: str | None = None
+
+
+def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
+                     ceiling: dict | None = None, want: int = 1,
+                     scale: dict | None = None, fixed=(),
+                     limit: dict | None = None) -> dict:
+    """Smallest reported relaxation that gives a tier ``want`` members.
+
+    The tier's membership is one elastic MILP over binary rung columns
+    ``y[r]`` with non-negative slack per constraint::
+
+        sum_{r in m} y[r] <= 1                       one rung per model
+        s[d] >= (floor[d] - slack[d] - score[r, d]) * y[r]   elastic floor
+        t[d] >= (score[r, d] - ceiling[d]) * y[r]            elastic ceiling
+        sum_r y[r] >= want
+        y[r] = 0                                     banned (safety) columns
+        y[r] = 1                                     ``fixed`` (model, effort):
+                                                     a member the unrelaxed
+                                                     program admitted keeps its
+                                                     rung, so a relaxed floor
+                                                     never moves it to a
+                                                     cheaper, weaker rung
+
+    and a lexicographic objective, each stage fixed before the next:
+
+        1. minimise sum_d s[d] / scale[d]    the floor is the most important
+                                             relaxable row, so it moves last
+        2. minimise sum_d t[d] / scale[d]    the cell ceiling only narrows a
+                                             tier, so it is given up first
+        3. maximise sum_r y[r] * (1 + capacity share)   admit every candidate
+                                             inside the relaxed cell, larger
+                                             proven RPM/TPM first
+        4. minimise sum_r cost[r] * y[r]     cheapest rung of each model
+        5. minimise sum_r position[r] * y[r] a unique, deterministic optimum
+
+    ``scale`` is the measured resolution per coordinate, so a slack is counted
+    in resolvable steps rather than raw points; a coordinate with no
+    resolution counts in points. ``limit`` bounds a floor's slack
+    (``s[d] <= limit[d]``): the caller derives it from the next-lower anchor,
+    so a relaxed tier never admits a model weaker than the tier beneath it.
+    ``want`` is lowered to the number of models with an admissible column and the shortfall is reported as unrelaxable,
+    naming every safety rule that removed a candidate. Never raises for an
+    infeasible instance: the report is the answer.
+    """
+    solver = _solver()
+    scale = scale or {}
+    slack = slack or {}
+    ceiling = ceiling or {}
+    limit = limit or {}
+    columns = sorted(range(len(rungs)), key=lambda i: (rungs[i].model, rungs[i].effort))
+    ordered = [rungs[i] for i in columns]
+    upper: list[float] = []
+    banned: dict[str, set] = {}
+    for rung in ordered:
+        reason = rung.banned
+        if reason is None and any(d not in rung.scores for d in floor):
+            reason = "missing_measure"
+        if reason is None:
+            # A column whose shortfall exceeds the floor's slack limit can
+            # never be chosen: it would be weaker than the tier beneath.
+            for dimension in sorted(limit):
+                if dimension not in floor:
+                    continue
+                bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+                if bound - float(rung.scores[dimension]) > float(limit[dimension]) + 1e-12:
+                    reason = f"floor_limit:{dimension}"
+                    break
+        upper.append(0.0 if reason else 1.0)
+        if reason:
+            banned.setdefault(rung.model, set()).add(reason)
+    admissible_models = sorted({
+        rung.model for rung, bound in zip(ordered, upper) if bound
+    })
+    excluded = {
+        model: sorted(reasons) for model, reasons in sorted(banned.items())
+        if model not in admissible_models
+    }
+    target = min(max(int(want), 0), len(admissible_models))
+    report = {
+        "want": int(want),
+        "target": target,
+        "members": [],
+        "relaxations": [],
+        "unrelaxable": [] if target >= want else [{
+            "constraint": "min_members",
+            "short_by": int(want) - target,
+            "reasons": sorted({
+                reason for reasons in excluded.values() for reason in reasons
+            }) or ["no_candidate"],
+            "excluded": excluded,
+        }],
+        "status": "feasible",
+    }
+    if not target:
+        report["status"] = "unrelaxable" if want else "feasible"
+        return report
+    if solver is None:
+        report["status"] = "unresolved"
+        return report
+    milp, Bounds, LinearConstraint = solver
+    import numpy as np
+
+    floor_dims = sorted(floor)
+    ceil_dims = sorted(ceiling)
+    size = len(ordered)
+    offset_s = size
+    offset_t = size + len(floor_dims)
+    width = offset_t + len(ceil_dims)
+    rows: list[list[float]] = []
+    lows: list[float] = []
+    highs: list[float] = []
+
+    def constrain(values, low=-np.inf, high=np.inf):
+        """Append one row of the elastic program."""
+        rows.append(list(values))
+        lows.append(low)
+        highs.append(high)
+
+    for model in sorted(set(admissible_models) | set(banned)):
+        row = [0.0] * width
+        for position, rung in enumerate(ordered):
+            if rung.model == model:
+                row[position] = 1.0
+        constrain(row, high=1.0)
+    for slot, dimension in enumerate(floor_dims):
+        bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+        for position, rung in enumerate(ordered):
+            if not upper[position]:
+                continue
+            gap = bound - float(rung.scores.get(dimension, 0.0))
+            if gap <= 0:
+                continue
+            row = [0.0] * width
+            row[offset_s + slot] = 1.0
+            row[position] = -gap
+            constrain(row, low=0.0)
+    for slot, dimension in enumerate(ceil_dims):
+        for position, rung in enumerate(ordered):
+            if not upper[position] or dimension not in rung.scores:
+                continue
+            excess = float(rung.scores[dimension]) - float(ceiling[dimension])
+            if excess <= 0:
+                continue
+            row = [0.0] * width
+            row[offset_t + slot] = 1.0
+            row[position] = -excess
+            constrain(row, low=0.0)
+    count = [1.0] * size + [0.0] * (width - size)
+    constrain(count, low=float(target))
+
+    def weight(dimension):
+        """Slack is counted in measured resolution steps."""
+        step = float(scale.get(dimension) or 0.0)
+        return 1.0 / step if step > 0 else 1.0
+
+    floor_cost = [0.0] * width
+    for slot, dimension in enumerate(floor_dims):
+        floor_cost[offset_s + slot] = weight(dimension)
+    ceil_cost = [0.0] * width
+    for slot, dimension in enumerate(ceil_dims):
+        ceil_cost[offset_t + slot] = weight(dimension)
+    rpm_peak = max((rung.capacity[0] for rung in ordered), default=0.0) or 1.0
+    tpm_peak = max((rung.capacity[1] for rung in ordered), default=0.0) or 1.0
+    capacity = [
+        -(1.0 + 0.5 * (rung.capacity[0] / rpm_peak + rung.capacity[1] / tpm_peak))
+        for rung in ordered
+    ] + [0.0] * (width - size)
+    money = [float(rung.cost) for rung in ordered] + [0.0] * (width - size)
+    position = [float(index) for index in range(size)] + [0.0] * (width - size)
+    integrality = np.asarray([1] * size + [0] * (width - size), dtype=int)
+    pinned = {(model, effort) for model, effort in fixed or ()}
+    lower = [
+        1.0 if bound and (rung.model, rung.effort) in pinned else 0.0
+        for rung, bound in zip(ordered, upper)
+    ]
+    bounds = Bounds(
+        np.asarray(lower + [0.0] * (width - size), dtype=float),
+        np.asarray(upper + [np.inf] * (width - size), dtype=float),
+    )
+    solution = None
+    for objective in (floor_cost, ceil_cost, capacity, money, position):
+        result = milp(
+            c=np.asarray(objective, dtype=float),
+            constraints=LinearConstraint(
+                np.asarray(rows, dtype=float),
+                cast(Any, np.asarray(lows, dtype=float)),
+                cast(Any, np.asarray(highs, dtype=float)),
+            ),
+            integrality=integrality, bounds=bounds,
+        )
+        if not result.success or result.x is None:
+            report["status"] = "unresolved"
+            return report
+        solution = result.x
+        optimum = float(np.dot(objective, solution))
+        # Fix the stage optimum with a tolerance scaled to its magnitude, so
+        # the next stage cannot trade it away.
+        tolerance = 1e-7 * max(1.0, abs(optimum))
+        constrain(objective, high=optimum + tolerance)
+    assert solution is not None
+    report["members"] = [
+        (rung.model, rung.effort)
+        for index, rung in enumerate(ordered) if solution[index] > 0.5
+    ]
+    chosen = [rung for index, rung in enumerate(ordered) if solution[index] > 0.5]
+    # The reported amount is the exact slack the admitted members need, not the
+    # solver's slack variable, which may sit anywhere inside a fixed tolerance.
+    for dimension in floor_dims:
+        bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+        amount = max(
+            [bound - float(rung.scores[dimension]) for rung in chosen] + [0.0]
+        )
+        if amount > 0:
+            report["relaxations"].append({
+                "constraint": f"floor:{dimension}", "amount": round(amount, 6),
+                "reason": f"fewer than {target} models clear the floor",
+            })
+    for dimension in ceil_dims:
+        amount = max(
+            [float(rung.scores[dimension]) - float(ceiling[dimension])
+             for rung in chosen if dimension in rung.scores] + [0.0]
+        )
+        if amount > 0:
+            report["relaxations"].append({
+                "constraint": f"ceiling:{dimension}", "amount": round(amount, 6),
+                "reason": f"fewer than {target} models fit inside the score cell",
+            })
+    if report["relaxations"]:
+        report["status"] = "relaxed"
+    if report["unrelaxable"]:
+        report["status"] = "unrelaxable" if not report["relaxations"] else "relaxed_short"
+    return report
+
+
 def choose_model(goal: Goal, floors=None) -> str | None:
     """``choose`` as the model name, which is what the callers route by."""
     index = choose(goal, floors)

@@ -1377,6 +1377,115 @@ def members(ladders: dict, floor, mix=None, allow=None,
     return [(name, rung["effort"]) for name, rung in drawn]
 
 
+def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
+                  slack: float | dict = 0.0, ceiling=None, admit=None,
+                  unavailable=(), effort_support=None, want: int = 1,
+                  capacity=None, scale=None, fixed=(), limit=None,
+                  hard=None) -> dict:
+    """``members`` widened by the smallest reported relaxation, when it is short.
+
+    The columns and their bans are exactly those of ``members``: a model the
+    tier's contract rejects, a group with no live deployment, an effort the
+    provider does not support and a rung missing a required measurement are
+    fixed at zero and never relaxed (they are safety rows). The relaxable rows,
+    in the order they are given up, are the score cell's ceiling, then the
+    tier's price-per-index cap (dropped as a whole, because it is cost policy),
+    then the quality floor (``optimize.relax_membership``). ``fixed`` members
+    keep the rung the unrelaxed program gave them. ``limit`` bounds each
+    floor's slack (the caller derives it from the next-lower anchor) and
+    ``hard`` names operator-declared quality floors, which are never relaxed:
+    a rung below one is a banned column. Every relaxation is in ``relaxations``
+    with its amount; a shortfall no relaxation can close is in ``unrelaxable``
+    with the safety rule that caused it.
+    """
+    asked = _vector(floor, fill=float("-inf"))
+    room = _vector(slack)
+    top = None if ceiling is None else _vector(ceiling)
+    unavailable = set(unavailable or ())
+    capacity = capacity or {}
+
+    def columns(with_caps: bool) -> list:
+        """Every rung as a relaxation column, banned by the safety rows."""
+        out = []
+        for name, variants in sorted((ladders or {}).items()):
+            if allow and not allow(name):
+                continue
+            model_ban = None
+            if name in unavailable:
+                model_ban = "availability_zero"
+            elif admit is not None and admit(name):
+                model_ban = "contract"
+            supported = (effort_support or {}).get(name)
+            for rung in _rungs(variants or {}):
+                ban = model_ban
+                if ban is None and supported is not None and rung["effort"] not in supported:
+                    ban = "unsupported_effort"
+                if ban is None:
+                    measured = _scores(rung)
+                    for dimension, value in sorted((hard or {}).items()):
+                        if dimension not in measured or measured[dimension] < value:
+                            ban = f"quality_floor:{dimension}"
+                            break
+                if ban is None and with_caps and caps and (
+                    rung["index"] <= 0 or not _within_caps(rung, caps)
+                ):
+                    ban = "price_cap"
+                out.append(optimize.Rung(
+                    model=name, effort=rung["effort"], scores=_scores(rung),
+                    cost=run_cost(rung, mix),
+                    capacity=tuple(capacity.get(name) or (0.0, 0.0)),
+                    banned=ban,
+                ))
+        return out
+
+    floors = {name: value for name, value in asked.items() if math.isfinite(value)}
+    report = optimize.relax_membership(
+        columns(True), floors, room, top, want=want, scale=scale, fixed=fixed,
+        limit=limit,
+    )
+    if caps and (report["unrelaxable"] or _floor_relaxed(report)):
+        # The price cap is cost policy, the floor is the quality the tier
+        # exists to buy: the cap gives way before the floor does. The uncapped
+        # program wins when it closes more of the shortfall or needs less
+        # floor slack to do it.
+        uncapped = optimize.relax_membership(
+            columns(False), floors, room, top, want=want, scale=scale, fixed=fixed,
+            limit=limit,
+        )
+
+        def rank(item):
+            """Shortfall first, then normalised floor slack."""
+            short = sum(entry.get("short_by", 0) for entry in item["unrelaxable"])
+            slack_used = sum(
+                (entry["amount"] or 0.0) / ((scale or {}).get(
+                    entry["constraint"].split(":", 1)[1]) or 1.0)
+                for entry in item["relaxations"]
+                if entry["constraint"].startswith("floor:")
+            )
+            return (short, slack_used)
+
+        if rank(uncapped) < rank(report):
+            uncapped["relaxations"].insert(0, {
+                "constraint": "price_cap",
+                "amount": None,
+                "reason": (
+                    "the tier's price-per-index cap admits too few models; it is "
+                    "cost policy and gives way before the quality floor"
+                ),
+            })
+            if uncapped["status"] == "feasible":
+                uncapped["status"] = "relaxed"
+            report = uncapped
+    return report
+
+
+def _floor_relaxed(report: dict) -> bool:
+    """Whether a relaxation report gave way on a quality floor."""
+    return any(
+        entry["constraint"].startswith("floor:") for entry in report["relaxations"]
+    )
+
+
 def _within_caps(rung: dict, caps) -> bool:
     """Both price-per-index ceilings, kept separate."""
     input_ratio, output_ratio = efficiency(rung)

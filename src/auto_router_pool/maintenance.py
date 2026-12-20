@@ -323,11 +323,11 @@ def router_metadata_pass(client, rows: list[dict], apply: bool = False) -> list[
     endpoint merges ``model_info`` and ignores null deletion, so foreign fields
     are overwritten with neutral values instead of removed: no tool support, an
     unknown tool claim with a router reason, and no parameter list. Its ``rpm``
-    and ``tpm`` are the maximized capacity of the groups it dispatches to (the
-    largest stated or measured rate among its members), never the router's own
-    summed traffic.
+    and ``tpm`` are the total usable capacity of the groups it dispatches to
+    (``limits.usable_capacity``: one figure per independent provider allowance,
+    live deployments only, summed), never the router's own summed traffic.
     """
-    from .limits import is_router
+    from .limits import is_router, usable_capacity
 
     neutral = {
         "tool_calling_advertised": {
@@ -370,16 +370,12 @@ def router_metadata_pass(client, rows: list[dict], apply: bool = False) -> list[
             if field in info and info.get(field) != value:
                 clean[field] = value
                 changed_fields.append(field)
+        capacity = usable_capacity(member_rows, members)
+        previous_capacity = {field: info.get(field) for field in ("rpm", "tpm")}
         for field in ("rpm", "tpm"):
-            values = []
-            for member in member_rows:
-                value = (member.get("model_info") or {}).get(field)
-                if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-                    values.append(value)
-            if not values:
+            target = capacity[field]
+            if not target:
                 continue
-            best = max(values)
-            target = int(best) if float(best).is_integer() else best
             if info.get(field) != target:
                 clean[field] = target
                 changed_fields.append(field)
@@ -409,6 +405,13 @@ def router_metadata_pass(client, rows: list[dict], apply: bool = False) -> list[
             "model": row.get("model_name"), "deployment": identifier,
             "action": "updated" if apply else "would_update",
             "fields": sorted(set(changed_fields)), "members": members,
+            "capacity": {
+                "before": previous_capacity,
+                "after": {field: capacity[field] for field in ("rpm", "tpm")},
+                "allowances": capacity["allowances"],
+                "blocked": capacity["blocked"],
+                "unmeasured": capacity["unmeasured"],
+            },
         })
     return changes
 
