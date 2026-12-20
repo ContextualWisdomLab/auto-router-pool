@@ -1279,3 +1279,131 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
         self.assertEqual(method, "service_restart")
         self.assertEqual(captured["cmd"], ["systemctl", "--user", "restart", quarantine.CLIPROXY_SERVICE])
         self.assertTrue(captured["env"].get("XDG_RUNTIME_DIR", "").startswith("/run/user/"))
+
+    def test_unblocked_provider_canaries_and_claude_quota_reset_are_detected(self):
+        import tempfile
+        from pathlib import Path
+
+        def _unblocked_cp(name, dep_id, upstream):
+            row = self._cp_row(name, dep_id, upstream)
+            row["model_info"]["blocked"] = False
+            row["model_info"]["mode"] = "chat"
+            return row
+
+        rows = [
+            _unblocked_cp("gpt-6-astra", "cp-astra", "openai/gpt-6-astra"),
+            _unblocked_cp("gpt-6-sol", "cp-sol", "openai/gpt-6-sol"),
+            _unblocked_cp("claude-opus-5-5", "cp-claude", "anthropic/claude-opus-5-5"),
+        ]
+        owners = {
+            "gpt-6-astra": "openai",
+            "gpt-6-sol": "openai",
+            "claude-opus-5-5": "anthropic",
+        }
+        # Only one canary per native provider (gpt-6-astra + claude-opus-5-5), not all rows.
+        probed_ids = []
+
+        def health(mid):
+            probed_ids.append(mid)
+            return ("rate_limited", "all credentials are cooling down")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # Case 1: Claude 5h window still at 100% with future resets_at -> not stuck;
+            # Codex Pro already open -> stuck.
+            quotas_still_limited = {
+                "codex": {"accounts": [{
+                    "file": "codex-pro.json", "plan_type": "pro",
+                    "allowed": True, "limit_reached": False, "used_percent": 1,
+                    "model_usage": {},
+                }]},
+                "claude": {"accounts": [{
+                    "file": "claude-a.json", "allowed": False, "limit_reached": True,
+                    "windows": {
+                        "five_hour": {"utilization": 100.0, "resets_at": "2026-12-20T14:10:00+00:00"},
+                        "seven_day": {"utilization": 34.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                    },
+                }]},
+            }
+            now_before = 1797775200.0  # 2026-12-20T14:00:00Z
+            first = quarantine.cliproxy_rate_limit_watch(
+                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 3600},
+                home=home, apply=False, now=now_before, workers=1,
+                quota_probe=quotas_still_limited, model_owners=owners,
+            )
+            self.assertEqual(sorted(probed_ids), ["cp-astra", "cp-claude"])
+            self.assertEqual([x["upstream"] for x in first["stuck"]], ["gpt-6-astra"])
+
+            # Case 2: After Claude's resets_at has passed -> Claude is also flagged stuck.
+            now_after = 1797776400.0  # 2026-12-20T14:20:00Z
+            second = quarantine.cliproxy_rate_limit_watch(
+                rows, lambda _m: ("rate_limited", "all credentials are cooling down"),
+                lambda _u: {"state": "cooldown", "reset_seconds": 3600},
+                home=home, apply=False, now=now_after, workers=1,
+                quota_probe=quotas_still_limited, model_owners=owners,
+            )
+            self.assertEqual(
+                sorted(x["upstream"] for x in second["stuck"]),
+                ["claude-opus-5-5", "gpt-6-astra"],
+            )
+            claude_entry = next(x for x in second["stuck"] if x["upstream"] == "claude-opus-5-5")
+            self.assertEqual(claude_entry["reason"], "upstream_quota_already_reset")
+            self.assertEqual(claude_entry["upstream_quota"]["provider"], "claude")
+
+    def test_redis_cooling_unblocked_deployment_is_watched(self):
+        import tempfile
+        from pathlib import Path
+
+        row = self._cp_row("grok-4.6", "cp-grok", "openai/grok-4.6")
+        row["model_info"]["blocked"] = False
+        with tempfile.TemporaryDirectory() as tmp:
+            report = quarantine.cliproxy_rate_limit_watch(
+                [row],
+                lambda _m: ("rate_limited", "all credentials are cooling down"),
+                lambda _u: {"state": "cooldown", "reset_seconds": 0},
+                home=Path(tmp), apply=False, now=1000.0, workers=1,
+                cooling_deployments={"cp-grok"},
+            )
+            self.assertEqual(report["checked_groups"], 1)
+            self.assertEqual(report["stuck_count"], 1)
+            self.assertEqual(report["stuck"][0]["reason"], "reset_already_elapsed")
+
+    def test_probe_claude_oauth_quota_parses_windows_and_redacts_tokens(self):
+        import tempfile
+        from pathlib import Path
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def opener(_req, timeout=10.0):
+            return _FakeResp(json.dumps({
+                "five_hour": {"utilization": 12.5, "resets_at": "2026-12-20T14:10:00+00:00"},
+                "seven_day": {"utilization": 34.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+            }).encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            oauth = home / "oauth"
+            oauth.mkdir()
+            secret = "sk-ant-oat01-super-secret"
+            (oauth / "claude-active.json").write_text(json.dumps({
+                "type": "claude", "disabled": False, "access_token": secret,
+                "expired": "2030-01-01T00:00:00+00:00",
+            }))
+            result = quarantine.probe_claude_oauth_quota(
+                home, opener=opener, now=1797775200.0,
+            )
+            self.assertEqual(result["checked"], 1)
+            self.assertTrue(result["accounts"][0]["allowed"])
+            self.assertFalse(result["accounts"][0]["limit_reached"])
+            self.assertNotIn(secret, json.dumps(result))
