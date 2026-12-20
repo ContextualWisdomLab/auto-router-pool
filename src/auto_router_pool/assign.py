@@ -733,11 +733,11 @@ def roles(ladders: dict, previous: dict | None = None,
                 floors[name] = max(floors[name], float(floor))
         # Keep every measured rung: a cheaper dominator can be unavailable at
         # this provider, so dominance cannot remove a supported alternative.
-        # Alias sources are redirects, not independent model groups.
+        # Borrowed ladders are one rank, not a banned route: a cheaper borrower
+        # remains a candidate, while family constraints keep its source distinct.
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
-            if name not in (sources or {})
             for rung in choices
         ]
         if not candidates:

@@ -723,6 +723,8 @@ class RolesTest(unittest.TestCase):
             ),
             ["source", "other-a"],
         )
+        for goal in goals.values():
+            self.assertIn("borrower", goal.names)
         self.assertEqual(goals["primary"].floors["intel"], 53.0)
         self.assertEqual(goals["runner_up"].floors["intel"], 48.0)
         self.assertEqual(goals["budget"].floors["intel"], 43.0)
