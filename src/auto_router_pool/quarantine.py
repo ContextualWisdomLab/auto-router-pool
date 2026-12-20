@@ -1055,6 +1055,10 @@ CLIPROXY_SERVICE = "agent-gateway-core.service"
 CLIPROXY_RECOVERY_MODES = frozenset({"chat", "completion", "responses"})
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_USAGE_USER_AGENT = "codex_cli_rs/0.114.0"
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_USAGE_USER_AGENT = "claude-code/2.1.350"
+CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
+CLIPROXY_NATIVE_OAUTH_OWNERS = frozenset({"openai", "anthropic"})
 
 
 def _parse_health(raw) -> tuple[str, str]:
@@ -1277,6 +1281,111 @@ def probe_codex_oauth_quota(
     return {"accounts": accounts, "checked": len(accounts)}
 
 
+def probe_claude_oauth_quota(
+    home: Path | None,
+    *,
+    timeout: float = 10.0,
+    opener=None,
+    now: float | None = None,
+) -> dict:
+    """Read live Claude OAuth quota windows from ``/api/oauth/usage`` without logging secrets."""
+    if home is None:
+        return {"accounts": [], "checked": 0}
+    oauth_dir = Path(home) / "oauth"
+    if not oauth_dir.is_dir():
+        return {"accounts": [], "checked": 0}
+    now_dt = (
+        datetime.fromtimestamp(float(now), timezone.utc)
+        if now is not None else datetime.now(timezone.utc)
+    )
+    open_fn = opener or urllib.request.urlopen
+    accounts: list[dict] = []
+    for path in sorted(oauth_dir.iterdir(), key=lambda p: p.name):
+        if not path.is_file() or not path.name.endswith(".json"):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or str(data.get("type") or "").lower() != "claude":
+            continue
+        if data.get("disabled"):
+            continue
+        token = str(data.get("access_token") or "").strip()
+        if not token:
+            continue
+        expired = _parse_iso(data.get("expired"))
+        if expired is not None and expired <= now_dt:
+            continue
+        request = urllib.request.Request(
+            CLAUDE_USAGE_URL,
+            headers={
+                "Authorization": "Bearer " + token,
+                "anthropic-beta": CLAUDE_OAUTH_BETA,
+                "User-Agent": CLAUDE_USAGE_USER_AGENT,
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        try:
+            with open_fn(request, timeout=timeout) as response:
+                body = response.read() if hasattr(response, "read") else b""
+        except urllib.error.HTTPError as error:
+            error.close()
+            continue
+        except (OSError, urllib.error.URLError, TimeoutError):
+            continue
+        try:
+            payload = json.loads(body.decode("utf-8", "replace")) if body else {}
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        windows: dict[str, dict] = {}
+        limit_reached = False
+        for key, value in payload.items():
+            if not isinstance(value, dict) or "utilization" not in value:
+                continue
+            util = value.get("utilization")
+            if not isinstance(util, (int, float)) or isinstance(util, bool):
+                continue
+            resets_at = value.get("resets_at")
+            resets_dt = _parse_iso(resets_at)
+            windows[str(key)] = {
+                "utilization": float(util),
+                "resets_at": resets_at,
+            }
+            if float(util) >= 100.0 and (resets_dt is None or resets_dt > now_dt):
+                limit_reached = True
+        if not windows:
+            continue
+        accounts.append({
+            "file": path.name,
+            "allowed": not limit_reached,
+            "limit_reached": limit_reached,
+            "windows": windows,
+        })
+    return {"accounts": accounts, "checked": len(accounts)}
+
+
+def probe_cliproxy_oauth_quotas(
+    home: Path | None,
+    *,
+    timeout: float = 10.0,
+    opener=None,
+    now: float | None = None,
+) -> dict:
+    """Read live upstream OAuth quotas across native CLIProxyAPI providers."""
+    return {
+        "codex": probe_codex_oauth_quota(
+            home, timeout=timeout, opener=opener, now=now
+        ),
+        "claude": probe_claude_oauth_quota(
+            home, timeout=timeout, opener=opener, now=now
+        ),
+    }
+
+
 def _codex_upstream_available(
     upstream: str, owner: str | None, quota: dict | None
 ) -> dict | None:
@@ -1289,7 +1398,10 @@ def _codex_upstream_available(
     """
     if owner != "openai" or "/" in upstream or not isinstance(quota, dict):
         return None
-    accounts = quota.get("accounts")
+    codex = quota.get("codex") if "codex" in quota else quota
+    if not isinstance(codex, dict):
+        return None
+    accounts = codex.get("accounts")
     if not isinstance(accounts, list) or not accounts:
         return None
     paid = [
@@ -1306,11 +1418,64 @@ def _codex_upstream_available(
             if isinstance(entry, dict) and entry.get("available") is False:
                 continue
         return {
+            "provider": "codex",
             "account": acct.get("file"),
             "plan_type": acct.get("plan_type"),
             "used_percent": acct.get("used_percent"),
             "reset_at": acct.get("reset_at"),
         }
+    return None
+
+
+def _claude_upstream_available(
+    upstream: str, owner: str | None, quota: dict | None, now_dt: datetime | None = None
+) -> dict | None:
+    """Return upstream quota evidence if a native Claude OAuth account is open."""
+    if owner != "anthropic" or "/" in upstream or not isinstance(quota, dict):
+        return None
+    claude = quota.get("claude")
+    if not isinstance(claude, dict):
+        return None
+    accounts = claude.get("accounts")
+    if not isinstance(accounts, list) or not accounts:
+        return None
+    current = now_dt or datetime.now(timezone.utc)
+    for acct in accounts:
+        if not isinstance(acct, dict):
+            continue
+        windows = acct.get("windows")
+        if isinstance(windows, dict) and windows:
+            still_limited = False
+            for win in windows.values():
+                if not isinstance(win, dict):
+                    continue
+                util = win.get("utilization")
+                if not isinstance(util, (int, float)) or isinstance(util, bool):
+                    continue
+                resets_dt = _parse_iso(win.get("resets_at"))
+                if float(util) >= 100.0 and (resets_dt is None or resets_dt > current):
+                    still_limited = True
+                    break
+            if still_limited:
+                continue
+        elif not acct.get("allowed") or acct.get("limit_reached"):
+            continue
+        return {
+            "provider": "claude",
+            "account": acct.get("file"),
+            "windows": windows if isinstance(windows, dict) else {},
+        }
+    return None
+
+
+def _upstream_quota_available(
+    upstream: str, owner: str | None, quota: dict | None, now_dt: datetime | None = None
+) -> dict | None:
+    """Return live upstream quota proof that a native OAuth provider already reset."""
+    if owner == "openai":
+        return _codex_upstream_available(upstream, owner, quota)
+    if owner == "anthropic":
+        return _claude_upstream_available(upstream, owner, quota, now_dt=now_dt)
     return None
 
 
@@ -1372,34 +1537,74 @@ def cliproxy_rate_limit_watch(
     grace_seconds: float = CLIPROXY_RATE_LIMIT_GRACE_SECONDS,
     quota_probe=None,
     model_owners=None,
+    cooling_deployments: AbstractSet[str] = frozenset(),
 ) -> dict:
     """Detect a CLIProxyAPI cooldown that outlived its own release or upstream reset.
 
-    Every blocked CLIProxyAPI-owned group is checked through LiteLLM health to
-    find the ones currently reporting a cooldown. Only those are asked directly
-    for their reset seconds. State remembers the measured expected release per
-    upstream model; when a later run finds the same model still cooling after
-    that time (plus a small grace), with a frozen countdown, or while a live
-    upstream OAuth quota check proves the account already reset, it is reported
-    as stuck instead of waiting forever behind the blocking flag. The watcher
-    only detects and reports; it never resets the proxy or unblocks a LiteLLM
-    deployment by itself.
+    Checks blocked, Redis-cooling, and previously tracked CLIProxyAPI-owned
+    groups — plus one unblocked chat canary per native OAuth provider
+    (``openai``/``anthropic``) when ``model_owners`` is supplied — through
+    LiteLLM health so stale cooldowns are caught even when deployments are not
+    DB-blocked. Only groups reporting a cooldown are asked directly for their
+    reset seconds. State remembers the measured expected release per upstream
+    model; when a later run finds the same model still cooling after that time
+    (plus a small grace), with a frozen countdown, or while a live upstream
+    OAuth quota check proves the account already reset, it is reported as stuck.
+    The watcher only detects and reports; it never resets the proxy or unblocks
+    a LiteLLM deployment by itself.
     """
     now_ts = time.time() if now is None else float(now)
+    now_dt = datetime.fromtimestamp(now_ts, timezone.utc)
     credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    state_path = (Path(home) / CLIPROXY_RATE_LIMIT_STATE) if home is not None else None
+    stored = jsonstore.read(state_path, {}) if state_path is not None else {}
+    models_state = stored.get("models") if isinstance(stored, dict) else None
+    if not isinstance(models_state, dict):
+        models_state = {}
+    last_reset_at = stored.get("last_reset_at") if isinstance(stored, dict) else None
+    cooling_ids = set(cooling_deployments or ())
+
+    cp_rows: list[tuple[str, str, str, bool, str]] = []
     groups: dict[str, list[tuple[str, str]]] = {}
     for row in rows:
         params = row.get("litellm_params") or {}
         info = row.get("model_info") or {}
         if params.get("litellm_credential_name") != credential:
             continue
-        if not info.get("blocked") or not isinstance(info.get("id"), str):
+        dep_id = info.get("id")
+        if not isinstance(dep_id, str) or not dep_id:
             continue
         name = str(row.get("model_name") or "")
         upstream = str(params.get("model") or "").split("/", 1)[-1]
         if not name or not upstream:
             continue
-        groups.setdefault(name, []).append((info["id"], upstream))
+        blocked = bool(info.get("blocked"))
+        mode = str(info.get("mode") or "chat").lower()
+        cp_rows.append((name, dep_id, upstream, blocked, mode))
+        if blocked or dep_id in cooling_ids or upstream in models_state:
+            groups.setdefault(name, []).append((dep_id, upstream))
+
+    owners_cache: dict[str, str] | None = None
+    if cp_rows and model_owners is not None:
+        raw_owners = model_owners() if callable(model_owners) else model_owners
+        owners_cache = raw_owners if isinstance(raw_owners, dict) else {}
+        covered_owners = {
+            owners_cache.get(upstream)
+            for pairs in groups.values()
+            for _, upstream in pairs
+            if "/" not in upstream and owners_cache.get(upstream) in CLIPROXY_NATIVE_OAUTH_OWNERS
+        }
+        for name, dep_id, upstream, blocked, mode in sorted(cp_rows):
+            if blocked or mode not in CLIPROXY_RECOVERY_MODES or "/" in upstream:
+                continue
+            if name.startswith("__"):
+                continue
+            owner = owners_cache.get(upstream)
+            if owner not in CLIPROXY_NATIVE_OAUTH_OWNERS or owner in covered_owners:
+                continue
+            groups.setdefault(name, []).append((dep_id, upstream))
+            covered_owners.add(owner)
+
     ordered = sorted(groups)
     canaries = [groups[name][0][0] for name in ordered]
     readings = health_many(health, canaries, workers=workers)
@@ -1417,13 +1622,6 @@ def cliproxy_rate_limit_watch(
             if deployment not in entry["deployments"]:
                 entry["deployments"].append(deployment)
 
-    state_path = (Path(home) / CLIPROXY_RATE_LIMIT_STATE) if home is not None else None
-    stored = jsonstore.read(state_path, {}) if state_path is not None else {}
-    models_state = stored.get("models") if isinstance(stored, dict) else None
-    if not isinstance(models_state, dict):
-        models_state = {}
-    last_reset_at = stored.get("last_reset_at") if isinstance(stored, dict) else None
-    owners_cache: dict[str, str] | None = None
     quota_cache: dict | None = None
     quota_queried = False
     report = {
@@ -1496,12 +1694,14 @@ def cliproxy_rate_limit_watch(
                 raw_owners = model_owners() if callable(model_owners) else model_owners
                 owners_cache = raw_owners if isinstance(raw_owners, dict) else {}
             owner = owners_cache.get(upstream)
-            if owner == "openai" and "/" not in upstream:
+            if owner in CLIPROXY_NATIVE_OAUTH_OWNERS and "/" not in upstream:
                 if not quota_queried:
                     quota_queried = True
                     raw_quota = quota_probe() if callable(quota_probe) else quota_probe
                     quota_cache = raw_quota if isinstance(raw_quota, dict) else None
-                evidence = _codex_upstream_available(upstream, owner, quota_cache)
+                evidence = _upstream_quota_available(
+                    upstream, owner, quota_cache, now_dt=now_dt
+                )
                 if evidence is not None:
                     stuck = True
                     reason = "upstream_quota_already_reset"

@@ -672,3 +672,18 @@ before `blocked_recovery_sweep` and `cliproxy_recovery_sweep` so recovered
 deployments unblock in the same tick; `reset_cliproxy_cooldowns` also injects
 `XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user restart`
 works under cron/headless shells.
+
+## Watch unblocked CLIProxyAPI deployments and Claude OAuth quotas too
+
+Checking only `blocked=True` rows misses stale CLIProxyAPI cooldowns as soon as
+deployments are unblocked: LiteLLM routes around them via Redis cooldown while
+their DB `blocked` flag stays `false`. `quarantine.cliproxy_rate_limit_watch`
+now watches blocked rows, LiteLLM Redis-cooling deployments (`cooldown_lookup`),
+already-tracked cooling upstreams, and one unblocked chat canary per native
+OAuth owner (`openai`/`anthropic`), and `probe_cliproxy_oauth_quotas` verifies
+both Codex (`chatgpt.com/backend-api/wham/usage`) and Claude
+(`api.anthropic.com/api/oauth/usage`). When `heal_stuck_cliproxy_cooldowns`
+resets CLIProxyAPI, `--maintenance --apply` touches `auto-pool-replan-pending`
+and `--watch` bypasses its fingerprint skip so recovered models re-enter the
+pool automatically on the very next tick. Keep `~/auto-router-pool` checked out
+on `main` so cron (`scripts/gateway-task.sh`) never silently skips ticks.

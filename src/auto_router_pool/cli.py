@@ -118,6 +118,7 @@ from .pool import (
     free_models,
 )
 from .quarantine import (
+    CLIPROXY_CREDENTIAL,
     blocked_recovery_sweep,
     TRIAGE_MARKER,
     budget_sweep,
@@ -126,7 +127,7 @@ from .quarantine import (
     cliproxy_rate_limit_watch,
     heal_stuck_cliproxy_cooldowns,
     probe_cliproxy_cooldown,
-    probe_codex_oauth_quota,
+    probe_cliproxy_oauth_quotas,
     health_many,
     in_use_models,
     live_failure_sweep,
@@ -480,6 +481,13 @@ def load_json(path: Path) -> dict:
 
 def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
     """Measure CLIProxyAPI cooldowns that should already have released."""
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    has_cliproxy = any(
+        isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        for row in rows
+    )
+    cooling_ids = cooldown_lookup(rows)[0] if has_cliproxy else frozenset()
     return cliproxy_rate_limit_watch(
         rows,
         lambda model_id: deployment_health_detail(litellm, model_id),
@@ -488,10 +496,11 @@ def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
         ),
         home=settings.home,
         apply=apply,
-        quota_probe=lambda: probe_codex_oauth_quota(settings.home),
+        quota_probe=lambda: probe_cliproxy_oauth_quotas(settings.home),
         model_owners=lambda: cliproxy_model_owners(
             settings.cliproxy_base, settings.cpkey
         ),
+        cooling_deployments=cooling_ids,
     )
 
 
@@ -1042,6 +1051,8 @@ def _run_locked(args, settings: Settings) -> int:
                 management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
                 apply=args.apply,
             )
+            if args.apply and output["cliproxy_rate_limit_heal"].get("action") == "reset":
+                (settings.home / "auto-pool-replan-pending").touch()
         if args.repair_cooldowns:
             output["cooldowns"] = repair_cooldowns(
                 litellm, rows, settings.home, apply=args.apply
@@ -1486,6 +1497,7 @@ def _run_locked(args, settings: Settings) -> int:
         and frozen_quality is None
         and not fallback_pending
         and not replan_path.exists()
+        and cliproxy_rate_limit_heal.get("action") != "reset"
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, managed_routers)
