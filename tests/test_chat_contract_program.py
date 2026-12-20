@@ -498,6 +498,42 @@ class UnavailableCapacityTest(unittest.TestCase):
         filtered = tiers._enforce_contracts("auto", filled, evidence)
         self.assertEqual([model for model, _ in filtered[tiers.T_CHAT]], ["live-chat"])
 
+    def test_empty_score_cell_is_not_a_single_member_tier(self):
+        ladders = {"below": {
+            "low": {"index": 17, "in": 1, "out": 1},
+            "high": {"index": 18, "in": 2, "out": 2},
+        }}
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 20},
+            {"in": 24, "out": 6}, lambda tier, model: True,
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+
+    def test_widening_does_not_borrow_aggregate_resolution_for_code(self):
+        ladders = {
+            "anchor": {
+                "low": {"index": 40, "dims": {"code": 80}, "in": 1, "out": 1},
+                "high": {"index": 50, "dims": {"code": 80}, "in": 2, "out": 2},
+            },
+            "below": {"low": {"index": 20, "dims": {"code": 75}, "in": 1, "out": 1}},
+        }
+        built = tiers.derived_tiers(
+            "auto-strix", {"SIMPLE": []}, ladders, {"budget": {"code": 80}},
+            {"in": 24, "out": 6}, lambda tier, model: True,
+        )
+        self.assertEqual(built["SIMPLE"], [("anchor", "low")])
+
+    def test_singleton_retry_preserves_construct_map_for_the_next_tier(self):
+        ladders = {"anchor": {"low": {
+            "index": 40, "dims": {"code": 80}, "in": 1, "out": 1,
+        }}}
+        built = tiers.derived_tiers(
+            "auto-strix", {"SIMPLE": [], "MEDIUM": []}, ladders,
+            {"budget": {"code": 80}, "primary": {"code": 80}},
+            {"in": 24, "out": 6}, lambda tier, model: True, merged={"agentic": "code"},
+        )
+        self.assertEqual(built["MEDIUM"], [("anchor", "low")])
+
     def test_widened_slack_receipt_admits_the_kept_member(self):
         # Floor 20, resolution 1, A at 20 and 21, B at 18. One measured step
         # of slack does not reach B; the single-member widening retry does.

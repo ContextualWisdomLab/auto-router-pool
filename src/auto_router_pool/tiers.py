@@ -1245,13 +1245,9 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         # A tier with a single live member has no fallback inside the tier.
         # Lower the floor by one more measured resolution step (the roster's
         # own smallest gap) and re-solve, keeping the original members.
-        if len(picked) < 2 and not relaxed:
-            wider = slack
-            if isinstance(slack, dict):
-                wider = {k: (v or 0) + (v or assign_resolution(ladders) or 0) for k, v in slack.items()}
-            elif isinstance(slack, (int, float)):
-                step = assign_resolution(ladders) or 0
-                wider = float(slack) + float(step)
+        if len(picked) == 1 and not relaxed:
+            wider = ({key: 2 * step for key, step in slack.items()}
+                     if isinstance(slack, dict) else 2 * slack)
             # The retry is a second solve. Its receipt is merged onto the
             # first so a model kept only by the wider slack is admitted in
             # the stored members, while the original floor qualification
@@ -1268,15 +1264,15 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 report=retry_receipt,
                 effort_support=effort_support,
             )
-            merged = []
+            combined = []
             seen = set()
             for model, effort in list(picked) + list(retry):
                 if model in seen or model in skip:
                     continue
                 seen.add(model)
-                merged.append((model, effort))
-            if len(merged) > len(picked):
-                picked = merged
+                combined.append((model, effort))
+            if len(combined) > len(picked):
+                picked = combined
                 relaxed = True
                 receipt = _merge_widened_receipt(receipt, retry_receipt, skip)
                 # The widened solve admits every kept member at ``floor - wider``
