@@ -573,7 +573,8 @@ def unit_count(units: dict, model: str) -> int:
 
 
 def redundant(
-    tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1
+    tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1,
+    router: str = "auto",
 ) -> dict:
     """Keep only the tiers that have a fallback unit behind them.
 
@@ -597,12 +598,12 @@ def redundant(
     """
     measured_text = {
         tier: entries for tier, entries in tier_plan.items()
-        if not is_media("auto", tier)
+        if not is_media(router, tier)
     }
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
-        if is_media("auto", tier):
+        if is_media(router, tier):
             # A modality tier cannot hand an image or a video request to the
             # text fallback tier, so withholding it would turn a degraded route
             # into a rejected request. Media tiers are kept as measured.
@@ -628,7 +629,7 @@ def redundant(
         })
     kept_text = {
         tier: entries for tier, entries in kept.items()
-        if not is_media("auto", tier)
+        if not is_media(router, tier)
     }
     required_text = min(max(1, int(min_tiers)), len(measured_text))
     if len(kept_text) >= required_text:
@@ -653,7 +654,7 @@ def redundant(
             published[tier] = entries
     published_text = {
         tier: entries for tier, entries in published.items()
-        if not is_media("auto", tier)
+        if not is_media(router, tier)
     }
     if gaps is not None and withheld:
         gaps.append({
@@ -670,12 +671,12 @@ def redundant(
         # Keep media tiers as measured: a modality request cannot use a text
         # catch-all. Dead text tiers stay out.
         for tier, entries in kept.items():
-            if is_media("auto", tier):
+            if is_media(router, tier):
                 published[tier] = entries
         return published
     # No live text tier at all: refuse by returning no text tiers (media only
     # or empty). publishable() then blocks the write.
-    return {tier: entries for tier, entries in kept.items() if is_media("auto", tier)}
+    return {tier: entries for tier, entries in kept.items() if is_media(router, tier)}
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
@@ -1065,7 +1066,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     # ``--micro`` is an explicit operator choice, separate from automatic
     # exploration. It remains limited to the light tier and is never added to
     # complex or reasoning tiers by the unmeasured-candidate report.
-    light = T_SIMPLE if name == "auto" else "SIMPLE"
+    light = T_SIMPLE if T_SIMPLE in out else "SIMPLE"
     if micro and light in out:
         chosen = [model for model in micro if model not in dict(out[light])]
         out[light] = [(model, "low") for model in chosen] + out[light]

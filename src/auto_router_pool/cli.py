@@ -135,8 +135,9 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    TIER_FLOORS, dimension_map, policies, publishable, redundant, routers, survivor,
+    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
+    TIER_DIMENSIONS, TIER_FLOORS, dimension_map, policies, publishable,
+    redundant, routers, survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -1413,7 +1414,12 @@ def run(args) -> int:
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
     # must remove it even when no model changed.
-    auto_fallbacks = auto_fallback_edges(litellm) if args.apply else []
+    router_names = [
+        str(row.get("model_name") or "")
+        for row in rows
+        if isinstance(row, dict) and limits_is_router(row) and row.get("model_name")
+    ]
+    auto_fallbacks = auto_fallback_edges(litellm, routers=router_names) if args.apply else []
     frozen_quality = None
     quality_floors = {}
     quality_report: dict = {"configured": False, "reason": "offline_evaluation_not_configured"}
@@ -2193,7 +2199,12 @@ def run(args) -> int:
     router_map = {
         router: redundant(
             tier_map, units, tier_gaps,
-            min_tiers=MIN_TIERS if router == "auto" else 1,
+            min_tiers=(
+                MIN_TIERS
+                if any(tier in TIER_CONTRACTS["auto"] for tier in tier_map)
+                else 1
+            ),
+            router=router,
         )
         for router, tier_map in router_map.items()
     }
@@ -2728,7 +2739,7 @@ def run(args) -> int:
                 # A refused PATCH is not an applied tick: keep the pending marker
                 # so the next run retries the deployments that still lack a rate.
                 output["result"] = "limits_failed"
-        clear_auto_fallback(litellm)
+        clear_auto_fallback(litellm, routers=router_names)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
         return 1

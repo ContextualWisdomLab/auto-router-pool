@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from auto_router_pool import assign, tiers
 
@@ -839,3 +840,29 @@ class ExplorationSlotTest(unittest.TestCase):
         )
         self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
         self.assertEqual(receipts[0]["exploration_candidates"], ["no-tools"])
+
+    def test_custom_operator_label_uses_taxonomy_not_name(self):
+        # ``redundant`` and ``derived_tiers`` must follow the tier taxonomy even
+        # when the operator labels the router something other than ``auto``.
+        plan = {
+            tiers.T_IMAGE: [("img", "high")],
+            tiers.T_SIMPLE: [("a", "low"), ("b", "low")],
+        }
+        kept = tiers.redundant(plan, {"img": 1, "a": 1, "b": 1}, router="custom-router")
+        self.assertIn(tiers.T_IMAGE, kept)
+        self.assertIn(tiers.T_SIMPLE, kept)
+
+        ladders = {
+            "a": {"low": {"index": 10.0, "in": 0.1, "out": 0.2}},
+        }
+        with mock.patch.dict(tiers.TIER_FLOORS, {"custom-router": {tiers.T_SIMPLE: "budget"}}):
+            out = tiers.derived_tiers(
+                "custom-router",
+                {tiers.T_SIMPLE: [("a", "low")]},
+                ladders,
+                {"budget": 10.0},
+                {"in": 1.0, "out": 1.0},
+                lambda _tier, _model: True,
+                micro=("tiny",),
+            )
+        self.assertEqual(out[tiers.T_SIMPLE][0], ("tiny", "low"))
