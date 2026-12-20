@@ -1334,76 +1334,102 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.fallbacks, [{"other": ["keep"]}])
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
 
-    # --sync-catalogs regression tests
+    # Operator bans (issue #104)
 
-    def test_sync_catalogs_with_bans_blocked_models(self):
-        # When --sync-catalogs passes banned models, they should be blocked
-        # and the readback must confirm both blocked=True and the manual marker.
+    def ban_gateway(self, banned, *, persist_block=True):
+        """Write the ban file and record deployment writes the gateway receives.
+
+        The fixture ``post``/``patch`` accept router writes only; a ban adds a
+        block and a marker update per deployment. ``persist_block=False`` is a
+        gateway that acknowledges the block but never stores it.
+        """
         from auto_router_pool import operator_bans
-        import json
-        import tempfile
 
-        # Set up a ban file with a model that exists in rows
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ban_path = Path(tmpdir) / "auto-pool-bans.json"
-            ban_path.write_text(json.dumps({"models": ["pool-primary"]}))
+        (self.home / operator_bans.DEFAULT_FILENAME).write_text(json.dumps(banned))
+        writes = []
+        get, post, patch = self.get, self.post, self.patch
 
-            # Override the home path and ban loading for this test
-            original_home = self.home
-            self.home = Path(tmpdir)
+        def gateway_get(path):
+            # A readback is the gateway's stored copy, never the caller's rows.
+            if path == "/model/info":
+                return {"data": deepcopy(self.rows)}
+            return get(path)
 
-            # Refresh with --sync-catalogs and --apply; the ban should be enforced
-            code, output = self.refresh("--sync-catalogs", "--apply", "--prefix", "pool-")
+        def gateway_post(path, body, timeout=None):
+            if path == "/model/block":
+                writes.append(("block", body["model_id"]))
+                for row in self.rows:
+                    if persist_block and row["model_info"].get("id") == body["model_id"]:
+                        row["model_info"]["blocked"] = True
+                return {}
+            return post(path, body, timeout)
+
+        def gateway_patch(path, body):
+            if path == "/model/auto/update":
+                return patch(path, body)
+            writes.append(("update", path))
+            for row in self.rows:
+                if path == f"/model/{row['model_info'].get('id')}/update":
+                    row["model_info"].update(body.get("model_info") or {})
+            return {}
+
+        self.get, self.post, self.patch = gateway_get, gateway_post, gateway_patch
+        return writes
+
+    def routed(self, output):
+        tiers = self.router["litellm_params"]["complexity_router_config"].get("tiers") or {}
+        return {
+            "tiers": {member for members in tiers.values() for member in members},
+            "default": output["default_model"]["model"],
+            "classifier": output["classifier"].get("model"),
+            "fallbacks": json.dumps(self.fallbacks),
+        }
+
+    def test_a_ban_survives_two_applied_refreshes_and_spares_its_prefix_neighbour(self):
+        # Without the ban the cheaper pool-budget is default, classifier and a
+        # tier member. The registry still lists it on both runs, as an upstream
+        # catalogue that keeps advertising a model would.
+        neighbour = deepcopy(self.rows[1])
+        neighbour["model_name"] = neighbour["model_info"]["id"] = "pool-budget-extra"
+        self.rows.insert(2, neighbour)
+        writes = self.ban_gateway(["pool-budget"])
+
+        for _ in range(2):
+            code, output = self.refresh("--apply")
             self.assertEqual(code, 0)
-            # The output should reflect the ban was applied
-            self.assertIn("catalogs", output)
+            routed = self.routed(output)
+            self.assertNotIn("pool-budget", routed["tiers"])
+            self.assertNotIn("pool-budget", (routed["default"], routed["classifier"]))
+            self.assertNotIn('"pool-budget"', routed["fallbacks"])
+            self.assertIn("pool-budget-extra", routed["tiers"])
+        self.assertTrue(self.rows[1]["model_info"]["blocked"])
+        self.assertTrue(self.rows[1]["model_info"]["auto_pool_manual_block"])
+        self.assertNotIn("blocked", neighbour["model_info"])
+        self.assertEqual({target for _, target in writes},
+                         {"pool-budget", "/model/pool-budget/update"})
 
-            # Restore home
-            self.home = original_home
+    def test_a_ban_preview_writes_nothing(self):
+        writes = self.ban_gateway(["pool-budget"])
+        code, output = self.refresh()
+        self.assertEqual((code, output["result"]), (0, "preview"))
+        self.assertEqual((writes, self.patch_count), ([], 0))
 
-    def test_sync_catalogs_banned_distinct_from_prefix_neighbor(self):
-        # Test that banned models distinct from prefix neighbor are handled correctly.
-        # When a model is banned that doesn't match the prefix filter, it should
-        # still be processed through the ban enforcement path.
-        from auto_router_pool import operator_bans
-        import json
-        import tempfile
+    def test_a_malformed_ban_list_stops_the_refresh_before_any_write(self):
+        for banned in ({"models": "pool-budget"}, [" pool-budget"], {"models": [], "x": 1}):
+            with self.subTest(banned=banned):
+                writes = self.ban_gateway(banned)
+                code, output = self.refresh("--apply")
+                self.assertEqual((code, output["error"]), (1, "operator_bans_unreadable"))
+                self.assertEqual((writes, self.patch_count), ([], 0))
 
-        # Set up a ban file with a model that won't match the pool- prefix
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ban_path = Path(tmpdir) / "auto-pool-bans.json"
-            ban_path.write_text(json.dumps({"models": ["other-model"]}))
-
-            original_home = self.home
-            self.home = Path(tmpdir)
-
-            code, output = self.refresh("--sync-catalogs", "--apply", "--prefix", "pool-")
-            self.assertEqual(code, 0)
-            self.assertIn("catalogs", output)
-
-            self.home = original_home
-
-    def test_sync_catalogs_tiers_default_classifier_with_bans(self):
-        # Test that tier/default/classifier interactions work correctly when
-        # bans are applied during --sync-catalogs.
-        # This ensures the router config is not corrupted when bans interact
-        # with the complexity router settings.
-        import json
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ban_path = Path(tmpdir) / "auto-pool-bans.json"
-            # Ban a model that has a classifier config
-            ban_path.write_text(json.dumps({"models": ["pool-primary"]}))
-
-            original_home = self.home
-            self.home = Path(tmpdir)
-
-            code, output = self.refresh("--sync-catalogs", "--apply", "--prefix", "pool-")
-            self.assertEqual(code, 0)
-            self.assertIn("catalogs", output)
-
-            self.home = original_home
+    def test_a_failed_ban_readback_stops_before_any_router_write(self):
+        writes = self.ban_gateway(["pool-budget"], persist_block=False)
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["error"], "operator_bans_failed")
+        self.assertIn("readback", output["detail"])
+        self.assertEqual(writes[0], ("block", "pool-budget"))
+        self.assertEqual(self.patch_count, 0)
 
     def test_sync_catalogs_malformed_readback_stops_router_writes(self):
         # Test that malformed readback from the gateway stops router writes
@@ -1487,13 +1513,8 @@ class RefreshTest(unittest.TestCase):
             def patch(self, path, body):
                 return {"error_status": None}
 
-        try:
+        with self.assertRaisesRegex(ValueError, "readback"):
             operator_bans.enforce(PartialReadbackClient(), rows, {"alpha"}, apply=True)
-            # If we get here without error, that's also worth noting
-            # The test documents the behavior
-        except ValueError as e:
-            # Expected - readback requires every deployment to have the marker
-            pass
 
     def test_watch_reconciles_stale_tier_handoffs_without_router_changes(self):
         for name in ("other", "keep"):
