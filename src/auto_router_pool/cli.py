@@ -2714,6 +2714,9 @@ def _run_locked(args, settings: Settings) -> int:
     # match, a deployment that still states no rate would otherwise never be
     # patched, and every run would report the same plan as unchanged.
     limits_pending = bool(limit_plan.get("would_write"))
+    router_limits_pending = bool(
+        router_metadata_pass(litellm, rows, apply=False, limits=measured_limits)
+    )
     # A changed model fingerprint does not necessarily produce a router patch:
     # leaf-group fallbacks are separate registry state. Ask the same planner
     # whether the live graph disagrees with the just-solved tier map before the
@@ -2736,8 +2739,8 @@ def _run_locked(args, settings: Settings) -> int:
         or fallback_preview.get("pruned")
     )
     pending = (
-        fallback_pending or limits_pending or bool(auto_fallbacks)
-        or (args.apply and fallback_drift)
+        fallback_pending or limits_pending or router_limits_pending
+        or bool(auto_fallbacks) or (args.apply and fallback_drift)
     )
     if not changes and not (args.apply and pending):
         if not fallback_pending:
@@ -2827,6 +2830,13 @@ def _run_locked(args, settings: Settings) -> int:
                 output["routing"] = routing_check(
                     litellm, routes=recent_routes(litellm)
                 )
+        if args.apply and router_limits_pending and not changes:
+            post_router = router_metadata_pass(
+                litellm, effective_rows, apply=True, limits=measured_limits
+            )
+            if post_router:
+                router_changes.extend(post_router)
+                output["router_metadata"] = router_changes
         if args.apply and retry_pending and not changes:
             # The retry sees no config change to apply, so the check has to run
             # outside the ``changes`` branch too, or the marker would be cleared

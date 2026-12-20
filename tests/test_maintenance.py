@@ -892,12 +892,22 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
             maintenance.router_metadata_pass(pclient, [capped_member, uncapped_member, legacy_router], apply=True),
             [],
         )
-        # Observed throughput on uncapped member (500/80000) raises legacy router monotonically.
+        # A thin sample (turns < MIN_TURNS) must not raise the legacy router ceiling.
+        self.assertEqual(
+            maintenance.router_metadata_pass(
+                pclient,
+                [capped_member, uncapped_member, legacy_router],
+                apply=True,
+                limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 3}},
+            ),
+            [],
+        )
+        # Observed throughput with >= MIN_TURNS on uncapped member (500/80000) raises legacy router monotonically.
         changes = maintenance.router_metadata_pass(
             pclient,
             [capped_member, uncapped_member, legacy_router],
             apply=True,
-            limits={"uncapped": {"rpm": 500, "tpm": 80000}},
+            limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 100}},
         )
         self.assertEqual(len(changes), 1)
         self.assertEqual(legacy_router["model_info"]["rpm"], 500)

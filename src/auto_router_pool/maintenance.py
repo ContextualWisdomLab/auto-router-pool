@@ -336,7 +336,7 @@ def router_metadata_pass(
     delete per ADR 0017), it is raised monotonically to at least the highest
     stated member limit or observed throughput in ``limits``, and never lowered.
     """
-    from .limits import is_router
+    from .limits import MIN_TURNS, is_router
 
     neutral = {
         "tool_calling_advertised": {
@@ -392,7 +392,11 @@ def router_metadata_pass(
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
                     values.append(value)
             for group in (*members, router_name):
-                measured = (measured_map.get(group) or {}).get(field)
+                entry = measured_map.get(group) or {}
+                turns = entry.get("turns")
+                if not isinstance(turns, (int, float)) or isinstance(turns, bool) or turns < MIN_TURNS:
+                    continue
+                measured = entry.get(field)
                 if isinstance(measured, (int, float)) and not isinstance(measured, bool) and measured > 0:
                     values.append(measured)
             best = max(values)
