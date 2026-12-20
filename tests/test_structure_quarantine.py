@@ -43,6 +43,18 @@ class StructureErrorTest(unittest.TestCase):
             '{"error":{"code":"model_not_found","message":"unknown model"}}'
         ))
 
+    def test_devin_account_model_unavailable_is_structural(self):
+        self.assertTrue(quarantine.structure_error(
+            "litellm.BadGatewayError: OpenAIException - devin upstream error "
+            "(not_found): This model is no longer available for your account."
+        ))
+        self.assertTrue(quarantine.structure_error(
+            "litellm.ServiceUnavailableError: OpenAIException - auth_unavailable: "
+            "no auth available (providers=devin, model=devin/grok-4-6; last "
+            "upstream error: devin upstream error (not_found): This model is no "
+            "longer available for your account.)"
+        ))
+
     def test_a_cooldown_is_not_structural(self):
         self.assertFalse(quarantine.structure_error("deployment is cooling down"))
 

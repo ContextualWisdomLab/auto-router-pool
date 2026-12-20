@@ -512,3 +512,26 @@ deployments (so `maintenance.prompt_cache_drop_pass` heals existing rows), and
 `tiers.build(..., native_reasoning_models=...)` omits it from
 `tier_model_configs` for groups backed by Anthropic deployments (`apply.plan`
 passes that set from `rows`).
+
+## Audit `LiteLLM_SpendLogs` regularly and treat revoked accounts as structural
+
+The last 1,000 failure rows in `LiteLLM_SpendLogs` showed **430+ failures**
+from `grok-4-6` (`6d5d677e`, `openai/devin/grok-4-6`) returning `502 devin
+upstream error (not_found): This model is no longer available for your account`
+(or `503 auth_unavailable` wrapping that same error) after it became the
+terminal fallback; probing all 72 unblocked `devin/` rows showed only 1
+(`swe-1-6-slow`) answered HTTP 200. Adding `"no longer available for your
+account"` to `quarantine.STRUCTURE_ERRORS` lets `verify_deployments` block
+revoked upstream deployments before `live-fallbacks` picks them. Separately,
+46 failures were `KeyError: 'items'` in LiteLLM's own
+`litellm_core_utils/token_counter.py:1124` when a client sends an array tool
+parameter schema missing `"items"` (an upstream LiteLLM bug).
+
+## Keep the full unit test suite green
+
+The 6 remaining `RefreshTest` failures were stale fixtures after PR #155
+(`task_scale_incomplete` relaxation replaced refusal on incomplete task
+scales) and PR #156 (`ensure_tier_fallbacks` prunes edges with missing
+deployments). Updating those fixtures brought `python -m unittest discover -s
+tests -q` to **1,348/1,348 passing** in ~41 seconds with zero live container
+calls.
