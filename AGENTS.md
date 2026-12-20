@@ -635,3 +635,18 @@ identically to `auto`. Closing caught `urllib.error.HTTPError` responses in
 `aa.py` (both `get_decision_scores` and `get_variants`) prevents unclosed HTTP
 file handles and eliminates all four Python 3.14 `ResourceWarning: Implicitly
 cleaning up <HTTPError>` messages so the full test suite runs warning-free.
+
+## Never generate `-2`/`-3` counters in `plan_lmstudio`, and verify live terminal fallback health
+
+`extra_catalogs.plan_lmstudio` was the last remaining path that appended numeric
+counter suffixes (`-2`/`-3`) on collision; it now disambiguates with `__`
+upstream qualification (matching `plan_credential_models`) and an operation
+qualifier only if needed, and `maintenance.rename_numeric_suffix_groups` also
+covers `lmstudio_sync` rows. Separately, `SpendLogs` showed 145/172 (84%) live
+errors hitting terminal fallbacks (`claude-fable-5-1` in a 14,661s Redis
+cooldown and `gpt-6-luna` in a 49,093s cooldown) while `cursor-chat-bridge`
+unblocked rows returned `auth_unavailable`. `live.py` (`--live-fallbacks`) now
+deprioritizes groups whose unblocked deployments are all in Redis cooldown
+(`maintenance.cooldown_lookup`) or active `cliproxy-rate-limit-state.json`
+cooldowns, and `_probe_live_terminal` verifies the chosen chat terminal answers
+`ok` (bounded to 12 probes) before rewriting 400+ fallback chains.

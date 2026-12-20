@@ -210,6 +210,7 @@ def rename_numeric_suffix_groups(client, rows: list[dict], apply: bool = False) 
     owners = {
         "cliproxy_route_sync": "cliproxy-route-sync-v1",
         "credential_auto_sync": "credential-auto-sync-v1",
+        "lmstudio_sync": "lmstudio-sync-v1",
     }
     by_name: dict[str, list[dict]] = {}
     for row in rows:
@@ -243,6 +244,7 @@ def rename_numeric_suffix_groups(client, rows: list[dict], apply: bool = False) 
         upstream = str(
             info.get("cliproxy_upstream_model")
             or info.get("credential_auto_sync_model_id")
+            or info.get("lmstudio_model_id")
             or ""
         )
         upstream = upstream.split(":", 1)[0]

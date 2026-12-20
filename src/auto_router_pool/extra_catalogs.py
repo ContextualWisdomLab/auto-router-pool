@@ -1594,12 +1594,15 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             collision = collision or bool(manual)
             public = preferred
             # The plain tail may deliberately join another provider's group.
+            # Never append a numeric counter (-2/-3): disambiguate colliding
+            # upstream paths with ``__`` (matching credential auto-sync) and
+            # an operation qualifier only if a mode conflict remains.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
                 public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
-                stem, suffix = public, 2
-                while public in by_name or public in allocated:
-                    public = f"{stem}-{suffix}"
-                    suffix += 1
+                if public in by_name or public in allocated:
+                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "__"))
+                if public in by_name or public in allocated:
+                    public = f"{public}-{mode.replace('_', '-')}"
             allocated.add(public)
         same = by_name.get(public, [])
 
