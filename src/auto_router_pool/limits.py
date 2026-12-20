@@ -405,22 +405,25 @@ def unknown(rows, include_stated: bool = False) -> dict[str, list[dict]]:
 def apply_limits(client, rows, limits: dict, apply: bool = False,
                  deployments: dict | None = None,
                  measured_wins: bool = False) -> dict:
-    """Write the measured rate onto the deployment rows that state nothing.
+    """Raise stale stated ``model_info`` ceilings without capping uncapped rows.
 
-    Two rules keep a measurement from becoming a false ceiling. Only the fields
-    a deployment leaves unset are written: a stated ``tpm`` is the operator's
-    claim and a measured value must not overwrite it. And a deployment is only
-    given its *own* measurement: a group's figure is the sum over its members,
-    so it is used alone when the group has a single deployment, or not at all.
+    LiteLLM enforces ``model_info.rpm`` and ``model_info.tpm`` as hard pre-call
+    rate-limit ceilings (``lowest_latency.py`` filters out any deployment when
+    ``item_tpm + input_tokens > _deployment_tpm`` or ``item_rpm + 1 > _deployment_rpm``),
+    and ``PATCH /model/{id}/update`` cannot delete a key once written (ADR 0017).
+
+    Observed spend-log throughput is a *lower* bound on true provider capacity.
+    Writing a quiet-hour lower bound onto an uncapped deployment (``stated is None``)
+    creates a permanent one-way ratchet that strangles the deployment and prevents
+    future traffic from ever proving a higher rate. Therefore ``apply_limits``
+    never invents a new cap on an uncapped field; it only raises an already-stated
+    ceiling when ``measured_wins=True`` and served traffic strictly exceeds it.
 
     ``deployments`` maps a deployment id to its own ``{"rpm", "tpm"}``; it is
     the spend log's per-deployment reading. Preview runs list what they would
     write and patch nothing.
     """
     measured_here = deployments or {}
-    # ``unknown`` lists only the deployments still missing a limit, so it cannot
-    # say how large the group is: when one member is already rated, the other
-    # would look like a lone deployment and be given the group's total.
     group_sizes: dict[str, int] = {}
     for row in rows or ():
         if is_router(row):
@@ -432,17 +435,11 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
     for name, members in sorted(unknown(rows, include_stated=measured_wins).items()):
         group = limits.get(name) or {}
         size = group_sizes.get(name) or 1
-        # A group's figure is the sum over its deployments, so each deployment's
-        # share is that total spread evenly. Without this, a deployment that ran
-        # less than the sample floor stayed unset forever while its siblings were
-        # rated, and "unmeasured" read as "unlimited".
         share = {
             field: math.ceil(group[field] / size)
             for field in ("rpm", "tpm")
             if isinstance(group.get(field), (int, float)) and group.get(field)
         }
-        # Evidence is a property of the group, not a quantity to divide: the
-        # share is supported by every turn the group served.
         share["turns"] = group.get("turns")
         items = []
         for row in members:
@@ -461,8 +458,7 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
             fields, previous = {}, {}
             turns = source.get("turns")
             # A rate read from one or two requests says the endpoint was called,
-            # not how fast it can go; writing that as a ceiling would throttle a
-            # model the provider never limited.
+            # not how fast it can go.
             if not isinstance(turns, (int, float)) or turns < MIN_TURNS:
                 continue
             for field in ("rpm", "tpm"):
@@ -470,19 +466,16 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
                 stated = info.get(field)
                 if not measured:
                     continue
-                # The measurement is a *lower* bound of capacity: the log proves
-                # the endpoint served at least this much, so it may raise a claim
-                # that turned out to be stale, and it fills a field the registry
-                # leaves empty. It may never cut a stated ceiling -- an endpoint
-                # that simply ran light would be throttled to its own quiet hour.
-                target = measured if stated is None else max(measured, stated)
-                if not measured_wins and stated is not None:
+                # Never introduce a hard LiteLLM ceiling on an uncapped field
+                # from a lower-bound traffic observation (ADR 0019). Only raise
+                # an already-stated ceiling that served traffic proved stale.
+                if stated is None or not measured_wins:
                     continue
-                if target == stated or target == (info.get(field) or None):
+                target = max(measured, stated)
+                if target == stated:
                     continue
                 fields[field] = target
-                if stated is not None and target != stated:
-                    previous[field] = stated
+                previous[field] = stated
             if fields:
                 items.append({"id": identifier, "fields": fields,
                               "previous": previous, "basis": basis})
