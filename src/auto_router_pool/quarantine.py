@@ -508,7 +508,8 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                 continue
             state, error = health(deployment)
             if state == "ok":
-                if info.get(MARKER) or row.get("model_name") in operator_bans:
+                if (info.get(MARKER) or info.get(CLIPROXY_MANUAL_BLOCK)
+                        or row.get("model_name") in operator_bans):
                     continue
                 if not info.get(STRUCTURE_MARKER):
                     continue

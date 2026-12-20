@@ -1380,7 +1380,7 @@ class UnusedCredentialsTest(unittest.TestCase):
             "/credentials": {"credentials": [{"credential_name": "new"}]},
         }[path])
 
-        def sync_lmstudio(*args):
+        def sync_lmstudio(*args, **kwargs):
             client.info.append({"model_name": "created-local"})
             return {"created": 1}
 
@@ -1722,6 +1722,68 @@ class UnusedCredentialsTest(unittest.TestCase):
         )
         self.assertEqual([b["model_name"] for _, b in planned], ["nemotron-3.5-bolt-e4b"])
 
+class DedicatedBanTest(unittest.TestCase):
+    def test_sync_all_excludes_banned_names_in_real_provider_plans(self):
+        banned = {"grok-4.6", "claude-blocked", "org-a-shared", "tinsel-alpha-2"}
+        rows = [{"model_name": "tinsel-alpha", "model_info": {}, "litellm_params": {}}]
+        models = [{"id": f"org-{org}/shared", "type": "llm"} for org in ("a", "b")]
+
+        class CredentialClient(FakeClient):
+            def get(self, path, timeout=None):
+                if path == "/credentials":
+                    return {"credentials": [{"credential_name": extra.CURSOR_CREDENTIAL}]}
+                return super().get(path, timeout)
+
+        cursor_ids = [row["id"] for row in CATALOG["data"]]
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("auto_router_pool.stored_credentials.discover_model_ids",
+                           return_value=cursor_ids), \
+                mock.patch("auto_router_pool.cliproxy_catalog.sync",
+                           return_value={"skipped": "patched"}) as cliproxy, \
+                mock.patch.multiple(
+                    extra,
+                    litellm_container=mock.Mock(return_value="gateway"),
+                    lmstudio_credentials=mock.Mock(return_value=(extra.LMSTUDIO_CREDENTIAL,)),
+                    lmstudio_catalog=mock.Mock(return_value=("http://local/v1", models)),
+                    anthropic_catalog=mock.Mock(return_value=[{
+                        "id": "claude-blocked", "lifecycle": "active",
+                        "max_tokens": 20, "max_input_tokens": 80,
+                    }]),
+                    request=mock.Mock(side_effect=[
+                        PRICES, {"data": [{"id": "stealth/tinsel-alpha"}]},
+                    ]),
+                    sync_cursor_cloud=mock.DEFAULT, sync_unused_credentials=mock.DEFAULT,
+                ):
+            result = extra.sync_all(CredentialClient(), Path(tmp), rows, banned=banned)
+        self.assertEqual(result["cursor_chat"]["matches"], [])
+        self.assertEqual(result["anthropic"]["planned"]["create"], 0)
+        # The CLIProxyAPI catalogue owns its ban read (fail-closed on a bad file).
+        cliproxy.assert_called_once()
+        self.assertEqual(result["lmstudio"]["models"], ["org-b-shared"])
+        self.assertEqual(result["openrouter_stealth"]["planned"]["create"], 0)
+
+    def test_cliproxy_route_plans_nothing_for_a_banned_upstream_or_public_name(self):
+        credentials = [{"credential_name": extra.CLIPROXY_CREDENTIAL,
+                        "credential_values": {"provider": "openai"}}]
+        for banned in ({"vendor/public-model"}, {"public-model"}):
+            with self.subTest(banned=banned):
+                self.assertEqual(
+                    extra.plan_cliproxy_route(
+                        [], "vendor/public-model", api_base="http://127.0.0.1:8317",
+                        credentials=credentials, public_model="public-model",
+                        banned=banned,
+                    ),
+                    ("banned", None),
+                )
+        # Exact matching: a prefix neighbour stays routable.
+        action, _ = extra.plan_cliproxy_route(
+            [], "vendor/public-model", api_base="http://127.0.0.1:8317",
+            credentials=credentials, public_model="public-model",
+            banned={"public-model-extra"},
+        )
+        self.assertEqual(action, "create")
+
+
 class StealthRefreshTest(unittest.TestCase):
     def test_apply_plans_against_the_live_registry(self):
         live = [{
@@ -1732,7 +1794,7 @@ class StealthRefreshTest(unittest.TestCase):
         client = FakeClient(info=live)
         seen = {}
 
-        def capture(client, home, rows, apply=False):
+        def capture(client, home, rows, apply=False, **kwargs):
             seen["rows"] = rows
             return {}
 
@@ -1750,10 +1812,6 @@ class StealthRefreshTest(unittest.TestCase):
         self.assertEqual(seen["rows"], live)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BannedProviderRegistrationTest(unittest.TestCase):
     def test_separate_provider_registration_applies_banned_models(self):
         planned = extra.plan_credential_models(
@@ -1761,3 +1819,40 @@ class BannedProviderRegistrationTest(unittest.TestCase):
             [{"id": "blocked"}, {"id": "allowed"}], [], banned={"blocked"},
         )
         self.assertNotIn("blocked", [body["model_name"] for _, body in planned])
+
+    def test_tail_identity_bans_only_that_upstream(self):
+        models = [{"id": "org/blocked:free"}, {"id": "org/blocked-extra:free"}]
+        planned = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models, [],
+            banned={"blocked"},
+        )
+        self.assertEqual(
+            [body["litellm_params"]["model"] for _, body in planned],
+            ["openai/org/blocked-extra:free"],
+        )
+
+    def test_bans_match_the_final_public_name(self):
+        models = [{"id": "org-a/shared"}, {"id": "org-b/shared"}]
+
+        collision_plan = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models, [],
+            banned={"org-a-shared"},
+        )
+        self.assertEqual(
+            [body["model_name"] for _, body in collision_plan], ["org-b-shared"]
+        )
+
+        existing = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models[:1], [],
+        )[0][1]
+        existing["model_info"]["id"] = "deployment-a"
+        existing["model_name"] = "operator-public-name"
+        replan = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models[:1], [existing],
+            banned={"operator-public-name"},
+        )
+        self.assertEqual(replan, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

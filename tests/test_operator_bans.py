@@ -74,6 +74,18 @@ def test_readback_requires_every_expected_deployment_and_marker():
         operator_bans.enforce(Partial(rows), rows, {"alpha"}, apply=True)
 
 
+def test_readback_rejects_a_new_unblocked_sibling():
+    initial = [row("alpha", "a")]
+    persisted = [row("alpha", "a", blocked=True), row("alpha", "b")]
+    persisted[0]["model_info"][operator_bans.MARKER] = True
+    try:
+        operator_bans.enforce(Client(persisted), initial, {"alpha"}, apply=True)
+    except ValueError as error:
+        assert "readback" in str(error)
+    else:
+        raise AssertionError("an unblocked sibling must fail the readback")
+
+
 def test_readback_requires_manual_marker():
     rows = [row("alpha", "a")]
     class MissingMarker(Client):
