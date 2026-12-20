@@ -12,12 +12,15 @@ import json
 import time
 from collections import Counter
 from pathlib import Path
+from typing import AbstractSet
 
 from .apply import VERIFY_DELAYS
 from .cli import Settings
-from .client import Client, models
+from .client import Client, deployment_health, models
 from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, row_kind
+
+MAX_TERMINAL_PROBES = 12
 
 FAMILIES = (("gpt-", "openai"), ("claude-", "anthropic"),
             ("gemini-", "gemini"), ("grok-", "xai"))
@@ -172,6 +175,91 @@ def blended_price(prices: dict, name: str) -> float | None:
     return float(pin) + float(pout)
 
 
+def cooling_groups(rows: list[dict], cooling_ids: AbstractSet[str]) -> set[str]:
+    """Model groups whose every unblocked deployment is currently in cooldown."""
+    if not cooling_ids:
+        return set()
+    by_name: dict[str, list[str]] = {}
+    for row in rows:
+        name = row.get("model_name")
+        info = row.get("model_info") or {}
+        identifier = info.get("id")
+        if name and identifier and not info.get("blocked"):
+            by_name.setdefault(str(name), []).append(str(identifier))
+    return {
+        name for name, ids in by_name.items()
+        if ids and all(identifier in cooling_ids for identifier in ids)
+    }
+
+
+def cliproxy_cooling_groups(
+    rows: list[dict],
+    homes: tuple[Path | None, ...],
+    *,
+    now: float | None = None,
+) -> set[str]:
+    """Groups whose every unblocked deployment is covered by an active CLIProxyAPI cooldown."""
+    now_ts = time.time() if now is None else float(now)
+    cooling_ids: set[str] = set()
+    cooling_upstreams: set[str] = set()
+    seen_paths: set[Path] = set()
+    for home in homes:
+        if home is None:
+            continue
+        path = Path(home) / "cliproxy-rate-limit-state.json"
+        if path in seen_paths or not path.exists():
+            continue
+        seen_paths.add(path)
+        try:
+            payload = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        entries = payload.get("models") if isinstance(payload, dict) else None
+        if not isinstance(entries, dict):
+            continue
+        for upstream, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            expected = entry.get("expected_release")
+            stuck = bool(entry.get("stuck"))
+            active = stuck or (
+                isinstance(expected, (int, float))
+                and not isinstance(expected, bool)
+                and float(expected) > now_ts
+            )
+            if not active:
+                continue
+            cooling_upstreams.add(str(upstream))
+            for identifier in entry.get("deployments") or ():
+                if isinstance(identifier, str) and identifier:
+                    cooling_ids.add(identifier)
+    if not cooling_ids and not cooling_upstreams:
+        return set()
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        name = row.get("model_name")
+        info = row.get("model_info") or {}
+        if name and not info.get("blocked"):
+            by_name.setdefault(str(name), []).append(row)
+
+    def _row_cooling(row: dict) -> bool:
+        info = row.get("model_info") or {}
+        params = row.get("litellm_params") or {}
+        identifier = str(info.get("id") or "")
+        if identifier and identifier in cooling_ids:
+            return True
+        if params.get("litellm_credential_name") == "cliproxyapi-shared":
+            upstream = str(params.get("model") or "").split("/", 1)[-1]
+            if upstream in cooling_upstreams:
+                return True
+        return False
+
+    return {
+        name for name, group in by_name.items()
+        if group and all(_row_cooling(row) for row in group)
+    }
+
+
 def choose_terminal(
     rows: list[dict],
     prices: dict,
@@ -179,12 +267,14 @@ def choose_terminal(
     current: str | None = None,
     kind: str = "chat",
     catalog: dict | None = None,
+    cooling: AbstractSet[str] = frozenset(),
 ) -> tuple[str | None, dict]:
     """Pick the last-resort model of one family, with the facts behind it."""
     facts = group_facts(rows)
     kinds = group_kinds(rows, catalog)
     routers = _router_names(rows)
     used = {family(name) for name in solvers}
+    deprioritized = set(cooling or ())
 
     def qualifies(name: str) -> bool:
         """Require a live non-router group of the requested family outside the solver set."""
@@ -201,9 +291,10 @@ def choose_terminal(
         return None, {}
 
     def rank(name: str):
-        """Order terminal candidates by unused family, known price, cost and live deployment count."""
+        """Order terminal candidates by active availability, unused family, known price, cost and count."""
         price = blended_price(prices, name)
         return (
+            name in deprioritized,
             family(name) is None or family(name) in used,
             price is None,
             price or 0.0,
@@ -212,8 +303,9 @@ def choose_terminal(
         )
 
     best = min(candidates, key=rank)
-    # Stability: keep the incumbent while it still ranks in the same class.
-    if current in candidates and rank(current)[:2] == rank(best)[:2]:
+    # Stability: keep the incumbent while it still ranks in the same class
+    # (including not being in cooldown when a non-cooling option exists).
+    if current in candidates and rank(current)[:3] == rank(best)[:3]:
         best = current
     return best, facts[best]
 
@@ -221,7 +313,8 @@ def choose_terminal(
 def required(terminals: dict[str, str], rows: list[dict], prices: dict,
              extra: frozenset = frozenset(),
              catalog: dict | None = None,
-             exclude: frozenset = frozenset()) -> dict[str, list[str]]:
+             exclude: frozenset = frozenset(),
+             cooling: AbstractSet[str] = frozenset()) -> dict[str, list[str]]:
     """Chains the pool has to carry, derived from the roster instead of a list.
 
     ``terminals`` maps an API family to its last-resort group. A chain exists
@@ -249,6 +342,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
     skip = set(exclude) | set(terminals.values())
     sources = (members | set(extra)) - skip
     chains: dict[str, list[str]] = {}
+    deprioritized = set(cooling or ())
     for source in sorted(sources):
         kind = kinds.get(source, "chat")
         terminal = terminals.get(kind)
@@ -257,9 +351,10 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
         used = {family(terminal)}
 
         def rank(name: str, used=used):
-            """Order fallback candidates by unused family, known price, cost and live deployment count."""
+            """Order fallback candidates by non-cooling state, unused family, known price, cost and count."""
             price = blended_price(prices, name)
             return (
+                name in deprioritized,
                 family(name) in used,
                 price is None,
                 price or 0.0,
@@ -300,7 +395,14 @@ def alias_names(settings: dict) -> set[str]:
     return {str(name) for name in aliases} if isinstance(aliases, dict) else set()
 
 
-def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | None = None) -> dict:
+def sanitize(
+    rows: list[dict],
+    settings: dict,
+    prices: dict,
+    incumbent: str | None = None,
+    *,
+    cooling: AbstractSet[str] = frozenset(),
+) -> dict:
     """Return fallbacks with dead targets removed, one family per chain."""
     facts = group_facts(rows)
     kinds = group_kinds(rows, prices)
@@ -341,8 +443,10 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
         incumbent = min(
             (name for name, count in counts.items() if count == top), default=None
         )
+    deprioritized = set(cooling or ())
     terminal, fact = choose_terminal(
-        rows, prices, tier_members(rows) | aliases, incumbent, catalog=prices
+        rows, prices, tier_members(rows) | aliases, incumbent,
+        catalog=prices, cooling=deprioritized,
     )
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
@@ -366,18 +470,20 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
                 for source in tier_members(rows) | set(edges)}
     for kind in sorted(families - {"chat"}):
         chosen, _ = choose_terminal(
-            rows, prices, handoff_sources | aliases, kind=kind, catalog=prices
+            rows, prices, handoff_sources | aliases, kind=kind,
+            catalog=prices, cooling=deprioritized,
         )
         if not chosen:
             chosen, _ = choose_terminal(
-                rows, prices, aliases, kind=kind, catalog=prices
+                rows, prices, aliases, kind=kind,
+                catalog=prices, cooling=deprioritized,
             )
         if chosen:
             terminals[kind] = chosen
 
     wanted_chains = required(
         terminals, rows, prices, frozenset(edges),
-        catalog=prices, exclude=frozenset(aliases),
+        catalog=prices, exclude=frozenset(aliases), cooling=deprioritized,
     )
     # Every deployed chat group must have a way out when its own deployments
     # cool down, even if no router tier names it today. A group that exists in
@@ -410,6 +516,7 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
         def rank(name):
             price = blended_price(prices, name)
             return (
+                name in deprioritized,
                 family(name) in used,
                 price is None,
                 price or 0.0,
@@ -578,6 +685,51 @@ def _verify_readback(
     raise last_error
 
 
+def _probe_live_terminal(
+    client,
+    rows: list[dict],
+    current_values: dict,
+    prices: dict,
+    cooling: AbstractSet[str],
+    *,
+    health=deployment_health,
+    max_probes: int = MAX_TERMINAL_PROBES,
+) -> tuple[dict, list[str]]:
+    """Verify the selected chat terminal answers ``ok``; skip unhealthy candidates.
+
+    Bounded to ``max_probes`` distinct groups so one expired credential (e.g.
+    ``cursor-chat-bridge``) or cooling terminal cannot receive hundreds of
+    fallback chains while a healthy candidate exists. Falls back cleanly to the
+    initial non-cooling plan if every probed candidate fails.
+    """
+    unhealthy: list[str] = []
+    initial = sanitize(rows, current_values, prices, cooling=cooling)
+    result = initial
+    by_name: dict[str, list[str]] = {}
+    for row in rows:
+        name = row.get("model_name")
+        info = row.get("model_info") or {}
+        identifier = info.get("id")
+        if name and identifier and not info.get("blocked"):
+            by_name.setdefault(str(name), []).append(str(identifier))
+
+    seen: set[str] = set()
+    for _ in range(max_probes):
+        candidate = result.get("terminal")
+        if not candidate or candidate in seen:
+            break
+        seen.add(candidate)
+        deployment_ids = by_name.get(candidate, [])
+        if any(health(client, mid, timeout=15) == "ok" for mid in deployment_ids[:2]):
+            return result, unhealthy
+        unhealthy.append(candidate)
+        result = sanitize(
+            rows, current_values, prices,
+            cooling=set(cooling) | set(unhealthy),
+        )
+    return initial, unhealthy
+
+
 def main(argv=None) -> int:
     """Preview or apply family-safe fallback reconciliation and verify the resulting graph."""
     parser = argparse.ArgumentParser(description="Keep every fallback chain live.")
@@ -625,13 +777,29 @@ def main(argv=None) -> int:
                           "status": state["error_status"]}))
         return 1
     prices = json.loads(args.prices.read_text()) if args.prices and args.prices.exists() else {}
-    result = sanitize(rows, current_values, prices)
+    from .maintenance import cooldown_lookup
+
+    try:
+        cooling_ids, _ = cooldown_lookup(rows)
+    except Exception:
+        cooling_ids = set()
+    state_homes = (
+        settings.home,
+        args.env_file.parent if args.env_file else None,
+        args.prices.parent if args.prices else None,
+    )
+    cooling = cooling_groups(rows, cooling_ids) | cliproxy_cooling_groups(rows, state_homes)
+    result, unhealthy_skipped = _probe_live_terminal(
+        client, rows, current_values, prices, cooling
+    )
     report = {
         "terminal": result["terminal"],
         "terminals": result["terminals"],
         "terminal_family": result["terminal_family"],
         "terminal_unblocked": result["terminal_unblocked"],
         "terminal_window": result["terminal_window"],
+        "cooling_groups": sorted(cooling),
+        "terminal_unhealthy_skipped": unhealthy_skipped,
         "seeded": seeded,
     }
     if not args.apply or not result["changes"]:

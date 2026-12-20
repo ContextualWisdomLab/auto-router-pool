@@ -913,6 +913,7 @@ class LMStudioTest(unittest.TestCase):
         self.assertEqual(len(names), 3)
         self.assertNotIn("a-b-c-m", {body["model_name"] for _, body in planned[:2]})
         self.assertTrue(all("/" not in name for name in names))
+        self.assertFalse(any(name.endswith(("-2", "-3")) for name in names))
 
     def test_owned_name_survives_catalog_changes_and_duplicates_fail_closed(self):
         api_base = "http://example.test/v1"
