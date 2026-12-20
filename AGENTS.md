@@ -279,6 +279,31 @@ groups), and `apply.suffix_drift` forces `--watch` to re-plan a live registry
 that still names one. An empty tier seeded by `seed_missing_tiers` inherits the
 router's dominant effort rather than publishing `{}`.
 
+
+## A required construct contract names its coordinates
+
+A caller that has a task contract passes its required construct names to
+`assign.roles(required_constructs=...)`. Such a rung may lack an aggregate
+index: the role objective and quality constraints use its measured prices and
+required construct coordinates, while the result reports its index as
+unmeasured (`None`). An empty contract or the aggregate `intel` coordinate is
+invalid, and a contract with no complete finite vector fails explicitly as
+`role_assignment_incomplete_constructs`; it never falls back to an aggregate
+score or a hand-picked model. Callers without a construct contract retain the
+legacy all-measured-dimensions behavior and continue to reject index-less
+rungs.
+
+## A score band is measured per construct, never a constant
+
+`assign.resolution(ladders, dimension)` is the smallest positive gap between
+adjacent measured rungs on that coordinate. `assign.bands_for` and
+`assign.dimensional_resolution` derive one band per required construct;
+production callers leave `band=None` and never pass a written-down tolerance.
+A roster with no adjacent rungs has resolution `0.0` and the inequality stays
+exact. Tests may pin a band value to exercise a boundary; that value is not a
+production default. `tiers._score_spread` uses the same measurement for the
+upper bound of a tier cell.
+
 ## A role floor is one measured rung, never per-dimension peaks
 
 The live refresh failed every tick with `role_assignment_no_solution` and left
