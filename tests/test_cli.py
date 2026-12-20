@@ -661,6 +661,43 @@ class BudgetSignalTest(unittest.TestCase):
         ):
             self.assertFalse(client.budget_exceeded(text), text)
 
+    def test_openrouter_402_is_classified_as_credits_exhausted(self):
+        class OpenRouter402:
+            def get(self, path, timeout=None):
+                return {
+                    "error_status": 503,
+                    "error_body": {
+                        "healthy_endpoints": [],
+                        "unhealthy_endpoints": [{
+                            "error": (
+                                'litellm.APIError: OpenrouterException - '
+                                '{"error":{"message":"Insufficient credits.",'
+                                '"code":402,"metadata":{"limit_source":"openrouter_credits"}}}'
+                            )
+                        }],
+                    },
+                }
+
+        self.assertEqual(client.deployment_health(OpenRouter402(), "m"), "credits_exhausted")
+
+    def test_subscription_required_is_classified_as_credits_exhausted(self):
+        class MistralSub402:
+            def get(self, path, timeout=None):
+                return {
+                    "error_status": 503,
+                    "error_body": {
+                        "healthy_endpoints": [],
+                        "unhealthy_endpoints": [{
+                            "error": (
+                                "litellm.APIError: APIError: OpenAIException - "
+                                "You need a subscription to access this API."
+                            )
+                        }],
+                    },
+                }
+
+        self.assertEqual(client.deployment_health(MistralSub402(), "m"), "credits_exhausted")
+
 
 class TriageTest(unittest.TestCase):
     def test_blocks_only_the_intermittent_deployment(self):
@@ -757,11 +794,24 @@ class RefreshTest(unittest.TestCase):
                                           return_value=cli.Settings(home=self.home, key="test")))
         contexts.enter_context(mock.patch.object(cli, "Client", return_value=self))
         contexts.enter_context(mock.patch.object(cli.aa, "get_variants", side_effect=self.variants))
-        # The tick reads cooldown state from Redis; a test must not reach a real
-        # one, so the lookup is a fixture the test sets: (cooled ids, answered).
+        # The tick reads cooldown state from Redis and spend logs from
+        # PostgreSQL; unit tests must never shell out to live containers, so
+        # both are stubbed from the fixture.
         self.cooldown = (set(), True)
         contexts.enter_context(mock.patch.object(
             cli, "cooldown_lookup", side_effect=lambda rows: self.cooldown))
+        contexts.enter_context(mock.patch.object(
+            cli, "spend_failure_report",
+            return_value={"available": False, "rows": []},
+        ))
+        from auto_router_pool import spend_logs
+
+        contexts.enter_context(mock.patch.object(
+            spend_logs, "fetch",
+            side_effect=lambda *args, **kwargs: (
+                self.get("/spend/logs/v2").get("data", [])
+            ),
+        ))
 
     def variants(self, name, *args, **kwargs):
         entry = {"index": 60, "in": 1, "out": 3} if name == "pool-primary" else {
@@ -1238,7 +1288,11 @@ class RefreshTest(unittest.TestCase):
         with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
             code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
-        self.assertIn("auto-strix", output["task_anchor_gaps"])
+        self.assertTrue(any(
+            gap.get("router") == "auto-strix"
+            and gap.get("relaxed") == "task_scale_incomplete"
+            for gap in output["tier_gaps"]
+        ))
         self.assertNotIn("auto-strix", output["refused_routers"])
         self.assertGreater(self.patch_count, 0)
 
@@ -1302,6 +1356,10 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
+        for name in ("other", "keep"):
+            self.rows.append({"model_name": name, "model_info": {
+                "id": name, "max_input_tokens": 400000, "mode": "chat",
+            }})
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})
         original_state = self.state_path.read_text()
         for path, flags in (("/router/settings", ()), ("/config/update", ("--watch",))):
@@ -1323,6 +1381,10 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
 
     def test_watch_reconciles_stale_tier_handoffs_without_router_changes(self):
+        for name in ("other", "keep"):
+            self.rows.append({"model_name": name, "model_info": {
+                "id": name, "max_input_tokens": 400000, "mode": "chat",
+            }})
         code, _ = self.refresh("--apply")
         self.assertEqual(code, 0)
         self.patch_count = 0
@@ -1359,6 +1421,10 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
     def test_unchanged_apply_reconciles_stale_tier_handoffs(self):
+        for name in ("other", "keep"):
+            self.rows.append({"model_name": name, "model_info": {
+                "id": name, "max_input_tokens": 400000, "mode": "chat",
+            }})
         code, _ = self.refresh("--apply")
         self.assertEqual(code, 0)
         self.patch_count = 0
@@ -1394,6 +1460,10 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
     def test_failed_fallback_reconcile_keeps_prior_tier_ownership_for_retry(self):
+        for name in ("other", "keep"):
+            self.rows.append({"model_name": name, "model_info": {
+                "id": name, "max_input_tokens": 400000, "mode": "chat",
+            }})
         code, _ = self.refresh("--apply")
         self.assertEqual(code, 0)
         state_before = self.state_path.read_bytes()
@@ -1514,9 +1584,9 @@ class RefreshTest(unittest.TestCase):
         seen_min_tiers = []
         real_redundant = cli.redundant
 
-        def spy(tier_map, units, gaps=None, *, min_tiers=1):
+        def spy(tier_map, units, gaps=None, *, min_tiers=1, router="auto"):
             seen_min_tiers.append(min_tiers)
-            return real_redundant(tier_map, units, gaps, min_tiers=min_tiers)
+            return real_redundant(tier_map, units, gaps, min_tiers=min_tiers, router=router)
 
         with mock.patch.object(cli, "routers", return_value=measured),                 mock.patch.object(cli, "redundant", side_effect=spy):
             code, output = self.refresh("--apply")
@@ -1607,24 +1677,14 @@ class RefreshTest(unittest.TestCase):
         (self.home / "auto-pool-score-base-form.json").write_text(json.dumps(base_form))
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps(cache))
         code, output = self.refresh("--apply")
-        self.assertEqual(code, 1)
-        self.assertEqual(output["result"], "routing_plan_infeasible")
-        self.assertIn("auto", output["refused_routers"])
-        self.assertEqual(
-            output["refused_routers"]["auto"]["reason"],
-            "incomplete_task_evidence",
-        )
-        self.assertEqual(self.patch_count, 0)
-        self.assertEqual(
-            self.router["litellm_params"]["complexity_router_config"]["tiers"],
-            {"SIMPLE": ["pool-budget"]},
-        )
-        self.assertNotIn(
-            "tier_definitions",
-            self.router["litellm_params"]["complexity_router_config"],
-        )
-        self.assertEqual(output["refused_routers"]["auto"]["tiers"],
-                         output["task_anchor_gaps"]["auto"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("auto", output["refused_routers"])
+        self.assertTrue(any(
+            gap.get("router") == "auto"
+            and gap.get("relaxed") == "task_scale_incomplete"
+            and gap.get("missing_tiers")
+            for gap in output["tier_gaps"]
+        ))
         self.assertEqual(output["tier_plan"]["task_scale"]["auto"], 0)
 
 

@@ -35,6 +35,7 @@ which model looks cheap, so the caller gets ``TokenMixUnmeasured`` instead.
 from __future__ import annotations
 
 import math
+from math import isfinite
 
 from . import optimize
 from .limits import MIN_TURNS
@@ -235,13 +236,48 @@ def efficiency(entry: dict) -> tuple[float, float]:
     return ((entry.get("in") or 0) / index, (entry.get("out") or 0) / index)
 
 
-def _rungs(variants: dict) -> list[dict]:
-    """``[{effort, index, in, out, dims}]`` sorted by measured index."""
+def _rungs(
+    variants: dict,
+    *,
+    allow_indexless: bool = False,
+    dimensions: tuple | None = None,
+) -> list[dict]:
+    """``[{effort, index, in, out, dims}]`` sorted by measured index.
+
+    Only an explicit role construct contract may request index-less rungs, and
+    then only its dimensions are copied. Such candidates are priced and solved
+    on those raw coordinates; no aggregate score is synthesized.
+    """
     rungs = []
     for effort, entry in (variants or {}).items():
         index = entry.get("index")
-        if index is None:
+        if index is None and not allow_indexless:
             continue
+        if allow_indexless and (
+            isinstance(index, bool) or not isinstance(index, (int, float))
+            or not isfinite(index)
+        ):
+            index = None
+        raw_dims = entry.get("dims") or {}
+        if allow_indexless:
+            # Skip if any required dimension is missing entirely
+            if dimensions and not all(name in raw_dims for name in dimensions):
+                continue
+            if any(
+                isinstance(raw_dims.get(name), bool)
+                or not isinstance(raw_dims.get(name), (int, float))
+                or not isfinite(raw_dims[name])
+                for name in (dimensions or ())
+                if name in raw_dims
+            ):
+                continue
+            dims = {
+                name: float(raw_dims[name])
+                for name in (dimensions or ())
+                if name in raw_dims
+            }
+        else:
+            dims = {name: float(value) for name, value in raw_dims.items()}
         rungs.append(
             {
                 "effort": effort,
@@ -251,13 +287,16 @@ def _rungs(variants: dict) -> list[dict]:
                 # The linked task vector travels with the rung, so every
                 # program below can constrain each construct separately. The
                 # raw task scores stay on the ladder untouched.
-                "dims": {
-                    name: float(value)
-                    for name, value in (entry.get("dims") or {}).items()
-                },
+                "dims": dims,
             }
         )
-    return sorted(rungs, key=lambda rung: rung["index"])
+    return sorted(
+        rungs,
+        key=lambda rung: (
+            rung["index"] is None,
+            0 if rung["index"] is None else rung["index"],
+        ),
+    )
 
 
 def _free_first(entries: list[tuple], free_models=()) -> list[tuple]:
@@ -431,6 +470,32 @@ def _peak(rungs: list[dict]) -> dict:
     return out
 
 
+def _anchor_rung(rungs: list[dict], peak: dict) -> dict:
+    """The anchor model's own rung that represents its role floor.
+
+    A model's per-construct peaks can come from different effort rungs. A
+    role chooses one rung, so a floor assembled from unrelated peaks can be
+    infeasible for the anchor model itself. The representative rung is the
+    complete rung with the strongest weakest construct, then the highest
+    measured index, then the cheaper effort. In the one-dimensional case this
+    is the highest-index rung, which is the peak vector itself.
+    """
+    dimensions = set(peak)
+    complete = [
+        rung for rung in rungs
+        if dimensions <= set(_scores(rung))
+    ]
+    choices = complete or list(rungs)
+    return max(
+        choices,
+        key=lambda rung: (
+            min(_scores(rung).values()),
+            rung["index"],
+            -_effort_rank(rung["effort"]),
+        ),
+    )
+
+
 def measured_mix(figures, keys=("in_per_turn", "out_per_turn")) -> dict | None:
     """``{"in": k, "out": k}`` per run from one group's measured traffic.
 
@@ -588,7 +653,9 @@ def roles(ladders: dict, previous: dict | None = None,
           gaps: list | None = None,
           sources: dict | None = None,
           quality_floors: dict | None = None,
-          effort_support: dict | None = None) -> dict[str, tuple | None]:
+          effort_support: dict | None = None,
+          unavailable=(),
+          required_constructs=None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -616,6 +683,15 @@ def roles(ladders: dict, previous: dict | None = None,
     still wins. A group the spend log measured at a zero success rate may not be
     chosen at all: both are constraints, and both are reported.
 
+    If ``required_constructs`` is provided, a rung is eligible only when it has
+    a finite measurement for every named construct; the same construct set is
+    used for anchor ranking, derived floors and resolution. An empty contract
+    or the aggregate ``intel`` coordinate is invalid, and a contract with no
+    complete finite vector fails explicitly as ``role_assignment_incomplete_constructs``;
+    it never falls back to an aggregate score or a hand-picked model. Callers
+    without a contract retain the legacy all-measured-dimensions behavior and
+    continue to reject index-less rungs.
+
     Infeasibility is settled in a fixed, reported order by ``choose_pool``:
     dominance pairs first, then the capacity floors, then distinctness. A role
     that still cannot be filled is returned as ``None`` -- the caller reports it
@@ -624,11 +700,39 @@ def roles(ladders: dict, previous: dict | None = None,
     plans: dict[str, tuple | None] = {
         role: None for role in ("premium", "primary", "runner_up", "budget")
     }
+    unavailable = set(unavailable or ())
+    contract_dimensions = None
+    if required_constructs is not None:
+        contract_dimensions = tuple(sorted(set(required_constructs)))
+        if not contract_dimensions or "intel" in contract_dimensions:
+            raise RoleAssignmentFailed("role_assignment_invalid_constructs")
     rungs = {
-        name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
+        name: _rungs(
+            variants or {},
+            allow_indexless=contract_dimensions is not None,
+            dimensions=contract_dimensions,
+        )
+        for name, variants in (ladders or {}).items()
     }
+    dimensions = contract_dimensions
+    if contract_dimensions is not None:
+        rungs = {
+            name: [
+                rung for rung in choices
+                if all(
+                    dim in rung.get("dims", {}) and isfinite(rung["dims"][dim])
+                    for dim in contract_dimensions
+                )
+            ]
+            for name, choices in rungs.items()
+        }
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
+        if contract_dimensions is not None:
+            raise RoleAssignmentFailed(
+                "role_assignment_incomplete_constructs:"
+                + "+".join(contract_dimensions)
+            )
         return plans
     require_role_optimizer()
 
@@ -645,11 +749,11 @@ def roles(ladders: dict, previous: dict | None = None,
     # borrower remains a selectable model group below, priced on its own route.
     selectable_ladders = {
         name: choices for name, choices in ladders.items()
-        if name not in (sources or {})
+        if name not in (sources or {}) and name not in unavailable
     }
     selectable_peaks = {
         name: peak for name, peak in peaks.items()
-        if name not in (sources or {})
+        if name not in (sources or {}) and name not in unavailable
     }
     # Borrower-only groups are not selectable evidence: exclude them from the
     # quality population as well as the resolution calculation. Otherwise a
@@ -691,6 +795,8 @@ def roles(ladders: dict, previous: dict | None = None,
         and not _capacity_measured((capacities or {}).get(name))
     }
     goals = {}
+    goal_specs: dict[str, dict] = {}
+    base_bans: dict[str, list[bool]] = {}
     for role, rank in anchors.items():
         # A roster too thin for a rank still needs every role filled: the role
         # falls to the weakest measured model and distinctness -- the relaxable
@@ -720,9 +826,10 @@ def roles(ladders: dict, previous: dict | None = None,
             anchor = eligible[min(rank, len(eligible) - 1)] if eligible else ranked[rank]
         else:
             anchor = ranked[rank]
+        anchor_vector = _scores(_anchor_rung(rungs[anchor], peaks[anchor]))
         floors = {
-            name: peaks[anchor][name] - steps.get(name, 0.0)
-            for name in peaks[anchor]
+            name: value - steps.get(name, 0.0)
+            for name, value in anchor_vector.items()
         }
         # Offline Lens floors are additional measured constraints. Missing
         # coordinates stay absent and are rejected by Goal rather than zeroed.
@@ -841,64 +948,70 @@ def roles(ladders: dict, previous: dict | None = None,
         # and a pool with no measurement at all cannot price a run -- that is a
         # refusal, not a profile constant.
         mix = _role_mix(capacities, role, held)
-        goal = optimize.Goal(
-            names=[name for name, _ in candidates],
-            in_usd=[
+        base_banned = [
+            name in excluded or name in unproven or name in unavailable
+            or ((levels := (effort_support or {}).get(name)) is not None
+                and rung["effort"] not in levels)
+            for name, rung in candidates
+        ]
+        spec = {
+            "names": [name for name, _ in candidates],
+            "in_usd": [
                 split_cost(rung, mix)[0] for _, rung in candidates
             ],
-            reason_usd=[
+            "reason_usd": [
                 split_cost(rung, mix)[2] for _, rung in candidates
             ],
-            out_usd=[
+            "out_usd": [
                 split_cost(rung, mix)[1] for _, rung in candidates
             ],
-            success=[_rate(rates, name) for name, _ in candidates],
-            dims={
+            "success": [_rate(rates, name) for name, _ in candidates],
+            "dims": {
                 dimension: [_scores(rung).get(dimension, 0.0) for _, rung in candidates]
                 for dimension in floors
             },
-            floors=floors,
-            banned=[
-                name in excluded or name in unproven
-                or ((levels := (effort_support or {}).get(name)) is not None
-                    and rung["effort"] not in levels)
-                or any(dimension not in _scores(rung) for dimension in floors)
-                for name, rung in candidates
+            "floors": floors,
+            "banned": [
+                base or any(dimension not in _scores(rung) for dimension in floors)
+                for base, (_, rung) in zip(base_banned, candidates)
             ],
             # An exploration slot is not held to the capacity its predecessor
             # proved: the point is to measure a candidate nothing has measured.
-            need=need,
-            evidence={
+            "need": need,
+            "evidence": {
                 name: float(
                     ((capacities or {}).get(held.get(role) or "") or {}).get("turns")
                     or 0
                 )
                 for name in ("tpm", "rpm")
             },
-            tpm=[float(figures[name].get("tpm") or 0) for name, _ in candidates],
-            rpm=[float(figures[name].get("rpm") or 0) for name, _ in candidates],
-            in_tokens=[
+            "tpm": [float(figures[name].get("tpm") or 0) for name, _ in candidates],
+            "rpm": [float(figures[name].get("rpm") or 0) for name, _ in candidates],
+            "in_tokens": [
                 float(figures[name].get("in_tokens") or 0)
                 for name, _ in candidates
             ],
-            out_tokens=[
+            "out_tokens": [
                 float(figures[name].get("out_tokens") or 0)
                 for name, _ in candidates
             ],
-            tools=[
+            "tools": [
                 None if (tools or {}).get(name) is None
                 else float((tools or {})[name])
                 for name, _ in candidates
             ],
-            require_tools=bool((require_tools or {}).get(role)),
-            reasoning=[
+            "require_tools": bool((require_tools or {}).get(role)),
+            "reasoning": [
                 None if (reasoning or {}).get(name) is None
                 else float((reasoning or {})[name])
                 for name, _ in candidates
             ],
-            require_reasoning=bool((require_reasoning or {}).get(role)),
-        )
+            "require_reasoning": bool((require_reasoning or {}).get(role)),
+        }
+        goal = optimize.Goal(**spec)
         goals[role] = (candidates, goal)
+        goal_specs[role] = spec
+        base_bans[role] = base_banned
 
     # A borrowed ladder is one measurement, so clones and their source cannot
     # both hold a role: they share one family for distinctness even though the
@@ -927,10 +1040,17 @@ def roles(ladders: dict, previous: dict | None = None,
         for role in goals
         if isinstance(held.get(role), str) and held.get(role) not in excluded
     }
-    picked = optimize.choose_pool(
-        programs, volumes, reserve, detail=True, relaxed=relaxed, pins=pins,
-        families=families,
-    )
+    def attempt(use_reserve):
+        notes: list[str] = []
+        chosen = optimize.choose_pool(
+            programs, volumes, use_reserve, detail=True, relaxed=notes, pins=pins,
+            families=families,
+        )
+        return chosen, notes
+
+    picked, attempt_notes = attempt(reserve)
+    if picked is not None:
+        relaxed.extend(attempt_notes)
     if picked is None and reserve:
         # The exploration slot is the least important constraint: a roster whose
         # only unmeasured candidate cannot reach the floor still needs a pool.
@@ -939,11 +1059,9 @@ def roles(ladders: dict, previous: dict | None = None,
         # would quietly give up a guarantee it was never asked to give up.
         hold = (capacities or {}).get(held.get("budget") or "") or {}
         programs["budget"].need = _capacity_need(hold)
-        picked = optimize.choose_pool(
-            programs, volumes, None, detail=True, relaxed=relaxed, pins=pins,
-            families=families
-        )
+        picked, attempt_notes = attempt(None)
         if picked is not None:
+            relaxed.extend(attempt_notes)
             relaxed.append("exploration")
     elif unmeasured and not reserve and gaps is not None:
         gaps.append({
@@ -952,6 +1070,76 @@ def roles(ladders: dict, previous: dict | None = None,
             "reason": "no unmeasured candidate reaches the budget floor",
             "roles": sorted(goals),
         })
+
+    def rebuild(role: str, **changes) -> None:
+        spec = dict(goal_specs[role])
+        spec.update(changes)
+        # Reconstructing the Goal keeps its derived bans consistent with the
+        # floors and tool/reasoning requirements that are still active.
+        spec["banned"] = [
+            base or any(dimension not in _scores(rung) for dimension in spec["floors"])
+            for base, (_, rung) in zip(base_bans[role], goals[role][0])
+        ]
+        goal_specs[role] = spec
+        programs[role] = optimize.Goal(**spec)
+        goals[role] = (goals[role][0], programs[role])
+
+    pending_relaxations: list[str] = []
+
+    def retry_with(note: str) -> None:
+        nonlocal picked
+        pending_relaxations.append(note)
+        picked, notes = attempt(None)
+        if picked is not None:
+            relaxed.extend(notes)
+            relaxed.extend(pending_relaxations)
+            pending_relaxations.clear()
+
+    # The quality floor is the constraint most likely to be impossible after a
+    # roster change (for example a floor built from a stale rung). Drop it from
+    # the least important role first, one named constraint at a time, and keep
+    # every other role's floor until the program becomes feasible.
+    if picked is None:
+        for role in ("budget", "runner_up", "primary", "premium"):
+            if role not in goals or not programs[role].floors:
+                continue
+            rebuild(role, floors={})
+            retry_with("quality_floors:%s" % role)
+            if picked is not None:
+                break
+    # A required capability is still a constraint of the same program. Relax
+    # it only when the floor relaxation was not enough, and name the role.
+    if picked is None:
+        for role in ("budget", "runner_up", "primary", "premium"):
+            if role not in goals:
+                continue
+            for flag in ("require_tools", "require_reasoning"):
+                if not getattr(programs[role], flag):
+                    continue
+                rebuild(role, **{flag: False})
+                retry_with("%s:%s" % (flag, role))
+                if picked is not None:
+                    break
+            if picked is not None:
+                break
+    # Last, lift the selection bar (unproven capacity, unsupported effort)
+    # while keeping zero-success and unavailable models barred: choosing a
+    # model that cannot serve is not a feasible pool. This one is reported as
+    # ``selection_bar`` so the caller sees which guarantee was given up.
+    if picked is None:
+        for role in ("budget", "runner_up", "primary", "premium"):
+            if role not in goals:
+                continue
+            safe_banned = [
+                name in excluded or name in unavailable
+                for name, _ in goals[role][0]
+            ]
+            if programs[role].banned == safe_banned:
+                continue
+            rebuild(role, banned=safe_banned)
+            retry_with("selection_bar:%s" % role)
+            if picked is not None:
+                break
     for note in relaxed:
         if gaps is not None:
             gaps.append({

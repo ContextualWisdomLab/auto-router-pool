@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from auto_router_pool import limits
 
@@ -71,6 +72,29 @@ class ObservedLimitsTest(unittest.TestCase):
         self.assertEqual(found["g"]["rpm"], 3)
         self.assertEqual(found["g"]["tpm"], 500)
         self.assertEqual(found["g"]["minutes"], 3)
+
+    def test_no_solver_rounds_fractional_rates_up(self):
+        # Capacity is an integer count; flooring a fractional window rate would
+        # publish a limit below traffic the endpoint already served.
+        with mock.patch.object(limits, "_capacity", return_value=None):
+            found = limits.observed_limits([
+                entry(0, second=0), entry(0, second=59),
+                entry(1, second=59), entry(2),
+            ])
+        self.assertEqual(found["g"]["rpm"], 2)
+        self.assertEqual(found["g"]["tpm"], 200)
+
+    def test_no_solver_rounding_never_understates_fractional_capacity(self):
+        # Exercise fractional window rates directly: the fallback must preserve
+        # the integer ceiling required by the capacity program.
+        with (mock.patch.object(limits, "_capacity", return_value=None),
+              mock.patch.object(limits, "_window_totals",
+                                side_effect=[[1.5]] * 3 + [[150.5]] * 3)):
+            found = limits.observed_limits([
+                entry(0), entry(1), entry(2),
+            ])
+        self.assertEqual(found["g"]["rpm"], 2)
+        self.assertEqual(found["g"]["tpm"], 151)
 
     def test_a_burst_across_a_bucket_boundary_is_one_burst(self):
         # Three requests either side of the minute boundary, 40 seconds apart in

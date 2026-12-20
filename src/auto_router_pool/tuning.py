@@ -69,6 +69,7 @@ PERMANENT_WORDS = (
     "budget has been exceeded",
     "budget exceeded",
     "exceededbudget",
+    "auth_unavailable",
     "context_length_exceeded",
     "maximum context length",
     "prompt is too long",

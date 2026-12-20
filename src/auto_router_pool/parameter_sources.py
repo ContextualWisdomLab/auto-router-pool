@@ -227,7 +227,10 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
             for row in rows
         ),
     }
+    from .limits import is_router
     for row in rows:
+        if is_router(row):
+            continue
         info = row.get("model_info") or {}
         params = row.get("litellm_params") or {}
         route = str(params.get("model") or "")

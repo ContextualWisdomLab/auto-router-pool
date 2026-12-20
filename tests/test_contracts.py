@@ -448,7 +448,7 @@ class SolverConstraintTest(unittest.TestCase):
             "auto",
             {tiers.T_CODE: []},
             ladders,
-            {"primary": 55.0},
+            {"primary": 58.0},
             {"in": 24.0, "out": 6.0},
             lambda tier, model: True,
             gaps=[],

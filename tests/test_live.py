@@ -57,9 +57,16 @@ class ChooseTerminalTest(unittest.TestCase):
         self.assertEqual(live.choose_terminal(rows, PRICES, {"gpt-6-luna"}), (None, {}))
 
     def test_internal_and_router_groups_are_excluded(self):
+        custom_router = {
+            "model_name": "smart-pool",
+            "model_info": {"blocked": False, "max_input_tokens": 500000},
+            "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": ["gpt-6-luna"]}}},
+        }
         rows = [row("__advisor_fable"), row("__advisor_fable"),
-                row("auto-classify"), row("auto-classify")]
+                row("auto-classify"), row("auto-classify"),
+                custom_router]
         self.assertEqual(live.choose_terminal(rows, PRICES, set()), (None, {}))
+        self.assertEqual(live.tier_members(rows), {"gpt-6-luna"})
 
     def test_incumbent_is_kept_while_it_qualifies(self):
         rows = [row("gemini-3.8-flash"), row("gemini-3.8-flash"),
@@ -343,6 +350,30 @@ class CrossFamilyTest(unittest.TestCase):
         facts = live.group_facts(rows)
         self.assertFalse(live.usable("img-a", facts))
         self.assertTrue(live.usable("img-a", facts, "image"))
+
+    def test_verify_readback_retries_stale_replica_until_converged(self):
+        class LaggingClient:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, path):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"current_values": {"fallbacks": [{"a": ["dead"]}]}}
+                return {"current_values": {"fallbacks": [{"a": ["live-term"]}]}}
+
+        sleeps = []
+        client = LaggingClient()
+        actual, err = live._verify_readback(
+            client,
+            {"a": True, "dead": False, "live-term": True},
+            {"chat": "live-term"},
+            verify_delays=(0.25, 0.5),
+            sleep=sleeps.append,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(actual, {"a": ["live-term"]})
+        self.assertEqual(sleeps, [0.25])
 
 
 if __name__ == "__main__":

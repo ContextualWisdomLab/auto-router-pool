@@ -477,7 +477,10 @@ def plan(rows: list[dict], payloads: dict, checked_at: str) -> dict:
     unmatched = []
     skipped_mode = 0
     seen_ids: set[str] = set()
+    from .limits import is_router
     for row in rows:
+        if is_router(row):
+            continue
         info = row.get("model_info") or {}
         if info.get("mode") not in (None, "chat") or info.get("blocked"):
             skipped_mode += 1

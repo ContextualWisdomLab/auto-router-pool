@@ -198,18 +198,39 @@ def _public_name(
     upstream: str,
     occupied: set[str],
     canonical_by_upstream: Mapping[str, str] | None = None,
+    *,
+    mode: str | None = None,
+    occupied_modes: Mapping[str, set[str]] | None = None,
 ) -> str:
-    """Reuse a canonical group name, disambiguating only distinct upstreams."""
+    """Reuse a canonical group name; never invent a numeric suffix.
+
+    A same-tail deployment on another provider or credential is a deployment
+    of the same public model and joins that group for load balancing. Only an
+    incompatible operation (chat versus image generation) needs a distinct
+    public name, and that qualifier names the operation rather than appending
+    a counter.
+    """
     stem = upstream.rsplit("/", 1)[-1].replace(":", "-") or "model"
     canonical = (canonical_by_upstream or {}).get(upstream)
     if canonical:
         return canonical
-    name = stem
-    index = 2
-    while name in occupied:
-        name = f"{stem}-{index}"
-        index += 1
-    return name
+    card_mode = (mode or "chat").lower()
+    if stem not in occupied:
+        return stem
+    present = {
+        str(value or "chat").lower()
+        for value in (occupied_modes or {}).get(stem, ())
+    }
+    if not present or card_mode in present:
+        return stem
+    qualified = f"{stem}-{card_mode.replace('_', '-')}"
+    if qualified not in occupied:
+        return qualified
+    provider = upstream.replace("/", "-").replace(":", "-")
+    provider_qualified = f"{provider}-{card_mode.replace('_', '-')}"
+    if provider_qualified not in occupied:
+        return provider_qualified
+    return stem
 
 
 def plan(
@@ -260,6 +281,13 @@ def plan(
     if not ids:
         raise CatalogSyncError("model_list_empty")
     occupied = {str(row.get("model_name")) for row in existing if row.get("model_name")}
+    occupied_modes: dict[str, set[str]] = {}
+    for row in existing:
+        name = row.get("model_name")
+        info = row.get("model_info")
+        if isinstance(name, str) and name:
+            mode = info.get("mode") if isinstance(info, Mapping) else None
+            occupied_modes.setdefault(name, set()).add(str(mode or "chat").lower())
     alias_sources = set(aliases) | set(retirements.derived_aliases([dict(row) for row in existing]))
     canonical_by_upstream: dict[str, str] = {}
     for row in existing:
@@ -303,7 +331,10 @@ def plan(
     eligible: list[tuple[str, str]] = []
     omitted: list[dict] = []
     for upstream in missing:
-        public = _public_name(upstream, occupied, canonical_by_upstream)
+        public = _public_name(
+            upstream, occupied, canonical_by_upstream,
+            mode=modes.get(upstream), occupied_modes=occupied_modes,
+        )
         identities = {upstream, public}
         reasons = []
         if identities & banned_names:

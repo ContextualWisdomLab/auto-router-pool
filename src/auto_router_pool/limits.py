@@ -271,7 +271,7 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
                 max(_window_totals(times, tokens, window, times) or [0.0]) * 60 / window
                 for window in _windows()
             )
-            solved = (max(1, int(tpm)), max(1, int(rpm)))
+            solved = (max(1, math.ceil(tpm)), max(1, math.ceil(rpm)))
         tpm, rpm = solved
         # The rate is a count of turns; the tokens are turns times tokens per
         # turn. Recording the factors keeps the figure checkable: a peak that
@@ -362,9 +362,11 @@ def is_router(row: dict) -> bool:
     from .tiers import ROUTERS
 
     params = row.get("litellm_params") or {}
+    model = str(params.get("model") or "")
     return (
         row.get("model_name") in ROUTERS
         or isinstance(params.get("complexity_router_config"), dict)
+        or model.startswith("auto_router/")
     )
 
 

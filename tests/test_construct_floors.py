@@ -116,6 +116,24 @@ class ConstructFloorTest(unittest.TestCase):
         self.assertFalse(constraints[0]["feasible"])
         self.assertEqual(constraints[0]["kept"], [])
 
+    def test_a_model_far_above_the_floor_is_not_a_same_score_fallback(self):
+        # The tier is one score cell within the roster's measured resolution.
+        # A model far stronger than the anchor is not interchangeable with it.
+        ladders = {
+            "anchor": {"max": rung(50.0, instruction=70.0)},
+            "near": {"max": rung(50.0, instruction=75.0)},
+            "far": {"max": rung(50.0, instruction=95.0)},
+        }
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_SIMPLE: []}, ladders,
+            {"budget": {"instruction": 70.0}},
+            {"in": 20.0, "out": 5.0}, lambda tier, model: True,
+        )
+        kept = [model for model, _ in built[tiers.T_SIMPLE]]
+        self.assertIn("anchor", kept)
+        self.assertIn("near", kept)
+        self.assertNotIn("far", kept)
+
     def test_a_missing_construct_is_not_reported_as_an_empty_keep(self):
         # The admission receipt names every candidate: admitted ones with their
         # slack, rejected ones with the coordinate they did not measure.

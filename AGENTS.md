@@ -278,3 +278,328 @@ public `model_name` (never the upstream route, never silently merging two
 groups), and `apply.suffix_drift` forces `--watch` to re-plan a live registry
 that still names one. An empty tier seeded by `seed_missing_tiers` inherits the
 router's dominant effort rather than publishing `{}`.
+
+
+## A required construct contract names its coordinates
+
+A caller that has a task contract passes its required construct names to
+`assign.roles(required_constructs=...)`. Such a rung may lack an aggregate
+index: the role objective and quality constraints use its measured prices and
+required construct coordinates, while the result reports its index as
+unmeasured (`None`). An empty contract or the aggregate `intel` coordinate is
+invalid, and a contract with no complete finite vector fails explicitly as
+`role_assignment_incomplete_constructs`; it never falls back to an aggregate
+score or a hand-picked model. Callers without a construct contract retain the
+legacy all-measured-dimensions behavior and continue to reject index-less
+rungs.
+
+## A score band is measured per construct, never a constant
+
+`assign.resolution(ladders, dimension)` is the smallest positive gap between
+adjacent measured rungs on that coordinate. `assign.bands_for` and
+`assign.dimensional_resolution` derive one band per required construct;
+production callers leave `band=None` and never pass a written-down tolerance.
+A roster with no adjacent rungs has resolution `0.0` and the inequality stays
+exact. Tests may pin a band value to exercise a boundary; that value is not a
+production default. `tiers._score_spread` uses the same measurement for the
+upper bound of a tier cell.
+
+## A role floor is one measured rung, never per-dimension peaks
+
+The live refresh failed every tick with `role_assignment_no_solution` and left
+the old `auto` router config live. `assign.roles` had assembled a role floor
+from the peak of each construct across different rungs; the anchor model's own
+best rung could not meet that stitched floor. `_anchor_rung` selects one real
+measured rung (maximin, highest index breaks a tie) and the floor is that
+rung's vector minus the measured resolution steps. Every quality floor must be
+achievable by at least the anchor it came from, and a change to role floors must
+be tested against a ladder whose rungs peak on different constructs.
+
+## An infeasible role program relaxes in a reported order
+
+A refresh must publish a feasible pool when the LP is infeasible. Relaxation is
+still part of the same program, never a hand-picked substitute:
+
+- `optimize.choose_pool` drops capacity floors least-supported first, then
+  distinctness from the weakest role pair outward, and records each drop.
+- `assign.roles` then drops quality floors from `budget` to `runner_up` to
+  `primary` to `premium`, then required tool/reasoning constraints, then the
+  `selection_bar` (unproven capacity and unsupported effort), recording
+  `quality_floors:<role>`, `require_tools:<role>`, `require_reasoning:<role>`
+  and `selection_bar:<role>` in the report.
+- Zero-success (`excluded`) and unavailable models stay barred. If no admissible
+  candidate remains, fail with the named remaining constraints instead of
+  claiming a pool.
+- The caller must report every relaxation that was active in the successful
+  solve, not only the last one attempted.
+
+## A numeric counter is not a model group name
+
+- `cliproxy_catalog._public_name` never appends `-2`/`-3`. Deployments with the
+  same canonical model tail join one public group for load balancing; a
+  different operation gets an operation qualifier (`-chat`, `-image-generation`),
+  and a provider path is a last nonnumeric qualifier.
+- Credential auto-sync collisions use a `__`-qualified upstream path, never a
+  numeric counter.
+- `maintenance.rename_numeric_suffix_groups` repairs existing drift only when an
+  owned deployment's canonical upstream id (tail or full path, colon suffix
+  removed, normalized) equals the plain base name. Genuine numbered model names
+  such as `grok-4-6`, dated snapshots and `claude-opus-5-5` keep their names.
+  A mode conflict on the base group gets an operation suffix; operator rows are
+  untouched.
+
+## Metadata sync matches normalized spelling and sibling measurements
+
+New Astra deployments were excluded as `context_below_floor` because their
+registry rows had `max_input_tokens=None` and zero pricing, while the catalogue
+key used a dot (`gpt-6.3-astra`) and the registry used a dash
+(`gpt-6-3-astra`). Context and price sync now normalize punctuation, use a
+sibling row's measured context/price when the catalogue key is cold, and skip
+only deployments that already carry a real cost. After a context update, a
+previously zero default cost is filled from the price map; verify the live row
+has both `max_input_tokens` and `input_cost_per_token` after maintenance.
+
+## A router name is an operator label, not a gateway built-in
+
+`auto`, `auto-classify`, `auto-strix` and `auto-advisor` are names this
+software creates as LiteLLM model groups with operator configuration. None is
+a built-in gateway router; never cite the label itself as built-in behaviour.
+A config with custom `tier_definitions` carries its definitions, examples,
+prompt and fallback in the same patch. A config without `tier_definitions` has
+no custom `fallback_tier`; a stale one made the gateway reject the update
+(`fallback_tier requires tier_definitions`), so `apply.plan` removes it and
+detects that removal as a config change. `tiers.policies` chooses the custom
+contract from the tier taxonomy, and `tier_contract` falls back by taxonomy for
+an arbitrary operator label. Tests use a non-default router label to prove the
+decision is structural.
+
+## Live refresh needs the patched checkout and verification of /model/info
+
+Edits in a workspace copy do not affect `~/auto-router-pool` or its cron job.
+`scripts/gateway-task.sh` also skips a checkout with tracked modifications, so
+an uncommitted fix is never picked up by cron. Apply the change to the live
+checkout, run maintenance and refresh with the live `.venv`, and read the live
+`auto` row from `/model/info` to prove it changed. A full refresh takes many
+minutes and maintenance can exceed a short command timeout; run long steps in
+background, check exit status, and never treat an interrupted partial write as
+a completed apply.
+
+## CLIProxyAPI rate limits are measured against their own reset time
+
+A rate limit that should have cleared must be detected from measurement, not
+assumed from the block flag. `quarantine.cliproxy_rate_limit_watch` checks
+blocked `cliproxyapi-shared` groups through LiteLLM health; only groups that
+report a cooldown are asked directly through CLIProxyAPI
+(`/v1/chat/completions`, one-token probe). The direct answer carries
+`reset_seconds`, `Retry-After` and `reset_time`, which LiteLLM's health text
+does not. A host process rewrites `host.docker.internal` to `127.0.0.1` for the
+same listener. State (`cliproxy-rate-limit-state.json`) records the measured
+expected release per upstream model; a later run reports `stuck` when the
+concrete release time has passed (plus grace), when `reset_seconds` is already
+zero while still cooling, or when the remaining seconds do not count down as
+elapsed wall time advances. The report (`cliproxy_rate_limit`) is included in
+maintenance and refresh quarantine output. The watcher only detects and
+reports; it never resets the proxy or unblocks a LiteLLM deployment, and a
+preview writes no state.
+
+## Router RPM/TPM are maximized over published tier members after apply
+
+A complexity router has no upstream capacity of its own. `maintenance.router_metadata_pass`
+defines its `rpm` and `tpm` as the maximum stated/measured value among its
+tier member rows, never the router's summed traffic. Refresh runs the pass
+before planning, and must run it again after `apply_changes` because the newly
+published tier map has different members; verify the live `/model/info` row
+shows the new maximum instead of the stale pre-plan value.
+
+## Graphify and Codegraph accompany every change
+
+Use both `graphify` and `codegraph` in the live checkout: extract or sync the
+graph after edits, use `graphify explain`/`path` and `codegraph explore`/
+`callers`/`status` to confirm call paths and dependencies, then rerun the
+focused tests. Graph output under `/tmp` is evidence only; do not commit it.
+
+## Ship and keep the cron checkout clean
+
+A fix is unfinished until it is committed, pushed, opened as a reviewed PR and
+merged. `scripts/gateway-task.sh` skips a checkout with uncommitted tracked
+changes, so a dirty live checkout silently stops the scheduled refresh from
+using the fix; commit and merge the change, then verify the live row after the
+next applied refresh or maintenance run.
+
+## Headroom load is balanced across hosts through Traefik
+
+Local Headroom runs three replicas on `127.0.0.1:8687-8689`. A remote replica
+runs the same `agent-gateway-headroom:0.43.1` image and environment on
+`192.168.68.4:8687` with `--restart unless-stopped` and its own state volume.
+`~/.config/agent-gateway/traefik/dynamic.yml` lists local and remote servers in
+the `headroom` load balancer; verify traffic reaches both by calling the
+Traefik entrypoint repeatedly and comparing replica uptime/health, and check
+the remote container health directly. When the replica count changes, update
+both the compose/Traefik definition and the remote host so the balance is
+explicit and reproducible.
+
+## Blocked proven siblings still contradict a live tool denial
+
+Live `claude-opus-5-5` (`4b006516`, `checked_at: 2026-12-08`) and
+`claude-fable-5-2` (`a225e81c`, `checked_at: 2026-12-15`) both carried stale
+`tool_calling: unsupported (http_400)` verdicts on their only unblocked
+deployments while temporarily blocked siblings (`b18a5d83`, `f28d0791`,
+`1b78ac4a`) already carried verified `supported` records. Because
+`tool_verify.verify()` built `proven` only from unblocked `items`, it missed
+the contradiction and kept excluding both models from every tool-bearing tier,
+leaving `claude-opus-5-5-high` as a single deployment so both top tiers of
+`auto` were dropped (`one deployment and no fallback`). Always build `proven`
+over all non-router, non-alias rows (including blocked siblings) in the scoped
+groups, and check direct CLIProxyAPI responses separately when LiteLLM falls
+back onto a broken target (e.g. `grok-3-mini` -> `unknown provider for model
+grok-3`).
+
+## Remaining router-name checks follow taxonomy or `/model/info`
+
+Do not branch on `name == "auto"` or `source.startswith("auto-")`. In
+`tiers.redundant` pass the router label explicitly so `is_media(router, tier)`
+checks the actual router; in `tiers.derived_tiers` pick the light tier from
+`T_SIMPLE in out`; in `cli.py` derive `min_tiers` from whether the tier map
+uses the task taxonomy; and in `apply.auto_fallback_edges` /
+`apply.clear_auto_fallback` resolve managed router names from explicit
+`routers` or `/model/info` via `limits.is_router` (falling back to `auto*`
+only when `/model/info` cannot be read).
+
+## Unit tests must not shell out to the live spend-log database
+
+`tests/test_cli.py`'s `RefreshTest` now stubs both `spend_logs.fetch` (from the
+fixture's `/spend/logs/v2` rows) and `cli.spend_failure_report` in `setUp()`.
+Before that stub, running `tests.test_cli` invoked `docker exec` against the
+live PostgreSQL container and took over 20 minutes while mixing live traffic
+into fixture assertions; with the stub, all 110 tests finish in ~5.6 seconds.
+Keep any new CLI/refresh test fixture isolated from Redis and PostgreSQL.
+
+## Mixed credentials split budget checks by declared price, not suffix
+
+OpenRouter returned HTTP 402 `Insufficient credits` (`openrouter_credits`) on
+paid routes such as `deepseek-chat` and `command-r7b-12-2024`, while zero-cost
+routes on the same `OpenRouter` credential continued to answer or 429.
+`client.CAUSE_RULES` now classifies `insufficient credits`, `openrouter_credits`
+and `spending-limit` as `credits_exhausted` (keeping `budget_exceeded` strictly
+for LiteLLM key budgets), `client.deployment_health_detail` surfaces
+`credits_exhausted`, and `quarantine.budget_sweep` partitions each credential
+by `(credential, _billing_class(row))` derived from `model_info` token prices
+(both `0` = `free`, everything else = `paid`, never reading a `:free` suffix).
+
+## Upstream `unknown provider for model` is a structural rejection
+
+CLIProxyAPI answered `HTTP 400 {"error":{"message":"unknown provider for model
+grok-3","code":"model_not_found"}}` for `grok-3-mini`'s three unblocked
+deployments (`openai/grok-3`), yet `live-fallbacks` chose `grok-3-mini` as the
+terminal fallback for 407 groups because `STRUCTURE_ERRORS` lacked
+`"unknown provider for model"` and `"model_not_found"`. Keep `NOT ILIKE
+'%%unknown provider%%'` in `SPEND_FAILURE_QUERY` (so bare-name caller errors
+never ban healthy siblings), but treat those exact upstream strings on a
+deployment-scoped health probe as structural rejections in
+`quarantine.STRUCTURE_ERRORS`.
+
+## Never put `reasoning_effort` in `allowed_openai_params` on Anthropic
+
+LiteLLM's `AnthropicConfig` already translates `reasoning_effort` into native
+`thinking` and `output_config.effort`. When `allowed_openai_params` also
+includes `"reasoning_effort"`, `litellm.utils.apply_openai_param_overrides`
+additionally copies raw `"reasoning_effort"` verbatim into `optional_params`,
+which Anthropic `/v1/messages` rejects with `HTTP 400 reasoning_effort: Extra
+inputs are not permitted` (seen live on `claude-sonnet-5-5-high` `4faeb0ae` for
+15 consecutive failures). `catalog.reasoning_effort_allowed` now strips
+`"reasoning_effort"` from `allowed_openai_params` on native Anthropic
+deployments (so `maintenance.prompt_cache_drop_pass` heals existing rows), and
+`tiers.build(..., native_reasoning_models=...)` omits it from
+`tier_model_configs` for groups backed by Anthropic deployments (`apply.plan`
+passes that set from `rows`).
+
+## Audit `LiteLLM_SpendLogs` regularly and treat revoked accounts as structural
+
+The last 1,000 failure rows in `LiteLLM_SpendLogs` showed **430+ failures**
+from `grok-4-6` (`6d5d677e`, `openai/devin/grok-4-6`) returning `502 devin
+upstream error (not_found): This model is no longer available for your account`
+(or `503 auth_unavailable` wrapping that same error) after it became the
+terminal fallback; probing all 72 unblocked `devin/` rows showed only 1
+(`swe-1-6-slow`) answered HTTP 200. Adding `"no longer available for your
+account"` to `quarantine.STRUCTURE_ERRORS` lets `verify_deployments` block
+revoked upstream deployments before `live-fallbacks` picks them. Separately,
+46 failures were `KeyError: 'items'` in LiteLLM's own
+`litellm_core_utils/token_counter.py:1124` when a client sends an array tool
+parameter schema missing `"items"` (an upstream LiteLLM bug).
+
+## Keep the full unit test suite green
+
+The 6 remaining `RefreshTest` failures were stale fixtures after PR #155
+(`task_scale_incomplete` relaxation replaced refusal on incomplete task
+scales) and PR #156 (`ensure_tier_fallbacks` prunes edges with missing
+deployments). Updating those fixtures brought `python -m unittest discover -s
+tests -q` to **1,348/1,348 passing** in ~41 seconds with zero live container
+calls.
+
+## Keep Kompress disabled on hosts without `[ml]` or AVX2
+
+`agent-gateway-headroom:0.43.1` installs `headroom-ai[proxy]==0.43.1` (no
+`torch`) and sets `HEADROOM_DISABLE_KOMPRESS=1` / `--disable-kompress`. Both
+the local host and `192.168.68.4` report `0` CPUs with `avx2` flags (the remote
+container already logs `Magika ONNX Runtime backend requires AVX2 on this
+platform`). Do not flip Kompress on unless the image carries `headroom-ai[ml]`
+and the target CPU supports the required ONNX instructions.
+
+## Close lock handles and keep `ruff check src/ tests/` clean
+
+`cli.run()` now holds `auto-pool-refresh.lock` inside a `with` block around
+`_run_locked(args, settings)` so every exit path closes the descriptor with no
+`ResourceWarning`. Also removed unused `linked_population` (`F841`), replaced
+assigned lambdas in `tests/test_quarantine.py` (`E731`), fixed the regex raw
+string in `tests/test_assign.py` (`SyntaxWarning`), and added `"unavailable for
+free"` to `quarantine.STRUCTURE_ERRORS`.
+
+## Normalize provider-suffixed groups into their canonical group, never block or leave them suffixed
+
+Provider suffixes (`-openrouter`, `-nim`, `-experiential`, `-experientiallabs`,
+`-cliproxy`, `-cliproxyapi`, `-vertex`, `-bedrock`, `-azure`) are routing
+labels, not model identity. Previously `maintenance.routing_suffix_pass`
+emitted `skipped_collision` whenever the bare canonical group already existed,
+which left `particle-1-openrouter` (`682c8da1`) stranded outside `particle-1`
+(`362bb8a0`) instead of normalizing it. `routing_suffix_pass` now merges any
+same-mode deployment into the existing canonical group (`merged=True`, matching
+`case_normalize_pass` and `rename_numeric_suffix_groups`) and skips only a
+router collision or an incompatible `mode`.
+
+## Retry multi-replica `/model/info` and `/router/settings` readbacks
+
+LiteLLM runs three replicas behind Traefik with
+`PROXY_CONFIG_RELOAD_INTERVAL_SECONDS = 30`. `apply.apply()` previously ignored
+`client.patch` error responses and performed a single immediate `GET /model/info`
+readback, so a readback landing on a sibling replica before DB reload triggered
+false rollbacks (`verification failed; rolled back`) on consecutive live
+refreshes (`07:56:34Z` and `08:24:50Z`). The same single-readback race also
+affected `/config/update` -> `/router/settings` in `apply.ensure_tier_fallbacks`
+(`fallbacks_failed`) and `live._verify_readback` (`--live-fallbacks --apply`).
+All three now check write errors immediately and retry readback across
+`apply.VERIFY_DELAYS` (31.5s total) on real HTTP clients until replicas
+converge, reporting exact `<router>:<field>` drift if failure persists.
+
+## Pick real chat canaries and fall through on inconclusive `unhealthy` in `budget_sweep`
+
+`quarantine.budget_sweep` previously picked one canary per `(credential,
+billing_class)` bucket solely by `(mode, blocked, order)`. Because `mistral-ocr-3`
+(`400 invalid model`) and `deepgram-nova-2` (`400 does not serve chat`) were
+mislabeled `mode=chat` with `max_input_tokens=None`, they returned `unhealthy`
+and masked credential-wide exhaustion for 32 Mistral deployments (`402 You need
+a subscription to access this API.`) and 173 unblocked `experientiallabs-shared`
+deployments (`-5.79` credits). `budget_sweep` now prefers rows declaring
+`>= MIN_INPUT_TOKENS` and falls through up to 3 distinct-group canaries whenever
+a probe returns an inconclusive `unhealthy`/`unknown` verdict; `client.CAUSE_RULES`
+also classifies `"you need a subscription"` / `"subscription to access"` as
+`credits_exhausted`.
+
+## Detect routers structurally in `live.py`, `maintenance.py`, and `quarantine.py`
+
+Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
+`live.py` (`tier_members`, `tier_handoffs`, `choose_terminal`, `required`,
+`sanitize`), `maintenance.py` (`routing_suffix_pass`, `case_normalize_pass`,
+`sync_prices`, `exempt_router_cooldowns`), and `quarantine.py`
+(`_eligible_live_models`). All now classify complexity routers structurally via
+`limits.is_router(row)` (which checks `complexity_router_config` and
+`auto_router/` in addition to known labels).

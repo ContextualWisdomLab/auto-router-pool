@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import urllib.parse
@@ -20,6 +21,7 @@ import math
 
 from . import catalog
 from .extra_catalogs import atomic
+from .limits import is_router
 from .tiers import ROUTERS
 
 REDIS_CONTAINER = os.environ.get("AGENT_GATEWAY_REDIS_CONTAINER", "agent-gateway-redis")
@@ -73,36 +75,56 @@ def prompt_cache_drop_pass(client, rows: list[dict], apply: bool = False) -> lis
 
 
 def routing_suffix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
-    """Rename deployments whose public group name carries a routing suffix.
+    """Normalize deployments whose public group name carries a provider suffix.
 
     Discovery already publishes the canonical name, so a group still called
-    ``lfm-3-1.7b-openrouter`` is a leftover from before that rule (or an
-    operator route). This pass strips ``-openrouter``/``-nim`` from the public
-    ``model_name`` itself -- the upstream ``litellm_params.model`` keeps its
-    provider route untouched -- and reports the rename. A suffixed name whose
-    bare form already exists as a different group is left alone and reported,
-    never merged silently (ADR 0008).
+    ``lfm-3-1.7b-openrouter`` or ``particle-1-openrouter`` is a leftover from
+    before that rule (or an operator route). This pass strips provider routing
+    suffixes (``catalog.ROUTING_SUFFIXES``) from the public ``model_name`` --
+    the upstream ``litellm_params.model`` keeps its provider route untouched --
+    and joins the canonical group for load balancing when the bare group
+    already exists with a compatible ``mode`` (just as ``case_normalize_pass``
+    and ``rename_numeric_suffix_groups`` do). Only a router collision or an
+    incompatible operation mode is skipped and reported.
     """
-    existing: dict[str, int] = {}
+    by_name: dict[str, list[dict]] = {}
     for row in rows:
         name = str(row.get("model_name") or "")
         if name:
-            existing[name] = existing.get(name, 0) + 1
+            by_name.setdefault(name, []).append(row)
+
+    def _row_mode(entry: dict) -> str:
+        return str((entry.get("model_info") or {}).get("mode") or "chat").lower()
+
     changes = []
     for row in rows:
         name = str(row.get("model_name") or "")
+        if not name or is_router(row):
+            continue
         public = catalog.strip_routing_suffix(name)
-        if not name or public == name:
+        if public == name:
             continue
         identifier = (row.get("model_info") or {}).get("id")
         if not identifier:
             continue
-        if public in existing:
+        existing_rows = [other for other in by_name.get(public, []) if other is not row]
+        if existing_rows and any(is_router(other) for other in existing_rows):
             changes.append({
                 "model": name, "deployment": identifier,
                 "action": "skipped_collision", "to": public,
+                "reason": "router_collision",
             })
             continue
+        mode = _row_mode(row)
+        existing_modes = {_row_mode(other) for other in existing_rows}
+        if existing_modes and mode not in existing_modes:
+            changes.append({
+                "model": name, "deployment": identifier,
+                "action": "skipped_collision", "to": public,
+                "reason": "mode_conflict",
+            })
+            continue
+        merged = bool(existing_rows)
         if apply:
             result = client.patch(
                 f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
@@ -111,18 +133,283 @@ def routing_suffix_pass(client, rows: list[dict], apply: bool = False) -> list[d
             if isinstance(result, dict) and result.get("error_status") is not None:
                 changes.append({
                     "model": name, "deployment": identifier,
-                    "action": "failed", "to": public,
+                    "action": "failed", "to": public, "merged": merged,
                     "detail": f"error_{result['error_status']}",
                 })
                 continue
-        existing[public] = existing.get(public, 0) + 1
-        changes.append({
+            row["model_name"] = public
+        by_name.setdefault(public, []).append(row)
+        entry = {
             "model": name, "deployment": identifier,
             "action": "updated" if apply else "would_update",
             "from": name, "to": public,
+        }
+        if merged:
+            entry["merged"] = True
+        changes.append(entry)
+    return changes
+
+
+
+def case_normalize_pass(client, rows: list[dict], apply: bool = False,
+                        aliases=()) -> list[dict]:
+    """Rename mixed-case model groups to lowercase and report the rename.
+
+    LiteLLM routes one group by its exact ``model_name``: two rows that differ
+    only by case are two groups, so a request is not load-balanced across their
+    deployments. This pass lowercases the public group name; a lowercase group
+    that already exists is merged into on purpose. Router names and group
+    aliases are configuration, not deployments, and are left alone.
+    """
+    skip = set(ROUTERS) | {str(alias) for alias in (aliases or ())}
+    existing = {
+        str(row.get("model_name") or ""): row.get("model_name")
+        for row in rows if isinstance(row, dict) and row.get("model_name")
+    }
+    changes = []
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        if not name or name in skip or is_router(row) or name.lower() == name:
+            continue
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier:
+            continue
+        public = name.lower()
+        merged = public in existing and existing[public] != name
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"model_name": public},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": name, "deployment": identifier,
+                    "action": "failed", "to": public, "merged": merged,
+                    "detail": f"error_{result['error_status']}",
+                })
+                continue
+        existing[public] = public
+        changes.append({
+            "model": name, "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "from": name, "to": public, "merged": merged,
         })
     return changes
 
+
+def rename_numeric_suffix_groups(client, rows: list[dict], apply: bool = False) -> list[dict]:
+    """Move auto-synced deployments out of counter-suffixed model groups.
+
+    Earlier catalogue syncs appended ``-2``/``-3`` to a model group when a
+    same-tail upstream or a second credential already occupied the plain name.
+    A counter is not model identity: it splits one model across groups and
+    breaks score/price lookup. An owned deployment is moved to the plain group
+    when that group exists with a compatible mode; an incompatible operation is
+    qualified by its operation name instead. Operator rows and genuine model
+    names whose numeric tail is part of the upstream id are left unchanged.
+    """
+    owners = {
+        "cliproxy_route_sync": "cliproxy-route-sync-v1",
+        "credential_auto_sync": "credential-auto-sync-v1",
+    }
+    by_name: dict[str, list[dict]] = {}
+    for row in rows:
+        name = row.get("model_name")
+        if isinstance(name, str) and name:
+            by_name.setdefault(name, []).append(row)
+
+    def modes(name: str, skip: dict | None = None) -> set[str]:
+        result = set()
+        for row in by_name.get(name, []):
+            if row is skip:
+                continue
+            info = row.get("model_info") or {}
+            result.add(str(info.get("mode") or "chat").lower())
+        return result
+
+    changes: list[dict] = []
+    for row in rows:
+        info = row.get("model_info") or {}
+        marker = next(
+            (field for field, value in owners.items() if info.get(field) == value),
+            None,
+        )
+        if marker is None:
+            continue
+        name = str(row.get("model_name") or "")
+        match = re.match(r"^(.+)-([0-9]+)$", name)
+        if not match:
+            continue
+        base = match.group(1)
+        upstream = str(
+            info.get("cliproxy_upstream_model")
+            or info.get("credential_auto_sync_model_id")
+            or ""
+        )
+        upstream = upstream.split(":", 1)[0]
+        identity = upstream.rsplit("/", 1)[-1]
+        base_norm = _normalized_name(base)
+        identity_keys = {_normalized_name(identity), _normalized_name(upstream)}
+        # A counter suffix was appended to the plain name of *this* upstream
+        # model. A genuine model id ending in digits (grok-4-6, a date, an
+        # image generation number) has its own identity and must be preserved.
+        if base_norm not in identity_keys:
+            continue
+        mode = str(info.get("mode") or "chat").lower()
+        existing = modes(base, skip=row)
+        if base in by_name and existing and mode not in existing:
+            target = f"{base}-{mode.replace('_', '-')}"
+        else:
+            target = base
+        if target == name:
+            continue
+        identifier = info.get("id")
+        if not identifier:
+            continue
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"model_name": target},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": name, "deployment": identifier,
+                    "action": "failed", "to": target,
+                    "detail": f"error_{result['error_status']}",
+                })
+                continue
+        changes.append({
+            "model": name, "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "from": name, "to": target,
+        })
+    return changes
+
+
+def router_member_names(row: dict) -> list[str]:
+    """Return the model groups a complexity router can dispatch to."""
+    params = row.get("litellm_params") or {}
+    config = params.get("complexity_router_config")
+    if not isinstance(config, dict):
+        config = {}
+    members: list[str] = []
+    tiers = config.get("tiers")
+    if isinstance(tiers, dict):
+        for value in tiers.values():
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for item in values:
+                if isinstance(item, str) and item:
+                    members.append(item)
+                elif isinstance(item, dict):
+                    name = item.get("model") or item.get("model_name")
+                    if isinstance(name, str) and name:
+                        members.append(name)
+    for key in ("default_model", "fallback_tier"):
+        value = config.get(key)
+        if isinstance(value, str) and value and key == "default_model":
+            members.append(value)
+    value = params.get("complexity_router_default_model")
+    if isinstance(value, str) and value:
+        members.append(value)
+    return list(dict.fromkeys(members))
+
+
+def router_metadata_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
+    """Neutralize foreign model metadata on routers and maximize router limits.
+
+    A router is not a model deployment: directory tool claims, parameter-source
+    fields and measured traffic rates describe some other row. LiteLLM's update
+    endpoint merges ``model_info`` and ignores null deletion, so foreign fields
+    are overwritten with neutral values instead of removed: no tool support, an
+    unknown tool claim with a router reason, and no parameter list. Its ``rpm``
+    and ``tpm`` are the maximized capacity of the groups it dispatches to (the
+    largest stated or measured rate among its members), never the router's own
+    summed traffic.
+    """
+    from .limits import is_router
+
+    neutral = {
+        "tool_calling_advertised": {
+            "status": "unknown", "verified": False,
+            "reason": "router_metadata_not_model",
+        },
+        "supports_function_calling": False,
+        "supports_function_calling_source": {},
+        "supported_parameters": [],
+        "supported_openai_params": [],
+        "supported_parameters_source": {},
+        "supported_parameters_fetched_at": [],
+        "supported_parameters_match_confidence": [],
+        "pricing_overrides": [],
+    }
+    by_group: dict[str, list[dict]] = {}
+    for row in rows:
+        if isinstance(row, dict) and not is_router(row):
+            name = str(row.get("model_name") or "")
+            if name:
+                by_group.setdefault(name, []).append(row)
+    changes = []
+    for row in rows:
+        if not isinstance(row, dict) or not is_router(row):
+            continue
+        info = row.get("model_info") or {}
+        identifier = info.get("id")
+        if not identifier:
+            continue
+        members = router_member_names(row)
+        member_rows = [
+            member for group in members for member in by_group.get(group, [])
+        ]
+        clean = {
+            key: value for key, value in info.items()
+            if value is not None and key not in neutral
+        }
+        changed_fields: list[str] = []
+        for field, value in neutral.items():
+            if field in info and info.get(field) != value:
+                clean[field] = value
+                changed_fields.append(field)
+        for field in ("rpm", "tpm"):
+            values = []
+            for member in member_rows:
+                value = (member.get("model_info") or {}).get(field)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                    values.append(value)
+            if not values:
+                continue
+            best = max(values)
+            target = int(best) if float(best).is_integer() else best
+            if info.get(field) != target:
+                clean[field] = target
+                changed_fields.append(field)
+            else:
+                clean[field] = info.get(field)
+        out_cap = info.get("max_output_tokens")
+        if isinstance(out_cap, int) and not isinstance(out_cap, bool) and out_cap > 0:
+            if info.get("max_tokens") != out_cap:
+                clean["max_tokens"] = out_cap
+                changed_fields.append("max_tokens")
+        if not changed_fields:
+            continue
+        if clean.get("id") != identifier:
+            clean["id"] = identifier
+        if apply:
+            result = client.patch(
+                f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
+                {"model_info": clean},
+            )
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                changes.append({
+                    "model": row.get("model_name"), "deployment": identifier,
+                    "action": "failed", "detail": f"error_{result['error_status']}",
+                })
+                continue
+        changes.append({
+            "model": row.get("model_name"), "deployment": identifier,
+            "action": "updated" if apply else "would_update",
+            "fields": sorted(set(changed_fields)), "members": members,
+        })
+    return changes
 
 def provider_prefix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
     """Ensure every deployment's model string names a provider.
@@ -161,6 +448,33 @@ def provider_prefix_pass(client, rows: list[dict], apply: bool = False) -> list[
     return changes
 
 
+def _normalized_name(value) -> str:
+    """Canonical comparison key for model spelling differences (dot/hyphen)."""
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+
+
+def _identity_keys(row: dict) -> list[str]:
+    """Raw and normalized identities a deployment can be matched by."""
+    info = row.get("model_info") or {}
+    params = row.get("litellm_params") or {}
+    raw = [
+        str(row.get("model_name") or ""),
+        str(params.get("model") or "").rsplit("/", 1)[-1],
+        str(info.get("base_model") or ""),
+        str(row.get("model_name") or "").split("/")[-1],
+    ]
+    keys: list[str] = []
+    for item in raw:
+        item = item.strip().lower()
+        if not item:
+            continue
+        keys.append(item)
+        normalized = _normalized_name(item)
+        if normalized and normalized not in keys:
+            keys.append(normalized)
+    return keys
+
+
 def context_sync_pass(client, rows: list[dict], prices: dict | None = None,
                       apply: bool = False) -> list[dict]:
     """Fill missing context windows from LiteLLM's own model catalogue.
@@ -169,17 +483,31 @@ def context_sync_pass(client, rows: list[dict], prices: dict | None = None,
     ``max_input_tokens``, so the pool treats them as below the 128k floor.
     LiteLLM's price/context map is keyed by model name; a tail match is enough
     because the gateway often stores a provider-prefixed variant of the same
-    model. Only a missing window is touched, so an operator's explicit value
-    wins.
+    model. Model spelling (``gpt-6.2`` vs ``gpt-6-2``) is normalized, and a
+    sibling registry row with a measured window is used when the price map has
+    no entry yet. Only a missing window is touched, so an operator's explicit
+    value wins.
     """
     by_tail: dict[str, int] = {}
+    by_normalized: dict[str, int] = {}
     for key, entry in (prices or {}).items():
         if not isinstance(entry, dict):
             continue
         value = entry.get("max_input_tokens")
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             continue
-        by_tail.setdefault(str(key).split("/")[-1], value)
+        tail = str(key).split("/")[-1]
+        by_tail.setdefault(tail, value)
+        by_normalized.setdefault(_normalized_name(tail), value)
+
+    observed: dict[str, int] = {}
+    for row in rows:
+        info = row.get("model_info") or {}
+        value = info.get("max_input_tokens")
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            continue
+        for key in _identity_keys(row):
+            observed.setdefault(key, value)
 
     changes = []
     for row in rows:
@@ -191,8 +519,22 @@ def context_sync_pass(client, rows: list[dict], prices: dict | None = None,
         identifier = info.get("id")
         if not identifier:
             continue
-        tail = str(row.get("model_name") or "").split("/")[-1]
-        value = by_tail.get(tail)
+        keys = _identity_keys(row)
+        value = None
+        for key in keys:
+            value = by_tail.get(key)
+            if value is not None:
+                break
+        if value is None:
+            for key in keys:
+                value = by_normalized.get(_normalized_name(key))
+                if value is not None:
+                    break
+        if value is None:
+            for key in keys:
+                value = observed.get(key)
+                if value is not None:
+                    break
         if value is None:
             continue
         if apply:
@@ -283,6 +625,10 @@ MODALITY_COST_FIELDS = (
     "input_cost_per_audio_per_second",
 )
 ALL_COST_FIELDS = TOKEN_COST_FIELDS + MODALITY_COST_FIELDS
+
+def _cost_key(key: str) -> bool:
+    """Any LiteLLM cost field, including OCR/page and video resolution rates."""
+    return isinstance(key, str) and "cost" in key.lower()
 ROUTING_NAME_SUFFIXES = ("-openrouter", "-nim")
 
 
@@ -297,10 +643,18 @@ def _finite_nonneg(value) -> float | None:
 
 
 def _extract_costs(entry: dict) -> dict[str, float]:
-    """Collect recognized finite cost fields without inventing missing prices."""
+    """Collect every finite cost field the catalogue publishes.
+
+    The old allow-list dropped OCR (``ocr_cost_per_page``), annotation and
+    resolution-specific video rates, so a priced deployment stayed unpriced
+    solely because its unit was not per token.  Any numeric cost key is a
+    measurement; non-cost metadata is ignored.
+    """
     costs: dict[str, float] = {}
-    for field in ALL_COST_FIELDS:
-        val = _finite_nonneg(entry.get(field))
+    for field, raw in entry.items():
+        if not _cost_key(field):
+            continue
+        val = _finite_nonneg(raw)
         if val is not None:
             costs[field] = val
     return costs
@@ -308,11 +662,15 @@ def _extract_costs(entry: dict) -> dict[str, float]:
 
 def _has_any_cost(info: dict) -> bool:
     """Check whether registry metadata contains at least one usable cost measurement."""
-    return any(_finite_nonneg(info.get(field)) is not None for field in ALL_COST_FIELDS)
+    return any(
+        _cost_key(field) and _finite_nonneg(raw) is not None
+        for field, raw in info.items()
+    )
 
 
 def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
-                  tail_index: dict[str, list[tuple[str, dict]]]) -> tuple[str | None, dict[str, float] | None]:
+                  tail_index: dict[str, list[tuple[str, dict]]],
+                  normalized_index: dict[str, list[tuple[str, dict]]] | None = None) -> tuple[str | None, dict[str, float] | None]:
     """Resolve route prices from configured zero-cost rules or ordered catalogue matches."""
     params = row.get("litellm_params") or {}
     info = row.get("model_info") or {}
@@ -365,6 +723,20 @@ def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
                 score -= 1
             candidates.append((score, orig_key, entry))
 
+    # 4. Normalized tail matches handle spelling differences (gpt-6.2 vs gpt-6-2).
+    for tail in tails:
+        for orig_key, entry in (normalized_index or {}).get(_normalized_name(tail), ()):
+            entry_prov = str(entry.get("litellm_provider") or "").lower()
+            entry_mode = str(entry.get("mode") or "chat").lower()
+            score = 11
+            if entry_prov and provider and entry_prov == provider:
+                score -= 4
+            if entry_mode == mode:
+                score -= 2
+            if entry_prov in ("openai", "anthropic", "gemini", "xai", "openrouter"):
+                score -= 1
+            candidates.append((score, orig_key, entry))
+
     if not candidates:
         return None, None
 
@@ -374,7 +746,12 @@ def _price_lookup(row: dict, exact_index: dict[str, tuple[str, dict]],
         if not costs:
             continue
         if mode in ("chat", "responses", "embedding") and not any(k in costs for k in TOKEN_COST_FIELDS):
-            continue
+            # A modality model registered without its real mode (OCR under the
+            # default chat mode, for example) still has a priced catalogue row;
+            # its page/second unit is the price, not a reason to skip it.
+            entry_mode = str(entry.get("mode") or "chat").lower()
+            if entry_mode in ("chat", "responses", "embedding"):
+                continue
         return orig_key, costs
     return None, None
 
@@ -388,6 +765,7 @@ def price_sync_pass(client, rows: list[dict], prices: dict | None = None,
     """
     exact_index: dict[str, tuple[str, dict]] = {}
     tail_index: dict[str, list[tuple[str, dict]]] = {}
+    normalized_index: dict[str, list[tuple[str, dict]]] = {}
     for key, entry in (prices or {}).items():
         if not isinstance(entry, dict):
             continue
@@ -397,6 +775,21 @@ def price_sync_pass(client, rows: list[dict], prices: dict | None = None,
         exact_index.setdefault(low, (str(key), entry))
         tail = low.rsplit("/", 1)[-1]
         tail_index.setdefault(tail, []).append((str(key), entry))
+        normalized_index.setdefault(_normalized_name(tail), []).append((str(key), entry))
+
+    # A sibling registry row already priced the same model on another provider
+    # or credential. It is a measurement, so use it when the price map is cold.
+    for existing_row in rows:
+        info = existing_row.get("model_info") or {}
+        params = existing_row.get("litellm_params") or {}
+        observed_costs = _extract_costs(info) or _extract_costs(params)
+        if not observed_costs:
+            continue
+        observed_entry = {**observed_costs, "mode": info.get("mode") or "chat"}
+        for identity in _identity_keys(existing_row):
+            normalized_index.setdefault(identity, []).append(
+                (str(existing_row.get("model_name") or identity), observed_entry)
+            )
 
     changes = []
     for row in rows:
@@ -405,7 +798,7 @@ def price_sync_pass(client, rows: list[dict], prices: dict | None = None,
         model_str = str(params.get("model") or "")
         if (
             not model_name
-            or model_name in ROUTERS
+            or is_router(row)
             or model_name.startswith("__")
             or model_str.startswith("auto_router/")
         ):
@@ -417,7 +810,9 @@ def price_sync_pass(client, rows: list[dict], prices: dict | None = None,
         if not identifier:
             continue
 
-        matched_key, costs = _price_lookup(row, exact_index, tail_index)
+        matched_key, costs = _price_lookup(
+            row, exact_index, tail_index, normalized_index
+        )
         if not costs:
             continue
 
@@ -649,11 +1044,9 @@ def exempt_router_cooldowns(client, rows: list[dict], home: Path,
     ``model_info`` because that key wins over ``litellm_params`` and survives the
     planner's own patches.
     """
-    from .tiers import ROUTERS
-
     routers = [
         row for row in rows
-        if row.get("model_name") in ROUTERS
+        if is_router(row)
         and (row.get("model_info") or {}).get("id")
     ]
     to_patch = [

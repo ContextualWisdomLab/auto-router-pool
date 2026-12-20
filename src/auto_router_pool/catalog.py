@@ -41,7 +41,17 @@ MAX_DEPLOYMENTS = 1024
 
 DECISION_WORDS = ("decision model", "systemone")
 SEARCH_ENDPOINT = "/v1/search"
-ROUTING_SUFFIXES = ("-openrouter", "-nim")
+ROUTING_SUFFIXES = (
+    "-openrouter",
+    "-nim",
+    "-experiential",
+    "-experientiallabs",
+    "-cliproxy",
+    "-cliproxyapi",
+    "-vertex",
+    "-bedrock",
+    "-azure",
+)
 COMPATIBLE = {"openai", "xai", "moonshot", "deepseek", "zai", "cognition"}
 PUBLISHERS = {
     "openai": ("OpenAI", "openai"), "anthropic": ("Anthropic", "anthropic"),
@@ -381,6 +391,15 @@ def prompt_cache_drop(params: dict) -> dict:
     return {**params, "additional_drop_params": drop + [DROP_PARAM]}
 
 
+def is_anthropic_provider(params: dict) -> bool:
+    """Whether a deployment routes through LiteLLM's native Anthropic transport."""
+    provider = str(params.get("custom_llm_provider") or "").strip().lower()
+    if provider == "anthropic":
+        return True
+    model = str(params.get("model") or "").strip().lower()
+    return model.startswith("anthropic/")
+
+
 def reasoning_effort_allowed(params: dict, info: dict) -> dict:
     """Let LiteLLM pass ``reasoning_effort`` when metadata declares it.
 
@@ -390,17 +409,33 @@ def reasoning_effort_allowed(params: dict, info: dict) -> dict:
     Registering that metadata without allowing the parameter leaves a tier
     whose every request fails. An explicit ``supported_openai_params`` list
     without ``reasoning_effort`` is negative evidence and stays respected.
+
+    Native Anthropic deployments are the exception: LiteLLM already translates
+    ``reasoning_effort`` into ``thinking`` / ``output_config.effort`` on that
+    transport, and putting ``reasoning_effort`` in ``allowed_openai_params``
+    triggers ``apply_openai_param_overrides`` to also forward the raw field
+    verbatim, which Anthropic rejects with ``400 Extra inputs are not
+    permitted``. Strip it there instead of adding it.
     """
+    allowed = [
+        item for item in (params.get("allowed_openai_params") or [])
+        if isinstance(item, str)
+    ]
+    if is_anthropic_provider(params):
+        if REASONING_PARAM not in allowed:
+            return params
+        return {
+            **params,
+            "allowed_openai_params": [
+                item for item in allowed if item != REASONING_PARAM
+            ],
+        }
     declared = info.get("supported_openai_params")
     if isinstance(declared, list) and declared:
         if REASONING_PARAM not in {str(item) for item in declared}:
             return params
     elif info.get("supports_reasoning") is not True and not info.get("reasoning_effort_levels"):
         return params
-    allowed = [
-        item for item in (params.get("allowed_openai_params") or [])
-        if isinstance(item, str)
-    ]
     if REASONING_PARAM in allowed:
         return params
     return {**params, "allowed_openai_params": allowed + [REASONING_PARAM]}
@@ -529,7 +564,8 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=(), removed=(), banned=()) -> list[tuple[str, dict]]:
+         retired=(), removed=(), banned=(), *, strict: bool = True,
+         ambiguous: list[str] | None = None) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones
@@ -541,13 +577,27 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     retired = set(retired) | set(removed)
     banned = set(banned)
     planned: list[tuple[str, dict]] = []
-    planned_names: set[str] = set()
+    planned_names: set[tuple[str, str]] = set()
+    planned_orders: dict[str, int] = {}
     creates = 0
+    public_folded = {str(key).lower(): value for key, value in public.items()}
+    auth_folded = {str(value).lower() for value in auth_ids}
     for slug in sorted(auth_ids):
         if slug in retired:
             continue
         entry = public.get(slug)
-        public_slug = strip_routing_suffix(slug)
+        if entry is None:
+            entry = public_folded.get(str(slug).lower())
+        free = slug.endswith(":free")
+        # A free route for a model already served under its base slug belongs
+        # to the same group: suffix is not identity, and ``order`` picks the
+        # first route. The base slug supplies the canonical group name.
+        base_slug = slug.removesuffix(":free") if free else ""
+        public_slug = (
+            strip_routing_suffix(base_slug)
+            if free and base_slug.lower() in auth_folded
+            else strip_routing_suffix(slug)
+        ).lower()
         # The authenticated endpoint may qualify an id with its provider
         # (``openai/gpt-5``) while the public catalogue keys the same model by
         # its canonical slug (``gpt-5``). Resolve the public row before the
@@ -556,10 +606,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if entry is None and "/" in str(slug):
             tail = str(slug).rsplit("/", 1)[-1]
             matches = [key for key in public
-                       if str(key).rsplit("/", 1)[-1] == tail]
+                       if str(key).rsplit("/", 1)[-1].lower() == tail.lower()]
             if len(matches) == 1:
                 entry = public[matches[0]]
-                public_slug = strip_routing_suffix(matches[0])
+                public_slug = strip_routing_suffix(matches[0]).lower()
         if public_slug in banned or slug in banned:
             continue
         # The retirement and removal ledgers name groups, not upstream ids, so a
@@ -570,11 +620,13 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
         # and the base entry supplies the metadata, so only derive that case.
-        free = slug.endswith(":free")
         if entry is None:
-            if not free or slug.removesuffix(":free") not in public:
+            base_key = slug.removesuffix(":free")
+            if not free or (base_key not in public and base_key.lower() not in public_folded):
                 continue
-            entry = public[slug.removesuffix(":free")]
+            entry = public.get(base_key) or public_folded.get(base_key.lower())
+        if entry is None:
+            continue
         model = entry.get("model") or {}
         batch = batch_endpoint(entry)
         provider_route = batch_route(entry) if batch else route(entry)
@@ -590,18 +642,34 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if media is None and "text" not in outputs:
             continue
 
-        same = [row for row in rows if row.get("model_name") == public_slug]
+        same = [
+            row for row in rows
+            if str(row.get("model_name") or "").casefold() == public_slug.casefold()
+        ]
+
+        def route_for(row):
+            route = str((row.get("litellm_params") or {}).get("model") or "")
+            return not route or route == slug or route.endswith("/" + slug)
+
         owned = [
             row for row in same
-            if (row.get("model_info") or {}).get(OWNER) == OWNER
+            if (row.get("model_info") or {}).get(OWNER) == OWNER and route_for(row)
         ]
         legacy = [
             row for row in same
             if (row.get("model_info") or {}).get("experientiallabs_sync") == LEGACY_OWNER
             and (row.get("litellm_params") or {}).get("litellm_credential_name") == CREDENTIAL
+            and route_for(row)
         ]
         if len(owned) > 1 or len(legacy) > 1:
-            raise ValueError("ambiguous owned route for " + slug)
+            if strict:
+                raise ValueError("ambiguous owned route for " + slug)
+            # Duplicate owned rows are registry debt, not a reason to abandon
+            # every other catalogue model. Report the group so dedupe can
+            # resolve it; a strict caller still gets the error.
+            if ambiguous is not None:
+                ambiguous.append(slug)
+            continue
         # Media deployments are not probed, so a second route cannot be proven
         # alive the way a chat guest is. A media group registered by someone
         # else is left alone; one this stage owns is still updated in place.
@@ -613,14 +681,16 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         previous = (owned or legacy or (same if batch else []) or [None])[0]
         if previous is None:
             order = max(
-                (
+                [
                     row.get("litellm_params", {}).get("order", 1)
                     for row in same
-                ),
+                ]
+                + [planned_orders.get(public_slug, 0)],
                 default=0,
             ) + 1
         else:
             order = previous.get("litellm_params", {}).get("order", 1)
+        planned_orders[public_slug] = max(planned_orders.get(public_slug, 0), int(order))
 
         publisher, transport = resolve_publisher(slug, model, provider_route, prices)
         if not isinstance(transport, str) or not transport:
@@ -739,9 +809,10 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         params = reasoning_effort_allowed(params, info)
         if previous:
             info["id"] = previous.get("model_info", {}).get("id")
-        if public_slug in planned_names:
+        route_key = (public_slug, str(params.get("model") or ""))
+        if route_key in planned_names:
             continue
-        planned_names.add(public_slug)
+        planned_names.add(route_key)
         body = {"model_name": public_slug, "litellm_params": params, "model_info": info}
         if previous and info.get("id"):
             action = "unchanged" if _same(previous, body) else "update"
@@ -1140,7 +1211,6 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
     except RuntimeError as error:
         category = str(error)
         if category in {"credential_unavailable", "credentials_unavailable",
@@ -1152,6 +1222,23 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
     except (OSError, ValueError, urllib.error.URLError):
         return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+    ambiguous: list[str] = []
+    try:
+        planned = plan(
+            set(auth_ids) | batch_ids, public, rows, prices, retired, removed,
+            banned, strict=False, ambiguous=ambiguous,
+        )
+    except ValueError as error:
+        detail = str(error)
+        if detail == "registry ceiling would be exceeded":
+            return {
+                "source": "experientiallabs", "error": "registry_ceiling",
+                "rows": len(rows), "ceiling": MAX_DEPLOYMENTS,
+            }
+        return {
+            "source": "experientiallabs", "error": "catalogue_plan_failed",
+            "detail": detail,
+        }
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
@@ -1162,6 +1249,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "create": sum(action == "create" for action, _ in planned),
         "update": sum(action == "update" for action, _ in planned),
         "unchanged": sum(action == "unchanged" for action, _ in planned),
+        "ambiguous": sorted(set(ambiguous)),
         # Kept out of discovery because the upstream answered 404 for them.
         "removed_recently": sorted(removed),
     }

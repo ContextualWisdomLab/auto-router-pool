@@ -25,6 +25,7 @@ import urllib.request
 
 from . import catalog
 from . import client as client_mod
+from . import pricing
 from . import retirements
 
 PRICE_URL = (
@@ -2073,9 +2074,19 @@ for name, raw_vals, info in rows:
             base = bytez_models_base(api_base)
             record["api_base"] = base
             headers["Authorization"] = "Key " + api_key
-            req = urllib.request.Request(base + "/list/models", headers=headers)
-            with opener.open(req, timeout=20) as resp:
-                body = json.load(resp)
+            try:
+                req = urllib.request.Request(base + "/list/models", headers=headers)
+                with opener.open(req, timeout=20) as resp:
+                    body = json.load(resp)
+            except urllib.error.HTTPError as exc:
+                # Bytez' list endpoint can route the slash-less path into its
+                # model-run handler ("Expected parameter(s): modelId"). The
+                # trailing-slash path answers the catalogue shape instead.
+                if exc.code != 500:
+                    raise
+                req = urllib.request.Request(base + "/list/models/", headers=headers)
+                with opener.open(req, timeout=20) as resp:
+                    body = json.load(resp)
             models = []
             for item in body.get("output") or []:
                 if not isinstance(item, dict):
@@ -2384,10 +2395,12 @@ def _lookup_credential_price(
         return None, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, {}
 
     if isinstance(catalog_pricing, dict):
-        inp = _finite_cost(catalog_pricing.get("prompt"))
-        out = _finite_cost(catalog_pricing.get("completion"))
-        if inp is not None and out is not None:
-            return None, {"input_cost_per_token": inp, "output_cost_per_token": out}, {}
+        costs_at_now = pricing.cost_fields(catalog_pricing)
+        if (
+            "input_cost_per_token" in costs_at_now
+            and "output_cost_per_token" in costs_at_now
+        ):
+            return None, costs_at_now, {}
 
     tail = upstream_id.rsplit("/", 1)[-1].split(":", 1)[0]
     # A credential names its vendor (``MistralAI``), while the public price map
@@ -2482,7 +2495,7 @@ def plan_credential_models(
     max_per_credential: int = CREDENTIAL_PER_CAP,
 ) -> list[tuple[str, dict]]:
     """Plan LiteLLM deployments for eligible models discovered on a credential."""
-    if not isinstance(existing, list) or len(existing) > CREDENTIAL_MAX:
+    if not isinstance(existing, list):
         raise ValueError("invalid registry or registry exceeds its ceiling")
     prices = prices or {}
     retired = retired or set()
@@ -2514,7 +2527,7 @@ def plan_credential_models(
 
     candidates: list[dict] = []
     seen_ids: set[str] = set()
-    tail_counts: dict[str, int] = {}
+    tail_stems: dict[str, set[str]] = {}
     for model in models:
         if not isinstance(model, dict):
             continue
@@ -2528,13 +2541,15 @@ def plan_credential_models(
             continue
         seen_ids.add(uid)
         tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
-        tail_counts[tail] = tail_counts.get(tail, 0) + 1
+        tail_stems.setdefault(tail, set()).add(uid.split(":", 1)[0])
         candidates.append({**model, "id": uid, "mode": mode})
 
     # Prefer chat models ahead of embeddings, sorted deterministically, bounded by cap.
     candidates.sort(key=lambda item: (0 if item["mode"] == "chat" else 1, item["id"]))
     candidates = candidates[:max_per_credential]
-    colliding_tails = {t for t, count in tail_counts.items() if count > 1}
+    # Different vendors sharing a tail need a vendor-prefixed group; a paid
+    # route and its own ``:free``/tagged variants are one tail, one group.
+    colliding_tails = {t for t, stems in tail_stems.items() if len(stems) > 1}
 
     # Never re-introduce an upstream model on the same host when every existing
     # deployment for that exact (host, upstream_id) is already blocked (for
@@ -2563,6 +2578,7 @@ def plan_credential_models(
     by_name: dict[str, list[dict]] = {}
     owned_by_id: dict[str, list[dict]] = {}
     owned_names: set[str] = set()
+    owned_stems: dict[str, set[str]] = {}
     for row in existing:
         name = row.get("model_name")
         if not isinstance(name, str) or not name:
@@ -2577,9 +2593,11 @@ def plan_credential_models(
             uid = info.get("credential_auto_sync_model_id")
             if isinstance(uid, str):
                 owned_by_id.setdefault(uid, []).append(row)
+                owned_stems.setdefault(name, set()).add(uid.split(":", 1)[0])
 
     planned: list[tuple[str, dict]] = []
-    allocated: set[str] = set()
+    planned_orders: dict[str, int] = {}
+    allocated: dict[str, str] = {}
     creates = 0
     for model in candidates:
         uid = model["id"]
@@ -2603,12 +2621,22 @@ def plan_credential_models(
                 continue
             if eff_host and (eff_host, uid.casefold()) in blocked_only_on_host:
                 continue
-            if public in allocated or public in owned_names:
-                public, suffix = stem, 2
-                while public in by_name or public in allocated:
-                    public = f"{stem}-{suffix}"
-                    suffix += 1
-            allocated.add(public)
+            stem_id = uid.split(":", 1)[0]
+            collision = (
+                public in allocated and allocated[public] != stem_id
+            ) or (
+                public in owned_names and public not in allocated
+                and stem_id not in owned_stems.get(public, set())
+            )
+            if collision:
+                # A numeric suffix makes one model look like two. Keep the
+                # canonical upstream path qualified with double underscores
+                # instead; it is unique and never invents a counter.
+                qualified = uid.split(":", 1)[0].replace("/", "__")
+                if not qualified or (qualified in by_name and qualified not in owned_names):
+                    continue
+                public = qualified
+            allocated[public] = stem_id
         same = by_name.get(public, [])
 
         orders = []
@@ -2622,8 +2650,9 @@ def plan_credential_models(
             orders.append(order)
         prev_order = previous["litellm_params"].get("order") if previous else None
         order = prev_order if isinstance(prev_order, int) and not isinstance(prev_order, bool) else (
-            (max(orders) if orders else 0) + 1
+            max(orders + [planned_orders.get(public, 0)]) + 1
         )
+        planned_orders[public] = max(planned_orders.get(public, 0), order)
 
         base_model, costs, price_limits = _lookup_credential_price(
             uid, public, prefix, provider, model.get("pricing"), prices,
@@ -2638,6 +2667,9 @@ def plan_credential_models(
             "credential_auto_sync_source": credential,
             "credential_auto_sync_model_id": uid,
         })
+        schedule = pricing.override_metadata(model.get("pricing"))
+        if schedule is not None:
+            info["pricing_overrides"] = schedule
         if mode == "search":
             info["supported_endpoints"] = [catalog.SEARCH_ENDPOINT]
         if base_model and not info.get("base_model"):
@@ -2677,7 +2709,15 @@ def plan_credential_models(
             creates += 1
         planned.append((action, body))
 
-    if len(existing) + creates > CREDENTIAL_MAX:
+    # The ceiling bounds this credential's own auto-synced family. Comparing it
+    # with the whole registry disabled discovery once the pool grew past the
+    # limit: every new credential reported the ceiling error and added nothing.
+    owned_total = sum(
+        1 for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and (row.get("model_info") or {}).get("credential_auto_sync") == CREDENTIAL_OWNER
+    )
+    if owned_total + creates > CREDENTIAL_MAX:
         raise ValueError("registry ceiling would be exceeded")
     return planned
 
@@ -2821,6 +2861,7 @@ def sync_unused_credentials(
             reverted_models: list[dict] = []
             unhealthy_models: list[dict] = []
             create_failures: list[dict] = []
+            update_failures: list[dict] = []
             for action, body in planned:
                 uid = body["model_info"]["credential_auto_sync_model_id"]
                 mode = body["model_info"].get("mode", "chat")
@@ -2870,10 +2911,13 @@ def sync_unused_credentials(
                         f"/model/{urllib.parse.quote(identifier, safe='')}/update", body
                     )
                     if res.get("error_status") is not None:
-                        raise RuntimeError(
-                            f"gateway refused credential update for {body['model_name']}: "
-                            f"status {res['error_status']}"
-                        )
+                        # One slow/failing deployment must not stop discovery
+                        # for every remaining model and credential in this run.
+                        update_failures.append({
+                            "model": body["model_name"], "id": uid,
+                            "reason": f"update_{res['error_status']}",
+                        })
+                        continue
                     updated += 1
             summary.update({
                 "created": created,
@@ -2883,6 +2927,7 @@ def sync_unused_credentials(
                 "reverted_models": reverted_models,
                 "unhealthy_models": unhealthy_models,
                 "create_failures": create_failures,
+                "update_failures": update_failures,
             })
             total_created += created
             total_updated += updated
@@ -3080,16 +3125,18 @@ def _stealth_card(model: dict) -> tuple[dict, dict]:
     expiry = model.get("expiration_date")
     if isinstance(expiry, str) and expiry.strip():
         info[STEALTH_EXPIRY_FIELD] = expiry.strip()[:40]
-    pricing = model.get("pricing") or {}
+    card_pricing = model.get("pricing") or {}
     costs: dict[str, float] = {}
-    if isinstance(pricing, dict):
-        prompt = _finite_cost(pricing.get("prompt"))
-        completion_cost = _finite_cost(pricing.get("completion"))
-        if prompt is not None and completion_cost is not None:
-            costs = {
-                "input_cost_per_token": prompt,
-                "output_cost_per_token": completion_cost,
-            }
+    if isinstance(card_pricing, dict):
+        costs_at_now = pricing.cost_fields(card_pricing)
+        if (
+            "input_cost_per_token" in costs_at_now
+            and "output_cost_per_token" in costs_at_now
+        ):
+            costs = costs_at_now
+        schedule = pricing.override_metadata(card_pricing)
+        if schedule is not None:
+            info["pricing_overrides"] = schedule
     return info, costs
 
 

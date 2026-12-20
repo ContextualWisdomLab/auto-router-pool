@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from typing import AbstractSet
 import subprocess
 import time
@@ -25,7 +26,9 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+from . import jsonstore
 from .extra_catalogs import litellm_container, retired_names
+from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, batch_models, input_window
 
 MARKER = "auto_pool_quarantined"
@@ -61,45 +64,115 @@ def health_many(health, model_ids, workers: int = 8) -> list:
         return list(pool.map(health, ids))
 
 
-def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
-    """Align whole credentials with LiteLLM's budget verdict.
+def _billing_class(row: dict) -> str:
+    """Classify a deployment's billing bucket from declared token prices.
 
-    A budget is enforced per key, so one budget-exceeded deployment proves every
-    deployment sharing that credential is unusable -- including ones a sibling
-    model group would otherwise hide, because a probe of the group may be served
-    by a different key. ``health`` is called with a deployment id; the health
-    route answers for blocked deployments too, so nothing has to be unblocked
-    just to learn the credential's state.
+    Never inspect a name suffix such as ``:free`` (ADR 0003). Only explicitly
+    zero input and output prices form the ``free`` bucket so a mixed credential
+    like OpenRouter cannot let a zero-cost canary hide paid 402 exhaustion, nor
+    let paid exhaustion block zero-cost routes.
+    """
+    info = row.get("model_info") or {}
+    pin = info.get("input_cost_per_token")
+    pout = info.get("output_cost_per_token")
+    if (
+        isinstance(pin, (int, float)) and not isinstance(pin, bool)
+        and isinstance(pout, (int, float)) and not isinstance(pout, bool)
+        and pin == 0 and pout == 0
+    ):
+        return "free"
+    return "paid"
+
+
+BUDGET_CANARY_LIMIT = 3
+DEFINITIVE_BUDGET_STATES = frozenset(
+    {"ok", "budget_exceeded", "credits_exhausted", "rate_limited"}
+)
+
+
+def _budget_canaries(group: list[dict], limit: int = BUDGET_CANARY_LIMIT) -> list[str]:
+    """Choose ordered fallback canaries for a credential billing bucket.
+
+    A mis-registered audio or OCR model labeled ``mode=chat`` (e.g.,
+    ``deepgram-nova-2`` or ``mistral-ocr-3``) answers 400 ``unhealthy`` and
+    previously masked credential-wide credit exhaustion for hundreds of live
+    chat models. Prefer real chat models declaring the pool context floor, and
+    keep up to ``limit`` distinct groups so an inconclusive ``unhealthy``
+    answer falls through to another model in the same bucket.
+    """
+    ordered = sorted(
+        group,
+        key=lambda row: (
+            str((row.get("model_info") or {}).get("mode") or "chat")
+            not in ("chat", "completion"),
+            input_window(
+                [row], str(row.get("model_name") or ""), include_blocked=True
+            ) < MIN_INPUT_TOKENS,
+            bool((row.get("model_info") or {}).get("blocked")),
+            (row.get("litellm_params") or {}).get("order", 1),
+            str(row.get("model_name") or ""),
+            str((row.get("model_info") or {}).get("id") or ""),
+        ),
+    )
+    selected: list[str] = []
+    seen_groups: set[str] = set()
+    for row in ordered:
+        name = str(row.get("model_name") or "")
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier or name in seen_groups:
+            continue
+        seen_groups.add(name)
+        selected.append(identifier)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
+    """Align credential billing buckets with LiteLLM's budget/credit verdict.
+
+    A budget or credit balance is enforced per key (and for mixed providers like
+    OpenRouter, only paid routes consume credits while zero-cost routes keep
+    answering). Partition each credential by ``_billing_class(row)`` derived
+    from ``model_info`` pricing (never from a ``:free`` suffix) so one
+    exhausted canary blocks every sibling in that billing bucket without hiding
+    exhaustion behind a free canary or blocking zero-cost routes.
 
     Only this sweep's own marker is lifted on recovery. A deployment blocked for
     another reason without the marker is adopted into the budget marker (the
     proof is direct), so its recovery can be automated as well.
     """
-    groups: dict[str, list[dict]] = {}
+    groups: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
         credential = (row.get("litellm_params") or {}).get("litellm_credential_name")
         if credential and (row.get("model_info") or {}).get("id"):
-            groups.setdefault(credential, []).append(row)
+            groups.setdefault((credential, _billing_class(row)), []).append(row)
 
-    credentials = sorted(groups)
-    canaries = {
-        credential: min(
-            groups[credential],
-            key=lambda row: (
-                str((row.get("model_info") or {}).get("mode") or "chat")
-                not in ("chat", "completion"),
-                bool((row.get("model_info") or {}).get("blocked")),
-                (row.get("litellm_params") or {}).get("order", 1),
-            ),
-        )["model_info"]["id"]
-        for credential in credentials
-    }
-    states = health_many(health, [canaries[c] for c in credentials])
+    buckets = sorted(groups)
+    canary_lists = {bucket: _budget_canaries(groups[bucket]) for bucket in buckets}
+    states_by_bucket: dict[tuple[str, str], str] = {}
+    pending = list(buckets)
+    for round_index in range(BUDGET_CANARY_LIMIT):
+        round_buckets = [
+            bucket for bucket in pending if round_index < len(canary_lists[bucket])
+        ]
+        if not round_buckets:
+            break
+        round_states = health_many(
+            health, [canary_lists[bucket][round_index] for bucket in round_buckets]
+        )
+        next_pending: list[tuple[str, str]] = []
+        for bucket, state in zip(round_buckets, round_states):
+            states_by_bucket[bucket] = state
+            if state not in DEFINITIVE_BUDGET_STATES:
+                next_pending.append(bucket)
+        pending = next_pending
+    states = [states_by_bucket.get(bucket, "unknown") for bucket in buckets]
 
     actions: list[dict] = []
-    for credential, state in zip(credentials, states):
-        group = groups[credential]
-        if state == "budget_exceeded":
+    for bucket, state in zip(buckets, states):
+        group = groups[bucket]
+        if state in ("budget_exceeded", "credits_exhausted"):
             for row in group:
                 info = row.get("model_info") or {}
                 deployment = info.get("id")
@@ -128,7 +201,7 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
                 actions.append({
                     "model": row["model_name"], "deployment": deployment,
                     "action": "adopted" if was_blocked else "blocked",
-                    "reason": "budget_exceeded",
+                    "reason": state,
                 })
         elif state == "ok":
             for row in group:
@@ -156,6 +229,80 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
     return actions
 
 
+STALE_CREDIT_MARKER = "experientiallabs_credit_blocked"
+
+
+def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False, *,
+                           operator_bans: AbstractSet[str] = frozenset(),
+                           workers: int = 8) -> list[dict]:
+    """Unblock deployments a direct health probe proves are answering.
+
+    Old credit sweeps wrote ``experientiallabs_credit_blocked`` and a plain
+    block, and several older automation paths left plain blocks behind. When
+    the account or endpoint recovers, those flags outlive the outage and remove
+    capacity an ``ok`` probe proves is available.
+
+    Only a deployment whose own health probe answers ``ok`` is recovered. A
+    credential-level budget is owned by ``budget_sweep``, and every other
+    marker is left to the sweep that wrote it; an operator ban and the manual
+    block marker are never cleared.
+    """
+    candidates: list[tuple[dict, dict]] = []
+    owned_markers = (
+        MARKER, TRIAGE_MARKER, BUDGET_MARKER, STRUCTURE_MARKER,
+        CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
+    )
+    for row in rows:
+        info = row.get("model_info") or {}
+        if not info.get("blocked") or not info.get("id"):
+            continue
+        if row.get("model_name") in operator_bans:
+            continue
+        if any(info.get(marker) for marker in owned_markers):
+            continue
+        candidates.append((row, info))
+    if not candidates:
+        return []
+    states = health_many(health, [info["id"] for _, info in candidates], workers=workers)
+    actions: list[dict] = []
+    for (row, info), state in zip(candidates, states):
+        if state != "ok":
+            continue
+        deployment = info["id"]
+        if apply:
+            result = client.post("/model/unblock", {"model_id": deployment})
+            if isinstance(result, dict) and result.get("error_status") is not None:
+                actions.append({
+                    "model": row.get("model_name"), "deployment": deployment,
+                    "action": "failed",
+                    "detail": f"unblock_{result['error_status']}",
+                })
+                continue
+            metadata = {}
+            if info.get(STALE_CREDIT_MARKER):
+                metadata[STALE_CREDIT_MARKER] = False
+            if info.get(LIVE_FAILURE_MARKER):
+                metadata.update({
+                    LIVE_FAILURE_MARKER: False,
+                    LIVE_FAILURE_AT: None,
+                    LIVE_FAILURE_REASON: None,
+                })
+            if metadata:
+                client.patch(f"/model/{deployment}/update", {"model_info": metadata})
+        info["blocked"] = False
+        if info.get(STALE_CREDIT_MARKER) is not None:
+            info[STALE_CREDIT_MARKER] = False
+        if info.get(LIVE_FAILURE_MARKER) is not None:
+            info[LIVE_FAILURE_MARKER] = False
+            info[LIVE_FAILURE_AT] = None
+            info[LIVE_FAILURE_REASON] = None
+        actions.append({
+            "model": row.get("model_name"), "deployment": deployment,
+            "action": "unblocked", "reason": "health_recovered",
+        })
+    return actions
+
+
 STRUCTURE_MARKER = "auto_pool_structure_blocked"
 
 # An upstream that refuses the *model id itself* is not a flaky deployment: the
@@ -163,6 +310,10 @@ STRUCTURE_MARKER = "auto_pool_structure_blocked"
 STRUCTURE_ERRORS = (
     "unexpected model name format",
     "model not found",
+    "model_not_found",
+    "unknown provider for model",
+    "no longer available for your account",
+    "unavailable for free",
     "no such model",
     "invalid model",
     "does not exist",
@@ -418,7 +569,13 @@ sql = (
     "    AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_effort%%') "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%prompt is too long%%' "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%context_length_exceeded%%' "
-    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%') AS permanent, "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%maximum context length%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%unknown provider%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%Context Window exceeded%%' "
+    "  AND COALESCE(metadata->'error_information'->>'error_message', '') NOT ILIKE '%%No models have context window%%' "
+    "  AND NOT (COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
+    "    AND (COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%tool_choice%%' "
+    "      OR COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%reasoning_content%%'))) AS permanent, "
     "COUNT(*) FILTER (WHERE status = 'failure' AND "
     "  COALESCE(metadata->'error_information'->>'error_code', '') IN ('400','422') "
     "  AND COALESCE(metadata->'error_information'->>'error_message', '') ILIKE '%%UnsupportedParamsError%%' "
@@ -562,9 +719,10 @@ def spend_failure_stats(
 def recent_traffic(
     client,
     window_minutes: int = IN_USE_WINDOW_MINUTES,
-    page_size: int = 1000,
-    max_pages: int = 5,
+    page_size: int = 500,
+    max_pages: int = 1,
     now: datetime | None = None,
+    use_db: bool = False,
 ) -> list[dict] | None:
     """Model groups that served real requests inside the window.
 
@@ -580,13 +738,28 @@ def recent_traffic(
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     cutoff = current - timedelta(minutes=window_minutes)
-    entries = _recent_entries(client, cutoff, page_size, max_pages, current)
+    entries = None
+    if use_db:
+        from .spend_logs import fetch, recent as recent_rows
+
+        rows = fetch(days=1, limit=2000, mode="traffic")
+        if rows is not None:
+            entries = recent_rows(rows, cutoff)
+    if entries is None:
+        entries = _recent_entries(client, cutoff, page_size, max_pages, current)
     if entries is None:
         return None
     groups: dict[str, dict] = {}
     for entry in entries:
         group = entry.get("model_group")
         if not group:
+            continue
+        # Failed attempts are not proof that the group is serving. A depleted
+        # model can be retried every minute and still fail every call; counting
+        # those rows as in-use protected it from the probe that should have
+        # quarantined it. Only successful completions are live traffic.
+        status = str(entry.get("status") or "success").lower()
+        if status not in ("success", "successful"):
             continue
         fact = groups.setdefault(
             group, {"model_group": group, "requests": 0, "last": ""}
@@ -629,7 +802,8 @@ def recent_routes(
 
 
 def _recent_entries(
-    client, cutoff: datetime, page_size: int, max_pages: int, current: datetime
+    client, cutoff: datetime, page_size: int, max_pages: int, current: datetime,
+    timeout: float = 8.0,
 ) -> list[dict] | None:
     """Spend-log rows newer than ``cutoff``, newest-first pages until exhausted."""
     found: list[dict] = []
@@ -641,7 +815,10 @@ def _recent_entries(
             "page_size": page_size,
             "exclude_internal_health_checks": "true",
         })
-        payload = client.get("/spend/logs/v2?" + params)
+        try:
+            payload = client.get("/spend/logs/v2?" + params, timeout=timeout)
+        except TypeError:
+            payload = client.get("/spend/logs/v2?" + params)
         if not isinstance(payload, dict) or payload.get("error_status") is not None:
             return None
         rows = payload.get("data") or []
@@ -691,7 +868,8 @@ def _eligible_live_models(rows: list[dict]) -> set[str]:
         for row in rows
         if not (row.get("model_info") or {}).get("blocked")
         and str((row.get("model_info") or {}).get("mode") or "chat") in ("chat", "completion")
-        and not str(row.get("model_name") or "").startswith(("__", "auto"))
+        and not is_router(row)
+        and not str(row.get("model_name") or "").startswith("__")
     ]
     names = {row["model_name"] for row in eligible} - set(batch_models(rows))
     return {name for name in names if input_window(eligible, name) >= MIN_INPUT_TOKENS}
@@ -871,6 +1049,8 @@ CLIPROXY_CREDENTIAL = "cliproxyapi-shared"
 CLIPROXY_MANUAL_BLOCK = "auto_pool_manual_block"
 CLIPROXY_UNAVAILABLE_RETRY_SECONDS = 6 * 3600
 CLIPROXY_COOLDOWN_RESET_MIN_INTERVAL = 600
+CLIPROXY_RATE_LIMIT_STATE = "cliproxy-rate-limit-state.json"
+CLIPROXY_RATE_LIMIT_GRACE_SECONDS = 60.0
 CLIPROXY_SERVICE = "agent-gateway-core.service"
 CLIPROXY_RECOVERY_MODES = frozenset({"chat", "completion", "responses"})
 
@@ -891,6 +1071,273 @@ def _is_cliproxy_cooldown(verdict: str, detail: str) -> bool:
     ):
         return True
     return False
+
+
+def _duration_seconds(value) -> float | None:
+    """Seconds from a CLIProxyAPI reset duration such as ``51h4m13s``."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0.0, float(value))
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    seconds = 0.0
+    matched = False
+    for number, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", text):
+        matched = True
+        seconds += float(number) * {"h": 3600.0, "m": 60.0, "s": 1.0}[unit]
+    return seconds if matched else None
+
+
+def _cooldown_response(status, body, headers=None) -> dict:
+    """Classify one direct CLIProxyAPI response and read its cooldown reset."""
+    text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    try:
+        payload = json.loads(text) if text else {}
+    except ValueError:
+        payload = {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {}
+    code = str(error.get("code") or "").lower()
+    message = str(error.get("message") or "").lower()
+    cooling = (
+        status == 429 or code == "model_cooldown"
+        or "cooling down" in message or "rate limit" in message
+    )
+    if not cooling:
+        return {"state": "error" if status != 200 else "ok", "status": status}
+    lower_headers = {
+        str(key).lower(): value
+        for key, value in dict(headers or {}).items()
+    }
+    reset_seconds = _duration_seconds(error.get("reset_seconds"))
+    if reset_seconds is None:
+        reset_seconds = _duration_seconds(lower_headers.get("retry-after"))
+    if reset_seconds is None:
+        reset_seconds = _duration_seconds(error.get("reset_time"))
+    return {
+        "state": "cooldown",
+        "status": status,
+        "reset_seconds": reset_seconds,
+        "retry_after": lower_headers.get("retry-after"),
+        "detail": message[:240],
+        "model": error.get("model"),
+    }
+
+
+def probe_cliproxy_cooldown(
+    base: str, api_key: str, model: str, *, timeout: float = 10.0, opener=None
+) -> dict:
+    """Ask CLIProxyAPI directly for one upstream model's current cooldown state.
+
+    The direct response carries ``Retry-After`` and ``reset_seconds`` while
+    LiteLLM's health report only carries the error text, so this is the only
+    place the expected release time can be measured. Only an already cooling
+    model is probed; a healthy model is never used to create a request.
+    """
+    root = str(base or "").strip().rstrip("/")
+    if not root:
+        return {"state": "unavailable", "detail": "cliproxy_base_missing"}
+    # The gateway container reaches the host proxy through this name; a host
+    # process must use loopback for the same listener.
+    parsed = urllib.parse.urlsplit(root)
+    if parsed.hostname == "host.docker.internal":
+        netloc = "127.0.0.1" + ((":" + str(parsed.port)) if parsed.port else "")
+        root = urllib.parse.urlunsplit((parsed.scheme or "http", netloc, parsed.path, "", ""))
+    url = root if root.endswith("/v1") else root + "/v1"
+    payload = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "stream": False,
+    }).encode()
+    request = urllib.request.Request(
+        url + "/chat/completions",
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + str(api_key or ""),
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            body = response.read() if hasattr(response, "read") else b""
+            return _cooldown_response(status, body, getattr(response, "headers", {}))
+    except urllib.error.HTTPError as error:
+        try:
+            body = error.read()
+        except Exception:
+            body = b""
+        return _cooldown_response(error.code, body, error.headers or {})
+    except (OSError, urllib.error.URLError, TimeoutError) as error:
+        return {"state": "unreachable", "detail": str(error)[:160]}
+
+
+def cliproxy_rate_limit_watch(
+    rows: list[dict],
+    health,
+    direct_probe,
+    *,
+    home: Path | None = None,
+    apply: bool = False,
+    now: float | None = None,
+    workers: int = 4,
+    grace_seconds: float = CLIPROXY_RATE_LIMIT_GRACE_SECONDS,
+) -> dict:
+    """Detect a CLIProxyAPI cooldown that outlived its own release time.
+
+    Every blocked CLIProxyAPI-owned group is checked through LiteLLM health to
+    find the ones currently reporting a cooldown. Only those are asked directly
+    for their reset seconds. State remembers the measured expected release per
+    upstream model; when a later run finds the same model still cooling after
+    that time (plus a small grace), it is reported as stuck instead of waiting
+    forever behind the blocking flag. The watcher only detects and reports; it
+    never resets the proxy or unblocks a LiteLLM deployment by itself.
+    """
+    now_ts = time.time() if now is None else float(now)
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for row in rows:
+        params = row.get("litellm_params") or {}
+        info = row.get("model_info") or {}
+        if params.get("litellm_credential_name") != credential:
+            continue
+        if not info.get("blocked") or not isinstance(info.get("id"), str):
+            continue
+        name = str(row.get("model_name") or "")
+        upstream = str(params.get("model") or "").split("/", 1)[-1]
+        if not name or not upstream:
+            continue
+        groups.setdefault(name, []).append((info["id"], upstream))
+    ordered = sorted(groups)
+    canaries = [groups[name][0][0] for name in ordered]
+    readings = health_many(health, canaries, workers=workers)
+    cooled: dict[str, dict] = {}
+    for name, reading in zip(ordered, readings):
+        verdict, detail = _parse_health(reading)
+        if not _is_cliproxy_cooldown(verdict, detail):
+            continue
+        for deployment, upstream in groups[name]:
+            entry = cooled.setdefault(upstream, {
+                "upstream": upstream, "groups": [], "deployments": [],
+            })
+            if name not in entry["groups"]:
+                entry["groups"].append(name)
+            if deployment not in entry["deployments"]:
+                entry["deployments"].append(deployment)
+
+    state_path = (Path(home) / CLIPROXY_RATE_LIMIT_STATE) if home is not None else None
+    stored = jsonstore.read(state_path, {}) if state_path is not None else {}
+    models_state = stored.get("models") if isinstance(stored, dict) else None
+    if not isinstance(models_state, dict):
+        models_state = {}
+    report = {
+        "checked_groups": len(ordered),
+        "cooling": [], "stuck": [], "cleared": [], "unmeasured": [],
+    }
+    for upstream in sorted(cooled):
+        found = cooled[upstream]
+        reading = direct_probe(upstream)
+        if not isinstance(reading, dict):
+            reading = {"state": "unmeasured"}
+        state = str(reading.get("state") or "unmeasured")
+        if state == "ok":
+            report["cleared"].append({
+                "upstream": upstream, "models": found["groups"],
+                "reason": "direct_probe_answered",
+            })
+            models_state.pop(upstream, None)
+            continue
+        if state != "cooldown":
+            report["unmeasured"].append({
+                "upstream": upstream, "models": found["groups"],
+                "reason": state,
+                "detail": reading.get("detail"),
+            })
+            continue
+        reset_seconds = reading.get("reset_seconds")
+        if isinstance(reset_seconds, (int, float)) and not isinstance(reset_seconds, bool):
+            reset_seconds = max(0.0, float(reset_seconds))
+        else:
+            reset_seconds = None
+        previous = models_state.get(upstream)
+        previous_expected = None
+        previous_last = None
+        previous_reset = None
+        if isinstance(previous, dict):
+            value = previous.get("expected_release")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                previous_expected = float(value)
+            value = previous.get("last_seen")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                previous_last = float(value)
+            value = previous.get("reset_seconds")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                previous_reset = float(value)
+        stuck = False
+        reason = None
+        overdue = None
+        if reset_seconds is not None and reset_seconds <= 0:
+            stuck = True
+            reason = "reset_already_elapsed"
+            overdue = 0.0
+        elif previous_expected is not None and now_ts > previous_expected + grace_seconds:
+            stuck = True
+            reason = "expected_release_passed_still_cooling"
+            overdue = now_ts - previous_expected
+        elif (
+            previous_last is not None and previous_reset is not None
+            and reset_seconds is not None
+        ):
+            elapsed = now_ts - previous_last
+            decrease = previous_reset - reset_seconds
+            if elapsed >= grace_seconds and decrease < elapsed - grace_seconds:
+                stuck = True
+                reason = "cooldown_countdown_not_advancing"
+                overdue = elapsed - max(0.0, decrease)
+        expected = (now_ts + reset_seconds) if reset_seconds is not None else None
+        entry = {
+            "upstream": upstream,
+            "models": found["groups"],
+            "deployments": found["deployments"],
+            "first_seen": (previous or {}).get("first_seen", now_ts)
+            if isinstance(previous, dict) else now_ts,
+            "last_seen": now_ts,
+            "reset_seconds": reset_seconds,
+            "expected_release": expected,
+            "expected_release_at": (
+                datetime.fromtimestamp(expected, timezone.utc).isoformat()
+                if expected is not None else None
+            ),
+            "stuck": stuck,
+        }
+        if reason:
+            entry["reason"] = reason
+            entry["overdue_seconds"] = overdue
+        report["cooling"].append(entry)
+        if stuck:
+            report["stuck"].append(entry)
+        models_state[upstream] = entry
+
+    stale = [key for key in models_state if key not in cooled]
+    for upstream in sorted(stale):
+        item = models_state.pop(upstream)
+        report["cleared"].append({
+            "upstream": upstream,
+            "models": (item.get("models") if isinstance(item, dict) else None) or [],
+            "reason": "no_longer_blocked",
+        })
+    report["stuck_count"] = len(report["stuck"])
+    report["state_file"] = str(state_path) if state_path is not None else None
+    if apply and state_path is not None:
+        jsonstore.write_atomic(state_path, {
+            "models": models_state,
+            "updated_at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),
+        })
+    return report
 
 
 def _wait_cliproxy_ready(base: str, timeout: float = 10.0) -> bool:
