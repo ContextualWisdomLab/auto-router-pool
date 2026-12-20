@@ -47,7 +47,7 @@ verified **on that deployment**.
 | `contract_version` | The `contracts.CONTRACT_VERSION` the evidence feeds. |
 | `frozen_at` / `revision` | When the inventory was taken and the applied config revision, when supplied. |
 | `rows[]` | One entry per registered row: hashed `deployment`, `identity_source`, `group`, `provider`, `blocked`, `eligible`, `skip`, `declared`, `operations`. |
-| `cells[]` | One entry per deployment × operation × dimension. `dimension` is `output` or `tools`; `status` is `supported`, `unsupported` or `unknown`; `reason` is always present. |
+| `cells[]` | One entry per deployment × operation × dimension. `dimension` is `output` or `tools`; `status` is `supported`, `unsupported` or `unknown`; `reason` is always present. A verified tool cell may also carry `roundtrip`, `followup`, and `serving_id_missing`. |
 | `unknowns[]` | Worklist of every unknown cell, with its reason. |
 | `unknown_rows[]` | Rows that could not be probed, with the skip reason. |
 | `totals` | Denominator-first counts, including `accounted`. |
@@ -61,7 +61,7 @@ bucket. A receipt that fails it exits non-zero.
 
 | Observation | Output cell | Tool cell |
 | --- | --- | --- |
-| Expected payload shape | `supported` | full round-trip passed → `supported` |
+| Expected payload shape | `supported` | verified tool call on the first response → `supported` |
 | `400` / `422` | `unsupported` | `unsupported` |
 | `404` | `unknown` (`withdrawn_404`) | `unknown` |
 | `429`, `5xx`, transport failure | `unknown` | `unknown` |
@@ -70,6 +70,13 @@ bucket. A receipt that fails it exits non-zero.
 
 An empty `200`, an unparseable body, a declared modality and an advertised
 function-calling flag never become `supported`.
+
+When the first pinned response verifies tool support, a follow-up with no
+serving identity keeps the `supported` verdict and sets `serving_id_missing`
+on the tool cell. A successful follow-up still records `roundtrip: true`;
+a failed, malformed, or empty follow-up keeps its cause in `followup`.
+A follow-up with a matching identity omits the flag. A follow-up served by
+another deployment makes the tool cell `unknown` with `deployment_mismatch`.
 
 ## Running it
 
@@ -90,17 +97,21 @@ remaining cells stay `not_probed`. The same output is available from
 
 ## Consumption by #49
 
-`--audit-receipt PATH` loads the receipt, writes each verified tool cell into
-`model_info.tool_calling` for the matching deployment, and then solves as usual:
+`--audit-receipt PATH` uses verified tool verdicts for the matching deployments
+when building the plan:
 
 ```bash
 auto-router-pool --audit-receipt audit.json --verify
 ```
 
-Only `supported` and `unsupported` cells are written. Declared metadata is never
-promoted, and rows the receipt does not name keep the evidence they already had.
+Receipt intake uses only `supported` and `unsupported` verdicts. Follow-up
+plumbing stays out of that evidence: the diagnostics remain in the audit JSON.
 The refresh report records how many rows the receipt touched
 (`capability_contracts.audit_receipt.applied`).
+
+The separate `--verify-tool-calling` report (`tool-calling-verification.json`)
+keeps the same diagnostics in its verified records. `--apply` on that command
+stores them alongside the verdict in the existing record.
 
 ## Public artifacts
 
