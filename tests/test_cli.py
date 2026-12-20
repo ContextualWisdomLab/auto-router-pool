@@ -78,6 +78,22 @@ class ExcludedModelsTest(unittest.TestCase):
         )
         self.assertEqual(names, ["model-a"])
 
+    def test_retired_group_is_excluded_even_when_registry_row_remains(self):
+        rows = [info_row("model-a"), info_row("retired")]
+        names = cli.filter_excluded_models(
+            ("model-a", "retired"), set(), rows, retired={"retired"},
+        )
+        self.assertEqual(names, ["model-a"])
+
+    def test_property_all_retired_candidates_are_removed(self):
+        # Property over every subset of the candidate names.
+        names = ("model-a", "model-b", "model-c")
+        rows = [info_row(name) for name in names]
+        for mask in range(1 << len(names)):
+            retired = {name for bit, name in enumerate(names) if mask & (1 << bit)}
+            kept = cli.filter_excluded_models(names, set(), rows, retired=retired)
+            self.assertEqual(set(kept), set(names) - retired)
+
 
 class CatalogueTest(unittest.TestCase):
     ROWS = [
