@@ -728,6 +728,11 @@ def roles(ladders: dict, previous: dict | None = None,
         }
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
+        if contract_dimensions is not None:
+            raise RoleAssignmentFailed(
+                "role_assignment_incomplete_constructs:"
+                + "+".join(contract_dimensions)
+            )
         return plans
     require_role_optimizer()
 
