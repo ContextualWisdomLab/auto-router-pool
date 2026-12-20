@@ -1012,6 +1012,32 @@ def parse_args(argv=None):
         "--seed-file", type=Path, default=None,
         help='JSON {"group": "deployment-id"} to unblock for --live-fallbacks',
     )
+    parser.add_argument(
+        "--headroom-check", action="store_true",
+        help="health of every Headroom instance in the Traefik service, the entrypoint and the traffic split",
+    )
+    parser.add_argument(
+        "--headroom-servers", default=None,
+        help="comma separated server URLs for the Headroom service; --apply writes them (rollback: the "
+             "check's rollback_servers)",
+    )
+    parser.add_argument(
+        "--traefik-dynamic", default=None,
+        help="Traefik dynamic file that lists the Headroom servers (env HEADROOM_TRAEFIK_DYNAMIC)",
+    )
+    parser.add_argument("--headroom-service", default="headroom", help="Traefik service and entrypoint name")
+    parser.add_argument(
+        "--headroom-entrypoint", default=None,
+        help="balancer URL (env HEADROOM_ENTRYPOINT; default: the entrypoint in the sibling traefik.yml)",
+    )
+    parser.add_argument(
+        "--headroom-access-log", default=None,
+        help="Traefik access log ('-' for stdin) to measure the per-instance split",
+    )
+    parser.add_argument(
+        "--headroom-settle", type=float, default=5.0,
+        help="seconds to wait for Traefik to reload after --headroom-servers --apply",
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="file with KEY=VALUE secrets")
     parser.add_argument("--home", type=Path, default=None, help="state, cache and backup directory")
     parser.add_argument("--prefix", default="", help="only models whose id starts with this")
@@ -1048,6 +1074,12 @@ def run(args) -> int:
             argv += ["--seed-file", str(args.seed_file)]
         argv += ["--home", str(settings.home)]
         return live_main(argv)
+    if args.headroom_check or args.headroom_servers is not None:
+        # The Headroom balance lives in Traefik, not in LiteLLM's registry: it
+        # needs neither the master key nor the solver.
+        from . import headroom
+
+        return headroom.run(args)
     missing = required_env(settings)
     if missing:
         print(json.dumps({"error": "missing environment", "names": missing}))
