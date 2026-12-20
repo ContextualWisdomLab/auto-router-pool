@@ -121,19 +121,37 @@ def atomic(path: Path, value) -> None:
 
 
 def sync_cursor_cloud(client, home: Path) -> dict:
-    """Validate and snapshot the Cursor cloud-agent catalogue with added and removed IDs."""
+    """Validate and snapshot the Cursor cloud-agent catalogue with added and removed IDs.
+
+    Every shape of the catalogue payload is validated before anything is read
+    from or written to it: a non-dict payload, missing or non-list ``items``,
+    non-dict members, members without a string id, and duplicate ids all
+    produce a bounded sanitized error record instead of raising.
+    """
     payload = client.get(CURSOR_CLOUD_PATH)
+    if not isinstance(payload, dict):
+        return {"error": "invalid_cursor_cloud_catalog"}
     if payload.get("error_status") is not None:
         return {"error": f"http_{payload['error_status']}"}
     items = payload.get("items")
     if not isinstance(items, list) or not items:
-        raise ValueError("expected the real Cursor cloud catalog, not local models")
-    ids = [item["id"] for item in items]
+        return {"error": "invalid_cursor_cloud_catalog"}
+    ids = []
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not item["id"]
+        ):
+            return {"error": "invalid_cursor_cloud_catalog_entries"}
+        ids.append(item["id"])
     if len(ids) != len(set(ids)):
-        raise ValueError("duplicate Cursor cloud model ids")
+        return {"error": "duplicate_cursor_cloud_model_ids"}
     path = home / "cursor-cloud-model-catalog.json"
     previous = json.loads(path.read_text()) if path.exists() else {}
-    old = {item.get("id") for item in previous.get("items") or []}
+    if not isinstance(previous, dict):
+        previous = {}
+    old = {item.get("id") for item in (previous.get("items") or []) if isinstance(item, dict)}
     new = set(ids)
     atomic(path, {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
