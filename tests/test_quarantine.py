@@ -1028,3 +1028,254 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
             )
             self.assertEqual(cleared["cleared"][0]["reason"], "direct_probe_answered")
             self.assertNotIn("gpt-6-astra", json.loads(state_file.read_text())["models"])
+
+    def test_upstream_codex_quota_reset_marks_smooth_cooldown_stuck(self):
+        import tempfile
+        from pathlib import Path
+
+        rows = [
+            self._cp_row("gpt-6.3-astra", "cp-astra", "openai/gpt-6.3-astra"),
+            self._cp_row("devin-gpt", "cp-devin", "openai/devin/gpt-6-luna"),
+            self._cp_row("claude-opus", "cp-claude", "anthropic/claude-opus-5-5"),
+        ]
+
+        def health(_mid):
+            return ("rate_limited", "all credentials are cooling down")
+
+        def probe(_upstream):
+            return {"state": "cooldown", "reset_seconds": 167510}
+
+        quota_calls = []
+
+        def quota_probe():
+            quota_calls.append(1)
+            return {
+                "accounts": [
+                    {
+                        "file": "codex-pro.json",
+                        "plan_type": "pro",
+                        "allowed": True,
+                        "limit_reached": False,
+                        "used_percent": 1,
+                        "reset_at": 1798323526,
+                        "model_usage": {"gpt-6.3-astra": {"available": True}},
+                    },
+                    {
+                        "file": "codex-free.json",
+                        "plan_type": "free",
+                        "allowed": False,
+                        "limit_reached": True,
+                        "used_percent": 100,
+                        "reset_at": 1798170773,
+                        "model_usage": {},
+                    },
+                ],
+                "checked": 2,
+            }
+
+        owners = {
+            "gpt-6.3-astra": "openai",
+            "devin/gpt-6-luna": "openai",
+            "claude-opus-5-5": "anthropic",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            report = quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1000, workers=1,
+                quota_probe=quota_probe, model_owners=owners,
+            )
+            # Only native openai Codex model is flagged; devin/* and anthropic are not.
+            self.assertEqual(report["stuck_count"], 1)
+            self.assertEqual(report["stuck"][0]["upstream"], "gpt-6.3-astra")
+            self.assertEqual(report["stuck"][0]["reason"], "upstream_quota_already_reset")
+            self.assertEqual(report["stuck"][0]["upstream_quota"]["account"], "codex-pro.json")
+            self.assertEqual(len(quota_calls), 1)
+
+    def test_open_free_codex_account_does_not_flag_when_pro_is_limited(self):
+        import tempfile
+        from pathlib import Path
+
+        rows = [self._cp_row("gpt-6.3-astra", "cp-astra", "openai/gpt-6.3-astra")]
+        quota = {
+            "accounts": [
+                {
+                    "file": "codex-pro.json",
+                    "plan_type": "pro",
+                    "allowed": False,
+                    "limit_reached": True,
+                    "used_percent": 100,
+                    "model_usage": {},
+                },
+                {
+                    "file": "codex-free.json",
+                    "plan_type": "free",
+                    "allowed": True,
+                    "limit_reached": False,
+                    "used_percent": 0,
+                    "model_usage": {},
+                },
+            ],
+            "checked": 2,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            report = quarantine.cliproxy_rate_limit_watch(
+                rows,
+                lambda _mid: ("rate_limited", "all credentials are cooling down"),
+                lambda _u: {"state": "cooldown", "reset_seconds": 3600},
+                home=Path(tmp), apply=False, now=1000, workers=1,
+                quota_probe=quota, model_owners={"gpt-6.3-astra": "openai"},
+            )
+            self.assertEqual(report["stuck_count"], 0)
+
+    def test_probe_codex_oauth_quota_skips_disabled_expired_and_redacts_tokens(self):
+        import io
+        import tempfile
+        import urllib.error
+        from pathlib import Path
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_headers = []
+
+        def opener(req, timeout=10.0):
+            seen_headers.append(dict(req.header_items()))
+            return _FakeResp(json.dumps({
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": 1, "reset_at": 1798323526},
+                },
+                "model_usage": {"gpt-6-astra": {"available": True}},
+            }).encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            oauth = home / "oauth"
+            oauth.mkdir()
+            secret = "eyJ-super-secret-token"
+            (oauth / "codex-active.json").write_text(json.dumps({
+                "type": "codex", "disabled": False, "access_token": secret,
+                "account_id": "acc-1", "expired": "2030-01-01T00:00:00+00:00",
+            }))
+            (oauth / "codex-disabled.json").write_text(json.dumps({
+                "type": "codex", "disabled": True, "access_token": "tok2",
+                "expired": "2030-01-01T00:00:00+00:00",
+            }))
+            (oauth / "codex-expired.json").write_text(json.dumps({
+                "type": "codex", "disabled": False, "access_token": "tok3",
+                "expired": "2020-01-01T00:00:00+00:00",
+            }))
+            (oauth / "claude-other.json").write_text(json.dumps({
+                "type": "claude", "disabled": False, "access_token": "tok4",
+            }))
+            result = quarantine.probe_codex_oauth_quota(
+                home, opener=opener, now=1797000000.0,
+            )
+            self.assertEqual(result["checked"], 1)
+            self.assertEqual(result["accounts"][0]["file"], "codex-active.json")
+            self.assertTrue(result["accounts"][0]["allowed"])
+            self.assertFalse(result["accounts"][0]["limit_reached"])
+            self.assertNotIn(secret, json.dumps(result))
+            self.assertEqual(len(seen_headers), 1)
+            self.assertEqual(seen_headers[0].get("Chatgpt-account-id"), "acc-1")
+            # Ensure io is used if HTTPError closes cleanly.
+            def failing_opener(req, timeout=10.0):
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"")
+                )
+            failed = quarantine.probe_codex_oauth_quota(
+                home, opener=failing_opener, now=1797000000.0,
+            )
+            self.assertEqual(failed["checked"], 0)
+
+    def test_heal_stuck_cliproxy_cooldowns_previews_resets_and_throttles(self):
+        import tempfile
+        from pathlib import Path
+
+        stuck_report = {
+            "stuck_count": 1,
+            "stuck": [{"upstream": "gpt-6.3-astra", "reason": "upstream_quota_already_reset"}],
+        }
+        calls = []
+
+        def fake_reset(base, *, management_key=""):
+            calls.append((base, management_key))
+            return "service_restart"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            state_file = home / quarantine.CLIPROXY_RATE_LIMIT_STATE
+            state_file.write_text(json.dumps({"models": {"gpt-6.3-astra": {"stuck": True}}}))
+
+            preview = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=False, now=1000.0,
+                reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(preview["action"], "would_reset")
+            self.assertEqual(calls, [])
+
+            healed = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1000.0,
+                min_interval=600.0, reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(healed["action"], "reset")
+            self.assertEqual(healed["method"], "service_restart")
+            self.assertEqual(len(calls), 1)
+            saved = json.loads(state_file.read_text())
+            self.assertEqual(saved["last_reset_at"], 1000.0)
+            self.assertIn("gpt-6.3-astra", saved["models"])
+
+            # A watch tick preserves last_reset_at so throttling still holds.
+            quarantine.cliproxy_rate_limit_watch(
+                [], lambda _mid: ("ok", ""), lambda _u: {"state": "ok"},
+                home=home, apply=True, now=1100.0, workers=1,
+            )
+            self.assertEqual(json.loads(state_file.read_text())["last_reset_at"], 1000.0)
+
+            throttled = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1200.0,
+                min_interval=600.0, reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(throttled["action"], "throttled")
+            self.assertEqual(len(calls), 1)
+
+            again = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1700.0,
+                min_interval=600.0, reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(again["action"], "reset")
+            self.assertEqual(len(calls), 2)
+
+    def test_reset_cliproxy_cooldowns_sets_xdg_runtime_dir_for_systemd_user(self):
+        import os
+        import types
+        from unittest import mock
+
+        captured = {}
+
+        def fake_runner(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env") or {}
+            return types.SimpleNamespace(returncode=0)
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            method = quarantine.reset_cliproxy_cooldowns(
+                "http://host.docker.internal:8317",
+                runner=fake_runner,
+                ready_check=lambda: True,
+            )
+        self.assertEqual(method, "service_restart")
+        self.assertEqual(captured["cmd"], ["systemctl", "--user", "restart", quarantine.CLIPROXY_SERVICE])
+        self.assertTrue(captured["env"].get("XDG_RUNTIME_DIR", "").startswith("/run/user/"))

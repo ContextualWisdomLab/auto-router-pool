@@ -22,7 +22,6 @@ import math
 from . import catalog
 from .extra_catalogs import atomic
 from .limits import is_router
-from .tiers import ROUTERS
 
 REDIS_CONTAINER = os.environ.get("AGENT_GATEWAY_REDIS_CONTAINER", "agent-gateway-redis")
 REDIS_CONF = Path(os.environ.get(
@@ -161,7 +160,7 @@ def case_normalize_pass(client, rows: list[dict], apply: bool = False,
     that already exists is merged into on purpose. Router names and group
     aliases are configuration, not deployments, and are left alone.
     """
-    skip = set(ROUTERS) | {str(alias) for alias in (aliases or ())}
+    skip = {str(alias) for alias in (aliases or ())}
     existing = {
         str(row.get("model_name") or ""): row.get("model_name")
         for row in rows if isinstance(row, dict) and row.get("model_name")
@@ -211,6 +210,7 @@ def rename_numeric_suffix_groups(client, rows: list[dict], apply: bool = False) 
     owners = {
         "cliproxy_route_sync": "cliproxy-route-sync-v1",
         "credential_auto_sync": "credential-auto-sync-v1",
+        "lmstudio_sync": "lmstudio-sync-v1",
     }
     by_name: dict[str, list[dict]] = {}
     for row in rows:
@@ -244,6 +244,7 @@ def rename_numeric_suffix_groups(client, rows: list[dict], apply: bool = False) 
         upstream = str(
             info.get("cliproxy_upstream_model")
             or info.get("credential_auto_sync_model_id")
+            or info.get("lmstudio_model_id")
             or ""
         )
         upstream = upstream.split(":", 1)[0]

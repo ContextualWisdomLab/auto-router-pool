@@ -121,9 +121,12 @@ from .quarantine import (
     blocked_recovery_sweep,
     TRIAGE_MARKER,
     budget_sweep,
+    cliproxy_model_owners,
     cliproxy_recovery_sweep,
     cliproxy_rate_limit_watch,
+    heal_stuck_cliproxy_cooldowns,
     probe_cliproxy_cooldown,
+    probe_codex_oauth_quota,
     health_many,
     in_use_models,
     live_failure_sweep,
@@ -517,6 +520,10 @@ def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
         ),
         home=settings.home,
         apply=apply,
+        quota_probe=lambda: probe_codex_oauth_quota(settings.home),
+        model_owners=lambda: cliproxy_model_owners(
+            settings.cliproxy_base, settings.cpkey
+        ),
     )
 
 
@@ -1060,6 +1067,13 @@ def _run_locked(args, settings: Settings) -> int:
             output["cliproxy_rate_limit"] = cliproxy_rate_limit_report(
                 litellm, rows, settings, args.apply
             )
+            output["cliproxy_rate_limit_heal"] = heal_stuck_cliproxy_cooldowns(
+                output["cliproxy_rate_limit"],
+                home=settings.home,
+                cliproxy_base=settings.cliproxy_base,
+                management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
+                apply=args.apply,
+            )
         if args.repair_cooldowns:
             output["cooldowns"] = repair_cooldowns(
                 litellm, rows, settings.home, apply=args.apply
@@ -1308,6 +1322,7 @@ def _run_locked(args, settings: Settings) -> int:
     budget_quarantine: list[dict] = []
     cliproxy_recovery: list[dict] = []
     cliproxy_rate_limit: dict = {}
+    cliproxy_rate_limit_heal: dict = {}
     quarantine: list[dict] = []
     structure_quarantine: list[dict] = []
     live_failure_quarantine: list[dict] = []
@@ -1325,6 +1340,21 @@ def _run_locked(args, settings: Settings) -> int:
         if budget_quarantine and args.apply:
             rows = models(litellm)
         clock.mark("budget_quarantine")
+
+        # Detect stuck CLIProxyAPI cooldowns (overdue timer, frozen countdown,
+        # or upstream OAuth quota already reset) before recovery sweeps so a
+        # cleared stale cooldown unblocks the recovered deployments this tick.
+        cliproxy_rate_limit = cliproxy_rate_limit_report(
+            litellm, rows, settings, args.apply
+        )
+        cliproxy_rate_limit_heal = heal_stuck_cliproxy_cooldowns(
+            cliproxy_rate_limit,
+            home=settings.home,
+            cliproxy_base=settings.cliproxy_base,
+            management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
+            apply=args.apply,
+        )
+        clock.mark("cliproxy_rate_limit")
 
         # A recovered account or provider must not stay dark behind a stale
         # credit/plain block. Only a direct ok health answer clears it.
@@ -1351,9 +1381,6 @@ def _run_locked(args, settings: Settings) -> int:
         )
         if cliproxy_recovery and args.apply:
             rows = models(litellm)
-        cliproxy_rate_limit = cliproxy_rate_limit_report(
-            litellm, rows, settings, args.apply
-        )
         clock.mark("cliproxy_recovery")
 
         managed: set[str] = set()
@@ -2560,6 +2587,7 @@ def _run_locked(args, settings: Settings) -> int:
         "blocked_recovery": blocked_recovery,
         "cliproxy_recovery": cliproxy_recovery,
         "cliproxy_rate_limit": cliproxy_rate_limit,
+        "cliproxy_rate_limit_heal": cliproxy_rate_limit_heal,
         "live_failure_quarantine": live_failure_quarantine,
         "spend_failure_evidence": {
             "available": failure_report.get("available") is True,
