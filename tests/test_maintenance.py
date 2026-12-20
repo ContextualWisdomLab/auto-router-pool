@@ -732,6 +732,56 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
             ("PATCH", "/model/upper/update", {"model_name": "deepseek-v4"}),
         ])
 
+    def test_context_and_price_sync_normalize_model_spelling_and_use_siblings(self):
+        prices = {"gpt-6.2-astra": {
+            "litellm_provider": "openai", "mode": "chat",
+            "max_input_tokens": 400000,
+            "input_cost_per_token": 8e-6, "output_cost_per_token": 32e-6,
+        }}
+        rows = [
+            row("gpt-6-2-astra", "dash", model="openai/devin/gpt-6-2-astra"),
+            row("gpt-6.3-astra", "sibling", model="openai/gpt-6.3-astra"),
+            row("gpt-6-3-astra", "new", model="openai/devin/gpt-6-3-astra"),
+        ]
+        rows[1]["model_info"].update({
+            "max_input_tokens": 922000,
+            "input_cost_per_token": 8e-6,
+            "output_cost_per_token": 32e-6,
+        })
+        context = maintenance.context_sync_pass(FakeClient(), rows, prices)
+        by_id = {change["deployment"]: change for change in context}
+        self.assertEqual(by_id["dash"]["max_input_tokens"], 400000)
+        self.assertEqual(by_id["new"]["max_input_tokens"], 922000)
+        priced = maintenance.price_sync_pass(FakeClient(), rows, prices)
+        self.assertEqual({change["deployment"] for change in priced}, {"dash", "new"})
+
+    def test_owned_numeric_suffix_group_is_moved_to_plain_group(self):
+        rows = [
+            row("gpt-6-astra", "base", model="openai/gpt-6-astra"),
+            row("gpt-6-astra-2", "dup", model="openai/devin/gpt-6-astra"),
+            row("grok-4", "older", model="openai/grok-4"),
+            row("grok-4-6", "real", model="openai/devin/grok-4-6"),
+        ]
+        rows[1]["model_info"].update({
+            "cliproxy_route_sync": "cliproxy-route-sync-v1",
+            "cliproxy_upstream_model": "devin/gpt-6-astra",
+            "mode": "chat",
+        })
+        rows[3]["model_info"].update({
+            "cliproxy_route_sync": "cliproxy-route-sync-v1",
+            "cliproxy_upstream_model": "devin/grok-4-6",
+            "mode": "chat",
+        })
+        client = FakeClient()
+        changes = maintenance.rename_numeric_suffix_groups(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "gpt-6-astra-2", "deployment": "dup",
+            "action": "updated", "from": "gpt-6-astra-2", "to": "gpt-6-astra",
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/dup/update", {"model_name": "gpt-6-astra"}),
+        ])
+
     def test_router_metadata_neutralizes_claims_and_maximizes_limits(self):
         rows = [
             row("member", "m1", model="openai/member"),

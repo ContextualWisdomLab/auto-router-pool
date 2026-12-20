@@ -1224,7 +1224,7 @@ class UnusedCredentialsTest(unittest.TestCase):
         models = [{"id": uid} for uid in ("a/x", "b/x", "a-x")]
         first = plan("cred", "openai", "", models, [])
         names = {body["model_name"] for _, body in first}
-        self.assertEqual(names, {"a-x", "a-x-2", "b-x"})
+        self.assertEqual(names, {"a-x", "a__x", "b-x"})
 
         existing = []
         for idx, (_, body) in enumerate(first):
