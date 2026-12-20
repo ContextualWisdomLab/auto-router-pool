@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 from auto_router_pool import apply, tiers
@@ -363,7 +364,7 @@ class ApplyTest(unittest.TestCase):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)
         changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "auto:max_input_tokens"):
             apply.apply(client, changes)
         self.assertEqual(
             client.patches,
@@ -372,6 +373,57 @@ class ApplyTest(unittest.TestCase):
                 {"model_info": {"max_input_tokens": 500000}},
             ],
         )
+
+    def test_apply_retries_stale_replica_readback_until_converged(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        stale = copy.deepcopy(rows)
+        client = FakeClient(rows)
+        calls = {"get": 0}
+        orig_get = client.get
+
+        def lagging_get(path):
+            calls["get"] += 1
+            if calls["get"] == 1:
+                return {"data": stale}
+            return orig_get(path)
+
+        client.get = lagging_get
+        sleeps = []
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        apply.apply(client, changes, verify_delays=(0.25, 0.5), sleep=sleeps.append)
+        self.assertEqual(calls["get"], 2)
+        self.assertEqual(sleeps, [0.25])
+        self.assertEqual(len(client.patches), 1)
+
+    def test_patch_error_rolls_back_earlier_router_updates(self):
+        rows = [
+            router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+            router("auto-classify", 500000, {"SIMPLE": [("small", "low")]}),
+            model("small", 131072),
+        ]
+        client = FakeClient(rows)
+        orig_patch = client.patch
+        calls = []
+
+        def failing_second(path, body):
+            calls.append((path, body))
+            if len(calls) == 2:
+                return {"error_status": 400, "error_body": {"detail": "bad"}}
+            return orig_patch(path, body)
+
+        client.patch = failing_second
+        changes = apply.plan(
+            rows,
+            {
+                "auto": {tiers.T_SIMPLE: [("small", "low")]},
+                "auto-classify": {"SIMPLE": [("small", "low")]},
+            },
+            "small",
+        )
+        with self.assertRaisesRegex(RuntimeError, "patch failed for auto-classify: error_400"):
+            apply.apply(client, changes)
+        # First router was rolled back to 500000; second failed before applying.
+        self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
 
 
 class FallbackClient:

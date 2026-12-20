@@ -21,6 +21,7 @@ import math
 
 from . import catalog
 from .extra_catalogs import atomic
+from .limits import is_router
 from .tiers import ROUTERS
 
 REDIS_CONTAINER = os.environ.get("AGENT_GATEWAY_REDIS_CONTAINER", "agent-gateway-redis")
@@ -74,36 +75,56 @@ def prompt_cache_drop_pass(client, rows: list[dict], apply: bool = False) -> lis
 
 
 def routing_suffix_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
-    """Rename deployments whose public group name carries a routing suffix.
+    """Normalize deployments whose public group name carries a provider suffix.
 
     Discovery already publishes the canonical name, so a group still called
-    ``lfm-3-1.7b-openrouter`` is a leftover from before that rule (or an
-    operator route). This pass strips ``-openrouter``/``-nim`` from the public
-    ``model_name`` itself -- the upstream ``litellm_params.model`` keeps its
-    provider route untouched -- and reports the rename. A suffixed name whose
-    bare form already exists as a different group is left alone and reported,
-    never merged silently (ADR 0008).
+    ``lfm-3-1.7b-openrouter`` or ``particle-1-openrouter`` is a leftover from
+    before that rule (or an operator route). This pass strips provider routing
+    suffixes (``catalog.ROUTING_SUFFIXES``) from the public ``model_name`` --
+    the upstream ``litellm_params.model`` keeps its provider route untouched --
+    and joins the canonical group for load balancing when the bare group
+    already exists with a compatible ``mode`` (just as ``case_normalize_pass``
+    and ``rename_numeric_suffix_groups`` do). Only a router collision or an
+    incompatible operation mode is skipped and reported.
     """
-    existing: dict[str, int] = {}
+    by_name: dict[str, list[dict]] = {}
     for row in rows:
         name = str(row.get("model_name") or "")
         if name:
-            existing[name] = existing.get(name, 0) + 1
+            by_name.setdefault(name, []).append(row)
+
+    def _row_mode(entry: dict) -> str:
+        return str((entry.get("model_info") or {}).get("mode") or "chat").lower()
+
     changes = []
     for row in rows:
         name = str(row.get("model_name") or "")
+        if not name or is_router(row):
+            continue
         public = catalog.strip_routing_suffix(name)
-        if not name or public == name:
+        if public == name:
             continue
         identifier = (row.get("model_info") or {}).get("id")
         if not identifier:
             continue
-        if public in existing:
+        existing_rows = [other for other in by_name.get(public, []) if other is not row]
+        if existing_rows and any(is_router(other) for other in existing_rows):
             changes.append({
                 "model": name, "deployment": identifier,
                 "action": "skipped_collision", "to": public,
+                "reason": "router_collision",
             })
             continue
+        mode = _row_mode(row)
+        existing_modes = {_row_mode(other) for other in existing_rows}
+        if existing_modes and mode not in existing_modes:
+            changes.append({
+                "model": name, "deployment": identifier,
+                "action": "skipped_collision", "to": public,
+                "reason": "mode_conflict",
+            })
+            continue
+        merged = bool(existing_rows)
         if apply:
             result = client.patch(
                 f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
@@ -112,16 +133,20 @@ def routing_suffix_pass(client, rows: list[dict], apply: bool = False) -> list[d
             if isinstance(result, dict) and result.get("error_status") is not None:
                 changes.append({
                     "model": name, "deployment": identifier,
-                    "action": "failed", "to": public,
+                    "action": "failed", "to": public, "merged": merged,
                     "detail": f"error_{result['error_status']}",
                 })
                 continue
-        existing[public] = existing.get(public, 0) + 1
-        changes.append({
+            row["model_name"] = public
+        by_name.setdefault(public, []).append(row)
+        entry = {
             "model": name, "deployment": identifier,
             "action": "updated" if apply else "would_update",
             "from": name, "to": public,
-        })
+        }
+        if merged:
+            entry["merged"] = True
+        changes.append(entry)
     return changes
 
 
@@ -144,7 +169,7 @@ def case_normalize_pass(client, rows: list[dict], apply: bool = False,
     changes = []
     for row in rows:
         name = str(row.get("model_name") or "")
-        if not name or name in skip or name.lower() == name:
+        if not name or name in skip or is_router(row) or name.lower() == name:
             continue
         identifier = (row.get("model_info") or {}).get("id")
         if not identifier:
@@ -773,7 +798,7 @@ def price_sync_pass(client, rows: list[dict], prices: dict | None = None,
         model_str = str(params.get("model") or "")
         if (
             not model_name
-            or model_name in ROUTERS
+            or is_router(row)
             or model_name.startswith("__")
             or model_str.startswith("auto_router/")
         ):
@@ -1019,11 +1044,9 @@ def exempt_router_cooldowns(client, rows: list[dict], home: Path,
     ``model_info`` because that key wins over ``litellm_params`` and survives the
     planner's own patches.
     """
-    from .tiers import ROUTERS
-
     routers = [
         row for row in rows
-        if row.get("model_name") in ROUTERS
+        if is_router(row)
         and (row.get("model_info") or {}).get("id")
     ]
     to_patch = [

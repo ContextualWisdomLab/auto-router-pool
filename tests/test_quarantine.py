@@ -154,6 +154,34 @@ class BudgetSweepTest(unittest.TestCase):
         self.assertTrue(paid_row["model_info"]["blocked"])
         self.assertTrue(paid_row["model_info"][quarantine.BUDGET_MARKER])
 
+    def test_unhealthy_bad_canary_falls_through_to_next_group_in_bucket(self):
+        bad_ocr = budget_row("mistral-ocr-3", "ocr-1", credential="Mistral")
+        bad_ocr["model_info"]["max_input_tokens"] = None
+        chat_a = budget_row("codestral-latest", "chat-1", credential="Mistral")
+        chat_a["model_info"]["max_input_tokens"] = 256000
+        chat_b = budget_row("ministral-8b-latest", "chat-2", credential="Mistral")
+        chat_b["model_info"]["max_input_tokens"] = 256000
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            # Even if first chat canary returns unhealthy, second proves exhaustion.
+            if mid == "chat-1":
+                return "unhealthy"
+            if mid == "chat-2":
+                return "credits_exhausted"
+            return "unhealthy"
+
+        actions = quarantine.budget_sweep(
+            client, [bad_ocr, chat_a, chat_b], health, apply=True
+        )
+        # Valid-window chat models are probed ahead of the unconfigured OCR row.
+        self.assertEqual(probed, ["chat-1", "chat-2"])
+        self.assertEqual(len(actions), 3)
+        self.assertTrue(all(a["action"] == "blocked" and a["reason"] == "credits_exhausted" for a in actions))
+        self.assertTrue(all(r["model_info"]["blocked"] for r in (bad_ocr, chat_a, chat_b)))
+
 
 class BlockedRecoverySweepTest(unittest.TestCase):
     def test_a_healthy_stale_credit_block_is_unblocked_and_marker_cleared(self):

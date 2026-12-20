@@ -86,19 +86,53 @@ class RoutingSuffixPassTest(unittest.TestCase):
         self.assertEqual(changes[0]["action"], "would_update")
         self.assertEqual(client.calls, [])
 
-    def test_collision_with_existing_bare_group_is_reported_not_merged(self):
+    def test_same_mode_suffixed_group_normalizes_into_existing_bare_group(self):
         rows = [
-            row("lfm-3-1.7b", "a", model="openai/lfm-3-1.7b"),
-            row("lfm-3-1.7b-openrouter", "b",
-                model="openrouter/lfm-3-1.7b-openrouter"),
+            row("particle-1", "a", model="openai/particle-1"),
+            row("particle-1-openrouter", "b",
+                model="openrouter/particle-ai/particle-1:free"),
         ]
         client = FakeClient()
         changes = maintenance.routing_suffix_pass(client, rows, apply=True)
         self.assertEqual(changes, [{
-            "model": "lfm-3-1.7b-openrouter", "deployment": "b",
+            "model": "particle-1-openrouter", "deployment": "b",
+            "action": "updated", "from": "particle-1-openrouter",
+            "to": "particle-1", "merged": True,
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/b/update", {"model_name": "particle-1"}),
+        ])
+        self.assertEqual(rows[1]["model_name"], "particle-1")
+
+    def test_mode_conflict_with_existing_bare_group_is_skipped(self):
+        chat_row = row("lfm-3-1.7b", "a", model="openai/lfm-3-1.7b")
+        chat_row["model_info"]["mode"] = "chat"
+        embed_row = row("lfm-3-1.7b-vertex", "b", model="vertex_ai/lfm-3-1.7b")
+        embed_row["model_info"]["mode"] = "embedding"
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(
+            client, [chat_row, embed_row], apply=True
+        )
+        self.assertEqual(changes, [{
+            "model": "lfm-3-1.7b-vertex", "deployment": "b",
             "action": "skipped_collision", "to": "lfm-3-1.7b",
+            "reason": "mode_conflict",
         }])
         self.assertEqual(client.calls, [])
+
+    def test_additional_provider_suffixes_are_normalized(self):
+        rows = [row("gemini-4-neon-experiential", "a",
+                    model="openai/gemini-4-neon")]
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "gemini-4-neon-experiential", "deployment": "a",
+            "action": "updated", "from": "gemini-4-neon-experiential",
+            "to": "gemini-4-neon",
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/a/update", {"model_name": "gemini-4-neon"}),
+        ])
 
 
 class PooledTest(unittest.TestCase):
