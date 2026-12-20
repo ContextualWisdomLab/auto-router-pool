@@ -34,6 +34,7 @@ import urllib.parse
 from . import audit
 from . import catalog
 from . import contracts
+from . import limits
 from .tool_sources import _atomic
 
 
@@ -252,13 +253,20 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     ]
     # A verified denial removes the whole group from every tool role, so one
     # stale denial outweighs a sibling that proved a round-trip. Re-measure a
-    # denial only when the same group has a deployment that already proved
-    # support: the two disagree, and the denial is the one the program will
-    # believe. A group whose every deployment denies tools has nothing to
-    # contradict it, and is left alone.
+    # denial when any non-router, non-alias deployment of the same group
+    # (including a temporarily blocked sibling) already proved support: the two
+    # disagree, and the denial is the one the program will believe. A group
+    # whose every deployment denies tools has nothing to contradict it, and is
+    # left alone.
+    alias_set = set(aliases or ())
     proven = {
-        item["group"] for item in items
-        if item["verified"] == contracts.SUPPORTED
+        str(row.get("model_name") or "")
+        for row in rows
+        if isinstance(row, dict)
+        and (groups is None or row.get("model_name") in groups)
+        and row.get("model_name") not in alias_set
+        and not limits.is_router(row)
+        and contracts.tool_status(row.get("model_info") or {}) == contracts.SUPPORTED
     }
     contradicted = [
         item for item in items

@@ -1467,9 +1467,9 @@ class RefreshTest(unittest.TestCase):
         seen_min_tiers = []
         real_redundant = cli.redundant
 
-        def spy(tier_map, units, gaps=None, *, min_tiers=1):
+        def spy(tier_map, units, gaps=None, *, min_tiers=1, router="auto"):
             seen_min_tiers.append(min_tiers)
-            return real_redundant(tier_map, units, gaps, min_tiers=min_tiers)
+            return real_redundant(tier_map, units, gaps, min_tiers=min_tiers, router=router)
 
         with mock.patch.object(cli, "routers", return_value=measured),                 mock.patch.object(cli, "redundant", side_effect=spy):
             code, output = self.refresh("--apply")

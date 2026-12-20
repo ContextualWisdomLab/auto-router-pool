@@ -421,6 +421,16 @@ class AutoFallbackTest(unittest.TestCase):
             apply.clear_auto_fallback(client)
         self.assertEqual(client.posts, [])
 
+    def test_custom_operator_router_label_edge_is_removed(self):
+        client = FallbackClient({"current_values": {"fallbacks": [
+            {"my-router": ["old"]}, {"other": ["keep"]},
+        ]}})
+        self.assertTrue(apply.clear_auto_fallback(client, routers=["my-router"]))
+        self.assertEqual(
+            client.posts[0][1]["router_settings"]["fallbacks"],
+            [{"other": ["keep"]}],
+        )
+
 
 class ContractTest(unittest.TestCase):
     def test_contract_is_written_with_the_tiers(self):

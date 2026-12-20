@@ -437,3 +437,38 @@ Traefik entrypoint repeatedly and comparing replica uptime/health, and check
 the remote container health directly. When the replica count changes, update
 both the compose/Traefik definition and the remote host so the balance is
 explicit and reproducible.
+
+## Blocked proven siblings still contradict a live tool denial
+
+Live `claude-opus-5-5` (`4b006516`, `checked_at: 2026-12-08`) and
+`claude-fable-5-2` (`a225e81c`, `checked_at: 2026-12-15`) both carried stale
+`tool_calling: unsupported (http_400)` verdicts on their only unblocked
+deployments while temporarily blocked siblings (`b18a5d83`, `f28d0791`,
+`1b78ac4a`) already carried verified `supported` records. Because
+`tool_verify.verify()` built `proven` only from unblocked `items`, it missed
+the contradiction and kept excluding both models from every tool-bearing tier,
+leaving `claude-opus-5-5-high` as a single deployment so both top tiers of
+`auto` were dropped (`one deployment and no fallback`). Always build `proven`
+over all non-router, non-alias rows (including blocked siblings) in the scoped
+groups, and check direct CLIProxyAPI responses separately when LiteLLM falls
+back onto a broken target (e.g. `grok-3-mini` -> `unknown provider for model
+grok-3`).
+
+## Remaining router-name checks follow taxonomy or `/model/info`
+
+Do not branch on `name == "auto"` or `source.startswith("auto-")`. In
+`tiers.redundant` pass the router label explicitly so `is_media(router, tier)`
+checks the actual router; in `tiers.derived_tiers` pick the light tier from
+`T_SIMPLE in out`; in `cli.py` derive `min_tiers` from whether the tier map
+uses the task taxonomy; and in `apply.auto_fallback_edges` /
+`apply.clear_auto_fallback` resolve managed router names from explicit
+`routers` or `/model/info` via `limits.is_router` (falling back to `auto*`
+only when `/model/info` cannot be read).
+
+## Unit tests must not shell out to the live spend-log database
+
+`tests/test_cli.py`'s `RefreshTest` did not mock `spend_logs.fetch`, so running
+`unittest` invoked `docker exec` against the live PostgreSQL container and took
+over 20 minutes while mixing live traffic into fixture assertions. Always stub
+`spend_logs.fetch` with the fixture's `/spend/logs/v2` rows when running
+`RefreshTest` cases in isolation.

@@ -872,8 +872,33 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             "missing": missing, "lingering": lingering}
 
 
-def auto_fallback_edges(client) -> list[str]:
-    """``auto``/``auto-*`` sources the registry still carries as fallbacks.
+def _managed_router_names(client, routers=None) -> set[str]:
+    """Router group names from an explicit set, ``/model/info``, or ``auto*``."""
+    from .limits import is_router
+
+    if routers is not None:
+        return {str(name) for name in routers if name}
+    info = client.get("/model/info")
+    if isinstance(info, dict) and info.get("error_status") is None:
+        rows = info.get("data")
+        if isinstance(rows, list):
+            return {
+                str(row.get("model_name") or "")
+                for row in rows
+                if isinstance(row, dict) and is_router(row) and row.get("model_name")
+            }
+    return set()
+
+
+def _is_managed_router_source(source: str, router_names: set[str]) -> bool:
+    """Whether a fallback source belongs to a complexity router."""
+    if router_names:
+        return source in router_names
+    return source == "auto" or source.startswith("auto-")
+
+
+def auto_fallback_edges(client, routers=None) -> list[str]:
+    """Complexity-router sources the registry still carries as fallbacks.
 
     Such an edge retries a failed request outside the tier the complexity
     router chose, so it has to disappear even on a tick that changes no model.
@@ -883,26 +908,26 @@ def auto_fallback_edges(client) -> list[str]:
     result = client.get("/router/settings")
     if result.get("error_status") is not None:
         return []
+    router_names = _managed_router_names(client, routers)
     settings = result.get("current_values") or {}
     return sorted(
         source
         for entry in settings.get("fallbacks") or []
         for source in [next(iter(entry))]
-        if source == "auto" or source.startswith("auto-")
+        if _is_managed_router_source(source, router_names)
     )
 
 
-def clear_auto_fallback(client) -> bool:
-    """Remove every ``auto``/``auto-*`` edge, preserving other fallbacks.
+def clear_auto_fallback(client, routers=None) -> bool:
+    """Remove every complexity-router edge, preserving leaf fallbacks.
 
-    An ``auto`` group-level fallback is a second router outside the LP: it
-    ignores the tier the complexity router chose, so a SIMPLE request whose
-    tier momentarily fails is redirected to a premium model. The focus routers
-    are the same kind of edge, which is why the managed set is ``auto-*`` and
-    not the single name: a leftover ``auto-strix`` hop can still retry past the
-    tier it chose. The tiers already carry their own score-equal fallbacks
-    (``tier_model_configs``), and a static chain also goes stale as roles move.
-    Leaf groups keep their edges. Returns whether one was removed.
+    A complexity router's group-level fallback is a second router outside the
+    LP: it ignores the tier the complexity router chose, so a SIMPLE request
+    whose tier momentarily fails is redirected to a premium model. All
+    complexity routers (not only ``auto``/``auto-*``) carry the same hazard;
+    their tiers already carry score-equal fallbacks (``tier_model_configs``),
+    and a static chain also goes stale as roles move. Leaf groups keep their
+    edges. Returns whether one was removed.
     """
     result = client.get("/router/settings")
     if result.get("error_status") is not None:
@@ -911,6 +936,7 @@ def clear_auto_fallback(client) -> bool:
         raise RuntimeError(
             f"router settings unavailable ({result['error_status']}); fallbacks unchanged"
         )
+    router_names = _managed_router_names(client, routers)
     settings = result.get("current_values", {})
     edges: dict[str, list[str]] = {}
     for entry in settings.get("fallbacks") or []:
@@ -918,7 +944,7 @@ def clear_auto_fallback(client) -> bool:
         edges[source] = list(targets)
     routed = [
         source for source in edges
-        if source == "auto" or source.startswith("auto-")
+        if _is_managed_router_source(source, router_names)
     ]
     if not routed:
         return False
