@@ -14,8 +14,8 @@ from pathlib import Path
 
 from .cli import Settings
 from .client import Client, models
+from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, row_kind
-from .tiers import ROUTERS
 
 FAMILIES = (("gpt-", "openai"), ("claude-", "anthropic"),
             ("gemini-", "gemini"), ("grok-", "xai"))
@@ -81,11 +81,20 @@ def usable(name: str, facts: dict, kind: str = "chat") -> bool:
     return kind != "chat" or fact["window"] >= MIN_INPUT_TOKENS
 
 
+def _router_names(rows: list[dict]) -> set[str]:
+    """Public group names of complexity routers declared in ``rows``."""
+    return {
+        str(row["model_name"])
+        for row in rows
+        if is_router(row) and row.get("model_name")
+    }
+
+
 def tier_members(rows: list[dict]) -> set[str]:
     """Models the managed routers can actually select."""
     members: set[str] = set()
     for row in rows:
-        if row["model_name"] not in ROUTERS:
+        if not is_router(row):
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         for names in (config.get("tiers") or {}).values():
@@ -108,7 +117,7 @@ def tier_handoffs(rows: list[dict], catalog: dict | None = None) -> dict[str, li
     out: dict[str, list[str]] = {}
     kinds = group_kinds(rows, catalog)
     for row in rows:
-        if row["model_name"] not in ROUTERS:
+        if not is_router(row):
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         tiers = config.get("tiers") or {}
@@ -172,6 +181,7 @@ def choose_terminal(
     """Pick the last-resort model of one family, with the facts behind it."""
     facts = group_facts(rows)
     kinds = group_kinds(rows, catalog)
+    routers = _router_names(rows)
     used = {family(name) for name in solvers}
 
     def qualifies(name: str) -> bool:
@@ -180,7 +190,8 @@ def choose_terminal(
             kinds.get(name, "chat") == kind
             and usable(name, facts, kind)
             and name not in solvers
-            and not name.startswith(("__", "auto"))
+            and name not in routers
+            and not name.startswith("__")
         )
 
     candidates = [name for name in facts if qualifies(name)]
@@ -230,6 +241,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
     """
     facts = group_facts(rows)
     kinds = group_kinds(rows, catalog)
+    routers = _router_names(rows)
     members = tier_members(rows)
     handoffs = tier_handoffs(rows, catalog)
     skip = set(exclude) | set(terminals.values())
@@ -266,7 +278,8 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
                 and name not in skip
                 and name not in members
                 and name not in sources
-                and not name.startswith(("__", "auto"))
+                and name not in routers
+                and not name.startswith("__")
             ),
             key=rank,
         )
@@ -307,6 +320,15 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
             changes.append({"source": source, "before": targets, "after": kept,
                             "reason": "alias_redirect"})
             edges[source] = kept
+    # A fallback source that has no deployment at all is a stale key in the
+    # gateway graph: no request can reach it, and keeping it hides the fact
+    # that the model was removed or renamed.
+    for source, targets in list(edges.items()):
+        if source in facts:
+            continue
+        changes.append({"source": source, "before": targets, "after": [],
+                        "reason": "source_missing"})
+        del edges[source]
     if incumbent is None:
         counts = Counter(target for targets in edges.values() for target in targets)
         # Every chain ends on the same group, so the most common target is the
@@ -351,10 +373,63 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
         if chosen:
             terminals[kind] = chosen
 
-    for source, wanted in required(
+    wanted_chains = required(
         terminals, rows, prices, frozenset(edges),
         catalog=prices, exclude=frozenset(aliases),
-    ).items():
+    )
+    # Every deployed chat group must have a way out when its own deployments
+    # cool down, even if no router tier names it today. A group that exists in
+    # the registry but has no fallback is a dead end for a direct caller. These
+    # late chains target only non-sources or the resort, so they cannot close
+    # a cycle through an existing chain.
+    routers = _router_names(rows)
+    deployed_chat = {
+        name for name, fact in facts.items()
+        if fact["total"] > 0
+        and kinds.get(name, "chat") == "chat"
+        and name not in aliases
+        and name not in routers
+        and not name.startswith("__")
+    }
+    existing_sources = set(wanted_chains) | set(terminals.values()) | set(aliases)
+    existing_targets = {
+        target for chain in wanted_chains.values() for target in chain
+    } | set(terminals.values())
+    # A model already used as a fallback target is part of the graph; giving it
+    # a chain would also destabilise an existing chain that lands on it (the
+    # next run would no longer see it as a non-source target).
+    missing_sources = deployed_chat - existing_sources - existing_targets
+    for source in sorted(missing_sources):
+        terminal = terminals.get("chat")
+        if not terminal or terminal == source:
+            continue
+        used = {family(terminal)}
+
+        def rank(name):
+            price = blended_price(prices, name)
+            return (
+                family(name) in used,
+                price is None,
+                price or 0.0,
+                -facts.get(name, {}).get("unblocked", 0),
+                name,
+            )
+
+        candidates = sorted(
+            (
+                name for name, fact in facts.items()
+                if kinds.get(name, "chat") == "chat"
+                and usable(name, facts, "chat")
+                and name != terminal
+                and name not in existing_sources
+                and name not in missing_sources
+                and name not in routers
+                and not name.startswith("__")
+            ),
+            key=rank,
+        )
+        wanted_chains[source] = candidates[:3] + [terminal]
+    for source, wanted in wanted_chains.items():
         kind = kinds.get(source, "chat")
         current = edges.get(source, [])
         # Exact on purpose: stale resort hops, sub-floor targets and targets of

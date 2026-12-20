@@ -74,13 +74,16 @@ from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
 from .maintenance import (
     chat_only_transport_pass,
+    case_normalize_pass,
     context_sync_pass,
     effort_suffix_pass,
     health_report,
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
+    rename_numeric_suffix_groups,
     routing_suffix_pass,
+    router_metadata_pass,
     exempt_router_cooldowns,
     repair_cooldowns,
     cooldown_lookup,
@@ -114,9 +117,12 @@ from .pool import (
     free_models,
 )
 from .quarantine import (
+    blocked_recovery_sweep,
     TRIAGE_MARKER,
     budget_sweep,
     cliproxy_recovery_sweep,
+    cliproxy_rate_limit_watch,
+    probe_cliproxy_cooldown,
     health_many,
     in_use_models,
     live_failure_sweep,
@@ -129,8 +135,9 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_DIMENSIONS,
-    TIER_FLOORS, dimension_map, policies, publishable, redundant, routers, survivor,
+    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
+    TIER_DIMENSIONS, TIER_FLOORS, dimension_map, policies, publishable,
+    redundant, routers, survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -465,6 +472,19 @@ def load_json(path: Path) -> dict:
     """Read a JSON object, returning an empty object for absent or invalid data."""
     data = jsonstore.read(path, {})
     return data if isinstance(data, dict) else {}
+
+
+def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
+    """Measure CLIProxyAPI cooldowns that should already have released."""
+    return cliproxy_rate_limit_watch(
+        rows,
+        lambda model_id: deployment_health_detail(litellm, model_id),
+        lambda upstream: probe_cliproxy_cooldown(
+            settings.cliproxy_base, settings.cpkey, upstream
+        ),
+        home=settings.home,
+        apply=apply,
+    )
 
 
 def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
@@ -875,13 +895,17 @@ def run(args) -> int:
     settings.home.mkdir(parents=True, exist_ok=True)
     lock_path = settings.home / "auto-pool-refresh.lock"
     lock_path.touch()
-    handle = lock_path.open("r")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print(json.dumps({"skipped": "locked"}))
-        return 0
+    with lock_path.open("r") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(json.dumps({"skipped": "locked"}))
+            return 0
+        return _run_locked(args, settings)
 
+
+def _run_locked(args, settings: Settings) -> int:
+    """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
     clock = _Clock()
 
@@ -964,8 +988,23 @@ def run(args) -> int:
             output["routing_suffix"] = routing_suffix_pass(
                 litellm, rows, apply=args.apply
             )
+            output["case_normalize"] = case_normalize_pass(
+                litellm, rows, apply=args.apply
+            )
+            output["router_metadata"] = router_metadata_pass(
+                litellm, rows, apply=args.apply
+            )
             if args.apply and any(
-                change["action"] == "updated" for change in output["routing_suffix"]
+                change["action"] == "updated"
+                for change in output["routing_suffix"] + output["case_normalize"]
+            ):
+                rows = models(litellm)
+            output["numeric_suffix"] = rename_numeric_suffix_groups(
+                litellm, rows, apply=args.apply
+            )
+            if args.apply and any(
+                change["action"] == "updated"
+                for change in output["numeric_suffix"]
             ):
                 rows = models(litellm)
             output["context_sync"] = context_sync_pass(
@@ -983,6 +1022,9 @@ def run(args) -> int:
                 rows = models(litellm)
             output["price_sync"] = price_sync_pass(
                 litellm, rows, prices, apply=args.apply
+            )
+            output["cliproxy_rate_limit"] = cliproxy_rate_limit_report(
+                litellm, rows, settings, args.apply
             )
         if args.repair_cooldowns:
             output["cooldowns"] = repair_cooldowns(
@@ -1143,9 +1185,26 @@ def run(args) -> int:
     # upstream catalogue carries but the gateway does not is invisible to every
     # later stage. A preview stays read-only unless the flag asks for the plan.
     catalog_sync = None
+    case_changes: list[dict] = []
+    router_changes: list[dict] = []
     if args.sync_catalog or args.apply:
+        # A group alias repeats its target's deployment row under the alias
+        # name; counting it inflates the registry ceiling and replans redirects.
+        alias_names = set(group_aliases or ())
+        case_changes = case_normalize_pass(
+            litellm, rows, apply=args.apply, aliases=alias_names,
+        )
+        if args.apply and any(change.get("action") == "updated" for change in case_changes):
+            rows = models(litellm)
+        router_changes = router_metadata_pass(litellm, rows, apply=args.apply)
+        if args.apply and any(change.get("action") == "updated" for change in router_changes):
+            rows = models(litellm)
+        catalog_rows = [
+            row for row in rows
+            if row.get("model_name") not in alias_names
+        ]
         catalog_sync = sync_catalog(
-            litellm, rows, settings.home, prices=catalog, apply=args.apply,
+            litellm, catalog_rows, settings.home, prices=catalog, apply=args.apply,
             banned=banned_models
         )
         if args.apply and catalog_sync.get("actions"):
@@ -1187,6 +1246,17 @@ def run(args) -> int:
     )
     if args.apply and tool_claim_report.get("patched"):
         rows = models(litellm)
+    # Missing cost metadata is repaired on every applied refresh, not only on
+    # the separate maintenance tick: a deployment without prices cannot be
+    # priced by the role/tier LP and stays unpriced until the next maintenance
+    # slot. The pass only fills deployments that carry no cost at all.
+    price_sync = price_sync_pass(
+        litellm, rows, catalog, apply=args.apply
+    )
+    if args.apply and any(
+        change.get("action") == "updated" for change in price_sync
+    ):
+        rows = models(litellm)
     clock.mark("tool_claims")
 
     # A one-token probe is a sample, not the truth about a busy model. Read the
@@ -1195,16 +1265,18 @@ def run(args) -> int:
     # log could not be read, which is treated as "possibly in use" so an outage
     # cannot silently empty the router.
     clock.mark("register")
-    in_use = in_use_models(recent_traffic(litellm))
+    in_use = in_use_models(recent_traffic(litellm, use_db=True))
     clock.mark("traffic")
 
     # Blocks are capacity, so the same probe that chooses a model keeps the flags
     # honest: a group that answers is unblocked, one that cannot is narrowed.
     budget_quarantine: list[dict] = []
     cliproxy_recovery: list[dict] = []
+    cliproxy_rate_limit: dict = {}
     quarantine: list[dict] = []
     structure_quarantine: list[dict] = []
     live_failure_quarantine: list[dict] = []
+    blocked_recovery: list[dict] = []
     managed: set[str] = set()
     failure_report = spend_failure_report() if args.quarantine else {"available": False, "rows": []}
     if args.quarantine:
@@ -1218,6 +1290,17 @@ def run(args) -> int:
         if budget_quarantine and args.apply:
             rows = models(litellm)
         clock.mark("budget_quarantine")
+
+        # A recovered account or provider must not stay dark behind a stale
+        # credit/plain block. Only a direct ok health answer clears it.
+        blocked_recovery = blocked_recovery_sweep(
+            litellm, rows,
+            lambda model_id: deployment_health(litellm, model_id),
+            apply=args.apply, operator_bans=banned_models,
+        )
+        if blocked_recovery and args.apply:
+            rows = models(litellm)
+        clock.mark("blocked_recovery")
 
         # CLIProxyAPI multiplexes OAuth accounts behind one shared credential:
         # unblock deployments once new credentials or quota resets restore them.
@@ -1233,6 +1316,9 @@ def run(args) -> int:
         )
         if cliproxy_recovery and args.apply:
             rows = models(litellm)
+        cliproxy_rate_limit = cliproxy_rate_limit_report(
+            litellm, rows, settings, args.apply
+        )
         clock.mark("cliproxy_recovery")
 
         managed: set[str] = set()
@@ -1332,7 +1418,12 @@ def run(args) -> int:
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
     # must remove it even when no model changed.
-    auto_fallbacks = auto_fallback_edges(litellm) if args.apply else []
+    router_names = [
+        str(row.get("model_name") or "")
+        for row in rows
+        if isinstance(row, dict) and limits_is_router(row) and row.get("model_name")
+    ]
+    auto_fallbacks = auto_fallback_edges(litellm, routers=router_names) if args.apply else []
     frozen_quality = None
     quality_floors = {}
     quality_report: dict = {"configured": False, "reason": "offline_evaluation_not_configured"}
@@ -1353,6 +1444,13 @@ def run(args) -> int:
     # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
     # cannot see either: rebuild it under the canonical name (ADR 0008).
     routing_suffix_drift = bool(suffix_drift(rows, ROUTERS))
+    case_drift = any(
+        isinstance(row, dict)
+        and row.get("model_name") not in ROUTERS
+        and str(row.get("model_name") or "") not in set(group_aliases or ())
+        and str(row.get("model_name") or "").lower() != str(row.get("model_name") or "")
+        for row in rows
+    )
     if (
         args.watch
         and frozen_quality is None
@@ -1365,6 +1463,7 @@ def run(args) -> int:
         and not retirement_drift
         and not alias_drift
         and not routing_suffix_drift
+        and not case_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
@@ -1537,9 +1636,11 @@ def run(args) -> int:
             if reason == "not_chat":
                 status[name] = "not_chat"
                 continue
-            if in_use is None or name in in_use:
+            if in_use is not None and name in in_use:
                 # Real traffic proves the model serves; a failed probe while it
                 # is busy must not move its role or narrow its deployments.
+                # Unknown traffic (unreadable log) is not evidence of life: a
+                # failed probe still removes the model from this run's pool.
                 status[name] = f"in_use;{reason}"
                 ok = True
             else:
@@ -1651,7 +1752,7 @@ def run(args) -> int:
         and (model := (row.get("litellm_params") or {}).get("model"))
     })
     clock.mark("aa")
-    effort_calibration = calibrate_effort(litellm, models=upstream)
+    effort_calibration = calibrate_effort(litellm, models=upstream, db=True)
     set_reasoning_multipliers(
         effort_calibration["multipliers"],
         effort_calibration.get("effort_baseline"),
@@ -1669,7 +1770,7 @@ def run(args) -> int:
         if (model := (row.get("litellm_params") or {}).get("model"))
         and not limits_is_router(row)
     })
-    limit_measurement = measure_limits(litellm, limit_upstream)
+    limit_measurement = measure_limits(litellm, limit_upstream, db=True)
     measured_limits = limit_measurement["limits"]
     deployment_limits = limit_measurement["deployment_limits"]
     # Every price in this run is weighted by what the log measured, not by a
@@ -1687,6 +1788,12 @@ def run(args) -> int:
         litellm, rows, measured_limits,
         deployments=deployment_limits, measured_wins=True,
     )
+    # Availability is a constraint of the role program too, not only of tier
+    # membership. A blocked or cooled group must not set a role floor or win a
+    # role on price; it is compiled to x=0 before any solve.
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
+    units = live_units(rows, cooled_ids)
+    unavailable = unavailable_groups(rows, cooled_ids)
     clock.mark("effort")
 
     # Link the measured population before any role is solved. Routing eligibility
@@ -1709,8 +1816,15 @@ def run(args) -> int:
     for name, variants in linked_roles.items():
         for effort, entry in variants.items():
             candidates[name][effort] = entry
-    linked_population = link(population, role_dimensions, base_form, population)
-    _, measured_task_anchors = quality_evidence.dimension_anchors(linked_population)
+    # Task anchors are measured over the groups available this tick, not over
+    # cached models that are blocked, cooled down or depleted. The benchmark
+    # reference population above still drives the equating transform; the
+    # floor may not be set by a model no request can reach.
+    available_roles = {
+        name: variants for name, variants in linked_roles.items()
+        if name not in unavailable
+    }
+    _, measured_task_anchors = quality_evidence.dimension_anchors(available_roles)
 
     # Roles are one program, not four rankings: the pool's expected spend per
     # answered request is minimised with each role's measured quality vector,
@@ -1752,6 +1866,7 @@ def run(args) -> int:
             sources=base_models,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            unavailable=unavailable,
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
@@ -1981,9 +2096,7 @@ def run(args) -> int:
     exploration = exploration_groups(
         names, candidates, set(scored), stealth, free, rows, catalog,
     )
-    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
-    units = live_units(rows, cooled_ids)
-    unavailable = unavailable_groups(rows, cooled_ids)
+    task_tier_gaps: list[dict] = []
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2000,7 +2113,7 @@ def run(args) -> int:
             prices=group_prices,
             measured=measured_prices,
             scored_via=scored_via,
-            gaps=tier_gaps,
+            gaps=task_tier_gaps,
             mix=token_mix,
             evidence=capability_evidence,
             excluded=contract_excluded,
@@ -2011,6 +2124,70 @@ def run(args) -> int:
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
         )
+        # A partial task-scale link can certify some dimensions but leave a
+        # required construct unmeasured (for example an anchor inversion).
+        # Withholding every text tier then preserves an old live map that may
+        # contain blocked, depleted and score-unequal models. When task evidence
+        # exists but cannot fill the router's text tiers, relax explicitly to
+        # the measured aggregate dimension and report the withheld tiers; never
+        # keep a dead stale tier map silently.
+        task_relaxed = {}
+        if task_ladders:
+            for router_name in TIER_FLOORS:
+                if router_name not in task_ladders:
+                    continue
+                expected = set(TIER_FLOORS[router_name])
+                missing = sorted(expected - set(router_map.get(router_name, {})))
+                if missing:
+                    task_relaxed[router_name] = missing
+        if task_relaxed:
+            tier_gaps.extend(task_tier_gaps)
+            fallback_gaps: list[dict] = []
+            router_map = routers(
+                primary[0], premium[0], budget[0], runner_up, micro,
+                ladders=aggregate_ladders,
+                windows={name: input_window(rows, name) for name in aggregate_ladders},
+                specialized=media_specialized,
+                free_models=free,
+                floors=anchor_floors,
+                caps=anchor_caps,
+                task_ladders={},
+                task_floors={},
+                task_caps={},
+                anchors={},
+                prices=group_prices,
+                measured=measured_prices,
+                scored_via=scored_via,
+                gaps=fallback_gaps,
+                mix=token_mix,
+                evidence=capability_evidence,
+                excluded=contract_excluded,
+                constraints=tier_constraints,
+                merged=merged_survivors,
+                exploration=exploration,
+                unavailable=unavailable,
+                quality_floors=quality_floors,
+                effort_support=effort_supports(rows),
+            )
+            tier_gaps.extend(fallback_gaps)
+            for router_name, missing in task_relaxed.items():
+                tier_gaps.append({
+                    "router": router_name,
+                    "tier": None,
+                    "kept": sorted(router_map.get(router_name, {})),
+                    "relaxed": "task_scale_incomplete",
+                    "missing_tiers": missing,
+                    "reason": (
+                        "linked task scale could not fill every text tier; "
+                        "solved on the measured aggregate dimension instead"
+                    ),
+                })
+            task_anchor_gaps = {
+                name: gaps for name, gaps in task_anchor_gaps.items()
+                if name not in task_relaxed
+            }
+        else:
+            tier_gaps.extend(task_tier_gaps)
     except RuntimeError as error:
         if not str(error).startswith("membership_solver_failed:"):
             raise
@@ -2025,7 +2202,12 @@ def run(args) -> int:
     router_map = {
         router: redundant(
             tier_map, units, tier_gaps,
-            min_tiers=MIN_TIERS if router == "auto" else 1,
+            min_tiers=(
+                MIN_TIERS
+                if any(tier in TIER_CONTRACTS["auto"] for tier in tier_map)
+                else 1
+            ),
+            router=router,
         )
         for router, tier_map in router_map.items()
     }
@@ -2317,6 +2499,8 @@ def run(args) -> int:
         "batch_models": batch_models(rows),
         "guests": guest_results,
         "catalog_sync": catalog_sync,
+        "case_normalize": case_changes,
+        "router_metadata": router_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
         "default_model": {"model": default, **default_note},
@@ -2334,7 +2518,9 @@ def run(args) -> int:
         "structure_quarantine": structure_quarantine,
         "router_cooldowns": router_cooldowns,
         "budget_quarantine": budget_quarantine,
+        "blocked_recovery": blocked_recovery,
         "cliproxy_recovery": cliproxy_recovery,
+        "cliproxy_rate_limit": cliproxy_rate_limit,
         "live_failure_quarantine": live_failure_quarantine,
         "spend_failure_evidence": {
             "available": failure_report.get("available") is True,
@@ -2385,6 +2571,7 @@ def run(args) -> int:
             ],
         },
         "effort_calibration": effort_calibration,
+        "price_sync": price_sync,
         # A model measured under a different AA slug is named here, so "the
         # registry name and the benchmark page differ" is visible instead of
         # looking like a model AA never scored.
@@ -2522,6 +2709,13 @@ def run(args) -> int:
             pending_path.touch()
             apply_changes(litellm, changes)
             clock.mark("apply")
+            # The tier map just changed, so the router's own rpm/tpm must be
+            # recomputed over the members now published, not the old map the
+            # pre-plan metadata pass measured.
+            post_router = router_metadata_pass(litellm, models(litellm), apply=True)
+            if post_router:
+                router_changes.extend(post_router)
+                output["router_metadata"] = router_changes
             if any("config" in change for change in changes):
                 # Accepted config is not the same as working routing: send one
                 # tiny request per router and confirm it lands on a tier member.
@@ -2548,7 +2742,7 @@ def run(args) -> int:
                 # A refused PATCH is not an applied tick: keep the pending marker
                 # so the next run retries the deployments that still lack a rate.
                 output["result"] = "limits_failed"
-        clear_auto_fallback(litellm)
+        clear_auto_fallback(litellm, routers=router_names)
     except (ValueError, RuntimeError) as error:
         print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
         return 1

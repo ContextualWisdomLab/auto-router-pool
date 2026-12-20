@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Protocol, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from . import catalog, operator_bans, retirements
 
@@ -31,6 +31,10 @@ class GatewayClient(Protocol):
 
     def post(self, path: str, body: dict) -> dict:
         """Submit one bounded registration operation."""
+        ...
+
+    def patch(self, path: str, body: dict) -> dict:
+        """Update metadata on one owned deployment without changing its identity."""
         ...
 
 
@@ -194,18 +198,39 @@ def _public_name(
     upstream: str,
     occupied: set[str],
     canonical_by_upstream: Mapping[str, str] | None = None,
+    *,
+    mode: str | None = None,
+    occupied_modes: Mapping[str, set[str]] | None = None,
 ) -> str:
-    """Reuse a canonical group name, disambiguating only distinct upstreams."""
+    """Reuse a canonical group name; never invent a numeric suffix.
+
+    A same-tail deployment on another provider or credential is a deployment
+    of the same public model and joins that group for load balancing. Only an
+    incompatible operation (chat versus image generation) needs a distinct
+    public name, and that qualifier names the operation rather than appending
+    a counter.
+    """
     stem = upstream.rsplit("/", 1)[-1].replace(":", "-") or "model"
     canonical = (canonical_by_upstream or {}).get(upstream)
     if canonical:
         return canonical
-    name = stem
-    index = 2
-    while name in occupied:
-        name = f"{stem}-{index}"
-        index += 1
-    return name
+    card_mode = (mode or "chat").lower()
+    if stem not in occupied:
+        return stem
+    present = {
+        str(value or "chat").lower()
+        for value in (occupied_modes or {}).get(stem, ())
+    }
+    if not present or card_mode in present:
+        return stem
+    qualified = f"{stem}-{card_mode.replace('_', '-')}"
+    if qualified not in occupied:
+        return qualified
+    provider = upstream.replace("/", "-").replace(":", "-")
+    provider_qualified = f"{provider}-{card_mode.replace('_', '-')}"
+    if provider_qualified not in occupied:
+        return provider_qualified
+    return stem
 
 
 def plan(
@@ -217,8 +242,9 @@ def plan(
     cursor: int = 0,
     banned: Iterable[str] = (),
     retired: Iterable[str] = (),
+    aliases: Iterable[str] = (),
 ) -> dict:
-    """Plan bounded creates without recreating exact banned or retired identities.
+    """Plan bounded creates and owned missing-operation updates.
 
     Identity is ``credential + upstream ID + provider + exact API base``. A
     same-named deployment on another credential is never considered present.
@@ -255,6 +281,14 @@ def plan(
     if not ids:
         raise CatalogSyncError("model_list_empty")
     occupied = {str(row.get("model_name")) for row in existing if row.get("model_name")}
+    occupied_modes: dict[str, set[str]] = {}
+    for row in existing:
+        name = row.get("model_name")
+        info = row.get("model_info")
+        if isinstance(name, str) and name:
+            mode = info.get("mode") if isinstance(info, Mapping) else None
+            occupied_modes.setdefault(name, set()).add(str(mode or "chat").lower())
+    alias_sources = set(aliases) | set(retirements.derived_aliases([dict(row) for row in existing]))
     canonical_by_upstream: dict[str, str] = {}
     for row in existing:
         name = row.get("model_name")
@@ -270,6 +304,7 @@ def plan(
             and (info.get("mode") == modes[upstream] if upstream in modes
                  else info.get("mode") in (None, "chat"))
             and name == str(info.get("base_model") or name)
+            and name not in alias_sources
             and name not in canonical_by_upstream
         ):
             canonical_by_upstream[upstream] = name
@@ -296,7 +331,10 @@ def plan(
     eligible: list[tuple[str, str]] = []
     omitted: list[dict] = []
     for upstream in missing:
-        public = _public_name(upstream, occupied, canonical_by_upstream)
+        public = _public_name(
+            upstream, occupied, canonical_by_upstream,
+            mode=modes.get(upstream), occupied_modes=occupied_modes,
+        )
         identities = {upstream, public}
         reasons = []
         if identities & banned_names:
@@ -308,26 +346,65 @@ def plan(
             continue
         occupied.add(public)
         eligible.append((upstream, public))
-    selected = eligible[: config.max_per_run]
-    actions: list[dict] = []
+    updates: list[dict] = []
+    conflicts: list[dict] = []
+    seen_updates: set[str] = set()
+    for row in existing:
+        params = row.get("litellm_params")
+        info = row.get("model_info")
+        upstream = _upstream(row)
+        if not isinstance(params, Mapping) or not isinstance(info, Mapping) or upstream not in modes:
+            continue
+        if (params.get("litellm_credential_name"), params.get("custom_llm_provider"),
+                params.get("api_base")) != (config.credential, provider, transport_base):
+            continue
+        if info.get("mode") == modes[upstream]:
+            continue
+        if {upstream, str(row.get("model_name") or "")} & (banned_names | retired_names):
+            continue
+        identifier = info.get("id")
+        group_conflict = any(
+            sibling.get("model_name") == row.get("model_name")
+            and isinstance(sibling_info := sibling.get("model_info"), Mapping)
+            and (sibling_info.get("mode") or modes.get(_upstream(sibling)))
+                not in (None, modes[upstream])
+            for sibling in existing
+        )
+        if (info.get(OWNER_MARKER) != OWNER_VALUE or info.get("mode") is not None
+                or not isinstance(identifier, str) or not identifier or group_conflict):
+            conflicts.append({"upstream": upstream, "error": "operation_metadata_conflict"})
+            continue
+        if identifier not in seen_updates:
+            updates.append({"action": "update", "upstream": upstream, "body": {
+                "model_name": row.get("model_name"),
+                "litellm_params": {key: params.get(key) for key in (
+                    "model", "custom_llm_provider", "api_base", "litellm_credential_name")},
+                "model_info": {"id": identifier, "mode": modes[upstream],
+                               OWNER_MARKER: OWNER_VALUE,
+                               "cliproxy_upstream_model": info.get("cliproxy_upstream_model")},
+            }})
+            seen_updates.add(identifier)
+    actions: list[dict] = updates[:config.max_per_run]
+    selected = eligible[:max(0, config.max_per_run - len(actions))]
     creates = 0
     for upstream, public in selected:
+        info = {
+            **({"mode": modes[upstream]} if upstream in modes else {}),
+            "base_model": public,
+            "litellm_provider": provider,
+            OWNER_MARKER: OWNER_VALUE,
+            "cliproxy_upstream_model": upstream,
+        }
         body = {
             "model_name": public,
-            "litellm_params": catalog.prompt_cache_drop({
+            "litellm_params": catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
                 "model": _route_model(provider, upstream),
                 "custom_llm_provider": provider,
                 "api_base": transport_base,
                 "litellm_credential_name": config.credential,
                 "order": 1,
-            }),
-            "model_info": {
-                **({"mode": modes[upstream]} if upstream in modes else {}),
-                "base_model": public,
-                "litellm_provider": provider,
-                OWNER_MARKER: OWNER_VALUE,
-                "cliproxy_upstream_model": upstream,
-            },
+            }), info),
+            "model_info": info,
         }
         actions.append({"action": "create", "upstream": upstream, "body": body})
         creates += 1
@@ -338,10 +415,11 @@ def plan(
     return {
         "actions": actions,
         "discovered": len(ids),
-        "selected": len(selected),
+        "selected": len(actions),
         "next_cursor": next_cursor,
-        "pending": max(0, len(eligible) - len(selected)),
+        "pending": max(0, len(eligible) + len(updates) - len(actions)),
         "created": creates,
+        "conflicts": conflicts,
         "omitted": omitted,
     }
 
@@ -358,8 +436,9 @@ def _reconcile(
     targets: Iterable[str] | None = None,
     banned: Iterable[str] = (),
     retired: Iterable[str] = (),
+    aliases: Iterable[str] = (),
 ) -> dict:
-    """Preview or apply policy-admitted creates and verify every created deployment."""
+    """Preview or apply bounded operations and verify exact identity and requested mode."""
     credential_row(credentials, config.credential)
     items = list(discovered() if callable(discovered) else discovered)
     advertised_count = len(model_ids(items))
@@ -388,22 +467,30 @@ def _reconcile(
                 "applied": 0,
             }
     report = plan(rows, items, credentials, config, cursor=cursor,
-                  banned=banned, retired=retired)
+                  banned=banned, retired=retired, aliases=aliases)
     report["advertised"] = advertised_count
     report["verified"] = []
-    report["errors"] = []
+    report["errors"] = list(report["conflicts"])
     if not apply:
         return report
     for action in report["actions"]:
         body = action["body"]
-        result = client.post("/model/new", body)
+        updating = action["action"] == "update"
+        identifier = body["model_info"].get("id")
+        if updating:
+            result = client.patch(f"/model/{quote(identifier, safe='')}/update",
+                                  {"model_info": {"mode": body["model_info"]["mode"]}})
+        else:
+            result = client.post("/model/new", body)
         if not isinstance(result, dict) or result.get("error_status") is not None:
             status = result.get("error_status") if isinstance(result, dict) else None
-            category = f"create_{status}" if type(status) is int else "create_failed"
+            operation = action["action"]
+            category = f"{operation}_{status}" if type(status) is int else f"{operation}_failed"
             report["errors"].append({"upstream": action["upstream"], "error": category})
             continue
-        result_info = result.get("model_info")
-        identifier = result.get("model_id") or (result_info.get("id") if isinstance(result_info, dict) else None)
+        if not updating:
+            result_info = result.get("model_info")
+            identifier = result.get("model_id") or (result_info.get("id") if isinstance(result_info, dict) else None)
         if not isinstance(identifier, str) or not identifier:
             report["errors"].append({"upstream": action["upstream"], "error": "missing_id"})
             continue
@@ -465,7 +552,10 @@ def sync(
         retired = retirements.retired_now(home)
     except (OSError, ValueError):
         return sync_report(home, {"skipped": "retirements_unreadable"})
-    selected = Config.from_env()
+    try:
+        selected = Config.from_env()
+    except CatalogSyncError as error:
+        return sync_report(home, {"skipped": _safe_error(str(error))})
     credentials_response = client.get("/credentials")
     credentials = (
         credentials_response.get("credentials")
@@ -483,15 +573,18 @@ def sync(
         # Validate all routing inputs before invoking Docker or the proxy.
         _provider(selected.provider)
         _base(selected.api_base)
+        aliases = retirements.current_aliases(client)
+        if aliases is None:
+            return sync_report(home, {"skipped": "router_settings_unavailable"})
         if discover is None:
             from .extra_catalogs import proxy_models
 
-            discovered = proxy_models(selected.api_base, credential=selected.credential)
+            discovered = proxy_models(selected.api_base, credential=selected.credential, include_cards=True)
         else:
             discovered = list(discover())
         report = _reconcile(
             client, rows, credentials, selected, discovered,
-            apply=apply, targets=targets, banned=banned, retired=retired,
+            apply=apply, targets=targets, banned=banned, retired=retired, aliases=aliases,
         )
     except CatalogSyncError as error:
         report = {"skipped": _safe_error(str(error))}
@@ -530,4 +623,5 @@ def _matches_body(row: Mapping[str, object], body: Mapping[str, object]) -> bool
                             "litellm_credential_name"))
         and all(info.get(key) == expected_info.get(key)
                 for key in (OWNER_MARKER, "cliproxy_upstream_model"))
+        and ("mode" not in expected_info or info.get("mode") == expected_info["mode"])
     )

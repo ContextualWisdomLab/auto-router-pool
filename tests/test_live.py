@@ -57,9 +57,16 @@ class ChooseTerminalTest(unittest.TestCase):
         self.assertEqual(live.choose_terminal(rows, PRICES, {"gpt-6-luna"}), (None, {}))
 
     def test_internal_and_router_groups_are_excluded(self):
+        custom_router = {
+            "model_name": "smart-pool",
+            "model_info": {"blocked": False, "max_input_tokens": 500000},
+            "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": ["gpt-6-luna"]}}},
+        }
         rows = [row("__advisor_fable"), row("__advisor_fable"),
-                row("auto-classify"), row("auto-classify")]
+                row("auto-classify"), row("auto-classify"),
+                custom_router]
         self.assertEqual(live.choose_terminal(rows, PRICES, set()), (None, {}))
+        self.assertEqual(live.tier_members(rows), {"gpt-6-luna"})
 
     def test_incumbent_is_kept_while_it_qualifies(self):
         rows = [row("gemini-3.8-flash"), row("gemini-3.8-flash"),

@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from auto_router_pool import assign, tiers
 
@@ -89,7 +90,7 @@ class RedundancyTest(unittest.TestCase):
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
             task_ladders={"auto": task},
             task_floors={"auto": {
-                "primary": {"code": 60.0, "agentic": 60.0},
+                "primary": {"code": 88.0, "agentic": 88.0},
                 "premium": {"code": 65.0, "agentic": 65.0},
                 "budget": {"code": 30.0},
             }},
@@ -106,7 +107,7 @@ class RedundancyTest(unittest.TestCase):
             if receipt.get("router") == "auto"
             and receipt.get("tier") == tiers.T_CODE
         )
-        self.assertEqual(code_receipt["floor"], {"code": 60.0, "agentic": 60.0})
+        self.assertEqual(code_receipt["floor"], {"code": 88.0, "agentic": 88.0})
 
     def test_explicit_empty_task_caps_do_not_inherit_aggregate_price_ratios(self):
         """Task winners compete on USD without an unrelated aggregate ratio ceiling."""
@@ -141,7 +142,7 @@ class RedundancyTest(unittest.TestCase):
         }
         result = tiers.routers(
             "p", "m", "b", "r", (), ladders=ladders,
-            floors={"budget": 70.0, "primary": 70.0, "premium": 70.0},
+            floors={"budget": 80.0, "primary": 80.0, "premium": 80.0},
             effort_support={name: {"high"} for name in ladders},
         )
         simple = result["auto"][tiers.T_SIMPLE]
@@ -323,12 +324,25 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(built["fallback_tier"], tiers.T_CODE)
 
     def test_focus_routers_do_not_define_their_own_tiers(self):
-        # The engine registers one custom-tier router; that is ``auto``, so the
-        # focus routers must not carry definitions or a private prompt.
+        # Focus templates keep their severity taxonomy and must not carry custom
+        # definitions or a private prompt.
         built = tiers.policies(self.routers)
         for name in ("auto-strix", "auto-advisor"):
             self.assertNotIn("tier_definitions", built[name])
             self.assertNotIn("classification_prompt", built[name])
+
+    def test_policies_use_tier_taxonomy_not_a_builtin_router_name(self):
+        # A router label is chosen by the operator; the task taxonomy decides
+        # which contract it receives.
+        maps = {
+            "my-primary": self.routers["auto"],
+            "my-focus": self.routers["auto-strix"],
+        }
+        built = tiers.policies(maps)
+        self.assertIn("tier_definitions", built["my-primary"])
+        self.assertNotIn("tier_definitions", built["my-focus"])
+        self.assertIn("classification_prompt", built["my-primary"])
+        self.assertNotIn("classification_prompt", built["my-focus"])
 
     def test_every_router_classifies_every_request(self):
         for name, settings in tiers.policies(self.routers).items():
@@ -407,7 +421,10 @@ class RoutersTest(unittest.TestCase):
         )
         code = [model for model, _ in routers["auto"][tiers.T_CODE]]
         self.assertIn("extra", code)
-        self.assertIn("p", code)
+        self.assertIn("r", code)
+        # p is 5 points above the primary floor, beyond the roster's measured
+        # resolution of 2: it is not a same-score fallback for this cell.
+        self.assertNotIn("p", code)
         self.assertNotIn("weak", code)
 
     def test_a_rung_within_the_roster_resolution_joins_the_tier(self):
@@ -446,7 +463,7 @@ class RoutersTest(unittest.TestCase):
             "p", "m", "b", "r", (), ladders=aggregate, band=3.0,
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
             task_ladders={"auto": task},
-            task_floors={"auto": {"budget": 30.0, "primary": 60.0, "premium": 65.0}},
+            task_floors={"auto": {"budget": 30.0, "primary": 90.0, "premium": 65.0}},
         )
         code = [model for model, _ in routers["auto"][tiers.T_CODE]]
         self.assertIn("hero", code)
@@ -565,7 +582,10 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(built, {"SIMPLE": ["a", "b"]})
         self.assertEqual(
             configs["SIMPLE"][1],
-            {"model_name": "b", "litellm_params": {"reasoning_effort": "medium"}},
+            {"model_name": "b", "litellm_params": {
+                "reasoning_effort": "medium",
+                "allowed_openai_params": ["reasoning_effort"],
+            }},
         )
 
     def test_build_strips_routing_suffix_from_existing_tier_entries(self):
@@ -577,10 +597,16 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(
             configs["SIMPLE"][0],
             {"model_name": "lfm-3-1.7b",
-             "litellm_params": {"reasoning_effort": "max"}},
+             "litellm_params": {
+                 "reasoning_effort": "max",
+                 "allowed_openai_params": ["reasoning_effort"],
+             }},
         )
         self.assertEqual(
-            configs["SIMPLE"][1]["litellm_params"], {"reasoning_effort": "high"}
+            configs["SIMPLE"][1]["litellm_params"], {
+                "reasoning_effort": "high",
+                "allowed_openai_params": ["reasoning_effort"],
+            }
         )
 
     def test_build_supports_fall_back_to_canonical_name(self):
@@ -588,7 +614,10 @@ class BuildTest(unittest.TestCase):
         _, configs = tiers.build(
             tier_map, {"lfm-3-1.7b": {"low", "high", "max"}})
         self.assertEqual(
-            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "high"}
+            configs["SIMPLE"][0]["litellm_params"], {
+                "reasoning_effort": "high",
+                "allowed_openai_params": ["reasoning_effort"],
+            }
         )
 
     def test_an_undeclared_solved_effort_is_not_published(self):
@@ -598,11 +627,32 @@ class BuildTest(unittest.TestCase):
         _, configs = tiers.build(tier_map, {"k-exaone": set(), "other": {"medium"}})
         self.assertNotIn("k-exaone", configs["SIMPLE"])
         self.assertEqual(
-            configs["SIMPLE"][0]["litellm_params"], {"reasoning_effort": "medium"}
+            configs["SIMPLE"][0]["litellm_params"], {
+                "reasoning_effort": "medium",
+                "allowed_openai_params": ["reasoning_effort"],
+            }
         )
 
     def test_unsupported_xhigh_moves_to_max(self):
         self.assertEqual(tiers.clamp_effort("xhigh", {"low", "high", "max"}), "max")
+
+    def test_native_reasoning_model_omits_allowed_openai_params(self):
+        tier_map = {"COMPLEX": [("claude-sonnet-5-5-high", "high"), ("other", "high")]}
+        _, configs = tiers.build(
+            tier_map,
+            native_reasoning_models={"claude-sonnet-5-5-high"},
+        )
+        self.assertEqual(
+            configs["COMPLEX"][0]["litellm_params"],
+            {"reasoning_effort": "high"},
+        )
+        self.assertEqual(
+            configs["COMPLEX"][1]["litellm_params"],
+            {
+                "reasoning_effort": "high",
+                "allowed_openai_params": ["reasoning_effort"],
+            },
+        )
 
     def test_single_micro_model_still_builds(self):
         routers = tiers.routers("p", "m", "b", "r", ("only-one",))
@@ -808,3 +858,29 @@ class ExplorationSlotTest(unittest.TestCase):
         )
         self.assertEqual(tier_map[tiers.T_CODE], [("measured", "high")])
         self.assertEqual(receipts[0]["exploration_candidates"], ["no-tools"])
+
+    def test_custom_operator_label_uses_taxonomy_not_name(self):
+        # ``redundant`` and ``derived_tiers`` must follow the tier taxonomy even
+        # when the operator labels the router something other than ``auto``.
+        plan = {
+            tiers.T_IMAGE: [("img", "high")],
+            tiers.T_SIMPLE: [("a", "low"), ("b", "low")],
+        }
+        kept = tiers.redundant(plan, {"img": 1, "a": 1, "b": 1}, router="custom-router")
+        self.assertIn(tiers.T_IMAGE, kept)
+        self.assertIn(tiers.T_SIMPLE, kept)
+
+        ladders = {
+            "a": {"low": {"index": 10.0, "in": 0.1, "out": 0.2}},
+        }
+        with mock.patch.dict(tiers.TIER_FLOORS, {"custom-router": {tiers.T_SIMPLE: "budget"}}):
+            out = tiers.derived_tiers(
+                "custom-router",
+                {tiers.T_SIMPLE: [("a", "low")]},
+                ladders,
+                {"budget": 10.0},
+                {"in": 1.0, "out": 1.0},
+                lambda _tier, _model: True,
+                micro=("tiny",),
+            )
+        self.assertEqual(out[tiers.T_SIMPLE][0], ("tiny", "low"))

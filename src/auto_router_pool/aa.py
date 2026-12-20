@@ -119,31 +119,39 @@ def numerical_population(html: str, *, source_url: str | None = None,
     """Inventory every published numerical row, including unindexed models.
 
     This is a source-snapshot census, not proof that the publisher's entire
-    catalogue appeared on one page. No routing eligibility or units are inferred.
+    catalogue appeared on one page. Every row retains its numerical observations
+    in ``measurements`` even without a model/rung identity. Only explicit
+    identities enter ``population``. No effort, eligibility or units are inferred.
     """
     rows = _model_rows(html)
     population: dict[str, dict] = {}
+    measurements = []
     unresolved = []
     digest = hashlib.sha256(html.encode()).hexdigest()
     for position, row in enumerate(rows):
         slug = row.get("slug")
         effort_info = row.get("effort")
         effort = effort_info.get("slug") if isinstance(effort_info, dict) else None
-        if not isinstance(slug, str) or not slug.strip() or not isinstance(effort, str) or not effort.strip():
-            unresolved.append({"row": position, "reason": "measurement_identity_incomplete"})
-            continue
-        if effort in population.get(slug, {}):
-            raise LayoutError("duplicate_measurement_identity")
-        numeric_fields = _numeric_fields(row)
-        population.setdefault(slug, {})[effort] = {
+        source_id = row.get("id")
+        source_id = source_id if isinstance(source_id, str) and source_id.strip() else None
+        entry = {
+            "source_id": source_id,
             "numeric": {key: value for key, value in row.items() if _finite(value)},
-            "numeric_fields": numeric_fields,
+            "numeric_fields": _numeric_fields(row),
             "tasks": {field: row[field] for field in TASK_FIELDS if _finite(row.get(field))},
             "field_inventory": _field_inventory(row),
             "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
                        "payload_sha256": digest},
         }
-    return {"population": population, "unresolved": unresolved,
+        measurements.append({**entry, "row": position, "slug": slug, "effort": effort})
+        if not isinstance(slug, str) or not slug.strip() or not isinstance(effort, str) or not effort.strip():
+            unresolved.append({"row": position, "source_id": source_id,
+                               "reason": "measurement_identity_incomplete"})
+            continue
+        if effort in population.get(slug, {}):
+            raise LayoutError("duplicate_measurement_identity")
+        population.setdefault(slug, {})[effort] = entry
+    return {"population": population, "measurements": measurements, "unresolved": unresolved,
             "rows_total": len(rows),
             "rows_identified": sum(len(variants) for variants in population.values()),
             "scope": "published_comparison_snapshot", "catalogue_complete": False,
@@ -462,10 +470,11 @@ def _is_model_page(slug: str) -> bool:
 
     The sitemap lists ``/models/nvidia`` alongside ``/models/nvidia-...``, and the
     prefix rule below would read a registered ``nvidia-nemotron-nano-3-30b`` as an
-    extension of the creator overview. A model page is always ``creator-model``,
-    so a dash-less slug is a creator index and never carries a score.
+    extension of the creator overview. The existing creator-disambiguation rule
+    requires a hyphenated slug. Nested provider/benchmark URLs are not model
+    identity pages and cannot enter resolution or its cached index.
     """
-    return "-" in slug
+    return "-" in slug and "/" not in slug
 
 
 def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
@@ -477,7 +486,7 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     rather than an empty one, because "no slugs" would turn every model into
     ``no_aa_entry``.
     """
-    cached = _cached_slugs()
+    cached = {slug for slug in _cached_slugs() if _is_model_page(slug)}
     fetched = _index_cache.get("fetched")
     if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
         return cached
@@ -490,7 +499,7 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
         _index_cache.update(fetched=time.time(), slugs=slugs)
-    return slugs
+    return slugs or cached
 
 
 def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:

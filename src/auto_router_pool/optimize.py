@@ -321,6 +321,53 @@ def choose(
     return int(np.argmax(result.x))
 
 
+def quality_conflict(goal: Goal) -> dict:
+    """Diagnose an irreducible quality conflict without returning a relaxed choice.
+
+    Solve ``min 0`` over the same binary candidates, admission bounds and
+    capability rows, omitting capacity and cross-role separation. Delete a
+    quality row only when the remaining program is proven infeasible. The
+    resulting subset is irreducible under these fixed bounds, not necessarily
+    the smallest possible conflict. Non-infeasibility solver failures remain
+    unresolved. Neither the goal nor the routing program is modified.
+    """
+    solver = _solver()
+    if solver is None:
+        return {"status": "unresolved", "constraints": []}
+    if not len(goal):
+        return {"status": "infeasible", "constraints": ["admission_or_capability"]}
+    import numpy as np
+
+    milp, Bounds, LinearConstraint = solver
+
+    def status(floors):
+        """Return the solver status for a diagnostic subset, not a candidate."""
+        rows, lows, highs, upper = _constraints(goal, floors, capacity=False)
+        result = milp(
+            c=np.zeros(len(goal)), integrality=np.ones(len(goal), dtype=int),
+            constraints=LinearConstraint(np.asarray(rows), cast(Any, np.asarray(lows)),
+                                         cast(Any, np.asarray(highs))),
+            bounds=Bounds(cast(Any, np.zeros(len(goal))), cast(Any, np.asarray(upper))),
+        )
+        return result.status
+
+    active = dict(goal.floors)
+    initial = status(active)
+    if initial == 0:
+        return {"status": "feasible", "constraints": []}
+    if initial != 2:
+        return {"status": "unresolved", "constraints": []}
+    for dimension in sorted(active):
+        trial = {name: value for name, value in active.items() if name != dimension}
+        outcome = status(trial)
+        if outcome == 2:
+            active = trial
+        elif outcome != 0:
+            return {"status": "unresolved", "constraints": []}
+    return {"status": "infeasible", "constraints": (
+        [f"quality:{name}" for name in sorted(active)] or ["admission_or_capability"])}
+
+
 def choose_model(goal: Goal, floors=None) -> str | None:
     """``choose`` as the model name, which is what the callers route by."""
     index = choose(goal, floors)

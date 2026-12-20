@@ -1,4 +1,4 @@
-# ADR 0015 — Preserve integer capacity ceilings and verify both token caps
+# ADR 0017 — Preserve integer capacity ceilings and verify both token caps
 
 - Status: accepted
 - Date: 2026-12-15

@@ -10,7 +10,7 @@ import time
 import urllib.request
 import urllib.parse
 
-from . import jsonstore
+from . import catalog, jsonstore
 
 DEFAULT_URL = "https://openrouter.ai/api/v1/models"
 MODELS_DEV_URL = "https://models.dev/api.json"
@@ -227,7 +227,10 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
             for row in rows
         ),
     }
+    from .limits import is_router
     for row in rows:
+        if is_router(row):
+            continue
         info = row.get("model_info") or {}
         params = row.get("litellm_params") or {}
         route = str(params.get("model") or "")
@@ -291,10 +294,18 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                 if levels and "reasoning_effort_levels" not in info:
                     patch["reasoning_effort_levels"] = list(dict.fromkeys(levels))
                 identifier = info.get("id")
+                allowed = catalog.reasoning_effort_allowed(
+                    params, {**info, **patch}
+                )
                 if identifier and apply:
+                    request = {"model_info": patch}
+                    if allowed is not params:
+                        request["litellm_params"] = {
+                            "allowed_openai_params": allowed["allowed_openai_params"],
+                        }
                     result = client.patch(
                         f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
-                        {"model_info": patch},
+                        request,
                     )
                     if result.get("error_status") is not None:
                         changes.append({"model": row.get("model_name"), "action": "failed_reasoning"})
@@ -302,7 +313,9 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                     written.setdefault(str(identifier), set()).update(patch)
                 changes.append({"model": row.get("model_name"), "deployment": identifier,
                                 "action": "reasoning_updated" if apply else "would_update_reasoning",
-                                **patch})
+                                **patch,
+                                **({"allowed_openai_params": allowed["allowed_openai_params"]}
+                                   if allowed is not params else {})})
         elif not reasoning_unique:
             reasoning_unmatched += 1
         if provider != "openrouter":

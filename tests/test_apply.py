@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 from auto_router_pool import apply, tiers
@@ -98,7 +99,10 @@ class EffortEvidenceTest(unittest.TestCase):
         self.assertEqual(tiers_map, {"SIMPLE": ["supported"]})
         self.assertEqual(
             configs["SIMPLE"],
-            [{"model_name": "supported", "litellm_params": {"reasoning_effort": "low"}}],
+            [{"model_name": "supported", "litellm_params": {
+                "reasoning_effort": "low",
+                "allowed_openai_params": ["reasoning_effort"],
+            }}],
         )
 
     def test_plan_refuses_a_solved_effort_rejected_by_the_provider(self):
@@ -397,7 +401,7 @@ class ApplyTest(unittest.TestCase):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)
         changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "auto:max_input_tokens"):
             apply.apply(client, changes)
         self.assertEqual(
             client.patches,
@@ -406,6 +410,57 @@ class ApplyTest(unittest.TestCase):
                 {"model_info": {"max_input_tokens": 500000}},
             ],
         )
+
+    def test_apply_retries_stale_replica_readback_until_converged(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        stale = copy.deepcopy(rows)
+        client = FakeClient(rows)
+        calls = {"get": 0}
+        orig_get = client.get
+
+        def lagging_get(path):
+            calls["get"] += 1
+            if calls["get"] == 1:
+                return {"data": stale}
+            return orig_get(path)
+
+        client.get = lagging_get
+        sleeps = []
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        apply.apply(client, changes, verify_delays=(0.25, 0.5), sleep=sleeps.append)
+        self.assertEqual(calls["get"], 2)
+        self.assertEqual(sleeps, [0.25])
+        self.assertEqual(len(client.patches), 1)
+
+    def test_patch_error_rolls_back_earlier_router_updates(self):
+        rows = [
+            router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+            router("auto-classify", 500000, {"SIMPLE": [("small", "low")]}),
+            model("small", 131072),
+        ]
+        client = FakeClient(rows)
+        orig_patch = client.patch
+        calls = []
+
+        def failing_second(path, body):
+            calls.append((path, body))
+            if len(calls) == 2:
+                return {"error_status": 400, "error_body": {"detail": "bad"}}
+            return orig_patch(path, body)
+
+        client.patch = failing_second
+        changes = apply.plan(
+            rows,
+            {
+                "auto": {tiers.T_SIMPLE: [("small", "low")]},
+                "auto-classify": {"SIMPLE": [("small", "low")]},
+            },
+            "small",
+        )
+        with self.assertRaisesRegex(RuntimeError, "patch failed for auto-classify: error_400"):
+            apply.apply(client, changes)
+        # First router was rolled back to 500000; second failed before applying.
+        self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
 
 
 class FallbackClient:
@@ -455,6 +510,16 @@ class AutoFallbackTest(unittest.TestCase):
             apply.clear_auto_fallback(client)
         self.assertEqual(client.posts, [])
 
+    def test_custom_operator_router_label_edge_is_removed(self):
+        client = FallbackClient({"current_values": {"fallbacks": [
+            {"my-router": ["old"]}, {"other": ["keep"]},
+        ]}})
+        self.assertTrue(apply.clear_auto_fallback(client, routers=["my-router"]))
+        self.assertEqual(
+            client.posts[0][1]["router_settings"]["fallbacks"],
+            [{"other": ["keep"]}],
+        )
+
 
 class ContractTest(unittest.TestCase):
     def test_contract_is_written_with_the_tiers(self):
@@ -475,7 +540,22 @@ class ContractTest(unittest.TestCase):
         self.assertTrue(changes)
         self.assertEqual(changes[0]["config"]["fallback_tier"], tiers.T_SIMPLE)
 
-    def test_custom_tiers_drop_the_builtin_affinity_contract(self):
+    def test_router_without_custom_definitions_drops_a_stale_fallback_tier(self):
+        # The label is operator-chosen; missing tier_definitions is the reason,
+        # not a gateway built-in router name.
+        rows = [router("my-focus-router", 400000, {"SIMPLE": [("small", "low")]}, "small"),
+                model("small", 400000)]
+        rows[0]["litellm_params"]["complexity_router_config"].update({
+            "fallback_tier": tiers.T_CHAT,
+        })
+        changes = apply.plan(
+            rows, {"my-focus-router": {"SIMPLE": [("small", "low")]}},
+            "small", extras=None,
+        )
+        self.assertTrue(changes)
+        self.assertNotIn("fallback_tier", changes[0]["config"])
+
+    def test_custom_tiers_drop_the_default_affinity_contract(self):
         rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
         rows[0]["litellm_params"]["complexity_router_config"].update(
             {"session_affinity": True, "classifier_fallback": "default_model"}
@@ -879,7 +959,18 @@ class AutoFallbackEdgesTest(unittest.TestCase):
 
 class TierFallbackTest(unittest.TestCase):
     def rows(self, entries):
-        return [live_router({"SIMPLE": entries})]
+        deployed = {
+            "cheap", "mid", "premium", "old", "outside", "other",
+            "solo", "operator-spare",
+        }
+        deployment_rows = [
+            {"model_name": name, "litellm_params": {}, "model_info": {
+                "id": f"dep-{name}", "mode": "chat", "blocked": False,
+                "max_input_tokens": 200000,
+            }}
+            for name in sorted(deployed)
+        ]
+        return [live_router({"SIMPLE": entries}), *deployment_rows]
 
     def test_every_tier_member_gets_the_next_member_as_a_fallback(self):
         client = TierFallbackClient([])
@@ -896,6 +987,15 @@ class TierFallbackTest(unittest.TestCase):
             ],
         )
         self.assertEqual(client.posts[0][0], "/config/update")
+
+    def test_an_edge_with_a_missing_deployment_group_is_pruned(self):
+        client = TierFallbackClient([{"ghost": ["cheap"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertIn({"source": "ghost", "target": "cheap"}, result["pruned"])
+        self.assertTrue(result["written"])
+        self.assertNotIn("ghost", [list(entry)[0] for entry in client.settings["current_values"]["fallbacks"]])
 
     def test_the_last_tier_member_gets_no_wrapping_edge(self):
         # Wrapping to the tier start closes a loop. The last member already has

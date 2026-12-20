@@ -135,6 +135,125 @@ class BudgetSweepTest(unittest.TestCase):
         self.assertEqual(actions[0]["action"], "blocked")
         self.assertEqual(client.calls, [])
 
+    def test_mixed_credential_splits_zero_cost_and_paid_buckets(self):
+        free_row = budget_row("model-alpha", "free-1", credential="OpenRouter")
+        free_row["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        paid_row = budget_row("model-beta", "paid-1", credential="OpenRouter", order=2)
+        paid_row["model_info"].update({"input_cost_per_token": 2e-7, "output_cost_per_token": 6e-7})
+        client = FakeClient()
+
+        def health(mid):
+            return "credits_exhausted" if mid == "paid-1" else "ok"
+
+        actions = quarantine.budget_sweep(client, [free_row, paid_row], health, apply=True)
+        self.assertEqual(actions, [{
+            "model": "model-beta", "deployment": "paid-1",
+            "action": "blocked", "reason": "credits_exhausted",
+        }])
+        self.assertFalse(free_row["model_info"]["blocked"])
+        self.assertTrue(paid_row["model_info"]["blocked"])
+        self.assertTrue(paid_row["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_unhealthy_bad_canary_falls_through_to_next_group_in_bucket(self):
+        bad_ocr = budget_row("mistral-ocr-3", "ocr-1", credential="Mistral")
+        bad_ocr["model_info"]["max_input_tokens"] = None
+        chat_a = budget_row("codestral-latest", "chat-1", credential="Mistral")
+        chat_a["model_info"]["max_input_tokens"] = 256000
+        chat_b = budget_row("ministral-8b-latest", "chat-2", credential="Mistral")
+        chat_b["model_info"]["max_input_tokens"] = 256000
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            # Even if first chat canary returns unhealthy, second proves exhaustion.
+            if mid == "chat-1":
+                return "unhealthy"
+            if mid == "chat-2":
+                return "credits_exhausted"
+            return "unhealthy"
+
+        actions = quarantine.budget_sweep(
+            client, [bad_ocr, chat_a, chat_b], health, apply=True
+        )
+        # Valid-window chat models are probed ahead of the unconfigured OCR row.
+        self.assertEqual(probed, ["chat-1", "chat-2"])
+        self.assertEqual(len(actions), 3)
+        self.assertTrue(all(a["action"] == "blocked" and a["reason"] == "credits_exhausted" for a in actions))
+        self.assertTrue(all(r["model_info"]["blocked"] for r in (bad_ocr, chat_a, chat_b)))
+
+
+class BlockedRecoverySweepTest(unittest.TestCase):
+    def test_a_healthy_stale_credit_block_is_unblocked_and_marker_cleared(self):
+        stale = row("a", "1", blocked=True)
+        stale["model_info"]["experientiallabs_credit_blocked"] = True
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True
+        )
+        self.assertEqual([item["action"] for item in actions], ["unblocked"])
+        self.assertFalse(stale["model_info"]["blocked"])
+        self.assertFalse(stale["model_info"]["experientiallabs_credit_blocked"])
+        self.assertEqual([call[1] for call in client.calls if call[0] == "POST"],
+                         ["/model/unblock"])
+        self.assertEqual(client.calls[-1][0], "PATCH")
+
+    def test_a_healthy_plain_block_is_unblocked_but_failed_probe_is_kept(self):
+        blocked = row("a", "1", blocked=True)
+        blocked["model_info"]["experientiallabs_credit_blocked"] = False
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], lambda _: "unhealthy", apply=True
+        )
+        self.assertEqual(actions, [])
+        self.assertTrue(blocked["model_info"]["blocked"])
+        self.assertNotIn("POST", [call[0] for call in client.calls])
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], lambda _: "ok", apply=True
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")
+        self.assertFalse(blocked["model_info"]["blocked"])
+        self.assertEqual(client.calls[-1][1], "/model/unblock")
+
+    def test_operator_bans_and_other_sweeps_are_not_overridden(self):
+        manual = row("a", "1", blocked=True)
+        manual["model_info"]["auto_pool_manual_block"] = True
+        budget = budget_row("b", "2", blocked=True, marked=True)
+        banned = row("c", "3", blocked=True)
+        calls = []
+        def healthy(mid):
+            calls.append(mid)
+            return "ok"
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [manual, budget, banned], healthy, apply=True,
+            operator_bans={"c"},
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(calls, [])
+        self.assertTrue(all(r["model_info"]["blocked"] for r in (manual, budget, banned)))
+
+    def test_a_wrongly_blocked_live_failure_deployment_recovers_on_healthy_probe(self):
+        stale = row("a", "1", blocked=True)
+        stale["model_info"].update({
+            quarantine.LIVE_FAILURE_MARKER: True,
+            quarantine.LIVE_FAILURE_AT: "2026-12-16T10:42:26Z",
+            quarantine.LIVE_FAILURE_REASON: "anthropic_messages:12/12",
+        })
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True
+        )
+        self.assertEqual([item["action"] for item in actions], ["unblocked"])
+        self.assertFalse(stale["model_info"]["blocked"])
+        self.assertFalse(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
+        self.assertIsNone(stale["model_info"][quarantine.LIVE_FAILURE_AT])
+        posts = [call for call in client.calls if call[0] == "POST"]
+        patches = [call for call in client.calls if call[0] == "PATCH"]
+        self.assertEqual([call[1] for call in posts], ["/model/unblock"])
+        self.assertEqual(
+            patches[0][2]["model_info"][quarantine.LIVE_FAILURE_MARKER], False
+        )
+
 
 class SweepTest(unittest.TestCase):
     def test_group_success_only_clears_synthetic_until_triage_health_recovers(self):
@@ -435,6 +554,12 @@ class LiveFailureSweepTest(unittest.TestCase):
         self.assertIn('"startTime" AT TIME ZONE $$UTC$$', quarantine.SPEND_FAILURE_QUERY)
         self.assertNotIn('"startTime" >= CURRENT_TIMESTAMP', quarantine.SPEND_FAILURE_QUERY)
 
+    def test_spend_failure_query_ignores_fallback_and_context_window_errors(self):
+        query = quarantine.SPEND_FAILURE_QUERY
+        self.assertIn("NOT ILIKE '%%unknown provider%%'", query)
+        self.assertIn("NOT ILIKE '%%Context Window exceeded%%'", query)
+        self.assertIn("NOT ILIKE '%%No models have context window%%'", query)
+
     def test_spend_failure_query_returns_fixed_categories_without_raw_errors(self):
         query = quarantine.SPEND_FAILURE_QUERY
         for category in (
@@ -551,6 +676,23 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
             },
             "model_info": info,
         }
+
+    def test_recovery_health_probes_use_bounded_parallelism_before_writes(self):
+        """Independent deployment probes must not hold the controller lock one timeout at a time."""
+        from threading import Barrier
+
+        rows = [self._cp_row("first", "cp-1", "openai/first", extra_info={quarantine.MARKER: True}),
+                self._cp_row("second", "cp-2", "openai/second", extra_info={quarantine.MARKER: True})]
+        barrier = Barrier(2)
+        def health(identifier):
+            barrier.wait(timeout=3)
+            return "unhealthy"
+        client = FakeClient()
+        actions = quarantine.cliproxy_recovery_sweep(client, rows, health, workers=2, apply=True)
+        self.assertEqual([row["deployment"] for row in actions], ["cp-1", "cp-2"])
+        self.assertTrue(all(row["reason"] == "health_unhealthy" for row in actions))
+        self.assertEqual(client.calls, [])
+        self.assertTrue(all(row["model_info"]["blocked"] for row in rows))
 
     def test_unblocks_recovered_cliproxy_deployments_and_deduplicates_probes(self):
         rows = [
@@ -729,6 +871,22 @@ class RecentTrafficTest(unittest.TestCase):
         self.assertIn("end_date=2026-12-02", client.paths[0])
         self.assertIn("start_date=2026-11-30", client.paths[0])
 
+    def test_failed_attempts_are_not_live_traffic(self):
+        from datetime import datetime, timezone
+
+        client = self.SpendClient({"data": [
+            {"model_group": "depleted", "status": "failure",
+             "startTime": "2026-12-01T11:59:00+00:00"},
+            {"model_group": "depleted", "status": "failure",
+             "startTime": "2026-12-01T11:58:00+00:00"},
+            {"model_group": "healthy", "status": "success",
+             "startTime": "2026-12-01T11:58:00+00:00"},
+        ]})
+        traffic = quarantine.recent_traffic(
+            client, now=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual([item["model_group"] for item in traffic], ["healthy"])
+
     def test_an_unreadable_log_is_unknown_not_empty(self):
         class Broken:
             def get(self, path):
@@ -767,3 +925,106 @@ class RecentTrafficTest(unittest.TestCase):
             client, rows, ["g"], lambda name: (True, "ok"), apply=True, in_use={"g"},
         )
         self.assertEqual(actions[0]["action"], "unblocked")
+
+
+class CliproxyRateLimitWatchTest(unittest.TestCase):
+    def _cp_row(self, name, dep_id, upstream, *, blocked=True):
+        return {
+            "model_name": name,
+            "litellm_params": {
+                "model": upstream,
+                "api_base": "http://host.docker.internal:8317/v1",
+                "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+            },
+            "model_info": {"id": dep_id, "mode": "chat", "blocked": blocked},
+        }
+
+    def test_direct_response_reads_reset_seconds_and_fallbacks(self):
+        from auto_router_pool.quarantine import _cooldown_response
+        body = b'{"error":{"code":"model_cooldown","message":"All credentials are cooling down","reset_seconds":183853}}'
+        reading = _cooldown_response(429, body, {"Retry-After": "183853"})
+        self.assertEqual(reading["state"], "cooldown")
+        self.assertEqual(reading["reset_seconds"], 183853.0)
+        reading = _cooldown_response(
+            429, b'{"error":{"message":"cooling down","reset_time":"51h4m13s"}}', {}
+        )
+        self.assertEqual(reading["reset_seconds"], 51 * 3600 + 4 * 60 + 13.0)
+        self.assertEqual(_cooldown_response(200, b'{"id":"ok"}', {})["state"], "ok")
+        self.assertEqual(_cooldown_response(400, b'{"error":{"message":"bad"}}', {})["state"], "error")
+
+    def test_stuck_is_detected_only_after_the_measured_release_passes(self):
+        import tempfile
+        from pathlib import Path
+        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
+
+        def health(_mid):
+            return ("rate_limited", "all credentials are cooling down")
+
+        def probe(_upstream):
+            return {"state": "cooldown", "reset_seconds": 60}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            first = quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1000,
+                workers=1, grace_seconds=10,
+            )
+            self.assertEqual(first["stuck_count"], 0)
+            self.assertEqual(len(first["cooling"]), 1)
+            second = quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1080,
+                workers=1, grace_seconds=10,
+            )
+            self.assertEqual(second["stuck_count"], 1)
+            self.assertEqual(second["stuck"][0]["reason"], "expected_release_passed_still_cooling")
+            self.assertEqual(second["stuck"][0]["upstream"], "gpt-6-astra")
+
+    def test_countdown_that_never_advances_is_reported_stuck(self):
+        import tempfile
+        from pathlib import Path
+        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
+
+        def health(_mid):
+            return ("rate_limited", "all credentials are cooling down")
+
+        def probe(_upstream):
+            return {"state": "cooldown", "reset_seconds": 500}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1000,
+                workers=1, grace_seconds=10,
+            )
+            second = quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1200,
+                workers=1, grace_seconds=10,
+            )
+            self.assertEqual(second["stuck_count"], 1)
+            self.assertEqual(second["stuck"][0]["reason"], "cooldown_countdown_not_advancing")
+
+    def test_direct_answer_clears_state_and_preview_does_not_write(self):
+        import tempfile
+        from pathlib import Path
+        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
+
+        def health(_mid):
+            return ("rate_limited", "all credentials are cooling down")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            state_file = home / quarantine.CLIPROXY_RATE_LIMIT_STATE
+            preview = quarantine.cliproxy_rate_limit_watch(
+                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 60},
+                home=home, apply=False, now=1000, workers=1,
+            )
+            self.assertEqual(preview["stuck_count"], 0)
+            self.assertFalse(state_file.exists())
+            quarantine.cliproxy_rate_limit_watch(
+                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 60},
+                home=home, apply=True, now=1000, workers=1,
+            )
+            self.assertTrue(state_file.exists())
+            cleared = quarantine.cliproxy_rate_limit_watch(
+                rows, health, lambda _u: {"state": "ok"},
+                home=home, apply=True, now=1010, workers=1,
+            )
+            self.assertEqual(cleared["cleared"][0]["reason"], "direct_probe_answered")
+            self.assertNotIn("gpt-6-astra", json.loads(state_file.read_text())["models"])
