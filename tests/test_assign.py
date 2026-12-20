@@ -1291,7 +1291,7 @@ class RequiredRoleConstructsTest(unittest.TestCase):
                 with mock.patch.object(assign.optimize, 'choose_pool') as solve:
                     with self.assertRaisesRegex(
                         assign.RoleAssignmentFailed,
-                        'role_assignment_incomplete_constructs:agentic\+code',
+                        r'role_assignment_incomplete_constructs:agentic\+code',
                     ):
                         assign.roles(roster, required_constructs=('code', 'agentic'))
                     solve.assert_not_called()

@@ -895,13 +895,17 @@ def run(args) -> int:
     settings.home.mkdir(parents=True, exist_ok=True)
     lock_path = settings.home / "auto-pool-refresh.lock"
     lock_path.touch()
-    handle = lock_path.open("r")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print(json.dumps({"skipped": "locked"}))
-        return 0
+    with lock_path.open("r") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(json.dumps({"skipped": "locked"}))
+            return 0
+        return _run_locked(args, settings)
 
+
+def _run_locked(args, settings: Settings) -> int:
+    """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
     clock = _Clock()
 
@@ -1812,7 +1816,6 @@ def run(args) -> int:
     for name, variants in linked_roles.items():
         for effort, entry in variants.items():
             candidates[name][effort] = entry
-    linked_population = link(population, role_dimensions, base_form, population)
     # Task anchors are measured over the groups available this tick, not over
     # cached models that are blocked, cooled down or depleted. The benchmark
     # reference population above still drives the equating transform; the

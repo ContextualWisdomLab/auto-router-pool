@@ -262,6 +262,7 @@ STRUCTURE_ERRORS = (
     "model_not_found",
     "unknown provider for model",
     "no longer available for your account",
+    "unavailable for free",
     "no such model",
     "invalid model",
     "does not exist",
