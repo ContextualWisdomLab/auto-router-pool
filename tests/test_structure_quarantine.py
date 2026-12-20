@@ -55,6 +55,12 @@ class StructureErrorTest(unittest.TestCase):
             "longer available for your account.)"
         ))
 
+    def test_unavailable_for_free_is_structural(self):
+        self.assertTrue(quarantine.structure_error(
+            'OpenrouterException - {"error":{"message":"This model is '
+            'unavailable for free. The paid version is available"}}'
+        ))
+
     def test_a_cooldown_is_not_structural(self):
         self.assertFalse(quarantine.structure_error("deployment is cooling down"))
 

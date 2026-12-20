@@ -928,8 +928,12 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
-        health = lambda _mid: ("rate_limited", "all credentials are cooling down")
-        probe = lambda _upstream: {"state": "cooldown", "reset_seconds": 60}
+
+        def health(_mid):
+            return ("rate_limited", "all credentials are cooling down")
+
+        def probe(_upstream):
+            return {"state": "cooldown", "reset_seconds": 60}
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             first = quarantine.cliproxy_rate_limit_watch(
@@ -950,8 +954,12 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
-        health = lambda _mid: ("rate_limited", "all credentials are cooling down")
-        probe = lambda _upstream: {"state": "cooldown", "reset_seconds": 500}
+
+        def health(_mid):
+            return ("rate_limited", "all credentials are cooling down")
+
+        def probe(_upstream):
+            return {"state": "cooldown", "reset_seconds": 500}
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             quarantine.cliproxy_rate_limit_watch(
@@ -969,7 +977,9 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
         import tempfile
         from pathlib import Path
         rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
-        health = lambda _mid: ("rate_limited", "all credentials are cooling down")
+
+        def health(_mid):
+            return ("rate_limited", "all credentials are cooling down")
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             state_file = home / quarantine.CLIPROXY_RATE_LIMIT_STATE

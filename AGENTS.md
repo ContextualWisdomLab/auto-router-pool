@@ -535,3 +535,21 @@ scales) and PR #156 (`ensure_tier_fallbacks` prunes edges with missing
 deployments). Updating those fixtures brought `python -m unittest discover -s
 tests -q` to **1,348/1,348 passing** in ~41 seconds with zero live container
 calls.
+
+## Keep Kompress disabled on hosts without `[ml]` or AVX2
+
+`agent-gateway-headroom:0.43.1` installs `headroom-ai[proxy]==0.43.1` (no
+`torch`) and sets `HEADROOM_DISABLE_KOMPRESS=1` / `--disable-kompress`. Both
+the local host and `192.168.68.4` report `0` CPUs with `avx2` flags (the remote
+container already logs `Magika ONNX Runtime backend requires AVX2 on this
+platform`). Do not flip Kompress on unless the image carries `headroom-ai[ml]`
+and the target CPU supports the required ONNX instructions.
+
+## Close lock handles and keep `ruff check src/ tests/` clean
+
+`cli.run()` now holds `auto-pool-refresh.lock` inside a `with` block around
+`_run_locked(args, settings)` so every exit path closes the descriptor with no
+`ResourceWarning`. Also removed unused `linked_population` (`F841`), replaced
+assigned lambdas in `tests/test_quarantine.py` (`E731`), fixed the regex raw
+string in `tests/test_assign.py` (`SyntaxWarning`), and added `"unavailable for
+free"` to `quarantine.STRUCTURE_ERRORS` (`particle-1-openrouter`).
