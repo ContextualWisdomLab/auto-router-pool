@@ -18,13 +18,10 @@ tool support. The verified record is ``model_info.tool_calling``::
     {"tool_calling": {"status": "supported", "verified": true,
                       "method": "tool_roundtrip", "checked_at": "..."}}
 
-An advertised claim without that record is weaker evidence, not verified proof:
-when the deployment is unverified and its model card affirmatively advertises
-function calling -- or a public model directory records a positive claim in
-``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- a tool-required
-tier may admit it and the receipt names it as ``advertised``. A verified
-``unsupported`` result always wins, and a deployment with neither a verified
-record nor an affirmative claim stays ``unknown`` and is excluded.
+A model-card flag or public directory claim remains ``advertised`` discovery
+evidence. It does not admit an unverified deployment to a tool-required tier.
+A verified ``unsupported`` result overrides these claims; without either kind
+of evidence the deployment remains ``unknown``.
 
 Reference (checked 2026-12-06, context for the current pinned engine):
 
@@ -314,16 +311,13 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier)
             )
-        if (
-            contract["tools"] == TOOLS_REQUIRED
-            and item.get("tools") != SUPPORTED
-            and item.get("tool_evidence") != ADVERTISED
-        ):
-            # Verified > advertised > unknown. A model card or a public model
-            # directory that says the model supports function calling resolves
-            # an unverified deployment; a verified ``unsupported`` result (or
-            # no affirmative claim) does not.
-            reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
+        if contract["tools"] == TOOLS_REQUIRED and item.get("tools") != SUPPORTED:
+            # A group can retry on any live sibling. A card or directory claim
+            # does not verify that deployment's tool round-trip.
+            status = item.get("tools") or UNKNOWN
+            if status == UNKNOWN and item.get("tool_evidence") == ADVERTISED:
+                status = ADVERTISED
+            reasons.append(f"tools_{status}:{identifier}")
     return reasons
 
 
