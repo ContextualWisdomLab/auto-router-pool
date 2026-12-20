@@ -9,28 +9,30 @@ probe cannot prove an account's credit state.
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import tempfile
 import time
+from typing import Literal, overload
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from . import catalog
 from . import client as client_mod
+from . import pricing
 from . import retirements
 
 PRICE_URL = (
     "https://raw.githubusercontent.com/BerriAI/litellm/main/"
     "model_prices_and_context_window.json"
 )
-CURSOR_BRIDGE = os.environ.get("CURSOR_BRIDGE_BASE", "http://192.168.68.3:8319")
+CURSOR_BRIDGE = os.environ.get("CURSOR_BRIDGE_BASE", "http://host.docker.internal:8319")
 CURSOR_CLOUD_PATH = "/cursor-cloud/v1/models"
 CURSOR_CREDENTIAL = "cursor-chat-bridge"
 CURSOR_OWNER = "cursor-chat-base-sync-v1"
@@ -52,18 +54,27 @@ LMSTUDIO_MAX = 1024
 # The CLIProxyAPI route this pass mirrors is deployment data, not policy: the
 # operator names the published model and the upstream ids behind it. Nothing here
 # decides which model the pool buys, and an empty value disables the pass.
-ARGON_PUBLIC = os.environ.get("CLIPROXY_ARGON_PUBLIC", "").strip()
-ARGON_UPSTREAMS = tuple(
+CLIPROXY_PUBLIC_MODEL = os.environ.get("CLIPROXY_PUBLIC_MODEL", "").strip()
+CLIPROXY_UPSTREAM_MODELS = tuple(
     value.strip()
-    for value in os.environ.get("CLIPROXY_ARGON_UPSTREAMS", "").split(",")
+    for value in os.environ.get("CLIPROXY_UPSTREAM_MODELS", "").split(",")
     if value.strip()
 )
-ARGON_CREDENTIAL = "cliproxyapi-shared"
-ARGON_OWNER = "cliproxy-argon-sync-v1"
-ARGON_INPUT_LIMIT = 1048576
-ARGON_OUTPUT_LIMIT = 1048576
-ARGON_MAX = 1024
-ARGON_COPY_FIELDS = (
+CLIPROXY_CREDENTIAL = "cliproxyapi-shared"
+CLIPROXY_ROUTE_OWNER = "cliproxy-route-sync-v1"
+# Preserve ownership of deployments created before the route sync was generalized.
+CLIPROXY_LEGACY_OWNERS = (("cliproxy_argon_sync", "cliproxy-argon-sync-v1"),)
+CLIPROXY_BASE = os.environ.get("CLIPROXY_BASE", "").strip().rstrip("/")
+CLIPROXY_PROVIDER = os.environ.get("CLIPROXY_PROVIDER", "").strip().lower()
+# The container's host-gateway alias must be configured explicitly. A saved
+# private address is not evidence that it identifies the Docker host.
+CLIPROXY_TRUSTED_HOSTS = {"127.0.0.1", "localhost", "::1", "host.docker.internal"}
+CLIPROXY_ROUTE_MAX = 1024
+CLIPROXY_PROVIDERS = {
+    "anthropic": "anthropic", "google": "gemini", "gemini": "gemini",
+    "meta": "openai", "openai": "openai", "xai": "xai",
+}
+CLIPROXY_ROUTE_COPY_FIELDS = (
     "input_cost_per_token", "output_cost_per_token",
     "supports_function_calling", "supports_parallel_function_calling",
     "supports_vision", "supports_pdf_input", "supports_reasoning",
@@ -72,7 +83,23 @@ ARGON_COPY_FIELDS = (
     "supports_url_context", "reasoning_effort_levels", "default_reasoning_effort",
     "thinking_always_on", "supported_openai_params", "supported_endpoints",
     "supported_modalities", "supported_output_modalities", "litellm_provider",
+    "max_input_tokens", "max_output_tokens", "max_tokens",
 )
+CLIPROXY_CREDENTIAL_UNAVAILABLE = "credential_unavailable"
+CLIPROXY_TRANSPORT_UNAVAILABLE = "provider_transport_unconfigured"
+
+
+def _cliproxy_settings():
+    """Read route identity and transport after the CLI loads its environment."""
+    model = os.environ.get("CLIPROXY_PUBLIC_MODEL", CLIPROXY_PUBLIC_MODEL).strip()
+    upstream_value = os.environ.get("CLIPROXY_UPSTREAM_MODELS")
+    upstreams = (
+        tuple(item.strip() for item in upstream_value.split(",") if item.strip())
+        if upstream_value is not None else CLIPROXY_UPSTREAM_MODELS
+    )
+    base = os.environ.get("CLIPROXY_BASE", CLIPROXY_BASE).strip().rstrip("/")
+    provider = os.environ.get("CLIPROXY_PROVIDER", CLIPROXY_PROVIDER).strip().lower()
+    return model, upstreams, base, provider
 
 
 def atomic(path: Path, value) -> None:
@@ -94,7 +121,7 @@ def atomic(path: Path, value) -> None:
 
 
 def sync_cursor_cloud(client, home: Path) -> dict:
-    """Auto-generated docstring."""
+    """Validate and snapshot the Cursor cloud-agent catalogue with added and removed IDs."""
     payload = client.get(CURSOR_CLOUD_PATH)
     if payload.get("error_status") is not None:
         return {"error": f"http_{payload['error_status']}"}
@@ -123,15 +150,15 @@ def sync_cursor_cloud(client, home: Path) -> dict:
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Auto-generated docstring."""
+    """Refuse redirects so authenticated catalogue requests cannot forward credentials."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Never forward a loopback bearer to a redirected host.
-        """Auto-generated docstring."""
+        """Reject every redirect rather than forwarding the original request to another host."""
         raise RuntimeError("unexpected HTTP redirect")
 
 
 def request(url: str, token: str | None = None, body=None, method=None, timeout=60):
-    """Auto-generated docstring."""
+    """Fetch bounded JSON without proxy inheritance or redirects; omit HTTP error bodies."""
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -156,7 +183,7 @@ def request(url: str, token: str | None = None, body=None, method=None, timeout=
 
 
 def rows_from(catalog_payload) -> list[dict]:
-    """Auto-generated docstring."""
+    """Require a nonempty OpenAI model list with unique, nonempty string identifiers."""
     if not isinstance(catalog_payload, dict) or not isinstance(catalog_payload.get("data"), list):
         raise ValueError("expected an OpenAI model list with a data array")
     rows = catalog_payload["data"]
@@ -222,7 +249,8 @@ def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = Non
             audit.append({"upstream": upstream, "reason": "reasoning/speed alias, not a base"})
             continue
         candidates = index.get(public, [])
-        hint = {"google": "gemini", "zhipu": "zai"}.get(row.get("owned_by"), row.get("owned_by"))
+        publisher = row.get("owned_by")
+        hint = {"google": "gemini", "zhipu": "zai"}.get(publisher, publisher) if isinstance(publisher, str) else None
         if hint in CURSOR_PROVIDERS and hint != "cursor":
             candidates = [item for item in candidates if item[1]["litellm_provider"] == hint]
         publishers = {price["litellm_provider"] for _, price in candidates}
@@ -270,15 +298,16 @@ def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = Non
 
 
 def cursor_identity(match: dict) -> str:
-    """Auto-generated docstring."""
+    """Combine the discovered upstream ID and public group for Cursor ownership tracking."""
     return match["upstream"] + "|" + match["public"]
 
 
 def cursor_payload(match: dict, prices: dict) -> dict:
-    """Auto-generated docstring."""
+    """Build a credential-referenced Cursor route with publisher prices and bounded limits."""
     provider = match["publisher"]
-    endpoint = {"anthropic": CURSOR_BRIDGE, "gemini": CURSOR_BRIDGE + "/v1beta"}.get(
-        provider, CURSOR_BRIDGE + "/v1"
+    bridge = os.environ.get("CURSOR_BRIDGE_BASE", CURSOR_BRIDGE).rstrip("/")
+    endpoint = {"anthropic": bridge, "gemini": bridge + "/v1beta"}.get(
+        provider, bridge + "/v1"
     )
     # Cursor-native Composer has no assumed provider handler; only verified
     # rates may admit it, and its protocol stays OpenAI-compatible.
@@ -300,35 +329,49 @@ def cursor_payload(match: dict, prices: dict) -> dict:
         "pricing_estimate": "Publisher API estimate; not Cursor invoice",
         "cap_origin": "Bridge current registry defaults, conservatively bounded; not upstream guarantee",
     })
-    params = catalog.prompt_cache_drop({
+    params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
         "model": handler + "/" + match["upstream"],
         "custom_llm_provider": handler,
         "api_base": endpoint,
         "litellm_credential_name": CURSOR_CREDENTIAL,
         "order": 3,
-    })
+    }), info)
     return {"model_name": match["public"], "litellm_params": params, "model_info": info}
 
 
 def cursor_reconcile(approved, prices, existing, state, api, save):
     """Create, update or preserve one owned deployment per verified base."""
-    if not isinstance(existing, list) or len(existing) > CURSOR_MAX:
+    if not isinstance(existing, list):
+        raise ValueError("invalid registry or registry exceeds its ceiling")
+    # The ceiling bounds this stage's own family. Read against the whole registry
+    # it disabled the sync as soon as the pool -- unrelated models, mostly -- grew
+    # past it, and the bridge routes then stopped being corrected at all.
+    existing = [
+        row for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name") == CURSOR_CREDENTIAL
+    ]
+    if len(existing) > CURSOR_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     deployments = state.setdefault("deployments", {})
     created = updated = unchanged = manual = 0
+    duplicates = 0
     capacity = len(existing)
     for match in approved:
         ident = cursor_identity(match)
         expected = cursor_payload(match, prices)
-        wire = expected["litellm_params"]["model"]
-        same = [
+        # A row this stage owns is matched by its markers, not by the wire it
+        # carries today. The wire moves -- a provider route is corrected, a
+        # transport is renamed -- and matching on it made the owned row look
+        # like a stranger, so the reconcile registered the same route again on
+        # every tick. That is how one group reached 133 identical deployments.
+        on_route = [
             row for row in existing
             if row.get("model_name") == match["public"]
-            and row.get("litellm_params", {}).get("model") == wire
+            and row.get("litellm_params", {}).get("litellm_credential_name") == CURSOR_CREDENTIAL
             and row.get("litellm_params", {}).get("api_base") == expected["litellm_params"]["api_base"]
         ]
         candidates = [
-            row for row in same
+            row for row in on_route
             if row.get("model_info", {}).get("cursor_chat_sync") == CURSOR_OWNER
             and row["model_info"].get("cursor_chat_identity") == ident
         ]
@@ -336,9 +379,14 @@ def cursor_reconcile(approved, prices, existing, state, api, save):
         if tracked.get("id"):
             candidates = [row for row in candidates if row["model_info"].get("id") == tracked["id"]]
         if len(candidates) > 1:
-            raise ValueError("multiple owned deployments for " + match["public"])
-        if not candidates and same:
-            manual += 1  # Never adopt or overwrite a manually configured bridge route.
+            # Duplicates left by an earlier run are debt, not a reason to stop:
+            # keep one, update it, and let the dedupe sweep remove the rest.
+            duplicates += len(candidates) - 1
+            candidates = candidates[:1]
+        if not candidates and on_route:
+            # A route already served on this credential and base is the
+            # operator's. Never add a second one beside it.
+            manual += 1
             continue
         if candidates:
             row = candidates[0]
@@ -376,7 +424,10 @@ def cursor_reconcile(approved, prices, existing, state, api, save):
             save(state)
             capacity += 1
             created += 1
-    return {"created": created, "updated": updated, "unchanged": unchanged, "manual_preserved": manual}
+    return {
+        "created": created, "updated": updated, "unchanged": unchanged,
+        "manual_preserved": manual, "duplicates_kept": duplicates,
+    }
 
 
 def cursor_family(identifier: str):
@@ -401,7 +452,7 @@ def cursor_family(identifier: str):
 
 
 def authoritative_observation(evidence, now=None):
-    """Auto-generated docstring."""
+    """Accept only recent successful live catalogue evidence with valid distinct model IDs."""
     now = datetime.datetime.now(datetime.timezone.utc).timestamp() if now is None else now
     if not isinstance(evidence, dict) or evidence.get("authoritative") is not True:
         return None
@@ -486,16 +537,20 @@ def cursor_retirement(catalog_payload, existing, state, api, save, evidence=None
 
 def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
                      evidence=None, banned=None) -> dict:
-    """Auto-generated docstring."""
-    key_path = Path(os.environ.get(
-        "CURSOR_BRIDGE_KEY", home.parent / "cursor-chat-bridge" / "downstream.key"
-    ))
-    if not key_path.exists():
-        return {"skipped": "no_bridge_key"}
-    downstream = key_path.read_text().strip()
-    if not downstream:
-        return {"skipped": "empty_bridge_key"}
-    catalog_payload = request(CURSOR_BRIDGE + "/v1/models", downstream)
+    """Reconcile bridge models using only the gateway's saved credential."""
+    from .stored_credentials import discover_model_ids
+
+    response = client.get("/credentials")
+    credentials = response.get("credentials") if isinstance(response, dict) else None
+    if not isinstance(credentials, list) or sum(
+        isinstance(row, dict) and row.get("credential_name") == CURSOR_CREDENTIAL
+        for row in credentials
+    ) != 1:
+        return {"skipped": "credential_missing_or_ambiguous"}
+    bridge = os.environ.get("CURSOR_BRIDGE_BASE", CURSOR_BRIDGE).rstrip("/")
+    identifiers = discover_model_ids(CURSOR_CREDENTIAL, bridge,
+                                     container=litellm_container())
+    catalog_payload = {"data": [{"id": identifier} for identifier in identifiers]}
     prices = request(PRICE_URL)
     approved, audit = cursor_matches(catalog_payload, prices, retired_names(home), banned=banned)
     report = {
@@ -517,11 +572,11 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
             raise ValueError("invalid ownership state")
 
         def save(value):
-            """Auto-generated docstring."""
+            """Atomically persist the Cursor reconciliation state."""
             atomic(state_path, value)
 
         def api(path, body=None, method=None):
-            """Auto-generated docstring."""
+            """Adapt the Cursor reconciler's GET, POST and PATCH operations to the gateway client."""
             if method == "POST":
                 return client.post(path, body)
             if method == "PATCH":
@@ -540,7 +595,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
 
 
 def litellm_container() -> str:
-    """Auto-generated docstring."""
+    """Use the configured container or discover a running gateway container before falling back."""
     configured = os.environ.get("LITELLM_CONTAINER")
     if configured:
         return configured
@@ -596,7 +651,7 @@ print(json.dumps(pages))
 
 
 def anthropic_catalog() -> list[dict]:
-    """Auto-generated docstring."""
+    """Run official-model discovery inside LiteLLM and require a nonempty decoded catalogue."""
     completed = subprocess.run(
         ["docker", "exec", "-i", litellm_container(), "python", "-"],
         input=ANTHROPIC_DISCOVERY, text=True, capture_output=True, timeout=60,
@@ -610,8 +665,15 @@ def anthropic_catalog() -> list[dict]:
 
 
 def plan_anthropic(models, existing, prices, retired, banned=None):
-    """Auto-generated docstring."""
-    if not isinstance(existing, list) or len(existing) > ANTHROPIC_MAX:
+    """Plan active official routes while preserving manual deployments and enforcing ownership caps."""
+    if not isinstance(existing, list):
+        raise ValueError("invalid registry or registry exceeds its ceiling")
+    # Ceiling on this stage's family, not on every deployment in the pool.
+    official = [
+        row for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name") == ANTHROPIC_CREDENTIAL
+    ]
+    if len(official) > ANTHROPIC_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
     seen, planned, creates = set(), [], 0
     for model in models:
@@ -661,13 +723,13 @@ def plan_anthropic(models, existing, prices, retired, banned=None):
             for field in ("input_cost_per_token", "output_cost_per_token"):
                 if isinstance(price.get(field), (int, float)) and not isinstance(price[field], bool):
                     info[field] = price[field]
-        params = catalog.prompt_cache_drop({
+        params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
             "model": "anthropic/" + identifier,
             "custom_llm_provider": "anthropic",
             "api_base": ANTHROPIC_API,
             "litellm_credential_name": ANTHROPIC_CREDENTIAL,
             "order": order,
-        })
+        }), info)
         if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
             raise ValueError("official route contains a static credential for " + identifier)
         body = {"model_name": identifier, "litellm_params": params, "model_info": info}
@@ -682,13 +744,13 @@ def plan_anthropic(models, existing, prices, retired, banned=None):
             action = "create"
             creates += 1
         planned.append((action, body))
-    if len(existing) + creates > ANTHROPIC_MAX:
+    if len(official) + creates > ANTHROPIC_MAX:
         raise ValueError("registry ceiling would be exceeded")
     return planned
 
 
 def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False, banned=None) -> dict:
-    """Auto-generated docstring."""
+    """Record lifecycle notices, preview official routes and optionally create or update them."""
     models = anthropic_catalog()
     # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
     # is recorded here even though a non-active model is never registered.
@@ -742,154 +804,358 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
 
 
 # --------------------------------------------------------------------------
-# CLIProxyAPI / Antigravity route for gemini-4-argon.
+# Operator-configured route through the shared CLIProxyAPI credential.
 
 
-def proxy_models(base: str) -> list[str]:
-    """Auto-generated docstring."""
-    config_path = Path(os.environ.get("CLIPROXY_CONFIG", Path.home() / ".config/agent-gateway" / "core-config.yaml"))
-    keys = config_api_keys(config_path.read_text())
-    if not keys:
-        raise ValueError("CLIProxyAPI client key is missing")
-    request_obj = urllib.request.Request(
-        base.rstrip("/") + "/v1/models",
-        headers={"Authorization": "Bearer " + keys[0]},
-    )
-    with urllib.request.urlopen(request_obj, timeout=20) as response:
-        payload = json.load(response)
-    rows = payload.get("data")
-    if not isinstance(rows, list):
-        raise ValueError("CLIProxyAPI model list is invalid")
-    found = []
-    for row in rows:
-        identifier = row.get("id") if isinstance(row, dict) else None
-        if isinstance(identifier, str) and identifier:
-            found.append(identifier)
-    return found
-
-
-def config_api_keys(text: str) -> list[str]:
-    """The proxy client keys from a JSON or YAML config file.
-
-    The gateway writes ``core-config.yaml`` as JSON despite the extension, so
-    reading it structurally is both simpler and safer than a YAML dependency.
-    """
+CLIPROXY_DISCOVERY = r'''
+import base64, hashlib, json, os, urllib.error, urllib.request
+from urllib.parse import urlsplit, urlunsplit
+import psycopg, nacl.secret
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+opener = urllib.request.build_opener(NoRedirect())
+name = os.environ["TARGET_CREDENTIAL_NAME"]
+u = urlsplit(os.environ["DATABASE_URL"])
+with psycopg.connect(
+    urlunsplit((u.scheme, u.netloc, u.path, "", "")), connect_timeout=5,
+    options="-c statement_timeout=5000 -c default_transaction_read_only=on",
+) as conn:
+    rows = conn.execute(
+        'SELECT credential_values FROM "LiteLLM_CredentialsTable" WHERE credential_name=%s',
+        (name,),
+    ).fetchall()
+if len(rows) != 1:
+    print(json.dumps({"error": "credential_missing_or_ambiguous"}))
+    raise SystemExit(0)
+salt = os.environ.get("LITELLM_SALT_KEY") or os.environ["LITELLM_MASTER_KEY"]
+box = nacl.secret.SecretBox(hashlib.sha256(salt.encode()).digest())
+def dec(value):
+    if not isinstance(value, str):
+        return value
+    if value.startswith("v2:gcm:"):
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        raw = base64.urlsafe_b64decode(value[7:])
+        return AESGCM(hashlib.sha256(salt.encode()).digest()).decrypt(raw[:12], raw[12:], None).decode()
     try:
-        payload = json.loads(text)
+        return box.decrypt(base64.urlsafe_b64decode(value)).decode()
+    except Exception:
+        return value
+values = rows[0][0]
+key = dec(values.get("api_key")) if isinstance(values, dict) else None
+if not isinstance(key, str) or not key or key.startswith(("v2:gcm:", "gAAAA")):
+    print(json.dumps({"error": "credential_key_unavailable"}))
+    raise SystemExit(0)
+parsed_base = urlsplit(os.environ["CLIPROXY_BASE"])
+path = parsed_base.path.rstrip("/")
+for suffix in ("/v1beta", "/v1"):
+    if path.endswith(suffix):
+        path = path[:-len(suffix)]
+        break
+listing = urlunsplit((parsed_base.scheme, parsed_base.netloc, path + "/v1/models", "", ""))
+request = urllib.request.Request(
+    listing, headers={"Authorization": "Bearer " + key},
+)
+try:
+    with opener.open(request, timeout=20) as response:
+        payload = json.load(response)
+except urllib.error.HTTPError as error:
+    print(json.dumps({"error_status": error.code}))
+    raise SystemExit(0)
+except Exception:
+    print(json.dumps({"error": "proxy_unreachable"}))
+    raise SystemExit(0)
+rows = payload.get("data") if isinstance(payload, dict) else None
+if not isinstance(rows, list):
+    print(json.dumps({"error": "model_list_invalid"}))
+    raise SystemExit(0)
+models = []
+for row in rows:
+    if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
+        continue
+    card = {"id": row["id"]}
+    if isinstance(row.get("mode"), str) and row["mode"] in {
+            "chat", "embedding", "image_generation", "video_generation",
+            "audio_transcription", "audio_speech", "rerank"}:
+        card["mode"] = row["mode"]
+    models.append(card)
+print(json.dumps(models))
+'''
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    """Recognize literal loopback addresses without resolving untrusted DNS."""
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
     except ValueError:
-        payload = None
+        return False
+
+
+@overload
+def proxy_models(
+    base: str | None = None, *, container: str | None = None,
+    credential: str | None = None, include_cards: Literal[False] = False,
+) -> list[str]:
+    """Return upstream IDs for availability and configured-route callers."""
+    ...
+
+
+@overload
+def proxy_models(
+    base: str | None = None, *, container: str | None = None,
+    credential: str | None = None, include_cards: Literal[True],
+) -> list[dict[str, str]]:
+    """Return minimal upstream cards for catalogue reconciliation."""
+    ...
+
+
+def proxy_models(
+    base: str | None = None, *, container: str | None = None,
+    credential: str | None = None, include_cards: bool = False,
+) -> list[str] | list[dict[str, str]]:
+    """Discover proxy models, optionally retaining sanitized operation cards."""
+    _, _, configured_base, _ = _cliproxy_settings()
+    base = base or configured_base
+    if not base:
+        raise ValueError("CLIProxyAPI base URL is not configured")
+    parsed = urllib.parse.urlsplit(base)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        raise ValueError("CLIProxyAPI base URL is invalid")
+    hostname = parsed.hostname or ""
+    if hostname not in CLIPROXY_TRUSTED_HOSTS and not _is_loopback_host(hostname):
+        raise ValueError("CLIProxyAPI discovery is restricted to the local trusted proxy")
+    try:
+        completed = subprocess.run(
+            [
+                "docker", "exec", "-i",
+                "-e", f"TARGET_CREDENTIAL_NAME={credential or CLIPROXY_CREDENTIAL}",
+                "-e", f"CLIPROXY_BASE={base.rstrip('/')}",
+                container or litellm_container(), "python", "-",
+            ],
+            input=CLIPROXY_DISCOVERY,
+            text=True,
+            capture_output=True,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("CLIProxyAPI credential discovery timed out") from error
+    if completed.returncode != 0:
+        raise RuntimeError("CLIProxyAPI credential discovery failed")
+    try:
+        payload = json.loads(completed.stdout)
+    except (TypeError, ValueError) as error:
+        raise ValueError("CLIProxyAPI discovery response is malformed") from error
     if isinstance(payload, dict):
-        keys = payload.get("api-keys") or payload.get("api_keys")
-        if isinstance(keys, list):
-            return [key for key in keys if isinstance(key, str) and key]
-        return []
-    return _yaml_api_keys(text)
+        if payload.get("error") == "credential_missing_or_ambiguous":
+            raise RuntimeError("credential_missing_or_ambiguous")
+        if payload.get("error_status") is not None:
+            raise RuntimeError(f"CLIProxyAPI model listing returned HTTP {payload['error_status']}")
+        reason = payload.get("error")
+        if reason in {"credential_key_unavailable", "proxy_unreachable", "model_list_invalid"}:
+            raise RuntimeError(reason)
+        raise RuntimeError("CLIProxyAPI discovery failed")
+    if not isinstance(payload, list):
+        raise ValueError("CLIProxyAPI discovery response is malformed")
+    cards: list[dict[str, str]] = []
+    for item in payload:
+        if isinstance(item, str) and item:
+            cards.append({"id": item})
+        elif (isinstance(item, dict) and set(item) <= {"id", "mode"}
+              and isinstance(item.get("id"), str) and item["id"]
+              and ("mode" not in item or isinstance(item["mode"], str) and item["mode"] in {
+                  "chat", "embedding", "image_generation", "video_generation",
+                  "audio_transcription", "audio_speech", "rerank"})):
+            cards.append(item)
+        else:
+            raise ValueError("CLIProxyAPI discovery response is malformed")
+    return cards if include_cards else [card["id"] for card in cards]
 
 
-def _yaml_api_keys(text: str) -> list[str]:
-    """First list under ``api-keys`` without depending on a YAML library."""
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if line.strip() not in ("api-keys:", "api_keys:"):
-            continue
-        found = []
-        for candidate in lines[index + 1:]:
-            stripped = candidate.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if not stripped.startswith("- "):
-                break
-            value = stripped[2:].strip().strip("\"'")
-            if value:
-                found.append(value)
-        return found
-    return []
+def _cliproxy_route_owned(info: dict) -> bool:
+    """Recognize current ownership and the legacy deployment marker."""
+    return info.get("cliproxy_route_sync") == CLIPROXY_ROUTE_OWNER or any(
+        info.get(marker) == owner for marker, owner in CLIPROXY_LEGACY_OWNERS
+    )
 
 
-def choose_argon(found) -> str | None:
-    """Auto-generated docstring."""
+def _cliproxy_base_from_owned_route(row: dict) -> tuple[str, str] | None:
+    """Reuse an owned route's local proxy binding from a LiteLLM container."""
+    params = row.get("litellm_params") or {}
+    api_base = params.get("api_base")
+    provider = params.get("custom_llm_provider")
+    if not isinstance(api_base, str) or not isinstance(provider, str) or not provider:
+        return None
+    parsed = urllib.parse.urlsplit(api_base)
+    host = parsed.hostname or ""
+    if (parsed.scheme not in {"http", "https"} or not host or parsed.username
+            or parsed.password or parsed.query or parsed.fragment):
+        return None
+    if parsed.path not in {"", "/", "/v1", "/v1beta"}:
+        return None
+    if host not in CLIPROXY_TRUSTED_HOSTS and not _is_loopback_host(host):
+        return None
+    netloc = (f"[{host}]" if ":" in host else host)
+    netloc += f":{parsed.port}" if parsed.port is not None else ""
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, "", "", "")), provider
+
+
+def choose_cliproxy_upstream(found, upstreams=None) -> str | None:
+    """Choose the first operator-configured upstream that the proxy advertises."""
+    if upstreams is None:
+        _, upstreams, _, _ = _cliproxy_settings()
     present = set(found)
-    for identifier in ARGON_UPSTREAMS:
+    for identifier in upstreams:
         if identifier in present:
             return identifier
     return None
 
 
-def argon_sibling_info(existing):
-    """Auto-generated docstring."""
+def cliproxy_sibling_info(existing, public_model=None):
+    """Copy approved metadata fields from the first non-owned sibling of the public group."""
+    if public_model is None:
+        public_model = _cliproxy_settings()[0]
     rows = [
         row for row in existing
-        if row.get("model_name") == ARGON_PUBLIC
-        and row.get("model_info", {}).get("cliproxy_argon_sync") != ARGON_OWNER
+        if row.get("model_name") == public_model
+        and not _cliproxy_route_owned(row.get("model_info") or {})
     ]
     if not rows:
         return {}
     info = rows[0].get("model_info") or {}
     return {
-        field: info[field] for field in ARGON_COPY_FIELDS
+        field: info[field] for field in CLIPROXY_ROUTE_COPY_FIELDS
         if info.get(field) is not None
     }
 
 
-def plan_argon(existing, upstream, banned=None):
-    """Auto-generated docstring."""
-    if not isinstance(existing, list) or len(existing) > ARGON_MAX:
+def plan_cliproxy_route(
+    existing, upstream, *, api_base=None, credentials=None, public_model=None,
+    provider_override=None, banned=None,
+):
+    """Plan an operator-configured route only when its credential is verified.
+
+    LiteLLM's saved credential is the identity authority. Transport and provider
+    must be bound by explicit operator configuration or trusted existing data.
+    An operator-banned upstream or public name plans nothing (``"banned"``).
+    """
+    if not isinstance(existing, list) or len(existing) > CLIPROXY_ROUTE_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
-    if _model_banned(banned, upstream, ARGON_PUBLIC):
+    runtime_model, _, _, runtime_provider = _cliproxy_settings()
+    public_model = public_model if public_model is not None else runtime_model
+    provider_override = (
+        provider_override if provider_override is not None else runtime_provider
+    )
+    if not public_model:
+        raise ValueError("CLIProxyAPI public model is not configured")
+    if upstream is not None and _model_banned(banned, upstream, public_model):
         return "banned", None
-    same = [row for row in existing if row.get("model_name") == ARGON_PUBLIC]
-    owned = [row for row in same if row.get("model_info", {}).get("cliproxy_argon_sync") == ARGON_OWNER]
+    credential_rows = [
+        item for item in credentials or ()
+        if isinstance(item, dict)
+        and item.get("credential_name") == CLIPROXY_CREDENTIAL
+    ]
+    if len(credential_rows) != 1:
+        return CLIPROXY_CREDENTIAL_UNAVAILABLE, None
+    same = [row for row in existing if row.get("model_name") == public_model]
+    owned = [row for row in same if _cliproxy_route_owned(row.get("model_info") or {})]
     if len(owned) > 1:
-        raise ValueError("ambiguous CLIProxyAPI route for " + ARGON_PUBLIC)
+        raise ValueError("ambiguous CLIProxyAPI route for " + public_model)
+    if any((row.get("litellm_params") or {}).get("litellm_credential_name")
+           != CLIPROXY_CREDENTIAL for row in owned):
+        raise ValueError("owned CLIProxyAPI route uses a different credential")
     if upstream is None:
         return "absent", None
     previous = owned[0] if owned else None
     if previous and not isinstance(previous.get("model_info", {}).get("id"), str):
         raise ValueError("owned route has no deployment id")
+    if previous:
+        previous_params = previous.get("litellm_params") or {}
+        previous_base = str(previous_params.get("api_base") or "")
+        parsed_previous = urllib.parse.urlsplit(previous_base)
+        previous_host = parsed_previous.hostname or ""
+        if (parsed_previous.scheme not in {"http", "https"}
+                or parsed_previous.username or parsed_previous.password
+                or parsed_previous.query or parsed_previous.fragment
+                or parsed_previous.path not in {"", "/", "/v1", "/v1beta"}
+                or (previous_host not in CLIPROXY_TRUSTED_HOSTS
+                    and not _is_loopback_host(previous_host)
+                    and api_base is None)):
+            raise ValueError("owned route has no trusted local proxy transport")
+        if api_base is None:
+            suffix = "/v1beta" if previous_base.endswith("/v1beta") else "/v1"
+            api_base = previous_base[:-len(suffix)]
     orders = []
     for row in same:
         if row is previous:
             continue
         order = row.get("litellm_params", {}).get("order", 1)
         if isinstance(order, bool) or not isinstance(order, int):
-            raise ValueError("invalid routing order for " + ARGON_PUBLIC)
+            raise ValueError("invalid routing order for " + CLIPROXY_PUBLIC_MODEL)
         orders.append(order)
     order = 1 if 1 not in orders else (max(orders) if orders else 0) + 1
     if previous and 1 in orders:
         current = previous.get("litellm_params", {}).get("order")
         if isinstance(current, int) and not isinstance(current, bool) and current >= 1:
             order = current
-    info = argon_sibling_info(existing)
+    info = cliproxy_sibling_info(existing, public_model)
     if previous:
-        preserved = {
-            key: value for key, value in previous.get("model_info", {}).items()
-            if key in ARGON_COPY_FIELDS and value is not None
-        }
-        info = {**info, **preserved}
+        info.update(previous.get("model_info") or {})
+    credential = credential_rows[0]
+    values = credential.get("credential_values") or {}
+    if not isinstance(values, dict):
+        values = {}
+    details = credential.get("credential_info") or {}
+    if not isinstance(details, dict):
+        details = {}
+    stored_provider = (
+        values.get("custom_llm_provider") or values.get("provider")
+        or details.get("custom_llm_provider")
+    )
+    previous_params = (previous or {}).get("litellm_params") or {}
+    provider_config = stored_provider or provider_override
+    if previous is not None:
+        provider_config = provider_config or previous_params.get("custom_llm_provider")
+    if not provider_config:
+        return CLIPROXY_CREDENTIAL_UNAVAILABLE, None
+    provider = str(provider_config).strip().lower()
+    provider = CLIPROXY_PROVIDERS.get(provider, provider)
+    if provider not in {"openai", "gemini", "anthropic", "xai"}:
+        raise ValueError("unsupported configured CLIProxyAPI provider")
+    configured_base = (api_base or "").rstrip("/")
+    if not configured_base:
+        if previous is None:
+            return CLIPROXY_TRANSPORT_UNAVAILABLE, None
+        configured_base = str(previous_params.get("api_base") or "").rsplit("/", 1)[0]
+    parsed_base = urllib.parse.urlsplit(configured_base)
+    if (parsed_base.scheme not in {"http", "https"} or not parsed_base.hostname
+            or parsed_base.username or parsed_base.password or parsed_base.query
+            or parsed_base.fragment
+            or (parsed_base.hostname not in CLIPROXY_TRUSTED_HOSTS
+                and not _is_loopback_host(parsed_base.hostname or ""))):
+        raise ValueError("CLIProxyAPI base URL is not a trusted local transport")
+    api_path = "/v1beta" if provider == "gemini" else "/v1"
     info.update({
         "mode": "chat",
-        "base_model": "gemini/" + ARGON_PUBLIC,
-        "max_input_tokens": ARGON_INPUT_LIMIT,
-        "max_output_tokens": ARGON_OUTPUT_LIMIT,
-        "max_tokens": ARGON_OUTPUT_LIMIT,
-        "cliproxy_argon_sync": ARGON_OWNER,
+        "base_model": public_model,
+        "litellm_provider": provider,
+        "cliproxy_route_sync": CLIPROXY_ROUTE_OWNER,
         "cliproxy_upstream_model": upstream,
     })
     if previous:
         info["id"] = previous["model_info"]["id"]
-    base = os.environ.get("CLIPROXY_BASE", "http://192.168.68.3:8317")
-    params = catalog.prompt_cache_drop({
-        "model": "gemini/" + upstream,
-        "custom_llm_provider": "gemini",
-        "api_base": base.rstrip("/") + "/v1beta",
-        "litellm_credential_name": ARGON_CREDENTIAL,
+    params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
+        "model": provider + "/" + upstream,
+        "custom_llm_provider": provider,
+        "api_base": configured_base + api_path,
+        "litellm_credential_name": CLIPROXY_CREDENTIAL,
         "order": order,
-    })
+    }), info)
     if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
         raise ValueError("CLIProxyAPI route contains a static credential")
-    body = {"model_name": ARGON_PUBLIC, "litellm_params": params, "model_info": info}
+    body = {"model_name": public_model, "litellm_params": params, "model_info": info}
     if not previous:
-        if len(existing) + 1 > ARGON_MAX:
+        if len(existing) + 1 > CLIPROXY_ROUTE_MAX:
             raise ValueError("registry ceiling would be exceeded")
         return "create", body
     same_route = all(
@@ -903,27 +1169,62 @@ def plan_argon(existing, upstream, banned=None):
     return ("unchanged" if same_route and same_info else "update"), body
 
 
-def sync_argon(client, home: Path, rows: list[dict], apply: bool = False, banned=None) -> dict:
-    """Auto-generated docstring."""
-    if not ARGON_PUBLIC:
-        # No published name configured: this route is the operator's to declare,
-        # and guessing one would register a model nobody asked for.
+def sync_cliproxy_route(client, home: Path, rows: list[dict], apply: bool = False, banned=None) -> dict:
+    """Sync the operator-configured route through its stored credential."""
+    public_model, upstreams, base, provider = _cliproxy_settings()
+    if not public_model or not upstreams:
         return {"configured": False}
-    base = os.environ.get("CLIPROXY_BASE", "http://192.168.68.3:8317")
-    found = proxy_models(base)
-    upstream = choose_argon(found)
-    action, body = plan_argon(rows, upstream, banned=banned)
+    container = litellm_container()
+    credentials_response = client.get("/credentials")
+    if credentials_response.get("error_status") is not None:
+        return {"skipped": "credentials_unavailable"}
+    credentials = credentials_response.get("credentials") or []
+    matches = [
+        item for item in credentials
+        if isinstance(item, dict)
+        and item.get("credential_name") == CLIPROXY_CREDENTIAL
+    ]
+    if len(matches) != 1:
+        return {"skipped": "credential_missing_or_ambiguous"}
+    owned = [
+        row for row in rows
+        if row.get("model_name") == public_model
+        and _cliproxy_route_owned(row.get("model_info") or {})
+        and (row.get("litellm_params") or {}).get("litellm_credential_name")
+        == CLIPROXY_CREDENTIAL
+    ]
+    if len(owned) > 1:
+        return {"skipped": "owned_route_ambiguous"}
+    if owned:
+        binding = _cliproxy_base_from_owned_route(owned[0])
+        if binding is not None:
+            saved_base, saved_provider = binding
+            base = base or saved_base
+            provider = provider or saved_provider.strip().lower()
+    if not base or not provider:
+        return {"skipped": CLIPROXY_TRANSPORT_UNAVAILABLE}
+    try:
+        found = proxy_models(base, container=container)
+    except (RuntimeError, ValueError) as error:
+        return {"skipped": str(error)}
+    upstream = choose_cliproxy_upstream(found, upstreams)
+    action, body = plan_cliproxy_route(
+        rows, upstream, api_base=base, credentials=credentials,
+        public_model=public_model, provider_override=provider, banned=banned,
+    )
+    if action == CLIPROXY_CREDENTIAL_UNAVAILABLE:
+        return {"skipped": "credential_missing_or_ambiguous"}
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "catalog_models": len(found),
         "upstream_model": upstream,
         "action": action,
-        "public_model": ARGON_PUBLIC,
+        "public_model": public_model,
         "other_credentials_preserved": True,
         "no_models_removed": True,
     }
     if body is not None:
-        atomic(home / "cliproxy-argon-sync-preview.json", {"action": action, **body})
+        atomic(home / "cliproxy-route-sync-preview.json", {"action": action, **body})
     if apply and action == "create":
         result = client.post("/model/new", body)
         if result.get("error_status") is not None:
@@ -931,18 +1232,37 @@ def sync_argon(client, home: Path, rows: list[dict], apply: bool = False, banned
         identifier = (result.get("model_info") or {}).get("id") or result.get("model_id")
         if not isinstance(identifier, str) or not identifier:
             raise ValueError("registration response has no deployment id")
-        atomic(home / "cliproxy-argon-sync-state.json",
-               {"deployment_id": identifier, "upstream_model": upstream})
         report["deployment_id"] = identifier
-    elif apply and action == "update":
+    elif apply and action == "update" and body is not None:
         identifier = body["model_info"]["id"]
         result = client.patch(f"/model/{urllib.parse.quote(identifier, safe='')}/update", body)
         if result.get("error_status") is not None:
             raise RuntimeError("gateway refused the CLIProxyAPI update")
-        atomic(home / "cliproxy-argon-sync-state.json",
-               {"deployment_id": identifier, "upstream_model": upstream})
         report["deployment_id"] = identifier
-    atomic(home / "cliproxy-argon-sync-report.json", report)
+    if apply and action in {"create", "update"} and body is not None:
+        identifier = report["deployment_id"]
+        response = client.get("/model/info")
+        live_rows = response.get("data")
+        matching = [
+            row for row in live_rows
+            if isinstance(row, dict)
+            and (row.get("model_info") or {}).get("id") == identifier
+        ] if isinstance(live_rows, list) else []
+        report["verified"] = (
+            response.get("error_status") is None and len(matching) == 1
+            and matching[0].get("model_name") == body["model_name"]
+            and all(
+                (matching[0].get(section) or {}).get(key) == value
+                for section in ("litellm_params", "model_info")
+                for key, value in body[section].items()
+            )
+        )
+        if report["verified"]:
+            atomic(home / "cliproxy-route-sync-state.json",
+                   {"deployment_id": identifier, "upstream_model": upstream})
+        else:
+            report["error"] = "deployment_readback_mismatch"
+    atomic(home / "cliproxy-route-sync-report.json", report)
     return report
 
 
@@ -1291,12 +1611,15 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             collision = collision or bool(manual)
             public = preferred
             # The plain tail may deliberately join another provider's group.
+            # Never append a numeric counter (-2/-3): disambiguate colliding
+            # upstream paths with ``__`` (matching credential auto-sync) and
+            # an operation qualifier only if a mode conflict remains.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
                 public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
-                stem, suffix = public, 2
-                while public in by_name or public in allocated:
-                    public = f"{stem}-{suffix}"
-                    suffix += 1
+                if public in by_name or public in allocated:
+                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "__"))
+                if public in by_name or public in allocated:
+                    public = f"{public}-{mode.replace('_', '-')}"
             if _model_banned(banned, upstream_id, public):
                 continue
             allocated.add(public)
@@ -1342,7 +1665,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         if isinstance(caps, list) and "tool_use" in caps:
             info["supports_function_calling"] = True
 
-        params = catalog.prompt_cache_drop({
+        params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop({
             "model": "lm_studio/" + upstream_id,
             "custom_llm_provider": "lm_studio",
             "api_base": api_base,
@@ -1350,7 +1673,7 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "order": order,
-        })
+        }), info)
         if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
             raise ValueError("LM Studio route contains a static credential for " + upstream_id)
 
@@ -1626,38 +1949,11 @@ def dec(s):
     except Exception:
         return s
 
-SECRET_TOKEN = re.compile(r"sk-[A-Za-z0-9_\-*]+")
-
-# The provider's own reason, so a refused sync says why it was refused. A bare
-# status hides the difference between a bad key, a missing route and an
-# exhausted budget. The message is collapsed to one line, stripped of any
-# token-shaped text and bounded, because it ends up in the cron report.
 def describe_http_error(exc):
-    # A redirect is refused without following or consuming it; there is no
-    # provider answer to quote.
-    if 300 <= int(getattr(exc, "code", 0) or 0) < 400:
-        return ""
-    try:
-        raw = exc.read(400)
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", "replace")
-        if not isinstance(raw, str):
-            return ""
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            parsed = None
-        message = raw
-        if isinstance(parsed, dict):
-            error = parsed.get("error")
-            if isinstance(error, dict):
-                message = error.get("message") or error.get("type") or raw
-            else:
-                message = parsed.get("detail") or parsed.get("message") or raw
-        message = " ".join(str(message).split())
-        return SECRET_TOKEN.sub("sk-***", message)[:120]
-    except Exception:
-        return ""
+    # Provider bodies can echo arbitrary credential formats, not only sk- keys.
+    # A status is sufficient for discovery; never export reflected error text.
+    return ""
+
 
 RETIREMENT_DATE_KEYS = (
     "retirement_date", "retirementDate", "retire_at", "retireAt",
@@ -1800,9 +2096,19 @@ for name, raw_vals, info in rows:
             base = bytez_models_base(api_base)
             record["api_base"] = base
             headers["Authorization"] = "Key " + api_key
-            req = urllib.request.Request(base + "/list/models", headers=headers)
-            with opener.open(req, timeout=20) as resp:
-                body = json.load(resp)
+            try:
+                req = urllib.request.Request(base + "/list/models", headers=headers)
+                with opener.open(req, timeout=20) as resp:
+                    body = json.load(resp)
+            except urllib.error.HTTPError as exc:
+                # Bytez' list endpoint can route the slash-less path into its
+                # model-run handler ("Expected parameter(s): modelId"). The
+                # trailing-slash path answers the catalogue shape instead.
+                if exc.code != 500:
+                    raise
+                req = urllib.request.Request(base + "/list/models/", headers=headers)
+                with opener.open(req, timeout=20) as resp:
+                    body = json.load(resp)
             models = []
             for item in body.get("output") or []:
                 if not isinstance(item, dict):
@@ -1871,7 +2177,7 @@ for name, raw_vals, info in rows:
                     last_err = f"http_{exc.code}: {provider}" + (f": {detail}" if detail else "")
                     exc.close()
                 except Exception as exc:
-                    last_err = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    last_err = type(exc).__name__
             if data is None:
                 record["error"] = last_err or "discovery_failed"
             else:
@@ -1909,7 +2215,7 @@ for name, raw_vals, info in rows:
         record["error"] = f"http_{exc.code}: {provider}" + (f": {detail}" if detail else "")
         exc.close()
     except Exception as exc:
-        record["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        record["error"] = type(exc).__name__
     results.append(record)
 
 print(json.dumps(results))
@@ -1947,6 +2253,7 @@ def unused_credential_names(
             dedicated.add(cname)
 
     eligible: list[str] = []
+    dedicated.add(CLIPROXY_CREDENTIAL)
     for cred in credentials:
         if not isinstance(cred, dict):
             continue
@@ -2078,7 +2385,7 @@ def credential_model_eligible(
 
 
 def _finite_cost(value) -> float | None:
-    """Auto-generated docstring."""
+    """Parse a finite nonnegative cost, rejecting booleans and missing or malformed values."""
     if isinstance(value, bool) or value is None:
         return None
     try:
@@ -2110,10 +2417,12 @@ def _lookup_credential_price(
         return None, {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}, {}
 
     if isinstance(catalog_pricing, dict):
-        inp = _finite_cost(catalog_pricing.get("prompt"))
-        out = _finite_cost(catalog_pricing.get("completion"))
-        if inp is not None and out is not None:
-            return None, {"input_cost_per_token": inp, "output_cost_per_token": out}, {}
+        costs_at_now = pricing.cost_fields(catalog_pricing)
+        if (
+            "input_cost_per_token" in costs_at_now
+            and "output_cost_per_token" in costs_at_now
+        ):
+            return None, costs_at_now, {}
 
     tail = upstream_id.rsplit("/", 1)[-1].split(":", 1)[0]
     # A credential names its vendor (``MistralAI``), while the public price map
@@ -2209,7 +2518,7 @@ def plan_credential_models(
     max_per_credential: int = CREDENTIAL_PER_CAP,
 ) -> list[tuple[str, dict]]:
     """Plan LiteLLM deployments for eligible models discovered on a credential."""
-    if not isinstance(existing, list) or len(existing) > CREDENTIAL_MAX:
+    if not isinstance(existing, list):
         raise ValueError("invalid registry or registry exceeds its ceiling")
     prices = prices or {}
     retired = retired or set()
@@ -2218,9 +2527,10 @@ def plan_credential_models(
     prefix, custom_provider, effective_base = credential_transport(provider, api_base)
 
     all_ids = {
-        str(m.get("id") or "").strip()
-        for m in models
-        if isinstance(m, dict) and isinstance(m.get("id"), str) and m.get("id").strip()
+        identifier.strip()
+        for model in models if isinstance(model, dict)
+        for identifier in (model.get("id"),)
+        if isinstance(identifier, str) and identifier.strip()
     }
 
     # Routes an operator wrote by hand already serve those upstream models on
@@ -2241,7 +2551,7 @@ def plan_credential_models(
 
     candidates: list[dict] = []
     seen_ids: set[str] = set()
-    tail_counts: dict[str, int] = {}
+    tail_stems: dict[str, set[str]] = {}
     for model in models:
         if not isinstance(model, dict):
             continue
@@ -2255,13 +2565,15 @@ def plan_credential_models(
         if uid in manual_ids or uid in banned or tail in banned:
             continue
         seen_ids.add(uid)
-        tail_counts[tail] = tail_counts.get(tail, 0) + 1
+        tail_stems.setdefault(tail, set()).add(uid.split(":", 1)[0])
         candidates.append({**model, "id": uid, "mode": mode})
 
     # Prefer chat models ahead of embeddings, sorted deterministically, bounded by cap.
     candidates.sort(key=lambda item: (0 if item["mode"] == "chat" else 1, item["id"]))
     candidates = candidates[:max_per_credential]
-    colliding_tails = {t for t, count in tail_counts.items() if count > 1}
+    # Different vendors sharing a tail need a vendor-prefixed group; a paid
+    # route and its own ``:free``/tagged variants are one tail, one group.
+    colliding_tails = {t for t, stems in tail_stems.items() if len(stems) > 1}
 
     # Never re-introduce an upstream model on the same host when every existing
     # deployment for that exact (host, upstream_id) is already blocked (for
@@ -2290,8 +2602,11 @@ def plan_credential_models(
     by_name: dict[str, list[dict]] = {}
     owned_by_id: dict[str, list[dict]] = {}
     owned_names: set[str] = set()
+    owned_stems: dict[str, set[str]] = {}
     for row in existing:
         name = row.get("model_name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("registry row has no model name")
         by_name.setdefault(name, []).append(row)
         params = row.get("litellm_params") or {}
         info = row.get("model_info") or {}
@@ -2302,9 +2617,11 @@ def plan_credential_models(
             uid = info.get("credential_auto_sync_model_id")
             if isinstance(uid, str):
                 owned_by_id.setdefault(uid, []).append(row)
+                owned_stems.setdefault(name, set()).add(uid.split(":", 1)[0])
 
     planned: list[tuple[str, dict]] = []
-    allocated: set[str] = set()
+    planned_orders: dict[str, int] = {}
+    allocated: dict[str, str] = {}
     creates = 0
     for model in candidates:
         uid = model["id"]
@@ -2330,15 +2647,26 @@ def plan_credential_models(
                 continue
             if eff_host and (eff_host, uid.casefold()) in blocked_only_on_host:
                 continue
-            if public in allocated or public in owned_names:
-                public, suffix = stem, 2
-                while public in by_name or public in allocated:
-                    public = f"{stem}-{suffix}"
-                    suffix += 1
+            stem_id = uid.split(":", 1)[0]
+            collision = (
+                public in allocated and allocated[public] != stem_id
+            ) or (
+                public in owned_names and public not in allocated
+                and stem_id not in owned_stems.get(public, set())
+            )
+            if collision:
+                # A numeric suffix makes one model look like two. Keep the
+                # canonical upstream path qualified with double underscores
+                # instead; it is unique and never invents a counter.
+                qualified = uid.split(":", 1)[0].replace("/", "__")
+                if not qualified or (qualified in by_name and qualified not in owned_names):
+                    continue
+                public = qualified
+        # The ban applies to the final public name, after any disambiguation.
         if public in banned:
             continue
         if not previous:
-            allocated.add(public)
+            allocated[public] = stem_id
         same = by_name.get(public, [])
 
         orders = []
@@ -2352,8 +2680,9 @@ def plan_credential_models(
             orders.append(order)
         prev_order = previous["litellm_params"].get("order") if previous else None
         order = prev_order if isinstance(prev_order, int) and not isinstance(prev_order, bool) else (
-            (max(orders) if orders else 0) + 1
+            max(orders + [planned_orders.get(public, 0)]) + 1
         )
+        planned_orders[public] = max(planned_orders.get(public, 0), order)
 
         base_model, costs, price_limits = _lookup_credential_price(
             uid, public, prefix, provider, model.get("pricing"), prices,
@@ -2368,6 +2697,9 @@ def plan_credential_models(
             "credential_auto_sync_source": credential,
             "credential_auto_sync_model_id": uid,
         })
+        schedule = pricing.override_metadata(model.get("pricing"))
+        if schedule is not None:
+            info["pricing_overrides"] = schedule
         if mode == "search":
             info["supported_endpoints"] = [catalog.SEARCH_ENDPOINT]
         if base_model and not info.get("base_model"):
@@ -2390,7 +2722,7 @@ def plan_credential_models(
         }
         if effective_base and custom_provider not in ("openrouter", "gemini"):
             params_raw["api_base"] = effective_base
-        params = catalog.prompt_cache_drop(params_raw)
+        params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop(params_raw), info)
         if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
             raise ValueError("credential route contains a static credential for " + uid)
 
@@ -2407,7 +2739,15 @@ def plan_credential_models(
             creates += 1
         planned.append((action, body))
 
-    if len(existing) + creates > CREDENTIAL_MAX:
+    # The ceiling bounds this credential's own auto-synced family. Comparing it
+    # with the whole registry disabled discovery once the pool grew past the
+    # limit: every new credential reported the ceiling error and added nothing.
+    owned_total = sum(
+        1 for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and (row.get("model_info") or {}).get("credential_auto_sync") == CREDENTIAL_OWNER
+    )
+    if owned_total + creates > CREDENTIAL_MAX:
         raise ValueError("registry ceiling would be exceeded")
     return planned
 
@@ -2451,7 +2791,7 @@ def sync_unused_credentials(
     pending_cleanup: dict[str, dict] = dict(state.get("pending_cleanup") or {})
 
     def save_sync_state():
-        """Auto-generated docstring."""
+        """Persist failure and pending-cleanup state after a credential reconciliation step."""
         atomic(state_path, {
             "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "failed_models": failed_models,
@@ -2472,7 +2812,7 @@ def sync_unused_credentials(
     working_rows = list(rows)
 
     def finish_cleanup(deployment):
-        """Auto-generated docstring."""
+        """Delete one pending deployment and retain its cleanup record when deletion fails."""
         result = client.post("/model/delete", {"id": deployment})
         status = result.get("error_status")
         if status is not None:
@@ -2553,6 +2893,7 @@ def sync_unused_credentials(
             reverted_models: list[dict] = []
             unhealthy_models: list[dict] = []
             create_failures: list[dict] = []
+            update_failures: list[dict] = []
             for action, body in planned:
                 uid = body["model_info"]["credential_auto_sync_model_id"]
                 mode = body["model_info"].get("mode", "chat")
@@ -2602,10 +2943,13 @@ def sync_unused_credentials(
                         f"/model/{urllib.parse.quote(identifier, safe='')}/update", body
                     )
                     if res.get("error_status") is not None:
-                        raise RuntimeError(
-                            f"gateway refused credential update for {body['model_name']}: "
-                            f"status {res['error_status']}"
-                        )
+                        # One slow/failing deployment must not stop discovery
+                        # for every remaining model and credential in this run.
+                        update_failures.append({
+                            "model": body["model_name"], "id": uid,
+                            "reason": f"update_{res['error_status']}",
+                        })
+                        continue
                     updated += 1
             summary.update({
                 "created": created,
@@ -2615,6 +2959,7 @@ def sync_unused_credentials(
                 "reverted_models": reverted_models,
                 "unhealthy_models": unhealthy_models,
                 "create_failures": create_failures,
+                "update_failures": update_failures,
             })
             total_created += created
             total_updated += updated
@@ -2650,7 +2995,7 @@ SCALEDOWN_TOOLCALL = "scaledown/toolcall"
 
 
 def _is_stealth_model(model: dict) -> bool:
-    """Auto-generated docstring."""
+    """Recognize catalogue listings explicitly labelled stealth in their ID or display name."""
     mid = str(model.get("id") or "")
     name = str(model.get("name") or "").lower()
     low = mid.lower()
@@ -2745,6 +3090,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             }
             if credential:
                 create_params["litellm_credential_name"] = credential
+            create_params = catalog.reasoning_effort_allowed(create_params, info)
             actions.append(("create", {
                 "model_name": public,
                 "litellm_params": create_params,
@@ -2769,6 +3115,10 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             if params.get(key) != value:
                 params[key] = value
                 changed = True
+        allowed = catalog.reasoning_effort_allowed(params, merged)
+        if allowed is not params:
+            params = allowed
+            changed = True
         actions.append(("update" if changed else "unchanged",
                         {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
                          "litellm_params": params, "model_info": merged}
@@ -2811,16 +3161,18 @@ def _stealth_card(model: dict) -> tuple[dict, dict]:
     expiry = model.get("expiration_date")
     if isinstance(expiry, str) and expiry.strip():
         info[STEALTH_EXPIRY_FIELD] = expiry.strip()[:40]
-    pricing = model.get("pricing") or {}
+    card_pricing = model.get("pricing") or {}
     costs: dict[str, float] = {}
-    if isinstance(pricing, dict):
-        prompt = _finite_cost(pricing.get("prompt"))
-        completion_cost = _finite_cost(pricing.get("completion"))
-        if prompt is not None and completion_cost is not None:
-            costs = {
-                "input_cost_per_token": prompt,
-                "output_cost_per_token": completion_cost,
-            }
+    if isinstance(card_pricing, dict):
+        costs_at_now = pricing.cost_fields(card_pricing)
+        if (
+            "input_cost_per_token" in costs_at_now
+            and "output_cost_per_token" in costs_at_now
+        ):
+            costs = costs_at_now
+        schedule = pricing.override_metadata(card_pricing)
+        if schedule is not None:
+            info["pricing_overrides"] = schedule
     return info, costs
 
 
@@ -2850,6 +3202,10 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         atomic(home / "openrouter-stealth-report.json", report)
         return report
     for action, body in actions:
+        if action == "unchanged":
+            continue
+        if body is None:
+            raise ValueError("catalogue action has no deployment payload")
         if action == "create":
             response = client.post("/model/new", body)
             if response.get("error_status") is not None:
@@ -2902,7 +3258,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
     def stealth_sync():
         # A preceding LM Studio sync can register a name that this planner would
         # otherwise assign again, so apply mode plans against the live registry.
-        """Auto-generated docstring."""
+        """Refresh registry rows before applying the ownership-aware stealth catalogue lifecycle."""
         current = rows
         if apply:
             response = client.get("/model/info")
@@ -2912,7 +3268,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
         return sync_openrouter_stealth(client, home, current, apply, banned=banned)
 
     def sync_general():
-        """Auto-generated docstring."""
+        """Refresh registry rows before reconciling credentials not owned by dedicated syncs."""
         current_rows = rows
         if apply:
             # Earlier syncs can register deployments even if they then fail.
@@ -2922,12 +3278,16 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
                 raise RuntimeError("could not refresh registry before credential sync")
         return sync_unused_credentials(client, home, current_rows, prices, apply=apply, banned=banned)
 
+    from .cliproxy_catalog import sync as sync_cliproxy_catalog
+
     output = {}
     for name, call in (
         ("cursor_cloud", lambda: sync_cursor_cloud(client, home)),
         ("cursor_chat", lambda: sync_cursor_chat(client, home, rows, apply, banned=banned)),
         ("anthropic", lambda: sync_anthropic(client, home, rows, prices, apply, banned=banned)),
-        ("argon", lambda: sync_argon(client, home, rows, apply, banned=banned)),
+        # The CLIProxyAPI catalogue reads the operator ban file itself and
+        # fails closed when it cannot.
+        ("cliproxy_catalog", lambda: sync_cliproxy_catalog(client, home, rows, apply=apply)),
         ("lmstudio", lambda: sync_lmstudio(client, home, rows, prices, apply, banned=banned)),
         ("openrouter_stealth", stealth_sync),
         ("unused_credentials", sync_general),

@@ -17,7 +17,7 @@ def row(name, identifier, route="openai/gpt", mode="chat", **info):
     }
 
 
-def verified(status):
+def verified(status) -> dict:
     return {"tool_calling": {"status": status, "verified": True}}
 
 
@@ -310,6 +310,72 @@ class VerifyTest(unittest.TestCase):
         # information (the claim), so it is not a missing-information row.
         self.assertEqual(report["missing_tool_info"], 0)
         self.assertEqual(report["worklist"], 1)
+
+    def test_a_contradicted_denial_is_re_probed_before_it_bars_the_group(self):
+        # One deployment's verified denial removes the whole group from every
+        # tool role, even when a sibling deployment of the same group proved a
+        # round-trip. The denial is re-measured before it is allowed to do
+        # that; a denial the whole group agrees on is left alone, because
+        # nothing contradicts it.
+        denied: dict = {
+            "tool_calling": {
+                "status": "unsupported", "verified": True, "method": "forced",
+                "reason": "http_400",
+            }
+        }
+        proven: dict = {
+            "tool_calling": {
+                "status": "supported", "verified": True, "method": "forced",
+                "reason": "ok",
+            }
+        }
+        rows = [
+            row("split", "dep-old", **denied),
+            row("split", "dep-new", **proven),
+            row("uniform", "dep-only", **denied),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({
+                    "dep-old": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        probed = [patch["deployment"] for patch in report["patches"]]
+        self.assertEqual(probed, ["dep-old"])
+        self.assertNotIn("dep-only", probed)
+
+    def test_a_blocked_proven_sibling_still_contradicts_a_live_denial(self):
+        # Live claude-opus-5-5 and claude-fable-5-2 each had a stale http_400
+        # denial on their unblocked deployment while a temporarily blocked
+        # sibling already proved a tool round-trip.
+        denied: dict = {
+            "tool_calling": {
+                "status": "unsupported", "verified": True, "method": "tool_roundtrip",
+                "reason": "http_400",
+            }
+        }
+        proven: dict = {
+            "tool_calling": {
+                "status": "supported", "verified": True, "method": "tool_roundtrip",
+                "reason": "ok",
+            }
+        }
+        rows = [
+            row("opus", "dep-live", **denied),
+            row("opus", "dep-blocked", blocked=True, **proven),
+            row("uniform", "dep-only", **denied),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({
+                    "dep-live": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        probed = [patch["deployment"] for patch in report["patches"]]
+        self.assertEqual(probed, ["dep-live"])
+        self.assertNotIn("dep-only", probed)
 
     def test_a_negative_claim_is_not_re_probed_for_admission(self):
         rows = [row("a", "dep-a", supports_function_calling=False)]

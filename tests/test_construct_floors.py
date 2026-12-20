@@ -14,6 +14,42 @@ def rung(index, **dims):
 class ConstructFloorTest(unittest.TestCase):
     """#51: every required construct is a row of the admission program."""
 
+    def test_independent_quality_floor_is_retained_without_double_slack(self):
+        ladders = {
+            "cheap": {"max": {"index": 50, "in": 0.1, "out": 0.1,
+                                 "dims": {"code": 80, "agentic": 80, "suitability": 79}}},
+            "qualified": {"max": {"index": 50, "in": 1, "out": 1,
+                                     "dims": {"code": 80, "agentic": 80, "suitability": 80}}},
+            "unknown": {"max": {"index": 50, "in": 0, "out": 0,
+                                   "dims": {"code": 80, "agentic": 80}}},
+        }
+        receipt = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CODE: []}, ladders,
+            {"primary": {"code": 80, "agentic": 80}},
+            {"in": 20, "out": 5}, lambda tier, model: True,
+            quality_floors={"suitability": 80}, constraints=receipt,
+        )
+        self.assertEqual(built[tiers.T_CODE], [("qualified", "max")])
+        self.assertEqual(receipt[0]["slack"]["suitability"], 0)
+        grown = assign.grow(built, ladders)
+        self.assertEqual(grown[tiers.T_CODE], [("qualified", "max")])
+
+    def test_independent_evaluations_do_not_invent_a_linked_task_scale(self):
+        """Aggregate plus independent quality can be constrained without a base form."""
+        ladders = {
+            "cheap": {"max": {"index": 50, "in": 0.1, "out": 0.1,
+                                 "dims": {"intel": 50, "suitability": 79}}},
+            "good": {"max": {"index": 50, "in": 1, "out": 1,
+                                "dims": {"intel": 50, "suitability": 80}}},
+        }
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CODE: []}, ladders, {"primary": 50},
+            {"in": 20, "out": 5}, lambda tier, model: True,
+            quality_floors={"suitability": 80},
+        )
+        self.assertEqual(built[tiers.T_CODE], [("good", "max")])
+
     def test_a_cheap_candidate_that_never_measured_agentic_is_not_admitted(self):
         # The anchor's rung reports code only. The old tier narrowed itself to
         # code and admitted the cheapest candidate, which had measured code but
@@ -79,6 +115,24 @@ class ConstructFloorTest(unittest.TestCase):
         self.assertNotIn(tiers.T_CODE, built)
         self.assertFalse(constraints[0]["feasible"])
         self.assertEqual(constraints[0]["kept"], [])
+
+    def test_a_model_far_above_the_floor_is_not_a_same_score_fallback(self):
+        # The tier is one score cell within the roster's measured resolution.
+        # A model far stronger than the anchor is not interchangeable with it.
+        ladders = {
+            "anchor": {"max": rung(50.0, instruction=70.0)},
+            "near": {"max": rung(50.0, instruction=75.0)},
+            "far": {"max": rung(50.0, instruction=95.0)},
+        }
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_SIMPLE: []}, ladders,
+            {"budget": {"instruction": 70.0}},
+            {"in": 20.0, "out": 5.0}, lambda tier, model: True,
+        )
+        kept = [model for model, _ in built[tiers.T_SIMPLE]]
+        self.assertIn("anchor", kept)
+        self.assertIn("near", kept)
+        self.assertNotIn("far", kept)
 
     def test_a_missing_construct_is_not_reported_as_an_empty_keep(self):
         # The admission receipt names every candidate: admitted ones with their

@@ -7,7 +7,10 @@ from auto_router_pool import registry
 
 GUEST = {
     "model_name": "guest",
-    "litellm_params": {"model": "openrouter/x/y", "api_base": "https://example/v1"},
+    "litellm_params": {
+        "model": "openrouter/x/y", "api_base": "https://example/v1",
+        "litellm_credential_name": "openrouter-shared",
+    },
     "model_info": {"mode": "chat", "is_free": True},
 }
 
@@ -48,6 +51,26 @@ class LoadTest(unittest.TestCase):
     def test_entries_may_be_wrapped_or_bare(self):
         self.assertEqual(len(registry.load_guests(self.write({"models": [GUEST]}))), 1)
         self.assertEqual(len(registry.load_guests(self.write([GUEST]))), 1)
+
+    def test_invalid_guest_errors_never_echo_authentication_values(self):
+        """A rejected legacy declaration can contain secrets in any field."""
+        secret = "private-credential-do-not-echo"
+        entries = [
+            secret,
+            {"litellm_params": {"api_key": secret}},
+            {"model_name": "guest", "litellm_params": {"api_key": secret}},
+            {"model_name": "guest", "litellm_params": {
+                "model": "openai/model", "api_key": secret,
+                "headers": {"Authorization": secret}}},
+            {"model_name": "guest", "litellm_params": secret},
+        ]
+        for entry in entries:
+            with self.subTest(entry_type=type(entry).__name__):
+                with self.assertRaises(ValueError) as caught:
+                    registry.load_guests(self.write([entry]))
+                self.assertNotIn(secret, str(caught.exception))
+        with self.assertRaisesRegex(ValueError, "must be a list"):
+            registry.load_guests(self.write({"models": secret}))
 
     def test_a_declaration_without_an_upstream_is_an_error(self):
         broken = {"model_name": "guest", "litellm_params": {}}

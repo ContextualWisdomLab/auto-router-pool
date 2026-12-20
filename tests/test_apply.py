@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 from auto_router_pool import apply, tiers
@@ -50,6 +51,135 @@ class FakeClient:
 class FrozenClient(FakeClient):
     def patch(self, path, body):
         self.patches.append(body)
+
+
+class ReadbackTest(unittest.TestCase):
+    def test_absent_output_cap_fails_closed_before_patch(self):
+        client = FakeClient([model("auto", 400000, tiers={"SIMPLE": ["small"]})])
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "model_info": {"max_input_tokens": 500000, "max_output_tokens": 16384},
+            "previous_max_input_tokens": 400000,
+            "previous_max_output_tokens": None,
+        }
+        with self.assertRaisesRegex(RuntimeError, "supported rollback removal"):
+            apply.apply(client, [change])
+        self.assertEqual(client.patches, [])
+
+    def test_max_output_token_drift_is_rejected_and_rolled_back(self):
+        row = model("auto", 400000, tiers={"SIMPLE": ["small"]}, max_output_tokens=8192)
+
+        class OutputDriftClient(FakeClient):
+            def patch(self, path, body):
+                super().patch(path, body)
+                if body.get("model_info", {}).get("max_output_tokens") == 16384:
+                    self.rows[0]["model_info"]["max_output_tokens"] = 8192
+
+        client = OutputDriftClient([row])
+        change = {
+            "model_name": "auto",
+            "id": "auto-id",
+            "model_info": {"max_input_tokens": 500000, "max_output_tokens": 16384},
+            "previous_max_input_tokens": 400000,
+            "previous_max_output_tokens": 8192,
+        }
+        with self.assertRaisesRegex(RuntimeError, "verification failed"):
+            apply.apply(client, [change])
+        self.assertEqual(client.patches[-1]["model_info"], {
+            "max_input_tokens": 400000, "max_output_tokens": 8192,
+        })
+
+
+class EffortEvidenceTest(unittest.TestCase):
+    def test_explicitly_unsupported_effort_does_not_leave_a_dangling_tier_member(self):
+        tiers_map, configs = tiers.build(
+            {"SIMPLE": [("unsupported", "max"), ("supported", "low")]},
+            {"unsupported": set(), "supported": {"low"}},
+        )
+        self.assertEqual(tiers_map, {"SIMPLE": ["supported"]})
+        self.assertEqual(
+            configs["SIMPLE"],
+            [{"model_name": "supported", "litellm_params": {
+                "reasoning_effort": "low",
+                "allowed_openai_params": ["reasoning_effort"],
+            }}],
+        )
+
+    def test_plan_refuses_a_solved_effort_rejected_by_the_provider(self):
+        """Serialization must not drop the only measured text-tier member."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model("small", 400000, supported_openai_params=["temperature"]),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+        self.assertEqual(refused[0]["members"], [
+            {"tier": tiers.T_CODE, "model": "small", "effort": "max", "allowed": []},
+        ])
+
+    def test_plan_never_clamps_a_solved_rung_to_an_unmeasured_rung(self):
+        """An accepted nearby effort is not evidence for the selected effort."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("small", "low")]}),
+            model("small", 400000, reasoning_effort_levels=["low", "high"]),
+        ]
+        refused = {}
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small", "max")]}}, "small",
+            refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused["auto"]["reason"], "unsupported_solved_effort")
+        self.assertEqual(refused["auto"]["members"][0]["effort"], "max")
+
+    def test_one_unsupported_rung_refuses_the_router_instead_of_shrinking_it(self):
+        """A safe sibling cannot hide an invalid solved member during publication."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000, reasoning_effort_levels=["low"]),
+            model("small", 400000, reasoning_effort_levels=["high"]),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("safe", "low"), ("small", "max")]}},
+            "safe", refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
+
+    def test_canonical_name_collision_cannot_drop_a_distinct_solved_rung(self):
+        """Two different measured rungs cannot collapse into one serialized member."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("small-openrouter", "low"), ("small", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+
+    def test_publication_checks_availability_after_canonical_serialization(self):
+        """A routing suffix must not hide that the serialized group is unavailable."""
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [("small-openrouter", "high")]}},
+            "safe", refused=refused, unavailable={"small"},
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
@@ -226,7 +356,27 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(apply.classifier_drift(rows), ["auto"])
 
     def test_classifier_drift_ignores_matching_config(self):
-        rows = [self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS)]
+        rows = [
+            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
+            model("small", 400000),
+        ]
+        self.assertEqual(apply.classifier_drift(rows), [])
+
+    def test_a_fully_blocked_llm_judge_is_classifier_drift(self):
+        rows = [
+            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
+            model("small", 400000, blocked=True),
+        ]
+
+        self.assertEqual(apply.classifier_drift(rows), ["auto"])
+
+    def test_a_partly_available_llm_judge_is_not_classifier_drift(self):
+        rows = [
+            self.row_with_classifier("small", apply.CLASSIFIER_TIMEOUT_MS),
+            model("small", 400000, blocked=True),
+            model("small", 400000),
+        ]
+
         self.assertEqual(apply.classifier_drift(rows), [])
 
     def test_classifier_change_is_verified(self):
@@ -251,7 +401,7 @@ class ApplyTest(unittest.TestCase):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)
         changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "auto:max_input_tokens"):
             apply.apply(client, changes)
         self.assertEqual(
             client.patches,
@@ -260,6 +410,57 @@ class ApplyTest(unittest.TestCase):
                 {"model_info": {"max_input_tokens": 500000}},
             ],
         )
+
+    def test_apply_retries_stale_replica_readback_until_converged(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        stale = copy.deepcopy(rows)
+        client = FakeClient(rows)
+        calls = {"get": 0}
+        orig_get = client.get
+
+        def lagging_get(path):
+            calls["get"] += 1
+            if calls["get"] == 1:
+                return {"data": stale}
+            return orig_get(path)
+
+        client.get = lagging_get
+        sleeps = []
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        apply.apply(client, changes, verify_delays=(0.25, 0.5), sleep=sleeps.append)
+        self.assertEqual(calls["get"], 2)
+        self.assertEqual(sleeps, [0.25])
+        self.assertEqual(len(client.patches), 1)
+
+    def test_patch_error_rolls_back_earlier_router_updates(self):
+        rows = [
+            router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+            router("auto-classify", 500000, {"SIMPLE": [("small", "low")]}),
+            model("small", 131072),
+        ]
+        client = FakeClient(rows)
+        orig_patch = client.patch
+        calls = []
+
+        def failing_second(path, body):
+            calls.append((path, body))
+            if len(calls) == 2:
+                return {"error_status": 400, "error_body": {"detail": "bad"}}
+            return orig_patch(path, body)
+
+        client.patch = failing_second
+        changes = apply.plan(
+            rows,
+            {
+                "auto": {tiers.T_SIMPLE: [("small", "low")]},
+                "auto-classify": {"SIMPLE": [("small", "low")]},
+            },
+            "small",
+        )
+        with self.assertRaisesRegex(RuntimeError, "patch failed for auto-classify: error_400"):
+            apply.apply(client, changes)
+        # First router was rolled back to 500000; second failed before applying.
+        self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
 
 
 class FallbackClient:
@@ -309,6 +510,16 @@ class AutoFallbackTest(unittest.TestCase):
             apply.clear_auto_fallback(client)
         self.assertEqual(client.posts, [])
 
+    def test_custom_operator_router_label_edge_is_removed(self):
+        client = FallbackClient({"current_values": {"fallbacks": [
+            {"my-router": ["old"]}, {"other": ["keep"]},
+        ]}})
+        self.assertTrue(apply.clear_auto_fallback(client, routers=["my-router"]))
+        self.assertEqual(
+            client.posts[0][1]["router_settings"]["fallbacks"],
+            [{"other": ["keep"]}],
+        )
+
 
 class ContractTest(unittest.TestCase):
     def test_contract_is_written_with_the_tiers(self):
@@ -329,7 +540,22 @@ class ContractTest(unittest.TestCase):
         self.assertTrue(changes)
         self.assertEqual(changes[0]["config"]["fallback_tier"], tiers.T_SIMPLE)
 
-    def test_custom_tiers_drop_the_builtin_affinity_contract(self):
+    def test_router_without_custom_definitions_drops_a_stale_fallback_tier(self):
+        # The label is operator-chosen; missing tier_definitions is the reason,
+        # not a gateway built-in router name.
+        rows = [router("my-focus-router", 400000, {"SIMPLE": [("small", "low")]}, "small"),
+                model("small", 400000)]
+        rows[0]["litellm_params"]["complexity_router_config"].update({
+            "fallback_tier": tiers.T_CHAT,
+        })
+        changes = apply.plan(
+            rows, {"my-focus-router": {"SIMPLE": [("small", "low")]}},
+            "small", extras=None,
+        )
+        self.assertTrue(changes)
+        self.assertNotIn("fallback_tier", changes[0]["config"])
+
+    def test_custom_tiers_drop_the_default_affinity_contract(self):
         rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
         rows[0]["litellm_params"]["complexity_router_config"].update(
             {"session_affinity": True, "classifier_fallback": "default_model"}
@@ -516,6 +742,21 @@ class RoutingCheckTest(unittest.TestCase):
         self.assertEqual(client.posts[0][1]["model"], "auto")
         self.assertTrue(client.posts[0][1]["cache"]["no-cache"])
 
+    def test_classifier_fallback_is_not_proof_of_successful_classification(self):
+        """A tier member may answer even though the classifier failed its job."""
+        client = RoutingClient(
+            [live_router(self.TIERS)],
+            [{"model": "budget", "choices": [{"finish_reason": "stop"}],
+              "_headers": {"x-litellm-complexity-router-cause": "classifier_fallback"}}],
+        )
+        result = apply.routing_check(client)
+        entry = result["routers"][0]
+        self.assertFalse(result["ok"])
+        self.assertTrue(entry["dispatch_ok"])
+        self.assertFalse(entry["classifier_ok"])
+        self.assertEqual(entry["reason"], "classifier_fallback")
+        self.assertEqual(entry["served"], "budget")
+
     def test_an_answer_outside_the_tiers_is_not_a_working_router(self):
         client = RoutingClient([live_router(self.TIERS)], [{"model": "foreign"}])
         result = apply.routing_check(client)
@@ -686,7 +927,7 @@ class TierIntegrityTest(unittest.TestCase):
 
 class TierFallbackClient:
     def __init__(self, fallbacks):
-        self.settings = {"current_values": {"fallbacks": fallbacks}}
+        self.settings: dict = {"current_values": {"fallbacks": fallbacks}}
         self.posts = []
 
     def get(self, path):
@@ -718,7 +959,18 @@ class AutoFallbackEdgesTest(unittest.TestCase):
 
 class TierFallbackTest(unittest.TestCase):
     def rows(self, entries):
-        return [live_router({"SIMPLE": entries})]
+        deployed = {
+            "cheap", "mid", "premium", "old", "outside", "other",
+            "solo", "operator-spare",
+        }
+        deployment_rows = [
+            {"model_name": name, "litellm_params": {}, "model_info": {
+                "id": f"dep-{name}", "mode": "chat", "blocked": False,
+                "max_input_tokens": 200000,
+            }}
+            for name in sorted(deployed)
+        ]
+        return [live_router({"SIMPLE": entries}), *deployment_rows]
 
     def test_every_tier_member_gets_the_next_member_as_a_fallback(self):
         client = TierFallbackClient([])
@@ -735,6 +987,15 @@ class TierFallbackTest(unittest.TestCase):
             ],
         )
         self.assertEqual(client.posts[0][0], "/config/update")
+
+    def test_an_edge_with_a_missing_deployment_group_is_pruned(self):
+        client = TierFallbackClient([{"ghost": ["cheap"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, self.rows(["cheap", "mid"]), apply=True
+        )
+        self.assertIn({"source": "ghost", "target": "cheap"}, result["pruned"])
+        self.assertTrue(result["written"])
+        self.assertNotIn("ghost", [list(entry)[0] for entry in client.settings["current_values"]["fallbacks"]])
 
     def test_the_last_tier_member_gets_no_wrapping_edge(self):
         # Wrapping to the tier start closes a loop. The last member already has
@@ -760,6 +1021,39 @@ class TierFallbackTest(unittest.TestCase):
         self.assertIn({"source": "old-eol", "target": "cheap"}, result["pruned"])
         self.assertEqual(result["added"], [])
         self.assertTrue(result["written"])
+
+    def test_a_blocked_tier_model_is_not_added_as_a_fallback_target(self):
+        rows = self.rows(["cheap", "blocked"])
+        rows.append({
+            "model_name": "cheap",
+            "model_info": {"id": "cheap-live", "mode": "chat", "blocked": False},
+            "litellm_params": {},
+        })
+        rows.append({
+            "model_name": "blocked",
+            "model_info": {"id": "blocked-id", "mode": "chat", "blocked": True},
+            "litellm_params": {},
+        })
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(client, rows, apply=True)
+        self.assertEqual(result["added"], [])
+        self.assertFalse(client.posts)
+
+    def test_old_tier_handoffs_are_reconciled_to_the_new_plan(self):
+        rows = self.rows(["cheap", "mid"])
+        previous_tiers = {"auto": {"SIMPLE": [["cheap", "low"], ["old", "low"]]}}
+        planned_tiers = {"auto": {"SIMPLE": [("cheap", "low"), ("mid", "low")]}}
+        client = TierFallbackClient([{"cheap": ["old", "operator-spare"]}])
+        result = apply.ensure_tier_fallbacks(
+            client, rows, apply=True, previous_tiers=previous_tiers,
+            planned_tiers=planned_tiers,
+        )
+        self.assertIn({"source": "cheap", "target": "old"}, result["pruned"])
+        self.assertIn({"source": "cheap", "target": "mid"}, result["added"])
+        self.assertEqual(
+            client.posts[0][1]["router_settings"]["fallbacks"],
+            [{"cheap": ["operator-spare", "mid"]}],
+        )
 
     def test_an_edge_into_another_request_family_is_pruned(self):
         # LiteLLM does not compare families, so an image group pointed at the
@@ -852,6 +1146,20 @@ class TierFallbackTest(unittest.TestCase):
         written = client.posts[0][1]["router_settings"]["fallbacks"]
         self.assertEqual(written, [{"cheap": ["mid"]}])
 
+    def test_an_unmeasured_former_member_loses_its_tier_edge(self):
+        client = TierFallbackClient([{"cheap": ["unmeasured"]}])
+        result = apply.ensure_tier_fallbacks(
+            client,
+            self.rows(["cheap", "mid"]),
+            apply=True,
+            exploration_candidates={"unmeasured"},
+        )
+        self.assertEqual(
+            result["pruned"], [{"source": "cheap", "target": "unmeasured"}]
+        )
+        written = client.posts[0][1]["router_settings"]["fallbacks"]
+        self.assertNotIn("unmeasured", written[0]["cheap"])
+
     def test_existing_edges_are_preserved_and_not_duplicated(self):
         client = TierFallbackClient([{"cheap": ["other"]}])
         result = apply.ensure_tier_fallbacks(
@@ -866,3 +1174,39 @@ class TierFallbackTest(unittest.TestCase):
         result = apply.ensure_tier_fallbacks(client, self.rows(["a", "b"]))
         self.assertEqual(result["added"], [{"source": "a", "target": "b"}])
         self.assertEqual(client.posts, [])
+
+    def test_custom_operator_router_name_is_discovered_structurally(self):
+        rows = [
+            {
+                "model_name": "smart-pool",
+                "model_info": {"id": "smart-pool-id"},
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "tiers": {"SIMPLE": ["cheap", "mid"]},
+                        "default_model": "cheap",
+                        "classifier_type": "llm",
+                        "classifier_llm_config": {"model": "cheap"},
+                    },
+                },
+            },
+            {
+                "model_name": "cheap",
+                "model_info": {
+                    "id": "cheap-id", "mode": "chat", "max_input_tokens": 200000,
+                    "tool_calling": {"status": "supported", "verified": True},
+                },
+                "litellm_params": {"model": "openai/cheap"},
+            },
+            {
+                "model_name": "mid",
+                "model_info": {"id": "mid-id", "mode": "chat", "max_input_tokens": 200000},
+                "litellm_params": {"model": "openai/mid"},
+            },
+        ]
+        client = TierFallbackClient([])
+        result = apply.ensure_tier_fallbacks(client, rows)
+        self.assertEqual(result["added"], [{"source": "cheap", "target": "mid"}])
+        integrity = apply.tier_integrity(rows)
+        self.assertIn("smart-pool", integrity["routers"])
+        self.assertTrue(integrity["ok"])

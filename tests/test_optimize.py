@@ -13,7 +13,7 @@ def setUpModule():
 
 
 def goal(**overrides):
-    base = dict(
+    base: dict = dict(
         names=["a"],
         in_usd=[1.0],
         reason_usd=[0.0],
@@ -26,7 +26,58 @@ def goal(**overrides):
     return optimize.Goal(**base)
 
 
+class QualityConflictTest(unittest.TestCase):
+    """Explain refused quality intersections without authorizing a relaxed assignment."""
+
+    def test_individually_feasible_dimensions_can_have_an_infeasible_intersection(self):
+        target = goal(names=["coder", "reasoner"], in_usd=[1, 2], out_usd=[1, 2],
+                      dims={"code": [10, 1], "reasoning": [1, 10], "other": [5, 5]},
+                      floors={"code": 9, "reasoning": 9, "other": 4})
+        report = optimize.quality_conflict(target)
+        self.assertEqual(report["status"], "infeasible")
+        self.assertEqual(report["constraints"], ["quality:code", "quality:reasoning"])
+        self.assertEqual(target.floors, {"code": 9, "reasoning": 9, "other": 4})
+
+    def test_feasible_quality_is_distinguished_from_fixed_admission_failure(self):
+        self.assertEqual(optimize.quality_conflict(goal())["status"], "feasible")
+        report = optimize.quality_conflict(goal(banned=[True]))
+        self.assertEqual(report["constraints"], ["admission_or_capability"])
+        self.assertEqual(report["status"], "infeasible")
+
+    def test_numerical_failure_is_not_labelled_as_a_quality_conflict(self):
+        from unittest.mock import Mock, patch
+        from scipy.optimize import Bounds, LinearConstraint
+
+        failed = Mock(return_value=Mock(status=4, success=False))
+        with patch.object(optimize, "_solver", return_value=(failed, Bounds, LinearConstraint)):
+            self.assertEqual(optimize.quality_conflict(goal()),
+                             {"status": "unresolved", "constraints": []})
+        with patch.object(optimize, "_solver", return_value=None):
+            self.assertEqual(optimize.quality_conflict(goal())["status"], "unresolved")
+        failed.side_effect = [Mock(status=2), Mock(status=4)]
+        with patch.object(optimize, "_solver", return_value=(failed, Bounds, LinearConstraint)):
+            self.assertEqual(optimize.quality_conflict(goal(floors={"intel": 60}))["status"], "unresolved")
+        self.assertEqual(optimize.quality_conflict(goal(names=[]))["status"], "infeasible")
+
+
 class ChooseTest(unittest.TestCase):
+    def test_explicit_objective_keeps_primary_cost_optimum(self):
+        target = goal(names=["cheap", "dear"], in_usd=[1.0, 2.0], out_usd=[1.0, 2.0],
+                      dims={"intel": [58.0, 58.0]})
+        self.assertEqual(optimize.choose(target, objectives=[[0.0, -1.0]]), 0)
+
+    def test_explicit_objective_breaks_an_equal_cost_tie(self):
+        target = goal(names=["first", "second"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+                      dims={"intel": [58.0, 58.0]})
+        self.assertEqual(optimize.choose(target, objectives=[[0.0, -1.0]]), 1)
+
+    def test_objective_shape_and_finiteness_are_validated(self):
+        target = goal(names=["one"], dims={"intel": [58.0]})
+        with self.assertRaises(ValueError):
+            optimize.choose(target, objectives=[[float("nan")]])
+        with self.assertRaises(ValueError):
+            optimize.choose(target, objectives=[[1.0, 2.0]])
+
     """One program, one objective: expected USD per answered request."""
 
     def test_the_cheapest_expected_run_wins(self):
@@ -107,9 +158,39 @@ class ChooseTest(unittest.TestCase):
         ))
         self.assertEqual(chosen, "supported")
 
+    def test_reasoning_requirement_is_a_separate_binary_row(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-unsupported", "unknown", "qualified"],
+            in_usd=[0.1, 0.2, 5.0], out_usd=[0.1, 0.2, 5.0],
+            reasoning=[0.0, None, 1.0], require_reasoning=True,
+            dims={"reasoning": [99.0, 99.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "qualified")
+
+    def test_reasoning_requirement_is_not_applied_to_quality_only_roles(self):
+        chosen = optimize.choose_model(goal(
+            names=["cheap-no-reasoning", "dear-reasoning"],
+            in_usd=[0.1, 5.0], out_usd=[0.1, 5.0],
+            reasoning=[0.0, 1.0],
+            dims={"intel": [60.0, 60.0]},
+        ))
+        self.assertEqual(chosen, "cheap-no-reasoning")
+
 
 class PoolTest(unittest.TestCase):
     """The whole pool, priced by total expected spend instead of one role."""
+
+    def test_pool_reasoning_row_selects_cheapest_qualified_model(self):
+        candidates = goal(
+            names=["unsupported", "qualified"],
+            in_usd=[0.1, 3.0], out_usd=[0.1, 3.0],
+            reasoning=[0.0, 1.0], require_reasoning=True,
+            dims={"intel": [60.0, 60.0]},
+        )
+        self.assertEqual(
+            optimize.choose_pool({"premium": candidates}),
+            {"premium": "qualified"},
+        )
 
     def test_the_cheap_model_goes_to_the_role_that_serves_more_calls(self):
         # Both roles would take the cheap model on their own; distinctness means
@@ -141,6 +222,8 @@ class PoolTest(unittest.TestCase):
             dims={"intel": [58.0, 58.0]},
         )
         picked = optimize.choose_pool({"primary": single, "runner_up": single})
+        self.assertIsNotNone(picked)
+        assert picked is not None
         self.assertEqual(sorted(picked.values()), ["only", "other"])
 
     def test_a_roster_too_thin_for_four_roles_reports_the_relaxation(self):

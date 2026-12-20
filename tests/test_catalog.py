@@ -11,7 +11,7 @@ GUEST = {"model": {"slug": "m", "status": "active", "output_modalities": ["text"
          "providers": [{"provider": "gemini", "provider_model_id": "m", "routable": True}]}
 
 
-def entry(slug, *, maker="Google", description="Chat model", status="active",
+def entry(slug, *, maker: str | None = "Google", description="Chat model", status="active",
           outputs=("text",), routes=(("gemini", True),), **model):
     return {
         "model": {
@@ -86,6 +86,28 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(body["litellm_params"]["model"], "openai/gemini-4-neon")
         self.assertEqual(body["litellm_params"]["litellm_credential_name"], catalog.CREDENTIAL)
         self.assertEqual(body["model_info"]["mode"], "chat")
+
+    def test_provider_qualified_auth_id_uses_canonical_public_slug(self):
+        # The endpoint may list ``openai/gpt-6-neon`` while the catalogue keys
+        # the same model as ``gpt-6-neon``. The raw id matched nothing, so the
+        # model was served but never registered.
+        planned = catalog.plan(
+            {"openai/gpt-6-neon"}, {"gpt-6-neon": entry("gpt-6-neon", maker="OpenAI")}, []
+        )
+        action, body = by_name(planned, "gpt-6-neon")
+        self.assertEqual(action, "create")
+        self.assertEqual(body["model_info"]["catalog_slug"], "gpt-6-neon")
+
+    def test_provider_qualified_id_cannot_resurrect_a_retired_group(self):
+        # The ledger stores group names, so the canonical name has to be the
+        # thing checked; the raw id would pass and re-create the group.
+        planned = catalog.plan(
+            {"openai/gpt-6-neon"},
+            {"gpt-6-neon": entry("gpt-6-neon", maker="OpenAI")},
+            [],
+            retired={"gpt-6-neon"},
+        )
+        self.assertEqual(planned, [])
 
     def test_an_anthropic_model_uses_the_anthropic_transport(self):
         planned = catalog.plan(
@@ -335,6 +357,31 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             catalog.plan({"m"}, {"m": entry("m")}, rows)
 
+    def test_non_strict_plan_skips_ambiguous_route_and_keeps_the_rest(self):
+        rows = [{"model_name": "m", "litellm_params": {},
+                 "model_info": {catalog.OWNER: catalog.OWNER}}] * 2
+        ambiguous = []
+        planned = catalog.plan(
+            {"m", "other"}, {"m": entry("m"), "other": entry("other")}, rows,
+            strict=False, ambiguous=ambiguous,
+        )
+        self.assertEqual([body["model_name"] for _, body in planned], ["other"])
+        self.assertEqual(ambiguous, ["m"])
+
+    def test_registry_ceiling_is_reported_separately_from_an_outage(self):
+        planned = [
+            ("create", {"model_name": "m", "litellm_params": {}, "model_info": {}}),
+        ]
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog, "fetch", return_value=({"a"}, {"a": {}})), \
+                mock.patch.object(catalog, "plan", return_value=planned), \
+                mock.patch.object(catalog, "MAX_DEPLOYMENTS", 0):
+            # Ceiling is checked in plan normally; sync must not hide a plan
+            # failure as catalogue_unavailable.
+            with mock.patch.object(catalog, "plan", side_effect=ValueError("registry ceiling would be exceeded")):
+                result = catalog.sync(None, [], Path(home), key="k")
+        self.assertEqual(result["error"], "registry_ceiling")
+
 
 class BatchTest(unittest.TestCase):
     def test_a_batch_named_model_is_registered_as_batch(self):
@@ -429,12 +476,31 @@ class DropTest(unittest.TestCase):
                   "additional_drop_params": [catalog.DROP_PARAM]}
         self.assertIs(catalog.prompt_cache_drop(params), params)
 
+    def test_anthropic_strips_reasoning_effort_from_allowed_openai_params(self):
+        params = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "custom_llm_provider": "anthropic",
+            "allowed_openai_params": ["reasoning_effort", "stream"],
+        }
+        updated = catalog.reasoning_effort_allowed(
+            params, {"supports_reasoning": True},
+        )
+        self.assertEqual(updated["allowed_openai_params"], ["stream"])
+        clean = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "custom_llm_provider": "anthropic",
+        }
+        self.assertIs(
+            catalog.reasoning_effort_allowed(clean, {"supports_reasoning": True}),
+            clean,
+        )
+
 
 class FakeClient:
     def __init__(self):
         self.calls = []
 
-    def post(self, path, body, timeout=None):
+    def post(self, path, body, timeout=None) -> dict:
         self.calls.append(("POST", path, body))
         return {"model_id": "new-id"}
 
@@ -596,10 +662,51 @@ class RemovalTest(unittest.TestCase):
 
 
 class SyncTest(unittest.TestCase):
-    def test_a_missing_key_is_reported(self):
+    def test_a_missing_stored_credential_is_reported(self):
         with tempfile.TemporaryDirectory() as home:
             self.assertEqual(catalog.sync(None, [], Path(home)),
                              {"source": "experientiallabs", "skipped": "no_credential"})
+
+    def test_sync_uses_the_named_stored_credential_for_auth_ids(self):
+        class Credentials:
+            def get(self, path, timeout=None):
+                self.path = path
+                return {"credentials": [{"credential_name": catalog.CREDENTIAL}]}
+
+        entry_data = entry("gpt-6.2-sol")
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog.stored_credentials, "discover_model_ids",
+                                  return_value=["gpt-6.2-sol"]) as discover, \
+                mock.patch.object(catalog, "fetch_public",
+                                  return_value={"gpt-6.2-sol": entry_data}):
+            result = catalog.sync(Credentials(), [], Path(home))
+        self.assertEqual(result["models"], 1)
+        discover.assert_called_once_with(catalog.CREDENTIAL, catalog.API)
+
+    def test_ambiguous_stored_credentials_fail_closed(self):
+        class Credentials:
+            def get(self, path, timeout=None):
+                return {"credentials": [
+                    {"credential_name": catalog.CREDENTIAL},
+                    {"credential_name": catalog.CREDENTIAL},
+                ]}
+
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog, "fetch_public") as fetch_public:
+            result = catalog.sync(Credentials(), [], Path(home))
+        self.assertEqual(result, {"source": "experientiallabs", "skipped": "no_credential"})
+        fetch_public.assert_not_called()
+
+    def test_host_credential_is_rejected_when_a_gateway_client_exists(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"credentials": [{"credential_name": catalog.CREDENTIAL}]}
+
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(catalog, "fetch") as fetch:
+            result = catalog.sync(Client(), [], Path(home), key="host-secret")
+        self.assertEqual(result, {"source": "experientiallabs", "skipped": "host_credential_rejected"})
+        fetch.assert_not_called()
 
     def test_preview_plans_without_writing(self):
         planned = [("create", {"model_name": "a", "litellm_params": {}, "model_info": {}})]

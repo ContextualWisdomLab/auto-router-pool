@@ -27,6 +27,7 @@ import urllib.request
 from . import capabilities
 from . import jsonstore
 from . import retirements
+from . import stored_credentials
 
 API = "https://api.experientiallabs.ai"
 CREDENTIAL = "experientiallabs-shared"
@@ -40,7 +41,17 @@ MAX_DEPLOYMENTS = 1024
 
 DECISION_WORDS = ("decision model", "systemone")
 SEARCH_ENDPOINT = "/v1/search"
-ROUTING_SUFFIXES = ("-openrouter", "-nim")
+ROUTING_SUFFIXES = (
+    "-openrouter",
+    "-nim",
+    "-experiential",
+    "-experientiallabs",
+    "-cliproxy",
+    "-cliproxyapi",
+    "-vertex",
+    "-bedrock",
+    "-azure",
+)
 COMPATIBLE = {"openai", "xai", "moonshot", "deepseek", "zai", "cognition"}
 PUBLISHERS = {
     "openai": ("OpenAI", "openai"), "anthropic": ("Anthropic", "anthropic"),
@@ -118,7 +129,7 @@ def strip_routing_suffix(name: str) -> str:
 
 
 def _maker_key(maker) -> str:
-    """Auto-generated docstring."""
+    """Normalize a publisher label, treating explicit unknown markers as absent."""
     value = maker.strip() if isinstance(maker, str) else ""
     if value.casefold() in {"", "null", "none", "unknown"}:
         return ""
@@ -126,7 +137,7 @@ def _maker_key(maker) -> str:
 
 
 def _publisher(value: str) -> str | None:
-    """Auto-generated docstring."""
+    """Resolve a known publisher label or provider ID without guessing a model family."""
     key = _maker_key(value)
     if not key:
         return None
@@ -137,7 +148,7 @@ def _publisher(value: str) -> str | None:
 
 
 def _family_publisher(*names: str) -> str | None:
-    """Auto-generated docstring."""
+    """Resolve the first documented publisher family prefix among upstream names."""
     for name in names:
         low = str(name or "").casefold().rsplit("/", 1)[-1]
         if not low:
@@ -172,6 +183,7 @@ def search_endpoint(entry: dict) -> str | None:
 DROP_PARAM = "prompt_cache_key"
 DROP_PROVIDERS = frozenset({"gemini", "anthropic", "zai", "xai"})
 DROP_NAME_TOKENS = ("gemini", "claude", "glm", "grok")
+REASONING_PARAM = "reasoning_effort"
 
 
 def load_key(home: Path, environ=None) -> str | None:
@@ -193,25 +205,17 @@ def load_key(home: Path, environ=None) -> str | None:
 
 
 def _get_json(url: str, key: str | None = None, timeout: float = 60):
-    """Auto-generated docstring."""
+    """Read public or bearer-authenticated JSON before the configured deadline."""
     headers = {"Authorization": "Bearer " + key} if key else {}
     request = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 
-def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str], dict]:
-    """The models this account can call, and the public catalogue rows.
-
-    The authenticated list is the authority for what can be called at all: the
-    public catalogue also advertises models the account cannot reach, and
-    registering one of those creates a group that can never answer.
-    """
-    auth = _get_json(api + "/v1/models", key, timeout)
-    ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
-
+def fetch_public(api: str = API, timeout: float = 60) -> dict[str, dict]:
+    """Fetch the public catalogue without using a host-side credential."""
     def page_at(offset: int) -> dict:
-        """Auto-generated docstring."""
+        """Fetch one bounded public catalogue page."""
         page = _get_json(
             api + "/api/models?" + urllib.parse.urlencode({"limit": 500, "offset": offset}),
             timeout=timeout,
@@ -232,9 +236,6 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
     offsets = list(range(page_size, total, page_size)) if page_size else []
     pages = [first]
     if offsets:
-        # The catalogue is thousands of rows and each page is independent; a
-        # serial walk takes minutes. Bounded concurrency keeps the public host
-        # from seeing a burst while still finishing well inside the sync window.
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(offsets))) as pool:
             pages.extend(pool.map(page_at, offsets))
 
@@ -244,7 +245,22 @@ def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str],
             slug = ((item or {}).get("model") or {}).get("slug")
             if slug:
                 public[slug] = item
-    if not ids or not public:
+    if not public:
+        raise ValueError("catalogue is empty")
+    return public
+
+
+def fetch(api: str = API, key: str = "", timeout: float = 60) -> tuple[set[str], dict]:
+    """The models this account can call, and the public catalogue rows.
+
+    The authenticated list is the authority for what can be called at all: the
+    public catalogue also advertises models the account cannot reach, and
+    registering one of those creates a group that can never answer.
+    """
+    auth = _get_json(api + "/v1/models", key, timeout)
+    ids = {item.get("id") for item in auth.get("data") or [] if item.get("id")}
+    public = fetch_public(api, timeout)
+    if not ids:
         raise ValueError("catalogue is empty")
     return ids, public
 
@@ -375,6 +391,56 @@ def prompt_cache_drop(params: dict) -> dict:
     return {**params, "additional_drop_params": drop + [DROP_PARAM]}
 
 
+def is_anthropic_provider(params: dict) -> bool:
+    """Whether a deployment routes through LiteLLM's native Anthropic transport."""
+    provider = str(params.get("custom_llm_provider") or "").strip().lower()
+    if provider == "anthropic":
+        return True
+    model = str(params.get("model") or "").strip().lower()
+    return model.startswith("anthropic/")
+
+
+def reasoning_effort_allowed(params: dict, info: dict) -> dict:
+    """Let LiteLLM pass ``reasoning_effort`` when metadata declares it.
+
+    LiteLLM validates a request parameter against its static provider/model
+    map and raises ``UnsupportedParamsError`` for a model it does not know,
+    even when the model card and the public catalogue record its effort levels.
+    Registering that metadata without allowing the parameter leaves a tier
+    whose every request fails. An explicit ``supported_openai_params`` list
+    without ``reasoning_effort`` is negative evidence and stays respected.
+
+    Native Anthropic deployments are the exception: LiteLLM already translates
+    ``reasoning_effort`` into ``thinking`` / ``output_config.effort`` on that
+    transport, and putting ``reasoning_effort`` in ``allowed_openai_params``
+    triggers ``apply_openai_param_overrides`` to also forward the raw field
+    verbatim, which Anthropic rejects with ``400 Extra inputs are not
+    permitted``. Strip it there instead of adding it.
+    """
+    allowed = [
+        item for item in (params.get("allowed_openai_params") or [])
+        if isinstance(item, str)
+    ]
+    if is_anthropic_provider(params):
+        if REASONING_PARAM not in allowed:
+            return params
+        return {
+            **params,
+            "allowed_openai_params": [
+                item for item in allowed if item != REASONING_PARAM
+            ],
+        }
+    declared = info.get("supported_openai_params")
+    if isinstance(declared, list) and declared:
+        if REASONING_PARAM not in {str(item) for item in declared}:
+            return params
+    elif info.get("supports_reasoning") is not True and not info.get("reasoning_effort_levels"):
+        return params
+    if REASONING_PARAM in allowed:
+        return params
+    return {**params, "allowed_openai_params": allowed + [REASONING_PARAM]}
+
+
 def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict | None):
     """``(publisher, transport)`` from catalogue metadata.
 
@@ -421,7 +487,7 @@ def resolve_publisher(slug: str, model: dict, provider_route: dict, prices: dict
 
 
 def _same(previous: dict | None, body: dict) -> bool:
-    """Auto-generated docstring."""
+    """Compare all managed route and metadata fields, excluding the deployment ID."""
     if not previous:
         return False
     params = previous.get("litellm_params") or {}
@@ -498,7 +564,8 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
-         retired=(), removed=(), banned=()) -> list[tuple[str, dict]]:
+         retired=(), removed=(), banned=(), *, strict: bool = True,
+         ambiguous: list[str] | None = None) -> list[tuple[str, dict]]:
     """One planned action per eligible catalogue model.
 
     ``create`` and ``update`` bodies are ready to POST/PATCH; ``unchanged`` ones
@@ -510,23 +577,56 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     retired = set(retired) | set(removed)
     banned = set(banned)
     planned: list[tuple[str, dict]] = []
-    planned_names: set[str] = set()
+    planned_names: set[tuple[str, str]] = set()
+    planned_orders: dict[str, int] = {}
     creates = 0
+    public_folded = {str(key).lower(): value for key, value in public.items()}
+    auth_folded = {str(value).lower() for value in auth_ids}
     for slug in sorted(auth_ids):
         if slug in retired:
             continue
-        public_slug = strip_routing_suffix(slug)
+        entry = public.get(slug)
+        if entry is None:
+            entry = public_folded.get(str(slug).lower())
+        free = slug.endswith(":free")
+        # A free route for a model already served under its base slug belongs
+        # to the same group: suffix is not identity, and ``order`` picks the
+        # first route. The base slug supplies the canonical group name.
+        base_slug = slug.removesuffix(":free") if free else ""
+        public_slug = (
+            strip_routing_suffix(base_slug)
+            if free and base_slug.lower() in auth_folded
+            else strip_routing_suffix(slug)
+        ).lower()
+        # The authenticated endpoint may qualify an id with its provider
+        # (``openai/gpt-5``) while the public catalogue keys the same model by
+        # its canonical slug (``gpt-5``). Resolve the public row before the
+        # registry identity is fixed: looking up only the raw id leaves such a
+        # model unregistered even though the endpoint is serving it.
+        if entry is None and "/" in str(slug):
+            tail = str(slug).rsplit("/", 1)[-1]
+            matches = [key for key in public
+                       if str(key).rsplit("/", 1)[-1].lower() == tail.lower()]
+            if len(matches) == 1:
+                entry = public[matches[0]]
+                public_slug = strip_routing_suffix(matches[0]).lower()
         if public_slug in banned or slug in banned:
             continue
-        entry = public.get(slug)
+        # The retirement and removal ledgers name groups, not upstream ids, so a
+        # qualified id has to be judged by the canonical name it resolves to.
+        # Otherwise ``openai/gpt-6`` re-adds a group removed for answering 404.
+        if public_slug in retired:
+            continue
         # A free tier is the same model as its base and is often omitted from
         # the public catalogue. The authenticated list proves it can be called,
         # and the base entry supplies the metadata, so only derive that case.
-        free = slug.endswith(":free")
         if entry is None:
-            if not free or slug.removesuffix(":free") not in public:
+            base_key = slug.removesuffix(":free")
+            if not free or (base_key not in public and base_key.lower() not in public_folded):
                 continue
-            entry = public[slug.removesuffix(":free")]
+            entry = public.get(base_key) or public_folded.get(base_key.lower())
+        if entry is None:
+            continue
         model = entry.get("model") or {}
         batch = batch_endpoint(entry)
         provider_route = batch_route(entry) if batch else route(entry)
@@ -542,18 +642,34 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         if media is None and "text" not in outputs:
             continue
 
-        same = [row for row in rows if row.get("model_name") == public_slug]
+        same = [
+            row for row in rows
+            if str(row.get("model_name") or "").casefold() == public_slug.casefold()
+        ]
+
+        def route_for(row):
+            route = str((row.get("litellm_params") or {}).get("model") or "")
+            return not route or route == slug or route.endswith("/" + slug)
+
         owned = [
             row for row in same
-            if (row.get("model_info") or {}).get(OWNER) == OWNER
+            if (row.get("model_info") or {}).get(OWNER) == OWNER and route_for(row)
         ]
         legacy = [
             row for row in same
             if (row.get("model_info") or {}).get("experientiallabs_sync") == LEGACY_OWNER
             and (row.get("litellm_params") or {}).get("litellm_credential_name") == CREDENTIAL
+            and route_for(row)
         ]
         if len(owned) > 1 or len(legacy) > 1:
-            raise ValueError("ambiguous owned route for " + slug)
+            if strict:
+                raise ValueError("ambiguous owned route for " + slug)
+            # Duplicate owned rows are registry debt, not a reason to abandon
+            # every other catalogue model. Report the group so dedupe can
+            # resolve it; a strict caller still gets the error.
+            if ambiguous is not None:
+                ambiguous.append(slug)
+            continue
         # Media deployments are not probed, so a second route cannot be proven
         # alive the way a chat guest is. A media group registered by someone
         # else is left alone; one this stage owns is still updated in place.
@@ -565,18 +681,23 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         previous = (owned or legacy or (same if batch else []) or [None])[0]
         if previous is None:
             order = max(
-                (
+                [
                     row.get("litellm_params", {}).get("order", 1)
                     for row in same
-                ),
+                ]
+                + [planned_orders.get(public_slug, 0)],
                 default=0,
             ) + 1
         else:
             order = previous.get("litellm_params", {}).get("order", 1)
+        planned_orders[public_slug] = max(planned_orders.get(public_slug, 0), int(order))
 
         publisher, transport = resolve_publisher(slug, model, provider_route, prices)
+        if not isinstance(transport, str) or not transport:
+            raise ValueError("catalogue route has no verified provider transport")
         endpoint = decisions_endpoint(entry)
         search = None if endpoint else search_endpoint(entry)
+        params: dict
         if batch:
             # A batch variant is often named after the group (``gpt-5.4-batch``)
             # while the provider route carries the model the batch actually
@@ -649,7 +770,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             ),
             **(({"is_free": True}) if free else {}),
             OWNER: OWNER,
-            "catalog_slug": slug,
+            "catalog_slug": public_slug,
             "original_maker": publisher,
             "description": (
                 str(model.get("description") or model.get("display_name") or slug)
@@ -685,11 +806,13 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
             value = model.get(field)
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 info[field] = value
+        params = reasoning_effort_allowed(params, info)
         if previous:
             info["id"] = previous.get("model_info", {}).get("id")
-        if public_slug in planned_names:
+        route_key = (public_slug, str(params.get("model") or ""))
+        if route_key in planned_names:
             continue
-        planned_names.add(public_slug)
+        planned_names.add(route_key)
         body = {"model_name": public_slug, "litellm_params": params, "model_info": info}
         if previous and info.get("id"):
             action = "unchanged" if _same(previous, body) else "update"
@@ -820,10 +943,10 @@ def _attributed(record: dict, identifier: str) -> bool:
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
+        effort_probe,
         probe_tool_roundtrip,
         probe_with_usage,
         supported_endpoints,
-        supported_efforts,
     )
 
     ok, reason, _ = probe_with_usage(client, name)
@@ -831,8 +954,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
         return {"remove": reason == "unavailable_404", "reason": reason}
-    measured = {
-        "levels": supported_efforts(client, name),
+    effort = effort_probe(client, name)
+    measured: dict = {
+        "levels": effort["levels"],
+        "levels_complete": effort["complete"],
         "endpoints": supported_endpoints(client, name),
     }
     # Text output and tool calling are independent dimensions. Only a verified
@@ -855,8 +980,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
 def _store_capabilities(client, name: str, identifier: str, measured: dict) -> dict:
     """Write the measured keys back, reporting what could not be written."""
-    patch = {"model_info": {"id": identifier}}
-    if measured["levels"]:
+    patch: dict = {"model_info": {"id": identifier}}
+    if measured.get("levels_complete", True):
+        # An empty list is measured negative evidence: this deployment accepts
+        # no effort rung and must replace any inherited catalogue ladder.
         patch["model_info"]["reasoning_effort_levels"] = measured["levels"]
     if measured["endpoints"]:
         patch["model_info"]["supported_endpoints"] = measured["endpoints"]
@@ -866,6 +993,8 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
     record = {"model": name, "action": "capabilities",
               "effort_levels": measured["levels"],
               "endpoints": measured["endpoints"]}
+    if not measured.get("levels_complete", True):
+        record["effort_detail"] = "deferred_transient"
     if tool.get("verified"):
         record["tool_calling"] = tool["status"]
     if measured.get("tool_attribution"):
@@ -980,26 +1109,71 @@ def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
     }
 
 
+def _stored_auth_ids(client, credential_name: str, provider_base: str) -> set[str]:
+    """Read one stored credential and discover its reachable model IDs."""
+    if client is None:
+        raise RuntimeError("credential_unavailable")
+    response = client.get("/credentials")
+    if response.get("error_status") is not None:
+        raise RuntimeError("credentials_unavailable")
+    credentials = response.get("credentials")
+    if not isinstance(credentials, list):
+        raise RuntimeError("credentials_unavailable")
+    matches = [
+        row for row in credentials
+        if isinstance(row, dict) and row.get("credential_name") == credential_name
+    ]
+    if len(matches) != 1:
+        raise RuntimeError("credential_missing_or_ambiguous")
+    return set(stored_credentials.discover_model_ids(credential_name, provider_base))
+
+
+def _catalog_snapshot(
+    client, key: str | None, api: str, credential_name: str,
+    provider_base: str | None,
+) -> tuple[set[str], dict[str, dict]]:
+    """Get authenticated IDs through the stored boundary for live clients.
+
+    The injectable key remains only for the legacy unit-test seam, where no
+    gateway client exists. A live client can never select a host-side secret.
+    """
+    if key is not None and client is None:
+        return fetch(api, key)
+    if key is not None:
+        raise RuntimeError("host_credential_rejected")
+    auth_ids = _stored_auth_ids(client, credential_name, provider_base or api)
+    return auth_ids, fetch_public(api)
+
+
 def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = None,
                key: str | None = None, api: str = API, apply: bool = False,
-               banned=()) -> dict:
+               banned=(), credential_name: str = CREDENTIAL,
+               provider_base: str | None = None) -> dict:
     """Register public batch models without requiring chat authentication.
 
     ``/v1/models`` lists chat models; a batch-only variant is often absent even
     when its batch endpoint and price exist. Only batch entries with a provider
     route are planned, and every one is written as ``mode: batch``.
     """
-    key = key or load_key(home)
-    if not key:
-        return {"source": "experientiallabs", "skipped": "no_credential"}
     try:
-        _, public = fetch(api, key)
+        _, public = _catalog_snapshot(
+            client, key, api, credential_name, provider_base,
+        )
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         planned = plan(batch_ids, public, rows, prices, banned=banned)
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        return {"source": "experientiallabs", "error": str(error)[:200]}
+    except RuntimeError as error:
+        category = str(error)
+        if category in {"credential_unavailable", "credentials_unavailable",
+                        "credential_missing_or_ambiguous",
+                        "credential_key_unavailable"}:
+            return {"source": "experientiallabs", "skipped": "no_credential"}
+        if category == "host_credential_rejected":
+            return {"source": "experientiallabs", "skipped": category}
+        return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {"source": "experientiallabs", "error": "catalogue_unavailable"}
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
@@ -1028,19 +1202,43 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
     A missing key or an unreachable catalogue is reported, not raised: the
     routing run has to continue with the deployments it already has.
     """
-    key = key or load_key(home)
-    if not key:
-        return {"source": "experientiallabs", "skipped": "no_credential"}
     try:
-        auth_ids, public = fetch(api, key)
+        auth_ids, public = _catalog_snapshot(
+            client, key, api, CREDENTIAL, None,
+        )
         retired = sorted(retirements.retired_now(Path(home)))
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        planned = plan(set(auth_ids) | batch_ids, public, rows, prices, retired, removed, banned)
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        return {"source": "experientiallabs", "error": str(error)[:200]}
+    except RuntimeError as error:
+        category = str(error)
+        if category in {"credential_unavailable", "credentials_unavailable",
+                        "credential_missing_or_ambiguous",
+                        "credential_key_unavailable"}:
+            return {"source": "experientiallabs", "skipped": "no_credential"}
+        if category == "host_credential_rejected":
+            return {"source": "experientiallabs", "skipped": category}
+        return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
+    except (OSError, ValueError, urllib.error.URLError):
+        return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+    ambiguous: list[str] = []
+    try:
+        planned = plan(
+            set(auth_ids) | batch_ids, public, rows, prices, retired, removed,
+            banned, strict=False, ambiguous=ambiguous,
+        )
+    except ValueError as error:
+        detail = str(error)
+        if detail == "registry ceiling would be exceeded":
+            return {
+                "source": "experientiallabs", "error": "registry_ceiling",
+                "rows": len(rows), "ceiling": MAX_DEPLOYMENTS,
+            }
+        return {
+            "source": "experientiallabs", "error": "catalogue_plan_failed",
+            "detail": detail,
+        }
 
     changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
@@ -1051,6 +1249,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "create": sum(action == "create" for action, _ in planned),
         "update": sum(action == "update" for action, _ in planned),
         "unchanged": sum(action == "unchanged" for action, _ in planned),
+        "ambiguous": sorted(set(ambiguous)),
         # Kept out of discovery because the upstream answered 404 for them.
         "removed_recently": sorted(removed),
     }

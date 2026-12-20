@@ -53,6 +53,7 @@ average.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 # Role names by priority, used only to name a relaxed separation in the report.
 ROLES = {0: "premium", 1: "primary", 2: "runner_up", 3: "budget"}
@@ -91,6 +92,9 @@ class Goal:
     # zero that a floor of zero would admit.
     tools: list = field(default_factory=list)
     require_tools: bool = False
+    # Explicit reasoning-capability bit from deployment metadata; None is unknown.
+    reasoning: list = field(default_factory=list)
+    require_reasoning: bool = False
 
     def __post_init__(self) -> None:
         """Pad every column to the candidate count.
@@ -129,16 +133,19 @@ class Goal:
             self.banned = [was or missed for was, missed in zip(self.banned, missing)]
         tools, tool_missing = self._optional(self.tools)
         self.tools = tools
-        if self.require_tools:
-            # An unmeasured tool column cannot satisfy the tool row. Ban it
-            # here so a padded 0 is not read as a verified negative that a
-            # later relaxation could treat as measured.
-            self.banned = [
-                was or missed for was, missed in zip(self.banned, tool_missing)
-            ]
+        reasoning, reasoning_missing = self._optional(self.reasoning)
+        self.reasoning = reasoning
+        for required, missing in (
+            (self.require_tools, tool_missing),
+            (self.require_reasoning, reasoning_missing),
+        ):
+            if required:
+                self.banned = [
+                    was or missed for was, missed in zip(self.banned, missing)
+                ]
 
     def _column(self, values):
-        """Auto-generated docstring."""
+        """Align numeric coefficients with candidate names and mark padded cells as missing."""
         size = len(self.names)
         column = [float(value) for value in values]
         missing = [False] * min(len(column), size)
@@ -166,7 +173,7 @@ class Goal:
         return column, missing
 
     def column(self, name: str) -> list[float]:
-        """Auto-generated docstring."""
+        """Return a copy of a named objective or constraint coefficient column."""
         return list(getattr(self, name))
 
     def run_usd(self) -> list[float]:
@@ -177,14 +184,14 @@ class Goal:
         ]
 
     def expected(self) -> list[float]:
-        """USD per *answered* request: the run bill divided by the measured rate."""
+        """USD per answered request: run bill divided by measured success rate."""
         return [
             self.run_usd()[index] / self.success[index]
             for index in range(len(self.names))
         ]
 
     def __len__(self) -> int:
-        """Auto-generated docstring."""
+        """Return the number of candidate decision variables."""
         return len(self.names)
 
 
@@ -217,7 +224,7 @@ def _constraints(goal: Goal, floors=None, capacity=True):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """Auto-generated docstring."""
+        """Append one coefficient row and its inclusive lower and upper bounds."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -240,11 +247,19 @@ def _constraints(goal: Goal, floors=None, capacity=True):
         # stays money; a cheap candidate that failed the round-trip is
         # infeasible rather than filtered off the list before the solve.
         constrain(goal.tools, low=1.0)
+    if goal.require_reasoning:
+        # Model-level reasoning evidence is independent from benchmark quality.
+        constrain(goal.reasoning, low=1.0)
     upper = [0.0 if banned else 1.0 for banned in goal.banned]
     return rows, lows, highs, upper
 
 
-def choose(goal: Goal, floors=None) -> int | None:
+def choose(
+    goal: Goal,
+    floors=None,
+    *,
+    objectives: list[list[float]] | None = None,
+) -> int | None:
     """Index of the cheapest admissible candidate, or ``None`` if infeasible.
 
     One program, one objective (expected USD), all floors as constraints. No
@@ -261,15 +276,96 @@ def choose(goal: Goal, floors=None) -> int | None:
     rows, lows, highs, upper = _constraints(goal, floors)
     if not any(upper):
         return None
+    primary = np.asarray(goal.expected(), dtype=float)
+    requested = [np.asarray(vector, dtype=float) for vector in (objectives or [])]
+    if any(vector.shape != primary.shape or not np.isfinite(vector).all() for vector in requested):
+        raise ValueError("objectives must be finite vectors matching the candidates")
+    base_rows = [np.asarray(row, dtype=float) for row in rows]
+    base_lows = list(lows)
+    base_highs = list(highs)
+    objective = primary
+    for tie_break in [primary, *requested]:
+        result = milp(
+            c=tie_break,
+            constraints=LinearConstraint(
+                np.array(base_rows),
+                cast(Any, np.asarray(base_lows, dtype=float)),
+                cast(Any, np.asarray(base_highs, dtype=float)),
+            ),
+            integrality=np.ones(len(goal), dtype=int),
+            bounds=Bounds(
+                cast(Any, np.zeros(len(goal), dtype=float)),
+                cast(Any, np.asarray(upper, dtype=float)),
+            ),
+        )
+        if not result.success or result.x is None:
+            return None
+        optimum = float(np.dot(tie_break, result.x))
+        base_rows.append(tie_break)
+        base_lows.append(optimum)
+        base_highs.append(optimum)
+        objective = tie_break
     result = milp(
-        c=np.asarray(goal.expected(), dtype=float),
-        constraints=LinearConstraint(np.array(rows), lows, highs),
+        c=objective,
+        constraints=LinearConstraint(
+            np.array(base_rows),
+            cast(Any, np.asarray(base_lows, dtype=float)),
+            cast(Any, np.asarray(base_highs, dtype=float)),
+        ),
         integrality=np.ones(len(goal), dtype=int),
-        bounds=Bounds(np.zeros(len(goal)), np.asarray(upper, dtype=float)),
+        bounds=Bounds(cast(Any, np.zeros(len(goal), dtype=float)),
+                      cast(Any, np.asarray(upper, dtype=float))),
     )
-    if not result.success:
+    if not result.success or result.x is None:
         return None
     return int(np.argmax(result.x))
+
+
+def quality_conflict(goal: Goal) -> dict:
+    """Diagnose an irreducible quality conflict without returning a relaxed choice.
+
+    Solve ``min 0`` over the same binary candidates, admission bounds and
+    capability rows, omitting capacity and cross-role separation. Delete a
+    quality row only when the remaining program is proven infeasible. The
+    resulting subset is irreducible under these fixed bounds, not necessarily
+    the smallest possible conflict. Non-infeasibility solver failures remain
+    unresolved. Neither the goal nor the routing program is modified.
+    """
+    solver = _solver()
+    if solver is None:
+        return {"status": "unresolved", "constraints": []}
+    if not len(goal):
+        return {"status": "infeasible", "constraints": ["admission_or_capability"]}
+    import numpy as np
+
+    milp, Bounds, LinearConstraint = solver
+
+    def status(floors):
+        """Return the solver status for a diagnostic subset, not a candidate."""
+        rows, lows, highs, upper = _constraints(goal, floors, capacity=False)
+        result = milp(
+            c=np.zeros(len(goal)), integrality=np.ones(len(goal), dtype=int),
+            constraints=LinearConstraint(np.asarray(rows), cast(Any, np.asarray(lows)),
+                                         cast(Any, np.asarray(highs))),
+            bounds=Bounds(cast(Any, np.zeros(len(goal))), cast(Any, np.asarray(upper))),
+        )
+        return result.status
+
+    active = dict(goal.floors)
+    initial = status(active)
+    if initial == 0:
+        return {"status": "feasible", "constraints": []}
+    if initial != 2:
+        return {"status": "unresolved", "constraints": []}
+    for dimension in sorted(active):
+        trial = {name: value for name, value in active.items() if name != dimension}
+        outcome = status(trial)
+        if outcome == 2:
+            active = trial
+        elif outcome != 0:
+            return {"status": "unresolved", "constraints": []}
+    return {"status": "infeasible", "constraints": (
+        [f"quality:{name}" for name in sorted(active)] or ["admission_or_capability"])}
 
 
 def choose_model(goal: Goal, floors=None) -> str | None:
@@ -285,7 +381,7 @@ def _pool_rows(goals: dict, pairs: list):
     highs: list[float] = []
 
     def constrain(values, low=float("-inf"), high=float("inf")):
-        """Auto-generated docstring."""
+        """Append one coefficient row and its inclusive lower and upper bounds."""
         rows.append(list(values))
         lows.append(low)
         highs.append(high)
@@ -388,13 +484,17 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     # One row per tool-required role: the selected rung's verified tool bit
     # must be 1. Money stays the objective.
     for role, goal in goals.items():
-        if not goal.require_tools:
-            continue
-        row = [0.0] * len(pairs)
-        for position, (owner, index) in enumerate(pairs):
-            if owner == role:
-                row[position] = goal.tools[index]
-        constrain(row, low=1.0)
+        for required, column in (
+            (goal.require_tools, goal.tools),
+            (goal.require_reasoning, goal.reasoning),
+        ):
+            if not required:
+                continue
+            row = [0.0] * len(pairs)
+            for position, (owner, index) in enumerate(pairs):
+                if owner == role:
+                    row[position] = column[index]
+            constrain(row, low=1.0)
 
     # A model holds one role. The rows are written per *pair* of roles and
     # grouped by how important that separation is, so an infeasible roster can
@@ -439,19 +539,24 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             constrain(row, 1.0, 1.0)
 
     def solve(active_rows, active_lows, active_highs):
-        """Auto-generated docstring."""
+        """Solve the active MILP constraints with the unchanged cost objective."""
         result = milp(
             c=cost,
             constraints=LinearConstraint(
-                np.array(active_rows), active_lows, active_highs
+                np.array(active_rows),
+                cast(Any, np.asarray(active_lows, dtype=float)),
+                cast(Any, np.asarray(active_highs, dtype=float)),
             ),
             integrality=integrality,
-            bounds=Bounds(np.zeros(len(pairs)), np.asarray(upper, dtype=float)),
+            bounds=Bounds(
+                cast(Any, np.zeros(len(pairs), dtype=float).tolist()),
+                cast(Any, np.asarray(upper, dtype=float).tolist()),
+            ),
         )
         return result if result.success else None
 
     def without(drop):
-        """Auto-generated docstring."""
+        """Copy the constraint matrix and bounds while omitting the requested row indices."""
         keep = [index for index in range(len(rows)) if index not in drop]
         return (
             [rows[index] for index in keep],
