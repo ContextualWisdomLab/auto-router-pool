@@ -1053,6 +1053,8 @@ CLIPROXY_RATE_LIMIT_STATE = "cliproxy-rate-limit-state.json"
 CLIPROXY_RATE_LIMIT_GRACE_SECONDS = 60.0
 CLIPROXY_SERVICE = "agent-gateway-core.service"
 CLIPROXY_RECOVERY_MODES = frozenset({"chat", "completion", "responses"})
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CODEX_USAGE_USER_AGENT = "codex_cli_rs/0.114.0"
 
 
 def _parse_health(raw) -> tuple[str, str]:
@@ -1125,6 +1127,193 @@ def _cooldown_response(status, body, headers=None) -> dict:
     }
 
 
+def _cliproxy_root_url(base: str) -> str:
+    """Normalize a CLIProxyAPI base URL for host-side loopback requests."""
+    root = str(base or "").strip().rstrip("/")
+    if not root:
+        return ""
+    # The gateway container reaches the host proxy through this name; a host
+    # process must use loopback for the same listener.
+    parsed = urllib.parse.urlsplit(root)
+    if parsed.hostname == "host.docker.internal":
+        netloc = "127.0.0.1" + ((":" + str(parsed.port)) if parsed.port else "")
+        root = urllib.parse.urlunsplit((parsed.scheme or "http", netloc, parsed.path, "", ""))
+    return root.rstrip("/")
+
+
+def _cliproxy_v1_url(base: str) -> str:
+    """Return the CLIProxyAPI ``/v1`` base URL, or an empty string if unset."""
+    root = _cliproxy_root_url(base)
+    if not root:
+        return ""
+    return root if root.endswith("/v1") else root + "/v1"
+
+
+def cliproxy_model_owners(
+    base: str, api_key: str, *, timeout: float = 10.0, opener=None
+) -> dict[str, str]:
+    """Map CLIProxyAPI advertised upstream model IDs to lower-case ``owned_by``."""
+    url = _cliproxy_v1_url(base)
+    if not url:
+        return {}
+    request = urllib.request.Request(
+        url + "/models",
+        headers={"Authorization": "Bearer " + str(api_key or "")},
+        method="GET",
+    )
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(request, timeout=timeout) as response:
+            body = response.read() if hasattr(response, "read") else b""
+    except urllib.error.HTTPError as error:
+        error.close()
+        return {}
+    except (OSError, urllib.error.URLError, TimeoutError):
+        return {}
+    try:
+        payload = json.loads(body.decode("utf-8", "replace")) if body else {}
+    except ValueError:
+        return {}
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    owners: dict[str, str] = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("id") or "").strip()
+        owner = str(item.get("owned_by") or "").strip().lower()
+        if model_id and owner:
+            owners[model_id] = owner
+    return owners
+
+
+def probe_codex_oauth_quota(
+    home: Path | None,
+    *,
+    timeout: float = 10.0,
+    opener=None,
+    now: float | None = None,
+) -> dict:
+    """Read live Codex OAuth quota status from ``wham/usage`` without logging secrets.
+
+    CLIProxyAPI caches long ``usage_limit_reached`` cooldowns in RAM until the
+    originally reported ``resets_at`` timestamp. When OpenAI resets an account's
+    quota earlier (weekly/promo reset), CLIProxyAPI keeps serving synthetic 429
+    ``model_cooldown`` responses locally while its countdown still ticks down.
+    Querying ``wham/usage`` directly measures whether any active Codex OAuth
+    credential is already allowed upstream.
+    """
+    if home is None:
+        return {"accounts": [], "checked": 0}
+    oauth_dir = Path(home) / "oauth"
+    if not oauth_dir.is_dir():
+        return {"accounts": [], "checked": 0}
+    now_dt = (
+        datetime.fromtimestamp(float(now), timezone.utc)
+        if now is not None else datetime.now(timezone.utc)
+    )
+    open_fn = opener or urllib.request.urlopen
+    accounts: list[dict] = []
+    for path in sorted(oauth_dir.iterdir(), key=lambda p: p.name):
+        if not path.is_file() or not path.name.endswith(".json"):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or str(data.get("type") or "").lower() != "codex":
+            continue
+        if data.get("disabled"):
+            continue
+        token = str(data.get("access_token") or "").strip()
+        if not token:
+            continue
+        expired = _parse_iso(data.get("expired"))
+        if expired is not None and expired <= now_dt:
+            continue
+        headers = {
+            "Authorization": "Bearer " + token,
+            "User-Agent": CODEX_USAGE_USER_AGENT,
+            "Accept": "application/json",
+        }
+        account_id = str(data.get("account_id") or "").strip()
+        if account_id:
+            headers["ChatGPT-Account-Id"] = account_id
+        request = urllib.request.Request(CODEX_USAGE_URL, headers=headers, method="GET")
+        try:
+            with open_fn(request, timeout=timeout) as response:
+                body = response.read() if hasattr(response, "read") else b""
+        except urllib.error.HTTPError as error:
+            error.close()
+            continue
+        except (OSError, urllib.error.URLError, TimeoutError):
+            continue
+        try:
+            payload = json.loads(body.decode("utf-8", "replace")) if body else {}
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        rate_limit = payload.get("rate_limit")
+        if not isinstance(rate_limit, dict):
+            continue
+        primary = rate_limit.get("primary_window")
+        if not isinstance(primary, dict):
+            primary = {}
+        model_usage = payload.get("model_usage")
+        if not isinstance(model_usage, dict):
+            model_usage = {}
+        plan_type = str(payload.get("plan_type") or data.get("plan_type") or "").strip().lower()
+        accounts.append({
+            "file": path.name,
+            "plan_type": plan_type,
+            "allowed": bool(rate_limit.get("allowed")),
+            "limit_reached": bool(rate_limit.get("limit_reached")),
+            "used_percent": primary.get("used_percent"),
+            "reset_at": primary.get("reset_at"),
+            "model_usage": model_usage,
+        })
+    return {"accounts": accounts, "checked": len(accounts)}
+
+
+def _codex_upstream_available(
+    upstream: str, owner: str | None, quota: dict | None
+) -> dict | None:
+    """Return upstream quota evidence if a native Codex model is already open.
+
+    When paid credentials (e.g. ``pro``) exist alongside ``free`` credentials,
+    only a paid account proves that every Codex model — including paid-only
+    models — is genuinely unblocked upstream, avoiding false positives when a
+    free account is open while the paid account is still rate-limited.
+    """
+    if owner != "openai" or "/" in upstream or not isinstance(quota, dict):
+        return None
+    accounts = quota.get("accounts")
+    if not isinstance(accounts, list) or not accounts:
+        return None
+    paid = [
+        acct for acct in accounts
+        if isinstance(acct, dict) and str(acct.get("plan_type") or "").lower() not in ("", "free")
+    ]
+    pool = paid if paid else [acct for acct in accounts if isinstance(acct, dict)]
+    for acct in pool:
+        if not acct.get("allowed") or acct.get("limit_reached"):
+            continue
+        model_usage = acct.get("model_usage")
+        if isinstance(model_usage, dict) and upstream in model_usage:
+            entry = model_usage.get(upstream)
+            if isinstance(entry, dict) and entry.get("available") is False:
+                continue
+        return {
+            "account": acct.get("file"),
+            "plan_type": acct.get("plan_type"),
+            "used_percent": acct.get("used_percent"),
+            "reset_at": acct.get("reset_at"),
+        }
+    return None
+
+
 def probe_cliproxy_cooldown(
     base: str, api_key: str, model: str, *, timeout: float = 10.0, opener=None
 ) -> dict:
@@ -1135,16 +1324,9 @@ def probe_cliproxy_cooldown(
     place the expected release time can be measured. Only an already cooling
     model is probed; a healthy model is never used to create a request.
     """
-    root = str(base or "").strip().rstrip("/")
-    if not root:
+    url = _cliproxy_v1_url(base)
+    if not url:
         return {"state": "unavailable", "detail": "cliproxy_base_missing"}
-    # The gateway container reaches the host proxy through this name; a host
-    # process must use loopback for the same listener.
-    parsed = urllib.parse.urlsplit(root)
-    if parsed.hostname == "host.docker.internal":
-        netloc = "127.0.0.1" + ((":" + str(parsed.port)) if parsed.port else "")
-        root = urllib.parse.urlunsplit((parsed.scheme or "http", netloc, parsed.path, "", ""))
-    url = root if root.endswith("/v1") else root + "/v1"
     payload = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": "ping"}],
@@ -1171,6 +1353,8 @@ def probe_cliproxy_cooldown(
             body = error.read()
         except Exception:
             body = b""
+        finally:
+            error.close()
         return _cooldown_response(error.code, body, error.headers or {})
     except (OSError, urllib.error.URLError, TimeoutError) as error:
         return {"state": "unreachable", "detail": str(error)[:160]}
@@ -1186,16 +1370,20 @@ def cliproxy_rate_limit_watch(
     now: float | None = None,
     workers: int = 4,
     grace_seconds: float = CLIPROXY_RATE_LIMIT_GRACE_SECONDS,
+    quota_probe=None,
+    model_owners=None,
 ) -> dict:
-    """Detect a CLIProxyAPI cooldown that outlived its own release time.
+    """Detect a CLIProxyAPI cooldown that outlived its own release or upstream reset.
 
     Every blocked CLIProxyAPI-owned group is checked through LiteLLM health to
     find the ones currently reporting a cooldown. Only those are asked directly
     for their reset seconds. State remembers the measured expected release per
     upstream model; when a later run finds the same model still cooling after
-    that time (plus a small grace), it is reported as stuck instead of waiting
-    forever behind the blocking flag. The watcher only detects and reports; it
-    never resets the proxy or unblocks a LiteLLM deployment by itself.
+    that time (plus a small grace), with a frozen countdown, or while a live
+    upstream OAuth quota check proves the account already reset, it is reported
+    as stuck instead of waiting forever behind the blocking flag. The watcher
+    only detects and reports; it never resets the proxy or unblocks a LiteLLM
+    deployment by itself.
     """
     now_ts = time.time() if now is None else float(now)
     credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
@@ -1234,6 +1422,10 @@ def cliproxy_rate_limit_watch(
     models_state = stored.get("models") if isinstance(stored, dict) else None
     if not isinstance(models_state, dict):
         models_state = {}
+    last_reset_at = stored.get("last_reset_at") if isinstance(stored, dict) else None
+    owners_cache: dict[str, str] | None = None
+    quota_cache: dict | None = None
+    quota_queried = False
     report = {
         "checked_groups": len(ordered),
         "cooling": [], "stuck": [], "cleared": [], "unmeasured": [],
@@ -1280,6 +1472,7 @@ def cliproxy_rate_limit_watch(
         stuck = False
         reason = None
         overdue = None
+        upstream_quota = None
         if reset_seconds is not None and reset_seconds <= 0:
             stuck = True
             reason = "reset_already_elapsed"
@@ -1298,6 +1491,22 @@ def cliproxy_rate_limit_watch(
                 stuck = True
                 reason = "cooldown_countdown_not_advancing"
                 overdue = elapsed - max(0.0, decrease)
+        if not stuck and quota_probe is not None:
+            if owners_cache is None:
+                raw_owners = model_owners() if callable(model_owners) else model_owners
+                owners_cache = raw_owners if isinstance(raw_owners, dict) else {}
+            owner = owners_cache.get(upstream)
+            if owner == "openai" and "/" not in upstream:
+                if not quota_queried:
+                    quota_queried = True
+                    raw_quota = quota_probe() if callable(quota_probe) else quota_probe
+                    quota_cache = raw_quota if isinstance(raw_quota, dict) else None
+                evidence = _codex_upstream_available(upstream, owner, quota_cache)
+                if evidence is not None:
+                    stuck = True
+                    reason = "upstream_quota_already_reset"
+                    overdue = 0.0
+                    upstream_quota = evidence
         expected = (now_ts + reset_seconds) if reset_seconds is not None else None
         entry = {
             "upstream": upstream,
@@ -1317,6 +1526,8 @@ def cliproxy_rate_limit_watch(
         if reason:
             entry["reason"] = reason
             entry["overdue_seconds"] = overdue
+        if upstream_quota is not None:
+            entry["upstream_quota"] = upstream_quota
         report["cooling"].append(entry)
         if stuck:
             report["stuck"].append(entry)
@@ -1333,27 +1544,43 @@ def cliproxy_rate_limit_watch(
     report["stuck_count"] = len(report["stuck"])
     report["state_file"] = str(state_path) if state_path is not None else None
     if apply and state_path is not None:
-        jsonstore.write_atomic(state_path, {
+        state_payload: dict = {
             "models": models_state,
             "updated_at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),
-        })
+        }
+        if isinstance(last_reset_at, (int, float)) and not isinstance(last_reset_at, bool):
+            state_payload["last_reset_at"] = float(last_reset_at)
+        jsonstore.write_atomic(state_path, state_payload)
     return report
 
 
 def _wait_cliproxy_ready(base: str, timeout: float = 10.0) -> bool:
     """Wait until the proxy serves HTTP, including an authentication refusal."""
     deadline = time.monotonic() + timeout
-    url = base.rstrip("/") + "/v1/models"
+    url = _cliproxy_v1_url(base) + "/models"
     while time.monotonic() < deadline:
         try:
-            urllib.request.urlopen(urllib.request.Request(url), timeout=2.0)
-            return True
-        except urllib.error.HTTPError:
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=2.0):
+                return True
+        except urllib.error.HTTPError as error:
+            error.close()
             # 401/403 proves the HTTP server is up and serving requests.
             return True
         except (OSError, urllib.error.URLError):
             time.sleep(0.3)
     return False
+
+
+def _systemd_user_env() -> dict[str, str]:
+    """Ensure ``systemctl --user`` can reach the user D-Bus under cron/headless shells."""
+    env = os.environ.copy()
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        bus = Path(env["XDG_RUNTIME_DIR"]) / "bus"
+        if bus.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return env
 
 
 def reset_cliproxy_cooldowns(
@@ -1371,7 +1598,7 @@ def reset_cliproxy_cooldowns(
     force-cooldowns when ``save-cooldown-status`` is false) and waits until the
     listener accepts connections again.
     """
-    base = cliproxy_base.rstrip("/")
+    base = _cliproxy_root_url(cliproxy_base) or cliproxy_base.rstrip("/")
     if management_key:
         for path in (
             "/v0/management/routing/cooldown/reset",
@@ -1391,6 +1618,9 @@ def reset_cliproxy_cooldowns(
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     if 200 <= getattr(resp, "status", 200) < 300:
                         return "management_api"
+            except urllib.error.HTTPError as error:
+                error.close()
+                continue
             except (OSError, urllib.error.URLError):
                 continue
 
@@ -1401,6 +1631,7 @@ def reset_cliproxy_cooldowns(
                 capture_output=True,
                 text=True,
                 timeout=20,
+                env=_systemd_user_env(),
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -1409,6 +1640,74 @@ def reset_cliproxy_cooldowns(
             check()
             return "service_restart"
     return None
+
+
+def heal_stuck_cliproxy_cooldowns(
+    report: dict,
+    *,
+    home: Path | None = None,
+    cliproxy_base: str = "http://127.0.0.1:8317",
+    management_key: str = "",
+    apply: bool = False,
+    now: float | None = None,
+    min_interval: float = CLIPROXY_COOLDOWN_RESET_MIN_INTERVAL,
+    reset_cooldowns=None,
+) -> dict:
+    """Reset CLIProxyAPI once (rate-limited) when ``cliproxy_rate_limit_watch`` proves stuck.
+
+    Separated from ``cliproxy_rate_limit_watch`` so the watcher stays a pure
+    detector and preview runs never restart the proxy or write state. A reset
+    runs only when ``apply=True`` and ``stuck_count > 0``, and is throttled by
+    ``last_reset_at`` in ``cliproxy-rate-limit-state.json`` so a persistent
+    upstream error can never trigger a restart loop.
+    """
+    stuck = report.get("stuck") if isinstance(report, dict) else None
+    if not isinstance(stuck, list) or not stuck:
+        return {"action": "noop", "reason": "no_stuck_cooldowns"}
+    upstreams = [str(item.get("upstream") or "") for item in stuck if isinstance(item, dict)]
+    reasons = sorted({
+        str(item.get("reason") or "stuck") for item in stuck if isinstance(item, dict)
+    })
+    if not apply:
+        return {
+            "action": "would_reset",
+            "stuck_upstreams": upstreams,
+            "reasons": reasons,
+        }
+    now_ts = time.time() if now is None else float(now)
+    state_path = (Path(home) / CLIPROXY_RATE_LIMIT_STATE) if home is not None else None
+    stored = jsonstore.read(state_path, {}) if state_path is not None else {}
+    if not isinstance(stored, dict):
+        stored = {}
+    last_reset = stored.get("last_reset_at")
+    if isinstance(last_reset, (int, float)) and not isinstance(last_reset, bool):
+        elapsed = now_ts - float(last_reset)
+        if elapsed < min_interval:
+            return {
+                "action": "throttled",
+                "stuck_upstreams": upstreams,
+                "reasons": reasons,
+                "retry_after_seconds": round(min_interval - elapsed, 1),
+            }
+    reset_fn = reset_cooldowns or reset_cliproxy_cooldowns
+    method = reset_fn(cliproxy_base, management_key=management_key)
+    if not method:
+        return {
+            "action": "failed",
+            "reason": "reset_unavailable",
+            "stuck_upstreams": upstreams,
+            "reasons": reasons,
+        }
+    if state_path is not None:
+        updated = dict(stored)
+        updated["last_reset_at"] = now_ts
+        jsonstore.write_atomic(state_path, updated)
+    return {
+        "action": "reset",
+        "method": method,
+        "stuck_upstreams": upstreams,
+        "reasons": reasons,
+    }
 
 
 def oauth_fingerprint(home: Path) -> str:

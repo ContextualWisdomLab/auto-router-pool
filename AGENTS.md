@@ -650,3 +650,25 @@ deprioritizes groups whose unblocked deployments are all in Redis cooldown
 (`maintenance.cooldown_lookup`) or active `cliproxy-rate-limit-state.json`
 cooldowns, and `_probe_live_terminal` verifies the chosen chat terminal answers
 `ok` (bounded to 12 probes) before rewriting 400+ fallback chains.
+
+## Verify upstream Codex OAuth quota against CLIProxyAPI's cached cooldowns
+
+CLIProxyAPI caches long `usage_limit_reached` cooldowns in RAM until the
+originally reported `resets_at` timestamp (for example, `codex-5f6144b0` hit a
+93h limit on 2026-12-18 with `resets_at=2026-12-22T17:51:36+09:00`). When
+OpenAI resets the quota early (`chatgpt.com/backend-api/wham/usage` already
+returned `allowed=true`, `limit_reached=false`, `used_percent=1%` since
+2026-12-20 07:18 KST), CLIProxyAPI's local timer still ticks down smoothly
+(`remaining=46h6m`), so timer-only checks report `stuck=false` and every Codex
+model stays dark behind synthetic local 429s. `quarantine.probe_codex_oauth_quota`
+and `quarantine.cliproxy_model_owners` now cross-check cooling native `openai`
+Codex models against live `wham/usage` (requiring a paid account to be open
+whenever paid credentials exist so an open free account cannot false-positive
+on paid-only models) and flag `upstream_quota_already_reset`. Kept separate
+from the pure detector, `quarantine.heal_stuck_cliproxy_cooldowns` resets
+CLIProxyAPI once on `--apply` (throttled by `last_reset_at` in
+`cliproxy-rate-limit-state.json`, which `cliproxy_rate_limit_watch` preserves)
+before `blocked_recovery_sweep` and `cliproxy_recovery_sweep` so recovered
+deployments unblock in the same tick; `reset_cliproxy_cooldowns` also injects
+`XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user restart`
+works under cron/headless shells.
