@@ -622,3 +622,16 @@ synchronously with zero awaits when a router row actually changes.
 both `model_management_endpoints` and `model_access_group_management_endpoints`
 at worker startup so `clear_cache` delegates directly to
 `add_deployment_locked` without pre-wiping `auto_router/*` deployments.
+
+## Discover routers via `limits.router_names` everywhere and keep tests warning-free
+
+Remaining `in ROUTERS` / `not in ROUTERS` checks in `apply.py`
+(`tier_fallback_targets`, `ensure_tier_fallbacks`, `routing_check`,
+`tier_integrity`), `cli.py` (`selected_models`, `effective_router_map`,
+`_run_locked`), and `maintenance.py` (`case_normalize_pass`) now discover
+complexity routers structurally via `limits.is_router` / `limits.router_names`
+so an operator-named router such as `smart-pool` is verified and reconciled
+identically to `auto`. Closing caught `urllib.error.HTTPError` responses in
+`aa.py` (both `get_decision_scores` and `get_variants`) prevents unclosed HTTP
+file handles and eliminates all four Python 3.14 `ResourceWarning: Implicitly
+cleaning up <HTTPError>` messages so the full test suite runs warning-free.

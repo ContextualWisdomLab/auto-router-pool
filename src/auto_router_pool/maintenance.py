@@ -22,7 +22,6 @@ import math
 from . import catalog
 from .extra_catalogs import atomic
 from .limits import is_router
-from .tiers import ROUTERS
 
 REDIS_CONTAINER = os.environ.get("AGENT_GATEWAY_REDIS_CONTAINER", "agent-gateway-redis")
 REDIS_CONF = Path(os.environ.get(
@@ -161,7 +160,7 @@ def case_normalize_pass(client, rows: list[dict], apply: bool = False,
     that already exists is merged into on purpose. Router names and group
     aliases are configuration, not deployments, and are left alone.
     """
-    skip = set(ROUTERS) | {str(alias) for alias in (aliases or ())}
+    skip = {str(alias) for alias in (aliases or ())}
     existing = {
         str(row.get("model_name") or ""): row.get("model_name")
         for row in rows if isinstance(row, dict) and row.get("model_name")

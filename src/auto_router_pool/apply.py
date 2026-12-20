@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .catalog import is_anthropic_provider, strip_routing_suffix
+from .limits import is_router, router_names as discover_router_names
 from .pool import decision_classifier, row_kind
 from . import contracts
 from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, build, publishable
@@ -734,9 +735,7 @@ def tier_fallback_targets(rows: list[dict], catalog: dict | None = None,
         # Reuse the same acyclic, family-aware handoff compiler as live resort
         # planning. Keep deployment rows for family evidence, but replace router
         # rows so stale published maps cannot leak into the planned graph.
-        from .tiers import ROUTERS
-
-        planned_rows = [row for row in rows if row.get("model_name") not in ROUTERS]
+        planned_rows = [row for row in rows if not is_router(row)]
         planned_rows.extend(
             {
                 "model_name": router,
@@ -829,7 +828,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             tier: [(member, None) for member in members]
             for tier, members in _router_tiers(row).items()
         }
-        for row in rows if row.get("model_name") in ROUTERS
+        for row in rows if is_router(row)
     }
     handoffs = [
         (source, target)
@@ -1186,14 +1185,12 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     and the gateway does not report a classifier failure. A classifier fallback
     can prove dispatch, but it cannot certify the classification path as healthy.
     """
-    from .tiers import ROUTERS
-
-    watched = set(router_names) or set(ROUTERS)
     info = client.get("/model/info")
     status = info.get("error_status") if isinstance(info, dict) else None
     if status is not None:
         return {"ok": False, "error": f"model_info_{status}", "routers": []}
     rows = info.get("data") or []
+    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
     # A model_group_alias lists the same deployment ids under a second name, so
     # one id can legitimately answer to several group names.
     names_of: dict[str, list[str]] = {}
@@ -1244,7 +1241,7 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
         tier_contract,
     )
 
-    watched = set(router_names) or set(ROUTERS)
+    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
     inventory = contracts.inventory(rows)
     live: set[str] = set()
     registered: set[str] = set()
