@@ -315,19 +315,28 @@ def router_member_names(row: dict) -> list[str]:
     return list(dict.fromkeys(members))
 
 
-def router_metadata_pass(client, rows: list[dict], apply: bool = False) -> list[dict]:
-    """Neutralize foreign model metadata on routers and maximize router limits.
+def router_metadata_pass(
+    client,
+    rows: list[dict],
+    apply: bool = False,
+    limits: dict | None = None,
+) -> list[dict]:
+    """Neutralize foreign model metadata on routers without capping uncapped routers.
 
     A router is not a model deployment: directory tool claims, parameter-source
     fields and measured traffic rates describe some other row. LiteLLM's update
     endpoint merges ``model_info`` and ignores null deletion, so foreign fields
     are overwritten with neutral values instead of removed: no tool support, an
-    unknown tool claim with a router reason, and no parameter list. Its ``rpm``
-    and ``tpm`` are the maximized capacity of the groups it dispatches to (the
-    largest stated or measured rate among its members), never the router's own
-    summed traffic.
+    unknown tool claim with a router reason, and no parameter list.
+
+    An uncapped router (``rpm``/``tpm`` unset) is never given a ceiling here —
+    stamping a member's stated limit onto a router that also dispatches to
+    uncapped members would reject requests before dispatch (ADR 0019). If a
+    router already carries a legacy numeric ceiling (which LiteLLM PATCH cannot
+    delete per ADR 0017), it is raised monotonically to at least the highest
+    stated member limit or observed throughput in ``limits``, and never lowered.
     """
-    from .limits import is_router
+    from .limits import MIN_TURNS, is_router
 
     neutral = {
         "tool_calling_advertised": {
@@ -370,21 +379,33 @@ def router_metadata_pass(client, rows: list[dict], apply: bool = False) -> list[
             if field in info and info.get(field) != value:
                 clean[field] = value
                 changed_fields.append(field)
+        router_name = str(row.get("model_name") or "")
+        measured_map = limits or {}
         for field in ("rpm", "tpm"):
-            values = []
+            current = info.get(field)
+            if not isinstance(current, (int, float)) or isinstance(current, bool) or current <= 0:
+                # Never stamp a hard ceiling onto an uncapped router (ADR 0019).
+                continue
+            values = [current]
             for member in member_rows:
                 value = (member.get("model_info") or {}).get(field)
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
                     values.append(value)
-            if not values:
-                continue
+            for group in (*members, router_name):
+                entry = measured_map.get(group) or {}
+                turns = entry.get("turns")
+                if not isinstance(turns, (int, float)) or isinstance(turns, bool) or turns < MIN_TURNS:
+                    continue
+                measured = entry.get(field)
+                if isinstance(measured, (int, float)) and not isinstance(measured, bool) and measured > 0:
+                    values.append(measured)
             best = max(values)
             target = int(best) if float(best).is_integer() else best
-            if info.get(field) != target:
+            if target > current:
                 clean[field] = target
                 changed_fields.append(field)
             else:
-                clean[field] = info.get(field)
+                clean[field] = current
         out_cap = info.get("max_output_tokens")
         if isinstance(out_cap, int) and not isinstance(out_cap, bool) and out_cap > 0:
             if info.get("max_tokens") != out_cap:
