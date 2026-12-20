@@ -115,7 +115,7 @@ class CatalogueTest(unittest.TestCase):
                          ["brand-2-sol"])
 
 
-class ExcludedModelsTest(unittest.TestCase):
+class ActiveExcludedModelsTest(unittest.TestCase):
     def test_removed_group_is_kept_when_a_sibling_deployment_is_live(self):
         rows = [
             {"model_name": "shared", "model_info": {"id": "dep-2"}},
