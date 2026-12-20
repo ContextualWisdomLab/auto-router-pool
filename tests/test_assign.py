@@ -706,7 +706,7 @@ class RolesTest(unittest.TestCase):
             return choose_pool(programs, *args, **kwargs)
 
         with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
-            assign.roles(
+            chosen = assign.roles(
                 {
                     "source": source,
                     "borrower": borrower,
@@ -717,6 +717,7 @@ class RolesTest(unittest.TestCase):
                 sources={"borrower": "source"},
             )
 
+        self.assertIn("borrower", [plan[0] for plan in chosen.values() if plan])
         self.assertEqual(
             assign._distinct_sources(
                 ["borrower", "source", "other-a"], {"borrower": "source"}
