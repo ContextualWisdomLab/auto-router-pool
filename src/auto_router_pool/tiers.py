@@ -1607,16 +1607,26 @@ def clamp_effort(effort: str | None, allowed) -> str | None:
     )
 
 
-def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
+def build(
+    tier_map: dict,
+    supports: dict | None = None,
+    *,
+    native_reasoning_models=None,
+) -> tuple[dict, dict]:
     """``(tiers, tier_model_configs)`` exactly as LiteLLM stores them.
 
     ``supports`` maps a model to the efforts it declares; an entry with no
-    declaration keeps the tier's effort unchanged. A provider-routing suffix
+    declaration keeps the tier's effort unchanged. ``native_reasoning_models``
+    names groups backed by native Anthropic deployments where LiteLLM already
+    translates ``reasoning_effort`` and must not receive it in
+    ``allowed_openai_params`` (which leaks the raw field and returns HTTP 400
+    ``Extra inputs are not permitted``). A provider-routing suffix
     (``-openrouter``/``-nim``) is never published: a tier is written under the
     canonical group name, so ``lfm-3-1.7b-openrouter`` reaches LiteLLM only as
     ``lfm-3-1.7b`` (ADR 0008).
     """
     supports = supports or {}
+    native = {str(name) for name in (native_reasoning_models or ()) if name}
     tiers = {}
     configs = {}
     for name, entries in tier_map.items():
@@ -1636,18 +1646,18 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
                 continue
             seen.add(public)
             published_names.append(public)
+            if published_effort:
+                entry_params: dict = {"reasoning_effort": published_effort}
+                if model not in native and public not in native:
+                    # LiteLLM validates request params against its static
+                    # model map; a non-Anthropic model missing from that map
+                    # would refuse the effort this tier solved for it.
+                    entry_params["allowed_openai_params"] = ["reasoning_effort"]
+            else:
+                entry_params = {}
             published_configs.append({
                 "model_name": public,
-                "litellm_params": (
-                    {
-                        "reasoning_effort": published_effort,
-                        # LiteLLM validates request params against its static
-                        # model map; a new model missing from that map would
-                        # refuse the effort this tier solved for it.
-                        "allowed_openai_params": ["reasoning_effort"],
-                    }
-                    if published_effort else {}
-                ),
+                "litellm_params": entry_params,
             })
         tiers[name] = published_names
         configs[name] = published_configs

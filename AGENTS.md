@@ -497,3 +497,18 @@ terminal fallback for 407 groups because `STRUCTURE_ERRORS` lacked
 never ban healthy siblings), but treat those exact upstream strings on a
 deployment-scoped health probe as structural rejections in
 `quarantine.STRUCTURE_ERRORS`.
+
+## Never put `reasoning_effort` in `allowed_openai_params` on Anthropic
+
+LiteLLM's `AnthropicConfig` already translates `reasoning_effort` into native
+`thinking` and `output_config.effort`. When `allowed_openai_params` also
+includes `"reasoning_effort"`, `litellm.utils.apply_openai_param_overrides`
+additionally copies raw `"reasoning_effort"` verbatim into `optional_params`,
+which Anthropic `/v1/messages` rejects with `HTTP 400 reasoning_effort: Extra
+inputs are not permitted` (seen live on `claude-sonnet-5-5-high` `4faeb0ae` for
+15 consecutive failures). `catalog.reasoning_effort_allowed` now strips
+`"reasoning_effort"` from `allowed_openai_params` on native Anthropic
+deployments (so `maintenance.prompt_cache_drop_pass` heals existing rows), and
+`tiers.build(..., native_reasoning_models=...)` omits it from
+`tier_model_configs` for groups backed by Anthropic deployments (`apply.plan`
+passes that set from `rows`).
