@@ -1174,7 +1174,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 unavailable=unavailable, effort_support=effort_support,
                 want=want, capacity=capacity, scale=scale, fixed=picked,
                 limit=_cut_floor_below(floors, role, floor),
-                hard=quality_floors,
+                hard={metric: floor[metric] for metric in (quality_floors or {})},
             )
             if len(relaxation["members"]) > len(picked):
                 picked = _order_like_members(

@@ -582,9 +582,9 @@ class FrontierTest(unittest.TestCase):
             ladders={"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, band=3.0,
         )
         frontier = routers["auto"]["최고난도 추론·심층 연구·복잡한 장기 작업"]
-        # With no measured effort cost every rung of a model has the same price,
-        # so the strongest rung of the one frontier-quality model is the answer.
-        self.assertEqual(frontier, [("astra", "max")])
+        # The exact frontier winner stays first, then the elastic program widens
+        # the tier by the smallest measured floor slack needed for a fallback.
+        self.assertEqual(frontier, [("astra", "max"), ("sol", "max")])
 
     def test_routers_pad_every_tier_when_ladders_are_known(self):
         routers = tiers.routers(

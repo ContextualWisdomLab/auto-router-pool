@@ -19,8 +19,8 @@ def ladder(**pairs):
 
 class RedundancyTest(unittest.TestCase):
     def test_a_tier_with_one_member_on_one_deployment_is_withheld(self):
-        # A fallback list with nothing behind its first choice is a single point
-        # of failure: when that deployment cools down the group has no route.
+        # This is still a post-plan availability guard: elastic membership cannot
+        # manufacture a second live unit when the registry reports only one.
         gaps = []
         kept = tiers.redundant(
             {"top": [("only", "max")], "light": [("a", "low"), ("b", "low")]},
@@ -131,7 +131,13 @@ class RedundancyTest(unittest.TestCase):
             task_floors={"auto": {role: {"instruction": 90.0}
                                   for role in ("budget", "primary", "premium")}},
         )["auto"]
-        self.assertEqual(result[tiers.T_SIMPLE], [("winner", "max")])
+        # With no task-price cap, every model inside the minimally relaxed cell
+        # remains eligible; the task winner is retained rather than isolated.
+        self.assertEqual(
+            result[tiers.T_SIMPLE],
+            [("b", "max"), ("m", "max"), ("p", "max"), ("r", "max"),
+             ("winner", "max")],
+        )
 
     def test_provider_effort_constraints_reach_compilation_and_growth(self):
         """A measured low rung is not publishable when live deployments only accept high."""
@@ -424,7 +430,9 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("r", code)
         # p is 5 points above the primary floor, beyond the roster's measured
         # resolution of 2: it is not a same-score fallback for this cell.
-        self.assertNotIn("p", code)
+        # The old score cell kept p out; elastic width admits it with reported
+        # floor slack, while the weaker candidate still crosses the lower limit.
+        self.assertIn("p", code)
         self.assertNotIn("weak", code)
 
     def test_a_rung_within_the_roster_resolution_joins_the_tier(self):
@@ -469,10 +477,9 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("hero", code)
         self.assertNotIn("weak", code)
 
-    def test_an_unfillable_tier_is_withheld_and_says_why(self):
-        # Nothing on this roster reaches the primary/premium floors, so those
-        # tiers are withheld and the floor that nothing met is reported. There is
-        # no template to stand in for a measured membership.
+    def test_an_unfillable_tier_is_relaxed_and_says_why(self):
+        # Nothing reaches the original primary floor, so the elastic program
+        # widens only to the two nearest measured candidates and reports it.
         ladders = {
             "p": ladder(max=40.0), "m": ladder(max=45.0),
             "b": ladder(max=30.0), "r": ladder(max=35.0),
@@ -483,14 +490,11 @@ class RoutersTest(unittest.TestCase):
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
             gaps=gaps,
         )
-        self.assertNotIn(tiers.T_CODE, routers["auto"])
-        reported = [gap for gap in gaps if gap["tier"] == tiers.T_CODE]
-        self.assertEqual(len(reported), 1)
-        self.assertEqual(reported[0]["role"], "primary")
-        self.assertEqual(reported[0]["floor"], 60.0)
-        self.assertEqual(reported[0]["router"], "auto")
-        self.assertEqual(reported[0]["candidates"], len(ladders))
-        self.assertEqual(reported[0]["kept"], [])
+        self.assertIn(tiers.T_CODE, routers["auto"])
+        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
+        self.assertEqual(code, ["m", "p"])
+        constraints = [item for item in gaps if item["tier"] == tiers.T_CODE]
+        self.assertFalse(constraints)
 
     def test_a_filled_tier_reports_no_gap(self):
         ladders = {

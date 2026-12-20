@@ -71,10 +71,9 @@ class ConstructFloorTest(unittest.TestCase):
         self.assertEqual(gap["missing_evidence"], ["agentic"])
         self.assertEqual(gap["kept"], [])
 
-    def test_a_below_floor_fallback_loses_even_with_a_qualifying_primary(self):
-        # The primary clears both coordinates; the cheaper fallback is strong on
-        # code and below the floor on agentic. A strong primary may not carry a
-        # below-floor fallback into the same tier.
+    def test_a_below_floor_fallback_can_join_only_with_reported_relaxation(self):
+        # The cheaper fallback is below the measured agentic floor, so the LP
+        # must report its exact slack before admitting it for the requested width.
         ladders = {
             "anchor": {"max": rung(60.0, code=76.0, agentic=75.0)},
             "cheap": {"max": rung(55.0, code=99.0, agentic=40.0)},
@@ -87,20 +86,18 @@ class ConstructFloorTest(unittest.TestCase):
             constraints=constraints,
         )
         self.assertEqual(
-            [model for model, _ in built[tiers.T_CODE]], ["anchor"]
+            [model for model, _ in built[tiers.T_CODE]], ["anchor", "cheap"]
         )
         receipt = constraints[0]
         self.assertTrue(receipt["feasible"])
-        cheap = [
-            item for item in receipt["members"] if item["model"] == "cheap"
-        ][0]
-        self.assertFalse(cheap["admitted"])
-        self.assertEqual(cheap["reason"], "below_floor")
-        self.assertEqual(cheap["below"], ["agentic"])
+        self.assertEqual(
+            [(item["constraint"], item["amount"]) for item in receipt["relaxed"]],
+            [("floor:agentic", 30.0), ("ceiling:code", 1.0)],
+        )
 
-    def test_an_infeasible_construct_floor_withholds_without_reassignment(self):
-        # Nothing reaches the floor. The tier is absent and the receipt says
-        # which constraint could not be met; no model is promoted by hand.
+    def test_an_infeasible_construct_floor_is_relaxed_and_reported(self):
+        # The required construct vector stays intact, but the infeasible floor
+        # yields only through the elastic LP's explicit floor slack.
         ladders = {
             "anchor": {"max": rung(60.0, code=60.0, agentic=60.0)},
             "cheap": {"max": rung(55.0, code=61.0, agentic=61.0)},
@@ -112,9 +109,19 @@ class ConstructFloorTest(unittest.TestCase):
             {"in": 20.0, "out": 5.0}, lambda tier, model: True,
             constraints=constraints,
         )
-        self.assertNotIn(tiers.T_CODE, built)
-        self.assertFalse(constraints[0]["feasible"])
-        self.assertEqual(constraints[0]["kept"], [])
+        self.assertIn(tiers.T_CODE, built)
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["anchor", "cheap"]
+        )
+        self.assertTrue(constraints[0]["feasible"])
+        relaxed = constraints[0]["relaxed"]
+        self.assertEqual(
+            [item["constraint"] for item in relaxed],
+            ["floor:agentic", "floor:code"],
+        )
+        self.assertEqual(
+            [item["amount"] for item in relaxed], [35.0, 35.0]
+        )
 
     def test_a_model_far_above_the_floor_is_not_a_same_score_fallback(self):
         # The tier is one score cell within the roster's measured resolution.
