@@ -2755,7 +2755,7 @@ def _run_locked(args, settings: Settings) -> int:
             # The tier map just changed, so the router's own rpm/tpm must be
             # recomputed over the members now published, not the old map the
             # pre-plan metadata pass measured.
-            post_router = router_metadata_pass(litellm, models(litellm), apply=True)
+            post_router = router_metadata_pass(litellm, models(litellm), apply=True, limits=measured_limits)
             if post_router:
                 router_changes.extend(post_router)
                 output["router_metadata"] = router_changes

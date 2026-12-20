@@ -855,3 +855,50 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertFalse(sent["supports_function_calling"])
         self.assertEqual(sent["tool_calling_advertised"]["status"], "unknown")
         self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
+
+    def test_router_metadata_never_caps_uncapped_router_or_lowers_legacy_ceiling(self):
+        uncapped_router = row(
+            "auto", "r1", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        capped_member = row("capped", "m1", model="openai/capped")
+        capped_member["model_info"].update({"rpm": 90, "tpm": 9000})
+        uncapped_member = row("uncapped", "m2", model="openai/uncapped")
+
+        client = FakeClient()
+        self.assertEqual(
+            maintenance.router_metadata_pass(client, [capped_member, uncapped_member, uncapped_router], apply=True),
+            [],
+        )
+        self.assertEqual(client.calls, [])
+
+        # A legacy-capped router is raised by measured throughput of uncapped members
+        # and is never lowered when a member carries a smaller stated ceiling.
+        legacy_router = row(
+            "auto", "r2", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        legacy_router["model_info"].update({"rpm": 200, "tpm": 20000})
+
+        class PatchClient(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                legacy_router["model_info"].update(body["model_info"])
+                return {}
+
+        pclient = PatchClient()
+        # Member cap (90/9000) is lower than legacy router (200/20000): must not lower.
+        self.assertEqual(
+            maintenance.router_metadata_pass(pclient, [capped_member, uncapped_member, legacy_router], apply=True),
+            [],
+        )
+        # Observed throughput on uncapped member (500/80000) raises legacy router monotonically.
+        changes = maintenance.router_metadata_pass(
+            pclient,
+            [capped_member, uncapped_member, legacy_router],
+            apply=True,
+            limits={"uncapped": {"rpm": 500, "tpm": 80000}},
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(legacy_router["model_info"]["rpm"], 500)
+        self.assertEqual(legacy_router["model_info"]["tpm"], 80000)

@@ -48,3 +48,4 @@ unchanged for role assignment and reporting.
   the repository's no-invented-limits principle.
 
 - In multi-deployment groups (`size > 1`), `apply_limits()` only raises a deployment's stated ceiling when that deployment has its own per-deployment spend-log measurement (`basis == "measured"`); group totals are never split via `group_share` to raise an unmeasured sibling's stated ceiling.
+- `maintenance.router_metadata_pass()` follows the same invariant for parent routers: an uncapped router (`rpm`/`tpm` unset) is never stamped with a ceiling from its members, and a router carrying a legacy numeric ceiling (which LiteLLM `PATCH` cannot delete per ADR 0017) is only raised monotonically using member stated ceilings and observed `limits` throughput (never lowered).
