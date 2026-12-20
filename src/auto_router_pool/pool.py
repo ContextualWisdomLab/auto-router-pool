@@ -1123,25 +1123,134 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
                   "index": round(rung.get("index"), 1)}
 
 
-def pick_classifier(rows: list[dict], candidates: dict[str, dict],
-                    floor: float | None = None, unavailable=(), quality_floors=None) -> str | None:
-    """Cheapest model that can still read the classifier rubric.
+def group_rpm_capacity(rows: list[dict], name: str, cooled_ids=()) -> float | None:
+    """Total bounded RPM across live deployments of ``name``, or ``None`` if unbounded.
 
-    Classification runs on every request, so the same programme as the default
-    applies with one extra constraint: the model must reach ``floor`` and have
-    a live deployment. Vision is a tie-break, not a requirement -- an image
-    request the cheap model cannot read still routes through the tier fallback.
-    Returns ``None`` when the measured floor is infeasible; callers must report
-    that finding rather than hand-picking a strongest candidate.
+    A deployment that is blocked or cooling down contributes no live capacity.
+    If any live deployment leaves ``rpm`` unset in both ``model_info`` and
+    ``litellm_params``, the group has no declared RPM ceiling and ``None`` is
+    returned so demand filtering does not exclude it. Returns ``0.0`` when no
+    live deployment exists.
+    """
+    cooled = set(cooled_ids or ())
+    total = 0.0
+    live = 0
+    for row in rows or ():
+        if row.get("model_name") != name:
+            continue
+        info = row.get("model_info") or {}
+        if info.get("blocked") or info.get("id") in cooled:
+            continue
+        live += 1
+        params = row.get("litellm_params") or {}
+        rpm = info.get("rpm")
+        if rpm is None:
+            rpm = params.get("rpm")
+        if not isinstance(rpm, (int, float)) or isinstance(rpm, bool) or rpm <= 0:
+            return None
+        total += float(rpm)
+    return total if live else 0.0
+
+
+def classifier_demand_rpm(measured_limits: dict | None, router_names) -> float:
+    """Total observed peak RPM across managed routers from ``measured_limits``.
+
+    LiteLLM invokes the LLM classifier on every router request with
+    ``disable_fallbacks=True`` and ``num_retries=0``, so the classifier group
+    must sustain the combined peak RPM of the routers it serves. Reading the
+    already-measured router groups from ``measured_limits`` reuses the exact
+    60/120/300 s sliding-window ceiling with no extra database query.
+    """
+    total = 0.0
+    for name in set(router_names or ()):
+        entry = (measured_limits or {}).get(name) or {}
+        rpm = entry.get("rpm")
+        if isinstance(rpm, (int, float)) and not isinstance(rpm, bool) and rpm > 0:
+            total += float(rpm)
+    return total
+
+
+def select_classifier(rows: list[dict], candidates: dict[str, dict],
+                      floor: float | None = None, unavailable=(), quality_floors=None,
+                      min_rpm: float | None = None,
+                      cooled_ids=()) -> tuple[str | None, dict]:
+    """Select the cheapest viable classifier and report capacity-constraint status.
+
+    Classification runs on every request with ``disable_fallbacks=True``, so a
+    model group whose bounded live RPM falls below ``min_rpm`` trips
+    ``RouterRateLimitError`` and opens the classifier circuit breaker. When
+    ``min_rpm`` is positive and registry rows are present, candidates whose
+    bounded live RPM is below ``min_rpm`` are excluded first; if no candidate
+    meets the demand floor, the solver deliberately relaxes only the RPM
+    constraint and reports ``capacity_relaxed=True`` along with ``required_rpm``
+    and the relaxed constraint name so callers can distinguish a demand-safe
+    choice from a relaxed fallback. Vision is a tie-break, not a requirement.
     """
     vision = {
         row["model_name"] for row in rows or []
         if (row.get("model_info") or {}).get("supports_vision")
     }
+    demand = float(min_rpm) if (min_rpm is not None and min_rpm > 0) else 0.0
+    if demand > 0 and rows:
+        capacity_banned = set(unavailable or ())
+        for name in candidates or ():
+            cap = group_rpm_capacity(rows, name, cooled_ids=cooled_ids)
+            if cap is not None and cap < demand:
+                capacity_banned.add(name)
+        solved = _solve_serving_quality(
+            rows, candidates, capacity_banned, quality_floors, floor=floor, vision=vision,
+        )
+        if solved is not None:
+            model = solved[0]
+            cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+            return model, {
+                "required_rpm": round(demand, 2),
+                "capacity_rpm": None if cap is None else round(cap, 2),
+                "capacity_status": "unbounded" if cap is None else "satisfied",
+                "capacity_relaxed": False,
+            }
+        relaxed = _solve_serving_quality(
+            rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+        )
+        model = None if relaxed is None else relaxed[0]
+        cap = (
+            None
+            if model is None
+            else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+        )
+        return model, {
+            "required_rpm": round(demand, 2),
+            "capacity_rpm": None if cap is None else round(cap, 2),
+            "capacity_status": "infeasible" if model is None else "relaxed",
+            "capacity_relaxed": True,
+            "relaxed_constraint": "min_rpm",
+        }
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
     )
-    return None if solved is None else solved[0]
+    model = None if solved is None else solved[0]
+    cap = (
+        None
+        if (model is None or not rows)
+        else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+    )
+    return model, {
+        "required_rpm": round(demand, 2),
+        "capacity_rpm": None if cap is None else round(cap, 2),
+        "capacity_status": "infeasible" if model is None else "unconstrained",
+        "capacity_relaxed": False,
+    }
+
+
+def pick_classifier(rows: list[dict], candidates: dict[str, dict],
+                    floor: float | None = None, unavailable=(), quality_floors=None,
+                    min_rpm: float | None = None, cooled_ids=()) -> str | None:
+    """Cheapest model that can still read the classifier rubric and sustain demand."""
+    model, _ = select_classifier(
+        rows, candidates, floor=floor, unavailable=unavailable,
+        quality_floors=quality_floors, min_rpm=min_rpm, cooled_ids=cooled_ids,
+    )
+    return model
 
 
 def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: str = "low"):

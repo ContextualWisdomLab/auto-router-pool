@@ -98,7 +98,9 @@ from .pool import (
     flaky_deployments,
     group_state,
     input_window,
+    classifier_demand_rpm,
     pick_classifier,
+    select_classifier,
     pick_default,
     pick_micro,
     live_units,
@@ -1509,7 +1511,11 @@ def _run_locked(args, settings: Settings) -> int:
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
-        # when a selected model is actually unavailable.
+        # when a selected model is actually unavailable. Observed router RPM
+        # demand is intentionally not scanned on this fast path to avoid a
+        # full spend-log query every watch tick; gradual demand shifts are
+        # re-evaluated on scheduled full --refresh-scores --apply runs (or any
+        # replan triggered by drift, catalogue changes, or classifier failure).
         # A media tier is judged by its own modality; a chat probe of an image
         # or video group can only fail, and would make the watcher re-plan on
         # every tick.
@@ -2408,12 +2414,24 @@ def _run_locked(args, settings: Settings) -> int:
         # Classification runs on every request. The cheapest model above the
         # same floor beats the runner-up: an Opus judge on each turn costs more
         # than the tiering it saves.
+        classifier_routers = classifier_target_routers(
+            rows,
+            router_map,
+            task_anchor_gaps=task_anchor_gaps,
+            task_ladders=task_ladders,
+            unavailable=unavailable,
+        )
+        min_classifier_rpm = classifier_demand_rpm(measured_limits, classifier_routers)
+        classifier_model, classifier_note = select_classifier(
+            rows, candidates, budget[2], unavailable=unavailable,
+            quality_floors=quality_floors,
+            min_rpm=min_classifier_rpm,
+            cooled_ids=cooled_ids,
+        )
         classifier = {
             "type": "llm",
-            "model": pick_classifier(
-                rows, candidates, budget[2], unavailable=unavailable,
-                quality_floors=quality_floors,
-            ),
+            "model": classifier_model,
+            **classifier_note,
         }
     if frozen_quality is not None and (not default or not classifier.get("model")):
         print(json.dumps({"result": "quality_assignment_infeasible",
@@ -2742,9 +2760,53 @@ def _run_locked(args, settings: Settings) -> int:
                 print(json.dumps({**output, "result": "preview"}, ensure_ascii=False))
                 return 0
 
+        effective_rows = rows
+        if args.apply and (changes or limits_pending):
+            # Mark pending before any deployment limit PATCH so --watch never
+            # skips recovery if a partial limit write fails or re-plan
+            # validation rejects after limits have already been written.
+            pending_path.touch()
+            # Apply deployment limit updates before publishing router configs so
+            # LLM classifier selection sees the exact RPM limits that actually
+            # succeeded in this run (failed PATCHes never count as live capacity).
+            output["limits"] = apply_limits(
+                litellm, rows, measured_limits,
+                apply=True, deployments=deployment_limits, measured_wins=True,
+            )
+            written_limits = output["limits"].get("written") or []
+            if (
+                classifier.get("type") == "llm"
+                and any("rpm" in (item.get("fields") or {}) for item in written_limits)
+            ):
+                effective_rows = rows_with_written_limits(rows, written_limits)
+                classifier_model, classifier_note = select_classifier(
+                    effective_rows, candidates, budget[2],
+                    unavailable=unavailable,
+                    quality_floors=quality_floors,
+                    min_rpm=min_classifier_rpm,
+                    cooled_ids=cooled_ids,
+                )
+                classifier = {
+                    "type": "llm",
+                    "model": classifier_model,
+                    **classifier_note,
+                }
+                output["classifier"] = classifier
+                changes = plan(
+                    effective_rows, router_map, default, classifier,
+                    extras=policies(router_map, unavailable=unavailable),
+                    refused=refused_routers, unavailable=unavailable,
+                )
+                effective_tiers = effective_router_map(effective_rows, changes)
+                output["changed"] = len(changes)
+                if changes:
+                    validate(litellm, changes)
+                    output["backup"] = str(backup(changes, settings.home))
+
+        if changes:
             # Only a validated complete plan may change router settings.
             router_cooldowns = exempt_router_cooldowns(
-                litellm, rows, settings.home, apply=True
+                litellm, effective_rows, settings.home, apply=True
             )
             output["router_cooldowns"] = router_cooldowns
             # Model writes may persist without the fallback update. Mark the
@@ -2772,22 +2834,13 @@ def _run_locked(args, settings: Settings) -> int:
             output["routing"] = routing_check(
                 litellm, routes=recent_routes(litellm)
             )
-        if args.apply and (changes or limits_pending):
-            # A deployment the registry leaves unrated cannot be load-balanced: the
-            # router has no ceiling to divide traffic by. The spend log already
-            # proved what this deployment sustained, so that floor is written for
-            # the groups that still state nothing.
-            output["limits"] = apply_limits(
-                litellm, rows, measured_limits,
-                apply=True, deployments=deployment_limits, measured_wins=True,
-            )
-            if output["limits"].get("failed"):
-                # A refused PATCH is not an applied tick: keep the pending marker
-                # so the next run retries the deployments that still lack a rate.
-                output["result"] = "limits_failed"
+        if args.apply and (output.get("limits") or {}).get("failed"):
+            # A refused PATCH is not an applied tick: keep the pending marker
+            # so the next run retries the deployments that still lack a rate.
+            output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
     except (ValueError, RuntimeError) as error:
-        print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
+        print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
         return 1
 
     clock.mark("routing")
@@ -2831,6 +2884,60 @@ def _run_locked(args, settings: Settings) -> int:
         "limits_failed", "routing_failed", "fallbacks_failed",
     ) else 0
 
+
+
+def classifier_target_routers(
+    rows: list[dict],
+    router_map: dict,
+    *,
+    task_anchor_gaps: dict | None = None,
+    task_ladders: dict | None = None,
+    unavailable=(),
+) -> list[str]:
+    """Return routers in ``router_map`` that ``plan()`` will actually update.
+
+    Unmanaged routers in the registry (such as an independent ``smart-pool``
+    with its own classifier) and routers refused or unpublishable in this tick
+    do not receive this classifier, so their RPM must not inflate its demand.
+    """
+    deployed = discover_router_names(rows)
+    gaps = task_anchor_gaps or {}
+    ladders = task_ladders or {}
+    return [
+        name
+        for name, tier_map in (router_map or {}).items()
+        if name in deployed
+        and not (name in gaps and name in ladders and not ladders[name])
+        and publishable(name, tier_map, unavailable)
+    ]
+
+
+def rows_with_written_limits(
+    rows: list[dict],
+    written: list[dict] | None,
+) -> list[dict]:
+    """Return shallow-copied registry rows reflecting only succeeded limit writes.
+
+    Failed PATCH attempts are absent from ``written`` and therefore never
+    treated as live capacity when re-selecting the LLM classifier.
+    """
+    updates = {
+        item["id"]: dict(item.get("fields") or {})
+        for item in (written or ())
+        if isinstance(item, dict) and item.get("id") and item.get("fields")
+    }
+    if not updates:
+        return list(rows or ())
+    merged = []
+    for row in rows or ():
+        info = row.get("model_info")
+        identifier = info.get("id") if isinstance(info, dict) else None
+        patch = updates.get(identifier)
+        if patch:
+            merged.append({**row, "model_info": {**info, **patch}})
+        else:
+            merged.append(row)
+    return merged
 
 def main(argv=None) -> int:
     """Return the controller exit status after parsing command-line arguments."""

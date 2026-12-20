@@ -958,6 +958,14 @@ reason and exits 0: the gateway keeps the last applied configuration.
 10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
 
+`--watch --apply` intentionally skips full spend-log scans (`measure_limits`) when
+the catalogue fingerprint, drift checks, and solver availability are unchanged.
+Because of that fast-path trade-off, gradual changes in observed router RPM
+demand for LLM classifier selection take effect on the scheduled full
+`--refresh-scores --apply` cycle (every 8 hours at 04:10, 12:10, and 20:10),
+or immediately if you run a full `--apply` or if classifier unavailability/drift
+triggers a replan.
+
 The task wrapper pulls only as a side effect of running a task: a tick that is
 skipped (another branch checked out, tracked files modified, `--watch` found
 nothing to do) leaves the checkout where it was, so a day of no-op ticks leaves
