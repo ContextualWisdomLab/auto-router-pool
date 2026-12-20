@@ -758,11 +758,24 @@ class RefreshTest(unittest.TestCase):
                                           return_value=cli.Settings(home=self.home, key="test")))
         contexts.enter_context(mock.patch.object(cli, "Client", return_value=self))
         contexts.enter_context(mock.patch.object(cli.aa, "get_variants", side_effect=self.variants))
-        # The tick reads cooldown state from Redis; a test must not reach a real
-        # one, so the lookup is a fixture the test sets: (cooled ids, answered).
+        # The tick reads cooldown state from Redis and spend logs from
+        # PostgreSQL; unit tests must never shell out to live containers, so
+        # both are stubbed from the fixture.
         self.cooldown = (set(), True)
         contexts.enter_context(mock.patch.object(
             cli, "cooldown_lookup", side_effect=lambda rows: self.cooldown))
+        contexts.enter_context(mock.patch.object(
+            cli, "spend_failure_report",
+            return_value={"available": False, "rows": []},
+        ))
+        from auto_router_pool import spend_logs
+
+        contexts.enter_context(mock.patch.object(
+            spend_logs, "fetch",
+            side_effect=lambda *args, **kwargs: (
+                self.get("/spend/logs/v2").get("data", [])
+            ),
+        ))
 
     def variants(self, name, *args, **kwargs):
         entry = {"index": 60, "in": 1, "out": 3} if name == "pool-primary" else {

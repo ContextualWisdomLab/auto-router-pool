@@ -467,11 +467,12 @@ only when `/model/info` cannot be read).
 
 ## Unit tests must not shell out to the live spend-log database
 
-`tests/test_cli.py`'s `RefreshTest` did not mock `spend_logs.fetch`, so running
-`unittest` invoked `docker exec` against the live PostgreSQL container and took
-over 20 minutes while mixing live traffic into fixture assertions. Always stub
-`spend_logs.fetch` with the fixture's `/spend/logs/v2` rows when running
-`RefreshTest` cases in isolation.
+`tests/test_cli.py`'s `RefreshTest` now stubs both `spend_logs.fetch` (from the
+fixture's `/spend/logs/v2` rows) and `cli.spend_failure_report` in `setUp()`.
+Before that stub, running `tests.test_cli` invoked `docker exec` against the
+live PostgreSQL container and took over 20 minutes while mixing live traffic
+into fixture assertions; with the stub, all 110 tests finish in ~5.6 seconds.
+Keep any new CLI/refresh test fixture isolated from Redis and PostgreSQL.
 
 ## Mixed credentials split budget checks by declared price, not suffix
 
