@@ -799,16 +799,6 @@ def run(args) -> int:
         print(json.dumps({"error": "missing environment", "names": missing}))
         return 1
 
-    # The pool is the solution of a program. Without the solver there is no
-    # assignment, and the previous one stays live: refusing here -- before the
-    # gateway is read -- is what keeps a rule-based answer from being published
-    # under the optimizer's name.
-    try:
-        require_role_optimizer()
-    except RuntimeError as error:
-        print(json.dumps({"error": str(error)}, ensure_ascii=False))
-        return 1
-
     settings.home.mkdir(parents=True, exist_ok=True)
     lock_path = settings.home / "auto-pool-refresh.lock"
     lock_path.touch()
@@ -966,6 +956,18 @@ def run(args) -> int:
             )
         print(json.dumps(output, ensure_ascii=False))
         return 0
+
+    # The pool is the solution of a program. Without the solver there is no
+    # assignment, and the previous one stays live: refusing here -- before the
+    # gateway is read -- is what keeps a rule-based answer from being published
+    # under the optimizer's name. Maintenance commands (catalog syncs, health
+    # reports, retirements, ...) do not assign roles, so this check only guards
+    # the normal refresh path below.
+    try:
+        require_role_optimizer()
+    except RuntimeError as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=False))
+        return 1
 
     rows = models(litellm)
     try:

@@ -45,6 +45,14 @@ def test_readback_requires_every_expected_deployment_and_marker():
         operator_bans.enforce(Partial(rows), rows, {"alpha"}, apply=True)
 
 
+def test_readback_rejects_a_new_unblocked_sibling():
+    initial = [row("alpha", "a")]
+    persisted = [row("alpha", "a", blocked=True), row("alpha", "b")]
+    persisted[0]["model_info"][operator_bans.MARKER] = True
+    with pytest.raises(ValueError, match="readback"):
+        operator_bans.enforce(Client(persisted), initial, {"alpha"}, apply=True)
+
+
 def test_readback_requires_manual_marker():
     rows = [row("alpha", "a")]
     class MissingMarker(Client):

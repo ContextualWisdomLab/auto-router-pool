@@ -267,6 +267,27 @@ class SanitizeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             live.sanitize(rows, {"fallbacks": [{"gpt-6.2-sol": ["grok-4.7"]}]}, PRICES)
 
+    def test_bans_are_excluded_from_terminals_and_fallback_targets(self):
+        rows = [
+            router(["gpt-6.2-sol"]),
+            row("gpt-6.2-sol"),
+            row("gemini-3.8-flash"),
+            row("claude-sonnet-5-5"),
+            row("banned-terminal"),
+            row("banned-neighbor"),
+        ]
+        settings = {"fallbacks": [
+            {"gpt-6.2-sol": ["banned-neighbor", "claude-sonnet-5-5"]},
+        ]}
+        result = live.sanitize(
+            rows, settings, PRICES,
+            banned={"banned-terminal", "banned-neighbor"},
+        )
+        graph = live.edges_from(result["fallbacks"])
+        self.assertNotIn("banned-terminal", result["terminals"].values())
+        self.assertNotIn("banned-neighbor", graph["gpt-6.2-sol"])
+        self.assertNotIn(result["terminal"], {"banned-terminal", "banned-neighbor"})
+
 
 class CrossFamilyTest(unittest.TestCase):
     """A fallback may not change the API family it was written for."""
@@ -345,15 +366,20 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertTrue(live.usable("img-a", facts, "image"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class SeedUnblockTest(unittest.TestCase):
     def test_manual_block_marker_survives_missing_ban_list(self):
         deployment = row("alpha", blocked=True)
         deployment["model_info"]["id"] = "a"
         deployment["model_info"]["auto_pool_manual_block"] = True
+
         class Client:
             def post(self, *args):
                 raise AssertionError("manual block must not be cleared")
-        self.assertEqual(live.seed_unblock(Client(), [deployment], {"alpha": "a"}), [])
+
+        self.assertEqual(
+            live.seed_unblock(Client(), [deployment], {"alpha": "a"}, apply=True), []
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

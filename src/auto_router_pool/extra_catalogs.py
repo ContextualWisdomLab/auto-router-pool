@@ -181,7 +181,16 @@ def retired_names(home: Path) -> set[str]:
     return retirements.retired_now(home)
 
 
-def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = None):
+def _model_banned(banned, upstream, public=None):
+    """Match the upstream id, its public tail, or the actual allocated name."""
+    if not banned:
+        return False
+    tail = (upstream or "").rsplit("/", 1)[-1]
+    return (upstream in banned or tail in banned or catalog.strip_routing_suffix(tail) in banned
+            or public in banned or (public and catalog.strip_routing_suffix(public) in banned))
+
+
+def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = None, banned=None):
     """Price-verified public bases, and everything rejected with a reason."""
     if not isinstance(prices, dict):
         raise ValueError("expected a pricing dictionary")
@@ -200,6 +209,9 @@ def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = Non
     for row in rows_from(catalog_payload):
         upstream = row["id"]
         public = upstream.removeprefix("cursor-")
+        if _model_banned(banned, upstream, public):
+            audit.append({"upstream": upstream, "reason": "banned"})
+            continue
         if public in retired:
             audit.append({"upstream": upstream, "reason": "retired non-current commercial model"})
             continue
@@ -473,7 +485,7 @@ def cursor_retirement(catalog_payload, existing, state, api, save, evidence=None
 
 
 def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
-                     evidence=None) -> dict:
+                     evidence=None, banned=None) -> dict:
     """Auto-generated docstring."""
     key_path = Path(os.environ.get(
         "CURSOR_BRIDGE_KEY", home.parent / "cursor-chat-bridge" / "downstream.key"
@@ -485,7 +497,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
         return {"skipped": "empty_bridge_key"}
     catalog_payload = request(CURSOR_BRIDGE + "/v1/models", downstream)
     prices = request(PRICE_URL)
-    approved, audit = cursor_matches(catalog_payload, prices, retired_names(home))
+    approved, audit = cursor_matches(catalog_payload, prices, retired_names(home), banned=banned)
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "discovered": len(rows_from(catalog_payload)),
@@ -597,7 +609,7 @@ def anthropic_catalog() -> list[dict]:
     return models
 
 
-def plan_anthropic(models, existing, prices, retired):
+def plan_anthropic(models, existing, prices, retired, banned=None):
     """Auto-generated docstring."""
     if not isinstance(existing, list) or len(existing) > ANTHROPIC_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
@@ -607,7 +619,7 @@ def plan_anthropic(models, existing, prices, retired):
         if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError("invalid or duplicate Anthropic model id")
         seen.add(identifier)
-        if model.get("lifecycle") != "active" or identifier in retired:
+        if model.get("lifecycle") != "active" or identifier in retired or _model_banned(banned, identifier):
             continue
         limits = {}
         for source, target in (("max_input_tokens", "max_input_tokens"), ("max_tokens", "max_output_tokens")):
@@ -675,7 +687,7 @@ def plan_anthropic(models, existing, prices, retired):
     return planned
 
 
-def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False) -> dict:
+def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False, banned=None) -> dict:
     """Auto-generated docstring."""
     models = anthropic_catalog()
     # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
@@ -693,7 +705,7 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
         }])
     except (OSError, ValueError) as error:
         notices = {"error": str(error)[:160]}
-    planned = plan_anthropic(models, rows, prices, retired_names(home))
+    planned = plan_anthropic(models, rows, prices, retired_names(home), banned=banned)
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "catalog_models": len(models),
@@ -819,10 +831,12 @@ def argon_sibling_info(existing):
     }
 
 
-def plan_argon(existing, upstream):
+def plan_argon(existing, upstream, banned=None):
     """Auto-generated docstring."""
     if not isinstance(existing, list) or len(existing) > ARGON_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
+    if _model_banned(banned, upstream, ARGON_PUBLIC):
+        return "banned", None
     same = [row for row in existing if row.get("model_name") == ARGON_PUBLIC]
     owned = [row for row in same if row.get("model_info", {}).get("cliproxy_argon_sync") == ARGON_OWNER]
     if len(owned) > 1:
@@ -889,7 +903,7 @@ def plan_argon(existing, upstream):
     return ("unchanged" if same_route and same_info else "update"), body
 
 
-def sync_argon(client, home: Path, rows: list[dict], apply: bool = False) -> dict:
+def sync_argon(client, home: Path, rows: list[dict], apply: bool = False, banned=None) -> dict:
     """Auto-generated docstring."""
     if not ARGON_PUBLIC:
         # No published name configured: this route is the operator's to declare,
@@ -898,7 +912,7 @@ def sync_argon(client, home: Path, rows: list[dict], apply: bool = False) -> dic
     base = os.environ.get("CLIPROXY_BASE", "http://192.168.68.3:8317")
     found = proxy_models(base)
     upstream = choose_argon(found)
-    action, body = plan_argon(rows, upstream)
+    action, body = plan_argon(rows, upstream, banned=banned)
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "catalog_models": len(found),
@@ -1144,7 +1158,7 @@ def lmstudio_mode(model: dict) -> str | None:
 
 def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
                   prices: dict | None = None,
-                  credential: str = LMSTUDIO_CREDENTIAL) -> list[tuple[str, dict]]:
+                  credential: str = LMSTUDIO_CREDENTIAL, banned=None) -> list[tuple[str, dict]]:
     """Plan deployments for advertised models whose serving mode can be determined."""
     if not isinstance(existing, list) or len(existing) > LMSTUDIO_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
@@ -1250,6 +1264,8 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             continue
         is_embedding = mode == "embedding"
 
+        if _model_banned(banned, upstream_id, previous["model_name"] if previous else None):
+            continue
         if previous:
             public = catalog.strip_routing_suffix(previous["model_name"])
         else:
@@ -1281,6 +1297,8 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
                 while public in by_name or public in allocated:
                     public = f"{stem}-{suffix}"
                     suffix += 1
+            if _model_banned(banned, upstream_id, public):
+                continue
             allocated.add(public)
         same = by_name.get(public, [])
 
@@ -1383,15 +1401,15 @@ def lmstudio_credentials() -> tuple[str, ...]:
 
 
 def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = None,
-                  apply: bool = False, credential: str | None = None) -> dict:
+                  apply: bool = False, credential: str | None = None, banned=None) -> dict:
     """Sync every configured LM Studio credential (one endpoint per credential)."""
     if credential:
-        return _sync_lmstudio(client, home, rows, prices, apply, credential)
+        return _sync_lmstudio(client, home, rows, prices, apply, credential, banned=banned)
     names = lmstudio_credentials()
     reports: dict[str, dict] = {}
     for name in names:
         try:
-            reports[name] = _sync_lmstudio(client, home, rows, prices, apply, name)
+            reports[name] = _sync_lmstudio(client, home, rows, prices, apply, name, banned=banned)
         except (OSError, RuntimeError, ValueError) as error:
             if len(names) == 1:
                 raise
@@ -1415,10 +1433,10 @@ def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = No
 
 
 def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
-                   apply: bool, credential: str) -> dict:
+                   apply: bool, credential: str, banned=None) -> dict:
     """Discover models on one LM Studio endpoint and register missing ones."""
     api_base, models = lmstudio_catalog(credential=credential)
-    planned = plan_lmstudio(models, rows, api_base, prices=prices, credential=credential)
+    planned = plan_lmstudio(models, rows, api_base, prices=prices, credential=credential, banned=banned)
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "api_base": api_base,
@@ -2233,10 +2251,10 @@ def plan_credential_models(
         mode = str(model.get("mode") or "chat").lower()
         if not credential_model_eligible(uid, mode, retired, all_ids, provider=provider):
             continue
-        if uid in manual_ids or uid in banned or catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0]) in banned:
+        tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
+        if uid in manual_ids or uid in banned or tail in banned:
             continue
         seen_ids.add(uid)
-        tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
         tail_counts[tail] = tail_counts.get(tail, 0) + 1
         candidates.append({**model, "id": uid, "mode": mode})
 
@@ -2300,6 +2318,8 @@ def plan_credential_models(
             raise ValueError(f"ambiguous auto-synced route for {credential}/{uid}")
         previous = owned[0] if owned else None
         if previous:
+            if previous["model_name"] in banned:
+                continue
             public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if any(
@@ -2315,6 +2335,9 @@ def plan_credential_models(
                 while public in by_name or public in allocated:
                     public = f"{stem}-{suffix}"
                     suffix += 1
+        if public in banned:
+            continue
+        if not previous:
             allocated.add(public)
         same = by_name.get(public, [])
 
@@ -2653,7 +2676,7 @@ def _openrouter_credential(rows: list[dict]) -> str | None:
 
 
 def plan_openrouter_stealth(payload, rows: list[dict],
-                            today: str | None = None) -> list[tuple[str, dict | None]]:
+                            today: str | None = None, banned=None) -> list[tuple[str, dict | None]]:
     """Plan add/update/remove for OpenRouter's anonymous model listings.
 
     Stealth models are ordinary OpenRouter chat routes under the ``stealth/``
@@ -2693,12 +2716,14 @@ def plan_openrouter_stealth(payload, rows: list[dict],
     actions: list[tuple[str, dict | None]] = []
     taken = {str(row.get("model_name")) for row in rows}
     for mid, model in sorted(stealth.items()):
+        previous = owned.get(mid)
+        if _model_banned(banned, mid, previous.get("model_name") if previous else None):
+            continue
         info, costs = _stealth_card(model)
         expiry = info.get(STEALTH_EXPIRY_FIELD)
         # ``expiration_date`` is the date *after which* the listing may be
         # removed, so it is still callable on that date.
         expired = isinstance(expiry, str) and expiry and expiry < today
-        previous = owned.get(mid)
         if expired:
             if previous is not None:
                 actions.append(("remove", previous))
@@ -2710,6 +2735,8 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             while public in taken:
                 public = f"{base}-{number}"
                 number += 1
+            if _model_banned(banned, mid, public):
+                continue
             taken.add(public)
             create_params = {
                 "model": f"openrouter/{mid}",
@@ -2799,10 +2826,10 @@ def _stealth_card(model: dict) -> tuple[dict, dict]:
 
 def sync_openrouter_stealth(client, home: Path, rows: list[dict],
                             apply: bool = False, fetch=None,
-                            now: str | None = None) -> dict:
+                            now: str | None = None, banned=None) -> dict:
     """Follow OpenRouter's stealth listings: add, refresh the card, remove."""
     payload = (fetch or request)(OPENROUTER_MODELS_URL)
-    actions = plan_openrouter_stealth(payload, rows, today=now)
+    actions = plan_openrouter_stealth(payload, rows, today=now, banned=banned)
     counts = {name: sum(1 for action, _ in actions if action == name)
               for name in ("create", "update", "unchanged", "remove")}
     report = {
@@ -2882,7 +2909,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
             current = response.get("data")
             if response.get("error_status") is not None or not isinstance(current, list):
                 raise RuntimeError("could not refresh registry before stealth sync")
-        return sync_openrouter_stealth(client, home, current, apply)
+        return sync_openrouter_stealth(client, home, current, apply, banned=banned)
 
     def sync_general():
         """Auto-generated docstring."""
@@ -2898,15 +2925,15 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
     output = {}
     for name, call in (
         ("cursor_cloud", lambda: sync_cursor_cloud(client, home)),
-        ("cursor_chat", lambda: sync_cursor_chat(client, home, rows, apply)),
-        ("anthropic", lambda: sync_anthropic(client, home, rows, prices, apply)),
-        ("argon", lambda: sync_argon(client, home, rows, apply)),
-        ("lmstudio", lambda: sync_lmstudio(client, home, rows, prices, apply)),
+        ("cursor_chat", lambda: sync_cursor_chat(client, home, rows, apply, banned=banned)),
+        ("anthropic", lambda: sync_anthropic(client, home, rows, prices, apply, banned=banned)),
+        ("argon", lambda: sync_argon(client, home, rows, apply, banned=banned)),
+        ("lmstudio", lambda: sync_lmstudio(client, home, rows, prices, apply, banned=banned)),
         ("openrouter_stealth", stealth_sync),
         ("unused_credentials", sync_general),
     ):
         try:
             output[name] = call()
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError) as error:
             output[name] = {"error": f"{type(error).__name__}: {str(error)[:160]}"}
     return output

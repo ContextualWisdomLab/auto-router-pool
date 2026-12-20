@@ -838,7 +838,7 @@ class UnusedCredentialsTest(unittest.TestCase):
             "/credentials": {"credentials": [{"credential_name": "new"}]},
         }[path])
 
-        def sync_lmstudio(*args):
+        def sync_lmstudio(*args, **kwargs):
             client.info.append({"model_name": "created-local"})
             return {"created": 1}
 
@@ -1170,6 +1170,33 @@ class UnusedCredentialsTest(unittest.TestCase):
         )
         self.assertEqual([b["model_name"] for _, b in planned], ["nemotron-3.5-bolt-e4b"])
 
+class DedicatedBanTest(unittest.TestCase):
+    def test_sync_all_excludes_banned_names_in_real_provider_plans(self):
+        banned = {"grok-4.6", "claude-blocked", "argon-wire", "org-a-shared", "tinsel-alpha-2"}
+        rows = [{"model_name": "tinsel-alpha", "model_info": {}, "litellm_params": {}}]
+        models = [{"id": f"org-{org}/shared", "type": "llm"} for org in ("a", "b")]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            key = home / "bridge.key"
+            key.write_text("test")
+            with mock.patch.dict(os.environ, CURSOR_BRIDGE_KEY=str(key)), mock.patch.multiple(
+                extra, ARGON_PUBLIC="argon-public", ARGON_UPSTREAMS=("argon-wire",),
+                proxy_models=mock.Mock(return_value=["argon-wire"]),
+                lmstudio_credentials=mock.Mock(return_value=(extra.LMSTUDIO_CREDENTIAL,)),
+                lmstudio_catalog=mock.Mock(return_value=("http://local/v1", models)),
+                anthropic_catalog=mock.Mock(return_value=[{"id": "claude-blocked", "lifecycle": "active",
+                                                           "max_tokens": 20, "max_input_tokens": 80}]),
+                request=mock.Mock(side_effect=[CATALOG, PRICES, {"data": [{"id": "stealth/tinsel-alpha"}]}]),
+                sync_cursor_cloud=mock.DEFAULT, sync_unused_credentials=mock.DEFAULT,
+            ):
+                result = extra.sync_all(FakeClient(), home, rows, banned=banned)
+        self.assertEqual(result["cursor_chat"]["matches"], [])
+        self.assertEqual(result["anthropic"]["planned"]["create"], 0)
+        self.assertEqual(result["argon"]["action"], "banned")
+        self.assertEqual(result["lmstudio"]["models"], ["org-b-shared"])
+        self.assertEqual(result["openrouter_stealth"]["planned"]["create"], 0)
+
+
 class StealthRefreshTest(unittest.TestCase):
     def test_apply_plans_against_the_live_registry(self):
         live = [{
@@ -1180,7 +1207,7 @@ class StealthRefreshTest(unittest.TestCase):
         client = FakeClient(info=live)
         seen = {}
 
-        def capture(client, home, rows, apply=False):
+        def capture(client, home, rows, apply=False, **kwargs):
             seen["rows"] = rows
             return {}
 
@@ -1197,10 +1224,6 @@ class StealthRefreshTest(unittest.TestCase):
         self.assertEqual(seen["rows"], live)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BannedProviderRegistrationTest(unittest.TestCase):
     def test_separate_provider_registration_applies_banned_models(self):
         planned = extra.plan_credential_models(
@@ -1208,3 +1231,40 @@ class BannedProviderRegistrationTest(unittest.TestCase):
             [{"id": "blocked"}, {"id": "allowed"}], [], banned={"blocked"},
         )
         self.assertNotIn("blocked", [body["model_name"] for _, body in planned])
+
+    def test_tail_identity_bans_only_that_upstream(self):
+        models = [{"id": "org/blocked:free"}, {"id": "org/blocked-extra:free"}]
+        planned = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models, [],
+            banned={"blocked"},
+        )
+        self.assertEqual(
+            [body["litellm_params"]["model"] for _, body in planned],
+            ["openai/org/blocked-extra:free"],
+        )
+
+    def test_bans_match_the_final_public_name(self):
+        models = [{"id": "org-a/shared"}, {"id": "org-b/shared"}]
+
+        collision_plan = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models, [],
+            banned={"org-a-shared"},
+        )
+        self.assertEqual(
+            [body["model_name"] for _, body in collision_plan], ["org-b-shared"]
+        )
+
+        existing = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models[:1], [],
+        )[0][1]
+        existing["model_info"]["id"] = "deployment-a"
+        existing["model_name"] = "operator-public-name"
+        replan = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models[:1], [existing],
+            banned={"operator-public-name"},
+        )
+        self.assertEqual(replan, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

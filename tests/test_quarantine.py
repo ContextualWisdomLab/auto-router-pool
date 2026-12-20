@@ -655,6 +655,115 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         self.assertEqual(actions, [])
 
 
+class VerifyDeploymentsTest(unittest.TestCase):
+    """Persistent manual-block markers must survive quarantine recovery.
+    
+    A deployment blocked by an operator ban (auto_pool_manual_block=True) must not
+    be unblocked by verify_deployments even when the deployment is healthy and not
+    in the current ban list. The marker persists until the operator explicitly
+    removes it, not automatically when the ban list changes.
+    """
+
+    def _structure_row(self, name, dep_id, *, blocked=False, markers=None):
+        info = {"id": dep_id, "mode": "chat", "blocked": blocked}
+        if markers:
+            info.update(markers)
+        return {
+            "model_name": name,
+            "litellm_params": {"model": "anthropic/" + name},
+            "model_info": info,
+        }
+
+    def test_manual_block_marker_prevents_unblock_even_when_healthy(self):
+        """Deployment with auto_pool_manual_block stays blocked despite healthy probe."""
+        rows = [
+            self._structure_row(
+                "gpt-6-astra", "dep-1",
+                blocked=True,
+                markers={quarantine.STRUCTURE_MARKER: True, quarantine.CLIPROXY_MANUAL_BLOCK: True}
+            ),
+        ]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, ["gpt-6-astra"],
+            lambda mid: ("ok", None),
+            apply=True,
+            operator_bans=set(),  # Not in current ban list
+        )
+        # Should skip unblocking because of persistent manual block marker
+        self.assertEqual(actions, [])
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_model_in_current_ban_list_is_not_unblocked(self):
+        """Deployment in current operator_bans set stays blocked."""
+        rows = [
+            self._structure_row(
+                "gpt-6-astra", "dep-1",
+                blocked=True,
+                markers={quarantine.STRUCTURE_MARKER: True}
+            ),
+        ]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, ["gpt-6-astra"],
+            lambda mid: ("ok", None),
+            apply=True,
+            operator_bans={"gpt-6-astra"},  # In current ban list
+        )
+        # Should skip unblocking because model is in ban list
+        self.assertEqual(actions, [])
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_healthy_deployment_without_manual_markers_is_unblocked(self):
+        """Healthy deployment with structure marker and no manual block is unblocked."""
+        rows = [
+            self._structure_row(
+                "gpt-6-astra", "dep-1",
+                blocked=True,
+                markers={quarantine.STRUCTURE_MARKER: True}
+            ),
+        ]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, ["gpt-6-astra"],
+            lambda mid: ("ok", None),
+            apply=True,
+            operator_bans=set(),
+        )
+        # Should unblock because deployment is healthy and no manual markers
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "cleared")
+        self.assertFalse(rows[0]["model_info"]["blocked"])
+        self.assertFalse(rows[0]["model_info"][quarantine.STRUCTURE_MARKER])
+        # Verify unblock and marker clear were called
+        self.assertEqual(len(client.calls), 2)
+        self.assertEqual(client.calls[0][1], "/model/unblock")
+        self.assertEqual(client.calls[1][1], "/model/dep-1/update")
+
+    def test_quarantined_deployment_is_not_unblocked(self):
+        """Deployment with auto_pool_quarantined marker stays blocked."""
+        rows = [
+            self._structure_row(
+                "gpt-6-astra", "dep-1",
+                blocked=True,
+                markers={quarantine.STRUCTURE_MARKER: True, quarantine.MARKER: True}
+            ),
+        ]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, ["gpt-6-astra"],
+            lambda mid: ("ok", None),
+            apply=True,
+            operator_bans=set(),
+        )
+        # Should skip unblocking because of quarantine marker
+        self.assertEqual(actions, [])
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertEqual(client.calls, [])
+
+
 class RecentTrafficTest(unittest.TestCase):
     class SpendClient:
         def __init__(self, *pages):

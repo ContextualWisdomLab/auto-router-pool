@@ -166,6 +166,7 @@ def choose_terminal(
     current: str | None = None,
     kind: str = "chat",
     catalog: dict | None = None,
+    banned: frozenset[str] = frozenset(),
 ) -> tuple[str | None, dict]:
     """Pick the last-resort model of one family, with the facts behind it."""
     facts = group_facts(rows)
@@ -178,6 +179,7 @@ def choose_terminal(
             kinds.get(name, "chat") == kind
             and usable(name, facts, kind)
             and name not in solvers
+            and name not in banned
             and not name.startswith(("__", "auto"))
         )
 
@@ -283,8 +285,11 @@ def alias_names(settings: dict) -> set[str]:
     return {str(name) for name in aliases} if isinstance(aliases, dict) else set()
 
 
-def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | None = None) -> dict:
-    """Return fallbacks with dead targets removed, one family per chain."""
+def sanitize(rows: list[dict], settings: dict, prices: dict,
+             incumbent: str | None = None,
+             banned: frozenset[str] = frozenset()) -> dict:
+    """Return fallbacks with dead or operator-banned targets removed."""
+    banned = frozenset(banned)
     facts = group_facts(rows)
     kinds = group_kinds(rows, prices)
     aliases = alias_names(settings)
@@ -316,7 +321,8 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
             (name for name, count in counts.items() if count == top), default=None
         )
     terminal, fact = choose_terminal(
-        rows, prices, tier_members(rows) | aliases, incumbent, catalog=prices
+        rows, prices, tier_members(rows) | aliases, incumbent, catalog=prices,
+        banned=banned,
     )
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
@@ -340,18 +346,19 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
                 for source in tier_members(rows) | set(edges)}
     for kind in sorted(families - {"chat"}):
         chosen, _ = choose_terminal(
-            rows, prices, handoff_sources | aliases, kind=kind, catalog=prices
+            rows, prices, handoff_sources | aliases, kind=kind, catalog=prices,
+            banned=banned,
         )
         if not chosen:
             chosen, _ = choose_terminal(
-                rows, prices, aliases, kind=kind, catalog=prices
+                rows, prices, aliases, kind=kind, catalog=prices, banned=banned
             )
         if chosen:
             terminals[kind] = chosen
 
     for source, wanted in required(
         terminals, rows, prices, frozenset(edges),
-        catalog=prices, exclude=frozenset(aliases),
+        catalog=prices, exclude=frozenset(aliases) | banned,
     ).items():
         kind = kinds.get(source, "chat")
         current = edges.get(source, [])
@@ -359,8 +366,8 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
         # another family do not linger.
         filtered = [
             target for target in wanted
-            if usable(target, facts, kind) and kinds.get(target, "chat") == kind
-            and target != source
+            if (usable(target, facts, kind) and target not in banned
+                and kinds.get(target, "chat") == kind and target != source)
         ]
         if not filtered and source not in terminals.values():
             filtered = [terminals[kind]] if kind in terminals else []
@@ -396,9 +403,9 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
             continue
         healthy = [
             target for target in targets
-            if usable(target, facts, kind) and target != source
-            and kinds.get(target, "chat") == kind
-            and target not in aliases
+            if (usable(target, facts, kind) and target not in banned
+                and target != source and kinds.get(target, "chat") == kind
+                and target not in aliases)
         ]
         if targets and not healthy:
             new = [fallback] if fallback else []
@@ -507,7 +514,9 @@ def main(argv=None) -> int:
                           "status": state["error_status"]}))
         return 1
     prices = json.loads(args.prices.read_text()) if args.prices and args.prices.exists() else {}
-    result = sanitize(rows, state.get("current_values", state), prices)
+    result = sanitize(
+        rows, state.get("current_values", state), prices, banned=frozenset(banned)
+    )
     report = {
         "terminal": result["terminal"],
         "terminals": result["terminals"],
