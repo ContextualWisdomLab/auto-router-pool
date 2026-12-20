@@ -276,42 +276,48 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(client.patches, [])
         self.assertEqual(report["would_write"], [])
 
-    def test_a_group_total_is_split_across_its_stated_deployments(self):
+    def test_a_multi_deployment_group_total_does_not_raise_unmeasured_stated_ceilings(self):
+        # A group total across multiple deployments does not prove which member
+        # served the traffic, so stated ceilings stay untouched without own readings.
         client = self.Client()
         report = limits.apply_limits(
             client,
-            [row("a", "id-1", rpm=10, tpm=1000), row("a", "id-2", rpm=10, tpm=1000)],
+            [row("a", "id-1", rpm=1, tpm=10), row("a", "id-2", rpm=10, tpm=1000)],
             {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
             measured_wins=True,
         )
-        written = {item["id"]: item["fields"] for item in report["written"]}
-        self.assertEqual(written, {"id-1": {"rpm": 50, "tpm": 4500},
-                                   "id-2": {"rpm": 50, "tpm": 4500}})
-        self.assertEqual(report["would_write"][0]["deployments"][0]["basis"],
-                         "group_share")
+        self.assertEqual(client.patches, [])
+        self.assertEqual(report["would_write"], [])
+        self.assertEqual(report["written"], [])
 
     def test_a_partly_rated_group_does_not_cap_its_uncapped_member(self):
         client = self.Client()
         report = limits.apply_limits(
             client, [row("a", "id-1", rpm=1, tpm=10), row("a", "id-2")],
             {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
+            deployments={"id-1": {"rpm": 50, "tpm": 4500, "turns": 80}},
             measured_wins=True,
         )
         written = {item["id"]: item["fields"] for item in report["written"]}
         self.assertEqual(written, {"id-1": {"rpm": 50, "tpm": 4500}})
+        self.assertEqual(report["would_write"][0]["deployments"][0]["basis"],
+                         "measured")
 
-    def test_a_per_deployment_measurement_wins_over_the_group_total(self):
+    def test_traffic_concentrated_on_one_deployment_does_not_patch_sibling(self):
+        # All 100 RPM hit id-2; id-1 has no per-deployment measurement and must
+        # not have its stated ceiling raised from the group total.
         client = self.Client()
         report = limits.apply_limits(
             client,
-            [row("a", "id-1", rpm=10, tpm=1000), row("a", "id-2", rpm=10, tpm=1000)],
+            [row("a", "id-1", rpm=1, tpm=10), row("a", "id-2", rpm=10, tpm=1000)],
             {"a": {"rpm": 100, "tpm": 9000, "turns": 100}}, apply=True,
-            deployments={"id-2": {"rpm": 50, "tpm": 4000, "turns": 80}},
+            deployments={"id-2": {"rpm": 100, "tpm": 9000, "turns": 100}},
             measured_wins=True,
         )
         written = {item["id"]: item["fields"] for item in report["written"]}
-        self.assertEqual(written["id-2"], {"rpm": 50, "tpm": 4000})
-        self.assertEqual(written["id-1"], {"rpm": 50, "tpm": 4500})
+        self.assertEqual(written, {"id-2": {"rpm": 100, "tpm": 9000}})
+        self.assertEqual(len(client.patches), 1)
+        self.assertEqual(client.patches[0][0], "/model/id-2/update")
 
     def test_a_group_without_measurement_is_not_written(self):
         client = self.Client()

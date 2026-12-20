@@ -417,7 +417,10 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
     creates a permanent one-way ratchet that strangles the deployment and prevents
     future traffic from ever proving a higher rate. Therefore ``apply_limits``
     never invents a new cap on an uncapped field; it only raises an already-stated
-    ceiling when ``measured_wins=True`` and served traffic strictly exceeds it.
+    ceiling when ``measured_wins=True`` and that deployment's own served traffic
+    (per-deployment measurement, or group total for a single-deployment group)
+    strictly exceeds it. Multi-deployment group totals are never split into
+    ``group_share`` estimates to raise an unmeasured sibling's stated ceiling.
 
     ``deployments`` maps a deployment id to its own ``{"rpm", "tpm"}``; it is
     the spend log's per-deployment reading. Preview runs list what they would
@@ -435,12 +438,6 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
     for name, members in sorted(unknown(rows, include_stated=measured_wins).items()):
         group = limits.get(name) or {}
         size = group_sizes.get(name) or 1
-        share = {
-            field: math.ceil(group[field] / size)
-            for field in ("rpm", "tpm")
-            if isinstance(group.get(field), (int, float)) and group.get(field)
-        }
-        share["turns"] = group.get("turns")
         items = []
         for row in members:
             info = row.get("model_info") or {}
@@ -454,7 +451,10 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
                 # One deployment *is* the group, so the total is its own rate.
                 source, basis = group, "measured"
             else:
-                source, basis = share, "group_share"
+                # Multi-deployment group totals do not prove which deployment
+                # served the traffic; never raise a member's stated ceiling
+                # from a group-level split without per-deployment evidence.
+                continue
             fields, previous = {}, {}
             turns = source.get("turns")
             # A rate read from one or two requests says the endpoint was called,

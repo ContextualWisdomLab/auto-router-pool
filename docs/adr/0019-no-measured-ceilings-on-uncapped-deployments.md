@@ -46,3 +46,5 @@ unchanged for role assignment and reporting.
 - **Multiply observed demand by a safety factor (e.g., 2x)**: rejected because
   `2x` of a quiet-hour rate is still an arbitrary fabricated ceiling and violates
   the repository's no-invented-limits principle.
+
+- In multi-deployment groups (`size > 1`), `apply_limits()` only raises a deployment's stated ceiling when that deployment has its own per-deployment spend-log measurement (`basis == "measured"`); group totals are never split via `group_share` to raise an unmeasured sibling's stated ceiling.
