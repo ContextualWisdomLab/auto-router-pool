@@ -469,6 +469,26 @@ class SeedUnblockTest(unittest.TestCase):
             live.seed_unblock(Client(), [deployment], {"alpha": "a"}, apply=True), []
         )
 
+    def test_a_banned_seed_stays_blocked_and_its_neighbour_recovers(self):
+        rows = []
+        for name in ("alpha", "alpha-extra"):
+            deployment = row(name, blocked=True)
+            deployment["model_info"]["id"] = name
+            rows.append(deployment)
+        calls = []
+
+        class Client:
+            def post(self, path, body):
+                calls.append(path)
+                return {}
+
+        unblocked = live.seed_unblock(
+            Client(), rows, {"alpha": "alpha", "alpha-extra": "alpha-extra"},
+            banned={"alpha"}, apply=True,
+        )
+        self.assertEqual(unblocked, ["alpha-extra"])
+        self.assertEqual(calls, ["/model/alpha-extra/update"])
+
 
 if __name__ == "__main__":
     unittest.main()
