@@ -453,6 +453,10 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             "previous_max_input_tokens": (row.get("model_info") or {}).get(
                 "max_input_tokens"
             ),
+            "previous_max_output_tokens": (row.get("model_info") or {}).get(
+                "max_output_tokens"
+            ),
+            "previous_max_tokens": (row.get("model_info") or {}).get("max_tokens"),
         }
         if classifier:
             change["classifier"] = classifier
@@ -538,7 +542,9 @@ def backup(changes: list[dict], root: Path) -> Path:
                 {"model_name": c["model_name"], "previous": c["previous"],
                  "config": c.get("config"),
                  "model_info": c.get("model_info"),
-                 "previous_max_input_tokens": c.get("previous_max_input_tokens")}
+                 "previous_max_input_tokens": c.get("previous_max_input_tokens"),
+                 "previous_max_output_tokens": c.get("previous_max_output_tokens"),
+                 "previous_max_tokens": c.get("previous_max_tokens")}
                 for c in changes
             ],
             ensure_ascii=False,
@@ -555,11 +561,15 @@ def _patch_body(change: dict, *, rollback: bool = False) -> dict:
     if "litellm_params" in change:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
     if "model_info" in change:
-        body["model_info"] = (
-            {"max_input_tokens": change.get("previous_max_input_tokens")}
-            if rollback
-            else change["model_info"]
-        )
+        if rollback:
+            info = {"max_input_tokens": change.get("previous_max_input_tokens")}
+            if change.get("previous_max_output_tokens") is not None:
+                info["max_output_tokens"] = change["previous_max_output_tokens"]
+            if change.get("previous_max_tokens") is not None:
+                info["max_tokens"] = change["previous_max_tokens"]
+            body["model_info"] = info
+        else:
+            body["model_info"] = change["model_info"]
     return body
 
 
@@ -597,10 +607,10 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
             ):
                 drift.append(f"{name}:classifier")
         if "model_info" in change:
-            if (got.get("model_info") or {}).get("max_input_tokens") != change["model_info"][
-                "max_input_tokens"
-            ]:
-                drift.append(f"{name}:max_input_tokens")
+            actual = got.get("model_info") or {}
+            for field, value in change["model_info"].items():
+                if actual.get(field) != value:
+                    drift.append(f"{name}:{field}")
     return drift
 
 
@@ -611,7 +621,22 @@ def apply(
     verify_delays: tuple[float, ...] | None = None,
     sleep=time.sleep,
 ):
-    """Patch every changed router, then re-read and verify; roll back on drift."""
+    """Patch every changed router, then re-read and verify; roll back on drift.
+
+    LiteLLM's model update endpoint merges ``model_info`` and ignores omitted
+    fields; it has no supported field-removal operation. Refuse a new output cap
+    when none existed before, because a failed multi-change apply could not
+    restore the absent field truthfully.
+    """
+    for change in changes:
+        if (
+            "model_info" in change
+            and "max_output_tokens" in change["model_info"]
+            and change.get("previous_max_output_tokens") is None
+        ):
+            raise RuntimeError(
+                "cannot apply max_output_tokens without a supported rollback removal"
+            )
     applied: list[dict] = []
     for change in changes:
         result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
