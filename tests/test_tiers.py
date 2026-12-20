@@ -323,12 +323,25 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(built["fallback_tier"], tiers.T_CODE)
 
     def test_focus_routers_do_not_define_their_own_tiers(self):
-        # The engine registers one custom-tier router; that is ``auto``, so the
-        # focus routers must not carry definitions or a private prompt.
+        # Focus templates keep their severity taxonomy and must not carry custom
+        # definitions or a private prompt.
         built = tiers.policies(self.routers)
         for name in ("auto-strix", "auto-advisor"):
             self.assertNotIn("tier_definitions", built[name])
             self.assertNotIn("classification_prompt", built[name])
+
+    def test_policies_use_tier_taxonomy_not_a_builtin_router_name(self):
+        # A router label is chosen by the operator; the task taxonomy decides
+        # which contract it receives.
+        maps = {
+            "my-primary": self.routers["auto"],
+            "my-focus": self.routers["auto-strix"],
+        }
+        built = tiers.policies(maps)
+        self.assertIn("tier_definitions", built["my-primary"])
+        self.assertNotIn("tier_definitions", built["my-focus"])
+        self.assertIn("classification_prompt", built["my-primary"])
+        self.assertNotIn("classification_prompt", built["my-focus"])
 
     def test_every_router_classifies_every_request(self):
         for name, settings in tiers.policies(self.routers).items():

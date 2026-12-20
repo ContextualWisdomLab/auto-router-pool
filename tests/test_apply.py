@@ -441,7 +441,22 @@ class ContractTest(unittest.TestCase):
         self.assertTrue(changes)
         self.assertEqual(changes[0]["config"]["fallback_tier"], tiers.T_SIMPLE)
 
-    def test_custom_tiers_drop_the_builtin_affinity_contract(self):
+    def test_router_without_custom_definitions_drops_a_stale_fallback_tier(self):
+        # The label is operator-chosen; missing tier_definitions is the reason,
+        # not a gateway built-in router name.
+        rows = [router("my-focus-router", 400000, {"SIMPLE": [("small", "low")]}, "small"),
+                model("small", 400000)]
+        rows[0]["litellm_params"]["complexity_router_config"].update({
+            "fallback_tier": tiers.T_CHAT,
+        })
+        changes = apply.plan(
+            rows, {"my-focus-router": {"SIMPLE": [("small", "low")]}},
+            "small", extras=None,
+        )
+        self.assertTrue(changes)
+        self.assertNotIn("fallback_tier", changes[0]["config"])
+
+    def test_custom_tiers_drop_the_default_affinity_contract(self):
         rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 400000)]
         rows[0]["litellm_params"]["complexity_router_config"].update(
             {"session_affinity": True, "classifier_fallback": "default_model"}

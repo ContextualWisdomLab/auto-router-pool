@@ -878,3 +878,96 @@ class RecentTrafficTest(unittest.TestCase):
             client, rows, ["g"], lambda name: (True, "ok"), apply=True, in_use={"g"},
         )
         self.assertEqual(actions[0]["action"], "unblocked")
+
+
+class CliproxyRateLimitWatchTest(unittest.TestCase):
+    def _cp_row(self, name, dep_id, upstream, *, blocked=True):
+        return {
+            "model_name": name,
+            "litellm_params": {
+                "model": upstream,
+                "api_base": "http://host.docker.internal:8317/v1",
+                "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+            },
+            "model_info": {"id": dep_id, "mode": "chat", "blocked": blocked},
+        }
+
+    def test_direct_response_reads_reset_seconds_and_fallbacks(self):
+        from auto_router_pool.quarantine import _cooldown_response
+        body = b'{"error":{"code":"model_cooldown","message":"All credentials are cooling down","reset_seconds":183853}}'
+        reading = _cooldown_response(429, body, {"Retry-After": "183853"})
+        self.assertEqual(reading["state"], "cooldown")
+        self.assertEqual(reading["reset_seconds"], 183853.0)
+        reading = _cooldown_response(
+            429, b'{"error":{"message":"cooling down","reset_time":"51h4m13s"}}', {}
+        )
+        self.assertEqual(reading["reset_seconds"], 51 * 3600 + 4 * 60 + 13.0)
+        self.assertEqual(_cooldown_response(200, b'{"id":"ok"}', {})["state"], "ok")
+        self.assertEqual(_cooldown_response(400, b'{"error":{"message":"bad"}}', {})["state"], "error")
+
+    def test_stuck_is_detected_only_after_the_measured_release_passes(self):
+        import tempfile
+        from pathlib import Path
+        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
+        health = lambda _mid: ("rate_limited", "all credentials are cooling down")
+        probe = lambda _upstream: {"state": "cooldown", "reset_seconds": 60}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            first = quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1000,
+                workers=1, grace_seconds=10,
+            )
+            self.assertEqual(first["stuck_count"], 0)
+            self.assertEqual(len(first["cooling"]), 1)
+            second = quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1080,
+                workers=1, grace_seconds=10,
+            )
+            self.assertEqual(second["stuck_count"], 1)
+            self.assertEqual(second["stuck"][0]["reason"], "expected_release_passed_still_cooling")
+            self.assertEqual(second["stuck"][0]["upstream"], "gpt-6-astra")
+
+    def test_countdown_that_never_advances_is_reported_stuck(self):
+        import tempfile
+        from pathlib import Path
+        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
+        health = lambda _mid: ("rate_limited", "all credentials are cooling down")
+        probe = lambda _upstream: {"state": "cooldown", "reset_seconds": 500}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1000,
+                workers=1, grace_seconds=10,
+            )
+            second = quarantine.cliproxy_rate_limit_watch(
+                rows, health, probe, home=home, apply=True, now=1200,
+                workers=1, grace_seconds=10,
+            )
+            self.assertEqual(second["stuck_count"], 1)
+            self.assertEqual(second["stuck"][0]["reason"], "cooldown_countdown_not_advancing")
+
+    def test_direct_answer_clears_state_and_preview_does_not_write(self):
+        import tempfile
+        from pathlib import Path
+        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
+        health = lambda _mid: ("rate_limited", "all credentials are cooling down")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            state_file = home / quarantine.CLIPROXY_RATE_LIMIT_STATE
+            preview = quarantine.cliproxy_rate_limit_watch(
+                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 60},
+                home=home, apply=False, now=1000, workers=1,
+            )
+            self.assertEqual(preview["stuck_count"], 0)
+            self.assertFalse(state_file.exists())
+            quarantine.cliproxy_rate_limit_watch(
+                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 60},
+                home=home, apply=True, now=1000, workers=1,
+            )
+            self.assertTrue(state_file.exists())
+            cleared = quarantine.cliproxy_rate_limit_watch(
+                rows, health, lambda _u: {"state": "ok"},
+                home=home, apply=True, now=1010, workers=1,
+            )
+            self.assertEqual(cleared["cleared"][0]["reason"], "direct_probe_answered")
+            self.assertNotIn("gpt-6-astra", json.loads(state_file.read_text())["models"])

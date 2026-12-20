@@ -81,6 +81,7 @@ from .maintenance import (
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
+    rename_numeric_suffix_groups,
     routing_suffix_pass,
     router_metadata_pass,
     exempt_router_cooldowns,
@@ -120,6 +121,8 @@ from .quarantine import (
     TRIAGE_MARKER,
     budget_sweep,
     cliproxy_recovery_sweep,
+    cliproxy_rate_limit_watch,
+    probe_cliproxy_cooldown,
     health_many,
     in_use_models,
     live_failure_sweep,
@@ -468,6 +471,19 @@ def load_json(path: Path) -> dict:
     """Read a JSON object, returning an empty object for absent or invalid data."""
     data = jsonstore.read(path, {})
     return data if isinstance(data, dict) else {}
+
+
+def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
+    """Measure CLIProxyAPI cooldowns that should already have released."""
+    return cliproxy_rate_limit_watch(
+        rows,
+        lambda model_id: deployment_health_detail(litellm, model_id),
+        lambda upstream: probe_cliproxy_cooldown(
+            settings.cliproxy_base, settings.cpkey, upstream
+        ),
+        home=settings.home,
+        apply=apply,
+    )
 
 
 def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
@@ -978,6 +994,14 @@ def run(args) -> int:
                 for change in output["routing_suffix"] + output["case_normalize"]
             ):
                 rows = models(litellm)
+            output["numeric_suffix"] = rename_numeric_suffix_groups(
+                litellm, rows, apply=args.apply
+            )
+            if args.apply and any(
+                change["action"] == "updated"
+                for change in output["numeric_suffix"]
+            ):
+                rows = models(litellm)
             output["context_sync"] = context_sync_pass(
                 litellm, rows, prices, apply=args.apply
             )
@@ -993,6 +1017,9 @@ def run(args) -> int:
                 rows = models(litellm)
             output["price_sync"] = price_sync_pass(
                 litellm, rows, prices, apply=args.apply
+            )
+            output["cliproxy_rate_limit"] = cliproxy_rate_limit_report(
+                litellm, rows, settings, args.apply
             )
         if args.repair_cooldowns:
             output["cooldowns"] = repair_cooldowns(
@@ -1240,6 +1267,7 @@ def run(args) -> int:
     # honest: a group that answers is unblocked, one that cannot is narrowed.
     budget_quarantine: list[dict] = []
     cliproxy_recovery: list[dict] = []
+    cliproxy_rate_limit: dict = {}
     quarantine: list[dict] = []
     structure_quarantine: list[dict] = []
     live_failure_quarantine: list[dict] = []
@@ -1283,6 +1311,9 @@ def run(args) -> int:
         )
         if cliproxy_recovery and args.apply:
             rows = models(litellm)
+        cliproxy_rate_limit = cliproxy_rate_limit_report(
+            litellm, rows, settings, args.apply
+        )
         clock.mark("cliproxy_recovery")
 
         managed: set[str] = set()
@@ -2475,6 +2506,7 @@ def run(args) -> int:
         "budget_quarantine": budget_quarantine,
         "blocked_recovery": blocked_recovery,
         "cliproxy_recovery": cliproxy_recovery,
+        "cliproxy_rate_limit": cliproxy_rate_limit,
         "live_failure_quarantine": live_failure_quarantine,
         "spend_failure_evidence": {
             "available": failure_report.get("available") is True,
@@ -2663,6 +2695,13 @@ def run(args) -> int:
             pending_path.touch()
             apply_changes(litellm, changes)
             clock.mark("apply")
+            # The tier map just changed, so the router's own rpm/tpm must be
+            # recomputed over the members now published, not the old map the
+            # pre-plan metadata pass measured.
+            post_router = router_metadata_pass(litellm, models(litellm), apply=True)
+            if post_router:
+                router_changes.extend(post_router)
+                output["router_metadata"] = router_changes
             if any("config" in change for change in changes):
                 # Accepted config is not the same as working routing: send one
                 # tiny request per router and confirm it lands on a tier member.

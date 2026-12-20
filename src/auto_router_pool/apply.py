@@ -396,20 +396,26 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             config["context_compaction"].pop("model", None)
         contract = (extras or {}).get(name) or {}
         if contract.get("tier_definitions"):
-            # The engine refuses custom tiers together with the built-in severity
-            # order: affinity ordering and the default-model fallback both assume
-            # it. Custom tiers therefore drop affinity and fall back explicitly.
+            # The engine refuses custom tiers together with its severity-order
+            # contract: affinity ordering and the default-model fallback both
+            # assume the severity taxonomy. Custom tiers therefore drop affinity
+            # and fall back explicitly.
             config["session_affinity"] = False
             config.pop("classifier_fallback", None)
+        else:
+            # A stale fallback_tier from an older custom-tier router is rejected
+            # when the same config has no tier_definitions. A router label is not
+            # a built-in router; the structure of its config decides the fallback.
+            config.pop("fallback_tier", None)
         contract_changed = any(config.get(key) != value for key, value in contract.items())
-        previous_compaction = (row["litellm_params"]["complexity_router_config"]).get(
-            "context_compaction"
-        )
+        previous_config = row["litellm_params"]["complexity_router_config"]
+        previous_compaction = previous_config.get("context_compaction")
         params_changed = (
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs
             or contract_changed
             or config.get("context_compaction") != previous_compaction
+            or "fallback_tier" in previous_config and "fallback_tier" not in config
         )
         classifier_changed = False
         if classifier:

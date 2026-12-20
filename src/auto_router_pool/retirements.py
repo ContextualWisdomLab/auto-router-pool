@@ -766,7 +766,7 @@ def _owned(info: dict) -> bool:
 
 
 def _router_groups(rows: list[dict]) -> set[str]:
-    """Model groups a built-in router still offers as a tier entry."""
+    """Model groups a managed complexity router still offers as a tier entry."""
     groups: set[str] = set()
     for row in rows:
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}

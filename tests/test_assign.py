@@ -822,6 +822,41 @@ class RolesTest(unittest.TestCase):
         self.assertIsNotNone(chosen["primary"])
         self.assertEqual(required_assignment(chosen["primary"])[0], "cheap-unverified")
 
+    def test_role_floor_comes_from_one_measured_rung_not_peak_pieces(self):
+        # Two rungs peak on different constructs. A floor assembled from both
+        # peaks is infeasible for every rung, including the anchor's own.
+        roster = {
+            "anchor": {
+                "max": {"index": 80.0, "in": 1, "out": 1,
+                        "dims": {"agentic": 80.0, "reasoning": 60.0}},
+                "high": {"index": 70.0, "in": 1, "out": 1,
+                         "dims": {"agentic": 60.0, "reasoning": 80.0}},
+            },
+            "second": ladder(max=70.0),
+            "third": ladder(max=60.0),
+            "fourth": ladder(max=50.0),
+        }
+        gaps = []
+        chosen = assign.roles(roster, gaps=gaps)
+        self.assertEqual(required_assignment(chosen["premium"])[0], "anchor")
+        self.assertNotIn("infeasible", [gap.get("relaxed") for gap in gaps])
+
+    def test_an_impossible_quality_floor_is_relaxed_and_reported(self):
+        roster = {
+            "top": ladder(max=80.0),
+            "second": ladder(max=70.0),
+            "third": ladder(max=60.0),
+            "fourth": ladder(max=50.0),
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, gaps=gaps, quality_floors={"reasoning": 999.0},
+        )
+        self.assertTrue(all(value is not None for value in chosen.values()))
+        relaxed = [gap.get("relaxed") for gap in gaps]
+        self.assertIn("quality_floors:budget", relaxed)
+        self.assertNotIn("infeasible", relaxed)
+
     def test_a_thin_roster_reports_the_separation_it_gave_up(self):
         chosen = assign.roles(
             {"free": {"max": {"index": 57.0, "in": 0, "out": 0}},
@@ -1216,6 +1251,56 @@ class GrowTest(unittest.TestCase):
         )
         self.assertEqual([model for model, _ in grown["tier"]], ["old", "astra"])
 
+
+
+
+class RequiredRoleConstructsTest(unittest.TestCase):
+    """Tests for vector-only required construct rungs (PR #157)."""
+
+    def test_vector_only_complete_rungs_enter_the_required_construct_program(self):
+        roster = {
+            'top': {'max': {'in': 8, 'out': 8, 'dims': {'code': 96, 'agentic': 95}}},
+            'primary': {'max': {'in': 6, 'out': 6, 'dims': {'code': 90, 'agentic': 90}}},
+            'runner': {'max': {'in': 3, 'out': 3, 'dims': {'code': 80, 'agentic': 80}}},
+            'budget': {'max': {'in': 0.5, 'out': 0.5, 'dims': {'code': 70, 'agentic': 70}}},
+        }
+        with mock.patch.object(
+            assign.optimize, 'choose_pool', wraps=assign.optimize.choose_pool
+        ) as solve:
+            chosen = assign.roles(roster, required_constructs=('code', 'agentic'))
+        self.assertEqual(
+            {role: result[0] for role, result in chosen.items()},
+            {'premium': 'top', 'primary': 'primary', 'runner_up': 'runner', 'budget': 'budget'},
+        )
+        self.assertTrue(all(result[2] is None for result in chosen.values()))
+        goals = solve.call_args.args[0]
+        self.assertEqual(
+            goals['premium'].dims,
+            {'code': [96.0, 90.0, 80.0, 70.0], 'agentic': [95.0, 90.0, 80.0, 70.0]},
+        )
+        self.assertEqual(goals['premium'].floors, {'code': 96.0, 'agentic': 95.0})
+
+    def test_partial_or_malformed_vector_only_rungs_fail_as_incomplete(self):
+        for bad_rung in (
+            {'in': 1, 'out': 1, 'dims': {'code': 99}},
+            {'in': 1, 'out': 1, 'dims': {'code': 99, 'agentic': float('nan')}},
+            {'in': 1, 'out': 1, 'dims': {'code': 99, 'agentic': 'not-a-score'}},
+        ):
+            with self.subTest(bad_rung=bad_rung):
+                roster = {'only': {'max': bad_rung}}
+                with mock.patch.object(assign.optimize, 'choose_pool') as solve:
+                    with self.assertRaisesRegex(
+                        assign.RoleAssignmentFailed,
+                        'role_assignment_incomplete_constructs:agentic\+code',
+                    ):
+                        assign.roles(roster, required_constructs=('code', 'agentic'))
+                    solve.assert_not_called()
+
+    def test_vector_only_rungs_do_not_change_legacy_role_assignment(self):
+        roster = {
+            'vector': {'max': {'in': 1, 'out': 1, 'dims': {'code': 99, 'agentic': 99}}},
+        }
+        self.assertEqual(set(assign.roles(roster).values()), {None})
 
 class ScheduleTest(unittest.TestCase):
     def test_every_level_is_covered_within_one_band(self):

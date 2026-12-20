@@ -132,7 +132,7 @@ def test_nonchat_card_cannot_reuse_existing_chat_public_group():
                  "model_info": {"id": "chat", "mode": "chat", "base_model": "model"}}]
     result = plan(existing, [{"id": "model", "mode": "image_generation"}], CREDENTIAL, CONFIG)
     body = result["actions"][0]["body"]
-    assert body["model_name"] == "model-2"
+    assert body["model_name"] == "model-image-generation"
     assert body["model_info"]["mode"] == "image_generation"
 
 
@@ -430,14 +430,14 @@ def test_registry_ceiling_counts_alias_ids_once_but_unknown_rows_individually():
         raise AssertionError("unidentified row was ignored at registry ceiling")
 
 
-def test_distinct_upstreams_disambiguate_names_without_touching_existing_rows():
-    """Two provider paths with one tail get distinct public names, not a merge."""
+def test_same_tail_upstreams_share_public_group_without_numeric_suffix():
+    """Two provider paths with one tail are two deployments of one public model."""
     rows = [{"model_name": "tail", "litellm_params": None,
              "model_info": {"id": "existing"}},
             {"model_name": "unrelated", "litellm_params": {"model": None},
              "model_info": {"id": "unrelated"}}]
     result = plan(rows, ["publisher/tail", "other/tail"], CREDENTIAL, CONFIG)
-    assert [action["body"]["model_name"] for action in result["actions"]] == ["tail-2", "tail-3"]
+    assert [action["body"]["model_name"] for action in result["actions"]] == ["tail", "tail"]
     assert rows[0]["model_name"] == "tail"
 
 

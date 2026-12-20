@@ -2629,10 +2629,13 @@ def plan_credential_models(
                 and stem_id not in owned_stems.get(public, set())
             )
             if collision:
-                public, suffix = stem, 2
-                while public in by_name or public in allocated:
-                    public = f"{stem}-{suffix}"
-                    suffix += 1
+                # A numeric suffix makes one model look like two. Keep the
+                # canonical upstream path qualified with double underscores
+                # instead; it is unique and never invents a counter.
+                qualified = uid.split(":", 1)[0].replace("/", "__")
+                if not qualified or (qualified in by_name and qualified not in owned_names):
+                    continue
+                public = qualified
             allocated[public] = stem_id
         same = by_name.get(public, [])
 
