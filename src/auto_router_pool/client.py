@@ -7,6 +7,7 @@ blocked or rate-limited model is a data point rather than a crash.
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -263,6 +264,24 @@ def not_a_chat_model(result: dict) -> bool:
         return False
     text = error_message(result.get("error_body"))
     return any(phrase in text for phrase in NOT_CHAT_PHRASES)
+
+
+NOT_CHAT_ROUTE = re.compile(r"does not serve chat\.?\s+post\s+(/v1/[a-z0-9_/]+)")
+NON_CHAT_ROUTES = {"/v1/audio/transcriptions"}
+
+
+def not_chat_route(result: dict) -> str | None:
+    """The endpoint the provider names when it refuses chat for this model.
+
+    The answer ``This model does not serve chat. POST /v1/audio/transcriptions``
+    is the upstream's own statement of the route, so the registry can record that
+    route rather than a guess. Only a 400/404/422 that carries the phrase counts.
+    """
+    if not not_a_chat_model(result):
+        return None
+    match = NOT_CHAT_ROUTE.search(error_message(result.get("error_body")))
+    route = match.group(1) if match else None
+    return route if route in NON_CHAT_ROUTES else None
 
 
 def deployment_health_detail(
@@ -537,7 +556,9 @@ def probe_with_usage(client: ProbeWriter, model: str):
     status = result.get("error_status")
     if status is not None:
         if not_a_chat_model(result):
-            return False, "not_chat", None
+            # The provider's own route is evidence of what the model serves.
+            route = not_chat_route(result)
+            return False, "not_chat", ({"non_chat_route": route} if route else None)
         return False, f"unavailable_{status}", None
     served = result.get("model")
     if served and served != model:

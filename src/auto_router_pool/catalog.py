@@ -910,7 +910,7 @@ def _chat_identifier(row: dict) -> str | None:
     probe cannot prove a generator without producing one, so they are skipped.
     """
     model_info = row.get("model_info") or {}
-    if model_info.get("mode") != "chat":
+    if model_info.get("mode") != "chat" or not capabilities.chat_admitted(model_info):
         return None
     return model_info.get("id")
 
@@ -949,7 +949,12 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
         supported_endpoints,
     )
 
-    ok, reason, _ = probe_with_usage(client, name)
+    ok, reason, observation = probe_with_usage(client, name)
+    if not ok and reason == "not_chat":
+        # A transcription or media route refused chat: not a failure, and not a
+        # deletion. The named route is stored so the next run never chat-probes it.
+        route = (observation or {}).get("non_chat_route")
+        return {"non_chat": route, "reason": reason}
     if not ok:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
@@ -1011,6 +1016,27 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
     return record
 
 
+def _store_non_chat(client, name: str, identifier: str, route: str | None) -> dict:
+    """Record the route a refusing deployment names; without one, write nothing."""
+    record = {"model": name, "action": "non_chat", "reason": "not_chat"}
+    if not route:
+        record["detail"] = "no_route_named"
+        return record
+    mode = capabilities.mode_for_endpoint(route)
+    model_info = {"id": identifier, "supported_endpoints": [route]}
+    if mode:
+        model_info["mode"] = mode
+    written = client.patch(
+        f"/model/{urllib.parse.quote(identifier, safe='')}/update",
+        {"model_info": model_info},
+    )
+    status = written.get("error_status") if isinstance(written, dict) else None
+    record["endpoints"] = [route]
+    if status is not None:
+        record["detail"] = f"error_{status}"
+    return record
+
+
 def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
@@ -1033,6 +1059,9 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
         measured = _measure_capabilities(client, name, identifier)
         if measured.get("remove"):
             results.append(remove_deployment(client, row, "discovery_404"))
+            continue
+        if "non_chat" in measured:
+            results.append(_store_non_chat(client, name, identifier, measured["non_chat"]))
             continue
         if "levels" not in measured:
             # A rate limit or an outage: the next run asks again.
@@ -1066,6 +1095,8 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
     for row in rows:
         model_info = row.get("model_info") or {}
         if model_info.get("mode") != "chat" or model_info.get("blocked"):
+            continue
+        if not capabilities.chat_admitted(model_info):
             continue
         if not capabilities.missing(model_info):
             continue
