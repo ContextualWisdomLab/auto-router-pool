@@ -135,6 +135,25 @@ class BudgetSweepTest(unittest.TestCase):
         self.assertEqual(actions[0]["action"], "blocked")
         self.assertEqual(client.calls, [])
 
+    def test_mixed_credential_splits_zero_cost_and_paid_buckets(self):
+        free_row = budget_row("model-alpha", "free-1", credential="OpenRouter")
+        free_row["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        paid_row = budget_row("model-beta", "paid-1", credential="OpenRouter", order=2)
+        paid_row["model_info"].update({"input_cost_per_token": 2e-7, "output_cost_per_token": 6e-7})
+        client = FakeClient()
+
+        def health(mid):
+            return "credits_exhausted" if mid == "paid-1" else "ok"
+
+        actions = quarantine.budget_sweep(client, [free_row, paid_row], health, apply=True)
+        self.assertEqual(actions, [{
+            "model": "model-beta", "deployment": "paid-1",
+            "action": "blocked", "reason": "credits_exhausted",
+        }])
+        self.assertFalse(free_row["model_info"]["blocked"])
+        self.assertTrue(paid_row["model_info"]["blocked"])
+        self.assertTrue(paid_row["model_info"][quarantine.BUDGET_MARKER])
+
 
 class BlockedRecoverySweepTest(unittest.TestCase):
     def test_a_healthy_stale_credit_block_is_unblocked_and_marker_cleared(self):

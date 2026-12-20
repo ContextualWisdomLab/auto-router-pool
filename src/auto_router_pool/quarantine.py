@@ -63,30 +63,50 @@ def health_many(health, model_ids, workers: int = 8) -> list:
         return list(pool.map(health, ids))
 
 
-def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
-    """Align whole credentials with LiteLLM's budget verdict.
+def _billing_class(row: dict) -> str:
+    """Classify a deployment's billing bucket from declared token prices.
 
-    A budget is enforced per key, so one budget-exceeded deployment proves every
-    deployment sharing that credential is unusable -- including ones a sibling
-    model group would otherwise hide, because a probe of the group may be served
-    by a different key. ``health`` is called with a deployment id; the health
-    route answers for blocked deployments too, so nothing has to be unblocked
-    just to learn the credential's state.
+    Never inspect a name suffix such as ``:free`` (ADR 0003). Only explicitly
+    zero input and output prices form the ``free`` bucket so a mixed credential
+    like OpenRouter cannot let a zero-cost canary hide paid 402 exhaustion, nor
+    let paid exhaustion block zero-cost routes.
+    """
+    info = row.get("model_info") or {}
+    pin = info.get("input_cost_per_token")
+    pout = info.get("output_cost_per_token")
+    if (
+        isinstance(pin, (int, float)) and not isinstance(pin, bool)
+        and isinstance(pout, (int, float)) and not isinstance(pout, bool)
+        and pin == 0 and pout == 0
+    ):
+        return "free"
+    return "paid"
+
+
+def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
+    """Align credential billing buckets with LiteLLM's budget/credit verdict.
+
+    A budget or credit balance is enforced per key (and for mixed providers like
+    OpenRouter, only paid routes consume credits while zero-cost routes keep
+    answering). Partition each credential by ``_billing_class(row)`` derived
+    from ``model_info`` pricing (never from a ``:free`` suffix) so one
+    exhausted canary blocks every sibling in that billing bucket without hiding
+    exhaustion behind a free canary or blocking zero-cost routes.
 
     Only this sweep's own marker is lifted on recovery. A deployment blocked for
     another reason without the marker is adopted into the budget marker (the
     proof is direct), so its recovery can be automated as well.
     """
-    groups: dict[str, list[dict]] = {}
+    groups: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
         credential = (row.get("litellm_params") or {}).get("litellm_credential_name")
         if credential and (row.get("model_info") or {}).get("id"):
-            groups.setdefault(credential, []).append(row)
+            groups.setdefault((credential, _billing_class(row)), []).append(row)
 
-    credentials = sorted(groups)
+    buckets = sorted(groups)
     canaries = {
-        credential: min(
-            groups[credential],
+        bucket: min(
+            groups[bucket],
             key=lambda row: (
                 str((row.get("model_info") or {}).get("mode") or "chat")
                 not in ("chat", "completion"),
@@ -94,14 +114,14 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
                 (row.get("litellm_params") or {}).get("order", 1),
             ),
         )["model_info"]["id"]
-        for credential in credentials
+        for bucket in buckets
     }
-    states = health_many(health, [canaries[c] for c in credentials])
+    states = health_many(health, [canaries[b] for b in buckets])
 
     actions: list[dict] = []
-    for credential, state in zip(credentials, states):
-        group = groups[credential]
-        if state == "budget_exceeded":
+    for bucket, state in zip(buckets, states):
+        group = groups[bucket]
+        if state in ("budget_exceeded", "credits_exhausted"):
             for row in group:
                 info = row.get("model_info") or {}
                 deployment = info.get("id")
@@ -130,7 +150,7 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
                 actions.append({
                     "model": row["model_name"], "deployment": deployment,
                     "action": "adopted" if was_blocked else "blocked",
-                    "reason": "budget_exceeded",
+                    "reason": state,
                 })
         elif state == "ok":
             for row in group:
@@ -239,6 +259,8 @@ STRUCTURE_MARKER = "auto_pool_structure_blocked"
 STRUCTURE_ERRORS = (
     "unexpected model name format",
     "model not found",
+    "model_not_found",
+    "unknown provider for model",
     "no such model",
     "invalid model",
     "does not exist",

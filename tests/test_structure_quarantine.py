@@ -35,6 +35,14 @@ class StructureErrorTest(unittest.TestCase):
     def test_a_rate_limit_is_not_structural(self):
         self.assertFalse(quarantine.structure_error("429 rate limit exceeded"))
 
+    def test_unknown_provider_for_model_and_model_not_found_are_structural(self):
+        self.assertTrue(quarantine.structure_error(
+            'litellm.NotFoundError: OpenAIException - unknown provider for model grok-3'
+        ))
+        self.assertTrue(quarantine.structure_error(
+            '{"error":{"code":"model_not_found","message":"unknown model"}}'
+        ))
+
     def test_a_cooldown_is_not_structural(self):
         self.assertFalse(quarantine.structure_error("deployment is cooling down"))
 

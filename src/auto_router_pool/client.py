@@ -217,8 +217,9 @@ CAUSE_RULES = (
     ("auth_unavailable",
      ("auth_unavailable", "no auth available", "unauthorized", "authentication")),
     ("credits_exhausted",
-     ("insufficient_credits", "no credits", "no available platform credits",
-      "credit balance", "out of credits", "payment required")),
+     ("insufficient_credits", "insufficient credits", "openrouter_credits",
+      "no credits", "no available platform credits", "credit balance",
+      "out of credits", "payment required", "spending-limit")),
     ("model_not_found",
      ("model_not_found", "does not exist", "not found")),
     ("usage_limit",
@@ -313,6 +314,10 @@ def deployment_health_detail(
         # that outrank a budget.
         if budget_exceeded(error) and not explicit_limit(error):
             return "budget_exceeded", error
+        if not explicit_limit(error) and (
+            failure_cause(result.get("error_status"), error) == "credits_exhausted"
+        ):
+            return "credits_exhausted", error
         if rate_limited(error, numeric=False):
             return "rate_limited", error
         # The report answered 429 itself: a bare ``429`` string is not a rate
@@ -341,6 +346,10 @@ def deployment_health_detail(
             return "rate_limited", text[:400]
         if budget_exceeded(text):
             return "budget_exceeded", text[:400]
+        if not (status == 429 and explicit_limit(text)) and (
+            failure_cause(status, text) == "credits_exhausted"
+        ):
+            return "credits_exhausted", text[:400]
         if status == 429 and rate_limited(text, numeric=False):
             return "rate_limited", text[:400]
         if status == 429:

@@ -472,3 +472,27 @@ only when `/model/info` cannot be read).
 over 20 minutes while mixing live traffic into fixture assertions. Always stub
 `spend_logs.fetch` with the fixture's `/spend/logs/v2` rows when running
 `RefreshTest` cases in isolation.
+
+## Mixed credentials split budget checks by declared price, not suffix
+
+OpenRouter returned HTTP 402 `Insufficient credits` (`openrouter_credits`) on
+paid routes such as `deepseek-chat` and `command-r7b-12-2024`, while zero-cost
+routes on the same `OpenRouter` credential continued to answer or 429.
+`client.CAUSE_RULES` now classifies `insufficient credits`, `openrouter_credits`
+and `spending-limit` as `credits_exhausted` (keeping `budget_exceeded` strictly
+for LiteLLM key budgets), `client.deployment_health_detail` surfaces
+`credits_exhausted`, and `quarantine.budget_sweep` partitions each credential
+by `(credential, _billing_class(row))` derived from `model_info` token prices
+(both `0` = `free`, everything else = `paid`, never reading a `:free` suffix).
+
+## Upstream `unknown provider for model` is a structural rejection
+
+CLIProxyAPI answered `HTTP 400 {"error":{"message":"unknown provider for model
+grok-3","code":"model_not_found"}}` for `grok-3-mini`'s three unblocked
+deployments (`openai/grok-3`), yet `live-fallbacks` chose `grok-3-mini` as the
+terminal fallback for 407 groups because `STRUCTURE_ERRORS` lacked
+`"unknown provider for model"` and `"model_not_found"`. Keep `NOT ILIKE
+'%%unknown provider%%'` in `SPEND_FAILURE_QUERY` (so bare-name caller errors
+never ban healthy siblings), but treat those exact upstream strings on a
+deployment-scoped health probe as structural rejections in
+`quarantine.STRUCTURE_ERRORS`.
