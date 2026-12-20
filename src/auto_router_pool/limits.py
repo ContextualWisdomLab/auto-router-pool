@@ -362,9 +362,11 @@ def is_router(row: dict) -> bool:
     from .tiers import ROUTERS
 
     params = row.get("litellm_params") or {}
+    model = str(params.get("model") or "")
     return (
         row.get("model_name") in ROUTERS
         or isinstance(params.get("complexity_router_config"), dict)
+        or model.startswith("auto_router/")
     )
 
 

@@ -14,8 +14,8 @@ from pathlib import Path
 
 from .cli import Settings
 from .client import Client, models
+from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, row_kind
-from .tiers import ROUTERS
 
 FAMILIES = (("gpt-", "openai"), ("claude-", "anthropic"),
             ("gemini-", "gemini"), ("grok-", "xai"))
@@ -81,11 +81,20 @@ def usable(name: str, facts: dict, kind: str = "chat") -> bool:
     return kind != "chat" or fact["window"] >= MIN_INPUT_TOKENS
 
 
+def _router_names(rows: list[dict]) -> set[str]:
+    """Public group names of complexity routers declared in ``rows``."""
+    return {
+        str(row["model_name"])
+        for row in rows
+        if is_router(row) and row.get("model_name")
+    }
+
+
 def tier_members(rows: list[dict]) -> set[str]:
     """Models the managed routers can actually select."""
     members: set[str] = set()
     for row in rows:
-        if row["model_name"] not in ROUTERS:
+        if not is_router(row):
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         for names in (config.get("tiers") or {}).values():
@@ -108,7 +117,7 @@ def tier_handoffs(rows: list[dict], catalog: dict | None = None) -> dict[str, li
     out: dict[str, list[str]] = {}
     kinds = group_kinds(rows, catalog)
     for row in rows:
-        if row["model_name"] not in ROUTERS:
+        if not is_router(row):
             continue
         config = (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         tiers = config.get("tiers") or {}
@@ -172,6 +181,7 @@ def choose_terminal(
     """Pick the last-resort model of one family, with the facts behind it."""
     facts = group_facts(rows)
     kinds = group_kinds(rows, catalog)
+    routers = _router_names(rows)
     used = {family(name) for name in solvers}
 
     def qualifies(name: str) -> bool:
@@ -180,7 +190,8 @@ def choose_terminal(
             kinds.get(name, "chat") == kind
             and usable(name, facts, kind)
             and name not in solvers
-            and not name.startswith(("__", "auto"))
+            and name not in routers
+            and not name.startswith("__")
         )
 
     candidates = [name for name in facts if qualifies(name)]
@@ -230,6 +241,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
     """
     facts = group_facts(rows)
     kinds = group_kinds(rows, catalog)
+    routers = _router_names(rows)
     members = tier_members(rows)
     handoffs = tier_handoffs(rows, catalog)
     skip = set(exclude) | set(terminals.values())
@@ -266,7 +278,8 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
                 and name not in skip
                 and name not in members
                 and name not in sources
-                and not name.startswith(("__", "auto"))
+                and name not in routers
+                and not name.startswith("__")
             ),
             key=rank,
         )
@@ -369,13 +382,14 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
     # the registry but has no fallback is a dead end for a direct caller. These
     # late chains target only non-sources or the resort, so they cannot close
     # a cycle through an existing chain.
+    routers = _router_names(rows)
     deployed_chat = {
         name for name, fact in facts.items()
         if fact["total"] > 0
         and kinds.get(name, "chat") == "chat"
         and name not in aliases
-        and name not in ROUTERS
-        and not name.startswith(("__", "auto"))
+        and name not in routers
+        and not name.startswith("__")
     }
     existing_sources = set(wanted_chains) | set(terminals.values()) | set(aliases)
     existing_targets = {
@@ -409,8 +423,8 @@ def sanitize(rows: list[dict], settings: dict, prices: dict, incumbent: str | No
                 and name != terminal
                 and name not in existing_sources
                 and name not in missing_sources
-                and name not in ROUTERS
-                and not name.startswith(("__", "auto"))
+                and name not in routers
+                and not name.startswith("__")
             ),
             key=rank,
         )

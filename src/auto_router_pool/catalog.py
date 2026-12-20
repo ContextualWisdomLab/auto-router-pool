@@ -41,7 +41,17 @@ MAX_DEPLOYMENTS = 1024
 
 DECISION_WORDS = ("decision model", "systemone")
 SEARCH_ENDPOINT = "/v1/search"
-ROUTING_SUFFIXES = ("-openrouter", "-nim")
+ROUTING_SUFFIXES = (
+    "-openrouter",
+    "-nim",
+    "-experiential",
+    "-experientiallabs",
+    "-cliproxy",
+    "-cliproxyapi",
+    "-vertex",
+    "-bedrock",
+    "-azure",
+)
 COMPATIBLE = {"openai", "xai", "moonshot", "deepseek", "zai", "cognition"}
 PUBLISHERS = {
     "openai": ("OpenAI", "openai"), "anthropic": ("Anthropic", "anthropic"),

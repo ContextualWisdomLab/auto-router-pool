@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -562,14 +563,20 @@ def _patch_body(change: dict, *, rollback: bool = False) -> dict:
     return body
 
 
-def apply(client, changes: list[dict]):
-    """Patch every changed router, then re-read and verify; roll back on drift."""
-    for change in changes:
-        client.patch(f"/model/{change['id']}/update", _patch_body(change))
+# Multi-replica LiteLLM gateways reload DB model changes on a ~30s timer
+# (PROXY_CONFIG_RELOAD_INTERVAL_SECONDS). A single GET /model/info right after
+# PATCH can land on a sibling replica that has not synced yet and cause a false
+# rollback; bounded retries cover one reload cycle without sleeping on fast
+# single-replica or fake clients.
+VERIFY_DELAYS = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0)
 
-    after = {row["model_name"]: row for row in client.get("/model/info").get("data", [])}
+
+def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
+    """Return router/field drift markers between ``after`` and ``changes``."""
+    drift: list[str] = []
     for change in changes:
-        got = after.get(change["model_name"], {})
+        name = change["model_name"]
+        got = after.get(name, {})
         if "config" in change:
             actual = got.get("litellm_params", {}).get("complexity_router_config", {})
             classifier = change.get("classifier")
@@ -581,21 +588,61 @@ def apply(client, changes: list[dict]):
                             "classifier_fallback")
                 if key in change["config"]
             )
-            if contract_drift or actual.get("tiers") != change["config"]["tiers"] or (
-                classifier
-                and classifier_shape(actual)
-                != (classifier["type"], classifier["model"])
+            if contract_drift:
+                drift.append(f"{name}:contract")
+            if actual.get("tiers") != change["config"]["tiers"]:
+                drift.append(f"{name}:tiers")
+            if classifier and classifier_shape(actual) != (
+                classifier["type"], classifier["model"]
             ):
-                for old in changes:
-                    client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
-                raise RuntimeError("verification failed; rolled back")
+                drift.append(f"{name}:classifier")
         if "model_info" in change:
             if (got.get("model_info") or {}).get("max_input_tokens") != change["model_info"][
                 "max_input_tokens"
             ]:
-                for old in changes:
-                    client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
-                raise RuntimeError("verification failed; rolled back")
+                drift.append(f"{name}:max_input_tokens")
+    return drift
+
+
+def apply(
+    client,
+    changes: list[dict],
+    *,
+    verify_delays: tuple[float, ...] | None = None,
+    sleep=time.sleep,
+):
+    """Patch every changed router, then re-read and verify; roll back on drift."""
+    applied: list[dict] = []
+    for change in changes:
+        result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
+        if isinstance(result, dict) and result.get("error_status") is not None:
+            for old in applied:
+                client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
+            raise RuntimeError(
+                f"patch failed for {change['model_name']}: "
+                f"error_{result['error_status']}; rolled back"
+            )
+        applied.append(change)
+
+    delays = (
+        VERIFY_DELAYS
+        if verify_delays is None and isinstance(getattr(client, "base", None), str)
+        else tuple(verify_delays or ())
+    )
+    drift: list[str] = []
+    for attempt in range(len(delays) + 1):
+        payload = client.get("/model/info")
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        after = {row["model_name"]: row for row in rows if isinstance(row, dict)}
+        drift = _verify_drift(after, changes)
+        if not drift:
+            return
+        if attempt < len(delays):
+            sleep(delays[attempt])
+
+    for old in changes:
+        client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
+    raise RuntimeError(f"verification failed ({', '.join(drift)}); rolled back")
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:

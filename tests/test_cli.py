@@ -662,6 +662,24 @@ class BudgetSignalTest(unittest.TestCase):
 
         self.assertEqual(client.deployment_health(OpenRouter402(), "m"), "credits_exhausted")
 
+    def test_subscription_required_is_classified_as_credits_exhausted(self):
+        class MistralSub402:
+            def get(self, path, timeout=None):
+                return {
+                    "error_status": 503,
+                    "error_body": {
+                        "healthy_endpoints": [],
+                        "unhealthy_endpoints": [{
+                            "error": (
+                                "litellm.APIError: APIError: OpenAIException - "
+                                "You need a subscription to access this API."
+                            )
+                        }],
+                    },
+                }
+
+        self.assertEqual(client.deployment_health(MistralSub402(), "m"), "credits_exhausted")
+
 
 class TriageTest(unittest.TestCase):
     def test_blocks_only_the_intermittent_deployment(self):

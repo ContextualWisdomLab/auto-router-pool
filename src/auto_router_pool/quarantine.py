@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import jsonstore
 from .extra_catalogs import litellm_container, retired_names
+from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, batch_models, input_window
 
 MARKER = "auto_pool_quarantined"
@@ -83,6 +84,50 @@ def _billing_class(row: dict) -> str:
     return "paid"
 
 
+BUDGET_CANARY_LIMIT = 3
+DEFINITIVE_BUDGET_STATES = frozenset(
+    {"ok", "budget_exceeded", "credits_exhausted", "rate_limited"}
+)
+
+
+def _budget_canaries(group: list[dict], limit: int = BUDGET_CANARY_LIMIT) -> list[str]:
+    """Choose ordered fallback canaries for a credential billing bucket.
+
+    A mis-registered audio or OCR model labeled ``mode=chat`` (e.g.,
+    ``deepgram-nova-2`` or ``mistral-ocr-3``) answers 400 ``unhealthy`` and
+    previously masked credential-wide credit exhaustion for hundreds of live
+    chat models. Prefer real chat models declaring the pool context floor, and
+    keep up to ``limit`` distinct groups so an inconclusive ``unhealthy``
+    answer falls through to another model in the same bucket.
+    """
+    ordered = sorted(
+        group,
+        key=lambda row: (
+            str((row.get("model_info") or {}).get("mode") or "chat")
+            not in ("chat", "completion"),
+            input_window(
+                [row], str(row.get("model_name") or ""), include_blocked=True
+            ) < MIN_INPUT_TOKENS,
+            bool((row.get("model_info") or {}).get("blocked")),
+            (row.get("litellm_params") or {}).get("order", 1),
+            str(row.get("model_name") or ""),
+            str((row.get("model_info") or {}).get("id") or ""),
+        ),
+    )
+    selected: list[str] = []
+    seen_groups: set[str] = set()
+    for row in ordered:
+        name = str(row.get("model_name") or "")
+        identifier = (row.get("model_info") or {}).get("id")
+        if not identifier or name in seen_groups:
+            continue
+        seen_groups.add(name)
+        selected.append(identifier)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
 def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
     """Align credential billing buckets with LiteLLM's budget/credit verdict.
 
@@ -104,19 +149,25 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
             groups.setdefault((credential, _billing_class(row)), []).append(row)
 
     buckets = sorted(groups)
-    canaries = {
-        bucket: min(
-            groups[bucket],
-            key=lambda row: (
-                str((row.get("model_info") or {}).get("mode") or "chat")
-                not in ("chat", "completion"),
-                bool((row.get("model_info") or {}).get("blocked")),
-                (row.get("litellm_params") or {}).get("order", 1),
-            ),
-        )["model_info"]["id"]
-        for bucket in buckets
-    }
-    states = health_many(health, [canaries[b] for b in buckets])
+    canary_lists = {bucket: _budget_canaries(groups[bucket]) for bucket in buckets}
+    states_by_bucket: dict[tuple[str, str], str] = {}
+    pending = list(buckets)
+    for round_index in range(BUDGET_CANARY_LIMIT):
+        round_buckets = [
+            bucket for bucket in pending if round_index < len(canary_lists[bucket])
+        ]
+        if not round_buckets:
+            break
+        round_states = health_many(
+            health, [canary_lists[bucket][round_index] for bucket in round_buckets]
+        )
+        next_pending: list[tuple[str, str]] = []
+        for bucket, state in zip(round_buckets, round_states):
+            states_by_bucket[bucket] = state
+            if state not in DEFINITIVE_BUDGET_STATES:
+                next_pending.append(bucket)
+        pending = next_pending
+    states = [states_by_bucket.get(bucket, "unknown") for bucket in buckets]
 
     actions: list[dict] = []
     for bucket, state in zip(buckets, states):
@@ -817,7 +868,8 @@ def _eligible_live_models(rows: list[dict]) -> set[str]:
         for row in rows
         if not (row.get("model_info") or {}).get("blocked")
         and str((row.get("model_info") or {}).get("mode") or "chat") in ("chat", "completion")
-        and not str(row.get("model_name") or "").startswith(("__", "auto"))
+        and not is_router(row)
+        and not str(row.get("model_name") or "").startswith("__")
     ]
     names = {row["model_name"] for row in eligible} - set(batch_models(rows))
     return {name for name in names if input_window(eligible, name) >= MIN_INPUT_TOKENS}

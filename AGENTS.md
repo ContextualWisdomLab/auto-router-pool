@@ -552,4 +552,52 @@ and the target CPU supports the required ONNX instructions.
 `ResourceWarning`. Also removed unused `linked_population` (`F841`), replaced
 assigned lambdas in `tests/test_quarantine.py` (`E731`), fixed the regex raw
 string in `tests/test_assign.py` (`SyntaxWarning`), and added `"unavailable for
-free"` to `quarantine.STRUCTURE_ERRORS` (`particle-1-openrouter`).
+free"` to `quarantine.STRUCTURE_ERRORS`.
+
+## Normalize provider-suffixed groups into their canonical group, never block or leave them suffixed
+
+Provider suffixes (`-openrouter`, `-nim`, `-experiential`, `-experientiallabs`,
+`-cliproxy`, `-cliproxyapi`, `-vertex`, `-bedrock`, `-azure`) are routing
+labels, not model identity. Previously `maintenance.routing_suffix_pass`
+emitted `skipped_collision` whenever the bare canonical group already existed,
+which left `particle-1-openrouter` (`682c8da1`) stranded outside `particle-1`
+(`362bb8a0`) instead of normalizing it. `routing_suffix_pass` now merges any
+same-mode deployment into the existing canonical group (`merged=True`, matching
+`case_normalize_pass` and `rename_numeric_suffix_groups`) and skips only a
+router collision or an incompatible `mode`.
+
+## Retry multi-replica `/model/info` readback before rolling back router updates
+
+LiteLLM runs three replicas behind Traefik with
+`PROXY_CONFIG_RELOAD_INTERVAL_SECONDS = 30`. `apply.apply()` previously ignored
+`client.patch` error responses and performed a single immediate `GET /model/info`
+readback, so a readback landing on a sibling replica before DB reload triggered
+false rollbacks (`verification failed; rolled back`) on consecutive live
+refreshes (`07:56:34Z` and `08:24:50Z`). `apply.apply()` now checks every PATCH
+response immediately, retries readback across `VERIFY_DELAYS` (31.5s total) on
+real HTTP clients until convergence, and reports the exact drifted router and
+field (`<router>:<field>`) if drift persists.
+
+## Pick real chat canaries and fall through on inconclusive `unhealthy` in `budget_sweep`
+
+`quarantine.budget_sweep` previously picked one canary per `(credential,
+billing_class)` bucket solely by `(mode, blocked, order)`. Because `mistral-ocr-3`
+(`400 invalid model`) and `deepgram-nova-2` (`400 does not serve chat`) were
+mislabeled `mode=chat` with `max_input_tokens=None`, they returned `unhealthy`
+and masked credential-wide exhaustion for 32 Mistral deployments (`402 You need
+a subscription to access this API.`) and 173 unblocked `experientiallabs-shared`
+deployments (`-5.79` credits). `budget_sweep` now prefers rows declaring
+`>= MIN_INPUT_TOKENS` and falls through up to 3 distinct-group canaries whenever
+a probe returns an inconclusive `unhealthy`/`unknown` verdict; `client.CAUSE_RULES`
+also classifies `"you need a subscription"` / `"subscription to access"` as
+`credits_exhausted`.
+
+## Detect routers structurally in `live.py`, `maintenance.py`, and `quarantine.py`
+
+Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
+`live.py` (`tier_members`, `tier_handoffs`, `choose_terminal`, `required`,
+`sanitize`), `maintenance.py` (`routing_suffix_pass`, `case_normalize_pass`,
+`sync_prices`, `exempt_router_cooldowns`), and `quarantine.py`
+(`_eligible_live_models`). All now classify complexity routers structurally via
+`limits.is_router(row)` (which checks `complexity_router_config` and
+`auto_router/` in addition to known labels).
