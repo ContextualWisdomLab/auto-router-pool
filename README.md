@@ -957,6 +957,9 @@ These reads do not fetch, pull, install or run a gateway task. Compare
 the checkout immediately before the CLI starts, and `after` is the checkout when the wrapper exits (normally the same post-fast-forward revision); for pull runs it is
 the checkout before the fetch. A lock timeout or abrupt stop can leave the
 prior receipt, so check timestamps, not just the file's existence.
+If a recorded gateway run receives `TERM` or `INT` while starting or running
+its task, the wrapper stops and waits for the task if it started, then records
+`failed` with exit code `143` or `130`, respectively.
 `completed` means the wrapper exited normally. It does not establish
 which scheduler launched it, a changed routing map, or deployment success.
 For that, require [scheduled configuration readback](docs/promotion-runbook.md).

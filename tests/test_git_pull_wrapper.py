@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -368,6 +369,54 @@ class GitPullWrapperTest(unittest.TestCase):
                 self.assertEqual(self.receipt(script)["status"], "failed")
                 self.assertEqual(self.head(self.work), local)
                 self.assert_no_private_fetch_refs()
+
+    def test_signal_during_gateway_launch_does_not_orphan_child(self):
+        """TERM after launch but before PID capture reaps the child and records failure."""
+        started = self.base / "launch-race-child"
+        # The DEBUG hook runs before the PID assignment in both versions.
+        # Wait for the child to enter Python before signaling the wrapper.
+        harness = r"""
+source scripts/tick-receipt.sh
+tick_file=.git/auto-router-pool-gateway.receipt
+tick_begin || exit 1
+started=$1
+set -T
+trap '
+    if [[ "$BASH_COMMAND" == "tick_child=\$!" ]]; then
+        trap - DEBUG
+        for ((i = 0; i < 200; i++)); do
+            [[ -s "$started" ]] && break
+            sleep .01
+        done
+        [[ -s "$started" ]] || exit 99
+        kill -TERM "$$"
+    fi
+' DEBUG
+tick_run "$2" -c 'import os, signal; print(os.getpid(), flush=True); signal.pause()' > "$started"
+"""
+        with subprocess.Popen(
+            ["bash", "-c", harness, "launch-race", str(started), sys.executable],
+            cwd=self.work,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as proc:
+            try:
+                rc = proc.wait(timeout=10)
+                self.assertTrue(started.exists(), "CLI did not start")
+                pid = int(started.read_text())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                self.assertEqual(rc, 143)
+            finally:
+                # Also clean up the orphan when running against the old wrapper.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        row = self.receipt("gateway-task.sh")
+        self.assertEqual((row["status"], row["exit_code"]), ("failed", "143"))
 
     def test_terminating_recorded_gateway_cannot_publish_success(self):
         started = self.base / "fake-gateway-started"

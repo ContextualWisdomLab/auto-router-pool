@@ -82,6 +82,10 @@ tick_validate_fetch() {
 
 tick_stop() {
     local code="$1"
+    if [[ -z "${tick_child:-}" ]]; then
+        tick_pending="$code"
+        return
+    fi
     trap '' TERM INT
     kill -TERM "$tick_child" 2>/dev/null || :
     wait "$tick_child" 2>/dev/null || :
@@ -89,11 +93,14 @@ tick_stop() {
 }
 
 tick_run() {
-    local code
-    "$@" &
-    tick_child=$!
+    local code tick_child= tick_pending=
+    # If signaled during launch, defer cleanup until $! has been captured.
     trap 'tick_stop 143' TERM
     trap 'tick_stop 130' INT
+    if [[ -n "$tick_pending" ]]; then exit "$tick_pending"; fi
+    "$@" &
+    tick_child=$!
+    if [[ -n "$tick_pending" ]]; then tick_stop "$tick_pending"; fi
     wait "$tick_child"
     code=$?
     trap - TERM INT
