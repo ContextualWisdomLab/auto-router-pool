@@ -1511,7 +1511,11 @@ def _run_locked(args, settings: Settings) -> int:
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
-        # when a selected model is actually unavailable.
+        # when a selected model is actually unavailable. Observed router RPM
+        # demand is intentionally not scanned on this fast path to avoid a
+        # full spend-log query every watch tick; gradual demand shifts are
+        # re-evaluated on scheduled full --refresh-scores --apply runs (or any
+        # replan triggered by drift, catalogue changes, or classifier failure).
         # A media tier is judged by its own modality; a chat probe of an image
         # or video group can only fail, and would make the watcher re-plan on
         # every tick.
