@@ -7,7 +7,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .catalog import strip_routing_suffix
+from .catalog import is_anthropic_provider, strip_routing_suffix
 from .pool import decision_classifier, row_kind
 from . import contracts
 from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, build, publishable
@@ -370,7 +370,14 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             continue
         # The solver certified these exact rungs. Provider support can refuse a
         # plan, never move a member to an unmeasured nearby rung during encoding.
-        tiers, configs = build(tier_map)
+        native_reasoning = {
+            str(item.get("model_name") or "")
+            for item in rows
+            if isinstance(item, dict)
+            and is_anthropic_provider(item.get("litellm_params") or {})
+            and item.get("model_name")
+        }
+        tiers, configs = build(tier_map, native_reasoning_models=native_reasoning)
         changed_rungs = [
             tier for tier, entries in tier_map.items()
             if [(strip_routing_suffix(model), effort or None) for model, effort in entries]

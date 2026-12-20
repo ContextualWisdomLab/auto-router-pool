@@ -636,6 +636,24 @@ class BuildTest(unittest.TestCase):
     def test_unsupported_xhigh_moves_to_max(self):
         self.assertEqual(tiers.clamp_effort("xhigh", {"low", "high", "max"}), "max")
 
+    def test_native_reasoning_model_omits_allowed_openai_params(self):
+        tier_map = {"COMPLEX": [("claude-sonnet-5-5-high", "high"), ("other", "high")]}
+        _, configs = tiers.build(
+            tier_map,
+            native_reasoning_models={"claude-sonnet-5-5-high"},
+        )
+        self.assertEqual(
+            configs["COMPLEX"][0]["litellm_params"],
+            {"reasoning_effort": "high"},
+        )
+        self.assertEqual(
+            configs["COMPLEX"][1]["litellm_params"],
+            {
+                "reasoning_effort": "high",
+                "allowed_openai_params": ["reasoning_effort"],
+            },
+        )
+
     def test_single_micro_model_still_builds(self):
         routers = tiers.routers("p", "m", "b", "r", ("only-one",))
         for entries in routers["auto"].values():

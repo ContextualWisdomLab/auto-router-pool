@@ -476,6 +476,25 @@ class DropTest(unittest.TestCase):
                   "additional_drop_params": [catalog.DROP_PARAM]}
         self.assertIs(catalog.prompt_cache_drop(params), params)
 
+    def test_anthropic_strips_reasoning_effort_from_allowed_openai_params(self):
+        params = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "custom_llm_provider": "anthropic",
+            "allowed_openai_params": ["reasoning_effort", "stream"],
+        }
+        updated = catalog.reasoning_effort_allowed(
+            params, {"supports_reasoning": True},
+        )
+        self.assertEqual(updated["allowed_openai_params"], ["stream"])
+        clean = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "custom_llm_provider": "anthropic",
+        }
+        self.assertIs(
+            catalog.reasoning_effort_allowed(clean, {"supports_reasoning": True}),
+            clean,
+        )
+
 
 class FakeClient:
     def __init__(self):

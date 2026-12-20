@@ -381,6 +381,15 @@ def prompt_cache_drop(params: dict) -> dict:
     return {**params, "additional_drop_params": drop + [DROP_PARAM]}
 
 
+def is_anthropic_provider(params: dict) -> bool:
+    """Whether a deployment routes through LiteLLM's native Anthropic transport."""
+    provider = str(params.get("custom_llm_provider") or "").strip().lower()
+    if provider == "anthropic":
+        return True
+    model = str(params.get("model") or "").strip().lower()
+    return model.startswith("anthropic/")
+
+
 def reasoning_effort_allowed(params: dict, info: dict) -> dict:
     """Let LiteLLM pass ``reasoning_effort`` when metadata declares it.
 
@@ -390,17 +399,33 @@ def reasoning_effort_allowed(params: dict, info: dict) -> dict:
     Registering that metadata without allowing the parameter leaves a tier
     whose every request fails. An explicit ``supported_openai_params`` list
     without ``reasoning_effort`` is negative evidence and stays respected.
+
+    Native Anthropic deployments are the exception: LiteLLM already translates
+    ``reasoning_effort`` into ``thinking`` / ``output_config.effort`` on that
+    transport, and putting ``reasoning_effort`` in ``allowed_openai_params``
+    triggers ``apply_openai_param_overrides`` to also forward the raw field
+    verbatim, which Anthropic rejects with ``400 Extra inputs are not
+    permitted``. Strip it there instead of adding it.
     """
+    allowed = [
+        item for item in (params.get("allowed_openai_params") or [])
+        if isinstance(item, str)
+    ]
+    if is_anthropic_provider(params):
+        if REASONING_PARAM not in allowed:
+            return params
+        return {
+            **params,
+            "allowed_openai_params": [
+                item for item in allowed if item != REASONING_PARAM
+            ],
+        }
     declared = info.get("supported_openai_params")
     if isinstance(declared, list) and declared:
         if REASONING_PARAM not in {str(item) for item in declared}:
             return params
     elif info.get("supports_reasoning") is not True and not info.get("reasoning_effort_levels"):
         return params
-    allowed = [
-        item for item in (params.get("allowed_openai_params") or [])
-        if isinstance(item, str)
-    ]
     if REASONING_PARAM in allowed:
         return params
     return {**params, "allowed_openai_params": allowed + [REASONING_PARAM]}
