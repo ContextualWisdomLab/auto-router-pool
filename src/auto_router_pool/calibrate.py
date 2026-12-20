@@ -207,7 +207,7 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
         from .spend_logs import fetch
 
         mode = db if isinstance(db, str) else "all"
-        limit = 5000 if mode == "calibrate" else (12000 if mode == "limits" else 4000)
+        limit = 5000 if mode == "calibrate" else (12000 if mode in ("limits", "reliability") else 4000)
         entries = fetch(days=days, models=models, limit=limit, mode=mode)
         if entries is None:
             return [], "db_unavailable"
@@ -332,7 +332,20 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
     from .assign import reliability
     from .limits import log_mix, observed_deployment_limits, observed_limits
 
-    result["groups"] = reliability(entries)
+    # The calibration slice keeps only rows carrying an effort reading, and a
+    # failed request never carries one: computing the rates from it measured a
+    # window that logged one failure per success as 100% reliable. The DB path
+    # therefore reads the rates from a separate slice of the same window that
+    # keeps every row; the HTTP payload already contains the failures.
+    rates = entries
+    if db:
+        rates, rates_error = fetch_logs(
+            client, days=days, max_pages=max_pages_per_model,
+            models=chosen or None, db="reliability",
+        )
+        if rates_error and not error:
+            error = rates_error
+    result["groups"] = reliability(rates)
     # What a run of this traffic costs in tokens, measured from the same rows:
     # the pool prices candidates with it instead of a written-down mix.
     result["token_mix"] = log_mix(entries)
