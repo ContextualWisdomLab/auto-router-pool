@@ -643,6 +643,25 @@ class BudgetSignalTest(unittest.TestCase):
         ):
             self.assertFalse(client.budget_exceeded(text), text)
 
+    def test_openrouter_402_is_classified_as_credits_exhausted(self):
+        class OpenRouter402:
+            def get(self, path, timeout=None):
+                return {
+                    "error_status": 503,
+                    "error_body": {
+                        "healthy_endpoints": [],
+                        "unhealthy_endpoints": [{
+                            "error": (
+                                'litellm.APIError: OpenrouterException - '
+                                '{"error":{"message":"Insufficient credits.",'
+                                '"code":402,"metadata":{"limit_source":"openrouter_credits"}}}'
+                            )
+                        }],
+                    },
+                }
+
+        self.assertEqual(client.deployment_health(OpenRouter402(), "m"), "credits_exhausted")
+
 
 class TriageTest(unittest.TestCase):
     def test_blocks_only_the_intermittent_deployment(self):
