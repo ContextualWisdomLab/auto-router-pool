@@ -2758,6 +2758,10 @@ def _run_locked(args, settings: Settings) -> int:
 
         effective_rows = rows
         if args.apply and (changes or limits_pending):
+            # Mark pending before any deployment limit PATCH so --watch never
+            # skips recovery if a partial limit write fails or re-plan
+            # validation rejects after limits have already been written.
+            pending_path.touch()
             # Apply deployment limit updates before publishing router configs so
             # LLM classifier selection sees the exact RPM limits that actually
             # succeeded in this run (failed PATCHes never count as live capacity).
@@ -2832,7 +2836,7 @@ def _run_locked(args, settings: Settings) -> int:
             output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
     except (ValueError, RuntimeError) as error:
-        print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
+        print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
         return 1
 
     clock.mark("routing")
