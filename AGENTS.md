@@ -603,3 +603,22 @@ Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
 (`_eligible_live_models`). All now classify complexity routers structurally via
 `limits.is_router(row)` (which checks `complexity_router_config` and
 `auto_router/` in addition to known labels).
+
+## Never wipe `auto_router/*` deployments before DB awaits in LiteLLM `clear_cache()`
+
+LiteLLM v1.108.3's `model_management_endpoints.clear_cache()` deleted every
+`auto_router/*` deployment (`auto`, `auto-classify`, `auto-strix`,
+`auto-advisor`) and popped its strategy registries *before* awaiting PostgreSQL
+inside `proxy_config.add_deployment_locked()`. Because `add_deployment_locked`
+takes 1-3 seconds across DB fetches for 1,100+ models, every single
+`/model/block`, `/model/unblock`, or `PATCH /model/{id}/update` created a 1-3s
+data-plane blackout where concurrent `model=auto` requests hit
+`Router._common_checks_available_deployment` and failed with `400 You passed in
+model=auto. There are no healthy deployments for this model` (46 hits during a
+single `budget_sweep` run). `Router.upsert_deployment` already calls
+`_unregister_pre_routing_strategy_for_deployment` and `add_deployment`
+synchronously with zero awaits when a router row actually changes.
+`~/.config/agent-gateway/db_settings_bootstrap.py` now patches `clear_cache` on
+both `model_management_endpoints` and `model_access_group_management_endpoints`
+at worker startup so `clear_cache` delegates directly to
+`add_deployment_locked` without pre-wiping `auto_router/*` deployments.
