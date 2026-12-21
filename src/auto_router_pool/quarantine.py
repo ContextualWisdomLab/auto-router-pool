@@ -1453,6 +1453,8 @@ def probe_codex_oauth_quota(
     open_fn = opener or urllib.request.urlopen
     accounts: list[dict] = []
     paid_present = False
+    unverified = 0
+    unverified_paid = 0
     for path in sorted(oauth_dir.iterdir(), key=lambda p: p.name):
         if not path.is_file() or not path.name.endswith(".json"):
             continue
@@ -1485,20 +1487,32 @@ def probe_codex_oauth_quota(
                 body = response.read() if hasattr(response, "read") else b""
         except urllib.error.HTTPError as error:
             error.close()
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
             if file_plan not in ("", "free"):
                 paid_present = True
             continue
         except (OSError, urllib.error.URLError, TimeoutError):
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
             if file_plan not in ("", "free"):
                 paid_present = True
             continue
         try:
             payload = json.loads(body.decode("utf-8", "replace")) if body else {}
         except ValueError:
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
             if file_plan not in ("", "free"):
                 paid_present = True
             continue
         if not isinstance(payload, dict):
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
             if file_plan not in ("", "free"):
                 paid_present = True
             continue
@@ -1508,6 +1522,9 @@ def probe_codex_oauth_quota(
             paid_present = True
         rate_limit = payload.get("rate_limit")
         if not isinstance(rate_limit, dict):
+            unverified += 1
+            if plan_type != "free":
+                unverified_paid += 1
             continue
         primary = rate_limit.get("primary_window")
         if not isinstance(primary, dict):
@@ -1527,6 +1544,9 @@ def probe_codex_oauth_quota(
         )
         if not (has_allowed or has_limit_reached or has_used_percent):
             # Missing quota fields are inconclusive, not proof of exhaustion.
+            unverified += 1
+            if plan_type != "free":
+                unverified_paid += 1
             continue
         allowed = (
             raw_allowed
@@ -1547,7 +1567,13 @@ def probe_codex_oauth_quota(
             "reset_at": primary.get("reset_at"),
             "model_usage": model_usage,
         })
-    return {"accounts": accounts, "checked": len(accounts), "paid_present": paid_present}
+    return {
+        "accounts": accounts,
+        "checked": len(accounts),
+        "paid_present": paid_present,
+        "unverified": unverified,
+        "unverified_paid": unverified_paid,
+    }
 
 
 def probe_claude_oauth_quota(
@@ -1569,6 +1595,7 @@ def probe_claude_oauth_quota(
     )
     open_fn = opener or urllib.request.urlopen
     accounts: list[dict] = []
+    unverified = 0
     for path in sorted(oauth_dir.iterdir(), key=lambda p: p.name):
         if not path.is_file() or not path.name.endswith(".json"):
             continue
@@ -1601,14 +1628,18 @@ def probe_claude_oauth_quota(
                 body = response.read() if hasattr(response, "read") else b""
         except urllib.error.HTTPError as error:
             error.close()
+            unverified += 1
             continue
         except (OSError, urllib.error.URLError, TimeoutError):
+            unverified += 1
             continue
         try:
             payload = json.loads(body.decode("utf-8", "replace")) if body else {}
         except ValueError:
+            unverified += 1
             continue
         if not isinstance(payload, dict):
+            unverified += 1
             continue
         windows: dict[str, dict] = {}
         limit_reached = False
@@ -1627,6 +1658,7 @@ def probe_claude_oauth_quota(
             if float(util) >= 100.0 and (resets_dt is None or resets_dt > now_dt):
                 limit_reached = True
         if not windows:
+            unverified += 1
             continue
         accounts.append({
             "file": path.name,
@@ -1634,7 +1666,7 @@ def probe_claude_oauth_quota(
             "limit_reached": limit_reached,
             "windows": windows,
         })
-    return {"accounts": accounts, "checked": len(accounts)}
+    return {"accounts": accounts, "checked": len(accounts), "unverified": unverified}
 
 
 def probe_cliproxy_oauth_quotas(
@@ -1876,6 +1908,15 @@ def oauth_exhausted_deployment_ids(
                     return True
         return False
 
+    def _has_unverified_account(owner: str) -> bool:
+        section_key = "codex" if owner == "openai" else "claude"
+        section = quotas.get(section_key)
+        if not isinstance(section, dict):
+            return False
+        if owner == "openai" and bool(section.get("paid_present")):
+            return int(section.get("unverified_paid") or 0) > 0
+        return int(section.get("unverified") or 0) > 0
+
     provider_verified = {
         owner: _has_quota_evidence(owner)
         for owner in CLIPROXY_NATIVE_OAUTH_OWNERS
@@ -1883,6 +1924,11 @@ def oauth_exhausted_deployment_ids(
     exhausted: set[str] = set()
     for dep_id, upstream in live_cp_rows:
         owner = model_owners.get(upstream)
+        if not owner:
+            # Missing owner in a partial /models response must not erase prior exhaustion.
+            if dep_id in previous:
+                exhausted.add(dep_id)
+            continue
         if owner not in CLIPROXY_NATIVE_OAUTH_OWNERS:
             continue
         if not provider_verified.get(owner, False):
@@ -1892,7 +1938,10 @@ def oauth_exhausted_deployment_ids(
         if _upstream_quota_available(
             upstream, owner, quotas, now_dt=now_dt, model_scoped=True
         ) is None:
-            exhausted.add(dep_id)
+            # Do not declare brand-new provider exhaustion while another eligible
+            # account for that provider failed its probe and may still be open.
+            if not _has_unverified_account(owner) or dep_id in previous:
+                exhausted.add(dep_id)
     return exhausted
 
 

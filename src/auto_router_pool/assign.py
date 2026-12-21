@@ -1565,6 +1565,7 @@ def grow(
     unavailable=(),
     effort_support=None,
     tier_dimensions: dict | None = None,
+    quality_floors: dict | None = None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -1621,30 +1622,39 @@ def grow(
                 placed_any.append(here_any)
             if windows and model in windows:
                 window = windows[model] if window is None else min(window, windows[model])
-        if not placed:
-            placed = placed_any
-        if not placed:
+        if not placed_any:
             grown[tier] = kept
             continue
 
-        dimensions = sorted({name for rung in placed for name in _scores(rung)})
         declared = set((tier_dimensions or {}).get(tier) or ())
+        quality_keys = set((quality_floors or {}).keys())
+        dim_source = placed_any if declared else (placed or placed_any)
+        dimensions = sorted({name for rung in dim_source for name in _scores(rung)})
         if declared:
-            scoped = [name for name in dimensions if name in declared]
-            if scoped:
+            scoped = [name for name in dimensions if name in declared or name in quality_keys]
+            non_quality = [name for name in dimensions if name not in quality_keys]
+            if any(name in declared for name in scoped):
                 dimensions = scoped
-            elif any(name != "intel" for name in dimensions):
+            elif non_quality == ["intel"]:
+                dimensions = [name for name in dimensions if name == "intel" or name in quality_keys]
+            elif non_quality:
                 grown[tier] = kept
                 continue
         steps = bands_for(ladders, dimensions, band)
-        # The cell is the intersection of the members' own measured floors, one
-        # coordinate at a time: a candidate must sit inside every dimension of
-        # the tier, which is what "same score" means for a vector.
+        # The cell is the intersection of all kept members' own measured floors
+        # (including kept indexless members), one coordinate at a time: a candidate
+        # must sit inside every dimension of the tier, which is what "same score"
+        # means for a vector.
         target = {
-            name: min(_scores(rung)[name] for rung in placed if name in _scores(rung))
+            name: min(_scores(rung)[name] for rung in placed_any if name in _scores(rung))
             for name in dimensions
+            if any(name in _scores(rung) for rung in placed_any)
         }
         target = {name: value for name, value in target.items() if value is not None}
+        if quality_floors:
+            for metric, threshold in quality_floors.items():
+                existing = target.get(metric)
+                target[metric] = threshold if existing is None else max(existing, threshold)
         have = {model for model, _ in kept}
         # Growth is the same membership program over the same cell: the floor is
         # the tier's own vector, the band is each dimension's measured step, and
@@ -1659,11 +1669,16 @@ def grow(
         # cap as the initial admission: without it, a candidate the cap excluded
         # could re-enter here because it meets the score cell.
         cap = caps(tier) if callable(caps) else None
+        ceiling = {
+            name: target[name] + steps.get(name, 0.0)
+            for name in target
+            if name not in quality_keys or name in declared
+        } or None
         extra = members(
             rest, target, mix,
             allow=(lambda model: allow(tier, model)) if allow else None,
             free_models=free_models, slack=0.0,
-            ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
+            ceiling=ceiling,
             caps=cap,
             effort_support=effort_support,
             unavailable=unavailable,

@@ -1562,6 +1562,43 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
         models = [m for m, _ in grown["SIMPLE"]]
         self.assertIn("peer-code-only", models)
 
+    def test_grow_target_includes_kept_indexless_member_within_declared_dimensions(self):
+        ladders = {
+            "seed-indexed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 85.0}}},
+            "seed-indexless": {"max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"instruction": 80.0}}},
+            "peer-above-band": {"max": {"index": 65.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 90.0}}},
+            "aux-low": {"max": {"index": 30.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 30.0}}},
+            "aux-step": {"max": {"index": 35.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 35.0}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexed", "max"), ("seed-indexless", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            tier_dimensions={"SIMPLE": ("instruction",)},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertNotIn("peer-above-band", models)
+
+    def test_grow_preserves_independent_quality_floors_when_tier_dimensions_scoped(self):
+        ladders = {
+            "qualified": {"max": {"index": 50.0, "in": 1.0, "out": 1.0, "dims": {"code": 80.0, "agentic": 80.0, "suitability": 80.0}}},
+            "cheap-low": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0, "agentic": 80.0, "suitability": 79.0}}},
+            "unknown-suit": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0, "agentic": 80.0}}},
+            "better-suit": {"max": {"index": 50.0, "in": 0.5, "out": 0.5, "dims": {"code": 80.0, "agentic": 80.0, "suitability": 95.0}}},
+        }
+        grown = assign.grow(
+            {"T_CODE": [("qualified", "max")]},
+            ladders,
+            mix={"in": 20.0, "out": 5.0},
+            tier_dimensions={"T_CODE": ("code", "agentic")},
+            quality_floors={"suitability": 80.0},
+        )
+        models = [m for m, _ in grown["T_CODE"]]
+        self.assertIn("qualified", models)
+        self.assertIn("better-suit", models)
+        self.assertNotIn("cheap-low", models)
+        self.assertNotIn("unknown-suit", models)
+
 
 if __name__ == "__main__":
     unittest.main()

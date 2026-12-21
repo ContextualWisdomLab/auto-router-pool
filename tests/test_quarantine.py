@@ -2205,3 +2205,106 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
             codex = quarantine.probe_codex_oauth_quota(Path(home), opener=opener_paid_null)
             self.assertEqual(codex["checked"], 0)
             self.assertTrue(codex["paid_present"])
+            self.assertEqual(codex["unverified"], 1)
+            self.assertEqual(codex["unverified_paid"], 1)
+
+    def test_oauth_exhausted_retains_previous_id_when_model_owner_missing(self):
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-claude"},
+            },
+            {
+                "model_name": "gemini-3-pro",
+                "litellm_params": {"model": "openai/gemini-3-pro", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gemini"},
+            },
+        ]
+        quotas = {
+            "codex": {"checked": 1, "paid_present": True, "accounts": [{"plan_type": "plus", "allowed": True, "limit_reached": False}]},
+            "claude": {"checked": 0, "accounts": []},
+        }
+        # Partial /models response has gpt-5 and gemini-3-pro (non-OAuth), but omits claude-opus-5-5.
+        owners = {"gpt-5": "openai", "gemini-3-pro": "google"}
+        res = quarantine.oauth_exhausted_deployment_ids(
+            rows, quotas, owners, previous_ids=("dep-claude", "dep-gemini"),
+        )
+        self.assertIn("dep-claude", res)
+        self.assertNotIn("dep-gemini", res)
+
+    def test_partial_account_probe_failure_does_not_mark_new_exhaustion_for_codex_or_claude(self):
+        import io, json, tempfile, urllib.error
+        from pathlib import Path
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        # Codex: paid account A exhausted, paid account B HTTP 500 -> do NOT invent new exhaustion, DO retain previous.
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-paid-a.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-a", "account_id": "a", "plan_type": "plus",
+            }))
+            (oauth_dir / "02-paid-b.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-b", "account_id": "b", "plan_type": "plus",
+            }))
+
+            def codex_opener(req, timeout=10.0):
+                if "tok-a" in (req.get_header("Authorization") or ""):
+                    return FakeResp(b'{"plan_type": "plus", "rate_limit": {"allowed": false, "limit_reached": true}}')
+                raise urllib.error.HTTPError(req.full_url, 500, "err", {}, io.BytesIO(b""))
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=codex_opener)
+            self.assertEqual(codex["checked"], 1)
+            self.assertEqual(codex["unverified_paid"], 1)
+            quotas = {"codex": codex, "claude": {"checked": 0, "accounts": []}}
+            rows = [{
+                "model_name": "gpt-5",
+                "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gpt5"},
+            }]
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=()),
+                set(),
+            )
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=("dep-gpt5",)),
+                {"dep-gpt5"},
+            )
+
+        # Claude: account A 100% future reset, account B HTTP 500 -> do NOT invent new exhaustion, DO retain previous.
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-cl-a.json").write_text(json.dumps({
+                "type": "claude", "access_token": "tok-cl-a",
+            }))
+            (oauth_dir / "02-cl-b.json").write_text(json.dumps({
+                "type": "claude", "access_token": "tok-cl-b",
+            }))
+
+            def claude_opener(req, timeout=10.0):
+                if "tok-cl-a" in (req.get_header("Authorization") or ""):
+                    return FakeResp(b'{"five_hour": {"utilization": 100.0, "resets_at": "2099-01-01T00:00:00Z"}}')
+                raise urllib.error.HTTPError(req.full_url, 503, "err", {}, io.BytesIO(b""))
+
+            claude = quarantine.probe_claude_oauth_quota(Path(home), opener=claude_opener)
+            self.assertEqual(claude["checked"], 1)
+            self.assertEqual(claude["unverified"], 1)
+            quotas = {"codex": {"checked": 0, "accounts": []}, "claude": claude}
+            rows = [{
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-claude"},
+            }]
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"claude-opus-5-5": "anthropic"}, previous_ids=()),
+                set(),
+            )
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"claude-opus-5-5": "anthropic"}, previous_ids=("dep-claude",)),
+                {"dep-claude"},
+            )
