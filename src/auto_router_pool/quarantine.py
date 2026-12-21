@@ -1702,19 +1702,30 @@ def _claude_upstream_available(
         windows = acct.get("windows")
         if isinstance(windows, dict) and windows:
             still_limited = False
+            any_window_capped = False
             for win_key, win in windows.items():
-                if model_scoped and not _claude_window_applies(win_key, upstream):
-                    continue
                 if not isinstance(win, dict):
                     continue
                 util = win.get("utilization")
                 if not isinstance(util, (int, float)) or isinstance(util, bool):
+                    continue
+                if float(util) >= 100.0:
+                    any_window_capped = True
+                if model_scoped and not _claude_window_applies(win_key, upstream):
                     continue
                 resets_dt = _parse_iso(win.get("resets_at"))
                 if float(util) >= 100.0 and (resets_dt is None or resets_dt > current):
                     still_limited = True
                     break
             if still_limited:
+                continue
+            if (
+                (acct.get("allowed") is False and not acct.get("limit_reached"))
+                or (
+                    not any_window_capped
+                    and (acct.get("allowed") is False or bool(acct.get("limit_reached")))
+                )
+            ):
                 continue
         elif not acct.get("allowed") or acct.get("limit_reached"):
             continue

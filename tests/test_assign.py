@@ -1397,6 +1397,56 @@ class IndexlessTaskMembersTest(unittest.TestCase):
         placed = assign.place(["mixed"], ladders)
         self.assertEqual(placed["entries"], [("mixed", "high", 50.0)])
 
+    def test_members_and_place_reject_unpriced_indexed_model_unless_free(self):
+        mix = {"in": 1.0, "out": 0.5}
+        ladders = {
+            "unpriced-indexed": {
+                "max": {
+                    "index": 46.5,
+                    "in": None,
+                    "out": None,
+                    "dims": {"code": 0.75},
+                },
+            },
+            "priced-indexed": {
+                "high": {
+                    "index": 45.0,
+                    "in": 1.0,
+                    "out": 2.0,
+                    "dims": {"code": 0.72},
+                },
+            },
+        }
+        # efficiency() never treats an unmeasured price as $0.
+        self.assertEqual(
+            assign.efficiency({"index": 46.5, "in": 0, "out": 0, "price_measured": False}),
+            (float("inf"), float("inf")),
+        )
+        # members() excludes unpriced indexed models both with and without caps.
+        report = []
+        picked = assign.members(
+            ladders, {"code": 0.70}, mix=mix, caps=(0.1, 0.2), report=report,
+        )
+        self.assertEqual(picked, [("priced-indexed", "high")])
+        entry = next(r for r in report if r["model"] == "unpriced-indexed")
+        self.assertFalse(entry["admitted"])
+        self.assertEqual(entry["reason"], "missing_measure")
+        self.assertIn("price", entry["missing"])
+        # Declaring the model in free_models admits it with caps intact.
+        picked_free = assign.members(
+            ladders, {"code": 0.70}, mix=mix, caps=(0.1, 0.2),
+            free_models={"unpriced-indexed"},
+        )
+        self.assertEqual(
+            sorted(picked_free),
+            [("priced-indexed", "high"), ("unpriced-indexed", "max")],
+        )
+        # place() excludes unpriced non-free models from both floor and entries.
+        placed = assign.place(
+            ["unpriced-indexed", "priced-indexed"], ladders, band=1.0, mix=mix,
+        )
+        self.assertEqual([m for m, _, _ in placed["entries"]], ["priced-indexed"])
+
 
 class ScheduleTest(unittest.TestCase):
     def test_every_level_is_covered_within_one_band(self):

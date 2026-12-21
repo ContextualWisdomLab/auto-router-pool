@@ -235,7 +235,7 @@ def efficiency(entry: dict) -> tuple[float, float]:
     blended run is cheap. A zero index has no meaningful ratio and is capped.
     """
     index = entry.get("index") or 0
-    if index <= 0:
+    if index <= 0 or entry.get("price_measured") is False:
         return (float("inf"), float("inf"))
     return ((entry.get("in") or 0) / index, (entry.get("out") or 0) / index)
 
@@ -1285,8 +1285,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 unsupported = True
                 continue
             if (
-                rung["index"] is None
-                and not rung.get("price_measured", True)
+                not rung.get("price_measured", True)
                 and name not in free_set
             ):
                 missing.add("price")
@@ -1316,7 +1315,11 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 for dimension in ceil
             ):
                 continue
-            if caps and not _within_caps(rung, caps):
+            if (
+                caps
+                and not (name in free_set and (rung.get("index") or 0) > 0)
+                and not _within_caps(rung, caps)
+            ):
                 capped = True
                 continue
             eligible.append(rung)
@@ -1358,7 +1361,13 @@ def members(ladders: dict, floor, mix=None, allow=None,
             for index, axis in enumerate(("in", "out")):
                 key = "cap:" + axis
                 dimensions[key] = [
-                    -efficiency(rung)[index] if (rung.get("index") or 0) > 0 else 0.0
+                    0.0
+                    if (name in free_set and (rung.get("index") or 0) > 0)
+                    else (
+                        -efficiency(rung)[index]
+                        if (rung.get("index") or 0) > 0 and rung.get("price_measured", True)
+                        else 0.0
+                    )
                     for rung in rungs
                 ]
                 floors[key] = -caps[index]
@@ -1371,8 +1380,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
             banned=[
                 (supported is not None and rung["effort"] not in supported)
                 or (
-                    rung["index"] is None
-                    and not rung.get("price_measured", True)
+                    not rung.get("price_measured", True)
                     and name not in free_set
                 )
                 or any(dimension not in _scores(rung) for dimension in asked)
@@ -1490,9 +1498,11 @@ def place(models, ladders: dict, band=None, mix=None,
     }
     if not rated:
         return empty
+    free_set = set(free_models or ())
     candidates = [
         rung for model in rated for rung in rungs[model]
         if all(name in _scores(rung) for name in dimensions)
+        and (rung.get("price_measured", True) or model in free_set)
     ]
     if not candidates:
         return {**empty, "skipped": list(rated)}
@@ -1503,6 +1513,7 @@ def place(models, ladders: dict, band=None, mix=None,
     }
     placements = dict(members(
         {model: ladders[model] for model in rated}, floor, mix,
+        free_models=free_models,
         effort_support=effort_support,
         allow_indexless=False,
     ))

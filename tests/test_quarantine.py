@@ -2015,3 +2015,50 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
             ),
             {"dep-claude"},
         )
+
+    def test_claude_upstream_available_honors_account_block_with_sub_cap_windows(self):
+        from datetime import datetime, timezone
+
+        now_dt = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+        # Account marked allowed=False / limit_reached=True even though no window hit 100%:
+        # must be treated as unavailable rather than open.
+        blocked_sub_cap = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-blocked.json",
+                    "allowed": False,
+                    "limit_reached": True,
+                    "windows": {
+                        "five_hour": {"utilization": 20.0, "resets_at": "2026-12-21T08:00:00+00:00"},
+                        "seven_day": {"utilization": 30.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                    },
+                }],
+            },
+        }
+        self.assertIsNone(
+            quarantine._claude_upstream_available(
+                "claude-opus-5-5", "anthropic", blocked_sub_cap, now_dt=now_dt, model_scoped=True
+            )
+        )
+        # Account explicitly disallowed (allowed=False, limit_reached=False) even with a Sonnet window at 100%:
+        # Opus must also be treated as unavailable.
+        explicitly_disallowed = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-suspended.json",
+                    "allowed": False,
+                    "limit_reached": False,
+                    "windows": {
+                        "five_hour": {"utilization": 10.0, "resets_at": "2026-12-21T08:00:00+00:00"},
+                        "seven_day_sonnet": {"utilization": 100.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                    },
+                }],
+            },
+        }
+        self.assertIsNone(
+            quarantine._claude_upstream_available(
+                "claude-opus-5-5", "anthropic", explicitly_disallowed, now_dt=now_dt, model_scoped=True
+            )
+        )
