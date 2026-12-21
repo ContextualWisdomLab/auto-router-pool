@@ -1514,6 +1514,36 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
         models_in_receipt = {m["model"] for m in receipt["members"]}
         self.assertIn("task-only-peer", models_in_receipt)
 
+    def test_grow_excludes_unavailable_peers_even_without_admit(self):
+        ladders = {
+            "seed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}}},
+            "peer-blocked": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}}},
+            "peer-live": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            unavailable={"peer-blocked"},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("peer-live", models)
+        self.assertNotIn("peer-blocked", models)
+
+    def test_grow_does_not_pull_extra_dimensions_from_indexless_kept_member_when_indexed_seed_exists(self):
+        ladders = {
+            "seed-indexed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"coding": 0.80}}},
+            "kept-indexless": {"max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"coding": 0.80, "math": 0.90}}},
+            "peer-indexed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"coding": 0.80}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexed", "max"), ("kept-indexless", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("peer-indexed", models)
+
 
 if __name__ == "__main__":
     unittest.main()

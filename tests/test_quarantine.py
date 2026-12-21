@@ -2110,3 +2110,55 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
             previous_ids=("dep-gpt5",),
         )
         self.assertEqual(retained, {"dep-gpt5"})
+
+    def test_inconclusive_paid_account_blocks_free_account_from_clearing_paid_exhaustion(self):
+        import io, json, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir()
+            (oauth_dir / "01-paid.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-paid",
+                "account_id": "acct-paid",
+                "plan_type": "plus",
+            }))
+            (oauth_dir / "02-free.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-free",
+                "account_id": "acct-free",
+                "plan_type": "free",
+            }))
+
+            class FakeResp(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def fake_opener(req, timeout=10.0):
+                auth = req.get_header("Authorization") or ""
+                if "tok-paid" in auth:
+                    return FakeResp(b'{"rate_limit": {}}')
+                return FakeResp(b'{"plan_type": "free", "rate_limit": {"allowed": true, "limit_reached": false}}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=fake_opener)
+            self.assertEqual(codex["checked"], 1)
+            self.assertTrue(codex["paid_present"])
+            quotas = {"codex": codex, "claude": {"checked": 0, "accounts": []}}
+            self.assertIsNone(
+                quarantine._codex_upstream_available("gpt-5", "openai", quotas)
+            )
+            rows = [{
+                "model_name": "gpt-5",
+                "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gpt5"},
+            }]
+            # Retained previous exhaustion must NOT be cleared by the free account.
+            retained = quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, {"gpt-5": "openai"}, previous_ids=("dep-gpt5",),
+            )
+            self.assertEqual(retained, {"dep-gpt5"})
+            # And without previous exhaustion, inconclusive paid probe must NOT mark newly exhausted.
+            fresh = quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, {"gpt-5": "openai"}, previous_ids=(),
+            )
+            self.assertEqual(fresh, set())

@@ -1578,7 +1578,11 @@ def grow(
     optimum is every model that satisfies the constraints -- the roster decides
     how wide a tier gets. ``limit`` exists only for callers that want less.
     """
-    rungs = {
+    indexed_rungs = {
+        name: _rungs(variants or {})
+        for name, variants in (ladders or {}).items()
+    }
+    all_rungs = {
         name: _rungs(variants or {}, allow_indexless=True)
         for name, variants in (ladders or {}).items()
     }
@@ -1596,20 +1600,28 @@ def grow(
                 and ((levels := (effort_support or {}).get(model)) is None
                      or effort in levels)
             ]
-        if not rungs or (limit is not None and len(kept) >= limit):
+        if not all_rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
             continue
 
         placed = []
+        placed_any = []
         window = None
         for model, effort in kept:
-            here = next(
-                (r for r in (rungs.get(model) or []) if r["effort"] == effort), None
+            here_indexed = next(
+                (r for r in (indexed_rungs.get(model) or []) if r["effort"] == effort), None
             )
-            if here is not None:
-                placed.append(here)
+            if here_indexed is not None:
+                placed.append(here_indexed)
+            here_any = next(
+                (r for r in (all_rungs.get(model) or []) if r["effort"] == effort), None
+            )
+            if here_any is not None:
+                placed_any.append(here_any)
             if windows and model in windows:
                 window = windows[model] if window is None else min(window, windows[model])
+        if not placed:
+            placed = placed_any
         if not placed:
             grown[tier] = kept
             continue
@@ -1645,6 +1657,7 @@ def grow(
             ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
             caps=cap,
             effort_support=effort_support,
+            unavailable=unavailable,
             admit=(
                 (lambda model, t=tier: per_tier_admit(t, model))
                 if per_tier_admit else None
@@ -1665,7 +1678,7 @@ def grow(
                         continue
                     rung = next(
                         (
-                            entry for entry in rungs.get(model, [])
+                            entry for entry in all_rungs.get(model, [])
                             if entry["effort"] == effort
                         ),
                         None,

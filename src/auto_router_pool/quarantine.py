@@ -1452,6 +1452,7 @@ def probe_codex_oauth_quota(
     )
     open_fn = opener or urllib.request.urlopen
     accounts: list[dict] = []
+    paid_present = False
     for path in sorted(oauth_dir.iterdir(), key=lambda p: p.name):
         if not path.is_file() or not path.name.endswith(".json"):
             continue
@@ -1469,6 +1470,9 @@ def probe_codex_oauth_quota(
         expired = _parse_iso(data.get("expired"))
         if expired is not None and expired <= now_dt:
             continue
+        file_plan = str(data.get("plan_type") or "").strip().lower()
+        if file_plan not in ("", "free"):
+            paid_present = True
         headers = {
             "Authorization": "Bearer " + token,
             "User-Agent": CODEX_USAGE_USER_AGENT,
@@ -1501,6 +1505,9 @@ def probe_codex_oauth_quota(
         model_usage = payload.get("model_usage")
         if not isinstance(model_usage, dict):
             model_usage = {}
+        payload_plan = str(payload.get("plan_type") or data.get("plan_type") or "").strip().lower()
+        if payload_plan not in ("", "free"):
+            paid_present = True
         raw_allowed = rate_limit.get("allowed")
         raw_limit_reached = rate_limit.get("limit_reached")
         used_percent = primary.get("used_percent")
@@ -1534,7 +1541,7 @@ def probe_codex_oauth_quota(
             "reset_at": primary.get("reset_at"),
             "model_usage": model_usage,
         })
-    return {"accounts": accounts, "checked": len(accounts)}
+    return {"accounts": accounts, "checked": len(accounts), "paid_present": paid_present}
 
 
 def probe_claude_oauth_quota(
@@ -1664,7 +1671,10 @@ def _codex_upstream_available(
         acct for acct in accounts
         if isinstance(acct, dict) and str(acct.get("plan_type") or "").lower() not in ("", "free")
     ]
-    pool = paid if paid else [acct for acct in accounts if isinstance(acct, dict)]
+    paid_present = bool(codex.get("paid_present")) or bool(paid)
+    # If any paid account exists (even if its quota probe errored or was inconclusive),
+    # never fall back to a free account as proof that paid Codex models are available.
+    pool = paid if paid_present else [acct for acct in accounts if isinstance(acct, dict)]
     for acct in pool:
         if not acct.get("allowed") or acct.get("limit_reached"):
             continue
@@ -1830,9 +1840,15 @@ def oauth_exhausted_deployment_ids(
         accts = section.get("accounts")
         if not isinstance(accts, list) or not accts:
             return False
-        for acct in accts:
-            if not isinstance(acct, dict):
-                continue
+        if owner == "openai" and bool(section.get("paid_present")):
+            relevant = [
+                acct for acct in accts
+                if isinstance(acct, dict)
+                and str(acct.get("plan_type") or "").lower() not in ("", "free")
+            ]
+        else:
+            relevant = [acct for acct in accts if isinstance(acct, dict)]
+        for acct in relevant:
             if owner == "openai":
                 if (
                     isinstance(acct.get("allowed"), bool)

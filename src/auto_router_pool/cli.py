@@ -537,7 +537,11 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
 
 
 def cliproxy_oauth_exhausted_ids(
-    rows: list[dict], settings: Settings, *, previous_ids=()
+    rows: list[dict],
+    settings: Settings,
+    *,
+    previous_ids=(),
+    probe_status: dict | None = None,
 ) -> set[str]:
     """Return CLIProxyAPI deployment ids whose native OAuth provider is 100% exhausted."""
     credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
@@ -550,13 +554,21 @@ def cliproxy_oauth_exhausted_ids(
         and (row.get("model_info") or {}).get("id")
     }
     if not live_cp_ids:
+        if probe_status is not None:
+            probe_status["observed"] = True
         return set()
     retained = {str(dep_id) for dep_id in (previous_ids or ()) if str(dep_id) in live_cp_ids}
     try:
         quotas = probe_cliproxy_oauth_quotas(settings.home)
         owners = cliproxy_model_owners(settings.cliproxy_base, settings.cpkey)
     except Exception:
+        if probe_status is not None:
+            probe_status["observed"] = False
         return retained
+    if probe_status is not None:
+        codex_checked = int(((quotas or {}).get("codex") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
+        claude_checked = int(((quotas or {}).get("claude") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
+        probe_status["observed"] = bool(owners) and (codex_checked > 0 or claude_checked > 0)
     return oauth_exhausted_deployment_ids(
         rows, quotas, owners, credential=credential, previous_ids=retained
     )
@@ -565,26 +577,44 @@ def cliproxy_oauth_exhausted_ids(
 OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
 
 
+def _parse_iso_timestamp(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
-    """Read the last persisted OAuth exhaustion observation independently of state.json."""
+    """Read the freshest persisted OAuth exhaustion observation across quota file and state.json."""
     obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
-    raw = (
-        obs["oauth_exhausted_deployments"]
-        if isinstance(obs, dict) and isinstance(obs.get("oauth_exhausted_deployments"), list)
-        else ((state or {}).get("oauth_exhausted_deployments") or ())
-    )
-    return sorted({str(dep) for dep in raw if dep})
+    state_dict = state if isinstance(state, dict) else {}
+    has_obs = isinstance(obs, dict) and isinstance(obs.get("oauth_exhausted_deployments"), list)
+    state_raw = state_dict.get("oauth_exhausted_deployments") or ()
+    if not has_obs:
+        return sorted({str(dep) for dep in state_raw if dep})
+    obs_ts = _parse_iso_timestamp(obs.get("checked_at"))
+    state_ts = _parse_iso_timestamp(state_dict.get("checked_at"))
+    if state_ts is not None and (obs_ts is None or state_ts > obs_ts):
+        # A newer state.json supersedes an older quota observation file (for example
+        # if writing oauth-quota-state.json failed before save_state() succeeded).
+        return sorted({str(dep) for dep in state_raw if dep})
+    return sorted({str(dep) for dep in obs["oauth_exhausted_deployments"] if dep})
 
 
-def _save_oauth_quota_ids(home: Path, deployments) -> None:
-    """Persist live OAuth exhaustion separately from state.json so failed plans keep it."""
-    jsonstore.write_atomic(
+def _save_oauth_quota_ids(home: Path, deployments) -> bool:
+    """Persist live OAuth exhaustion separately from state.json; return write success."""
+    return bool(jsonstore.write_atomic(
         Path(home) / OAUTH_QUOTA_STATE_FILE,
         {
             "oauth_exhausted_deployments": sorted({str(dep) for dep in deployments if dep}),
             "checked_at": datetime.now(timezone.utc).isoformat(),
         },
-    )
+    ))
 
 
 def save_state(
@@ -1564,12 +1594,15 @@ def _run_locked(args, settings: Settings) -> int:
         str(dep) for dep in (state.get("oauth_exhausted_deployments") or ()) if dep
     )
     previous_oauth_probe_ids = _load_oauth_quota_ids(settings.home, state)
+    oauth_probe_status: dict = {}
     oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(
-        rows, settings, previous_ids=previous_oauth_probe_ids
+        rows, settings, previous_ids=previous_oauth_probe_ids,
+        probe_status=oauth_probe_status,
     )
     oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
-    if args.apply:
-        _save_oauth_quota_ids(settings.home, oauth_exhausted_deployments)
+    oauth_quota_saved = True
+    if args.apply and oauth_probe_status.get("observed"):
+        oauth_quota_saved = _save_oauth_quota_ids(settings.home, oauth_exhausted_deployments)
     oauth_exhausted_groups = sorted(
         unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
     )
@@ -2599,6 +2632,7 @@ def _run_locked(args, settings: Settings) -> int:
         # and cooldown was not compiled as availability 0 this tick.
         "no_cooldown_evidence": not cooldown_evidence,
         "oauth_exhausted": oauth_exhausted_groups,
+        **({} if oauth_quota_saved else {"oauth_quota_persist_failed": True}),
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already
