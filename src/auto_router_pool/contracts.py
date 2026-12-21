@@ -80,8 +80,8 @@ ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
-         version: int = CONTRACT_VERSION, vision: bool = False,
-         reasoning: bool = False) -> dict:
+         version: int = CONTRACT_VERSION, reasoning: bool = False,
+         vision: bool = False) -> dict:
     """A text-output contract with optional capability requirements."""
     return {
         "version": version,

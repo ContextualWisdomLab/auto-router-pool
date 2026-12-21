@@ -421,17 +421,34 @@ class SolverConstraintTest(unittest.TestCase):
             for name in ladders
         ])
         constraints = []
-        tiers.routers(
+        built = tiers.routers(
             "primary", "premium", "budget", "runner_up", (),
             ladders=ladders,
             gaps=[],
             evidence=inventory,
             constraints=constraints,
         )
+        self.assertNotIn(tiers.FRONTIER, built["auto"])
         self.assertFalse([
             item for item in constraints
             if item.get("router") == "auto" and item.get("tier") == tiers.FRONTIER
         ])
+        # With verified tool support, FRONTIER is placed with premium.
+        verified_inventory = contracts.inventory([
+            row(name, name + "-1", tool_calling=verified(), supports_reasoning=True)
+            for name in ladders
+        ])
+        built_verified = tiers.routers(
+            "primary", "premium", "budget", "runner_up", (),
+            ladders=ladders,
+            gaps=[],
+            evidence=verified_inventory,
+            constraints=[],
+        )
+        self.assertEqual(
+            [name for name, _ in built_verified["auto"].get(tiers.FRONTIER, [])],
+            ["premium"],
+        )
 
     def test_a_tool_blind_anchor_does_not_withhold_a_tool_tier(self):
         # The role anchor is a chat model whose tool round-trip was never
@@ -789,6 +806,15 @@ class FallbackContractTest(unittest.TestCase):
         self.assertIn(("tool", "tool2"), pairs)
         self.assertNotIn(("tool", "plain"), pairs)
         self.assertNotIn(("tool2", "plain"), pairs)
+
+
+
+
+class TextContractPositionalArgsTest(unittest.TestCase):
+    def test_fourth_positional_argument_remains_reasoning(self):
+        contract = contracts.text(True, contracts.CHAT, contracts.CONTRACT_VERSION, True)
+        self.assertTrue(contract["reasoning"])
+        self.assertFalse(contract["vision"])
 
 
 if __name__ == "__main__":

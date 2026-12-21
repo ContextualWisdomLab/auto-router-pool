@@ -806,14 +806,9 @@ class RolesTest(unittest.TestCase):
         with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
         self.assertIsNotNone(without["primary"])
         self.assertIsNotNone(with_tools["primary"])
-        # Both models score 60 and, at the fixture mix, cost the same per run,
-        # and choose_pool has no secondary objective. Either assignment is an
-        # equal-cost optimum; pinning one of them fails when variable order or
-        # the solver changes, which is not a regression. The contract is the
-        # tool row: the required solve may not buy the unmeasured model.
-        self.assertIn(
-            without["primary"][0], ("cheap-unverified", "dear-verified")
-        )
+        # Without a tool requirement the cheaper model (1/1 vs 5/5) must win;
+        # once tools are required the unmeasured cheap model is barred.
+        self.assertEqual(without["primary"][0], "cheap-unverified")
         self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
 
     def test_every_required_role_receives_the_tool_constraint(self):

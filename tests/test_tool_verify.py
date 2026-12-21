@@ -414,8 +414,6 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.tool_probe_workers, 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
@@ -468,3 +466,6 @@ class PreviewEvidenceTest(unittest.TestCase):
         self.assertEqual(evidence["unsupported"], 0.0)
         self.assertIsNone(evidence["unknown"])
         self.assertIsNone(evidence["advertised"])
+
+if __name__ == "__main__":
+    unittest.main()

@@ -428,7 +428,8 @@ def filter_excluded_models(names, excluded, rows, retired=()) -> list[str]:
     """
     live_groups = {row.get("model_name") for row in rows if row.get("model_name")}
     removed_groups = set(excluded) - live_groups
-    return [name for name in names if name not in removed_groups and name not in set(retired)]
+    retired_groups = set(retired)
+    return [name for name in names if name not in removed_groups and name not in retired_groups]
 
 
 def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
