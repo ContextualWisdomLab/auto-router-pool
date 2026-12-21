@@ -547,6 +547,34 @@ def _within_removed_ttl(stamp, moment: datetime) -> bool:
     return (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600
 
 
+def route_identity(row: dict) -> str:
+    """Canonical non-secret route identity for one deployment row.
+
+    Includes ``litellm_params.model`` and, when present, its endpoint/credential
+    qualifiers (``api_base``, ``litellm_credential_name``/``model_info.credential``,
+    ``custom_llm_provider``) so two deployments sharing the same model string on
+    different endpoints or credentials are tracked independently.
+    """
+    params = row.get("litellm_params") or {}
+    info = row.get("model_info") or {}
+    model = str(params.get("model") or "").strip()
+    if not model:
+        return ""
+    parts = [model]
+    api_base = str(params.get("api_base") or "").strip().rstrip("/")
+    if api_base:
+        parts.append(f"base={api_base}")
+    credential = str(
+        params.get("litellm_credential_name") or info.get("credential") or ""
+    ).strip()
+    if credential:
+        parts.append(f"cred={credential}")
+    provider = str(params.get("custom_llm_provider") or "").strip()
+    if provider:
+        parts.append(f"provider={provider}")
+    return "|".join(parts)
+
+
 def _active_entry_routes(entry: dict, moment: datetime) -> set[str]:
     """Withdrawn routes of a single ledger entry that are still inside TTL."""
     route_at = entry.get("route_at")
@@ -958,7 +986,8 @@ def purge_removed(client, rows: list[dict], home: Path,
             continue
         entry = ledger.get(name) or {}
         has_route_info = bool(entry.get("route_at") or entry.get("routes"))
-        route = str((row.get("litellm_params") or {}).get("model") or "")
+        model_route = str((row.get("litellm_params") or {}).get("model") or "").strip()
+        route = route_identity(row)
         identifier = (row.get("model_info") or {}).get("id")
         record = {"model": name, "deployment": identifier, "route": route,
                   "reason": entry.get("reason")}
@@ -970,8 +999,13 @@ def purge_removed(client, rows: list[dict], home: Path,
             continue
         routes = _active_entry_routes(entry, moment)
         if route not in routes:
-            # A sibling on a route that was never confirmed withdrawn, or a
-            # route whose own 24-hour cooling window has already expired.
+            if route != model_route and model_route and model_route in routes:
+                # A legacy model-only ledger entry cannot disambiguate which
+                # endpoint or credential was withdrawn; leave it for a pinned
+                # probe instead of deleting a potentially healthy sibling.
+                report["unverified"].append(record)
+            # Otherwise a sibling on a route that was never confirmed withdrawn,
+            # or a route whose own 24-hour cooling window has already expired.
             continue
         if not identifier:
             report["failed"].append({**record, "detail": "no_id"})

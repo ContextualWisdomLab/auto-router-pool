@@ -622,6 +622,50 @@ class PR185ReviewFixesTest(unittest.TestCase):
         )
 
 
+
+
+class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
+    def test_connector_and_colon_param_errors_are_not_model_gone(self):
+        from auto_router_pool import client as client_mod
+        self.assertFalse(client_mod._is_model_gone_message("invalid model for function calling"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model: tool_choice is not supported"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model: 'tool_choice' is not supported"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model: gpt-99"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model."))
+
+    def test_stale_readback_sleeps_between_retries_and_reports_stale_error(self):
+        rows = [{
+            "model_name": "stale",
+            "litellm_params": {"model": "openrouter/vendor/stale"},
+            "model_info": {"id": "dep-stale", "mode": "chat"},
+        }]
+        slept = []
+
+        class StaleClient:
+            def post(self, path, body):
+                return {}
+            def get(self, path):
+                if path == "/model/info":
+                    return {"data": rows}
+                return {}
+
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                StaleClient(), rows, Path(home), workers=1, apply=True,
+                probe=lambda _c, _m: {"status": "unknown", "verified": False, "reason": "http_404", "cause": "model_not_found", "served": "dep-stale", "fallbacks": "0"},
+                verify_delays=(0.1, 0.2),
+                sleep=slept.append,
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(slept, [0.1, 0.2])
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(ledger, {})
+        self.assertTrue(
+            any(err.get("error") == "remove_readback_stale" and "dep-stale" in err.get("deployments", [])
+                for err in report["remove_errors"])
+        )
+
+
 class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
         rows = [
@@ -673,6 +717,7 @@ class PreviewEvidenceTest(unittest.TestCase):
         self.assertEqual(evidence["unsupported"], 0.0)
         self.assertIsNone(evidence["unknown"])
         self.assertIsNone(evidence["advertised"])
+
 
 if __name__ == "__main__":
     unittest.main()
