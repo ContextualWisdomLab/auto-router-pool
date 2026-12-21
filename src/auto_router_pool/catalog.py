@@ -1413,12 +1413,16 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
                 start = known.index(name) + 1
                 break
         pending = known[start:] + known[:start]
-        ordered = [row for name in pending for row in rows if row.get("model_name") == name]
+        rows_by_name: dict[str, list[dict]] = {}
+        for row in rows:
+            rows_by_name.setdefault(row.get("model_name"), []).append(row)
+        ordered = [row for name in pending for row in rows_by_name.get(name, ())]
         completed = []
         actions.extend(probe_missing_capabilities(
             client, ordered, deadline=deadline, completed=completed,
         ))
-        jsonstore.write_atomic(Path(home) / PROBE_CURSOR, {"finished": completed})
+        if completed:
+            jsonstore.write_atomic(Path(home) / PROBE_CURSOR, {"finished": completed})
         removed_reasons = {
             item["model"]: item.get("reason") or "discovery_404"
             for item in actions

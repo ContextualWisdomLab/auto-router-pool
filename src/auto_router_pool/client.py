@@ -541,8 +541,19 @@ def probe_with_usage(client: ProbeWriter, model: str):
         # A blocked model answers 400, but that 400 is a quarantine state, not a
         # withdrawal: the deployment still exists and may be unblocked later.
         # Mark it distinctly so discovery does not delete it.
-        if status == 400 and "block" in error_message(result.get("error_body")):
-            return False, "unavailable_400_blocked", None
+        if status == 400:
+            msg = error_message(result.get("error_body"))
+            if any(
+                phrase in msg
+                for phrase in (
+                    "no healthy deployments",
+                    "is blocked",
+                    "model blocked",
+                    "blocked by",
+                    "deployment blocked",
+                )
+            ):
+                return False, "unavailable_400_blocked", None
         return False, f"unavailable_{status}", None
     served = result.get("model")
     if served and served != model:
@@ -1035,7 +1046,7 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
             if budget_exceeded(error_message(first.get("error_body"))):
                 return {"status": "unknown", "verified": False,
                         "method": "tool_optional", "reason": "budget_exceeded", **served}
-            return {"status": "unsupported", "verified": True,
+            return {"status": "unknown", "verified": False,
                     "method": "tool_optional", "reason": f"http_{status}", **served}
         return {"status": "unknown", "verified": False,
                 "method": "tool_optional", "reason": f"http_{status}"}

@@ -1077,5 +1077,29 @@ class StripSuffixPropertyTest(unittest.TestCase):
 
 
 
+
+
+class Probe400BlockAndCursorSafeguardsTest(unittest.TestCase):
+    def test_unrelated_400_with_word_block_is_not_classified_as_blocked(self):
+        from auto_router_pool import client as client_mod
+
+        class Fake:
+            def post(self, _path, _body, timeout=None):
+                return {"error_status": 400, "error_body": {"error": {"message": "invalid block size parameter"}}}
+        ok, reason, _ = client_mod.probe_with_usage(Fake(), "m")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "unavailable_400")
+
+    def test_optional_probe_400_stays_unknown_not_verified_unsupported(self):
+        from auto_router_pool import client as client_mod
+
+        class Fake:
+            def post_with_headers(self, _path, _body, timeout=None):
+                return {"error_status": 400, "error_body": "bad shape"}, {}
+        res = client_mod.probe_tool_optional(Fake(), "m")
+        self.assertEqual(res["status"], "unknown")
+        self.assertFalse(res["verified"])
+
+
 if __name__ == "__main__":
     unittest.main()

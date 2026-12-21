@@ -316,7 +316,7 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
             candidate = {dimension: scores[dimension] for dimension in asked}
             ordered = tuple(candidate[dimension] for dimension in asked)
         elif task_measured:
-            if not constructs or any(
+            if constructs and any(
                 dimension not in rung["dims"] for dimension in constructs
             ):
                 continue

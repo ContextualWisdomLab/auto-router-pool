@@ -1749,5 +1749,20 @@ class StealthRefreshTest(unittest.TestCase):
         self.assertEqual(seen["rows"], live)
 
 
+
+
+class StealthSafeguardsTest(unittest.TestCase):
+    def test_scaledown_toolcall_recognized_nonstring_id_rejected_and_retired_skipped(self):
+        self.assertTrue(extra._is_stealth_model({"id": "scaledown/toolcall:free", "name": "ScaleDown: Toolcall (free)"}))
+        with self.assertRaises(ValueError):
+            extra.plan_openrouter_stealth({"data": [{"id": 123}]}, [])
+        actions = extra.plan_openrouter_stealth(
+            {"data": [{"id": "stealth/alpha", "name": "Alpha Stealth"}]},
+            [],
+            retired={"alpha"},
+        )
+        self.assertEqual(actions, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -149,6 +149,7 @@ def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
     proven: return ``None`` instead of guessing a larger number.
     """
     capacities: dict[str, int] = {}
+    undeclared: set[str] = set()
     interactive: set[str] = set()
     for row in rows:
         info = row.get("model_info") or {}
@@ -161,11 +162,13 @@ def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
         value = info.get("max_output_tokens")
         if type(value) is int and value > 0:
             capacities[name] = min(capacities.get(name, value), value)
+        else:
+            undeclared.add(name)
     names = {
         model for models in tiers.values() for model in models
         if model and model in interactive
     }
-    if not names or any(name not in capacities for name in names):
+    if not names or any(name not in capacities or name in undeclared for name in names):
         return None
     return min(capacities[name] for name in names)
 
@@ -615,12 +618,30 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
 
 
 def _rollback_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
-    """Return the limits a rollback did not restore, read back like the forward write."""
+    """Return router config or limit fields a rollback did not restore."""
     drift: list[str] = []
     for change in changes:
         name = change["model_name"]
         got = after.get(name, {})
         before = _patch_body(change, rollback=True)
+        prev_params = before.get("litellm_params")
+        if isinstance(prev_params, dict) and "complexity_router_config" in prev_params:
+            expected_cfg = prev_params.get("complexity_router_config") or {}
+            actual_cfg = (got.get("litellm_params") or {}).get("complexity_router_config") or {}
+            if actual_cfg.get("tiers") != expected_cfg.get("tiers"):
+                drift.append(f"{name}:tiers")
+            if actual_cfg.get("tier_model_configs") != expected_cfg.get("tier_model_configs"):
+                drift.append(f"{name}:tier_model_configs")
+            if classifier_shape(actual_cfg) != classifier_shape(expected_cfg):
+                drift.append(f"{name}:classifier")
+            contract_keys = (
+                "tier_definitions", "classification_examples",
+                "classification_prompt", "fallback_tier",
+                "classification_mode", "session_affinity",
+                "classifier_fallback",
+            )
+            if any(actual_cfg.get(k) != expected_cfg.get(k) for k in contract_keys):
+                drift.append(f"{name}:contract")
         for key, value in (before.get("model_info") or {}).items():
             if (got.get("model_info") or {}).get(key) != value:
                 drift.append(f"{name}:{key}")

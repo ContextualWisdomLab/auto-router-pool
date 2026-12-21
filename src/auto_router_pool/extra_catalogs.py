@@ -2963,11 +2963,17 @@ SCALEDOWN_TOOLCALL = "scaledown/toolcall"
 
 
 def _is_stealth_model(model: dict) -> bool:
-    """Recognize catalogue listings explicitly labelled stealth in their ID or display name."""
+    """Recognize stealth listings and the explicit ScaleDown toolcall specialist."""
     mid = str(model.get("id") or "")
     name = str(model.get("name") or "").lower()
     low = mid.lower()
-    return low.startswith("stealth/") or "/stealth/" in low or "stealth" in name
+    return (
+        low.startswith("stealth/")
+        or "/stealth/" in low
+        or "stealth" in name
+        or low == SCALEDOWN_TOOLCALL
+        or low.startswith(SCALEDOWN_TOOLCALL + ":")
+    )
 
 
 def _openrouter_credential(rows: list[dict]) -> str | None:
@@ -2989,7 +2995,8 @@ def _openrouter_credential(rows: list[dict]) -> str | None:
 
 
 def plan_openrouter_stealth(payload, rows: list[dict],
-                            today: str | None = None) -> list[tuple[str, dict | None]]:
+                            today: str | None = None,
+                            retired=()) -> list[tuple[str, dict | None]]:
     """Plan add/update/remove for OpenRouter's anonymous model listings.
 
     Stealth models are ordinary OpenRouter chat routes under the ``stealth/``
@@ -3007,18 +3014,20 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         # An empty or unreadable catalogue is an outage, not a withdrawal.
         raise ValueError("empty OpenRouter catalogue")
     if any(
-        not isinstance(item, dict) or not str(item.get("id") or "").strip()
+        not isinstance(item, dict)
+        or not isinstance(item.get("id"), str)
+        or not item["id"].strip()
         for item in data
     ):
         # A malformed row would silently vanish from ``stealth`` and turn the
         # entire owned set into removal candidates. Reject the whole catalogue.
         raise ValueError("malformed OpenRouter catalogue")
     today = today or datetime.date.today().isoformat()
+    retired_set = {str(item).strip().lower() for item in (retired or ()) if item}
     credential = _openrouter_credential(rows)
     stealth = {
-        str(model.get("id")).strip(): model for model in data
-        if isinstance(model, dict) and str(model.get("id") or "").strip()
-        and _is_stealth_model(model)
+        model["id"].strip(): model for model in data
+        if _is_stealth_model(model)
     }
     owned: dict[str, dict] = {}
     for row in rows:
@@ -3042,6 +3051,12 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         if previous is None:
             tail = str(mid).rsplit("/", 1)[-1]
             public = catalog.strip_routing_suffix(tail)
+            if (
+                mid.lower() in retired_set
+                or tail.lower() in retired_set
+                or public.lower() in retired_set
+            ):
+                continue
             base, number = public, 2
             while public in taken:
                 public = f"{base}-{number}"
@@ -3145,7 +3160,9 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
                             now: str | None = None) -> dict:
     """Follow OpenRouter's stealth listings: add, refresh the card, remove."""
     payload = (fetch or request)(OPENROUTER_MODELS_URL)
-    actions = plan_openrouter_stealth(payload, rows, today=now)
+    actions = plan_openrouter_stealth(
+        payload, rows, today=now, retired=retired_names(home),
+    )
     counts = {name: sum(1 for action, _ in actions if action == name)
               for name in ("create", "update", "unchanged", "remove")}
     report = {

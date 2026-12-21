@@ -1415,5 +1415,24 @@ class ScheduleTest(unittest.TestCase):
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])
 
 
+
+
+class DisjointLiveFloorTest(unittest.TestCase):
+    def test_disjoint_live_rung_dimensions_still_produce_relaxed_floor(self):
+        ladders = {
+            "m1": {"high": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"code": 80.0}}},
+            "m2": {"high": {"index": 55.0, "in": 1.0, "out": 1.0, "dims": {"math": 75.0}}},
+        }
+        floor = tiers._best_live_floor(
+            ladders,
+            None,
+            unavailable=set(),
+            allow=lambda _m: True,
+            admit=lambda _m: [],
+        )
+        self.assertIsInstance(floor, dict)
+        self.assertTrue(floor)
+
+
 if __name__ == "__main__":
     unittest.main()

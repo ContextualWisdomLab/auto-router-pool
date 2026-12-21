@@ -726,6 +726,34 @@ class MediaCapTest(unittest.TestCase):
         self.assertEqual(apply.context_cap(rows, {"T": ["chatty", "painter"]}), 400000)
 
 
+
+
+class OutputCapAndRollbackVerifyTest(unittest.TestCase):
+    def test_context_output_cap_returns_none_when_sibling_lacks_output_limit(self):
+        rows = [
+            {"model_name": "m", "model_info": {"id": "d1", "mode": "chat", "max_output_tokens": 8192}},
+            {"model_name": "m", "model_info": {"id": "d2", "mode": "chat"}},
+        ]
+        self.assertIsNone(apply.context_output_cap(rows, {"SIMPLE": ["m"]}))
+
+    def test_rollback_drift_detects_unrestored_router_config(self):
+        change = {
+            "model_name": "auto",
+            "id": "r1",
+            "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": ["new"]}}},
+            "previous": {"complexity_router_config": {"tiers": {"SIMPLE": ["old"]}}},
+        }
+        after = {
+            "auto": {
+                "model_name": "auto",
+                "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": ["new"]}}},
+                "model_info": {},
+            }
+        }
+        drift = apply._rollback_drift(after, [change])
+        self.assertIn("auto:tiers", drift)
+
+
 if __name__ == "__main__":
     unittest.main()
 
