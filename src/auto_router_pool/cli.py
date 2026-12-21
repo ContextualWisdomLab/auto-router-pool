@@ -132,9 +132,11 @@ from .quarantine import (
     probe_cliproxy_oauth_quotas,
     health_many,
     in_use_models,
+    decision_failure_stats_from_report,
     live_failure_sweep,
     spend_failure_report,
     failure_stats_from_report,
+    unhealthy_decision_groups,
     recent_routes,
     recent_traffic,
     verify_deployments,
@@ -536,6 +538,7 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
 def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
+    *, classifier_demand_rpm: float | None = None,
 ):
     """Atomically persist the validated fingerprint, scores and compiled role/tier map."""
     state = {
@@ -543,6 +546,12 @@ def save_state(
         "scores": hashes,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
+    if (
+        isinstance(classifier_demand_rpm, (int, float))
+        and not isinstance(classifier_demand_rpm, bool)
+        and classifier_demand_rpm > 0
+    ):
+        state["classifier_demand_rpm"] = float(classifier_demand_rpm)
     if pool:
         state["pool"] = pool
     if tiers:
@@ -1398,8 +1407,18 @@ def _run_locked(args, settings: Settings) -> int:
         pooled = set(managed) | set(
             catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         )
+        decision_only = set(decision_models(rows))
+        decision_ids = {
+            str((row.get("model_info") or {}).get("id") or "")
+            for row in rows if row.get("model_name") in decision_only
+        }
+        chat_failure_stats = [
+            entry for entry in failure_stats_from_report(failure_report)
+            if entry.get("model_id") not in decision_ids
+        ]
         live_failure_quarantine = live_failure_sweep(
-            litellm, rows, pooled, failure_stats_from_report(failure_report),
+            litellm, rows, pooled | decision_only,
+            chat_failure_stats + decision_failure_stats_from_report(rows, failure_report),
             apply=args.apply,
         )
         if live_failure_quarantine and args.apply:
@@ -1494,6 +1513,8 @@ def _run_locked(args, settings: Settings) -> int:
         and str(row.get("model_name") or "").lower() != str(row.get("model_name") or "")
         for row in rows
     )
+    unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     if (
         args.watch
         and frozen_quality is None
@@ -1503,7 +1524,12 @@ def _run_locked(args, settings: Settings) -> int:
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, managed_routers)
-        and not classifier_drift(rows, managed_routers, catalog)
+        and not classifier_drift(
+            rows, managed_routers, catalog,
+            unhealthy_groups=unhealthy_decisions,
+            cooled_ids=cooled_ids,
+            min_rpm=state.get("classifier_demand_rpm"),
+        )
         and not retirement_drift
         and not alias_drift
         and not routing_suffix_drift
@@ -1535,6 +1561,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # exists, and the tier keeps naming the blocked group.
                 rows = models(litellm)
                 current_fp = fingerprint(rows, names)
+                cooled_ids, cooldown_evidence = cooldown_lookup(rows)
                 unavailable = unavailable_chat(litellm, solvers, in_use=in_use)
         if (
             not unavailable and not quarantined
@@ -1839,7 +1866,6 @@ def _run_locked(args, settings: Settings) -> int:
     # Availability is a constraint of the role program too, not only of tier
     # membership. A blocked or cooled group must not set a role floor or win a
     # role on price; it is compiled to x=0 before any solve.
-    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     units = live_units(rows, cooled_ids)
     unavailable = unavailable_groups(rows, cooled_ids)
     clock.mark("effort")
@@ -2399,10 +2425,29 @@ def _run_locked(args, settings: Settings) -> int:
         for name, reason in benchmark_errors.items():
             status.setdefault(name, f"benchmark_{reason}")
 
+    classifier_routers = classifier_target_routers(
+        rows,
+        router_map,
+        task_anchor_gaps=task_anchor_gaps,
+        task_ladders=task_ladders,
+        unavailable=unavailable,
+    )
+    min_classifier_rpm = classifier_demand_rpm(measured_limits, classifier_routers)
+    unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
+    for name in sorted(unhealthy_decisions):
+        status.setdefault(name, "classifier_live_rate_limited")
+
     decision = None
     # Decision-only benchmarks do not prove the configured chat-quality vector.
     # Keep those distinct task contracts out of this solve until measured.
-    for candidate in ([] if frozen_quality is not None else decision_candidates(rows, catalog, decision_scores)):
+    for candidate in (
+        [] if frozen_quality is not None else decision_candidates(
+            rows, catalog, decision_scores,
+            cooled_ids=cooled_ids,
+            min_rpm=min_classifier_rpm,
+            unhealthy_groups=unhealthy_decisions,
+        )
+    ):
         ok, reason = probe_decision_choice(litellm, candidate)
         if ok:
             decision = candidate
@@ -2414,14 +2459,6 @@ def _run_locked(args, settings: Settings) -> int:
         # Classification runs on every request. The cheapest model above the
         # same floor beats the runner-up: an Opus judge on each turn costs more
         # than the tiering it saves.
-        classifier_routers = classifier_target_routers(
-            rows,
-            router_map,
-            task_anchor_gaps=task_anchor_gaps,
-            task_ladders=task_ladders,
-            unavailable=unavailable,
-        )
-        min_classifier_rpm = classifier_demand_rpm(measured_limits, classifier_routers)
         classifier_model, classifier_note = select_classifier(
             rows, candidates, budget[2], unavailable=unavailable,
             quality_floors=quality_floors,
@@ -2745,7 +2782,8 @@ def _run_locked(args, settings: Settings) -> int:
     if not changes and not (args.apply and pending):
         if not fallback_pending:
             save_state(
-                state_path, current_fp, hashes, pool=pool, tiers=effective_tiers
+                state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
+                classifier_demand_rpm=min_classifier_rpm,
             )
             replan_path.unlink(missing_ok=True)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
@@ -2885,7 +2923,10 @@ def _run_locked(args, settings: Settings) -> int:
         pending_path.touch()
     else:
         pending_path.unlink(missing_ok=True)
-        save_state(state_path, current_fp, hashes, pool=pool, tiers=effective_tiers)
+        save_state(
+            state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
+            classifier_demand_rpm=min_classifier_rpm,
+        )
         replan_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)

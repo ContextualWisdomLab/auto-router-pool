@@ -687,6 +687,53 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         self.assertEqual(config["classifier_type"], "oss_classifier")
         self.assertEqual(config["opensource_classifier_config"]["deployment_name"], "clef")
 
+    def test_unhealthy_or_free_only_under_demand_decision_does_not_force_llm_drift(self):
+        free_dec = {
+            "model_name": "gpt-6-luna-decisions:free",
+            "litellm_params": {"model": "openai/gpt-6-luna-decisions:free"},
+            "model_info": {"id": "el-dec-free", "mode": "decisions", "blocked": False, "is_free": True},
+        }
+        self.assertEqual(
+            apply.classifier_drift([self.row(), model("small", 400000), free_dec], unhealthy_groups={"gpt-6-luna-decisions:free"}),
+            [],
+        )
+        self.assertEqual(
+            apply.classifier_drift([self.row(), model("small", 400000), free_dec], min_rpm=100.0),
+            [],
+        )
+
+    def test_unhealthy_active_decision_classifier_is_drift(self):
+        row = self.row()
+        row["litellm_params"]["complexity_router_config"].update({
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {"deployment_name": "clef", "timeout_ms": 30000},
+        })
+        self.assertEqual(
+            apply.classifier_drift([row, self.decision()], unhealthy_groups={"clef"}),
+            ["auto"],
+        )
+
+    def test_cooled_decision_deployment_capacity_matches_full_selection_in_drift(self):
+        dec_cooled = {
+            "model_name": "clef",
+            "litellm_params": {"model": "openai/clef"},
+            "model_info": {"id": "dec-cooled", "mode": "decisions", "blocked": False, "rpm": 300},
+        }
+        dec_live = {
+            "model_name": "clef",
+            "litellm_params": {"model": "openai/clef"},
+            "model_info": {"id": "dec-live", "mode": "decisions", "blocked": False, "rpm": 100},
+        }
+        rows = [self.row(), model("small", 400000), dec_cooled, dec_live]
+        self.assertEqual(
+            apply.classifier_drift(rows, cooled_ids={"dec-cooled"}, min_rpm=200.0),
+            [],
+        )
+        self.assertEqual(
+            apply.classifier_drift(rows, min_rpm=200.0),
+            ["auto"],
+        )
+
     def test_validate_surfaces_server_rejection_detail(self):
         class RejectingClient:
             def post(self, path, body):
