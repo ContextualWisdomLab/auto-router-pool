@@ -1564,6 +1564,7 @@ def grow(
     constraints=None,
     unavailable=(),
     effort_support=None,
+    tier_dimensions: dict | None = None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -1627,6 +1628,14 @@ def grow(
             continue
 
         dimensions = sorted({name for rung in placed for name in _scores(rung)})
+        declared = set((tier_dimensions or {}).get(tier) or ())
+        if declared:
+            scoped = [name for name in dimensions if name in declared]
+            if scoped:
+                dimensions = scoped
+            elif any(name != "intel" for name in dimensions):
+                grown[tier] = kept
+                continue
         steps = bands_for(ladders, dimensions, band)
         # The cell is the intersection of the members' own measured floors, one
         # coordinate at a time: a candidate must sit inside every dimension of

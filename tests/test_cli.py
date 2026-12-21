@@ -1818,6 +1818,26 @@ class OAuthQuotaStateSeparationTest(unittest.TestCase):
         self.assertEqual(retained, {"dep-claude"})
         self.assertFalse(status.get("observed"))
 
+    def test_all_blocked_cliproxy_deployments_retain_previous_ids_and_do_not_observe_empty(self):
+        rows = [{
+            "model_name": "claude-opus-5-5",
+            "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": cli.CLIPROXY_CREDENTIAL},
+            "model_info": {"id": "dep-claude", "blocked": True},
+        }]
+        status = {}
+        retained = cli.cliproxy_oauth_exhausted_ids(
+            rows, cli.Settings(), previous_ids=["dep-claude", "dep-removed"], probe_status=status,
+        )
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertFalse(status.get("observed"))
+        # When no CLIProxy deployments exist at all, empty result IS observed.
+        empty_status = {}
+        empty_result = cli.cliproxy_oauth_exhausted_ids(
+            [], cli.Settings(), previous_ids=["dep-claude"], probe_status=empty_status,
+        )
+        self.assertEqual(empty_result, set())
+        self.assertTrue(empty_status.get("observed"))
+
 
 if __name__ == "__main__":
     unittest.main()

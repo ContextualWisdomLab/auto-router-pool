@@ -545,6 +545,13 @@ def cliproxy_oauth_exhausted_ids(
 ) -> set[str]:
     """Return CLIProxyAPI deployment ids whose native OAuth provider is 100% exhausted."""
     credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    all_cp_ids = {
+        str((row.get("model_info") or {}).get("id") or "")
+        for row in rows
+        if isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and (row.get("model_info") or {}).get("id")
+    }
     live_cp_ids = {
         str((row.get("model_info") or {}).get("id") or "")
         for row in rows
@@ -553,10 +560,17 @@ def cliproxy_oauth_exhausted_ids(
         and not (row.get("model_info") or {}).get("blocked")
         and (row.get("model_info") or {}).get("id")
     }
+    blocked_retained = {
+        str(dep_id)
+        for dep_id in (previous_ids or ())
+        if str(dep_id) in (all_cp_ids - live_cp_ids)
+    }
     if not live_cp_ids:
         if probe_status is not None:
-            probe_status["observed"] = True
-        return set()
+            # Only treat an empty result as observed when no CLIProxy deployments exist at all;
+            # when all CLIProxy deployments are temporarily blocked, the live OAuth probe did not run.
+            probe_status["observed"] = not all_cp_ids
+        return blocked_retained
     retained = {str(dep_id) for dep_id in (previous_ids or ()) if str(dep_id) in live_cp_ids}
     try:
         quotas = probe_cliproxy_oauth_quotas(settings.home)
@@ -564,13 +578,16 @@ def cliproxy_oauth_exhausted_ids(
     except Exception:
         if probe_status is not None:
             probe_status["observed"] = False
-        return retained
+        return retained | blocked_retained
     if probe_status is not None:
         codex_checked = int(((quotas or {}).get("codex") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
         claude_checked = int(((quotas or {}).get("claude") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
         probe_status["observed"] = bool(owners) and (codex_checked > 0 or claude_checked > 0)
-    return oauth_exhausted_deployment_ids(
-        rows, quotas, owners, credential=credential, previous_ids=retained
+    return (
+        oauth_exhausted_deployment_ids(
+            rows, quotas, owners, credential=credential, previous_ids=retained
+        )
+        | blocked_retained
     )
 
 

@@ -1471,8 +1471,6 @@ def probe_codex_oauth_quota(
         if expired is not None and expired <= now_dt:
             continue
         file_plan = str(data.get("plan_type") or "").strip().lower()
-        if file_plan not in ("", "free"):
-            paid_present = True
         headers = {
             "Authorization": "Bearer " + token,
             "User-Agent": CODEX_USAGE_USER_AGENT,
@@ -1487,15 +1485,27 @@ def probe_codex_oauth_quota(
                 body = response.read() if hasattr(response, "read") else b""
         except urllib.error.HTTPError as error:
             error.close()
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
         except (OSError, urllib.error.URLError, TimeoutError):
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
         try:
             payload = json.loads(body.decode("utf-8", "replace")) if body else {}
         except ValueError:
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
         if not isinstance(payload, dict):
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
+        raw_payload_plan = str(payload.get("plan_type") or "").strip().lower()
+        plan_type = raw_payload_plan or file_plan
+        if plan_type not in ("", "free"):
+            paid_present = True
         rate_limit = payload.get("rate_limit")
         if not isinstance(rate_limit, dict):
             continue
@@ -1505,9 +1515,6 @@ def probe_codex_oauth_quota(
         model_usage = payload.get("model_usage")
         if not isinstance(model_usage, dict):
             model_usage = {}
-        payload_plan = str(payload.get("plan_type") or data.get("plan_type") or "").strip().lower()
-        if payload_plan not in ("", "free"):
-            paid_present = True
         raw_allowed = rate_limit.get("allowed")
         raw_limit_reached = rate_limit.get("limit_reached")
         used_percent = primary.get("used_percent")
@@ -1531,7 +1538,6 @@ def probe_codex_oauth_quota(
             if has_limit_reached
             else (float(used_percent) >= 100.0 if has_used_percent else not allowed)
         )
-        plan_type = str(payload.get("plan_type") or data.get("plan_type") or "").strip().lower()
         accounts.append({
             "file": path.name,
             "plan_type": plan_type,

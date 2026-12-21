@@ -1544,6 +1544,24 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
         models = [m for m, _ in grown["SIMPLE"]]
         self.assertIn("peer-indexed", models)
 
+    def test_grow_scopes_dimensions_to_declared_tier_dimensions_for_indexless_seed(self):
+        ladders = {
+            "seed-indexless": {
+                "max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"code": 0.80, "agentic": 0.90}}
+            },
+            "peer-code-only": {
+                "max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"code": 0.80}}
+            },
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexless", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            tier_dimensions={"SIMPLE": ("code",)},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("peer-code-only", models)
+
 
 if __name__ == "__main__":
     unittest.main()

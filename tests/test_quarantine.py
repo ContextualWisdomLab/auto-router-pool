@@ -2162,3 +2162,46 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
                 rows, quotas, {"gpt-5": "openai"}, previous_ids=(),
             )
             self.assertEqual(fresh, set())
+
+    def test_probe_codex_oauth_quota_respects_live_downgrade_to_free_and_null_rate_limit_paid(self):
+        import io, json, tempfile
+        from pathlib import Path
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        # Case 1: auth file says stale "pro", live API says downgraded "free".
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-downgraded.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-down",
+                "account_id": "acct-down",
+                "plan_type": "pro",
+            }))
+
+            def opener_free(req, timeout=10.0):
+                return FakeResp(b'{"plan_type": "free", "rate_limit": {"allowed": true, "limit_reached": false}}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=opener_free)
+            self.assertEqual(codex["checked"], 1)
+            self.assertFalse(codex["paid_present"])
+
+        # Case 2: auth file omits plan_type, live API returns paid plan_type with rate_limit: null.
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-paid-null.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-paid-null",
+                "account_id": "acct-paid-null",
+            }))
+
+            def opener_paid_null(req, timeout=10.0):
+                return FakeResp(b'{"plan_type": "plus", "rate_limit": null}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=opener_paid_null)
+            self.assertEqual(codex["checked"], 0)
+            self.assertTrue(codex["paid_present"])
