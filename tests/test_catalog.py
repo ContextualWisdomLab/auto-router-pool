@@ -653,6 +653,80 @@ class RemovalTest(unittest.TestCase):
             )
             self.assertEqual(catalog.active_removed(ledger, later), set())
 
+    def test_purge_deletes_only_the_withdrawn_route_still_registered(self):
+        # SOUL item 3: a ledgered route still in /model/info is removed; a
+        # sibling of the same group on another provider is healthy capacity.
+        rows = [
+            {"model_name": "gone", "litellm_params": {"model": "openrouter/x/gone"},
+             "model_info": {"id": "dead"}},
+            {"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+             "model_info": {"id": "alive"}},
+            {"model_name": "other", "litellm_params": {"model": "openai/other"},
+             "model_info": {"id": "o"}},
+        ]
+        client = mock.Mock()
+        client.post.return_value = {}
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "tool_probe_404",
+                                   routes={"gone": ["openrouter/x/gone"]})
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+            ledger = catalog.load_removed(Path(home))
+        client.post.assert_called_once_with("/model/delete", {"id": "dead"})
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dead"])
+        # The ledger keeps the entry so discovery cannot re-add the route.
+        self.assertIn("gone", ledger)
+
+    def test_purge_preview_writes_nothing(self):
+        rows = [{"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+                 "model_info": {"id": "dead"}}]
+        client = mock.Mock()
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "tool_probe_404",
+                                   routes={"gone": ["openai/gone"]})
+            report = catalog.purge_removed(client, rows, Path(home), apply=False)
+        client.post.assert_not_called()
+        self.assertEqual(report["would_remove"][0]["deployment"], "dead")
+        self.assertEqual(report["removed"], [])
+
+    def test_purge_never_deletes_on_a_group_name_alone(self):
+        # A legacy entry has no routes: deleting the whole group could remove a
+        # healthy sibling, so the row is reported, not deleted.
+        rows = [{"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+                 "model_info": {"id": "maybe"}}]
+        client = mock.Mock()
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "discovery_404")
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+        client.post.assert_not_called()
+        self.assertEqual(report["unverified"][0]["deployment"], "maybe")
+
+    def test_purge_reports_a_failed_delete_and_skips_routers(self):
+        rows = [
+            {"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+             "model_info": {"id": "dead"}},
+            {"model_name": "gone", "litellm_params": {
+                "model": "auto_router/gone", "complexity_router_config": {}},
+             "model_info": {"id": "router"}},
+        ]
+        client = mock.Mock()
+        client.post.return_value = {"error_status": 500}
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "tool_probe_404",
+                                   routes={"gone": ["openai/gone", "auto_router/gone"]})
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+        client.post.assert_called_once_with("/model/delete", {"id": "dead"})
+        self.assertEqual(report["failed"][0]["detail"], "error_500")
+        self.assertEqual(report["removed"], [])
+
+    def test_routes_accumulate_across_ledger_writes(self):
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["g"], "tool_probe_404",
+                                   routes={"g": ["a/g"]})
+            catalog.record_removed(Path(home), ["g"], "discovery_404",
+                                   routes={"g": ["b/g"]})
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(ledger["g"]["routes"], ["a/g", "b/g"])
+
     def test_a_removed_model_is_not_planned_again(self):
         luna = entry("gpt-6-luna", maker="OpenAI")
         planned = catalog.plan(

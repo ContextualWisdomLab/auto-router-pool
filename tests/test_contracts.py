@@ -639,6 +639,45 @@ class ToolRoundtripProbeTest(unittest.TestCase):
         self.assertFalse(record["verified"])
         self.assertEqual(record["reason"], "budget_exceeded")
 
+    def test_a_litellm_block_condition_is_not_a_tool_denial(self):
+        # LiteLLM's own "no healthy deployments" 400 is router state. Storing
+        # it as unsupported would strip a capable group from tool tiers, and
+        # it must never read as a withdrawal either.
+        class Server:
+            calls = 0
+
+            def post(self, path, body, timeout=None):
+                Server.calls += 1
+                return {
+                    "error_status": 400,
+                    "error_body": {"error": {"message": (
+                        "You passed in model=m. There are no healthy "
+                        "deployments for this model"
+                    )}},
+                }
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertFalse(record["verified"])
+        self.assertEqual(record["reason"], "litellm_block_condition")
+        self.assertEqual(Server.calls, 1)
+
+    def test_a_model_gone_400_is_unknown_with_model_not_found(self):
+        class Server:
+            def post(self, path, body, timeout=None):
+                return {
+                    "error_status": 400,
+                    "error_body": {"error": {
+                        "message": "unknown provider for model grok-3",
+                        "code": "model_not_found",
+                    }},
+                }
+
+        record = client.probe_tool_roundtrip(Server(), "model")
+        self.assertEqual(record["status"], "unknown")
+        self.assertEqual(record["reason"], "http_400")
+        self.assertEqual(record["cause"], "model_not_found")
+
     def test_a_malformed_message_is_unknown_not_a_crash(self):
         class Server:
             def post(self, path, body, timeout=None):

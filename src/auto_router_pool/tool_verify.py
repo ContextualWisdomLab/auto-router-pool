@@ -123,11 +123,21 @@ def _answer(probe, client, item: dict) -> dict:
 
 
 def _missing(answer: dict) -> bool:
-    """Whether this answer is a withdrawal: the upstream has no such model."""
-    return (
-        answer.get("status") == contracts.UNKNOWN
-        and str(answer.get("reason") or "") == "http_404"
-    )
+    """Whether this answer is a withdrawal: the upstream has no such model.
+
+    A 404, or a 400 whose body rejects the model id itself
+    (``cause: model_not_found``), names a route the upstream no longer serves.
+    A LiteLLM block condition (``no healthy deployments for this model``) is
+    router state the gateway itself emits -- the deployment is still
+    registered and may answer again -- so it is never a deletion target and
+    never enters the removal ledger.
+    """
+    if answer.get("status") != contracts.UNKNOWN:
+        return False
+    reason = str(answer.get("reason") or "")
+    if reason == "http_404":
+        return True
+    return reason == "http_400" and answer.get("cause") == "model_not_found"
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
@@ -348,9 +358,19 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 continue
             removed.append(entry)
         if removed:
+            route_of = {
+                str((row.get("model_info") or {}).get("id")):
+                    str((row.get("litellm_params") or {}).get("model") or "")
+                for row in rows
+            }
+            routes: dict[str, list[str]] = {}
+            for entry in removed:
+                route = route_of.get(str(entry["deployment"]))
+                if route:
+                    routes.setdefault(entry["group"], []).append(route)
             catalog.record_removed(
                 Path(home), [entry["group"] for entry in removed],
-                "tool_probe_404",
+                catalog.REASON_TOOL_PROBE_404, routes=routes,
             )
             after = client.get("/model/info")
             if isinstance(after, dict) and after.get("error_status") is None:

@@ -26,6 +26,7 @@ import urllib.request
 
 from . import capabilities
 from . import jsonstore
+from .limits import is_router
 from . import retirements
 from . import stored_credentials
 
@@ -535,13 +536,26 @@ def load_removed(home: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def record_removed(home: Path, names, reason: str) -> dict:
-    """Add names to the removal ledger, keeping the previous entries."""
+def record_removed(home: Path, names, reason: str, routes=None) -> dict:
+    """Add names to the removal ledger, keeping the previous entries.
+
+    ``routes`` maps a group name to the upstream routes
+    (``litellm_params.model``) that were confirmed withdrawn. A ledger entry
+    names a group, but a group can hold healthy siblings on other providers;
+    the routes are what lets ``purge_removed`` delete only the dead route.
+    """
     ledger = load_removed(home)
     stamp = utc_now()
+    routes = routes or {}
     for name in names:
-        if name:
-            ledger[str(name)] = {"at": stamp, "reason": reason}
+        if not name:
+            continue
+        entry: dict = {"at": stamp, "reason": reason}
+        known = set((ledger.get(str(name)) or {}).get("routes") or [])
+        known.update(str(route) for route in routes.get(name, ()) if route)
+        if known:
+            entry["routes"] = sorted(known)
+        ledger[str(name)] = entry
     jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger)
     return ledger
 
@@ -561,6 +575,13 @@ def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
         if (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600:
             alive.add(name)
     return alive
+
+
+# Removal ledger reasons. ``tool_probe_404`` records a deployment a pinned
+# probe confirmed withdrawn upstream; it is never used for the LiteLLM block
+# condition (a 400 LiteLLM emits when it has no healthy deployment for a
+# requested model), which is a router state, not a withdrawn model.
+REASON_TOOL_PROBE_404 = "tool_probe_404"
 
 
 def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
@@ -857,12 +878,72 @@ def apply_plan(client, planned) -> list[dict]:
     return results
 
 
+def purge_removed(client, rows: list[dict], home: Path,
+                  apply: bool = False) -> dict:
+    """Remove ledgered models that are still registered in the pool.
+
+    A confirmed withdrawal (``tool_probe_404`` / ``discovery_404``) is written
+    to the removal ledger, but a row can still sit in ``/model/info``: the
+    delete failed, or another catalogue sync (credential, LM Studio, stealth)
+    registered the same route again, since only Experiential discovery reads
+    the ledger. Such a row keeps being routed to a route that cannot answer.
+
+    Only a row whose upstream route (``litellm_params.model``) is one the
+    ledger recorded as withdrawn is deleted: a ledger entry names a group, and
+    a sibling on another provider is healthy capacity. A legacy entry without
+    routes is reported in ``unverified`` and never deleted on a name alone.
+    Routers are configuration and are never touched. A failed delete is
+    reported, not raised. Without ``apply`` the rows are listed in
+    ``would_remove`` and nothing is written. The ledger entry is kept so
+    discovery does not re-register the route inside the cooling window.
+    """
+    ledger = load_removed(home)
+    alive = active_removed(ledger)
+    report: dict = {"removed": [], "would_remove": [], "failed": [],
+                     "unverified": []}
+    for row in rows:
+        name = row.get("model_name")
+        if not name or name not in alive or is_router(row):
+            continue
+        entry = ledger.get(name) or {}
+        routes = set(entry.get("routes") or [])
+        route = str((row.get("litellm_params") or {}).get("model") or "")
+        identifier = (row.get("model_info") or {}).get("id")
+        record = {"model": name, "deployment": identifier, "route": route,
+                  "reason": entry.get("reason")}
+        if not routes:
+            # A legacy entry names only the group. Deleting every row of the
+            # group could remove a healthy sibling on another provider, so the
+            # row is reported and left for a pinned probe to judge.
+            report["unverified"].append(record)
+            continue
+        if route not in routes:
+            # A sibling on a route that was never confirmed withdrawn.
+            continue
+        if not identifier:
+            report["failed"].append({**record, "detail": "no_id"})
+            continue
+        if not apply:
+            report["would_remove"].append(record)
+            continue
+        result = client.post("/model/delete", {"id": identifier})
+        status = result.get("error_status") if isinstance(result, dict) else None
+        if status not in (None, 404):
+            report["failed"].append({**record, "detail": f"error_{status}"})
+            continue
+        report["removed"].append(record)
+    # The ledger entry is kept: it is what stops discovery re-registering the
+    # route inside the cooling window.
+    return report
+
+
 def remove_deployment(client, row: dict, reason: str) -> dict:
     """Delete one deployment the upstream no longer serves.
 
     Returns the action record. A delete that fails is reported, not raised: the
     next run can try again, and one dead row must not abort the rest of the
-    registration.
+    registration. A ``reason`` of ``tool_probe_404`` is recorded in the removal
+    ledger by the caller, so discovery never re-registers a withdrawn route.
     """
     identifier = (row.get("model_info") or {}).get("id")
     name = row.get("model_name")
@@ -875,6 +956,9 @@ def remove_deployment(client, row: dict, reason: str) -> dict:
         "action": "removed" if status in (None, 404) else "remove_failed",
         "reason": reason,
     }
+    route = str((row.get("litellm_params") or {}).get("model") or "")
+    if route:
+        record["route"] = route
     if status not in (None, 404):
         record["detail"] = f"error_{status}"
     return record
@@ -1258,12 +1342,17 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
         actions.extend(probe_missing_capabilities(client, rows))
-        gone = sorted(
-            {item["model"] for item in actions
-             if item.get("action") == "removed" and item.get("model")}
-        )
+        gone_items = [
+            item for item in actions
+            if item.get("action") == "removed" and item.get("model")
+        ]
+        gone = sorted({item["model"] for item in gone_items})
         if gone:
-            record_removed(Path(home), gone, "discovery_404")
+            routes: dict[str, list[str]] = {}
+            for item in gone_items:
+                if item.get("route"):
+                    routes.setdefault(item["model"], []).append(item["route"])
+            record_removed(Path(home), gone, "discovery_404", routes=routes)
         summary["removed"] = gone
         summary["actions"] = actions
     else:
