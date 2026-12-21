@@ -1599,6 +1599,26 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
         self.assertNotIn("cheap-low", models)
         self.assertNotIn("unknown-suit", models)
 
+    def test_grow_does_not_ratchet_independent_quality_floor_to_higher_seed_score(self):
+        ladders = {
+            "seed-high-suit": {"max": {"index": 50.0, "in": 1.0, "out": 1.0, "dims": {"code": 80.0, "suitability": 95.0}}},
+            "peer-passing": {"max": {"index": 50.0, "in": 0.5, "out": 0.5, "dims": {"code": 80.0, "suitability": 85.0}}},
+            "peer-low": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0, "suitability": 79.0}}},
+            "peer-missing": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-high-suit", "max")]},
+            ladders,
+            mix={"in": 20.0, "out": 5.0},
+            tier_dimensions={"SIMPLE": ("code",)},
+            quality_floors={"suitability": 80.0},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("seed-high-suit", models)
+        self.assertIn("peer-passing", models)
+        self.assertNotIn("peer-low", models)
+        self.assertNotIn("peer-missing", models)
+
 
 if __name__ == "__main__":
     unittest.main()

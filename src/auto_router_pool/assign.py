@@ -1653,8 +1653,14 @@ def grow(
         target = {name: value for name, value in target.items() if value is not None}
         if quality_floors:
             for metric, threshold in quality_floors.items():
-                existing = target.get(metric)
-                target[metric] = threshold if existing is None else max(existing, threshold)
+                if metric in declared:
+                    existing = target.get(metric)
+                    target[metric] = threshold if existing is None else max(existing, threshold)
+                else:
+                    # Independent quality floors outside declared tier dimensions
+                    # stay at their configured threshold instead of ratcheting to a
+                    # higher seed score.
+                    target[metric] = threshold
         have = {model for model, _ in kept}
         # Growth is the same membership program over the same cell: the floor is
         # the tier's own vector, the band is each dimension's measured step, and
