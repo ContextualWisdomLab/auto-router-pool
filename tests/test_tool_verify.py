@@ -200,6 +200,64 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(ledger["a"]["reason"], "tool_probe_404")
         self.assertTrue(report["coverage"]["complete"])
 
+    def test_a_confirmed_404_records_the_withdrawn_route(self):
+        rows = [row("a", "dep-a", route="openrouter/vendor/a")]
+        with TemporaryDirectory() as home:
+            tool_verify.verify(
+                FakeClient(), rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(ledger["a"]["routes"], ["openrouter/vendor/a"])
+
+    def test_a_model_gone_400_is_a_withdrawal(self):
+        # SOUL item 2: a 400 that rejects the model id itself is the same
+        # withdrawal a 404 states, confirmed and recorded the same way.
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_400",
+                    "cause": "model_not_found",
+                }}),
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(len(report["removed"]), 1)
+        client.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
+        self.assertEqual(ledger["a"]["reason"], "tool_probe_404")
+
+    def test_a_litellm_block_condition_400_is_never_removed(self):
+        # SOUL item 2 exception: LiteLLM's own "no healthy deployments" 400 is
+        # router state, not a withdrawn model.
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "litellm_block_condition",
+                    "cause": "no_healthy_deployment",
+                }}),
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(report["would_remove"], [])
+        self.assertEqual(report["removed"], [])
+        client.post.assert_not_called()
+        self.assertEqual(ledger, {})
+
+    def test_a_plain_400_tool_denial_is_not_a_withdrawal(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient([row("a", "dep-a", **verified("unsupported"))])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {"status": "unsupported", "reason": "http_400"}}),
+            )
+        self.assertEqual(report["would_remove"], [])
+        client.post.assert_not_called()
+
     def test_a_404_that_recovers_on_confirmation_is_not_deleted(self):
         calls = {"n": 0}
 

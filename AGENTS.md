@@ -699,8 +699,24 @@ answers at once. It is marked `upgraded_from` and owes one refetch for the rows
 the old parser dropped, paid `aa.UPGRADE_REFETCH_PER_TICK` pages per tick,
 oldest first: a schema bump that refetches every page in one tick is an AA fetch
 storm.
+
 ## GitHub CLI check polling
 
 - Do not run `gh run watch` or `gh pr checks --watch` concurrently across agents, shells, or repositories. If a long-running watcher is necessary, serialize it: only one active watcher for the shared GitHub account.
 - Prefer spaced one-shot `gh pr checks` calls, or `gh run list` followed by `gh run view <id>` for one run's detail. `gh run view` reports a single workflow run, not the PR's whole check matrix: a single run's success must never be reported as the PR passing all checks. Coordinate polling ownership, avoid tight retry loops, and never report an in-progress check as passed.
 - Concurrent watcher traffic can trigger GitHub HTTP 403/secondary rate limits. Stop duplicate watchers, respect `Retry-After` or rate-limit reset and back off before retrying; distinguish rate limiting from authorization failure. Do not log out, rotate credentials, or re-authenticate merely because a poll returned 403.
+
+## A withdrawn route is purged even when it is still registered (ADR 0020)
+
+A pinned tool probe that answers 400 with a body naming a missing model
+(`client.MODEL_GONE_MARKERS`: `unknown provider for model`, `model_not_found`,
+`does not exist`, ...) is a withdrawal like a 404: `tool_verify._missing`
+confirms it with a second pinned probe, deletes, reads back and writes the
+removal ledger. LiteLLM's own `400 ... no healthy deployments for this model`
+(`client.LITELLM_BLOCK_CONDITION`) is router state, never a tool verdict and
+never a deletion. The ledger now stores the withdrawn `litellm_params.model`
+routes per group, and every refresh runs `catalog.purge_removed` before
+discovery: it deletes only rows whose route the ledger recorded (a sibling on
+another route survives), reports legacy name-only entries as `unverified`,
+never touches a router, and keeps the ledger entry. The plan output carries
+`purge_removed`.

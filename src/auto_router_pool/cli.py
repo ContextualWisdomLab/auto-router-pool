@@ -1334,11 +1334,25 @@ def _run_locked(args, settings: Settings) -> int:
     # It may still be registered in the pool (a prior run added it before the
     # 404), so detect it here and keep it out of discovery and routing, the
     # same way a retired model is handled.
+    from . import catalog as _catalog
     try:
-        from . import catalog as _catalog
         removed_models = _catalog.active_removed(_catalog.load_removed(settings.home))
     except (OSError, ValueError):
         removed_models = set()
+
+    # SOUL item 3: a ledgered model that is still registered in the pool keeps
+    # being routed even though the upstream already withdrew it. Delete those
+    # rows before discovery and planning so they can never be selected again.
+    purge_report = None
+    if removed_models:
+        purge_report = _catalog.purge_removed(
+            litellm, rows, settings.home, apply=args.apply,
+        )
+        if args.apply and purge_report.get("removed"):
+            # Re-read after deletions so the rest of this run plans against the
+            # registry as it now is, and the removed groups stop appearing.
+            rows = models(litellm)
+            removed_models = _catalog.active_removed(_catalog.load_removed(settings.home))
 
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes
@@ -2784,6 +2798,7 @@ def _run_locked(args, settings: Settings) -> int:
         "router_metadata": router_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
+        "purge_removed": purge_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
         # How each media tier was decided: the measured quality floor it applied

@@ -157,6 +157,23 @@ def budget_exceeded(error) -> bool:
     )
 
 
+# LiteLLM answers ``400 You passed in model=<id>. There are no healthy
+# deployments for this model`` when it is blocking the request itself (the
+# model was flagged as blocked, or it is behind a router with no healthy
+# deployment). That is a router-state block condition, not evidence the model
+# itself is withdrawn: the deployment is still registered and may answer again.
+# It must never drive the removal ledger (which the 404 path owns).
+LITELLM_BLOCK_CONDITION = "no healthy deployments for this model"
+
+# An upstream 400 that rejects the model id itself (not a parameter): the same
+# withdrawal a 404 states, phrased by providers that answer 400 instead.
+MODEL_GONE_MARKERS = (
+    "model_not_found", "model not found", "no such model", "invalid model",
+    "does not exist", "unknown provider for model",
+    "no longer available for your account",
+)
+
+
 # Words that make a 429 a temporary rate limit rather than a spent credential.
 # A body can name both -- "Rate limit exceeded for model budget-chat" -- so the
 # status and the phrase have to be read together.
@@ -846,6 +863,32 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
                         "reason": "budget_exceeded", "cause": "credits_exhausted",
                         "attempts": tried, **served}
             if status in (400, 422):
+                # LiteLLM itself emits this when it has no healthy deployment
+                # for the requested model (a router-state block condition), not
+                # because the model cannot call tools. It must not be recorded
+                # as a verified tool denial -- that would wrongly strip the
+                # group from tool-bearing tiers. Treat it as unproven so the
+                # deployment stays measurable and is never a deletion target.
+                message = str(first.get("error_body") or "").lower()
+                if LITELLM_BLOCK_CONDITION in message:
+                    unknown = {"status": "unknown", "verified": False,
+                               "method": "tool_roundtrip",
+                               "probe_method": method,
+                               "reason": "litellm_block_condition",
+                               "cause": "no_healthy_deployment", **served}
+                    # The gateway answers every method the same way.
+                    break
+                # The upstream rejected the model id itself, not the tools
+                # field: the route is gone, the same withdrawal a 404 states.
+                # It stays unknown (never a capability denial) and carries the
+                # cause the removal pass confirms before deleting.
+                if any(marker in message for marker in MODEL_GONE_MARKERS):
+                    unknown = {"status": "unknown", "verified": False,
+                               "method": "tool_roundtrip",
+                               "probe_method": method,
+                               "reason": f"http_{status}",
+                               "cause": "model_not_found", **served}
+                    break
                 # This method's shape was refused. Another method may still be
                 # accepted, so keep the rejection as the verdict of last resort.
                 if _request_shape_rejection(first.get("error_body")):
