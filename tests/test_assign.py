@@ -791,25 +791,29 @@ class RolesTest(unittest.TestCase):
 
     def test_a_tool_role_rejects_a_cheaper_unmeasured_model(self):
         roster = {
+            "anchor-top": {"max": {"index": 70.0, "in": 20, "out": 20}},
             "cheap-unverified": ladder(max=60.0),
+            "second-unverified": ladder(max=60.0),
             "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
-            "filler-a": ladder(max=40.0),
             "filler-b": ladder(max=30.0),
         }
         tools = {
+            "anchor-top": 1.0,
             "cheap-unverified": None,
+            "second-unverified": None,
             "dear-verified": 1.0,
-            "filler-a": 1.0,
             "filler-b": 1.0,
         }
         without = assign.roles(roster, tools=tools)
         with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
         self.assertIsNotNone(without["primary"])
         self.assertIsNotNone(with_tools["primary"])
-        # Without a tool requirement the cheaper model (1/1 vs 5/5) must win;
-        # once tools are required the unmeasured cheap model is barred.
-        self.assertEqual(without["primary"][0], "cheap-unverified")
-        self.assertNotEqual(with_tools["primary"][0], "cheap-unverified")
+        # anchor-top uniquely holds premium and two cheap unverified models
+        # (1/1) strictly beat dear-verified (5/5) across primary+runner_up
+        # regardless of solver tie-breaking; requiring tools on primary bars
+        # both unverified models and forces dear-verified uniquely.
+        self.assertIn(without["primary"][0], {"cheap-unverified", "second-unverified"})
+        self.assertEqual(with_tools["primary"][0], "dear-verified")
 
     def test_every_required_role_receives_the_tool_constraint(self):
         roster = {
