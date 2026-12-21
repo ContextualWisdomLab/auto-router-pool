@@ -161,18 +161,26 @@ def _apply_budget_verdict(
         if apply:
             if not was_blocked:
                 result = client.post("/model/block", {"model_id": deployment})
-                if result.get("error_status") is not None:
+                if isinstance(result, dict) and result.get("error_status") is not None:
                     actions.append({
                         "model": row["model_name"], "deployment": deployment,
                         "action": "failed",
                         "detail": f"block_{result['error_status']}",
                     })
                     return
+                info["blocked"] = True
             if not info.get(BUDGET_MARKER):
-                client.patch(
+                patch_result = client.patch(
                     f"/model/{deployment}/update",
                     {"model_info": {BUDGET_MARKER: True}},
                 )
+                if isinstance(patch_result, dict) and patch_result.get("error_status") is not None:
+                    actions.append({
+                        "model": row["model_name"], "deployment": deployment,
+                        "action": "failed",
+                        "detail": f"metadata_{patch_result['error_status']}",
+                    })
+                    return
         info["blocked"] = True
         info[BUDGET_MARKER] = True
         applied_deployments[deployment] = (True, True)
@@ -185,15 +193,31 @@ def _apply_budget_verdict(
         if not info.get(BUDGET_MARKER):
             return
         still_blocked = any(info.get(marker) for marker in (
-            MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK,
+            MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER, STRUCTURE_MARKER,
+            CLIPROXY_MANUAL_BLOCK,
         ))
         if apply:
             if not still_blocked:
-                client.post("/model/unblock", {"model_id": deployment})
-            client.patch(
+                unblock_result = client.post("/model/unblock", {"model_id": deployment})
+                if isinstance(unblock_result, dict) and unblock_result.get("error_status") is not None:
+                    actions.append({
+                        "model": row["model_name"], "deployment": deployment,
+                        "action": "failed",
+                        "detail": f"unblock_{unblock_result['error_status']}",
+                    })
+                    return
+                info["blocked"] = False
+            patch_result = client.patch(
                 f"/model/{deployment}/update",
                 {"model_info": {BUDGET_MARKER: False}},
             )
+            if isinstance(patch_result, dict) and patch_result.get("error_status") is not None:
+                actions.append({
+                    "model": row["model_name"], "deployment": deployment,
+                    "action": "failed",
+                    "detail": f"metadata_{patch_result['error_status']}",
+                })
+                return
         info["blocked"] = still_blocked
         info[BUDGET_MARKER] = False
         applied_deployments[deployment] = (still_blocked, False)
