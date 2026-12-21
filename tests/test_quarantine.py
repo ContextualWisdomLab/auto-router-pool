@@ -2308,3 +2308,48 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
                 quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"claude-opus-5-5": "anthropic"}, previous_ids=("dep-claude",)),
                 {"dep-claude"},
             )
+
+    def test_free_codex_account_cannot_clear_exhaustion_when_unknown_plan_account_unverified(self):
+        import io, json, tempfile, urllib.error
+        from pathlib import Path
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            # Account A omits plan_type in auth file and fails its probe (could be paid).
+            (oauth_dir / "01-unknown.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-unknown", "account_id": "acct-u",
+            }))
+            # Account B is an open free account.
+            (oauth_dir / "02-free.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-free", "account_id": "acct-f", "plan_type": "free",
+            }))
+
+            def opener(req, timeout=10.0):
+                if "tok-unknown" in (req.get_header("Authorization") or ""):
+                    raise urllib.error.HTTPError(req.full_url, 500, "err", {}, io.BytesIO(b""))
+                return FakeResp(b'{"plan_type": "free", "rate_limit": {"allowed": true, "limit_reached": false}}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=opener)
+            self.assertEqual(codex["checked"], 1)
+            self.assertFalse(codex["paid_present"])
+            self.assertEqual(codex["unverified_paid"], 1)
+            quotas = {"codex": codex, "claude": {"checked": 0, "accounts": []}}
+            self.assertIsNone(quarantine._codex_upstream_available("gpt-5", "openai", quotas))
+            rows = [{
+                "model_name": "gpt-5",
+                "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gpt5"},
+            }]
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=("dep-gpt5",)),
+                {"dep-gpt5"},
+            )
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=()),
+                set(),
+            )

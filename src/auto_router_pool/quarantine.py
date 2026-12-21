@@ -1709,9 +1709,14 @@ def _codex_upstream_available(
         acct for acct in accounts
         if isinstance(acct, dict) and str(acct.get("plan_type") or "").lower() not in ("", "free")
     ]
-    paid_present = bool(codex.get("paid_present")) or bool(paid)
-    # If any paid account exists (even if its quota probe errored or was inconclusive),
-    # never fall back to a free account as proof that paid Codex models are available.
+    paid_present = (
+        bool(codex.get("paid_present"))
+        or bool(paid)
+        or int(codex.get("unverified_paid") or 0) > 0
+    )
+    # If any paid or unverified unknown-plan account exists (even if its quota probe
+    # errored or was inconclusive), never fall back to a free account as proof that
+    # paid Codex models are available.
     pool = paid if paid_present else [acct for acct in accounts if isinstance(acct, dict)]
     for acct in pool:
         if not acct.get("allowed") or acct.get("limit_reached"):
@@ -1878,7 +1883,10 @@ def oauth_exhausted_deployment_ids(
         accts = section.get("accounts")
         if not isinstance(accts, list) or not accts:
             return False
-        if owner == "openai" and bool(section.get("paid_present")):
+        if owner == "openai" and (
+            bool(section.get("paid_present"))
+            or int(section.get("unverified_paid") or 0) > 0
+        ):
             relevant = [
                 acct for acct in accts
                 if isinstance(acct, dict)
@@ -1913,7 +1921,10 @@ def oauth_exhausted_deployment_ids(
         section = quotas.get(section_key)
         if not isinstance(section, dict):
             return False
-        if owner == "openai" and bool(section.get("paid_present")):
+        if owner == "openai" and (
+            bool(section.get("paid_present"))
+            or int(section.get("unverified_paid") or 0) > 0
+        ):
             return int(section.get("unverified_paid") or 0) > 0
         return int(section.get("unverified") or 0) > 0
 
