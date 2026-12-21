@@ -201,10 +201,17 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
             field: value for field, value in model.items()
             if _finite(value)
         }
+        prior_in = None
+        prior_out = None
+        if existing is not None and not _finite(existing.get("index")):
+            tasks = {**(existing.get("tasks") or {}), **tasks}
+            numeric = {**(existing.get("numeric") or {}), **numeric}
+            prior_in = existing.get("in")
+            prior_out = existing.get("out")
         variants[effort] = {
             "index": index if has_index else None,
-            "in": model.get("price1mInputTokens"),
-            "out": model.get("price1mOutputTokens"),
+            "in": model.get("price1mInputTokens") if model.get("price1mInputTokens") is not None else prior_in,
+            "out": model.get("price1mOutputTokens") if model.get("price1mOutputTokens") is not None else prior_out,
             "numeric": numeric,
             "numeric_fields": _numeric_fields(model),
             "field_inventory": _field_inventory(model) + [

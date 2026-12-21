@@ -498,5 +498,35 @@ class SlugResolutionTest(unittest.TestCase):
         )
 
 
+
+
+class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):
+    def test_duplicate_task_only_rows_merge_task_scores_instead_of_overwriting(self):
+        import json
+
+        payload = [
+            {
+                "slug": "dup-task-only",
+                "intelligenceIndex": None,
+                "aime25": 0.72,
+                "price1mInputTokens": 0.5,
+            },
+            {
+                "slug": "dup-task-only",
+                "intelligenceIndex": None,
+                "gpqa": 0.68,
+                "price1mOutputTokens": 1.5,
+            },
+        ]
+        html = page(payload)
+        variants, _ = aa.parse_page(html, "dup-task-only")
+        self.assertIn("max", variants)
+        self.assertIsNone(variants["max"]["index"])
+        self.assertEqual(variants["max"]["tasks"], {"aime25": 0.72, "gpqa": 0.68})
+        self.assertEqual(variants["max"]["in"], 0.5)
+        self.assertEqual(variants["max"]["out"], 1.5)
+        self.assertEqual(variants["max"]["source"]["task_fields"], ["aime25", "gpqa"])
+
+
 if __name__ == "__main__":
     unittest.main()
