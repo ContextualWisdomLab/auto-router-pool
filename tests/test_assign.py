@@ -1619,6 +1619,27 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
         self.assertNotIn("peer-low", models)
         self.assertNotIn("peer-missing", models)
 
+    def test_grow_preserves_aggregate_intel_floor_and_ceiling_when_quality_floors_includes_intel(self):
+        ladders = {
+            "seed": {"max": {"index": 50.0, "in": 1.0, "out": 1.0}},
+            "peer-below": {"max": {"index": 45.0, "in": 0.5, "out": 0.5}},
+            "peer-same": {"max": {"index": 50.0, "in": 0.5, "out": 0.5}},
+            "peer-above": {"max": {"index": 60.0, "in": 0.5, "out": 0.5}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed", "max")]},
+            ladders,
+            band=2.0,
+            mix={"in": 20.0, "out": 5.0},
+            tier_dimensions={"SIMPLE": ("code",)},
+            quality_floors={"intel": 45.0},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("seed", models)
+        self.assertIn("peer-same", models)
+        self.assertNotIn("peer-below", models)
+        self.assertNotIn("peer-above", models)
+
 
 if __name__ == "__main__":
     unittest.main()

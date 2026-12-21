@@ -1628,11 +1628,12 @@ def grow(
 
         declared = set((tier_dimensions or {}).get(tier) or ())
         quality_keys = set((quality_floors or {}).keys())
+        extra_quality = quality_keys - declared - {"intel"}
         dim_source = placed_any if declared else (placed or placed_any)
         dimensions = sorted({name for rung in dim_source for name in _scores(rung)})
         if declared:
             scoped = [name for name in dimensions if name in declared or name in quality_keys]
-            non_quality = [name for name in dimensions if name not in quality_keys]
+            non_quality = [name for name in dimensions if name not in extra_quality]
             if any(name in declared for name in scoped):
                 dimensions = scoped
             elif non_quality == ["intel"]:
@@ -1653,14 +1654,14 @@ def grow(
         target = {name: value for name, value in target.items() if value is not None}
         if quality_floors:
             for metric, threshold in quality_floors.items():
-                if metric in declared:
+                if metric in extra_quality:
+                    # Independent quality floors outside declared tier axes and
+                    # the aggregate "intel" axis stay at their configured
+                    # threshold instead of ratcheting to a higher seed score.
+                    target[metric] = threshold
+                else:
                     existing = target.get(metric)
                     target[metric] = threshold if existing is None else max(existing, threshold)
-                else:
-                    # Independent quality floors outside declared tier dimensions
-                    # stay at their configured threshold instead of ratcheting to a
-                    # higher seed score.
-                    target[metric] = threshold
         have = {model for model, _ in kept}
         # Growth is the same membership program over the same cell: the floor is
         # the tier's own vector, the band is each dimension's measured step, and
@@ -1678,7 +1679,7 @@ def grow(
         ceiling = {
             name: target[name] + steps.get(name, 0.0)
             for name in target
-            if name not in quality_keys or name in declared
+            if name in dimensions and name not in extra_quality
         } or None
         extra = members(
             rest, target, mix,
