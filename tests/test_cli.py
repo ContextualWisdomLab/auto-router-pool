@@ -1689,3 +1689,23 @@ class LiveFallbackDispatchTest(unittest.TestCase):
 
         self.assertNotIn("--apply", seen["argv"])
 
+
+class OAuthStateTest(unittest.TestCase):
+    def test_save_state_persists_and_clears_oauth_exhausted(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "auto-pool-state.json"
+            cli.save_state(
+                path, "fp-1", {"m": "h"},
+                oauth_exhausted=["gpt-6-astra", "claude-opus-5-5"],
+            )
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["oauth_exhausted"], ["claude-opus-5-5", "gpt-6-astra"])
+
+            cli.save_state(path, "fp-1", {"m": "h"}, oauth_exhausted=[])
+            cleared = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("oauth_exhausted", cleared)
+

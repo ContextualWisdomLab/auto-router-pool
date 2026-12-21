@@ -128,6 +128,7 @@ from .quarantine import (
     cliproxy_recovery_sweep,
     cliproxy_rate_limit_watch,
     heal_stuck_cliproxy_cooldowns,
+    oauth_exhausted_deployment_ids,
     probe_cliproxy_cooldown,
     probe_cliproxy_oauth_quotas,
     health_many,
@@ -533,9 +534,29 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     return effective
 
 
+def cliproxy_oauth_exhausted_ids(rows: list[dict], settings: Settings) -> set[str]:
+    """Return CLIProxyAPI deployment ids whose native OAuth provider is 100% exhausted."""
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    has_cliproxy = any(
+        isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and not (row.get("model_info") or {}).get("blocked")
+        for row in rows
+    )
+    if not has_cliproxy:
+        return set()
+    try:
+        quotas = probe_cliproxy_oauth_quotas(settings.home)
+        owners = cliproxy_model_owners(settings.cliproxy_base, settings.cpkey)
+    except Exception:
+        return set()
+    return oauth_exhausted_deployment_ids(rows, quotas, owners, credential=credential)
+
+
 def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
+    oauth_exhausted=None,
 ):
     """Atomically persist the validated fingerprint, scores and compiled role/tier map."""
     state = {
@@ -555,6 +576,8 @@ def save_state(
             }
             for router, tier_map in tiers.items()
         }
+    if oauth_exhausted:
+        state["oauth_exhausted"] = sorted(set(oauth_exhausted))
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
     jsonstore.write_atomic(path, state)
@@ -1480,6 +1503,14 @@ def _run_locked(args, settings: Settings) -> int:
             print(json.dumps({"error": str(error), "result": "quality_evidence_refused"}))
             return 1
     state = load_json(state_path)
+    oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(rows, settings)
+    oauth_exhausted_groups = sorted(
+        unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
+    )
+    previous_oauth_exhausted = sorted(
+        str(name) for name in (state.get("oauth_exhausted") or ()) if name
+    )
+    oauth_drift = oauth_exhausted_groups != previous_oauth_exhausted
     retirement_drift = bool(excluded_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
@@ -1504,6 +1535,7 @@ def _run_locked(args, settings: Settings) -> int:
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, managed_routers)
         and not classifier_drift(rows, managed_routers, catalog)
+        and not oauth_drift
         and not retirement_drift
         and not alias_drift
         and not routing_suffix_drift
@@ -1840,8 +1872,9 @@ def _run_locked(args, settings: Settings) -> int:
     # membership. A blocked or cooled group must not set a role floor or win a
     # role on price; it is compiled to x=0 before any solve.
     cooled_ids, cooldown_evidence = cooldown_lookup(rows)
-    units = live_units(rows, cooled_ids)
-    unavailable = unavailable_groups(rows, cooled_ids)
+    effective_cooled = set(cooled_ids) | set(oauth_exhausted_ids)
+    units = live_units(rows, effective_cooled)
+    unavailable = unavailable_groups(rows, effective_cooled)
     clock.mark("effort")
 
     # Link the measured population before any role is solved. Routing eligibility
@@ -2426,7 +2459,7 @@ def _run_locked(args, settings: Settings) -> int:
             rows, candidates, budget[2], unavailable=unavailable,
             quality_floors=quality_floors,
             min_rpm=min_classifier_rpm,
-            cooled_ids=cooled_ids,
+            cooled_ids=effective_cooled,
         )
         classifier = {
             "type": "llm",
@@ -2481,6 +2514,7 @@ def _run_locked(args, settings: Settings) -> int:
         # False when Redis answered; True when the lookup failed open
         # and cooldown was not compiled as availability 0 this tick.
         "no_cooldown_evidence": not cooldown_evidence,
+        "oauth_exhausted": oauth_exhausted_groups,
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already
@@ -2745,7 +2779,8 @@ def _run_locked(args, settings: Settings) -> int:
     if not changes and not (args.apply and pending):
         if not fallback_pending:
             save_state(
-                state_path, current_fp, hashes, pool=pool, tiers=effective_tiers
+                state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
+                oauth_exhausted=oauth_exhausted_groups,
             )
             replan_path.unlink(missing_ok=True)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
@@ -2787,7 +2822,7 @@ def _run_locked(args, settings: Settings) -> int:
                     unavailable=unavailable,
                     quality_floors=quality_floors,
                     min_rpm=min_classifier_rpm,
-                    cooled_ids=cooled_ids,
+                    cooled_ids=effective_cooled,
                 )
                 classifier = {
                     "type": "llm",
@@ -2885,7 +2920,10 @@ def _run_locked(args, settings: Settings) -> int:
         pending_path.touch()
     else:
         pending_path.unlink(missing_ok=True)
-        save_state(state_path, current_fp, hashes, pool=pool, tiers=effective_tiers)
+        save_state(
+            state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
+            oauth_exhausted=oauth_exhausted_groups,
+        )
         replan_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)

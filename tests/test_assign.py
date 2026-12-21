@@ -1302,6 +1302,62 @@ class RequiredRoleConstructsTest(unittest.TestCase):
         }
         self.assertEqual(set(assign.roles(roster).values()), {None})
 
+class IndexlessTaskMembersTest(unittest.TestCase):
+    def test_members_admits_indexless_task_scored_model_to_task_tier(self):
+        ladders = {
+            "k-exaone": {
+                "max": {
+                    "index": None,
+                    "in": 0.0,
+                    "out": 0.0,
+                    "dims": {"instruction": 72.5, "knowledge": 61.0},
+                }
+            },
+            "paid-indexed": {
+                "max": {
+                    "index": 40.0,
+                    "in": 1.0,
+                    "out": 4.0,
+                    "dims": {"instruction": 70.0, "knowledge": 65.0},
+                }
+            },
+        }
+        report = []
+        picked = assign.members(
+            ladders,
+            {"instruction": 70.0},
+            report=report,
+        )
+        self.assertIn(("k-exaone", "max"), picked)
+        self.assertIn(("paid-indexed", "max"), picked)
+        # Scalar aggregate floor ("intel") over aggregate ladders still rejects index-less rungs cleanly.
+        aggregate_ladders = {
+            name: {
+                effort: {k: v for k, v in entry.items() if k != "dims"}
+                for effort, entry in variants.items()
+            }
+            for name, variants in ladders.items()
+        }
+        scalar = assign.members(aggregate_ladders, 35.0)
+        self.assertEqual(scalar, [("paid-indexed", "max")])
+
+    def test_members_with_caps_safely_excludes_indexless_rungs(self):
+        ladders = {
+            "k-exaone": {
+                "max": {
+                    "index": None,
+                    "in": 0.0,
+                    "out": 0.0,
+                    "dims": {"instruction": 72.5},
+                }
+            }
+        }
+        self.assertEqual(
+            assign.members(ladders, {"instruction": 70.0}, caps=(0.1, 0.2)),
+            [],
+        )
+
+
 class ScheduleTest(unittest.TestCase):
     def test_every_level_is_covered_within_one_band(self):
         ladders = {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}

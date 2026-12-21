@@ -379,6 +379,65 @@ class ClassifierTest(unittest.TestCase):
 
         self.assertEqual(apply.classifier_drift(rows), [])
 
+    def test_reasoning_llm_classifier_gets_reasoning_effort_none_and_drift_check(self):
+        reasoning_model = model("budget", 400000)
+        reasoning_model["model_info"]["supports_reasoning"] = True
+        reasoning_model["model_info"]["reasoning_effort_levels"] = [
+            "minimal", "low", "medium", "high", "xhigh", "max",
+        ]
+        rows = [
+            self.row_with_classifier("budget", apply.CLASSIFIER_TIMEOUT_MS),
+            model("small", 400000),
+            reasoning_model,
+        ]
+        self.assertEqual(apply.classifier_reasoning_effort(rows, "budget"), "none")
+        self.assertEqual(apply.classifier_drift(rows), ["auto"])
+        changes = apply.plan(
+            rows,
+            {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}},
+            "small",
+            "budget",
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(
+            changes[0]["config"]["classifier_llm_config"]["reasoning_effort"],
+            "none",
+        )
+        rows[0]["litellm_params"]["complexity_router_config"]["classifier_llm_config"]["reasoning_effort"] = "none"
+        self.assertEqual(apply.classifier_drift(rows), [])
+        self.assertEqual(
+            apply.plan(
+                rows,
+                {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}},
+                "small",
+                "budget",
+            ),
+            [],
+        )
+
+    def test_classifier_reasoning_effort_respects_explicit_disallowed_none(self):
+        nano = model("nano", 400000)
+        nano["model_info"]["supports_reasoning"] = True
+        nano["model_info"]["supports_none_reasoning_effort"] = False
+        nano["model_info"]["supports_minimal_reasoning_effort"] = False
+        nano["model_info"]["reasoning_effort_levels"] = ["medium", "high", "xhigh"]
+        self.assertIsNone(apply.classifier_reasoning_effort([nano], "nano"))
+
+        minimal_only = model("min-judge", 400000)
+        minimal_only["model_info"]["supports_reasoning"] = True
+        minimal_only["model_info"]["supports_none_reasoning_effort"] = False
+        minimal_only["model_info"]["reasoning_effort_levels"] = ["minimal", "low", "high"]
+        self.assertEqual(apply.classifier_reasoning_effort([minimal_only], "min-judge"), "minimal")
+
+        non_reasoning = model("plain", 400000)
+        non_reasoning["model_info"]["supports_reasoning"] = False
+        row = self.row_with_classifier("plain", apply.CLASSIFIER_TIMEOUT_MS, {tiers.T_SIMPLE: [("plain", None)]})
+        row["litellm_params"]["complexity_router_config"]["classifier_llm_config"]["reasoning_effort"] = "none"
+        self.assertEqual(apply.classifier_drift([row, non_reasoning]), ["auto"])
+        changes = apply.plan([row, non_reasoning], {"auto": {tiers.T_SIMPLE: [("plain", None)]}}, "plain", "plain")
+        self.assertEqual(len(changes), 1)
+        self.assertNotIn("reasoning_effort", changes[0]["config"]["classifier_llm_config"])
+
     def test_classifier_change_is_verified(self):
         rows = [self.row_with_classifier("luna", 10000), model("small", 400000), model("budget", 400000)]
         client = FakeClient(rows)

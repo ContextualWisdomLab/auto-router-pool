@@ -1611,3 +1611,100 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
             self.assertTrue(result["accounts"][0]["allowed"])
             self.assertFalse(result["accounts"][0]["limit_reached"])
             self.assertNotIn(secret, json.dumps(result))
+
+    def test_oauth_exhausted_deployment_ids_marks_depleted_native_providers(self):
+        from datetime import datetime, timezone
+
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+            {
+                "model_name": "gpt-6-astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6-astra",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-codex", "blocked": False},
+            },
+            {
+                "model_name": "gpt-6-astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6-astra",
+                    "litellm_credential_name": "direct-openai",
+                },
+                "model_info": {"id": "dep-direct", "blocked": False},
+            },
+            {
+                "model_name": "openrouter-model",
+                "litellm_params": {
+                    "model": "openai/vendor/openrouter-model",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-or", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic", "gpt-6-astra": "openai"}
+        quotas = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-a.json",
+                    "allowed": False,
+                    "limit_reached": True,
+                    "windows": {
+                        "five_hour": {
+                            "utilization": 100.0,
+                            "resets_at": "2026-12-21T05:10:00+00:00",
+                        }
+                    },
+                }],
+            },
+            "codex": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "codex-a.json",
+                    "plan_type": "pro",
+                    "allowed": False,
+                    "limit_reached": True,
+                }],
+            },
+        }
+        before_reset = datetime(2026, 12, 21, 4, 30, tzinfo=timezone.utc)
+        after_reset = datetime(2026, 12, 21, 5, 15, tzinfo=timezone.utc)
+
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, owners, now_dt=before_reset
+            ),
+            {"dep-claude", "dep-codex"},
+        )
+        # Once Claude's 5h window resets, Claude clears while Codex stays exhausted.
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, owners, now_dt=after_reset
+            ),
+            {"dep-codex"},
+        )
+
+    def test_oauth_exhausted_deployment_ids_never_invents_exhaustion_on_empty_probe(self):
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic"}
+        empty = {"claude": {"checked": 0, "accounts": []}, "codex": {"checked": 0, "accounts": []}}
+        self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, empty, owners), set())
+        self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, {}, owners), set())
+        self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, empty, {}), set())

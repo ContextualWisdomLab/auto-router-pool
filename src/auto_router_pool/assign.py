@@ -50,7 +50,11 @@ def _scores(rung: dict) -> dict:
     invented, and it is compared against itself only. Nothing here averages two
     dimensions into one.
     """
-    return rung.get("dims") or {"intel": rung["index"]}
+    dims = rung.get("dims")
+    if dims:
+        return dims
+    index = rung.get("index")
+    return {"intel": index} if index is not None else {}
 
 
 def _vector(value, fill=0.0) -> dict:
@@ -260,22 +264,33 @@ def _rungs(
             index = None
         raw_dims = entry.get("dims") or {}
         if allow_indexless:
-            # Skip if any required dimension is missing entirely
-            if dimensions and not all(name in raw_dims for name in dimensions):
-                continue
-            if any(
-                isinstance(raw_dims.get(name), bool)
-                or not isinstance(raw_dims.get(name), (int, float))
-                or not isfinite(raw_dims[name])
-                for name in (dimensions or ())
-                if name in raw_dims
-            ):
-                continue
-            dims = {
-                name: float(raw_dims[name])
-                for name in (dimensions or ())
-                if name in raw_dims
-            }
+            if dimensions is not None:
+                # Skip if any required dimension is missing entirely
+                if dimensions and not all(name in raw_dims for name in dimensions):
+                    continue
+                if any(
+                    isinstance(raw_dims.get(name), bool)
+                    or not isinstance(raw_dims.get(name), (int, float))
+                    or not isfinite(raw_dims[name])
+                    for name in dimensions
+                    if name in raw_dims
+                ):
+                    continue
+                dims = {
+                    name: float(raw_dims[name])
+                    for name in dimensions
+                    if name in raw_dims
+                }
+            else:
+                dims = {
+                    name: float(value)
+                    for name, value in raw_dims.items()
+                    if not isinstance(value, bool)
+                    and isinstance(value, (int, float))
+                    and isfinite(value)
+                }
+                if index is None and not dims:
+                    continue
         else:
             dims = {name: float(value) for name, value in raw_dims.items()}
         rungs.append(
@@ -1236,7 +1251,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     "reason": "availability_zero",
                 })
             continue
-        rungs = _rungs(variants or {})
+        rungs = _rungs(variants or {}, allow_indexless=("intel" not in asked))
         if admit is not None:
             reasons = admit(name)
             if reasons:
@@ -1326,8 +1341,10 @@ def members(ladders: dict, floor, mix=None, allow=None,
         if caps:
             for index, axis in enumerate(("in", "out")):
                 key = "cap:" + axis
-                dimensions[key] = [-efficiency(rung)[index] if rung["index"] > 0 else 0.0
-                                   for rung in rungs]
+                dimensions[key] = [
+                    -efficiency(rung)[index] if (rung.get("index") or 0) > 0 else 0.0
+                    for rung in rungs
+                ]
                 floors[key] = -caps[index]
         goal = optimize.Goal(
             names=[rung["effort"] for rung in rungs],
@@ -1338,7 +1355,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
             banned=[
                 (supported is not None and rung["effort"] not in supported)
                 or any(dimension not in _scores(rung) for dimension in asked)
-                or bool(caps and rung["index"] <= 0)
+                or bool(caps and (rung.get("index") or 0) <= 0)
                 for rung in rungs
             ],
         )

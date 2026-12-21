@@ -26,7 +26,8 @@ MARKERS = ('"initialModels":[', '"models":[')
 # Bumped when the parsed shape gains a fact a cached entry may be missing, so an
 # old cache entry is refetched instead of being read as "the fact is absent".
 # 4: reject nonfinite aggregate and task measurements on the routing path.
-CACHE_SCHEMA = 4
+# 5: retain task-scored rows that omit aggregate intelligenceIndex.
+CACHE_SCHEMA = 5
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -183,21 +184,22 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         else:
             continue
         index = model.get("intelligenceIndex")
-        if not _finite(index):
-            listed += 1
-            continue
+        has_index = _finite(index)
         effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
         tasks = {
             field: model[field]
             for field in TASK_FIELDS
             if _finite(model.get(field))
         }
+        if not has_index and not tasks:
+            listed += 1
+            continue
         numeric = {
             field: value for field, value in model.items()
             if _finite(value)
         }
         variants[effort] = {
-            "index": index,
+            "index": index if has_index else None,
             "in": model.get("price1mInputTokens"),
             "out": model.get("price1mOutputTokens"),
             "numeric": numeric,

@@ -86,6 +86,27 @@ class ParseTest(unittest.TestCase):
         variants = aa.parse_variants(page([dict(MODELS[0], gpqa=float("inf"))]), "brand-2-sol")
         self.assertNotIn("gpqa", variants["max"]["tasks"])
 
+    def test_task_scored_row_without_intelligence_index_is_retained(self):
+        """Models with finite task evals but no aggregate index enter the multi-dimensional pool."""
+        task_only = {
+            "slug": "k-exaone",
+            "intelligenceIndex": None,
+            "price1mInputTokens": None,
+            "price1mOutputTokens": None,
+            "ifbench": 0.647,
+            "gpqa": 0.783,
+            "livecodebench": 0.768,
+        }
+        empty_row = {"slug": "k-exaone-non-reasoning", "intelligenceIndex": None}
+        variants, listed = aa.parse_page(page([task_only, empty_row]), "k-exaone")
+        self.assertEqual(set(variants), {"max"})
+        self.assertIsNone(variants["max"]["index"])
+        self.assertEqual(
+            variants["max"]["tasks"],
+            {"ifbench": 0.647, "gpqa": 0.783, "livecodebench": 0.768},
+        )
+        self.assertEqual(listed, 1)
+
     def test_splits_effort_variants(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-sol")
         self.assertEqual(sorted(variants), ["high", "low", "max"])

@@ -1553,6 +1553,57 @@ def _upstream_quota_available(
     return None
 
 
+def oauth_exhausted_deployment_ids(
+    rows: list[dict],
+    quotas: dict | None,
+    model_owners: dict[str, str] | None,
+    *,
+    credential: str | None = None,
+    now_dt: datetime | None = None,
+) -> set[str]:
+    """Deployment ids whose native CLIProxyAPI OAuth provider has zero open accounts.
+
+    Compiles confirmed upstream OAuth exhaustion into the same transient
+    availability ``x = 0`` constraint as a cooldown without writing persistent
+    DB block flags. A provider whose quota probe checked zero accounts (or
+    failed) never marks any deployment exhausted.
+    """
+    if not isinstance(quotas, dict) or not isinstance(model_owners, dict) or not model_owners:
+        return set()
+    cred = (
+        os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+        if credential is None else str(credential).strip()
+    )
+    provider_checked = {
+        "openai": int(((quotas.get("codex") or {}) if isinstance(quotas.get("codex"), dict) else {}).get("checked") or 0),
+        "anthropic": int(((quotas.get("claude") or {}) if isinstance(quotas.get("claude"), dict) else {}).get("checked") or 0),
+    }
+    exhausted: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        params = row.get("litellm_params") or {}
+        info = row.get("model_info") or {}
+        if params.get("litellm_credential_name") != cred:
+            continue
+        if info.get("blocked"):
+            continue
+        dep_id = info.get("id")
+        if not isinstance(dep_id, str) or not dep_id:
+            continue
+        upstream = str(params.get("model") or "").split("/", 1)[-1]
+        if not upstream or "/" in upstream:
+            continue
+        owner = model_owners.get(upstream)
+        if owner not in CLIPROXY_NATIVE_OAUTH_OWNERS:
+            continue
+        if provider_checked.get(owner, 0) < 1:
+            continue
+        if _upstream_quota_available(upstream, owner, quotas, now_dt=now_dt) is None:
+            exhausted.add(dep_id)
+    return exhausted
+
+
 def probe_cliproxy_cooldown(
     base: str, api_key: str, model: str, *, timeout: float = 10.0, opener=None
 ) -> dict:
