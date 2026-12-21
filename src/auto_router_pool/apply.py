@@ -310,13 +310,22 @@ def suffix_drift(rows: list[dict], names=()) -> list[str]:
     return drift
 
 
-def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) -> list[str]:
+def classifier_drift(
+    rows: list[dict],
+    names=(),
+    catalog: dict | None = None,
+    *,
+    unhealthy_groups=(),
+    cooled_ids=(),
+    min_rpm: float | None = None,
+) -> list[str]:
     """Routers whose classifier is foreign to their own tiers or too impatient.
 
     A classifier pointing at a model the router no longer selects times out and
     silently disables tiering, so it counts as drift even when the tiers match.
     """
     watched = set(names)
+    unhealthy = set(unhealthy_groups or ())
     drift = []
     for row in rows:
         if watched and row["model_name"] not in watched:
@@ -328,7 +337,7 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
         models = {model for entries in tiers.values() for model in entries if model}
         kind, model = classifier_shape(config)
         if kind == DECISION_CLASSIFIER:
-            stale = _blocked(rows, model)
+            stale = _blocked(rows, model) or model in unhealthy
         else:
             llm_cfg = config.get("classifier_llm_config") or {}
             desired_effort = classifier_reasoning_effort(rows, model)
@@ -348,7 +357,14 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
                 or effort_stale
                 # A usable decision model is the cheaper, more direct classifier,
                 # so staying on the chat judge is drift too.
-                or (decision_classifier(rows, catalog) not in (None, model))
+                or (
+                    decision_classifier(
+                        rows, catalog,
+                        cooled_ids=cooled_ids,
+                        unhealthy_groups=unhealthy,
+                        min_rpm=min_rpm,
+                    ) not in (None, model)
+                )
             )
         if stale:
             drift.append(row["model_name"])

@@ -170,6 +170,35 @@ def score(variants: dict, effort: str):
     return entry["index"], entry["index"] / blended, entry
 
 
+def card_declares_free(row: dict) -> bool:
+    """The model card explicitly declares a free tier (never by name suffix).
+
+    Follows ADR 0003: judge free-tier status only from explicit ``model_info``
+    markers (``is_free``, ``"free"`` tag) or explicitly zero input and output
+    token prices on the card, never from a ``:free`` name suffix.
+    """
+    info = row.get("model_info") or {}
+    if info.get("is_free") is True:
+        return True
+    tags = {str(tag).lower() for tag in (info.get("tags") or [])}
+    if "free" in tags:
+        return True
+    params = row.get("litellm_params") or {}
+    for source in (info, params):
+        pin = source.get("input_cost_per_token")
+        pout = source.get("output_cost_per_token")
+        if (
+            isinstance(pin, (int, float))
+            and not isinstance(pin, bool)
+            and isinstance(pout, (int, float))
+            and not isinstance(pout, bool)
+            and pin == 0
+            and pout == 0
+        ):
+            return True
+    return False
+
+
 def declares_free(row: dict) -> bool:
     """The deployment says it is free, in words rather than in numbers.
 
@@ -845,7 +874,9 @@ def classifier_candidates(rows: list[dict], catalog: dict | None = None,
 
 
 def decision_candidates(rows: list[dict], catalog: dict | None = None,
-                        scores: dict | None = None) -> list[str]:
+                        scores: dict | None = None, *,
+                        cooled_ids=(), min_rpm: float | None = None,
+                        unhealthy_groups=()) -> list[str]:
     """Every decision-capable group with an unblocked deployment, in preference order.
 
     The router asks one question -- which tier -- and a decision endpoint answers
@@ -863,11 +894,32 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
     for row in rows:
         groups.setdefault(row["model_name"], []).append(row)
     only = set(decision_models(rows))
-    capable = [
-        name for name, group in groups.items()
-        if any(supports_decisions(row, catalog) for row in group)
-        and any(not (row.get("model_info") or {}).get("blocked") for row in group)
-    ]
+    unhealthy = set(unhealthy_groups or ())
+    cooled = set(cooled_ids or ())
+    demand = float(min_rpm) if isinstance(min_rpm, (int, float)) and not isinstance(min_rpm, bool) and min_rpm > 0 else 0.0
+    capable = []
+    for name, group in groups.items():
+        if name in unhealthy:
+            continue
+        if not any(supports_decisions(row, catalog) for row in group):
+            continue
+        live = [
+            row for row in group
+            if not (row.get("model_info") or {}).get("blocked")
+            and (row.get("model_info") or {}).get("id") not in cooled
+        ]
+        if not live:
+            continue
+        if demand > 0.0:
+            capacity = group_rpm_capacity(rows, name, cooled_ids=cooled)
+            if capacity is not None and capacity < demand:
+                continue
+            # Free-tier-only decision endpoints often enforce low hourly quotas
+            # (~50/hr) without declaring an RPM ceiling; do not assign them to
+            # an active router unless an explicit RPM capacity proves headroom.
+            if capacity is None and all(card_declares_free(row) for row in live):
+                continue
+        capable.append(name)
 
     def rank(name: str):
         """Order decision candidates by exclusivity, measured value, price evidence and stable name."""
@@ -896,9 +948,14 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
 
 
 def decision_classifier(rows: list[dict], catalog: dict | None = None,
-                        scores: dict | None = None) -> str | None:
+                        scores: dict | None = None, *,
+                        cooled_ids=(), min_rpm: float | None = None,
+                        unhealthy_groups=()) -> str | None:
     """The first decision model this gateway could use as its classifier."""
-    candidates = decision_candidates(rows, catalog, scores)
+    candidates = decision_candidates(
+        rows, catalog, scores,
+        cooled_ids=cooled_ids, min_rpm=min_rpm, unhealthy_groups=unhealthy_groups,
+    )
     return candidates[0] if candidates else None
 
 

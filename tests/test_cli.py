@@ -1362,6 +1362,41 @@ class RefreshTest(unittest.TestCase):
         self.assertIn({"other": ["keep"]}, self.fallbacks)
         self.assertTrue(output["tier_fallbacks"]["pruned"])
 
+    def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
+        self.rows.append({
+            "model_name": "free-decision",
+            "litellm_params": {"model": "openai/free-decision"},
+            "model_info": {
+                "id": "free-dec-1",
+                "mode": "decisions",
+                "blocked": False,
+                "is_free": True,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+        })
+        measured = {
+            "limits": {"auto": {"rpm": 120.0}},
+            "deployment_limits": {},
+        }
+        with mock.patch.object(cli, "measure_limits", return_value=measured):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        saved = json.loads(self.state_path.read_text())
+        self.assertEqual(saved.get("classifier_demand_rpm"), 120.0)
+        router_cfg = self.router["litellm_params"]["complexity_router_config"]
+        self.assertEqual(router_cfg.get("classifier_type"), "llm")
+
+        self.patch_count = 0
+        with mock.patch.object(
+            cli, "measure_limits",
+            side_effect=AssertionError("watch should use fast path"),
+        ):
+            code, output = self.refresh("--apply", "--watch")
+        self.assertEqual(code, 0)
+        self.assertEqual(output.get("skipped"), "no catalogue change")
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_reports_fallback_failure_with_nonzero_status(self):
         code, _ = self.refresh("--apply")
         self.assertEqual(code, 0)

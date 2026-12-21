@@ -387,6 +387,233 @@ class BudgetSweepTest(unittest.TestCase):
         self.assertTrue(marked["model_info"][quarantine.BUDGET_MARKER])
 
 
+    def test_mixed_paid_bucket_does_not_bulk_unblock_when_blocked_canary_still_exhausted(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        exhausted_a = budget_row(
+            "claude-opus-5-5", "el-paid-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        exhausted_b = budget_row(
+            "gpt-6-luna-decisions", "el-paid-2", credential="experientiallabs-shared",
+            blocked=True, marked=True, mode="decisions",
+        )
+        for item in (exempt_ok, exhausted_a, exhausted_b):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "ok" if mid == "el-ok" else "credits_exhausted"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, exhausted_a, exhausted_b], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-paid-1", "el-paid-2"])
+        self.assertEqual(actions, [])
+        self.assertFalse(exempt_ok["model_info"]["blocked"])
+        self.assertTrue(exhausted_a["model_info"]["blocked"])
+        self.assertTrue(exhausted_a["model_info"][quarantine.BUDGET_MARKER])
+        self.assertTrue(exhausted_b["model_info"]["blocked"])
+        self.assertTrue(exhausted_b["model_info"][quarantine.BUDGET_MARKER])
+        self.assertEqual(client.calls, [])
+
+    def test_mixed_paid_bucket_recovers_when_blocked_canary_returns_ok(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        recovered = budget_row(
+            "claude-opus-5-5", "el-paid-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (exempt_ok, recovered):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, recovered], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-paid-1"])
+        self.assertEqual(actions, [{
+            "model": "claude-opus-5-5", "deployment": "el-paid-1",
+            "action": "unblocked", "reason": "budget_recovered",
+        }])
+        self.assertFalse(recovered["model_info"]["blocked"])
+        self.assertFalse(recovered["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_mixed_paid_bucket_does_not_unblock_when_first_blocked_canary_is_ok_and_second_exhausted(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        marked_exempt = budget_row(
+            "a-credit-exempt", "el-paid-ok", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        marked_exhausted = budget_row(
+            "b-exhausted", "el-paid-402", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (exempt_ok, marked_exempt, marked_exhausted):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "credits_exhausted" if mid == "el-paid-402" else "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, marked_exempt, marked_exhausted], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-paid-ok", "el-paid-402"])
+        self.assertEqual(actions, [])
+        self.assertTrue(marked_exempt["model_info"]["blocked"])
+        self.assertTrue(marked_exhausted["model_info"]["blocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_mixed_paid_bucket_probes_same_name_blocked_siblings_when_groups_scarce(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        sibling_ok = budget_row(
+            "gpt-6-luna", "el-luna-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        sibling_exhausted = budget_row(
+            "gpt-6-luna", "el-luna-2", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (exempt_ok, sibling_ok, sibling_exhausted):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "credits_exhausted" if mid == "el-luna-2" else "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, sibling_ok, sibling_exhausted], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-luna-1", "el-luna-2"])
+        self.assertEqual(actions, [])
+        self.assertTrue(sibling_ok["model_info"]["blocked"])
+        self.assertTrue(sibling_exhausted["model_info"]["blocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_unhealthy_decision_groups_flags_rate_limited_decision_classifier(self):
+        dec = {
+            "model_name": "gpt-6-luna-decisions",
+            "litellm_params": {"model": "openai/gpt-6-luna-decisions:free"},
+            "model_info": {"id": "el-dec-free", "mode": "decisions", "blocked": False},
+        }
+        chat = row("glm-5.3-flash", "chat-1")
+        report = {
+            "available": True,
+            "rows": [
+                {
+                    "model_id": "el-dec-free",
+                    "model": "openai/gpt-6-luna-decisions:free",
+                    "call_type": "adecisions",
+                    "requests": 20, "ok": 2, "permanent": 0,
+                    "rate_limited": 18, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+                {
+                    "model_id": "chat-1",
+                    "model": "openai/glm-5.3-flash",
+                    "call_type": "acompletion",
+                    "requests": 20, "ok": 2, "permanent": 0,
+                    "rate_limited": 18, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+            ],
+        }
+        self.assertEqual(
+            quarantine.unhealthy_decision_groups([dec, chat], report),
+            {"gpt-6-luna-decisions"},
+        )
+        dec_stats = quarantine.decision_failure_stats_from_report([dec, chat], report)
+        self.assertEqual(len(dec_stats), 1)
+        self.assertEqual(dec_stats[0]["model_id"], "el-dec-free")
+        self.assertEqual(dec_stats[0]["bad"], 18)
+
+
+    def test_unhealthy_decision_groups_flags_free_decision_on_single_rate_limit(self):
+        dec = {
+            "model_name": "gpt-6-luna-decisions",
+            "litellm_params": {"model": "openai/gpt-6-luna-decisions:free"},
+            "model_info": {"id": "el-dec-free", "mode": "decisions", "blocked": False, "is_free": True},
+        }
+        report = {
+            "available": True,
+            "rows": [{
+                "model_id": "el-dec-free",
+                "model": "openai/gpt-6-luna-decisions:free",
+                "call_type": "adecisions",
+                "requests": 54, "ok": 53, "permanent": 0,
+                "rate_limited": 1, "upstream_error": 0, "timeout": 0, "unknown": 0,
+            }],
+        }
+        self.assertEqual(
+            quarantine.unhealthy_decision_groups([dec], report),
+            {"gpt-6-luna-decisions"},
+        )
+        self.assertIn("adecisions", quarantine.SPEND_FAILURE_QUERY)
+        self.assertIn("asystemone", quarantine.SPEND_FAILURE_QUERY)
+        self.assertIn("free_limit", quarantine.SPEND_FAILURE_QUERY)
+
+    def test_unhealthy_decision_groups_does_not_use_free_suffix_without_card_declaration(self):
+        suffix_only = {
+            "model_name": "gpt-6-luna-decisions:free",
+            "litellm_params": {"model": "openai/gpt-6-luna-decisions:free"},
+            "model_info": {"id": "el-dec-suffix", "mode": "decisions", "blocked": False},
+        }
+        zero_priced = {
+            "model_name": "zero-priced-decisions",
+            "litellm_params": {"model": "openai/zero-priced-decisions"},
+            "model_info": {
+                "id": "el-dec-zero",
+                "mode": "decisions",
+                "blocked": False,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+        }
+        report = {
+            "available": True,
+            "rows": [
+                {
+                    "model_id": "el-dec-suffix",
+                    "model": "openai/gpt-6-luna-decisions:free",
+                    "call_type": "adecisions",
+                    "requests": 54, "ok": 53, "permanent": 0,
+                    "rate_limited": 1, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+                {
+                    "model_id": "el-dec-zero",
+                    "model": "openai/zero-priced-decisions",
+                    "call_type": "adecisions",
+                    "requests": 54, "ok": 53, "permanent": 0,
+                    "rate_limited": 1, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+            ],
+        }
+        self.assertEqual(
+            quarantine.unhealthy_decision_groups([suffix_only, zero_priced], report),
+            {"zero-priced-decisions"},
+        )
+
+
 class BlockedRecoverySweepTest(unittest.TestCase):
     def test_a_healthy_stale_credit_block_is_unblocked_and_marker_cleared(self):
         stale = row("a", "1", blocked=True)
