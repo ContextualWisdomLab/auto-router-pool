@@ -1731,5 +1731,20 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
         self.assertNotIn("peer-above", models)
 
 
+class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
+    def test_borrowed_ladder_candidate_without_registered_base_is_not_dropped(self):
+        rungs = {
+            "fast": ladder(high=60.0),
+            "mid": ladder(high=50.0),
+            "low": ladder(high=40.0),
+        }
+        assigned = assign.roles(
+            rungs,
+            sources={"fast": "provider/unregistered-base"},
+        )
+        self.assertIsNotNone(assigned["premium"])
+        self.assertEqual(assigned["premium"][0], "fast")
+
+
 if __name__ == "__main__":
     unittest.main()

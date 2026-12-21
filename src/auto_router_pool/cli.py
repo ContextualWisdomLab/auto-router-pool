@@ -408,20 +408,21 @@ def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
     the gateway. Unknown answers remain unresolved, while card claims are never
     promoted unless the probe produced a verified supported/unsupported result.
     """
-    by_deployment = {
-        str((row.get("model_info") or {}).get("id")): row
-        for row in rows
-        if (row.get("model_info") or {}).get("id")
-    }
+    by_deployment: dict[str, list[dict]] = {}
+    for row in rows:
+        dep_id = (row.get("model_info") or {}).get("id")
+        if dep_id:
+            by_deployment.setdefault(str(dep_id), []).append(row)
     for patch in report.get("patches") or ():
         if patch.get("status") not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
             continue
-        row = by_deployment.get(str(patch.get("deployment")))
-        if row is None:
+        matched_rows = by_deployment.get(str(patch.get("deployment")))
+        if not matched_rows:
             continue
         record = dict(patch.get("model_info", {}).get("tool_calling") or {})
         if record.get("verified") is True:
-            row.setdefault("model_info", {})["tool_calling"] = record
+            for row in matched_rows:
+                row.setdefault("model_info", {})["tool_calling"] = dict(record)
 
 
 def filter_excluded_models(names, excluded, rows, retired=()) -> list[str]:

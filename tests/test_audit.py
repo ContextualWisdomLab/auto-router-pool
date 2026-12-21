@@ -276,3 +276,24 @@ class CliTest(unittest.TestCase):
         args = parse_args(["--audit-receipt", "receipt.json"])
         self.assertEqual(str(args.audit_receipt), "receipt.json")
         self.assertTrue(parse_args(["--audit"]).audit)
+
+
+class AuditVisionEvidenceTest(unittest.TestCase):
+    def test_audit_evidence_preserves_vision_support_for_contract_checks(self):
+        row = {
+            "model_name": "vision-model",
+            "litellm_params": {"model": "openai/vision-model"},
+            "model_info": {
+                "id": "dep-v",
+                "mode": "chat",
+                "supports_vision": True,
+                "tool_calling": {"status": "supported", "verified": True},
+            },
+        }
+        from auto_router_pool import contracts
+
+        receipt = audit.run([row])
+        evidence = audit.evidence(receipt)
+        self.assertTrue(evidence["vision-model"]["deployments"][0]["vision"])
+        contract = contracts.text(tools=True, vision=True)
+        self.assertEqual(contracts.verdict(contract, evidence["vision-model"]), [])
