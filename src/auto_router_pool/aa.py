@@ -194,31 +194,86 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         if not has_index and not tasks:
             listed += 1
             continue
-        existing = variants.get(effort)
-        if not has_index and existing is not None and _finite(existing.get("index")):
-            continue
-        numeric = {
+        def _merge_by_path(base_items: list[dict], override_items: list[dict]) -> list[dict]:
+            merged: dict[str, dict] = {}
+            for item in base_items:
+                path = item.get("path")
+                if isinstance(path, str):
+                    merged[path] = item
+            for item in override_items:
+                path = item.get("path")
+                if isinstance(path, str):
+                    merged[path] = item
+            return list(merged.values())
+
+        row_numeric = {
             field: value for field, value in model.items()
             if _finite(value)
         }
+        row_numeric_fields = _numeric_fields(model)
+        row_field_inventory = _field_inventory(model) + [
+            {"path": field, "status": "absent"}
+            for field in TASK_FIELDS
+            if field not in model
+        ]
+        existing = variants.get(effort)
+        if not has_index and existing is not None and _finite(existing.get("index")):
+            merged_tasks = {**tasks, **(existing.get("tasks") or {})}
+            if merged_tasks:
+                existing["tasks"] = merged_tasks
+                existing["source"]["task_fields"] = sorted(merged_tasks)
+            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
+            existing["numeric"] = merged_numeric
+            existing["numeric_fields"] = _merge_by_path(
+                row_numeric_fields, existing.get("numeric_fields") or []
+            )
+            existing["field_inventory"] = [
+                item for item in _merge_by_path(
+                    row_field_inventory, existing.get("field_inventory") or []
+                )
+                if item.get("path") not in merged_numeric
+            ]
+            if existing.get("in") is None and model.get("price1mInputTokens") is not None:
+                existing["in"] = model["price1mInputTokens"]
+            if existing.get("out") is None and model.get("price1mOutputTokens") is not None:
+                existing["out"] = model["price1mOutputTokens"]
+            if "open_weights" not in existing and isinstance(model.get("isOpenWeights"), bool):
+                existing["open_weights"] = model["isOpenWeights"]
+            licence = model.get("licenseName")
+            if "license" not in existing and isinstance(licence, str) and licence.strip():
+                existing["license"] = licence.strip()
+            continue
+        numeric = row_numeric
+        numeric_fields = row_numeric_fields
+        field_inventory = row_field_inventory
         prior_in = None
         prior_out = None
+        prior_meta: dict[str, object] = {}
         if existing is not None and not _finite(existing.get("index")):
             tasks = {**(existing.get("tasks") or {}), **tasks}
             numeric = {**(existing.get("numeric") or {}), **numeric}
+            numeric_fields = _merge_by_path(
+                existing.get("numeric_fields") or [], numeric_fields
+            )
+            field_inventory = [
+                item for item in _merge_by_path(
+                    existing.get("field_inventory") or [], field_inventory
+                )
+                if item.get("path") not in numeric
+            ]
             prior_in = existing.get("in")
             prior_out = existing.get("out")
+            for key in ("license", "open_weights"):
+                if key in existing:
+                    prior_meta[key] = existing[key]
         variants[effort] = {
+            **prior_meta,
             "index": index if has_index else None,
             "in": model.get("price1mInputTokens") if model.get("price1mInputTokens") is not None else prior_in,
             "out": model.get("price1mOutputTokens") if model.get("price1mOutputTokens") is not None else prior_out,
             "numeric": numeric,
-            "numeric_fields": _numeric_fields(model),
-            "field_inventory": _field_inventory(model) + [
-                {"path": field, "status": "absent"}
-                for field in TASK_FIELDS
-                if field not in model
-            ],
+            "numeric_fields": numeric_fields,
+            "field_inventory": field_inventory,
             "source": {
                 "slug": name,
                 "url": source_url,

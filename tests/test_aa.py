@@ -528,5 +528,71 @@ class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):
         self.assertEqual(variants["max"]["source"]["task_fields"], ["aime25", "gpqa"])
 
 
+
+
+class MergedEffortVariantMetadataTest(unittest.TestCase):
+    def test_earlier_task_only_row_preserves_license_open_weights_and_numeric_fields(self):
+        html = page([
+            {
+                "slug": "exaone-merge",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": None,
+                "gpqa": 0.72,
+                "customLatency": 1.25,
+                "isOpenWeights": True,
+                "licenseName": "MIT",
+            },
+            {
+                "slug": "exaone-merge",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": 55.0,
+                "price1mInputTokens": 0.5,
+                "price1mOutputTokens": 1.5,
+                "mmmuPro": 0.81,
+            },
+        ])
+        variants, _ = aa.parse_page(html, "exaone-merge")
+        v = variants["max"]
+        self.assertEqual(v["index"], 55.0)
+        self.assertEqual(v["license"], "MIT")
+        self.assertTrue(v["open_weights"])
+        self.assertEqual(v["tasks"]["gpqa"], 0.72)
+        self.assertEqual(v["tasks"]["mmmuPro"], 0.81)
+        nf_paths = {item["path"] for item in v["numeric_fields"]}
+        self.assertIn("customLatency", nf_paths)
+        self.assertIn("gpqa", nf_paths)
+        self.assertIn("mmmuPro", nf_paths)
+        inv_paths = {item["path"] for item in v["field_inventory"]}
+        self.assertNotIn("gpqa", inv_paths)
+        self.assertNotIn("mmmuPro", inv_paths)
+
+    def test_later_task_only_row_backfills_missing_task_scores_into_indexed_variant(self):
+        html = page([
+            {
+                "slug": "exaone-backfill",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": 60.0,
+                "mmmuPro": 0.82,
+            },
+            {
+                "slug": "exaone-backfill",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": None,
+                "mmmuPro": 0.50,
+                "gpqa": 0.79,
+                "licenseName": "Apache-2.0",
+            },
+        ])
+        variants, _ = aa.parse_page(html, "exaone-backfill")
+        v = variants["max"]
+        self.assertEqual(v["index"], 60.0)
+        self.assertEqual(v["tasks"]["mmmuPro"], 0.82)
+        self.assertEqual(v["tasks"]["gpqa"], 0.79)
+        self.assertIn("gpqa", v["source"]["task_fields"])
+        self.assertEqual(v["license"], "Apache-2.0")
+        nf_paths = {item["path"] for item in v["numeric_fields"]}
+        self.assertIn("gpqa", nf_paths)
+
+
 if __name__ == "__main__":
     unittest.main()
