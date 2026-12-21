@@ -744,8 +744,9 @@ def roles(ladders: dict, previous: dict | None = None,
         if _score_source(name, None) != _score_source(name, {name: source})
     }
     excluded = unreliable(rates)
-    # Borrower-only groups cannot be selected, so their ladders must not
-    # widen the quality population or shrink the measured resolution.
+    # Borrowed ladders are not a second quality measurement, so they must not
+    # widen the quality population or shrink the measured resolution. The
+    # borrower remains a selectable model group below, priced on its own route.
     selectable_ladders = {
         name: choices for name, choices in ladders.items()
         if name not in (sources or {}) and name not in unavailable
@@ -839,10 +840,11 @@ def roles(ladders: dict, previous: dict | None = None,
                 floors[name] = max(floors[name], float(floor))
         # Keep every measured rung: a cheaper dominator can be unavailable at
         # this provider, so dominance cannot remove a supported alternative.
+        # Borrowed ladders are one rank, not a banned route: a cheaper borrower
+        # remains a candidate, while family constraints keep its source distinct.
         candidates = [
             (name, rung)
             for name, choices in rungs.items()
-            if name not in (sources or {})
             for rung in choices
         ]
         if not candidates:
@@ -916,7 +918,7 @@ def roles(ladders: dict, previous: dict | None = None,
         # the same program, and it is lifted (and reported) when no measured
         # candidate reaches the floor, so it can never make the roster infeasible.
         unproven = set(barred)
-        if role in ("premium", "primary"):
+        if role in ("premium", "primary") and not (require_tools or {}).get(role):
             measured_ok = {
                 name for name, rung in candidates
                 if name not in excluded
