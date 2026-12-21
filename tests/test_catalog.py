@@ -942,5 +942,54 @@ class PurgeRemovedPerRouteTTLTest(unittest.TestCase):
         self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-b"])
 
 
+
+
+class PurgeRemovedEndpointIdentityTest(unittest.TestCase):
+    def test_same_model_different_endpoint_is_not_purged_and_legacy_model_only_is_unverified(self):
+        from unittest import mock
+        row_a = {
+            "model_name": "gpt-4o",
+            "litellm_params": {
+                "model": "openai/gpt-4o",
+                "api_base": "https://a.example/v1",
+                "litellm_credential_name": "cred-a",
+            },
+            "model_info": {"id": "dep-a", "mode": "chat"},
+        }
+        row_b = {
+            "model_name": "gpt-4o",
+            "litellm_params": {
+                "model": "openai/gpt-4o",
+                "api_base": "https://b.example/v1",
+                "litellm_credential_name": "cred-b",
+            },
+            "model_info": {"id": "dep-b", "mode": "chat"},
+        }
+        deleted = []
+        client = mock.Mock()
+        client.post.side_effect = lambda _p, body: (deleted.append(body["id"]) or {})
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "tool_probe_404",
+                routes={"gpt-4o": [catalog.route_identity(row_a)]},
+            )
+            report = catalog.purge_removed(client, [row_a, row_b], Path(home), apply=True)
+        self.assertEqual(deleted, ["dep-a"])
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-a"])
+        self.assertEqual(report["unverified"], [])
+
+        deleted2 = []
+        client2 = mock.Mock()
+        client2.post.side_effect = lambda _p, body: (deleted2.append(body["id"]) or {})
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "tool_probe_404",
+                routes={"gpt-4o": ["openai/gpt-4o"]},
+            )
+            report2 = catalog.purge_removed(client2, [row_a, row_b], Path(home), apply=True)
+        self.assertEqual(deleted2, [])
+        self.assertEqual(len(report2["unverified"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

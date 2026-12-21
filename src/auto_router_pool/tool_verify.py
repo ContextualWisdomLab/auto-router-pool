@@ -26,6 +26,7 @@ Reference (checked 2026-12-08): ``client.probe_tool_roundtrip`` and
 from __future__ import annotations
 
 import concurrent.futures
+import time
 import datetime
 from pathlib import Path
 import time
@@ -214,7 +215,9 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
            now: float | None = None, remove_missing: bool = True,
            groups: set[str] | None = None,
            include_claims: bool = False,
-           write_report: bool = True) -> dict:
+           write_report: bool = True,
+           verify_delays: tuple[float, ...] | None = None,
+           sleep=time.sleep) -> dict:
     """Probe every unverified chat deployment and report exact coverage.
 
     ``limit`` bounds this run's round-trips (the rest stay on the worklist);
@@ -361,7 +364,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             attempted = list(removed)
             route_of = {
                 str((row.get("model_info") or {}).get("id")):
-                    str((row.get("litellm_params") or {}).get("model") or "")
+                    catalog.route_identity(row)
                 for row in rows
             }
             def _record_routes(entries):
@@ -375,9 +378,16 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                     catalog.REASON_TOOL_PROBE_404, routes=routes,
                 )
 
+            from .apply import VERIFY_DELAYS
+
+            delays = (
+                VERIFY_DELAYS
+                if verify_delays is None and isinstance(getattr(client, "base", None), str)
+                else (tuple(verify_delays) if verify_delays is not None else (0.0, 0.0))
+            )
             after = None
             live = None
-            for _ in range(3):
+            for attempt in range(len(delays) + 1):
                 candidate = client.get("/model/info")
                 if (
                     isinstance(candidate, dict)
@@ -391,13 +401,24 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                     }
                     if all(entry["deployment"] not in live for entry in attempted):
                         break
+                if attempt < len(delays) and delays[attempt] > 0:
+                    sleep(delays[attempt])
             if after is not None and live is not None:
                 removed = [
                     entry for entry in attempted
                     if entry["deployment"] not in live
                 ]
+                still_live = [
+                    entry for entry in attempted
+                    if entry["deployment"] in live
+                ]
                 if removed:
                     _record_routes(removed)
+                if still_live:
+                    remove_errors.append({
+                        "error": "remove_readback_stale",
+                        "deployments": [entry["deployment"] for entry in still_live],
+                    })
             else:
                 # Two pinned probes already confirmed the route is withdrawn
                 # upstream and /model/delete accepted the request. Record the

@@ -176,11 +176,13 @@ MODEL_GONE_MARKERS = (
 _NON_MODEL_WORDS = (
     r"(?:parameter|field|tool|tool_choice|tools|option|argument|property|feature|setting"
     r"|capability|endpoint|schema|format|mode|type|value|header|key|name|temperature"
-    r"|top_p|max_tokens|config|configuration|input|request|the|this|that|a|an)"
+    r"|top_p|max_tokens|config|configuration|input|request|function|functions"
+    r"|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
 )
 _INVALID_MODEL_RE = re.compile(
     r"\binvalid model(?:\s+(?:id|name))?"
-    r"(?:\s*[:;.,!?]|\s*$|\s+(?:['\"`](?!" + _NON_MODEL_WORDS + r"\b)[^'\"`\s]{1,120}['\"`]"
+    r"(?:\s*[:;.,!?](?!\s*['\"`]?\b" + _NON_MODEL_WORDS + r"\b)"
+    r"|\s*$|\s+(?:['\"`](?!" + _NON_MODEL_WORDS + r"\b)[^'\"`\s]{1,120}['\"`]"
     r"|(?!\b" + _NON_MODEL_WORDS + r"\b)[a-z0-9][a-z0-9_./:@-]{1,120}))"
 )
 _MODEL_DOES_NOT_EXIST_RE = re.compile(
