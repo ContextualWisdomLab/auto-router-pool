@@ -1770,6 +1770,30 @@ class OAuthStateTest(unittest.TestCase):
         self.assertEqual(empty, set())
 
 
+
+class OAuthQuotaStateSeparationTest(unittest.TestCase):
+    def test_oauth_quota_observation_persists_independently_of_state_fingerprint(self):
+        import json, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            state_path = home_path / "state.json"
+            state = {"fingerprint": "fp-old", "scores": {}, "oauth_exhausted_deployments": []}
+            state_path.write_text(json.dumps(state))
+            # Before any quota state file exists, fall back to state.json.
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, state), [])
+            # Saving a confirmed exhaustion writes oauth-quota-state.json without touching state.json.
+            cli._save_oauth_quota_ids(home_path, ["dep-d"])
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, state), ["dep-d"])
+            self.assertEqual(cli.load_json(state_path)["fingerprint"], "fp-old")
+            self.assertEqual(cli.load_json(state_path)["oauth_exhausted_deployments"], [])
+            # A later recovery (empty list) overrides a stale non-empty state.json.
+            cli._save_oauth_quota_ids(home_path, [])
+            self.assertEqual(
+                cli._load_oauth_quota_ids(home_path, {"oauth_exhausted_deployments": ["dep-d"]}),
+                [],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
 

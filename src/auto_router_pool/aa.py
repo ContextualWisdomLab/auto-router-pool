@@ -224,14 +224,16 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
                 existing["source"]["task_fields"] = sorted(merged_tasks)
             merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
             existing["numeric"] = merged_numeric
-            existing["numeric_fields"] = _merge_by_path(
+            merged_numeric_fields = _merge_by_path(
                 row_numeric_fields, existing.get("numeric_fields") or []
             )
+            measured_paths = {item["path"] for item in merged_numeric_fields}
+            existing["numeric_fields"] = merged_numeric_fields
             existing["field_inventory"] = [
                 item for item in _merge_by_path(
                     row_field_inventory, existing.get("field_inventory") or []
                 )
-                if item.get("path") not in merged_numeric
+                if item.get("path") not in measured_paths
             ]
             if existing.get("in") is None and model.get("price1mInputTokens") is not None:
                 existing["in"] = model["price1mInputTokens"]
@@ -255,11 +257,12 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
             numeric_fields = _merge_by_path(
                 existing.get("numeric_fields") or [], numeric_fields
             )
+            measured_paths = {item["path"] for item in numeric_fields}
             field_inventory = [
                 item for item in _merge_by_path(
                     existing.get("field_inventory") or [], field_inventory
                 )
-                if item.get("path") not in numeric
+                if item.get("path") not in measured_paths
             ]
             prior_in = existing.get("in")
             prior_out = existing.get("out")

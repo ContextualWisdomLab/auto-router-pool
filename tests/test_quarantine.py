@@ -2062,3 +2062,51 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
                 "claude-opus-5-5", "anthropic", explicitly_disallowed, now_dt=now_dt, model_scoped=True
             )
         )
+
+
+class CodexInconclusiveQuotaTest(unittest.TestCase):
+    def test_empty_rate_limit_dict_is_inconclusive_not_exhausted(self):
+        import io, json, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir()
+            (oauth_dir / "codex-a.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok",
+                "account_id": "acct-1",
+                "plan_type": "plus",
+            }))
+
+            class FakeResp(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            result = quarantine.probe_codex_oauth_quota(
+                Path(home),
+                opener=lambda req, timeout=10.0: FakeResp(b'{"rate_limit": {}}'),
+            )
+            self.assertEqual(result["checked"], 0)
+            self.assertEqual(result["accounts"], [])
+
+        rows = [{
+            "model_name": "gpt-5",
+            "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+            "model_info": {"id": "dep-gpt5"},
+        }]
+        # Even if a caller passes checked=1 with missing quota fields, do not mark newly exhausted.
+        exhausted = quarantine.oauth_exhausted_deployment_ids(
+            rows,
+            {"codex": {"checked": 1, "accounts": [{"file": "codex-a.json", "plan_type": "plus"}]}, "claude": {"checked": 0, "accounts": []}},
+            {"gpt-5": "openai"},
+            previous_ids=(),
+        )
+        self.assertEqual(exhausted, set())
+        # Previous confirmed exhaustion is preserved when inconclusive.
+        retained = quarantine.oauth_exhausted_deployment_ids(
+            rows,
+            {"codex": {"checked": 1, "accounts": [{"file": "codex-a.json", "plan_type": "plus"}]}, "claude": {"checked": 0, "accounts": []}},
+            {"gpt-5": "openai"},
+            previous_ids=("dep-gpt5",),
+        )
+        self.assertEqual(retained, {"dep-gpt5"})

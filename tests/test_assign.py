@@ -1474,5 +1474,46 @@ class ScheduleTest(unittest.TestCase):
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])
 
 
+
+class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
+    def test_one_sided_measured_price_is_preserved_for_schedule_and_rungs(self):
+        rungs = assign._rungs({
+            "low": {"index": 50.0, "in": 10.0, "out": None},
+            "high": {"index": 50.0, "in": 1.0, "out": 1.0},
+        })
+        by_effort = {r["effort"]: r for r in rungs}
+        self.assertEqual(by_effort["low"]["in"], 10.0)
+        self.assertEqual(by_effort["low"]["out"], 0)
+        self.assertFalse(by_effort["low"]["price_measured"])
+        self.assertTrue(by_effort["high"]["price_measured"])
+
+    def test_grow_records_member_receipt_for_task_only_candidate(self):
+        ladders = {
+            "seed-indexed": {
+                "max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}},
+            },
+            "task-only-peer": {
+                "max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}},
+            },
+        }
+        receipt = {
+            "router": "auto",
+            "tier": "SIMPLE",
+            "kept": ["seed-indexed"],
+            "members": [{"model": "seed-indexed", "admitted": True, "effort": "max"}],
+        }
+        constraints = [receipt]
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexed", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            constraints=constraints,
+            router="auto",
+        )
+        self.assertIn(("task-only-peer", "max"), grown["SIMPLE"])
+        models_in_receipt = {m["model"] for m in receipt["members"]}
+        self.assertIn("task-only-peer", models_in_receipt)
+
+
 if __name__ == "__main__":
     unittest.main()

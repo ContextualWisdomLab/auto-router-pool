@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1500,13 +1501,36 @@ def probe_codex_oauth_quota(
         model_usage = payload.get("model_usage")
         if not isinstance(model_usage, dict):
             model_usage = {}
+        raw_allowed = rate_limit.get("allowed")
+        raw_limit_reached = rate_limit.get("limit_reached")
+        used_percent = primary.get("used_percent")
+        has_allowed = isinstance(raw_allowed, bool)
+        has_limit_reached = isinstance(raw_limit_reached, bool)
+        has_used_percent = (
+            isinstance(used_percent, (int, float))
+            and not isinstance(used_percent, bool)
+            and math.isfinite(used_percent)
+        )
+        if not (has_allowed or has_limit_reached or has_used_percent):
+            # Missing quota fields are inconclusive, not proof of exhaustion.
+            continue
+        allowed = (
+            raw_allowed
+            if has_allowed
+            else (not raw_limit_reached if has_limit_reached else float(used_percent) < 100.0)
+        )
+        limit_reached = (
+            raw_limit_reached
+            if has_limit_reached
+            else (float(used_percent) >= 100.0 if has_used_percent else not allowed)
+        )
         plan_type = str(payload.get("plan_type") or data.get("plan_type") or "").strip().lower()
         accounts.append({
             "file": path.name,
             "plan_type": plan_type,
-            "allowed": bool(rate_limit.get("allowed")),
-            "limit_reached": bool(rate_limit.get("limit_reached")),
-            "used_percent": primary.get("used_percent"),
+            "allowed": allowed,
+            "limit_reached": limit_reached,
+            "used_percent": used_percent if has_used_percent else None,
             "reset_at": primary.get("reset_at"),
             "model_usage": model_usage,
         })
@@ -1798,16 +1822,48 @@ def oauth_exhausted_deployment_ids(
         return set()
     if not isinstance(quotas, dict) or not isinstance(model_owners, dict) or not model_owners:
         return {dep_id for dep_id, _ in live_cp_rows if dep_id in previous}
-    provider_checked = {
-        "openai": int(((quotas.get("codex") or {}) if isinstance(quotas.get("codex"), dict) else {}).get("checked") or 0),
-        "anthropic": int(((quotas.get("claude") or {}) if isinstance(quotas.get("claude"), dict) else {}).get("checked") or 0),
+    def _has_quota_evidence(owner: str) -> bool:
+        section_key = "codex" if owner == "openai" else "claude"
+        section = quotas.get(section_key)
+        if not isinstance(section, dict) or int(section.get("checked") or 0) < 1:
+            return False
+        accts = section.get("accounts")
+        if not isinstance(accts, list) or not accts:
+            return False
+        for acct in accts:
+            if not isinstance(acct, dict):
+                continue
+            if owner == "openai":
+                if (
+                    isinstance(acct.get("allowed"), bool)
+                    or isinstance(acct.get("limit_reached"), bool)
+                    or (
+                        isinstance(acct.get("used_percent"), (int, float))
+                        and not isinstance(acct.get("used_percent"), bool)
+                        and math.isfinite(acct["used_percent"])
+                    )
+                    or (isinstance(acct.get("model_usage"), dict) and bool(acct["model_usage"]))
+                ):
+                    return True
+            else:
+                if (
+                    (isinstance(acct.get("windows"), dict) and bool(acct["windows"]))
+                    or isinstance(acct.get("allowed"), bool)
+                    or isinstance(acct.get("limit_reached"), bool)
+                ):
+                    return True
+        return False
+
+    provider_verified = {
+        owner: _has_quota_evidence(owner)
+        for owner in CLIPROXY_NATIVE_OAUTH_OWNERS
     }
     exhausted: set[str] = set()
     for dep_id, upstream in live_cp_rows:
         owner = model_owners.get(upstream)
         if owner not in CLIPROXY_NATIVE_OAUTH_OWNERS:
             continue
-        if provider_checked.get(owner, 0) < 1:
+        if not provider_verified.get(owner, False):
             if dep_id in previous:
                 exhausted.add(dep_id)
             continue

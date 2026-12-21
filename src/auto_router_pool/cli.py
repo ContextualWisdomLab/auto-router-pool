@@ -562,6 +562,31 @@ def cliproxy_oauth_exhausted_ids(
     )
 
 
+OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
+
+
+def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
+    """Read the last persisted OAuth exhaustion observation independently of state.json."""
+    obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
+    raw = (
+        obs["oauth_exhausted_deployments"]
+        if isinstance(obs, dict) and isinstance(obs.get("oauth_exhausted_deployments"), list)
+        else ((state or {}).get("oauth_exhausted_deployments") or ())
+    )
+    return sorted({str(dep) for dep in raw if dep})
+
+
+def _save_oauth_quota_ids(home: Path, deployments) -> None:
+    """Persist live OAuth exhaustion separately from state.json so failed plans keep it."""
+    jsonstore.write_atomic(
+        Path(home) / OAUTH_QUOTA_STATE_FILE,
+        {
+            "oauth_exhausted_deployments": sorted({str(dep) for dep in deployments if dep}),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
 def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
@@ -1538,10 +1563,13 @@ def _run_locked(args, settings: Settings) -> int:
     previous_oauth_deployments = sorted(
         str(dep) for dep in (state.get("oauth_exhausted_deployments") or ()) if dep
     )
+    previous_oauth_probe_ids = _load_oauth_quota_ids(settings.home, state)
     oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(
-        rows, settings, previous_ids=previous_oauth_deployments
+        rows, settings, previous_ids=previous_oauth_probe_ids
     )
     oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
+    if args.apply:
+        _save_oauth_quota_ids(settings.home, oauth_exhausted_deployments)
     oauth_exhausted_groups = sorted(
         unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
     )

@@ -295,16 +295,15 @@ def _rungs(
             dims = {name: float(value) for name, value in raw_dims.items()}
         raw_in = entry.get("in")
         raw_out = entry.get("out")
-        price_measured = (
-            isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and isfinite(raw_in)
-            and isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and isfinite(raw_out)
-        )
+        in_measured = isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and isfinite(raw_in)
+        out_measured = isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and isfinite(raw_out)
+        price_measured = in_measured and out_measured
         rungs.append(
             {
                 "effort": effort,
                 "index": index,
-                "in": float(raw_in) if price_measured else 0,
-                "out": float(raw_out) if price_measured else 0,
+                "in": float(raw_in) if in_measured else 0,
+                "out": float(raw_out) if out_measured else 0,
                 "price_measured": price_measured,
                 # The linked task vector travels with the rung, so every
                 # program below can constrain each construct separately. The
@@ -1580,7 +1579,8 @@ def grow(
     how wide a tier gets. ``limit`` exists only for callers that want less.
     """
     rungs = {
-        name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
+        name: _rungs(variants or {}, allow_indexless=True)
+        for name, variants in (ladders or {}).items()
     }
     grown = {}
     # ``admit`` is called as ``admit(tier, model)``; a contract is per tier.

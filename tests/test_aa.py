@@ -594,5 +594,29 @@ class MergedEffortVariantMetadataTest(unittest.TestCase):
         self.assertIn("gpqa", nf_paths)
 
 
+    def test_nested_numeric_path_clears_stale_absent_from_field_inventory(self):
+        html = page([
+            {
+                "slug": "exaone-nested",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": None,
+                "gpqa": 0.72,
+                "details": {"latency": None},
+            },
+            {
+                "slug": "exaone-nested",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": 55.0,
+                "details": {"latency": 1.25},
+            },
+        ])
+        variants, _ = aa.parse_page(html, "exaone-nested")
+        v = variants["max"]
+        nf_paths = {item["path"] for item in v["numeric_fields"]}
+        inv_paths = {item["path"] for item in v["field_inventory"]}
+        self.assertIn("details.latency", nf_paths)
+        self.assertNotIn("details.latency", inv_paths)
+
+
 if __name__ == "__main__":
     unittest.main()
