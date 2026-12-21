@@ -1659,8 +1659,32 @@ def _codex_upstream_available(
     return None
 
 
+_CLAUDE_MODEL_WINDOW_FAMILIES = ("opus", "sonnet", "haiku")
+
+
+def _claude_window_applies(window_key: str, upstream: str) -> bool:
+    """Return whether a Claude OAuth quota window governs ``upstream``.
+
+    All-model windows (such as ``five_hour`` and ``seven_day``) govern every
+    Claude deployment. Model-family windows (such as ``seven_day_sonnet`` or
+    ``seven_day_opus``) govern only deployments of that family so a Sonnet-only
+    weekly cap never marks Opus deployments exhausted.
+    """
+    lowered_key = str(window_key or "").lower()
+    lowered_model = str(upstream or "").lower()
+    for family in _CLAUDE_MODEL_WINDOW_FAMILIES:
+        if lowered_key.endswith("_" + family) or f"_{family}_" in lowered_key:
+            return family in lowered_model
+    return True
+
+
 def _claude_upstream_available(
-    upstream: str, owner: str | None, quota: dict | None, now_dt: datetime | None = None
+    upstream: str,
+    owner: str | None,
+    quota: dict | None,
+    now_dt: datetime | None = None,
+    *,
+    model_scoped: bool = False,
 ) -> dict | None:
     """Return upstream quota evidence if a native Claude OAuth account is open."""
     if owner != "anthropic" or "/" in upstream or not isinstance(quota, dict):
@@ -1678,7 +1702,9 @@ def _claude_upstream_available(
         windows = acct.get("windows")
         if isinstance(windows, dict) and windows:
             still_limited = False
-            for win in windows.values():
+            for win_key, win in windows.items():
+                if model_scoped and not _claude_window_applies(win_key, upstream):
+                    continue
                 if not isinstance(win, dict):
                     continue
                 util = win.get("utilization")
@@ -1701,13 +1727,20 @@ def _claude_upstream_available(
 
 
 def _upstream_quota_available(
-    upstream: str, owner: str | None, quota: dict | None, now_dt: datetime | None = None
+    upstream: str,
+    owner: str | None,
+    quota: dict | None,
+    now_dt: datetime | None = None,
+    *,
+    model_scoped: bool = False,
 ) -> dict | None:
     """Return live upstream quota proof that a native OAuth provider already reset."""
     if owner == "openai":
         return _codex_upstream_available(upstream, owner, quota)
     if owner == "anthropic":
-        return _claude_upstream_available(upstream, owner, quota, now_dt=now_dt)
+        return _claude_upstream_available(
+            upstream, owner, quota, now_dt=now_dt, model_scoped=model_scoped
+        )
     return None
 
 
@@ -1757,7 +1790,9 @@ def oauth_exhausted_deployment_ids(
             continue
         if provider_checked.get(owner, 0) < 1:
             continue
-        if _upstream_quota_available(upstream, owner, quotas, now_dt=now_dt) is None:
+        if _upstream_quota_available(
+            upstream, owner, quotas, now_dt=now_dt, model_scoped=True
+        ) is None:
             exhausted.add(dep_id)
     return exhausted
 

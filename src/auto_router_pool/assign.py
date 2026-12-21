@@ -293,12 +293,19 @@ def _rungs(
                     continue
         else:
             dims = {name: float(value) for name, value in raw_dims.items()}
+        raw_in = entry.get("in")
+        raw_out = entry.get("out")
+        price_measured = (
+            isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and isfinite(raw_in)
+            and isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and isfinite(raw_out)
+        )
         rungs.append(
             {
                 "effort": effort,
                 "index": index,
-                "in": entry.get("in") or 0,
-                "out": entry.get("out") or 0,
+                "in": float(raw_in) if price_measured else 0,
+                "out": float(raw_out) if price_measured else 0,
+                "price_measured": price_measured,
                 # The linked task vector travels with the rung, so every
                 # program below can constrain each construct separately. The
                 # raw task scores stay on the ladder untouched.
@@ -1189,7 +1196,7 @@ def roles(ladders: dict, previous: dict | None = None,
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
-            effort_support=None) -> list[tuple]:
+            effort_support=None, allow_indexless: bool | None = None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -1238,6 +1245,8 @@ def members(ladders: dict, floor, mix=None, allow=None,
     ceil = None if ceiling is None else _vector(ceiling)
     drawn = []
     unavailable = set(unavailable or ())
+    free_set = set(free_models or ())
+    indexless_ok = ("intel" not in asked) if allow_indexless is None else bool(allow_indexless)
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
             continue
@@ -1251,7 +1260,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     "reason": "availability_zero",
                 })
             continue
-        rungs = _rungs(variants or {}, allow_indexless=("intel" not in asked))
+        rungs = _rungs(variants or {}, allow_indexless=indexless_ok)
         if admit is not None:
             reasons = admit(name)
             if reasons:
@@ -1274,6 +1283,13 @@ def members(ladders: dict, floor, mix=None, allow=None,
         for rung in rungs:
             if supported is not None and rung["effort"] not in supported:
                 unsupported = True
+                continue
+            if (
+                rung["index"] is None
+                and not rung.get("price_measured", True)
+                and name not in free_set
+            ):
+                missing.add("price")
                 continue
             scores = _scores(rung)
             absent = [dimension for dimension in asked if dimension not in scores]
@@ -1354,6 +1370,11 @@ def members(ladders: dict, floor, mix=None, allow=None,
             dims=dimensions, floors=floors,
             banned=[
                 (supported is not None and rung["effort"] not in supported)
+                or (
+                    rung["index"] is None
+                    and not rung.get("price_measured", True)
+                    and name not in free_set
+                )
                 or any(dimension not in _scores(rung) for dimension in asked)
                 or bool(caps and (rung.get("index") or 0) <= 0)
                 for rung in rungs
@@ -1483,6 +1504,7 @@ def place(models, ladders: dict, band=None, mix=None,
     placements = dict(members(
         {model: ladders[model] for model in rated}, floor, mix,
         effort_support=effort_support,
+        allow_indexless=False,
     ))
     chosen = {
         model: next(rung for rung in rungs[model] if rung["effort"] == effort)

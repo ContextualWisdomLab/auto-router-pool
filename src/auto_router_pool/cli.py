@@ -560,6 +560,7 @@ def save_state(
     pool: dict | None = None, tiers: dict | None = None,
     *, classifier_demand_rpm: float | None = None,
     oauth_exhausted=None,
+    oauth_exhausted_deployments=None,
 ):
     """Atomically persist the validated fingerprint, scores and compiled role/tier map."""
     state = {
@@ -587,6 +588,8 @@ def save_state(
         }
     if oauth_exhausted:
         state["oauth_exhausted"] = sorted(set(oauth_exhausted))
+    if oauth_exhausted_deployments:
+        state["oauth_exhausted_deployments"] = sorted(set(oauth_exhausted_deployments))
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
     jsonstore.write_atomic(path, state)
@@ -1523,13 +1526,20 @@ def _run_locked(args, settings: Settings) -> int:
             return 1
     state = load_json(state_path)
     oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(rows, settings)
+    oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
     oauth_exhausted_groups = sorted(
         unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
     )
     previous_oauth_exhausted = sorted(
         str(name) for name in (state.get("oauth_exhausted") or ()) if name
     )
-    oauth_drift = oauth_exhausted_groups != previous_oauth_exhausted
+    previous_oauth_deployments = sorted(
+        str(dep) for dep in (state.get("oauth_exhausted_deployments") or ()) if dep
+    )
+    oauth_drift = (
+        oauth_exhausted_groups != previous_oauth_exhausted
+        or oauth_exhausted_deployments != previous_oauth_deployments
+    )
     retirement_drift = bool(excluded_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
@@ -2819,6 +2829,7 @@ def _run_locked(args, settings: Settings) -> int:
                 state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
                 classifier_demand_rpm=min_classifier_rpm,
                 oauth_exhausted=oauth_exhausted_groups,
+                oauth_exhausted_deployments=oauth_exhausted_deployments,
             )
             replan_path.unlink(missing_ok=True)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
@@ -2962,6 +2973,7 @@ def _run_locked(args, settings: Settings) -> int:
             state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
             classifier_demand_rpm=min_classifier_rpm,
             oauth_exhausted=oauth_exhausted_groups,
+            oauth_exhausted_deployments=oauth_exhausted_deployments,
         )
         replan_path.unlink(missing_ok=True)
     if args.smoke:

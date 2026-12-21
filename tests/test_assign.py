@@ -1357,6 +1357,46 @@ class IndexlessTaskMembersTest(unittest.TestCase):
             [],
         )
 
+    def test_members_does_not_treat_unmeasured_price_indexless_model_as_free(self):
+        ladders = {
+            "unpriced-paid": {
+                "max": {
+                    "index": None,
+                    "in": None,
+                    "out": None,
+                    "dims": {"instruction": 75.0},
+                }
+            },
+            "proven-free": {
+                "max": {
+                    "index": None,
+                    "in": None,
+                    "out": None,
+                    "dims": {"instruction": 75.0},
+                }
+            },
+        }
+        report = []
+        picked = assign.members(
+            ladders,
+            {"instruction": 70.0},
+            free_models=("proven-free",),
+            report=report,
+        )
+        self.assertEqual(picked, [("proven-free", "max")])
+        rejected = {item["model"]: item for item in report if not item["admitted"]}
+        self.assertIn("price", rejected["unpriced-paid"]["missing"])
+
+    def test_place_excludes_indexless_rungs_from_mixed_ladder(self):
+        ladders = {
+            "mixed": {
+                "high": {"index": 50.0, "in": 2.0, "out": 2.0, "dims": {"instruction": 70.0}},
+                "low": {"index": None, "in": 1.0, "out": 1.0, "dims": {"instruction": 70.0}},
+            }
+        }
+        placed = assign.place(["mixed"], ladders)
+        self.assertEqual(placed["entries"], [("mixed", "high", 50.0)])
+
 
 class ScheduleTest(unittest.TestCase):
     def test_every_level_is_covered_within_one_band(self):

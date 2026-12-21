@@ -438,6 +438,73 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertNotIn("reasoning_effort", changes[0]["config"]["classifier_llm_config"])
 
+    def test_classifier_reasoning_effort_rejects_mixed_or_param_excluded_and_medium_only_ladders(self):
+        # Mixed supports_reasoning=True/False in the same group must reject.
+        dep_yes = model("mixed", 400000)
+        dep_yes["model_info"]["supports_reasoning"] = True
+        dep_no = model("mixed", 400000)
+        dep_no["model_info"]["supports_reasoning"] = False
+        self.assertIsNone(apply.classifier_reasoning_effort([dep_yes, dep_no], "mixed"))
+
+        # reasoning_effort_levels present, but supported_openai_params omits reasoning_effort.
+        param_excluded = model("no-param", 400000)
+        param_excluded["model_info"]["supports_reasoning"] = True
+        param_excluded["model_info"]["reasoning_effort_levels"] = ["minimal", "low", "high"]
+        param_excluded["model_info"]["supported_openai_params"] = ["temperature", "max_tokens"]
+        self.assertIsNone(apply.classifier_reasoning_effort([param_excluded], "no-param"))
+
+        # Ladder without none/minimal and without supports_none_reasoning_effort=True must not get "none".
+        medium_only = model("med-only", 400000)
+        medium_only["model_info"]["supports_reasoning"] = True
+        medium_only["model_info"]["reasoning_effort_levels"] = ["medium", "high", "xhigh"]
+        self.assertIsNone(apply.classifier_reasoning_effort([medium_only], "med-only"))
+
+        # Switching to a model that forbids existing "none" must strip stale "none" and flag drift.
+        nano = model("nano", 400000)
+        nano["model_info"]["supports_reasoning"] = True
+        nano["model_info"]["supports_none_reasoning_effort"] = False
+        nano["model_info"]["supports_minimal_reasoning_effort"] = False
+        nano["model_info"]["reasoning_effort_levels"] = ["medium", "high", "xhigh"]
+        row = self.row_with_classifier("nano", apply.CLASSIFIER_TIMEOUT_MS, {tiers.T_SIMPLE: [("nano", "medium")]})
+        row["litellm_params"]["complexity_router_config"]["classifier_llm_config"]["reasoning_effort"] = "none"
+        self.assertEqual(apply.classifier_drift([row, nano]), ["auto"])
+        changes = apply.plan([row, nano], {"auto": {tiers.T_SIMPLE: [("nano", "medium")]}}, "nano", "nano")
+        self.assertEqual(len(changes), 1)
+        self.assertNotIn("reasoning_effort", changes[0]["config"]["classifier_llm_config"])
+
+        # Explicit supports_none_reasoning_effort=True overrides medium+ ladder (e.g. gpt-6-luna).
+        luna = model("luna", 400000)
+        luna["model_info"]["supports_reasoning"] = True
+        luna["model_info"]["supports_none_reasoning_effort"] = True
+        luna["model_info"]["reasoning_effort_levels"] = ["medium", "high", "xhigh", "max"]
+        self.assertEqual(apply.classifier_reasoning_effort([luna], "luna"), "none")
+
+    def test_verify_drift_catches_stale_classifier_reasoning_effort_readback(self):
+        reasoning_model = model("budget", 400000)
+        reasoning_model["model_info"]["supports_reasoning"] = True
+        reasoning_model["model_info"]["reasoning_effort_levels"] = ["minimal", "low", "high"]
+        row = self.row_with_classifier("budget", apply.CLASSIFIER_TIMEOUT_MS)
+        rows = [row, model("small", 400000), reasoning_model]
+        changes = apply.plan(
+            rows,
+            {"auto": {tiers.T_SIMPLE: [("small", "low")], tiers.T_CHAT: [("budget", "high")]}},
+            "small",
+            "budget",
+        )
+        self.assertEqual(len(changes), 1)
+        # Stale readback returning old row (missing reasoning_effort) must report drift.
+        after = {item["model_name"]: item for item in rows}
+        self.assertIn("auto:classifier_reasoning_effort", apply._verify_drift(after, changes))
+        # Once readback matches the applied reasoning_effort, drift clears.
+        after["auto"] = {
+            **row,
+            "litellm_params": {
+                **row["litellm_params"],
+                "complexity_router_config": changes[0]["config"],
+            },
+        }
+        self.assertEqual(apply._verify_drift(after, changes), [])
+
     def test_classifier_change_is_verified(self):
         rows = [self.row_with_classifier("luna", 10000), model("small", 400000), model("budget", 400000)]
         client = FakeClient(rows)

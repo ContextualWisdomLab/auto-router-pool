@@ -1935,3 +1935,47 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
         self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, empty, owners), set())
         self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, {}, owners), set())
         self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, empty, {}), set())
+
+    def test_oauth_exhausted_respects_claude_model_scoped_weekly_windows(self):
+        from datetime import datetime, timezone
+
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-opus", "blocked": False},
+            },
+            {
+                "model_name": "claude-sonnet-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-sonnet-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-sonnet", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic", "claude-sonnet-5-5": "anthropic"}
+        quotas = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-a.json",
+                    "allowed": False,
+                    "limit_reached": True,
+                    "windows": {
+                        "five_hour": {"utilization": 15.0, "resets_at": "2026-12-21T08:00:00+00:00"},
+                        "seven_day": {"utilization": 60.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                        "seven_day_sonnet": {"utilization": 100.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                    },
+                }],
+            },
+            "codex": {"checked": 0, "accounts": []},
+        }
+        now_dt = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(rows, quotas, owners, now_dt=now_dt),
+            {"dep-sonnet"},
+        )

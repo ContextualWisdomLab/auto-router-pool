@@ -1736,11 +1736,18 @@ class OAuthStateTest(unittest.TestCase):
             cli.save_state(
                 path, "fp-1", {"m": "h"},
                 oauth_exhausted=["gpt-6-astra", "claude-opus-5-5"],
+                oauth_exhausted_deployments=["dep-2", "dep-1"],
             )
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(saved["oauth_exhausted"], ["claude-opus-5-5", "gpt-6-astra"])
+            self.assertEqual(saved["oauth_exhausted_deployments"], ["dep-1", "dep-2"])
 
-            cli.save_state(path, "fp-1", {"m": "h"}, oauth_exhausted=[])
+            cli.save_state(
+                path, "fp-1", {"m": "h"},
+                oauth_exhausted=[],
+                oauth_exhausted_deployments=[],
+            )
             cleared = json.loads(path.read_text(encoding="utf-8"))
             self.assertNotIn("oauth_exhausted", cleared)
+            self.assertNotIn("oauth_exhausted_deployments", cleared)
 
