@@ -1676,10 +1676,6 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(output["tier_plan"]["task_scale"]["auto"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LiveFallbackDispatchTest(unittest.TestCase):
     """The host wrapper is now a flag, so only one script has to be scheduled."""
 
@@ -1750,4 +1746,30 @@ class OAuthStateTest(unittest.TestCase):
             cleared = json.loads(path.read_text(encoding="utf-8"))
             self.assertNotIn("oauth_exhausted", cleared)
             self.assertNotIn("oauth_exhausted_deployments", cleared)
+
+    def test_cliproxy_oauth_exhausted_ids_retains_previous_ids_on_probe_exception(self):
+        from unittest import mock
+
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": cli.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+        ]
+        settings = cli.Settings()
+        with mock.patch("auto_router_pool.cli.probe_cliproxy_oauth_quotas", side_effect=OSError("timeout")):
+            retained = cli.cliproxy_oauth_exhausted_ids(
+                rows, settings, previous_ids=["dep-claude", "dep-gone"]
+            )
+            empty = cli.cliproxy_oauth_exhausted_ids(rows, settings)
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertEqual(empty, set())
+
+
+if __name__ == "__main__":
+    unittest.main()
 

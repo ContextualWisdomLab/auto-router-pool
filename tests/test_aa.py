@@ -107,6 +107,25 @@ class ParseTest(unittest.TestCase):
         )
         self.assertEqual(listed, 1)
 
+    def test_task_only_row_does_not_overwrite_indexed_row_for_same_effort(self):
+        indexed = {
+            "slug": "brand-2-sol",
+            "effort": {"slug": "max"},
+            "intelligenceIndex": 57.3,
+            "price1mInputTokens": 2,
+            "price1mOutputTokens": 10,
+            "gpqa": 0.80,
+        }
+        task_only_dup = {
+            "slug": "creator-brand-2-sol",
+            "effort": {"slug": "max"},
+            "intelligenceIndex": None,
+            "gpqa": 0.79,
+        }
+        variants, _ = aa.parse_page(page([indexed, task_only_dup]), "brand-2-sol")
+        self.assertEqual(variants["max"]["index"], 57.3)
+        self.assertEqual(variants["max"]["tasks"]["gpqa"], 0.80)
+
     def test_splits_effort_variants(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-sol")
         self.assertEqual(sorted(variants), ["high", "low", "max"])

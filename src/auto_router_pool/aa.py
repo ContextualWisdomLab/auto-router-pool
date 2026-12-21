@@ -194,6 +194,9 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         if not has_index and not tasks:
             listed += 1
             continue
+        existing = variants.get(effort)
+        if not has_index and existing is not None and _finite(existing.get("index")):
+            continue
         numeric = {
             field: value for field, value in model.items()
             if _finite(value)

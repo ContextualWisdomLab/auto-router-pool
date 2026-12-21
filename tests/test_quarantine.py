@@ -1979,3 +1979,39 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
             quarantine.oauth_exhausted_deployment_ids(rows, quotas, owners, now_dt=now_dt),
             {"dep-sonnet"},
         )
+
+    def test_oauth_exhausted_retains_previous_ids_on_transient_probe_failure(self):
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+            {
+                "model_name": "claude-sonnet-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-sonnet-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-other", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic", "claude-sonnet-5-5": "anthropic"}
+        empty_quotas = {"claude": {"checked": 0, "accounts": []}, "codex": {"checked": 0, "accounts": []}}
+        # When probe checked 0 accounts, preserve previously confirmed exhausted id without inventing new ones.
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, empty_quotas, owners, previous_ids={"dep-claude"}
+            ),
+            {"dep-claude"},
+        )
+        # When owners lookup failed/empty, still retain live previous_ids.
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, empty_quotas, {}, previous_ids={"dep-claude", "dep-removed"}
+            ),
+            {"dep-claude"},
+        )

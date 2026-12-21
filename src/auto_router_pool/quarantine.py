@@ -1751,33 +1751,30 @@ def oauth_exhausted_deployment_ids(
     *,
     credential: str | None = None,
     now_dt: datetime | None = None,
+    previous_ids=(),
 ) -> set[str]:
     """Deployment ids whose native CLIProxyAPI OAuth provider has zero open accounts.
 
     Compiles confirmed upstream OAuth exhaustion into the same transient
     availability ``x = 0`` constraint as a cooldown without writing persistent
-    DB block flags. A provider whose quota probe checked zero accounts (or
-    failed) never marks any deployment exhausted.
+    DB block flags. A provider whose quota probe checked zero accounts never
+    invents new exhaustion; if ``previous_ids`` records previously confirmed
+    exhaustion for live unblocked CLIProxy deployments, those ids are retained
+    across transient probe failures until a live check (``checked >= 1``)
+    observes an open account.
     """
-    if not isinstance(quotas, dict) or not isinstance(model_owners, dict) or not model_owners:
-        return set()
     cred = (
         os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
         if credential is None else str(credential).strip()
     )
-    provider_checked = {
-        "openai": int(((quotas.get("codex") or {}) if isinstance(quotas.get("codex"), dict) else {}).get("checked") or 0),
-        "anthropic": int(((quotas.get("claude") or {}) if isinstance(quotas.get("claude"), dict) else {}).get("checked") or 0),
-    }
-    exhausted: set[str] = set()
+    previous = {str(dep_id) for dep_id in (previous_ids or ()) if dep_id}
+    live_cp_rows: list[tuple[str, str]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         params = row.get("litellm_params") or {}
         info = row.get("model_info") or {}
-        if params.get("litellm_credential_name") != cred:
-            continue
-        if info.get("blocked"):
+        if params.get("litellm_credential_name") != cred or info.get("blocked"):
             continue
         dep_id = info.get("id")
         if not isinstance(dep_id, str) or not dep_id:
@@ -1785,10 +1782,23 @@ def oauth_exhausted_deployment_ids(
         upstream = str(params.get("model") or "").split("/", 1)[-1]
         if not upstream or "/" in upstream:
             continue
+        live_cp_rows.append((dep_id, upstream))
+    if not live_cp_rows:
+        return set()
+    if not isinstance(quotas, dict) or not isinstance(model_owners, dict) or not model_owners:
+        return {dep_id for dep_id, _ in live_cp_rows if dep_id in previous}
+    provider_checked = {
+        "openai": int(((quotas.get("codex") or {}) if isinstance(quotas.get("codex"), dict) else {}).get("checked") or 0),
+        "anthropic": int(((quotas.get("claude") or {}) if isinstance(quotas.get("claude"), dict) else {}).get("checked") or 0),
+    }
+    exhausted: set[str] = set()
+    for dep_id, upstream in live_cp_rows:
         owner = model_owners.get(upstream)
         if owner not in CLIPROXY_NATIVE_OAUTH_OWNERS:
             continue
         if provider_checked.get(owner, 0) < 1:
+            if dep_id in previous:
+                exhausted.add(dep_id)
             continue
         if _upstream_quota_available(
             upstream, owner, quotas, now_dt=now_dt, model_scoped=True

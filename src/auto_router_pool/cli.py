@@ -536,23 +536,30 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     return effective
 
 
-def cliproxy_oauth_exhausted_ids(rows: list[dict], settings: Settings) -> set[str]:
+def cliproxy_oauth_exhausted_ids(
+    rows: list[dict], settings: Settings, *, previous_ids=()
+) -> set[str]:
     """Return CLIProxyAPI deployment ids whose native OAuth provider is 100% exhausted."""
     credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
-    has_cliproxy = any(
-        isinstance(row, dict)
+    live_cp_ids = {
+        str((row.get("model_info") or {}).get("id") or "")
+        for row in rows
+        if isinstance(row, dict)
         and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
         and not (row.get("model_info") or {}).get("blocked")
-        for row in rows
-    )
-    if not has_cliproxy:
+        and (row.get("model_info") or {}).get("id")
+    }
+    if not live_cp_ids:
         return set()
+    retained = {str(dep_id) for dep_id in (previous_ids or ()) if str(dep_id) in live_cp_ids}
     try:
         quotas = probe_cliproxy_oauth_quotas(settings.home)
         owners = cliproxy_model_owners(settings.cliproxy_base, settings.cpkey)
     except Exception:
-        return set()
-    return oauth_exhausted_deployment_ids(rows, quotas, owners, credential=credential)
+        return retained
+    return oauth_exhausted_deployment_ids(
+        rows, quotas, owners, credential=credential, previous_ids=retained
+    )
 
 
 def save_state(
@@ -1525,16 +1532,18 @@ def _run_locked(args, settings: Settings) -> int:
             print(json.dumps({"error": str(error), "result": "quality_evidence_refused"}))
             return 1
     state = load_json(state_path)
-    oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(rows, settings)
-    oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
-    oauth_exhausted_groups = sorted(
-        unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
-    )
     previous_oauth_exhausted = sorted(
         str(name) for name in (state.get("oauth_exhausted") or ()) if name
     )
     previous_oauth_deployments = sorted(
         str(dep) for dep in (state.get("oauth_exhausted_deployments") or ()) if dep
+    )
+    oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(
+        rows, settings, previous_ids=previous_oauth_deployments
+    )
+    oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
+    oauth_exhausted_groups = sorted(
+        unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
     )
     oauth_drift = (
         oauth_exhausted_groups != previous_oauth_exhausted
@@ -2486,7 +2495,7 @@ def _run_locked(args, settings: Settings) -> int:
     for candidate in (
         [] if frozen_quality is not None else decision_candidates(
             rows, catalog, decision_scores,
-            cooled_ids=cooled_ids,
+            cooled_ids=effective_cooled,
             min_rpm=min_classifier_rpm,
             unhealthy_groups=unhealthy_decisions,
         )
