@@ -183,6 +183,210 @@ class BudgetSweepTest(unittest.TestCase):
         self.assertTrue(all(r["model_info"]["blocked"] for r in (bad_ocr, chat_a, chat_b)))
 
 
+    def test_free_bucket_credit_exhausted_deployment_does_not_block_healthy_siblings(self):
+        mispriced = budget_row("gemma-4-26b-a4b-it", "el-1", credential="experientiallabs-shared")
+        mispriced["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        healthy_chat = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared")
+        healthy_chat["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        healthy_decision = budget_row(
+            "gpt-6-luna-decisions:free", "el-3", credential="experientiallabs-shared", mode="decisions"
+        )
+        healthy_decision["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        client = FakeClient()
+
+        def health(mid):
+            return "credits_exhausted" if mid == "el-1" else "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [mispriced, healthy_chat, healthy_decision], health, apply=True
+        )
+        self.assertEqual(actions, [{
+            "model": "gemma-4-26b-a4b-it", "deployment": "el-1",
+            "action": "blocked", "reason": "credits_exhausted",
+        }])
+        self.assertTrue(mispriced["model_info"]["blocked"])
+        self.assertTrue(mispriced["model_info"][quarantine.BUDGET_MARKER])
+        self.assertFalse(healthy_chat["model_info"]["blocked"])
+        self.assertFalse(healthy_chat["model_info"].get(quarantine.BUDGET_MARKER, False))
+        self.assertFalse(healthy_decision["model_info"]["blocked"])
+        self.assertFalse(healthy_decision["model_info"].get(quarantine.BUDGET_MARKER, False))
+
+    def test_free_bucket_recovery_unblocks_only_healthy_siblings(self):
+        credit_fail = budget_row(
+            "gemma-4-26b-a4b-it", "el-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        healthy_chat = budget_row(
+            "gemma-4-31b-it", "el-2", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        healthy_decision = budget_row(
+            "gpt-6-luna-decisions:free", "el-3", credential="experientiallabs-shared",
+            blocked=True, marked=True, mode="decisions",
+        )
+        permission_fail = budget_row(
+            "ergo-1.0:free", "el-4", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (credit_fail, healthy_chat, healthy_decision, permission_fail):
+            item["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        client = FakeClient()
+        responses = {
+            "el-1": "credits_exhausted",
+            "el-2": "ok",
+            "el-3": "ok",
+            "el-4": "unhealthy",
+        }
+        actions = quarantine.budget_sweep(
+            client, [credit_fail, healthy_chat, healthy_decision, permission_fail],
+            lambda mid: responses[mid], apply=True,
+        )
+        self.assertEqual(
+            [(a["model"], a["action"], a["reason"]) for a in actions],
+            [
+                ("gemma-4-31b-it", "unblocked", "budget_recovered"),
+                ("gpt-6-luna-decisions:free", "unblocked", "budget_recovered"),
+            ],
+        )
+        self.assertTrue(credit_fail["model_info"]["blocked"])
+        self.assertTrue(credit_fail["model_info"][quarantine.BUDGET_MARKER])
+        self.assertFalse(healthy_chat["model_info"]["blocked"])
+        self.assertFalse(healthy_chat["model_info"][quarantine.BUDGET_MARKER])
+        self.assertFalse(healthy_decision["model_info"]["blocked"])
+        self.assertFalse(healthy_decision["model_info"][quarantine.BUDGET_MARKER])
+        self.assertTrue(permission_fail["model_info"]["blocked"])
+        self.assertTrue(permission_fail["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_free_bucket_deduplicates_probes_for_shared_deployment_id(self):
+        primary = budget_row("gpt-6-luna-decisions", "el-dec", credential="experientiallabs-shared", mode="decisions")
+        alias = budget_row("gpt-6-luna-decisions:free", "el-dec", credential="experientiallabs-shared", mode="decisions")
+        for item in (primary, alias):
+            item["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        probed = []
+        client = FakeClient()
+
+        def health(mid):
+            probed.append(mid)
+            return "credits_exhausted"
+
+        actions = quarantine.budget_sweep(client, [primary, alias], health, apply=True)
+        self.assertEqual(probed, ["el-dec"])
+        self.assertEqual(len(actions), 1)
+        self.assertTrue(primary["model_info"]["blocked"])
+        self.assertTrue(alias["model_info"]["blocked"])
+        self.assertTrue(alias["model_info"][quarantine.BUDGET_MARKER])
+        self.assertEqual([call[1] for call in client.calls if call[0] == "POST"], ["/model/block"])
+
+    def test_free_bucket_recovery_preserves_other_block_markers(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            quarantine.TRIAGE_MARKER: True,
+        })
+        client = FakeClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "cleared", "reason": "budget_recovered",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertFalse(marked["model_info"][quarantine.BUDGET_MARKER])
+        self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+
+
+    def test_free_bucket_recovery_preserves_structure_block_marker(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            quarantine.STRUCTURE_MARKER: True,
+        })
+        client = FakeClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "cleared", "reason": "budget_recovered",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertFalse(marked["model_info"][quarantine.BUDGET_MARKER])
+        self.assertTrue(marked["model_info"][quarantine.STRUCTURE_MARKER])
+        self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+
+    def test_unblock_failure_preserves_budget_marker_for_retry(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+
+        class FailingUnblockClient(FakeClient):
+            def post(self, path, body):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 502}
+
+        client = FailingUnblockClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "failed", "detail": "unblock_502",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertTrue(marked["model_info"][quarantine.BUDGET_MARKER])
+        self.assertEqual([call[0] for call in client.calls], ["POST"])
+
+    def test_patch_failure_reports_failed_and_does_not_suppress_retry(self):
+        primary = budget_row("gemma-4-26b-a4b-it", "el-1", credential="experientiallabs-shared")
+        alias = budget_row("gemma-4-26b-a4b-it-alias", "el-1", credential="experientiallabs-shared")
+        for item in (primary, alias):
+            item["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+
+        class FlakyPatchClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.patch_calls = 0
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                self.patch_calls += 1
+                if self.patch_calls == 1:
+                    return {"error_status": 500}
+                return {}
+
+        client = FlakyPatchClient()
+        actions = quarantine.budget_sweep(client, [primary, alias], lambda mid: "credits_exhausted", apply=True)
+        self.assertEqual(actions[0], {
+            "model": "gemma-4-26b-a4b-it", "deployment": "el-1",
+            "action": "failed", "detail": "metadata_500",
+        })
+        self.assertTrue(primary["model_info"]["blocked"])
+        self.assertFalse(primary["model_info"].get(quarantine.BUDGET_MARKER, False))
+        self.assertEqual(actions[1], {
+            "model": "gemma-4-26b-a4b-it-alias", "deployment": "el-1",
+            "action": "blocked", "reason": "credits_exhausted",
+        })
+        self.assertTrue(alias["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_recovery_patch_failure_keeps_budget_marker_for_retry(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            quarantine.TRIAGE_MARKER: True,
+        })
+
+        class FailingPatchClient(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                return {"error_status": 503}
+
+        client = FailingPatchClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "failed", "detail": "metadata_503",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertTrue(marked["model_info"][quarantine.BUDGET_MARKER])
+
+
 class BlockedRecoverySweepTest(unittest.TestCase):
     def test_a_healthy_stale_credit_block_is_unblocked_and_marker_cleared(self):
         stale = row("a", "1", blocked=True)
