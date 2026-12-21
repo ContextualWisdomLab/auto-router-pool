@@ -230,9 +230,12 @@ def _same_authority(left: str, right: str) -> bool:
         a, b = urllib.parse.urlparse(left), urllib.parse.urlparse(right)
         if a.scheme.lower() != b.scheme.lower() or a.username or a.password or b.username or b.password:
             return False
-        return ((a.hostname or "").lower().rstrip(".") == (b.hostname or "").lower().rstrip(".")
-                and (a.port or (443 if a.scheme.lower() == "https" else None)) ==
-                (b.port or (443 if b.scheme.lower() == "https" else None)))
+        a_port = a.port if a.port is not None else (443 if a.scheme.lower() == "https" else None)
+        b_port = b.port if b.port is not None else (443 if b.scheme.lower() == "https" else None)
+        return (
+            (a.hostname or "").lower().rstrip(".") == (b.hostname or "").lower().rstrip(".")
+            and a_port == b_port
+        )
     except (ValueError, UnicodeError):
         return False
 

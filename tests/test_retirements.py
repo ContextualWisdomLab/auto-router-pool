@@ -91,6 +91,19 @@ class NoticeParsingTest(unittest.TestCase):
                     request, mock.Mock(), 302, "Found", mock.Mock(),
                     "https://attacker.example/catalog.json",
                 )
+            # Explicit :0 must never coerce to default :443, while explicit :443 matches omitted port.
+            self.assertTrue(
+                retirements._same_authority(
+                    "https://raw.githubusercontent.com/a.json",
+                    "https://raw.githubusercontent.com:443/b.json",
+                )
+            )
+            self.assertFalse(
+                retirements._same_authority(
+                    "https://raw.githubusercontent.com/a.json",
+                    "https://raw.githubusercontent.com:0/b.json",
+                )
+            )
             with mock.patch.object(retirements.urllib.request, "build_opener") as build:
                 opener = build.return_value
                 opener.open.side_effect = ValueError("redirect rejected")
