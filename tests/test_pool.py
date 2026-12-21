@@ -1016,3 +1016,42 @@ class DecisionPriorityTest(unittest.TestCase):
         self.assertEqual(
             pool.decision_candidates(rows, catalog), ["unpriced", "priced"]
         )
+
+    def test_cooled_unhealthy_and_under_capacity_decision_candidates_are_excluded(self):
+        cooled = self.row("dec-cooled", cost=1e-7)
+        unhealthy = self.row("dec-rl", cost=1e-7)
+        low_rpm = self.row("dec-low-rpm", cost=1e-7)
+        low_rpm["model_info"]["rpm"] = 30
+        healthy = self.row("dec-ok", cost=2e-7)
+        healthy["model_info"]["rpm"] = 500
+        rows = [cooled, unhealthy, low_rpm, healthy]
+        self.assertEqual(
+            pool.decision_candidates(
+                rows,
+                cooled_ids={"dec-cooled"},
+                min_rpm=200.0,
+                unhealthy_groups={"dec-rl"},
+            ),
+            ["dec-ok"],
+        )
+
+    def test_free_only_unstated_rpm_decision_deferred_under_observed_demand(self):
+        free_dec = self.row("gpt-6-luna-decisions:free", cost=0.0, free=True)
+        paid_dec = self.row("clef", cost=1e-7, free=False)
+        self.assertEqual(
+            pool.decision_candidates([free_dec], min_rpm=120.0),
+            [],
+        )
+        self.assertEqual(
+            pool.decision_candidates([free_dec, paid_dec], min_rpm=120.0),
+            ["clef"],
+        )
+        self.assertEqual(
+            pool.decision_candidates([free_dec], min_rpm=None),
+            ["gpt-6-luna-decisions:free"],
+        )
+        free_dec["model_info"]["rpm"] = 500
+        self.assertEqual(
+            pool.decision_candidates([free_dec], min_rpm=120.0),
+            ["gpt-6-luna-decisions:free"],
+        )
