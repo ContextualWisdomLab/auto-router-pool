@@ -411,7 +411,12 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                     "deployments": [entry["deployment"] for entry in attempted],
                 })
 
-    gone = {entry["deployment"] for entry in removed}
+    gone = {entry["deployment"] for entry in removed} | {
+        dep
+        for err in remove_errors
+        if err.get("error") == "remove_readback_failed"
+        for dep in err.get("deployments") or ()
+    }
     errors: list[dict] = []
     patches = _patches(answers, checked_at)
     if apply and patches:
