@@ -789,6 +789,31 @@ class SlugResolutionTest(unittest.TestCase):
             self.assertEqual(aa.resolved_slug("provider-name"), "canonical-name")
             self.assertEqual(aa.resolved_slug("unknown-model"), "unknown-model")
 
+    def test_restart_restores_alias_resolution_for_population(self):
+        import time
+
+        alias = "nemotron-3-5-super-vl-120b-a12b"
+        canonical = "nemotron-3-5-super-vl"
+        variants = {"max": {"index": 50, "tasks": {"frontierCode20": 0.8}}}
+        cache = {alias: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
+                         "variants": variants, "resolved_slug": canonical},
+                 canonical: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
+                             "variants": variants}}
+        saved_resolved = dict(aa._resolved)
+        try:
+            aa._resolved.clear()
+            result, error = aa.get_variants(alias, cache, ttl=3600)
+            self.assertIsNone(error)
+            self.assertEqual(result, variants)
+            self.assertEqual(aa.resolved_slug(alias), canonical)
+            from auto_router_pool import cli, psychometrics
+            population = cli.reference_population(cache, {alias: variants, canonical: variants})
+            observed = psychometrics.capture(population, {"code": "frontierCode20"})["observed"]["code"]
+            self.assertEqual(len(observed), 1)
+        finally:
+            aa._resolved.clear()
+            aa._resolved.update(saved_resolved)
+
     def test_provider_subpages_are_not_model_candidates_or_cached_identities(self):
         """A providers URL must not create ambiguity with its actual model page."""
         from unittest.mock import patch
@@ -881,7 +906,6 @@ class SlugResolutionTest(unittest.TestCase):
 
 
 
-
 class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):
     def test_duplicate_task_only_rows_merge_task_scores_instead_of_overwriting(self):
         import json
@@ -909,7 +933,52 @@ class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):
         self.assertEqual(variants["max"]["out"], 1.5)
         self.assertEqual(variants["max"]["source"]["task_fields"], ["aime25", "gpqa"])
 
+class LegacyBaseFormSafeguardsTest(unittest.TestCase):
+    def test_malformed_legacy_fields_list_does_not_crash(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from auto_router_pool import psychometrics
 
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "base.json"
+            path.write_text(json.dumps({
+                "version": psychometrics.LEGACY_BASE_FORM_VERSION,
+                "fields": ["code"],
+                "observed": {"code": {"m1": 0.5}},
+            }))
+            form, note = psychometrics.load_base_form(
+                path, {"m1": {"high": {"tasks": {"frontierCode20": 0.5}}}},
+                {"code": "frontierCode20"}, complete=True,
+            )
+        self.assertEqual(form, {})
+        self.assertIn("mismatch", note)
+
+    def test_legacy_v1_with_matching_fields_upgrades_version_on_update(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from auto_router_pool import psychometrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "base.json"
+            path.write_text(json.dumps({
+                "version": psychometrics.LEGACY_BASE_FORM_VERSION,
+                "fields": {"code": "frontierCode20", "math": "aime25"},
+                "observed": {"code": {"m1": 0.8}, "math": {}},
+            }))
+            form, note = psychometrics.load_base_form(
+                path,
+                {"m1": {"high": {"tasks": {"frontierCode20": 0.8, "aime25": 0.7}}}},
+                {"code": "frontierCode20", "math": "aime25"},
+                complete=True,
+            )
+            saved = json.loads(path.read_text())
+        self.assertEqual(form["version"], psychometrics.BASE_FORM_VERSION)
+        self.assertEqual(saved["version"], psychometrics.BASE_FORM_VERSION)
+        self.assertIn("updated", note)
+        self.assertEqual(saved["version"], psychometrics.BASE_FORM_VERSION)
+        self.assertIn("updated", note)
 
 
 class MergedEffortVariantMetadataTest(unittest.TestCase):
@@ -975,7 +1044,6 @@ class MergedEffortVariantMetadataTest(unittest.TestCase):
         nf_paths = {item["path"] for item in v["numeric_fields"]}
         self.assertIn("gpqa", nf_paths)
 
-
     def test_nested_numeric_path_clears_stale_absent_from_field_inventory(self):
         html = page([
             {
@@ -998,6 +1066,43 @@ class MergedEffortVariantMetadataTest(unittest.TestCase):
         inv_paths = {item["path"] for item in v["field_inventory"]}
         self.assertIn("details.latency", nf_paths)
         self.assertNotIn("details.latency", inv_paths)
+
+
+
+
+class AliasRetryCacheWriteTest(unittest.TestCase):
+    def test_404_alias_resolution_writes_alias_entry_into_cache(self):
+        from unittest import mock
+        import urllib.error
+
+        alias = "nemotron-3.5-super-vl-120b-a12b"
+        canonical = "nemotron-3-5-super-vl"
+        cache = {}
+        calls = []
+
+        def fake_fetch(url):
+            calls.append(url)
+            if url.endswith(f"/{alias}"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            return "<html></html>"
+
+        saved_resolved = dict(aa._resolved)
+        try:
+            aa._resolved.clear()
+            with mock.patch.object(aa, "model_index", return_value=[canonical]),                     mock.patch.object(aa, "resolve_slug", return_value=(canonical, None)),                     mock.patch.object(aa, "parse_page", return_value=({"max": {"index": 55.0}}, True)):
+                variants, err = aa.get_variants(alias, cache, ttl=3600, fetch=fake_fetch)
+                self.assertIsNone(err)
+                self.assertIn(alias, cache)
+                self.assertEqual(cache[alias]["resolved_slug"], canonical)
+                # Second lookup serves directly from cache without repeating the 404 fetch.
+                calls.clear()
+                variants2, err2 = aa.get_variants(alias, cache, ttl=3600, fetch=fake_fetch)
+                self.assertIsNone(err2)
+                self.assertEqual(variants2, variants)
+                self.assertEqual(calls, [])
+        finally:
+            aa._resolved.clear()
+            aa._resolved.update(saved_resolved)
 
 
 if __name__ == "__main__":

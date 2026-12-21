@@ -682,14 +682,10 @@ def get_variants(
                 variants, retry_error = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
-                if retry_error is None:
-                    # The page answered under its published name. The registered
-                    # name's entry -- upgraded, refused an upgrade, or absent --
-                    # becomes a redirect to it, so it stops owing a refetch and a
-                    # later process still knows the two names are one model.
-                    if isinstance(cache.get(published), dict):
-                        cache[slug] = {**cache[published], "resolved_slug": published}
-                    return variants, retry_error
+                if retry_error is None and published in cache:
+                    cache[slug] = {
+                        **cache[published], "resolved_slug": published,
+                    }
                 return variants, retry_error
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"

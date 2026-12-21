@@ -574,6 +574,7 @@ def load_base_form(path, population, dimensions: dict,
         additions = capture_missing(missing) if complete and missing else {}
         if additions:
             updated = dict(stored)
+            updated["version"] = BASE_FORM_VERSION
             updated["observed"] = {**observed, **additions}
             if target is not None and not jsonstore.write_atomic(target, updated):
                 return stored, "unavailable: could not persist new observations"
@@ -581,7 +582,7 @@ def load_base_form(path, population, dimensions: dict,
         return stored, "reused" if not missing else (
             "deferred: requested dimensions remain unobserved"
         )
-    if stored.get("version") == LEGACY_BASE_FORM_VERSION:
+    if stored.get("version") == LEGACY_BASE_FORM_VERSION and isinstance(stored_fields, dict):
         # CalendarBench was added after version 1. Preserve every observed
         # legacy dimension and append the new field only after a complete,
         # measured population supplies the added observations. Otherwise keep
