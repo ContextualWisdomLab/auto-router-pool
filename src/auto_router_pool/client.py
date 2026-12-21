@@ -7,6 +7,7 @@ blocked or rate-limited model is a data point rather than a crash.
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -169,9 +170,19 @@ LITELLM_BLOCK_CONDITION = "no healthy deployments for this model"
 # withdrawal a 404 states, phrased by providers that answer 400 instead.
 MODEL_GONE_MARKERS = (
     "model_not_found", "model not found", "no such model", "invalid model",
-    "does not exist", "unknown provider for model",
+    "model does not exist", "unknown provider for model",
     "no longer available for your account",
 )
+_MODEL_DOES_NOT_EXIST_RE = re.compile(
+    r"\bmodel\b[^.;:\n]{0,80}\bdoes not exist\b"
+)
+
+
+def _is_model_gone_message(message: str) -> bool:
+    """Return whether a lower-cased 400/422 body says the model itself is gone."""
+    return any(marker in message for marker in MODEL_GONE_MARKERS) or bool(
+        _MODEL_DOES_NOT_EXIST_RE.search(message)
+    )
 
 
 # Words that make a 429 a temporary rate limit rather than a spent credential.
@@ -882,7 +893,10 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
                 # field: the route is gone, the same withdrawal a 404 states.
                 # It stays unknown (never a capability denial) and carries the
                 # cause the removal pass confirms before deleting.
-                if any(marker in message for marker in MODEL_GONE_MARKERS):
+                if (
+                    not _request_shape_rejection(first.get("error_body"))
+                    and _is_model_gone_message(message)
+                ):
                     unknown = {"status": "unknown", "verified": False,
                                "method": "tool_roundtrip",
                                "probe_method": method,
