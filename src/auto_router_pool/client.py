@@ -174,7 +174,12 @@ MODEL_GONE_MARKERS = (
     "no longer available for your account",
 )
 _MODEL_DOES_NOT_EXIST_RE = re.compile(
-    r"\bmodel\b[^.;:\n]{0,80}\bdoes not exist\b"
+    r"\bmodel(?:\s+id)?\s+"
+    r"(?:['\"`][^'\"`\s]{1,120}['\"`]"
+    r"|(?!(?:parameter|field|tool|option|argument|property|feature|setting"
+    r"|capability|endpoint|schema|format|mode|type|value|header|key|name"
+    r"|config|configuration|the|this|that|a|an)\b)[a-z0-9][a-z0-9_./:@-]{1,120})"
+    r"\s+does not exist\b"
 )
 
 

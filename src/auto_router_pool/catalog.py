@@ -536,26 +536,75 @@ def load_removed(home: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def record_removed(home: Path, names, reason: str, routes=None) -> dict:
-    """Add names to the removal ledger, keeping the previous entries.
+def _within_removed_ttl(stamp, moment: datetime) -> bool:
+    """Whether an ISO timestamp is still inside ``REMOVED_TTL_HOURS``."""
+    try:
+        when = datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600
+
+
+def _active_entry_routes(entry: dict, moment: datetime) -> set[str]:
+    """Withdrawn routes of a single ledger entry that are still inside TTL."""
+    route_at = entry.get("route_at")
+    if isinstance(route_at, dict):
+        return {
+            str(route) for route, stamp in route_at.items()
+            if route and _within_removed_ttl(stamp, moment)
+        }
+    if not _within_removed_ttl(entry.get("at"), moment):
+        return set()
+    return {str(route) for route in (entry.get("routes") or []) if route}
+
+
+def record_removed(
+    home: Path,
+    names,
+    reason: str,
+    routes=None,
+    now: datetime | None = None,
+) -> dict:
+    """Add names to the removal ledger, keeping active per-route TTLs.
 
     ``routes`` maps a group name to the upstream routes
-    (``litellm_params.model``) that were confirmed withdrawn. A ledger entry
-    names a group, but a group can hold healthy siblings on other providers;
-    the routes are what lets ``purge_removed`` delete only the dead route.
+    (``litellm_params.model``) that were confirmed withdrawn. Each route stores
+    its own timestamp in ``route_at`` so an expired withdrawn route is never
+    re-purged when a sibling route in the same group is withdrawn later.
     """
     ledger = load_removed(home)
-    stamp = utc_now()
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    stamp = moment.isoformat() if now is not None else utc_now()
     routes = routes or {}
     for name in names:
         if not name:
             continue
+        key = str(name)
+        previous = ledger.get(key) if isinstance(ledger.get(key), dict) else {}
+        route_at: dict[str, str] = {}
+        prev_route_at = previous.get("route_at")
+        if isinstance(prev_route_at, dict):
+            for route, prev_stamp in prev_route_at.items():
+                if route and _within_removed_ttl(prev_stamp, moment):
+                    route_at[str(route)] = str(prev_stamp)
+        else:
+            prev_at = previous.get("at")
+            if _within_removed_ttl(prev_at, moment):
+                for route in previous.get("routes") or []:
+                    if route:
+                        route_at[str(route)] = str(prev_at)
+        for route in routes.get(name, ()):
+            if route:
+                route_at[str(route)] = stamp
         entry: dict = {"at": stamp, "reason": reason}
-        known = set((ledger.get(str(name)) or {}).get("routes") or [])
-        known.update(str(route) for route in routes.get(name, ()) if route)
-        if known:
-            entry["routes"] = sorted(known)
-        ledger[str(name)] = entry
+        if route_at:
+            entry["routes"] = sorted(route_at)
+            entry["route_at"] = dict(sorted(route_at.items()))
+        ledger[key] = entry
     jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger)
     return ledger
 
@@ -563,16 +612,13 @@ def record_removed(home: Path, names, reason: str, routes=None) -> dict:
 def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
     """Ledger names still inside the cooling window."""
     moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
     alive = set()
     for name, entry in (ledger or {}).items():
-        stamp = entry.get("at") if isinstance(entry, dict) else None
-        try:
-            when = datetime.fromisoformat(str(stamp))
-        except (TypeError, ValueError):
+        if not isinstance(entry, dict):
             continue
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-        if (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600:
+        if _within_removed_ttl(entry.get("at"), moment):
             alive.add(name)
     return alive
 
@@ -879,7 +925,8 @@ def apply_plan(client, planned) -> list[dict]:
 
 
 def purge_removed(client, rows: list[dict], home: Path,
-                  apply: bool = False) -> dict:
+                  apply: bool = False,
+                  now: datetime | None = None) -> dict:
     """Remove ledgered models that are still registered in the pool.
 
     A confirmed withdrawal (``tool_probe_404`` / ``discovery_404``) is written
@@ -888,17 +935,21 @@ def purge_removed(client, rows: list[dict], home: Path,
     registered the same route again, since only Experiential discovery reads
     the ledger. Such a row keeps being routed to a route that cannot answer.
 
-    Only a row whose upstream route (``litellm_params.model``) is one the
-    ledger recorded as withdrawn is deleted: a ledger entry names a group, and
-    a sibling on another provider is healthy capacity. A legacy entry without
-    routes is reported in ``unverified`` and never deleted on a name alone.
-    Routers are configuration and are never touched. A failed delete is
-    reported, not raised. Without ``apply`` the rows are listed in
-    ``would_remove`` and nothing is written. The ledger entry is kept so
-    discovery does not re-register the route inside the cooling window.
+    Only a row whose upstream route (``litellm_params.model``) is still inside
+    its own 24-hour withdrawal TTL is deleted: a ledger entry names a group,
+    and a sibling on another provider (or a route whose own TTL expired) is
+    healthy capacity. A legacy entry without routes is reported in
+    ``unverified`` and never deleted on a name alone. Routers are
+    configuration and are never touched. A failed delete is reported, not
+    raised. Without ``apply`` the rows are listed in ``would_remove`` and
+    nothing is written. The ledger entry is kept so discovery does not
+    re-register the route inside the cooling window.
     """
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
     ledger = load_removed(home)
-    alive = active_removed(ledger)
+    alive = active_removed(ledger, now=moment)
     report: dict = {"removed": [], "would_remove": [], "failed": [],
                      "unverified": []}
     for row in rows:
@@ -906,19 +957,21 @@ def purge_removed(client, rows: list[dict], home: Path,
         if not name or name not in alive or is_router(row):
             continue
         entry = ledger.get(name) or {}
-        routes = set(entry.get("routes") or [])
+        has_route_info = bool(entry.get("route_at") or entry.get("routes"))
         route = str((row.get("litellm_params") or {}).get("model") or "")
         identifier = (row.get("model_info") or {}).get("id")
         record = {"model": name, "deployment": identifier, "route": route,
                   "reason": entry.get("reason")}
-        if not routes:
+        if not has_route_info:
             # A legacy entry names only the group. Deleting every row of the
             # group could remove a healthy sibling on another provider, so the
             # row is reported and left for a pinned probe to judge.
             report["unverified"].append(record)
             continue
+        routes = _active_entry_routes(entry, moment)
         if route not in routes:
-            # A sibling on a route that was never confirmed withdrawn.
+            # A sibling on a route that was never confirmed withdrawn, or a
+            # route whose own 24-hour cooling window has already expired.
             continue
         if not identifier:
             report["failed"].append({**record, "detail": "no_id"})

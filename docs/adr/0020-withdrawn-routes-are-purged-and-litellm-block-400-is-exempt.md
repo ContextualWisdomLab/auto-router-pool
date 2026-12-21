@@ -42,27 +42,33 @@ An audit of the current code (base `d7ae400`) found:
 
 ## Decision
 
-1. **A model-gone 400 is a withdrawal.** `client.probe_tool_roundtrip` reads a
-   400/422 body: if it names a missing model (`MODEL_GONE_MARKERS`) the answer
-   is `unknown` with `reason: http_400, cause: model_not_found`, never a tool
-   denial. `tool_verify._missing` treats that exactly like `http_404`: confirm
-   with a second pinned probe, delete, read back, write the ledger
-   (`tool_probe_404`).
+1. **A model-gone 400/422 is a withdrawal.** `client.probe_tool_roundtrip` reads
+   a 400/422 body: if it names a missing model (`MODEL_GONE_MARKERS` or the
+   model-subject `does not exist` pattern) the answer is `unknown` with
+   `reason: http_400` or `http_422` (preserving the HTTP status) and
+   `cause: model_not_found`, never a tool denial. `tool_verify._missing` treats
+   both exactly like `http_404`: confirm with a second pinned probe, delete,
+   read back with bounded retries, and write the ledger (`tool_probe_404`).
 2. **LiteLLM's block 400 is exempt.** A body containing `no healthy
    deployments for this model` (`client.LITELLM_BLOCK_CONDITION`) is
    `unknown / litellm_block_condition`. It is neither a tool verdict nor a
    withdrawal, so it never deletes and never reaches the ledger.
-3. **The ledger records the withdrawn route.** `catalog.record_removed` takes
-   `routes` (`litellm_params.model` per group) and accumulates them; both the
-   tool-probe and discovery deletions pass the route they deleted.
-4. **A tick purges withdrawn routes still registered.** `catalog.purge_removed`
-   runs on every refresh before discovery and planning. It deletes a row only
-   when its group is inside the 24-hour window and its route is one the ledger
-   recorded. A sibling on another route is healthy capacity and stays. A legacy
-   entry with no routes is reported as `unverified` and never deleted on a name
-   alone. Routers are never touched. A preview reports `would_remove`; a failed
-   delete is reported, not raised. The ledger entry is kept so discovery still
-   cannot re-add the route. The result is `purge_removed` in the plan output.
+3. **The ledger records per-route withdrawal timestamps.**
+   `catalog.record_removed` takes `routes` (`litellm_params.model` per group)
+   and stores each route's timestamp in `route_at` (while keeping `routes` for
+   backward compatibility and pruning routes whose own 24-hour TTL expired).
+   Both tool-probe and discovery deletions pass the route they deleted.
+4. **A tick purges withdrawn routes still inside their route TTL.**
+   `catalog.purge_removed` runs on every refresh before discovery and planning.
+   It deletes a row only when its route is still inside its own 24-hour
+   `route_at` window (falling back to the group's `at` for legacy entries that
+   have `routes` without `route_at`). A sibling on another route, or a route
+   whose own 24-hour window expired even after a sibling was withdrawn later,
+   stays. A legacy entry with no routes is reported as `unverified` and never
+   deleted on a name alone. Routers are never touched. A preview reports
+   `would_remove`; a failed delete is reported, not raised. The ledger entry is
+   kept so discovery still cannot re-add the route. The result is
+   `purge_removed` in the plan output.
 
 ## Consequences
 
@@ -78,7 +84,7 @@ An audit of the current code (base `d7ae400`) found:
 
 ## Reversal
 
-Drop the `MODEL_GONE_MARKERS` branch and the `http_400` clause of
+Drop the `MODEL_GONE_MARKERS` branch and the `http_400`/`http_422` clause of
 `tool_verify._missing`, and remove the `purge_removed` call in `cli.run`.
-Ledger entries with `routes` stay readable by the old code, which ignores the
-extra key.
+Ledger entries with `routes` and `route_at` stay readable by the old code,
+which ignores the extra keys.

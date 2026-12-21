@@ -532,6 +532,89 @@ class PR185ReviewFixesTest(unittest.TestCase):
         self.assertEqual(result["removed"], [])
         self.assertNotIn("still-live", ledger)
 
+    def test_parameter_does_not_exist_with_leading_model_word_is_not_withdrawal(self):
+        from auto_router_pool import client as client_mod
+
+        class FakeClient:
+            def post_with_headers(self, _path, _body, timeout=None):
+                return (
+                    {
+                        "error_status": 400,
+                        "error_body": (
+                            "For this model the field 'tool_choice' does not exist; "
+                            "tools are not supported"
+                        ),
+                    },
+                    {},
+                )
+
+        answer = client_mod.probe_tool_roundtrip(FakeClient(), "field-reject-2")
+        self.assertNotEqual(answer.get("cause"), "model_not_found")
+        self.assertEqual(answer["status"], "unsupported")
+
+    def test_http_422_model_not_found_is_treated_as_withdrawal(self):
+        from auto_router_pool import tool_verify
+
+        self.assertTrue(tool_verify._missing({
+            "status": "unknown",
+            "reason": "http_422",
+            "cause": "model_not_found",
+        }))
+        self.assertFalse(tool_verify._missing({
+            "status": "unknown",
+            "reason": "http_422",
+            "cause": "client_parameter_incompatible",
+        }))
+
+    def test_readback_failure_retries_and_preserves_withdrawal_in_ledger(self):
+        import tempfile
+        from unittest import mock
+        from auto_router_pool import catalog, tool_verify
+
+        row = {
+            "model_name": "gone-readback-fail",
+            "litellm_params": {"model": "openrouter/vendor/gone-readback-fail"},
+            "model_info": {"id": "dep-gone-rb", "mode": "chat"},
+        }
+        # Case 1: transient readback error recovers on second attempt.
+        client_recover = mock.Mock()
+        client_recover.post.return_value = {}
+        client_recover.get.side_effect = [{"error_status": 502}, {"data": []}]
+        with tempfile.TemporaryDirectory() as home:
+            result = tool_verify.verify(
+                client_recover, [row], Path(home), apply=True, workers=1,
+                probe=lambda _c, _m: {
+                    "status": "unknown", "verified": False,
+                    "reason": "http_404", "cause": "model_not_found",
+                    "served": "dep-gone-rb", "fallbacks": "0",
+                },
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual([e["deployment"] for e in result["removed"]], ["dep-gone-rb"])
+        self.assertIn("gone-readback-fail", ledger)
+
+        # Case 2: persistent readback error still records route in ledger.
+        client_fail = mock.Mock()
+        client_fail.post.return_value = {}
+        client_fail.get.return_value = {"error_status": 503}
+        with tempfile.TemporaryDirectory() as home:
+            result = tool_verify.verify(
+                client_fail, [row], Path(home), apply=True, workers=1,
+                probe=lambda _c, _m: {
+                    "status": "unknown", "verified": False,
+                    "reason": "http_422", "cause": "model_not_found",
+                    "served": "dep-gone-rb", "fallbacks": "0",
+                },
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["remove_errors"][0]["error"], "remove_readback_failed")
+        self.assertIn("gone-readback-fail", ledger)
+        self.assertIn(
+            "openrouter/vendor/gone-readback-fail",
+            ledger["gone-readback-fail"].get("routes", []),
+        )
+
 
 class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_uses_verified_probe_patches_without_gateway_writes(self):

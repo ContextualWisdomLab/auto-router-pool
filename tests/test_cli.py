@@ -1016,6 +1016,47 @@ class RefreshTest(unittest.TestCase):
         )
         self.assertEqual(output["purge_removed"]["removed"], [])
 
+    def test_purge_reread_failure_keeps_healthy_snapshot_minus_deleted(self):
+        from auto_router_pool import catalog
+
+        self.rows.append({
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "openrouter/vendor/pool-gone"},
+            "model_info": {"id": "dead-gone", "max_input_tokens": 400000,
+                           "mode": "chat"},
+        })
+        catalog.record_removed(
+            self.home, ["pool-gone"], "tool_probe_404",
+            routes={"pool-gone": ["openrouter/vendor/pool-gone"]},
+        )
+        model_info_calls = [0]
+        orig_get = self.get
+        orig_post = self.post
+
+        def get(path, timeout=None):
+            if path == "/model/info":
+                model_info_calls[0] += 1
+                if model_info_calls[0] == 2:
+                    return {"error_status": 503}
+            return orig_get(path)
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                return {}
+            return orig_post(path, body, timeout=timeout)
+
+        self.get = get
+        self.post = post
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [item["deployment"] for item in output["purge_removed"]["removed"]],
+            ["dead-gone"],
+        )
+        # Healthy models remained in status (rows was NOT wiped to []).
+        self.assertTrue(output["status"])
+        self.assertNotIn("pool-gone", output["status"])
+
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):
         # The sweep result used to be written into ``output`` before that dict
         # existed, which aborted the whole tick after the plan was built.

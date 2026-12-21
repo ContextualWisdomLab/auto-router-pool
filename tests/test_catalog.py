@@ -903,5 +903,44 @@ class ProbeWindowTest(unittest.TestCase):
         self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
 
 
+class PurgeRemovedPerRouteTTLTest(unittest.TestCase):
+    def test_purge_removed_uses_per_route_ttl_so_recovered_sibling_is_kept(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        t0 = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+        t_after = t0 + timedelta(hours=25)
+        rows = [
+            {
+                "model_name": "shared-group",
+                "litellm_params": {"model": "prov-a/shared-group"},
+                "model_info": {"id": "dep-a", "mode": "chat"},
+            },
+            {
+                "model_name": "shared-group",
+                "litellm_params": {"model": "prov-b/shared-group"},
+                "model_info": {"id": "dep-b", "mode": "chat"},
+            },
+        ]
+        deleted = []
+        client = mock.Mock()
+        client.post.side_effect = lambda _p, body: (deleted.append(body["id"]) or {})
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["shared-group"], "tool_probe_404",
+                routes={"shared-group": ["prov-a/shared-group"]}, now=t0,
+            )
+            # 25 hours later prov-a has recovered and prov-b is newly withdrawn.
+            catalog.record_removed(
+                Path(home), ["shared-group"], "tool_probe_404",
+                routes={"shared-group": ["prov-b/shared-group"]}, now=t_after,
+            )
+            report = catalog.purge_removed(
+                client, rows, Path(home), apply=True, now=t_after,
+            )
+        self.assertEqual(deleted, ["dep-b"])
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-b"])
+
+
 if __name__ == "__main__":
     unittest.main()
