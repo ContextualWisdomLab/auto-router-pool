@@ -551,6 +551,11 @@ class PR185ReviewFixesTest(unittest.TestCase):
         answer = client_mod.probe_tool_roundtrip(FakeClient(), "field-reject-2")
         self.assertNotEqual(answer.get("cause"), "model_not_found")
         self.assertEqual(answer["status"], "unsupported")
+        self.assertFalse(client_mod._is_model_gone_message("invalid model parameter: tool_choice is not supported"))
+        self.assertFalse(client_mod._is_model_gone_message("model 'tool_choice' does not exist"))
+        self.assertFalse(client_mod._is_model_gone_message("model 'temperature' does not exist"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model: gpt-4-gone"))
+        self.assertTrue(client_mod._is_model_gone_message("the model 'gpt-4-gone' does not exist"))
 
     def test_http_422_model_not_found_is_treated_as_withdrawal(self):
         from auto_router_pool import tool_verify
@@ -608,6 +613,7 @@ class PR185ReviewFixesTest(unittest.TestCase):
             )
             ledger = catalog.load_removed(Path(home))
         self.assertEqual(result["removed"], [])
+        self.assertEqual(result["unresolved"], [])
         self.assertEqual(result["remove_errors"][0]["error"], "remove_readback_failed")
         self.assertIn("gone-readback-fail", ledger)
         self.assertIn(

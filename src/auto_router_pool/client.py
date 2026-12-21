@@ -169,24 +169,34 @@ LITELLM_BLOCK_CONDITION = "no healthy deployments for this model"
 # An upstream 400 that rejects the model id itself (not a parameter): the same
 # withdrawal a 404 states, phrased by providers that answer 400 instead.
 MODEL_GONE_MARKERS = (
-    "model_not_found", "model not found", "no such model", "invalid model",
+    "model_not_found", "model not found", "no such model",
     "model does not exist", "unknown provider for model",
     "no longer available for your account",
 )
+_NON_MODEL_WORDS = (
+    r"(?:parameter|field|tool|tool_choice|tools|option|argument|property|feature|setting"
+    r"|capability|endpoint|schema|format|mode|type|value|header|key|name|temperature"
+    r"|top_p|max_tokens|config|configuration|input|request|the|this|that|a|an)"
+)
+_INVALID_MODEL_RE = re.compile(
+    r"\binvalid model(?:\s+(?:id|name))?"
+    r"(?:\s*[:;.,!?]|\s*$|\s+(?:['\"`](?!" + _NON_MODEL_WORDS + r"\b)[^'\"`\s]{1,120}['\"`]"
+    r"|(?!\b" + _NON_MODEL_WORDS + r"\b)[a-z0-9][a-z0-9_./:@-]{1,120}))"
+)
 _MODEL_DOES_NOT_EXIST_RE = re.compile(
     r"\bmodel(?:\s+id)?\s+"
-    r"(?:['\"`][^'\"`\s]{1,120}['\"`]"
-    r"|(?!(?:parameter|field|tool|option|argument|property|feature|setting"
-    r"|capability|endpoint|schema|format|mode|type|value|header|key|name"
-    r"|config|configuration|the|this|that|a|an)\b)[a-z0-9][a-z0-9_./:@-]{1,120})"
+    r"(?:['\"`](?!" + _NON_MODEL_WORDS + r"\b)[^'\"`\s]{1,120}['\"`]"
+    r"|(?!" + _NON_MODEL_WORDS + r"\b)[a-z0-9][a-z0-9_./:@-]{1,120})"
     r"\s+does not exist\b"
 )
 
 
 def _is_model_gone_message(message: str) -> bool:
     """Return whether a lower-cased 400/422 body says the model itself is gone."""
-    return any(marker in message for marker in MODEL_GONE_MARKERS) or bool(
-        _MODEL_DOES_NOT_EXIST_RE.search(message)
+    return (
+        any(marker in message for marker in MODEL_GONE_MARKERS)
+        or bool(_INVALID_MODEL_RE.search(message))
+        or bool(_MODEL_DOES_NOT_EXIST_RE.search(message))
     )
 
 

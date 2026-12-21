@@ -1019,6 +1019,9 @@ class RefreshTest(unittest.TestCase):
     def test_purge_reread_failure_keeps_healthy_snapshot_minus_deleted(self):
         from auto_router_pool import catalog
 
+        baseline_code, baseline_output = self.refresh()
+        self.assertEqual(baseline_code, 0)
+        expected_healthy = set(baseline_output["status"])
         self.rows.append({
             "model_name": "pool-gone",
             "litellm_params": {"model": "openrouter/vendor/pool-gone"},
@@ -1053,8 +1056,8 @@ class RefreshTest(unittest.TestCase):
             [item["deployment"] for item in output["purge_removed"]["removed"]],
             ["dead-gone"],
         )
-        # Healthy models remained in status (rows was NOT wiped to []).
-        self.assertTrue(output["status"])
+        # Exact healthy model set remained in status (rows was NOT wiped or corrupted).
+        self.assertEqual(set(output["status"]), expected_healthy)
         self.assertNotIn("pool-gone", output["status"])
 
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):
