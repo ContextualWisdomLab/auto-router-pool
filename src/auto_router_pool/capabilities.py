@@ -54,7 +54,7 @@ def _strings(value) -> list[str]:
 def _endpoints(source: dict) -> list[str]:
     """Endpoints a catalogue row names, keeping only the ones this router uses."""
     stated = [item for item in _strings(source.get("supported_endpoints"))]
-    known = (CHAT, EMBEDDINGS, IMAGES, VIDEOS, AUDIO_TRANSCRIPTIONS)
+    known = (CHAT, "/v1/responses", EMBEDDINGS, IMAGES, VIDEOS, AUDIO_TRANSCRIPTIONS)
     found = [item for item in stated if item in known]
     if found:
         return found

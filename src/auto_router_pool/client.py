@@ -535,6 +535,39 @@ def usage_free(usage: dict | None) -> bool | None:
     return True
 
 
+def probe_chat_refusal(client: ProbeWriter, model: str) -> tuple[bool, str, str | None, str | None]:
+    """Probe ``/v1/chat/completions`` and return ``(ok, reason, non_chat_route, served_id)``.
+
+    Uses ``post_with_headers`` when available so multi-deployment groups can
+    attribute a non-chat refusal to the exact serving deployment ID.
+    """
+    body = {
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+        "cache": dict(NO_CACHE),
+    }
+    headers: dict = {}
+    if hasattr(client, "post_with_headers"):
+        result, raw_headers = client.post_with_headers(
+            "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
+        )
+        if isinstance(raw_headers, dict):
+            headers = {str(k).lower(): v for k, v in raw_headers.items()}
+    else:
+        result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
+    served_id = headers.get("x-litellm-model-id") or None
+    status = result.get("error_status") if isinstance(result, dict) else None
+    if status is not None:
+        if not_a_chat_model(result):
+            return False, "not_chat", not_chat_route(result), served_id
+        return False, f"unavailable_{status}", None, served_id
+    served = result.get("model") if isinstance(result, dict) else None
+    if served and served != model:
+        return False, f"fallback_{served}", None, served_id
+    return True, "ok", None, served_id
+
+
 def probe_with_usage(client: ProbeWriter, model: str):
     """``probe`` plus the free/paid signal from the probe's ``usage`` object.
 
@@ -556,9 +589,7 @@ def probe_with_usage(client: ProbeWriter, model: str):
     status = result.get("error_status")
     if status is not None:
         if not_a_chat_model(result):
-            # The provider's own route is evidence of what the model serves.
-            route = not_chat_route(result)
-            return False, "not_chat", ({"non_chat_route": route} if route else None)
+            return False, "not_chat", None
         return False, f"unavailable_{status}", None
     served = result.get("model")
     if served and served != model:

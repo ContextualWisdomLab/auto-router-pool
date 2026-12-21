@@ -97,13 +97,49 @@ class ChatProbeRegressionTest(unittest.TestCase):
         self.assertEqual(gateway.patches, [])
 
     def test_an_unrecognized_named_route_is_not_learned(self):
-        gateway = RecordingGateway([], answer={
+        rows = [row("mystery")]
+        gateway = RecordingGateway(rows, answer={
             "error_status": 400,
             "error_body": {"error": {
                 "message": "This model does not serve chat. POST /v1/private/control",
             }},
         })
         self.assertIsNone(client.not_chat_route(gateway.answer))
+        records = catalog.probe_new_deployments(gateway, ["mystery"])
+        self.assertEqual(records[0]["detail"], "no_route_named")
+        self.assertEqual(gateway.patches, [])
+
+    def test_probe_with_usage_returns_none_observation_on_not_chat(self):
+        gateway = RecordingGateway([row("whisper-1")], answer={
+            "error_status": 400,
+            "error_body": {"error": {"message": NOT_CHAT_MESSAGE}},
+        })
+        ok, reason, observation = client.probe_with_usage(gateway, "whisper-1")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "not_chat")
+        self.assertIsNone(observation)
+
+    def test_sibling_refusal_does_not_mislabel_first_deployment(self):
+        rows = [
+            row("shared-name", identifier="dep-chat"),
+            row("shared-name", identifier="dep-audio"),
+        ]
+        gateway = RecordingGateway(rows, answer={
+            "error_status": 400,
+            "error_body": {"error": {"message": NOT_CHAT_MESSAGE}},
+        })
+        records = catalog.probe_new_deployments(gateway, ["shared-name"])
+        self.assertEqual(records[0]["detail"], "unattributed_sibling")
+        self.assertEqual(gateway.patches, [])
+
+    def test_responses_endpoint_survives_alongside_audio_transcriptions(self):
+        from auto_router_pool import capabilities
+
+        endpoints = capabilities._endpoints({
+            "supported_endpoints": ["/v1/responses", TRANSCRIPTION],
+        })
+        self.assertIn("/v1/responses", endpoints)
+        self.assertTrue(capabilities.chat_admitted({"supported_endpoints": endpoints}))
 
     def test_the_route_is_read_only_from_a_refusal_of_chat(self):
         refusal = {"error_status": 400, "error_body": {"error": {"message": NOT_CHAT_MESSAGE}}}

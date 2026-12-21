@@ -888,19 +888,28 @@ def _row_name(row: dict) -> str | None:
 
 def _capability_rows(client, names, limit: int | None) -> dict:
     """``{name: row}`` for the requested names, in the order they were asked for."""
+    by_name, _ = _capability_rows_with_counts(client, names, limit)
+    return by_name
+
+
+def _capability_rows_with_counts(client, names, limit: int | None) -> tuple[dict, dict[str, int]]:
+    """``({name: first_row}, {name: total_rows})`` for the requested names."""
     info = client.get("/model/info")
     rows = info.get("data") if isinstance(info, dict) else None
     if not isinstance(rows, list):
-        return {}
+        return {}, {}
     wanted = list(dict.fromkeys(names or ()))
     if limit is not None:
         wanted = wanted[:limit]
     by_name = {}
+    counts: dict[str, int] = {}
     for row in rows:
         name = _row_name(row)
-        if name in wanted and name not in by_name:
-            by_name[name] = row
-    return by_name
+        if name in wanted:
+            counts[name] = counts.get(name, 0) + 1
+            if name not in by_name:
+                by_name[name] = row
+    return by_name, counts
 
 
 def _chat_identifier(row: dict) -> str | None:
@@ -944,17 +953,16 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
         effort_probe,
+        probe_chat_refusal,
         probe_tool_roundtrip,
-        probe_with_usage,
         supported_endpoints,
     )
 
-    ok, reason, observation = probe_with_usage(client, name)
+    ok, reason, route, served_id = probe_chat_refusal(client, name)
     if not ok and reason == "not_chat":
         # A transcription or media route refused chat: not a failure, and not a
-        # deletion. The named route is stored so the next run never chat-probes it.
-        route = (observation or {}).get("non_chat_route")
-        return {"non_chat": route, "reason": reason}
+        # deletion. The named route is stored only when attributed to this row.
+        return {"non_chat": route, "reason": reason, "served": served_id}
     if not ok:
         # A 404 is a withdrawal (the provider stopped serving it); anything else
         # is a rate limit or an outage, which says nothing about capabilities.
@@ -1052,7 +1060,8 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     does not register it again only to delete it again.
     """
     results = []
-    for name, row in _capability_rows(client, names, limit).items():
+    selected, counts = _capability_rows_with_counts(client, names, limit)
+    for name, row in selected.items():
         identifier = _chat_identifier(row)
         if not identifier:
             continue
@@ -1061,6 +1070,15 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
             results.append(remove_deployment(client, row, "discovery_404"))
             continue
         if "non_chat" in measured:
+            served_id = measured.get("served")
+            if counts.get(name, 1) > 1 and str(served_id or "") != str(identifier):
+                results.append({
+                    "model": name,
+                    "action": "non_chat",
+                    "reason": "not_chat",
+                    "detail": "unattributed_sibling",
+                })
+                continue
             results.append(_store_non_chat(client, name, identifier, measured["non_chat"]))
             continue
         if "levels" not in measured:
