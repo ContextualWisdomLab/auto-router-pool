@@ -128,15 +128,96 @@ def _budget_canaries(group: list[dict], limit: int = BUDGET_CANARY_LIMIT) -> lis
     return selected
 
 
+def _apply_budget_verdict(
+    client,
+    row: dict,
+    state: str,
+    apply: bool,
+    actions: list[dict],
+    applied_deployments: dict[str, tuple[bool, bool]],
+) -> None:
+    """Apply one budget/credit health verdict to a single registry row.
+
+    Alias projections can repeat the same deployment id across multiple rows.
+    Once a physical deployment id has been written, mirror the resulting flags
+    onto sibling projections in memory without issuing duplicate writes.
+    """
+    info = row.get("model_info") or {}
+    deployment = info.get("id")
+    if not deployment:
+        return
+    if deployment in applied_deployments:
+        blocked, marked = applied_deployments[deployment]
+        info["blocked"] = blocked
+        info[BUDGET_MARKER] = marked
+        return
+
+    if state in ("budget_exceeded", "credits_exhausted"):
+        was_blocked = bool(info.get("blocked"))
+        # Already blocked by this sweep with its marker: nothing to prove
+        # or write again, so a repeated run stays silent.
+        if was_blocked and info.get(BUDGET_MARKER):
+            return
+        if apply:
+            if not was_blocked:
+                result = client.post("/model/block", {"model_id": deployment})
+                if result.get("error_status") is not None:
+                    actions.append({
+                        "model": row["model_name"], "deployment": deployment,
+                        "action": "failed",
+                        "detail": f"block_{result['error_status']}",
+                    })
+                    return
+            if not info.get(BUDGET_MARKER):
+                client.patch(
+                    f"/model/{deployment}/update",
+                    {"model_info": {BUDGET_MARKER: True}},
+                )
+        info["blocked"] = True
+        info[BUDGET_MARKER] = True
+        applied_deployments[deployment] = (True, True)
+        actions.append({
+            "model": row["model_name"], "deployment": deployment,
+            "action": "adopted" if was_blocked else "blocked",
+            "reason": state,
+        })
+    elif state == "ok":
+        if not info.get(BUDGET_MARKER):
+            return
+        still_blocked = any(info.get(marker) for marker in (
+            MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK,
+        ))
+        if apply:
+            if not still_blocked:
+                client.post("/model/unblock", {"model_id": deployment})
+            client.patch(
+                f"/model/{deployment}/update",
+                {"model_info": {BUDGET_MARKER: False}},
+            )
+        info["blocked"] = still_blocked
+        info[BUDGET_MARKER] = False
+        applied_deployments[deployment] = (still_blocked, False)
+        actions.append({
+            "model": row["model_name"], "deployment": deployment,
+            "action": "cleared" if still_blocked else "unblocked",
+            "reason": "budget_recovered",
+        })
+
+
 def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[dict]:
     """Align credential billing buckets with LiteLLM's budget/credit verdict.
 
     A budget or credit balance is enforced per key (and for mixed providers like
     OpenRouter, only paid routes consume credits while zero-cost routes keep
     answering). Partition each credential by ``_billing_class(row)`` derived
-    from ``model_info`` pricing (never from a ``:free`` suffix) so one
-    exhausted canary blocks every sibling in that billing bucket without hiding
-    exhaustion behind a free canary or blocking zero-cost routes.
+    from ``model_info`` pricing (never from a ``:free`` suffix) so paid
+    exhaustion never hides behind a free canary or blocks zero-cost routes.
+
+    Zero-priced (``free``) buckets are probed per deployment instead of via a
+    single bucket canary: a provider can bill credits on one deployment whose
+    catalogue lists ``0/0`` while other zero-priced deployments on the same
+    credential stay healthy, and conversely one healthy free deployment must
+    not blindly unblock permission-denied or credit-failing siblings.
 
     Only this sweep's own marker is lifted on recovery. A deployment blocked for
     another reason without the marker is adopted into the budget marker (the
@@ -149,9 +230,12 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
             groups.setdefault((credential, _billing_class(row)), []).append(row)
 
     buckets = sorted(groups)
-    canary_lists = {bucket: _budget_canaries(groups[bucket]) for bucket in buckets}
+    paid_buckets = [bucket for bucket in buckets if bucket[1] != "free"]
+    free_buckets = [bucket for bucket in buckets if bucket[1] == "free"]
+
+    canary_lists = {bucket: _budget_canaries(groups[bucket]) for bucket in paid_buckets}
     states_by_bucket: dict[tuple[str, str], str] = {}
-    pending = list(buckets)
+    pending = list(paid_buckets)
     for round_index in range(BUDGET_CANARY_LIMIT):
         round_buckets = [
             bucket for bucket in pending if round_index < len(canary_lists[bucket])
@@ -167,65 +251,31 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
             if state not in DEFINITIVE_BUDGET_STATES:
                 next_pending.append(bucket)
         pending = next_pending
-    states = [states_by_bucket.get(bucket, "unknown") for bucket in buckets]
+
+    free_ids = list(dict.fromkeys(
+        row["model_info"]["id"]
+        for bucket in free_buckets
+        for row in groups[bucket]
+    ))
+    free_states = dict(zip(free_ids, health_many(health, free_ids)))
 
     actions: list[dict] = []
-    for bucket, state in zip(buckets, states):
+    applied_deployments: dict[str, tuple[bool, bool]] = {}
+    for bucket in buckets:
         group = groups[bucket]
-        if state in ("budget_exceeded", "credits_exhausted"):
+        if bucket[1] == "free":
             for row in group:
-                info = row.get("model_info") or {}
-                deployment = info.get("id")
-                was_blocked = bool(info.get("blocked"))
-                # Already blocked by this sweep with its marker: nothing to prove
-                # or write again, so a repeated run stays silent.
-                if was_blocked and info.get(BUDGET_MARKER):
-                    continue
-                if apply:
-                    if not was_blocked:
-                        result = client.post("/model/block", {"model_id": deployment})
-                        if result.get("error_status") is not None:
-                            actions.append({
-                                "model": row["model_name"], "deployment": deployment,
-                                "action": "failed",
-                                "detail": f"block_{result['error_status']}",
-                            })
-                            continue
-                    if not info.get(BUDGET_MARKER):
-                        client.patch(
-                            f"/model/{deployment}/update",
-                            {"model_info": {BUDGET_MARKER: True}},
-                        )
-                info["blocked"] = True
-                info[BUDGET_MARKER] = True
-                actions.append({
-                    "model": row["model_name"], "deployment": deployment,
-                    "action": "adopted" if was_blocked else "blocked",
-                    "reason": state,
-                })
-        elif state == "ok":
+                deployment = (row.get("model_info") or {}).get("id")
+                state = free_states.get(deployment, "unknown")
+                _apply_budget_verdict(
+                    client, row, state, apply, actions, applied_deployments
+                )
+        else:
+            state = states_by_bucket.get(bucket, "unknown")
             for row in group:
-                info = row.get("model_info") or {}
-                if not info.get(BUDGET_MARKER):
-                    continue
-                deployment = info["id"]
-                still_blocked = any(info.get(marker) for marker in (
-                    MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK,
-                ))
-                if apply:
-                    if not still_blocked:
-                        client.post("/model/unblock", {"model_id": deployment})
-                    client.patch(
-                        f"/model/{deployment}/update",
-                        {"model_info": {BUDGET_MARKER: False}},
-                    )
-                info["blocked"] = still_blocked
-                info[BUDGET_MARKER] = False
-                actions.append({
-                    "model": row["model_name"], "deployment": deployment,
-                    "action": "cleared" if still_blocked else "unblocked",
-                    "reason": "budget_recovered",
-                })
+                _apply_budget_verdict(
+                    client, row, state, apply, actions, applied_deployments
+                )
     return actions
 
 
