@@ -926,8 +926,18 @@ def purge_removed(client, rows: list[dict], home: Path,
         if not apply:
             report["would_remove"].append(record)
             continue
-        result = client.post("/model/delete", {"id": identifier})
-        status = result.get("error_status") if isinstance(result, dict) else None
+        try:
+            result = client.post("/model/delete", {"id": identifier})
+        except Exception as error:
+            report["failed"].append({
+                **record,
+                "detail": f"error_{type(error).__name__}",
+            })
+            continue
+        if not isinstance(result, dict):
+            report["failed"].append({**record, "detail": "invalid_response"})
+            continue
+        status = result.get("error_status")
         if status not in (None, 404):
             report["failed"].append({**record, "detail": f"error_{status}"})
             continue

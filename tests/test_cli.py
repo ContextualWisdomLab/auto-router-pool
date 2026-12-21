@@ -957,6 +957,10 @@ class RefreshTest(unittest.TestCase):
         # and leaves the healthy pool untouched.
         from auto_router_pool import catalog
 
+        healthy_before = [
+            (row.get("model_name"), (row.get("model_info") or {}).get("id"))
+            for row in self.rows
+        ]
         self.rows.append({
             "model_name": "pool-gone",
             "litellm_params": {"model": "openrouter/vendor/pool-gone"},
@@ -987,6 +991,11 @@ class RefreshTest(unittest.TestCase):
             ["dead-gone"],
         )
         self.assertNotIn("pool-gone", output["status"])
+        healthy_after = [
+            (row.get("model_name"), (row.get("model_info") or {}).get("id"))
+            for row in self.rows
+        ]
+        self.assertEqual(healthy_after, healthy_before)
 
     def test_a_preview_tick_lists_the_purge_without_deleting(self):
         from auto_router_pool import catalog

@@ -358,20 +358,6 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 continue
             removed.append(entry)
         if removed:
-            route_of = {
-                str((row.get("model_info") or {}).get("id")):
-                    str((row.get("litellm_params") or {}).get("model") or "")
-                for row in rows
-            }
-            routes: dict[str, list[str]] = {}
-            for entry in removed:
-                route = route_of.get(str(entry["deployment"]))
-                if route:
-                    routes.setdefault(entry["group"], []).append(route)
-            catalog.record_removed(
-                Path(home), [entry["group"] for entry in removed],
-                catalog.REASON_TOOL_PROBE_404, routes=routes,
-            )
             after = client.get("/model/info")
             if isinstance(after, dict) and after.get("error_status") is None:
                 live = {
@@ -382,7 +368,23 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                     entry for entry in removed
                     if entry["deployment"] not in live
                 ]
+                if removed:
+                    route_of = {
+                        str((row.get("model_info") or {}).get("id")):
+                            str((row.get("litellm_params") or {}).get("model") or "")
+                        for row in rows
+                    }
+                    routes: dict[str, list[str]] = {}
+                    for entry in removed:
+                        route = route_of.get(str(entry["deployment"]))
+                        if route:
+                            routes.setdefault(entry["group"], []).append(route)
+                    catalog.record_removed(
+                        Path(home), [entry["group"] for entry in removed],
+                        catalog.REASON_TOOL_PROBE_404, routes=routes,
+                    )
             else:
+                removed = []
                 remove_errors.append({"error": "remove_readback_failed"})
 
     gone = {entry["deployment"] for entry in removed}

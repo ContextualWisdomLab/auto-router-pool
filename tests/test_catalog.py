@@ -718,6 +718,27 @@ class RemovalTest(unittest.TestCase):
         self.assertEqual(report["failed"][0]["detail"], "error_500")
         self.assertEqual(report["removed"], [])
 
+    def test_purge_reports_network_exception_and_non_dict_delete_response(self):
+        rows = [
+            {"model_name": "gone-a", "litellm_params": {"model": "openai/gone-a"},
+             "model_info": {"id": "dead-a"}},
+            {"model_name": "gone-b", "litellm_params": {"model": "openai/gone-b"},
+             "model_info": {"id": "dead-b"}},
+        ]
+        client = mock.Mock()
+        client.post.side_effect = [OSError("connection reset"), "ok"]
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gone-a", "gone-b"], "tool_probe_404",
+                routes={"gone-a": ["openai/gone-a"], "gone-b": ["openai/gone-b"]},
+            )
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(
+            [(item["deployment"], item["detail"]) for item in report["failed"]],
+            [("dead-a", "error_OSError"), ("dead-b", "invalid_response")],
+        )
+
     def test_routes_accumulate_across_ledger_writes(self):
         with tempfile.TemporaryDirectory() as home:
             catalog.record_removed(Path(home), ["g"], "tool_probe_404",

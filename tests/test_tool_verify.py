@@ -473,6 +473,66 @@ class CliTest(unittest.TestCase):
 
 
 
+class PR185ReviewFixesTest(unittest.TestCase):
+    def test_field_does_not_exist_400_is_not_classified_as_model_gone(self):
+        from auto_router_pool import client as client_mod
+
+        class FakeClient:
+            def post(self, path, body, timeout=None):
+                return {
+                    "error_status": 400,
+                    "error_body": {
+                        "error": {
+                            "message": (
+                                "The field 'tool_choice' does not exist "
+                                "for this model; tools are not supported"
+                            )
+                        },
+                    },
+                }
+
+            def post_with_headers(self, path, body, timeout=None):
+                return self.post(path, body, timeout), {}
+
+        answer = client_mod.probe_tool_roundtrip(FakeClient(), "field-reject")
+        self.assertNotEqual(answer.get("cause"), "model_not_found")
+        self.assertEqual(answer["status"], "unsupported")
+
+    def test_record_removed_waits_for_confirmed_readback(self):
+        import tempfile
+        from unittest import mock
+        from auto_router_pool import catalog, tool_verify
+
+        row = {
+            "model_name": "still-live",
+            "litellm_params": {"model": "openrouter/vendor/still-live"},
+            "model_info": {"id": "dep-live", "mode": "chat"},
+        }
+        client = mock.Mock()
+        client.post.return_value = {}
+        # Readback shows dep-live is still registered -> must NOT record in removal ledger.
+        client.get.return_value = {"data": [row]}
+        with tempfile.TemporaryDirectory() as home:
+            result = tool_verify.verify(
+                client,
+                [row],
+                Path(home),
+                apply=True,
+                workers=1,
+                probe=lambda _c, _m: {
+                    "status": "unknown",
+                    "verified": False,
+                    "reason": "http_404",
+                    "cause": "model_not_found",
+                    "served": "dep-live",
+                    "fallbacks": "0",
+                },
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(result["removed"], [])
+        self.assertNotIn("still-live", ledger)
+
+
 class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
         rows = [
