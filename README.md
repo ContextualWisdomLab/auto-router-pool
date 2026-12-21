@@ -1120,7 +1120,11 @@ no runtime state.
 
 ## Tests
 
+The property tests need `hypothesis`. With the editable install above, add the
+dev group first:
+
 ```bash
+.venv/bin/python -m pip install -e ".[dev]"   # adds pytest and hypothesis
 python3 -m pytest -q
 # or, if an unrelated installed plugin stalls collection:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q
