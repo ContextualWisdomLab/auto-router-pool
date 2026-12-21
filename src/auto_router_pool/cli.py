@@ -1350,8 +1350,27 @@ def _run_locked(args, settings: Settings) -> int:
         )
         if args.apply and purge_report.get("removed"):
             # Re-read after deletions so the rest of this run plans against the
-            # registry as it now is, and the removed groups stop appearing.
-            rows = models(litellm)
+            # registry as it now is. If /model/info fails transiently, keep the
+            # pre-purge snapshot minus confirmed deletions instead of replacing
+            # ``rows`` with ``[]`` (which would make discovery recreate everything).
+            fresh = litellm.get("/model/info")
+            fresh_rows = fresh.get("data") if isinstance(fresh, dict) else None
+            if (
+                isinstance(fresh, dict)
+                and fresh.get("error_status") is None
+                and isinstance(fresh_rows, list)
+            ):
+                rows = [row for row in fresh_rows if isinstance(row, dict)]
+            else:
+                deleted_ids = {
+                    str(item.get("deployment"))
+                    for item in purge_report.get("removed") or []
+                    if item.get("deployment")
+                }
+                rows = [
+                    row for row in rows
+                    if str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
+                ]
             removed_models = _catalog.active_removed(_catalog.load_removed(settings.home))
 
     # Routers and their aliases are configuration, not capacity: they hold no

@@ -125,7 +125,7 @@ def _answer(probe, client, item: dict) -> dict:
 def _missing(answer: dict) -> bool:
     """Whether this answer is a withdrawal: the upstream has no such model.
 
-    A 404, or a 400 whose body rejects the model id itself
+    A 404, or a 400/422 whose body rejects the model id itself
     (``cause: model_not_found``), names a route the upstream no longer serves.
     A LiteLLM block condition (``no healthy deployments for this model``) is
     router state the gateway itself emits -- the deployment is still
@@ -137,7 +137,7 @@ def _missing(answer: dict) -> bool:
     reason = str(answer.get("reason") or "")
     if reason == "http_404":
         return True
-    return reason == "http_400" and answer.get("cause") == "model_not_found"
+    return reason in ("http_400", "http_422") and answer.get("cause") == "model_not_found"
 
 
 def _patches(answers: list[dict], checked_at: str) -> list[dict]:
@@ -358,34 +358,58 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 continue
             removed.append(entry)
         if removed:
-            after = client.get("/model/info")
-            if isinstance(after, dict) and after.get("error_status") is None:
-                live = {
-                    str((row.get("model_info") or {}).get("id"))
-                    for row in after.get("data") or []
-                }
+            attempted = list(removed)
+            route_of = {
+                str((row.get("model_info") or {}).get("id")):
+                    str((row.get("litellm_params") or {}).get("model") or "")
+                for row in rows
+            }
+            def _record_routes(entries):
+                routes: dict[str, list[str]] = {}
+                for entry in entries:
+                    route = route_of.get(str(entry["deployment"]))
+                    if route:
+                        routes.setdefault(entry["group"], []).append(route)
+                catalog.record_removed(
+                    Path(home), [entry["group"] for entry in entries],
+                    catalog.REASON_TOOL_PROBE_404, routes=routes,
+                )
+
+            after = None
+            live = None
+            for _ in range(3):
+                candidate = client.get("/model/info")
+                if (
+                    isinstance(candidate, dict)
+                    and candidate.get("error_status") is None
+                    and isinstance(candidate.get("data"), list)
+                ):
+                    after = candidate
+                    live = {
+                        str((row.get("model_info") or {}).get("id"))
+                        for row in candidate.get("data") or []
+                    }
+                    if all(entry["deployment"] not in live for entry in attempted):
+                        break
+            if after is not None and live is not None:
                 removed = [
-                    entry for entry in removed
+                    entry for entry in attempted
                     if entry["deployment"] not in live
                 ]
                 if removed:
-                    route_of = {
-                        str((row.get("model_info") or {}).get("id")):
-                            str((row.get("litellm_params") or {}).get("model") or "")
-                        for row in rows
-                    }
-                    routes: dict[str, list[str]] = {}
-                    for entry in removed:
-                        route = route_of.get(str(entry["deployment"]))
-                        if route:
-                            routes.setdefault(entry["group"], []).append(route)
-                    catalog.record_removed(
-                        Path(home), [entry["group"] for entry in removed],
-                        catalog.REASON_TOOL_PROBE_404, routes=routes,
-                    )
+                    _record_routes(removed)
             else:
+                # Two pinned probes already confirmed the route is withdrawn
+                # upstream and /model/delete accepted the request. Record the
+                # withdrawn route in the ledger so a transient readback outage
+                # does not permanently lose the withdrawal record, while still
+                # reporting the unconfirmed readback as an error.
+                _record_routes(attempted)
                 removed = []
-                remove_errors.append({"error": "remove_readback_failed"})
+                remove_errors.append({
+                    "error": "remove_readback_failed",
+                    "deployments": [entry["deployment"] for entry in attempted],
+                })
 
     gone = {entry["deployment"] for entry in removed}
     errors: list[dict] = []
