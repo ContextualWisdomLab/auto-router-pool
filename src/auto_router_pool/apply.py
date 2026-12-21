@@ -239,6 +239,7 @@ def classifier_drift(
     catalog: dict | None = None,
     *,
     unhealthy_groups=(),
+    cooled_ids=(),
     min_rpm: float | None = None,
 ) -> list[str]:
     """Routers whose classifier is foreign to their own tiers or too impatient.
@@ -272,6 +273,7 @@ def classifier_drift(
                 or (
                     decision_classifier(
                         rows, catalog,
+                        cooled_ids=cooled_ids,
                         unhealthy_groups=unhealthy,
                         min_rpm=min_rpm,
                     ) not in (None, model)

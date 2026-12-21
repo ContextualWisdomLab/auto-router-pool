@@ -713,6 +713,27 @@ class DecisionClassifierPlanTest(unittest.TestCase):
             ["auto"],
         )
 
+    def test_cooled_decision_deployment_capacity_matches_full_selection_in_drift(self):
+        dec_cooled = {
+            "model_name": "clef",
+            "litellm_params": {"model": "openai/clef"},
+            "model_info": {"id": "dec-cooled", "mode": "decisions", "blocked": False, "rpm": 300},
+        }
+        dec_live = {
+            "model_name": "clef",
+            "litellm_params": {"model": "openai/clef"},
+            "model_info": {"id": "dec-live", "mode": "decisions", "blocked": False, "rpm": 100},
+        }
+        rows = [self.row(), model("small", 400000), dec_cooled, dec_live]
+        self.assertEqual(
+            apply.classifier_drift(rows, cooled_ids={"dec-cooled"}, min_rpm=200.0),
+            [],
+        )
+        self.assertEqual(
+            apply.classifier_drift(rows, min_rpm=200.0),
+            ["auto"],
+        )
+
     def test_validate_surfaces_server_rejection_detail(self):
         class RejectingClient:
             def post(self, path, body):

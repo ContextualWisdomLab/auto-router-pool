@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from . import jsonstore
 from .extra_catalogs import litellm_container, retired_names
 from .limits import is_router
-from .pool import MIN_INPUT_TOKENS, batch_models, decision_models, declares_free, input_window
+from .pool import MIN_INPUT_TOKENS, batch_models, card_declares_free, decision_models, input_window
 
 MARKER = "auto_pool_quarantined"
 TRIAGE_MARKER = "auto_pool_triage_blocked"
@@ -92,7 +92,12 @@ DEFINITIVE_BUDGET_STATES = frozenset(
 )
 
 
-def _budget_canaries(group: list[dict], limit: int = BUDGET_CANARY_LIMIT) -> list[str]:
+def _budget_canaries(
+    group: list[dict],
+    limit: int = BUDGET_CANARY_LIMIT,
+    *,
+    fill_same_group: bool = False,
+) -> list[str]:
     """Choose ordered fallback canaries for a credential billing bucket.
 
     A mis-registered audio or OCR model labeled ``mode=chat`` (e.g.,
@@ -101,6 +106,11 @@ def _budget_canaries(group: list[dict], limit: int = BUDGET_CANARY_LIMIT) -> lis
     chat models. Prefer real chat models declaring the pool context floor, and
     keep up to ``limit`` distinct groups so an inconclusive ``unhealthy``
     answer falls through to another model in the same bucket.
+
+    When ``fill_same_group`` is true and fewer than ``limit`` distinct groups
+    exist, remaining slots are filled with additional distinct deployment ids
+    (preferring distinct upstream models first) so recovery cross-checks can
+    still catch mixed sibling deployments under one ``model_name``.
     """
     ordered = sorted(
         group,
@@ -117,16 +127,39 @@ def _budget_canaries(group: list[dict], limit: int = BUDGET_CANARY_LIMIT) -> lis
         ),
     )
     selected: list[str] = []
+    seen_ids: set[str] = set()
     seen_groups: set[str] = set()
+    seen_upstreams: set[str] = set()
     for row in ordered:
         name = str(row.get("model_name") or "")
         identifier = (row.get("model_info") or {}).get("id")
-        if not identifier or name in seen_groups:
+        if not identifier or identifier in seen_ids or name in seen_groups:
             continue
         seen_groups.add(name)
+        seen_ids.add(identifier)
+        upstream = str((row.get("litellm_params") or {}).get("model") or "")
+        if upstream:
+            seen_upstreams.add(upstream)
         selected.append(identifier)
         if len(selected) >= limit:
             break
+    if fill_same_group and len(selected) < limit:
+        for require_new_upstream in (True, False):
+            for row in ordered:
+                if len(selected) >= limit:
+                    break
+                identifier = (row.get("model_info") or {}).get("id")
+                if not identifier or identifier in seen_ids:
+                    continue
+                upstream = str((row.get("litellm_params") or {}).get("model") or "")
+                if require_new_upstream and (
+                    not upstream or upstream in seen_upstreams
+                ):
+                    continue
+                seen_ids.add(identifier)
+                if upstream:
+                    seen_upstreams.add(upstream)
+                selected.append(identifier)
     return selected
 
 
@@ -294,31 +327,26 @@ def budget_sweep(client, rows: list[dict], health, apply: bool = False) -> list[
         ]
         if not marked_blocked:
             continue
-        marked_ids = {row["model_info"]["id"] for row in marked_blocked}
-        if resolved_canary.get(bucket) in marked_ids:
-            continue
-        verify_canaries[bucket] = _budget_canaries(marked_blocked)
-
-    verify_states: dict[tuple[str, str], str] = {}
-    verify_pending = list(verify_canaries)
-    for round_index in range(BUDGET_CANARY_LIMIT):
-        round_buckets = [
-            bucket for bucket in verify_pending
-            if round_index < len(verify_canaries[bucket])
+        verify_ids = [
+            cid
+            for cid in _budget_canaries(marked_blocked, fill_same_group=True)
+            if cid != resolved_canary.get(bucket)
         ]
-        if not round_buckets:
-            break
-        round_states = health_many(
-            health, [verify_canaries[bucket][round_index] for bucket in round_buckets]
-        )
-        next_pending = []
-        for bucket, state in zip(round_buckets, round_states):
-            verify_states[bucket] = state
-            if state not in DEFINITIVE_BUDGET_STATES:
-                next_pending.append(bucket)
-        verify_pending = next_pending
-    for bucket in verify_canaries:
-        if verify_states.get(bucket) != "ok":
+        if verify_ids:
+            verify_canaries[bucket] = verify_ids
+
+    # Probe every selected verification canary (up to BUDGET_CANARY_LIMIT per
+    # bucket) rather than stopping at the first ``ok``: a credit-exempt sibling
+    # in the blocked subset must not short-circuit verification and mask still-
+    # exhausted rows.
+    all_verify_ids = list(dict.fromkeys(
+        canary_id
+        for ids in verify_canaries.values()
+        for canary_id in ids
+    ))
+    verify_results = dict(zip(all_verify_ids, health_many(health, all_verify_ids)))
+    for bucket, ids in verify_canaries.items():
+        if not ids or any(verify_results.get(cid) != "ok" for cid in ids):
             states_by_bucket[bucket] = "mixed_blocked"
 
     free_ids = list(dict.fromkeys(
@@ -892,7 +920,7 @@ def unhealthy_decision_groups(
             continue
         deployment = str(info.get("id") or "")
         upstream = str((row.get("litellm_params") or {}).get("model") or "")
-        is_free = declares_free(row)
+        is_free = card_declares_free(row)
         for entry in by_key.get((deployment, upstream), ()):
             ok = int(entry.get("ok") or 0)
             bad = int(entry.get("bad") or 0)

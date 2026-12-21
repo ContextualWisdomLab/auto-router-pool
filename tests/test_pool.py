@@ -1055,3 +1055,29 @@ class DecisionPriorityTest(unittest.TestCase):
             pool.decision_candidates([free_dec], min_rpm=120.0),
             ["gpt-6-luna-decisions:free"],
         )
+
+    def test_free_suffix_without_card_declaration_is_not_deferred_as_free(self):
+        suffix_only = {
+            "model_name": "clef:free",
+            "litellm_params": {"model": "openai/clef:free"},
+            "model_info": {"id": "suffix-only", "mode": "decisions", "blocked": False},
+        }
+        zero_priced = {
+            "model_name": "zero-card",
+            "litellm_params": {"model": "openai/zero-card"},
+            "model_info": {
+                "id": "zero-card-id",
+                "mode": "decisions",
+                "blocked": False,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+        }
+        self.assertEqual(
+            pool.decision_candidates([suffix_only], min_rpm=120.0),
+            ["clef:free"],
+        )
+        self.assertEqual(
+            pool.decision_candidates([zero_priced], min_rpm=120.0),
+            [],
+        )

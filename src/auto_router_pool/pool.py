@@ -170,6 +170,35 @@ def score(variants: dict, effort: str):
     return entry["index"], entry["index"] / blended, entry
 
 
+def card_declares_free(row: dict) -> bool:
+    """The model card explicitly declares a free tier (never by name suffix).
+
+    Follows ADR 0003: judge free-tier status only from explicit ``model_info``
+    markers (``is_free``, ``"free"`` tag) or explicitly zero input and output
+    token prices on the card, never from a ``:free`` name suffix.
+    """
+    info = row.get("model_info") or {}
+    if info.get("is_free") is True:
+        return True
+    tags = {str(tag).lower() for tag in (info.get("tags") or [])}
+    if "free" in tags:
+        return True
+    params = row.get("litellm_params") or {}
+    for source in (info, params):
+        pin = source.get("input_cost_per_token")
+        pout = source.get("output_cost_per_token")
+        if (
+            isinstance(pin, (int, float))
+            and not isinstance(pin, bool)
+            and isinstance(pout, (int, float))
+            and not isinstance(pout, bool)
+            and pin == 0
+            and pout == 0
+        ):
+            return True
+    return False
+
+
 def declares_free(row: dict) -> bool:
     """The deployment says it is free, in words rather than in numbers.
 
@@ -888,7 +917,7 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
             # Free-tier-only decision endpoints often enforce low hourly quotas
             # (~50/hr) without declaring an RPM ceiling; do not assign them to
             # an active router unless an explicit RPM capacity proves headroom.
-            if capacity is None and all(declares_free(row) for row in live):
+            if capacity is None and all(card_declares_free(row) for row in live):
                 continue
         capable.append(name)
 
