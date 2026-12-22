@@ -1,3 +1,4 @@
+import io
 import json
 from email.message import Message
 import unittest
@@ -84,6 +85,46 @@ class ParseTest(unittest.TestCase):
         """NaN and infinite values cannot enter task constraints."""
         variants = aa.parse_variants(page([dict(MODELS[0], gpqa=float("inf"))]), "brand-2-sol")
         self.assertNotIn("gpqa", variants["max"]["tasks"])
+
+    def test_task_scored_row_without_intelligence_index_is_retained(self):
+        """Models with finite task evals but no aggregate index enter the multi-dimensional pool."""
+        task_only = {
+            "slug": "k-exaone",
+            "intelligenceIndex": None,
+            "price1mInputTokens": None,
+            "price1mOutputTokens": None,
+            "ifbench": 0.647,
+            "gpqa": 0.783,
+            "livecodebench": 0.768,
+        }
+        empty_row = {"slug": "k-exaone-non-reasoning", "intelligenceIndex": None}
+        variants, listed = aa.parse_page(page([task_only, empty_row]), "k-exaone")
+        self.assertEqual(set(variants), {"max"})
+        self.assertIsNone(variants["max"]["index"])
+        self.assertEqual(
+            variants["max"]["tasks"],
+            {"ifbench": 0.647, "gpqa": 0.783, "livecodebench": 0.768},
+        )
+        self.assertEqual(listed, 1)
+
+    def test_task_only_row_does_not_overwrite_indexed_row_for_same_effort(self):
+        indexed = {
+            "slug": "brand-2-sol",
+            "effort": {"slug": "max"},
+            "intelligenceIndex": 57.3,
+            "price1mInputTokens": 2,
+            "price1mOutputTokens": 10,
+            "gpqa": 0.80,
+        }
+        task_only_dup = {
+            "slug": "creator-brand-2-sol",
+            "effort": {"slug": "max"},
+            "intelligenceIndex": None,
+            "gpqa": 0.79,
+        }
+        variants, _ = aa.parse_page(page([indexed, task_only_dup]), "brand-2-sol")
+        self.assertEqual(variants["max"]["index"], 57.3)
+        self.assertEqual(variants["max"]["tasks"]["gpqa"], 0.80)
 
     def test_splits_effort_variants(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-sol")
@@ -228,7 +269,7 @@ class DecisionFetchTest(unittest.TestCase):
         from unittest.mock import Mock
 
         for failure in (aa.LayoutError("missing_score"), OSError("offline"),
-                        urllib.error.HTTPError("https://example.test", 503, "x", Message(), None)):
+                        urllib.error.HTTPError("https://example.test", 503, "x", Message(), io.BytesIO(b""))):
             with self.subTest(failure=type(failure).__name__):
                 cached = {"score": 42, "fetched": 0}
                 scores, errors = aa.get_decision_scores(["old"], {"old": cached},
@@ -262,7 +303,7 @@ class DecisionFetchTest(unittest.TestCase):
 
     def test_a_404_is_an_unscored_model_not_a_crash(self):
         def fetch(url):
-            raise urllib.error.HTTPError(url, 404, "x", Message(), None)
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
         scores, errors = aa.get_decision_scores(["clef-flash"], {}, fetch=fetch)
         self.assertEqual(scores, {})
         self.assertEqual(errors, {"clef-flash": "no_aa_entry"})
@@ -280,7 +321,7 @@ class DecisionFetchTest(unittest.TestCase):
 class NotFoundTest(unittest.TestCase):
     def fetch(self, code):
         def call(url):
-            raise urllib.error.HTTPError(url, code, "x", Message(), None)
+            raise urllib.error.HTTPError(url, code, "x", Message(), io.BytesIO(b""))
         return call
 
     def test_404_is_a_skip_not_a_layout_break(self):
@@ -394,7 +435,7 @@ class SlugResolutionTest(unittest.TestCase):
 
         cached = {"variants": {"max": {"index": 10}}, "fetched": 0}
         def missing(url):
-            raise urllib.error.HTTPError(url, 404, "missing", Message(), None)
+            raise urllib.error.HTTPError(url, 404, "missing", Message(), io.BytesIO(b""))
         with patch.object(aa, "model_index", return_value=self.INDEX):
             result, error = aa.get_variants("nemotron-3-5-bolt-e4b", {"nemotron-3-5-bolt-e4b": cached},
                                             fetch=missing, force=True)
@@ -439,7 +480,7 @@ class SlugResolutionTest(unittest.TestCase):
         def fetch(url):
             seen.append(url)
             if url.endswith("/nemotron-3-5-super-vl-120b-a12b"):
-                raise urllib.error.HTTPError(url, 404, "missing", Message(), None)
+                raise urllib.error.HTTPError(url, 404, "missing", Message(), io.BytesIO(b""))
             return resolved
 
         original = aa.model_index
@@ -455,6 +496,126 @@ class SlugResolutionTest(unittest.TestCase):
             aa.resolved_slugs().get("nemotron-3-5-super-vl-120b-a12b"),
             "nemotron-3-5-super-vl",
         )
+
+
+
+
+class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):
+    def test_duplicate_task_only_rows_merge_task_scores_instead_of_overwriting(self):
+        import json
+
+        payload = [
+            {
+                "slug": "dup-task-only",
+                "intelligenceIndex": None,
+                "aime25": 0.72,
+                "price1mInputTokens": 0.5,
+            },
+            {
+                "slug": "dup-task-only",
+                "intelligenceIndex": None,
+                "gpqa": 0.68,
+                "price1mOutputTokens": 1.5,
+            },
+        ]
+        html = page(payload)
+        variants, _ = aa.parse_page(html, "dup-task-only")
+        self.assertIn("max", variants)
+        self.assertIsNone(variants["max"]["index"])
+        self.assertEqual(variants["max"]["tasks"], {"aime25": 0.72, "gpqa": 0.68})
+        self.assertEqual(variants["max"]["in"], 0.5)
+        self.assertEqual(variants["max"]["out"], 1.5)
+        self.assertEqual(variants["max"]["source"]["task_fields"], ["aime25", "gpqa"])
+
+
+
+
+class MergedEffortVariantMetadataTest(unittest.TestCase):
+    def test_earlier_task_only_row_preserves_license_open_weights_and_numeric_fields(self):
+        html = page([
+            {
+                "slug": "exaone-merge",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": None,
+                "gpqa": 0.72,
+                "customLatency": 1.25,
+                "isOpenWeights": True,
+                "licenseName": "MIT",
+            },
+            {
+                "slug": "exaone-merge",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": 55.0,
+                "price1mInputTokens": 0.5,
+                "price1mOutputTokens": 1.5,
+                "mmmuPro": 0.81,
+            },
+        ])
+        variants, _ = aa.parse_page(html, "exaone-merge")
+        v = variants["max"]
+        self.assertEqual(v["index"], 55.0)
+        self.assertEqual(v["license"], "MIT")
+        self.assertTrue(v["open_weights"])
+        self.assertEqual(v["tasks"]["gpqa"], 0.72)
+        self.assertEqual(v["tasks"]["mmmuPro"], 0.81)
+        nf_paths = {item["path"] for item in v["numeric_fields"]}
+        self.assertIn("customLatency", nf_paths)
+        self.assertIn("gpqa", nf_paths)
+        self.assertIn("mmmuPro", nf_paths)
+        inv_paths = {item["path"] for item in v["field_inventory"]}
+        self.assertNotIn("gpqa", inv_paths)
+        self.assertNotIn("mmmuPro", inv_paths)
+
+    def test_later_task_only_row_backfills_missing_task_scores_into_indexed_variant(self):
+        html = page([
+            {
+                "slug": "exaone-backfill",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": 60.0,
+                "mmmuPro": 0.82,
+            },
+            {
+                "slug": "exaone-backfill",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": None,
+                "mmmuPro": 0.50,
+                "gpqa": 0.79,
+                "licenseName": "Apache-2.0",
+            },
+        ])
+        variants, _ = aa.parse_page(html, "exaone-backfill")
+        v = variants["max"]
+        self.assertEqual(v["index"], 60.0)
+        self.assertEqual(v["tasks"]["mmmuPro"], 0.82)
+        self.assertEqual(v["tasks"]["gpqa"], 0.79)
+        self.assertIn("gpqa", v["source"]["task_fields"])
+        self.assertEqual(v["license"], "Apache-2.0")
+        nf_paths = {item["path"] for item in v["numeric_fields"]}
+        self.assertIn("gpqa", nf_paths)
+
+
+    def test_nested_numeric_path_clears_stale_absent_from_field_inventory(self):
+        html = page([
+            {
+                "slug": "exaone-nested",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": None,
+                "gpqa": 0.72,
+                "details": {"latency": None},
+            },
+            {
+                "slug": "exaone-nested",
+                "effort": {"slug": "max"},
+                "intelligenceIndex": 55.0,
+                "details": {"latency": 1.25},
+            },
+        ])
+        variants, _ = aa.parse_page(html, "exaone-nested")
+        v = variants["max"]
+        nf_paths = {item["path"] for item in v["numeric_fields"]}
+        inv_paths = {item["path"] for item in v["field_inventory"]}
+        self.assertIn("details.latency", nf_paths)
+        self.assertNotIn("details.latency", inv_paths)
 
 
 if __name__ == "__main__":

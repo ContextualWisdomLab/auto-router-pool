@@ -86,9 +86,9 @@ TIER_CONTRACTS = {
         T_CODE: contracts.text(tools=True),
         T_OPS: contracts.text(tools=True),
         FRONTIER: contracts.text(tools=True, reasoning=True),
-        # An image or screen *input* still answers with text: the contract is
-        # the output family, never the input modality.
-        T_VISION: contracts.text(),
+        # An image or screen input still answers with text, but every member
+        # must also prove that it accepts multimodal input.
+        T_VISION: contracts.text(vision=True),
         T_IMAGE: contracts.media(contracts.IMAGE, contracts.IMAGES),
         T_VIDEO: contracts.media(contracts.VIDEO, contracts.VIDEOS),
     },
@@ -552,22 +552,59 @@ AUTO_EXAMPLES = {
     T_VIDEO: "15초 제품 소개 영상을 생성 → " + T_VIDEO,
 }
 
-AUTO_PROMPT = (
+_PROMPT_HEAD = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
-    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 입력의 이미지·화면 "
-    "해석이나 화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ② 코드·데이터·도구 "
-    "작업이면 범위에 따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 "
-    "업무, ③ 나머지 "
-    "텍스트는 명시 정보 추출·단순 분류·고정 규칙 처리와 대화·요약·번역·창작 텍스트를 먼저 "
-    "비교하고, 검증 부담이 크면 최고난도 추론·심층 연구·복잡한 장기 작업으로 보냅니다. 어느 "
-    "tier에도 확신이 없으면 대화·요약·번역·창작 텍스트로 분류합니다. 요구 품질과 완료 조건을 "
-    "충족하는 가장 낮은 tier를 고르되, 해결되지 않은 복잡한 판단을 비용 때문에 낮추지 "
-    "않습니다. 이전 대화는 생략된 대상·제약·진행 상태를 해석하는 데 사용하고, '계속'·'네'·"
-    "'진행해' 같은 짧은 요청은 이어서 수행할 작업의 난도로 분류합니다. 이전 작업이 어려웠더라도 "
-    "현재 요청이 확정된 결과의 추출·정리·형식 변환이면 경량 tier를 고릅니다. 입력 길이, 항목 "
-    "수, 이미지·문서의 존재, 도구 호출 수만으로 난도를 높이지 않습니다. tier 이름과 "
+    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. "
+)
+_PROMPT_TAIL = (
+    " 요구 품질과 완료 조건을 충족하는 가장 낮은 tier를 고르되, 해결되지 않은 복잡한 판단을 "
+    "비용 때문에 낮추지 않습니다. 이전 대화는 생략된 대상·제약·진행 상태를 해석하는 데 사용하고, "
+    "'계속'·'네'·'진행해' 같은 짧은 요청은 이어서 수행할 작업의 난도로 분류합니다. 이전 작업이 "
+    "어려웠더라도 현재 요청이 확정된 결과의 추출·정리·형식 변환이면 경량 tier를 고릅니다. 입력 "
+    "길이, 항목 수, 이미지·문서의 존재, 도구 호출 수만으로 난도를 높이지 않습니다. tier 이름과 "
     "reasoning_effort를 기계적으로 일치시키지 않고 tier_model_configs의 모델별 설정을 사용합니다."
 )
+
+
+def classifier_prompt(published, fallback: str | None = None) -> str:
+    """Classifier instructions that name only the tiers in ``published``.
+
+    The decision order is the one the taxonomy was written for: vision first,
+    then code and data, then text, with the hardest text escalated last. Each
+    step is emitted only when its tiers are published. A withheld tier degrades
+    to the nearest published one: complex code falls back to the code tier, and
+    the hardest text falls back to the strongest text tier still published. The
+    catch-all is named only when it is a published tier.
+    """
+    present = set(published)
+    steps = []
+    if T_VISION in present:
+        steps.append(f"입력의 이미지·화면 해석이나 화면 조작이 완료 조건이면 {T_VISION}")
+    if T_CODE in present and T_OPS in present:
+        steps.append(f"코드·데이터·도구 작업이면 범위에 따라 {T_CODE} 또는 {T_OPS}")
+    elif T_CODE in present or T_OPS in present:
+        steps.append(f"코드·데이터·도구 작업이면 {T_CODE if T_CODE in present else T_OPS}")
+    light = [tier for tier in (T_SIMPLE, T_CHAT) if tier in present]
+    hard = next((tier for tier in (FRONTIER, T_OPS, T_CODE) if tier in present), None)
+    if light and hard:
+        steps.append(
+            f"나머지 텍스트는 {' 또는 '.join(light)} 중에서 고르고, "
+            f"검증 부담이 크면 {hard} tier로 보냅니다"
+        )
+    elif light:
+        steps.append(f"나머지 텍스트는 {' 또는 '.join(light)} 중에서 고릅니다")
+    elif hard:
+        steps.append(f"나머지 텍스트는 검증 부담이 크면 {hard} tier로 보냅니다")
+    order = " ".join(f"{index}. {step}." for index, step in enumerate(steps, 1))
+    catch_all = ""
+    if fallback in present:
+        catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
+    return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL).strip()
+
+
+# The prompt for the full taxonomy. A router's own prompt is derived from the
+# tiers it publishes by :func:`classifier_prompt`, never reused unchanged.
+AUTO_PROMPT = classifier_prompt(AUTO_DEFINITIONS, T_CHAT)
 
 # Tiers are priced from the pool's measured token mix, not from a per-tier
 # profile: the shape of a request is a fact about this traffic. The mix is
@@ -1521,7 +1558,7 @@ def fallback_slot(router: str, tier_map: dict, declared: str | None,
     return next(iter(eligible), None)
 
 
-def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
+def contract(tier_map: dict, definitions: dict, examples: dict,
              fallback: str, router: str = "auto", unavailable=()) -> dict:
     """Classifier contract that must travel with the tier map.
 
@@ -1531,6 +1568,10 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
     (:func:`fallback_slot`): a text-contract tier, or none.
     """
     published = [tier for tier in tier_map if tier in definitions]
+    fallback_tier = fallback_slot(
+        router, {tier: tier_map[tier] for tier in published}, fallback,
+        unavailable=unavailable,
+    )
     return {
         "tier_definitions": [
             {"name": tier, "description": definitions[tier]} for tier in published
@@ -1538,11 +1579,8 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
         "classification_examples": "\n".join(
             examples[tier] for tier in published if tier in examples
         ),
-        "classification_prompt": prompt,
-        "fallback_tier": fallback_slot(
-            router, {tier: tier_map[tier] for tier in published}, fallback,
-            unavailable=unavailable,
-        ),
+        "classification_prompt": classifier_prompt(published, fallback_tier),
+        "fallback_tier": fallback_tier,
     }
 
 
@@ -1559,7 +1597,7 @@ def policies(maps: dict, unavailable=()) -> dict:
     for name, tier_map in maps.items():
         if task_tiers & set(tier_map or {}):
             out[name] = contract(
-                tier_map, AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT,
+                tier_map, AUTO_DEFINITIONS, AUTO_EXAMPLES, T_CHAT,
                 unavailable=unavailable,
             )
         else:
@@ -1692,6 +1730,11 @@ def routers(
                 constraints=constraints,
                 unavailable=unavailable,
                 effort_support=effort_support,
+                tier_dimensions={
+                    tier: _canonical(dims, merged)
+                    for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
+                },
+                quality_floors=quality_floors,
             )
             for name, tier_map in maps.items()
         }

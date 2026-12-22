@@ -351,6 +351,88 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertFalse(live.usable("img-a", facts))
         self.assertTrue(live.usable("img-a", facts, "image"))
 
+    def test_verify_readback_retries_stale_replica_until_converged(self):
+        class LaggingClient:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, path):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"current_values": {"fallbacks": [{"a": ["dead"]}]}}
+                return {"current_values": {"fallbacks": [{"a": ["live-term"]}]}}
+
+        sleeps = []
+        client = LaggingClient()
+        actual, err = live._verify_readback(
+            client,
+            {"a": True, "dead": False, "live-term": True},
+            {"chat": "live-term"},
+            verify_delays=(0.25, 0.5),
+            sleep=sleeps.append,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(actual, {"a": ["live-term"]})
+        self.assertEqual(sleeps, [0.25])
+
+    def test_cooling_incumbent_is_replaced_by_non_cooling_terminal(self):
+        rows = [
+            {"model_name": "gpt-6-luna", "model_info": {"id": "g1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gemini-3.8-flash", "model_info": {"id": "m1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gemini-3.8-flash", "model_info": {"id": "m2", "blocked": False, "max_input_tokens": 500000}},
+        ]
+        # Partial cooldown on gemini-3.8-flash (m1 cooling, m2 live) does NOT mark it cooling.
+        cooling = live.cooling_groups(rows, {"g1", "m1"})
+        self.assertEqual(cooling, {"gpt-6-luna"})
+        chosen, _ = live.choose_terminal(
+            rows, PRICES, set(), current="gpt-6-luna", cooling=cooling
+        )
+        self.assertEqual(chosen, "gemini-3.8-flash")
+
+    def test_cliproxy_cooling_groups_reads_active_release_state(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-5.6-luna",
+            "litellm_params": {"model": "openai/gpt-5.6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-state.json").write_text(json.dumps({
+                "models": {
+                    "gpt-5.6-luna": {
+                        "deployments": ["d1"],
+                        "expected_release": 2000.0,
+                        "stuck": False,
+                    }
+                }
+            }))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-5.6-luna"})
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), set())
+
+    def test_probe_live_terminal_skips_unhealthy_candidates(self):
+        rows = [
+            router(["claude-sonnet-5-5"]),
+            {"model_name": "claude-sonnet-5-5", "model_info": {"id": "s1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gpt-6-luna", "model_info": {"id": "g1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gemini-3.8-flash", "model_info": {"id": "m1", "blocked": False, "max_input_tokens": 500000}},
+        ]
+        probed = []
+
+        def fake_health(client, mid, timeout=15):
+            probed.append(mid)
+            return "ok" if mid == "m1" else "unhealthy"
+
+        result, skipped = live._probe_live_terminal(
+            None, rows, {"fallbacks": []}, PRICES, frozenset(), health=fake_health
+        )
+        self.assertEqual(probed, ["g1", "m1"])
+        self.assertEqual(skipped, ["gpt-6-luna"])
+        self.assertEqual(result["terminal"], "gemini-3.8-flash")
+
 
 if __name__ == "__main__":
     unittest.main()

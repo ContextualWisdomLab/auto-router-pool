@@ -29,7 +29,7 @@ TEXT_PLAN = {tiers.T_CODE: [("coder", "low")], tiers.T_VIDEO: [("video", None)]}
 
 def contract_for(tier_map):
     return tiers.contract(tier_map, tiers.AUTO_DEFINITIONS, tiers.AUTO_EXAMPLES,
-                          tiers.AUTO_PROMPT, tiers.T_CHAT)
+                          tiers.T_CHAT)
 
 
 class CatchAllSlotTest(unittest.TestCase):
@@ -488,7 +488,10 @@ class UnavailableCapacityTest(unittest.TestCase):
         }
         evidence = contracts.inventory([
             {"model_name": "dead-image", "model_info": {"id": "dead-image", "mode": "image"}},
-            {"model_name": "live-chat", "model_info": {"id": "live-chat", "mode": "chat", "supports_function_calling": True}},
+            {"model_name": "live-chat", "model_info": {
+                "id": "live-chat", "mode": "chat",
+                "tool_calling": {"status": contracts.SUPPORTED, "verified": True},
+            }},
         ])
         plan = {tiers.T_CHAT: [("dead-image", "low")]}
         filled = tiers._enforce_availability(
@@ -667,3 +670,38 @@ class UnavailableCapacityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClassifierPromptPropertyTest(unittest.TestCase):
+    """The prompt may name only tiers the router publishes (2026-12-20 audit).
+
+    LiteLLM constrains the classifier's structured output to the published
+    labels, so a prompt that names a withheld tier sends the request to the
+    fallback instead of the tier it asked for. Every subset is checked, not a
+    sample: the taxonomy has eight tiers, so there are 255 non-empty maps.
+    """
+
+    def test_every_subset_of_published_tiers_names_only_published_tiers(self):
+        import itertools
+
+        names = list(tiers.AUTO_DEFINITIONS)
+        for size in range(1, len(names) + 1):
+            for subset in itertools.combinations(names, size):
+                tier_map = {tier: [("m", "medium")] for tier in subset}
+                prompt = contract_for(tier_map)["classification_prompt"]
+                for tier in names:
+                    if tier in prompt:
+                        self.assertIn(tier, subset, (subset, tier))
+
+    def test_complex_code_degrades_to_the_code_tier_when_ops_is_withheld(self):
+        prompt = contract_for({tiers.T_CODE: [("c", "medium")],
+                               tiers.T_CHAT: [("t", "medium")]})["classification_prompt"]
+        self.assertIn(tiers.T_CODE, prompt)
+        self.assertNotIn(tiers.T_OPS, prompt)
+        self.assertNotIn(tiers.FRONTIER, prompt)
+
+    def test_hardest_text_degrades_to_the_strongest_published_text_tier(self):
+        prompt = contract_for({tiers.T_CHAT: [("t", "medium")],
+                               tiers.T_OPS: [("o", "high")]})["classification_prompt"]
+        self.assertIn(tiers.T_OPS, prompt)
+        self.assertNotIn(tiers.FRONTIER, prompt)

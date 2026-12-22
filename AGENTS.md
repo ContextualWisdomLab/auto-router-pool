@@ -566,17 +566,19 @@ same-mode deployment into the existing canonical group (`merged=True`, matching
 `case_normalize_pass` and `rename_numeric_suffix_groups`) and skips only a
 router collision or an incompatible `mode`.
 
-## Retry multi-replica `/model/info` readback before rolling back router updates
+## Retry multi-replica `/model/info` and `/router/settings` readbacks
 
 LiteLLM runs three replicas behind Traefik with
 `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS = 30`. `apply.apply()` previously ignored
 `client.patch` error responses and performed a single immediate `GET /model/info`
 readback, so a readback landing on a sibling replica before DB reload triggered
 false rollbacks (`verification failed; rolled back`) on consecutive live
-refreshes (`07:56:34Z` and `08:24:50Z`). `apply.apply()` now checks every PATCH
-response immediately, retries readback across `VERIFY_DELAYS` (31.5s total) on
-real HTTP clients until convergence, and reports the exact drifted router and
-field (`<router>:<field>`) if drift persists.
+refreshes (`07:56:34Z` and `08:24:50Z`). The same single-readback race also
+affected `/config/update` -> `/router/settings` in `apply.ensure_tier_fallbacks`
+(`fallbacks_failed`) and `live._verify_readback` (`--live-fallbacks --apply`).
+All three now check write errors immediately and retry readback across
+`apply.VERIFY_DELAYS` (31.5s total) on real HTTP clients until replicas
+converge, reporting exact `<router>:<field>` drift if failure persists.
 
 ## Pick real chat canaries and fall through on inconclusive `unhealthy` in `budget_sweep`
 
@@ -601,3 +603,87 @@ Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
 (`_eligible_live_models`). All now classify complexity routers structurally via
 `limits.is_router(row)` (which checks `complexity_router_config` and
 `auto_router/` in addition to known labels).
+
+## Never wipe `auto_router/*` deployments before DB awaits in LiteLLM `clear_cache()`
+
+LiteLLM v1.108.3's `model_management_endpoints.clear_cache()` deleted every
+`auto_router/*` deployment (`auto`, `auto-classify`, `auto-strix`,
+`auto-advisor`) and popped its strategy registries *before* awaiting PostgreSQL
+inside `proxy_config.add_deployment_locked()`. Because `add_deployment_locked`
+takes 1-3 seconds across DB fetches for 1,100+ models, every single
+`/model/block`, `/model/unblock`, or `PATCH /model/{id}/update` created a 1-3s
+data-plane blackout where concurrent `model=auto` requests hit
+`Router._common_checks_available_deployment` and failed with `400 You passed in
+model=auto. There are no healthy deployments for this model` (46 hits during a
+single `budget_sweep` run). `Router.upsert_deployment` already calls
+`_unregister_pre_routing_strategy_for_deployment` and `add_deployment`
+synchronously with zero awaits when a router row actually changes.
+`~/.config/agent-gateway/db_settings_bootstrap.py` now patches `clear_cache` on
+both `model_management_endpoints` and `model_access_group_management_endpoints`
+at worker startup so `clear_cache` delegates directly to
+`add_deployment_locked` without pre-wiping `auto_router/*` deployments.
+
+## Discover routers via `limits.router_names` everywhere and keep tests warning-free
+
+Remaining `in ROUTERS` / `not in ROUTERS` checks in `apply.py`
+(`tier_fallback_targets`, `ensure_tier_fallbacks`, `routing_check`,
+`tier_integrity`), `cli.py` (`selected_models`, `effective_router_map`,
+`_run_locked`), and `maintenance.py` (`case_normalize_pass`) now discover
+complexity routers structurally via `limits.is_router` / `limits.router_names`
+so an operator-named router such as `smart-pool` is verified and reconciled
+identically to `auto`. Closing caught `urllib.error.HTTPError` responses in
+`aa.py` (both `get_decision_scores` and `get_variants`) prevents unclosed HTTP
+file handles and eliminates all four Python 3.14 `ResourceWarning: Implicitly
+cleaning up <HTTPError>` messages so the full test suite runs warning-free.
+
+## Never generate `-2`/`-3` counters in `plan_lmstudio`, and verify live terminal fallback health
+
+`extra_catalogs.plan_lmstudio` was the last remaining path that appended numeric
+counter suffixes (`-2`/`-3`) on collision; it now disambiguates with `__`
+upstream qualification (matching `plan_credential_models`) and an operation
+qualifier only if needed, and `maintenance.rename_numeric_suffix_groups` also
+covers `lmstudio_sync` rows. Separately, `SpendLogs` showed 145/172 (84%) live
+errors hitting terminal fallbacks (`claude-fable-5-1` in a 14,661s Redis
+cooldown and `gpt-6-luna` in a 49,093s cooldown) while `cursor-chat-bridge`
+unblocked rows returned `auth_unavailable`. `live.py` (`--live-fallbacks`) now
+deprioritizes groups whose unblocked deployments are all in Redis cooldown
+(`maintenance.cooldown_lookup`) or active `cliproxy-rate-limit-state.json`
+cooldowns, and `_probe_live_terminal` verifies the chosen chat terminal answers
+`ok` (bounded to 12 probes) before rewriting 400+ fallback chains.
+
+## Verify upstream Codex OAuth quota against CLIProxyAPI's cached cooldowns
+
+CLIProxyAPI caches long `usage_limit_reached` cooldowns in RAM until the
+originally reported `resets_at` timestamp (for example, `codex-5f6144b0` hit a
+93h limit on 2026-12-18 with `resets_at=2026-12-22T17:51:36+09:00`). When
+OpenAI resets the quota early (`chatgpt.com/backend-api/wham/usage` already
+returned `allowed=true`, `limit_reached=false`, `used_percent=1%` since
+2026-12-20 07:18 KST), CLIProxyAPI's local timer still ticks down smoothly
+(`remaining=46h6m`), so timer-only checks report `stuck=false` and every Codex
+model stays dark behind synthetic local 429s. `quarantine.probe_codex_oauth_quota`
+and `quarantine.cliproxy_model_owners` now cross-check cooling native `openai`
+Codex models against live `wham/usage` (requiring a paid account to be open
+whenever paid credentials exist so an open free account cannot false-positive
+on paid-only models) and flag `upstream_quota_already_reset`. Kept separate
+from the pure detector, `quarantine.heal_stuck_cliproxy_cooldowns` resets
+CLIProxyAPI once on `--apply` (throttled by `last_reset_at` in
+`cliproxy-rate-limit-state.json`, which `cliproxy_rate_limit_watch` preserves)
+before `blocked_recovery_sweep` and `cliproxy_recovery_sweep` so recovered
+deployments unblock in the same tick; `reset_cliproxy_cooldowns` also injects
+`XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user restart`
+works under cron/headless shells.
+
+## Watch unblocked CLIProxyAPI deployments and Claude OAuth quotas too
+
+Checking only `blocked=True` rows misses stale CLIProxyAPI cooldowns as soon as
+deployments are unblocked: LiteLLM routes around them via Redis cooldown while
+their DB `blocked` flag stays `false`. `quarantine.cliproxy_rate_limit_watch`
+now watches blocked rows, LiteLLM Redis-cooling deployments (`cooldown_lookup`),
+already-tracked cooling upstreams, and one unblocked chat canary per native
+OAuth owner (`openai`/`anthropic`), and `probe_cliproxy_oauth_quotas` verifies
+both Codex (`chatgpt.com/backend-api/wham/usage`) and Claude
+(`api.anthropic.com/api/oauth/usage`). When `heal_stuck_cliproxy_cooldowns`
+resets CLIProxyAPI, `--maintenance --apply` touches `auto-pool-replan-pending`
+and `--watch` bypasses its fingerprint skip so recovered models re-enter the
+pool automatically on the very next tick. Keep `~/auto-router-pool` checked out
+on `main` so cron (`scripts/gateway-task.sh`) never silently skips ticks.

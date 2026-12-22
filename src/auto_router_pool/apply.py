@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .catalog import is_anthropic_provider, strip_routing_suffix
+from .limits import is_router, router_names as discover_router_names
 from .pool import decision_classifier, row_kind
 from . import contracts
 from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, build, publishable
@@ -72,6 +73,125 @@ def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
         else:
             found[name] = values
     return dict(found)
+
+
+def _live_model_infos(rows: list[dict], model: str) -> list[dict]:
+    """Return ``model_info`` dicts for all live (unblocked) deployments of ``model``."""
+    if not model:
+        return []
+    return [
+        (row.get("model_info") or {})
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("model_name") == model
+        and not (row.get("model_info") or {}).get("blocked")
+    ]
+
+
+def _declared_effort_levels(infos: list[dict]) -> set[str] | None:
+    """Intersection of declared ``reasoning_effort_levels`` across ``infos``, or ``None``."""
+    declared: set[str] | None = None
+    for info in infos:
+        levels = info.get("reasoning_effort_levels")
+        if isinstance(levels, list):
+            values = {str(level) for level in levels if isinstance(level, str) and level}
+            declared = values if declared is None else declared & values
+    return declared
+
+
+def _rejects_reasoning_effort(rows: list[dict], model: str) -> bool:
+    """True when a live deployment of ``model`` explicitly rejects ``reasoning_effort``."""
+    for info in _live_model_infos(rows, model):
+        if info.get("supports_reasoning") is False:
+            return True
+        levels = info.get("reasoning_effort_levels")
+        if isinstance(levels, list) and not levels:
+            return True
+        params = info.get("supported_openai_params")
+        if isinstance(params, list) and params and "reasoning_effort" not in {
+            str(item) for item in params
+        }:
+            return True
+    return False
+
+
+def _forbids_reasoning_effort_value(rows: list[dict], model: str, value) -> bool:
+    """True when a live deployment of ``model`` explicitly forbids ``value``."""
+    if _rejects_reasoning_effort(rows, model):
+        return True
+    infos = _live_model_infos(rows, model)
+    if not infos or not isinstance(value, str) or not value:
+        return False
+    declared = _declared_effort_levels(infos)
+    if value == "none":
+        if any(info.get("supports_none_reasoning_effort") is False for info in infos):
+            return True
+        if (
+            declared is not None
+            and "none" not in declared
+            and "minimal" not in declared
+            and not all(info.get("supports_none_reasoning_effort") is True for info in infos)
+        ):
+            return True
+        return False
+    if value == "minimal":
+        if any(info.get("supports_minimal_reasoning_effort") is False for info in infos):
+            return True
+        if declared is not None and "minimal" not in declared:
+            return True
+        return False
+    if declared is not None and value not in declared:
+        return True
+    return False
+
+
+def classifier_reasoning_effort(rows: list[dict], model: str) -> str | None:
+    """Lowest supported reasoning effort for an LLM classifier model, or ``None``.
+
+    Reasoning-capable classifiers can spend their entire short classification
+    token budget in reasoning tokens and emit an empty answer unless reasoning
+    is explicitly disabled. Only live (unblocked) deployments of ``model`` are
+    inspected: if no deployment declares reasoning capability, or any live
+    deployment explicitly rejects ``reasoning_effort``, ``None`` is returned so
+    non-reasoning models never receive an invalid parameter.
+
+    Because capability probing (``client.REASONING_LEVELS``) starts at
+    ``"minimal"`` and never probes ``"none"``, ``"none"`` is selected when no
+    deployment sets ``supports_none_reasoning_effort=False`` and either
+    ``reasoning_effort_levels`` is absent, contains ``"none"`` or
+    ``"minimal"``, or every live deployment explicitly declares
+    ``supports_none_reasoning_effort=True``.
+    """
+    infos = _live_model_infos(rows, model)
+    if not infos or _rejects_reasoning_effort(rows, model):
+        return None
+    is_reasoning = any(
+        info.get("supports_reasoning") is True
+        or (
+            isinstance(info.get("reasoning_effort_levels"), list)
+            and len(info["reasoning_effort_levels"]) > 0
+        )
+        for info in infos
+    )
+    if not is_reasoning:
+        return None
+    declared_levels = _declared_effort_levels(infos)
+    if (
+        all(info.get("supports_none_reasoning_effort") is not False for info in infos)
+        and (
+            declared_levels is None
+            or "none" in declared_levels
+            or "minimal" in declared_levels
+            or all(info.get("supports_none_reasoning_effort") is True for info in infos)
+        )
+    ):
+        return "none"
+    if (
+        all(info.get("supports_minimal_reasoning_effort") is not False for info in infos)
+        and (declared_levels is None or "minimal" in declared_levels)
+    ):
+        return "minimal"
+    return None
 
 
 def classifier_shape(config: dict) -> tuple[str, str]:
@@ -235,13 +355,22 @@ def suffix_drift(rows: list[dict], names=()) -> list[str]:
     return drift
 
 
-def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) -> list[str]:
+def classifier_drift(
+    rows: list[dict],
+    names=(),
+    catalog: dict | None = None,
+    *,
+    unhealthy_groups=(),
+    cooled_ids=(),
+    min_rpm: float | None = None,
+) -> list[str]:
     """Routers whose classifier is foreign to their own tiers or too impatient.
 
     A classifier pointing at a model the router no longer selects times out and
     silently disables tiering, so it counts as drift even when the tiers match.
     """
     watched = set(names)
+    unhealthy = set(unhealthy_groups or ())
     drift = []
     for row in rows:
         if watched and row["model_name"] not in watched:
@@ -253,17 +382,36 @@ def classifier_drift(rows: list[dict], names=(), catalog: dict | None = None) ->
         models = {model for entries in tiers.values() for model in entries if model}
         kind, model = classifier_shape(config)
         if kind == DECISION_CLASSIFIER:
-            stale = _blocked(rows, model)
+            stale = _blocked(rows, model) or model in unhealthy
         else:
+            llm_cfg = config.get("classifier_llm_config") or {}
+            desired_effort = classifier_reasoning_effort(rows, model)
+            effort_stale = (
+                (desired_effort is not None and llm_cfg.get("reasoning_effort") != desired_effort)
+                or (
+                    desired_effort is None
+                    and "reasoning_effort" in llm_cfg
+                    and _forbids_reasoning_effort_value(
+                        rows, model, llm_cfg.get("reasoning_effort")
+                    )
+                )
+            )
             stale = (
                 not model
                 or _blocked(rows, model)
                 or model not in models
-                or ((config.get("classifier_llm_config") or {}).get("timeout_ms") or 0)
-                < CLASSIFIER_TIMEOUT_MS
+                or (llm_cfg.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                or effort_stale
                 # A usable decision model is the cheaper, more direct classifier,
                 # so staying on the chat judge is drift too.
-                or (decision_classifier(rows, catalog) not in (None, model))
+                or (
+                    decision_classifier(
+                        rows, catalog,
+                        cooled_ids=cooled_ids,
+                        unhealthy_groups=unhealthy,
+                        min_rpm=min_rpm,
+                    ) not in (None, model)
+                )
             )
         if stale:
             drift.append(row["model_name"])
@@ -435,9 +583,21 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             )
             if classifier["type"] == "llm" and not classifier_changed:
                 current = config.get("classifier_llm_config") or {}
+                desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                effort_changed = (
+                    (desired_effort is not None and current.get("reasoning_effort") != desired_effort)
+                    or (
+                        desired_effort is None
+                        and "reasoning_effort" in current
+                        and _forbids_reasoning_effort_value(
+                            rows, classifier["model"], current.get("reasoning_effort")
+                        )
+                    )
+                )
                 classifier_changed = (
-                    current.get("timeout_ms") or 0
-                ) < CLASSIFIER_TIMEOUT_MS
+                    (current.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                    or effort_changed
+                )
         cap = context_cap(rows, tiers)
         out_cap = context_output_cap(rows, tiers)
         cap_changed = (
@@ -490,6 +650,16 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     current["timeout_ms"] = max(
                         int(current.get("timeout_ms") or 0), CLASSIFIER_TIMEOUT_MS
                     )
+                    desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                    if desired_effort is not None:
+                        current["reasoning_effort"] = desired_effort
+                    elif (
+                        "reasoning_effort" in current
+                        and _forbids_reasoning_effort_value(
+                            rows, classifier["model"], current.get("reasoning_effort")
+                        )
+                    ):
+                        current.pop("reasoning_effort", None)
                     config["classifier_type"] = "llm"
                     config["classifier_llm_config"] = current
                     # LiteLLM rejects opensource_classifier_config whenever
@@ -605,10 +775,19 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
                 drift.append(f"{name}:contract")
             if actual.get("tiers") != change["config"]["tiers"]:
                 drift.append(f"{name}:tiers")
-            if classifier and classifier_shape(actual) != (
-                classifier["type"], classifier["model"]
-            ):
-                drift.append(f"{name}:classifier")
+            if classifier:
+                if classifier_shape(actual) != (
+                    classifier["type"], classifier["model"]
+                ):
+                    drift.append(f"{name}:classifier")
+                elif classifier["type"] == "llm":
+                    expected_llm = change["config"].get("classifier_llm_config") or {}
+                    actual_llm = actual.get("classifier_llm_config") or {}
+                    if (
+                        ("reasoning_effort" in expected_llm) != ("reasoning_effort" in actual_llm)
+                        or expected_llm.get("reasoning_effort") != actual_llm.get("reasoning_effort")
+                    ):
+                        drift.append(f"{name}:classifier_reasoning_effort")
         if "model_info" in change:
             actual = got.get("model_info") or {}
             for field, value in change["model_info"].items():
@@ -789,9 +968,7 @@ def tier_fallback_targets(rows: list[dict], catalog: dict | None = None,
         # Reuse the same acyclic, family-aware handoff compiler as live resort
         # planning. Keep deployment rows for family evidence, but replace router
         # rows so stale published maps cannot leak into the planned graph.
-        from .tiers import ROUTERS
-
-        planned_rows = [row for row in rows if row.get("model_name") not in ROUTERS]
+        planned_rows = [row for row in rows if not is_router(row)]
         planned_rows.extend(
             {
                 "model_name": router,
@@ -884,7 +1061,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             tier: [(member, None) for member in members]
             for tier, members in _router_tiers(row).items()
         }
-        for row in rows if row.get("model_name") in ROUTERS
+        for row in rows if is_router(row)
     }
     handoffs = [
         (source, target)
@@ -987,21 +1164,36 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
     if result.get("error_status") is not None:
         return {"added": added, "pruned": pruned, "written": False,
                 "error": f"update_{result['error_status']}"}
-    after = client.get("/router/settings")
-    if after.get("error_status") is not None:
-        # A failed read is not an empty graph: the prune this pass made cannot be
-        # proven, so report it rather than calling the write verified.
-        return {"added": added, "pruned": pruned, "written": False,
-                "error": f"readback_{after['error_status']}"}
-    actual = _fallback_edges((after.get("current_values") or after) if isinstance(after, dict) else {})
-    missing = [
-        item for item in added
-        if item["target"] not in (actual.get(item["source"]) or [])
-    ]
-    lingering = [
-        item for item in pruned
-        if item["target"] in (actual.get(item["source"]) or [])
-    ]
+    delays = (
+        VERIFY_DELAYS
+        if isinstance(getattr(client, "base", None), str)
+        else ()
+    )
+    missing: list[dict] = []
+    lingering: list[dict] = []
+    for attempt in range(len(delays) + 1):
+        after = client.get("/router/settings")
+        if after.get("error_status") is not None:
+            if attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            # A failed read is not an empty graph: the prune this pass made cannot be
+            # proven, so report it rather than calling the write verified.
+            return {"added": added, "pruned": pruned, "written": False,
+                    "error": f"readback_{after['error_status']}"}
+        actual = _fallback_edges((after.get("current_values") or after) if isinstance(after, dict) else {})
+        missing = [
+            item for item in added
+            if item["target"] not in (actual.get(item["source"]) or [])
+        ]
+        lingering = [
+            item for item in pruned
+            if item["target"] in (actual.get(item["source"]) or [])
+        ]
+        if not missing and not lingering:
+            break
+        if attempt < len(delays):
+            time.sleep(delays[attempt])
     return {"added": added, "pruned": pruned, "written": not missing and not lingering,
             "missing": missing, "lingering": lingering}
 
@@ -1226,14 +1418,12 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     and the gateway does not report a classifier failure. A classifier fallback
     can prove dispatch, but it cannot certify the classification path as healthy.
     """
-    from .tiers import ROUTERS
-
-    watched = set(router_names) or set(ROUTERS)
     info = client.get("/model/info")
     status = info.get("error_status") if isinstance(info, dict) else None
     if status is not None:
         return {"ok": False, "error": f"model_info_{status}", "routers": []}
     rows = info.get("data") or []
+    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
     # A model_group_alias lists the same deployment ids under a second name, so
     # one id can legitimately answer to several group names.
     names_of: dict[str, list[str]] = {}
@@ -1284,7 +1474,7 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
         tier_contract,
     )
 
-    watched = set(router_names) or set(ROUTERS)
+    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
     inventory = contracts.inventory(rows)
     live: set[str] = set()
     registered: set[str] = set()
