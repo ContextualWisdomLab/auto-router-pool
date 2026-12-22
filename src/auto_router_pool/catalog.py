@@ -546,6 +546,25 @@ def record_removed(home: Path, names, reason: str) -> dict:
     return ledger
 
 
+def ledger_removals(actions) -> dict:
+    """Public names whose every deployment was deleted this run, with a reason.
+
+    The ledger is keyed by public name. A name with a ``remove_failed`` sibling
+    still has a live deployment, so recording it would claim a removal that did
+    not happen; the next run retries the delete instead.
+    """
+    failed = {
+        item.get("model") for item in actions
+        if item.get("action") == "remove_failed"
+    }
+    return {
+        item["model"]: item.get("reason") or "discovery_404"
+        for item in actions
+        if item.get("action") == "removed" and item.get("model")
+        and item["model"] not in failed
+    }
+
+
 def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
     """Ledger names still inside the cooling window."""
     moment = now or datetime.now(timezone.utc)
@@ -1423,11 +1442,7 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         ))
         if completed:
             jsonstore.write_atomic(Path(home) / PROBE_CURSOR, {"finished": completed})
-        removed_reasons = {
-            item["model"]: item.get("reason") or "discovery_404"
-            for item in actions
-            if item.get("action") == "removed" and item.get("model")
-        }
+        removed_reasons = ledger_removals(actions)
         gone = sorted(removed_reasons)
         for model, reason in removed_reasons.items():
             record_removed(Path(home), [model], reason)

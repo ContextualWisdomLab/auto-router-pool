@@ -1042,14 +1042,13 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
               "retries": first_headers.get("x-litellm-attempted-retries")}
     status = first.get("error_status")
     if status is not None:
-        if status in (400, 422):
-            if budget_exceeded(error_message(first.get("error_body"))):
-                return {"status": "unknown", "verified": False,
-                        "method": "tool_optional", "reason": "budget_exceeded", **served}
-            return {"status": "unknown", "verified": False,
-                    "method": "tool_optional", "reason": f"http_{status}", **served}
-        return {"status": "unknown", "verified": False,
-                "method": "tool_optional", "reason": f"http_{status}", **served}
+        # Any HTTP error here is unresolved, never a verified denial; only a
+        # budget rejection gets its own reason.
+        budget = status in (400, 422) and budget_exceeded(
+            error_message(first.get("error_body"))
+        )
+        return {"status": "unknown", "verified": False, "method": "tool_optional",
+                "reason": "budget_exceeded" if budget else f"http_{status}", **served}
     choices = first.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return {"status": "unknown", "verified": False,

@@ -613,6 +613,15 @@ class ApplyTest(unittest.TestCase):
 
 
 class RemovalTest(unittest.TestCase):
+    def test_a_failed_sibling_delete_keeps_the_name_out_of_the_ledger(self):
+        actions = [
+            {"model": "twin", "action": "removed", "reason": "discovery_404"},
+            {"model": "twin", "action": "remove_failed", "reason": "discovery_404",
+             "detail": "error_500"},
+            {"model": "gone", "action": "removed", "reason": "discovery_404"},
+        ]
+        self.assertEqual(catalog.ledger_removals(actions), {"gone": "discovery_404"})
+
     def test_a_404_from_the_deployment_deletes_it(self):
         class Gone(FakeClient):
             def get(self, path, timeout=None):
