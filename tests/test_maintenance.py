@@ -706,6 +706,71 @@ class SupportedParametersTest(unittest.TestCase):
             self.assertEqual(model_info["supports_reasoning"], True)
             self.assertEqual(model_info["supported_parameters"], ["tools"])
 
+    def test_a_failed_fetch_serves_only_a_readable_cache_from_the_same_source(self):
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "x", "supported_parameters": ["tools"]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            same = parameter_sources.refresh(home, url="https://a.test/models",
+                                             fetcher=offline, now=10**9)
+            self.assertTrue(same["stale"])
+            self.assertEqual(same["models"], 1)
+            other = parameter_sources.refresh(home, url="https://b.test/models",
+                                              fetcher=offline, now=100)
+            self.assertFalse(other["cached"])
+            self.assertEqual(other["models"], 0)
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.refresh(home, url="https://a.test/models",
+                                                   fetcher=offline, now=100)
+            self.assertFalse(unreadable["cached"])
+
+    def test_a_non_object_provider_models_value_is_an_unsupported_shape(self):
+        from auto_router_pool import parameter_sources
+        payload = {"a": {"models": ["x"]},
+                   "b": {"models": {"m": {"tool_call": True}}}}
+        with self.assertRaisesRegex(ValueError, "unsupported_source_shape"):
+            parameter_sources.parse(payload, source="s", fetched_at="now")
+
+    def test_a_failed_reasoning_patch_still_backfills_parameters(self):
+        from auto_router_pool import parameter_sources
+
+        class RefusingReasoning(FakeClient):
+            def __init__(self):
+                super().__init__(info=[{"model_info": {"id": "route-id"}}])
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                if "supports_reasoning" in body["model_info"]:
+                    return {"error_status": 500}
+                self.info[0]["model_info"].update(body["model_info"])
+                return {}
+
+        payloads = {
+            parameter_sources.DEFAULT_URL: {"data": [{"id": "openai/gpt-6",
+                "supported_parameters": ["tools"]}]},
+            parameter_sources.MODELS_DEV_URL: {"openai": {"models": {"gpt-6": {
+                "reasoning": True}}}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            client = RefusingReasoning()
+            report = parameter_sources.enrich(
+                client, [row("gpt-6", "route-id", model="openrouter/openai/gpt-6")],
+                Path(directory), apply=True, now=100,
+                fetcher=lambda source: payloads[source],
+            )
+        actions = [change["action"] for change in report["changes"]]
+        self.assertEqual(actions, ["failed_reasoning", "updated"])
+        self.assertEqual(client.info[0]["model_info"]["supported_parameters"], ["tools"])
+        self.assertEqual(report["readback"], {"route-id": True})
+
     def test_malformed_source_fails_closed_and_expiry_refetches(self):
         from auto_router_pool import parameter_sources
         with tempfile.TemporaryDirectory() as directory:

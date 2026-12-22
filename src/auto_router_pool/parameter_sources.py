@@ -95,7 +95,8 @@ def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit"
         for v in payload.values()
     ) and not any("supported_parameters" in (card or {})
                   for provider in payload.values() if isinstance(provider, dict)
-                  for card in (provider.get("models") or {}).values()
+                  if isinstance(provider.get("models"), dict)
+                  for card in provider["models"].values()
                   if isinstance(card, dict)):
         raise ValueError("unsupported_source_shape: models.dev tool_call is not supported_parameters")
     if isinstance(payload, dict) and isinstance(payload.get("data"), list):
@@ -176,18 +177,20 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
     old = load(home, name)
     stamp = time.time() if now is None else now
     ttl = DEFAULT_TTL_SECONDS if ttl is None else ttl
-    age = None
-    try:
-        if old.get("source") == (url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL):
-            age = stamp - datetime.datetime.fromisoformat(
-                str(old["fetched_at"]).replace("Z", "+00:00")
-            ).timestamp()
-    except (KeyError, TypeError, ValueError):
-        pass
-    cache_valid = isinstance(old.get("models"), dict) and isinstance(old.get("fetched_at"), str)
-    if name != REASONING_CACHE_NAME and not force and age is not None and 0 <= age < ttl and cache_valid:
-        return {"cached": True, "fetched_at": old["fetched_at"], "models": len(old["models"])}
     source = str(url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL)
+    try:
+        fetched = datetime.datetime.fromisoformat(
+            str(old["fetched_at"]).replace("Z", "+00:00")
+        ).timestamp() if isinstance(old.get("fetched_at"), str) else None
+    except ValueError:
+        fetched = None
+    # A cache is evidence only for the catalogue it was read from, with a
+    # readable stamp; anything else is neither fresh nor a stale fallback.
+    cache_valid = (isinstance(old.get("models"), dict) and fetched is not None
+                   and old.get("source") == source)
+    age = stamp - fetched if cache_valid and fetched is not None else None
+    if name != REASONING_CACHE_NAME and not force and age is not None and 0 <= age < ttl:
+        return {"cached": True, "fetched_at": old["fetched_at"], "models": len(old["models"])}
     try:
         if fetcher:
             payload = fetcher(source)
@@ -315,6 +318,7 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                 allowed = catalog.reasoning_effort_allowed(
                     params, {**info, **patch}
                 )
+                failed = False
                 if identifier and apply:
                     request = {"model_info": patch}
                     if allowed is not params:
@@ -325,15 +329,18 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                         f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
                         request,
                     )
-                    if not isinstance(result, dict) or result.get("error_status") is not None:
+                    failed = not isinstance(result, dict) or result.get("error_status") is not None
+                    if failed:
+                        # The parameter backfill below is independent and still runs.
                         changes.append({"model": row.get("model_name"), "action": "failed_reasoning"})
-                        continue
-                    written.setdefault(str(identifier), set()).update(patch)
-                changes.append({"model": row.get("model_name"), "deployment": identifier,
-                                "action": "reasoning_updated" if apply else "would_update_reasoning",
-                                **patch,
-                                **({"allowed_openai_params": allowed["allowed_openai_params"]}
-                                   if allowed is not params else {})})
+                    else:
+                        written.setdefault(str(identifier), set()).update(patch)
+                if not failed:
+                    changes.append({"model": row.get("model_name"), "deployment": identifier,
+                                    "action": "reasoning_updated" if apply else "would_update_reasoning",
+                                    **patch,
+                                    **({"allowed_openai_params": allowed["allowed_openai_params"]}
+                                       if allowed is not params else {})})
         elif not reasoning_unique:
             reasoning_unmatched += 1
         if provider != "openrouter":
