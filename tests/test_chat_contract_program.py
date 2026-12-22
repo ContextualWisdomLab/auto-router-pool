@@ -675,6 +675,19 @@ class UnavailableCapacityTest(unittest.TestCase):
         chat = built["auto"][tiers.T_CHAT]
         self.assertEqual([model for model, _ in chat], ["sibling"])
 
+    def test_routers_refills_an_unavailable_template_without_evidence(self):
+        # No floors and no evidence: grow must keep the unavailable seed so
+        # the availability pass sees an emptied tier, not one that was empty.
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", (),
+            ladders=ladders, unavailable={"dead"},
+        )
+        self.assertEqual(built["auto"].get(tiers.T_CHAT), [("sibling", "low")])
+
     def test_missing_deployment_evidence_does_not_mask_an_unavailable_seed(self):
         ladders = {
             "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
