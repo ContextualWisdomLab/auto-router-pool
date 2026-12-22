@@ -69,6 +69,23 @@ class OutputContractTest(unittest.TestCase):
         reasons = contracts.verdict(contracts.text(vision=True), inventory["plain"])
         self.assertEqual(reasons, ["vision_unsupported:chat-1"])
 
+    def test_vision_contract_accepts_explicit_image_parameter(self):
+        for key in ("supported_parameters", "supported_openai_params"):
+            with self.subTest(key=key):
+                inventory = contracts.inventory([row("vision", "chat-1", **{key: ["image"]})])
+                self.assertEqual(
+                    contracts.verdict(contracts.text(vision=True), inventory["vision"]), []
+                )
+
+    def test_vision_contract_ignores_parameters_without_image(self):
+        inventory = contracts.inventory([
+            row("plain", "chat-1", supported_parameters=["tools", "temperature"]),
+        ])
+        self.assertEqual(
+            contracts.verdict(contracts.text(vision=True), inventory["plain"]),
+            ["vision_unsupported:chat-1"],
+        )
+
     def test_vision_contract_accepts_vision_deployment(self):
         inventory = contracts.inventory([
             row("vision", "chat-1", supports_vision=True),

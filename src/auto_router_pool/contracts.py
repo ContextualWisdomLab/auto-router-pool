@@ -187,6 +187,27 @@ def advertised_claim(info: dict) -> dict | None:
     return None
 
 
+def supports_vision(info: dict) -> bool:
+    """Whether deployment metadata declares image/vision input support.
+
+    Any one source is evidence: the ``supports_vision`` flag, ``image`` in
+    ``input_modalities``, or an explicit ``image`` token in
+    ``supported_parameters``/``supported_openai_params``.
+    """
+    def tokens(key: str) -> set[str]:
+        values = info.get(key)
+        if not isinstance(values, (list, tuple, set)):
+            return set()
+        return {str(item).strip().lower() for item in values if item}
+
+    return bool(
+        info.get("supports_vision") is True
+        or "image" in tokens("input_modalities")
+        or "image" in tokens("supported_parameters")
+        or "image" in tokens("supported_openai_params")
+    )
+
+
 def deployment(row: dict) -> dict:
     """Output and tool evidence for one registered deployment row.
 
@@ -227,14 +248,7 @@ def deployment(row: dict) -> dict:
     return {
         "deployment": identifier,
         "blocked": blocked,
-        "vision": bool(
-            info.get("supports_vision") is True
-            or "image" in {
-                str(item).strip().lower()
-                for item in (info.get("input_modalities") or [])
-                if item
-            }
-        ),
+        "vision": supports_vision(info),
         "operations": operations,
         "tools": tools,
         "reasoning": reasoning_status,
