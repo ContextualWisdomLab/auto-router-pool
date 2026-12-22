@@ -1015,6 +1015,42 @@ class PurgeRemovedEndpointIdentityTest(unittest.TestCase):
         self.assertEqual(len(report["removed"]), 1)
         self.assertEqual(report["unverified"], [])
 
+    def test_route_identity_never_carries_url_secrets(self):
+        import tempfile
+        from unittest import mock
+        secret_row = {
+            "model_name": "gpt-4o",
+            "litellm_params": {
+                "model": "openai/gpt-4o",
+                "api_base": "https://user:s3cr3t@A.example:8443/v1/?token=t0k3n#frag",
+            },
+            "model_info": {"id": "dep-a"},
+        }
+        identity = catalog.route_identity(secret_row)
+        self.assertEqual(identity, "openai/gpt-4o|base=https://a.example:8443/v1")
+        for secret in ("s3cr3t", "user", "t0k3n", "frag"):
+            self.assertNotIn(secret, identity)
+        client = mock.Mock()
+        client.post.return_value = {}
+        action = catalog.remove_deployment(client, secret_row, "discovery_404")
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "discovery_404",
+                routes={"gpt-4o": [action["route"]]},
+            )
+            stored = (Path(home) / catalog.REMOVED_FILE).read_text()
+        self.assertNotIn("s3cr3t", json.dumps(action))
+        self.assertNotIn("s3cr3t", stored)
+        self.assertNotIn("t0k3n", stored)
+
+    def test_an_unparseable_api_base_is_omitted_not_echoed(self):
+        row = {
+            "model_name": "m",
+            "litellm_params": {"model": "openai/m", "api_base": "not a url secret"},
+            "model_info": {"id": "dep"},
+        }
+        self.assertEqual(catalog.route_identity(row), "openai/m")
+
 
 if __name__ == "__main__":
     unittest.main()

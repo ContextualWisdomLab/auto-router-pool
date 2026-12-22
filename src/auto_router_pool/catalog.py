@@ -547,13 +547,43 @@ def _within_removed_ttl(stamp, moment: datetime) -> bool:
     return (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600
 
 
+def _public_endpoint(api_base) -> str:
+    """``api_base`` reduced to scheme, host, port and path.
+
+    The identity is written to the removal ledger and to plan reports, so URL
+    userinfo (``user:pass@``), query values and fragments -- where a token can
+    ride -- are dropped. Two endpoints that differ only in those parts are the
+    same route.
+    """
+    text = str(api_base or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return ""
+    if not parts.scheme or not host:
+        # Not a URL we can reduce safely; never echo the raw value.
+        return ""
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit(
+        (parts.scheme.lower(), netloc, parts.path, "", "")
+    ).rstrip("/")
+
+
 def route_identity(row: dict) -> str:
     """Canonical non-secret route identity for one deployment row.
 
     Includes ``litellm_params.model`` and, when present, its endpoint/credential
     qualifiers (``api_base``, ``litellm_credential_name``/``model_info.credential``,
     ``custom_llm_provider``) so two deployments sharing the same model string on
-    different endpoints or credentials are tracked independently.
+    different endpoints or credentials are tracked independently. The endpoint
+    carries no userinfo, query or fragment (``_public_endpoint``), and the
+    credential is its registry name, never its secret.
     """
     params = row.get("litellm_params") or {}
     info = row.get("model_info") or {}
@@ -561,7 +591,7 @@ def route_identity(row: dict) -> str:
     if not model:
         return ""
     parts = [model]
-    api_base = str(params.get("api_base") or "").strip().rstrip("/")
+    api_base = _public_endpoint(params.get("api_base"))
     if api_base:
         parts.append(f"base={api_base}")
     credential = str(
