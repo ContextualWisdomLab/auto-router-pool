@@ -1242,7 +1242,9 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 existing = floor.get(metric)
                 floor[metric] = threshold if existing is None else max(existing, threshold)
                 slack[metric] = 0.0
-        allow_model = lambda model, tier=tier: allow(tier, model)
+        def allow_model(model, tier=tier):
+            return allow(tier, model)
+
         # Floor qualification is solved without the availability row;
         # every later solve carries it as ``x[m] <= 0``.
         contract_admit = _admits(name, tier, evidence, rejected)
