@@ -142,13 +142,17 @@ Tool evidence has three levels, strongest first:
                               "checked_at": "..."}}
    ```
 
-   A tool-required tier excludes it as `tools_advertised:<deployment>`. A
-   tool-optional tier can still report it under `tool_evidence.advertised`;
-   the deployment entry also carries `tool_claim`. Claims match normalised
+   A tool-required tier excludes it with the same reason as an unknown
+   deployment, `tools_unknown:<deployment>`: only a verified round-trip
+   satisfies the contract. The claim is kept as evidence, not as a separate
+   verdict: the deployment entry carries `tool_evidence: advertised` and,
+   for a directory claim, `tool_claim` with its sources, and a tool-optional
+   tier can still report it under `tool_evidence.advertised`. Claims match normalised
    model names without fuzzy matching and are withdrawn (`status: unknown`)
    once no source lists the model.
 3. **unknown** -- no verified record and no affirmative card or directory
-   claim. A tool-required tier excludes it as `tools_unknown:<deployment>`.
+   claim. A tool-required tier excludes it as `tools_unknown:<deployment>`,
+   and its entry carries `tool_evidence: unknown`.
 
 A verified `unsupported` result overrides any card or directory claim.
 Every live deployment in a tool-required model group must pass the

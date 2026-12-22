@@ -120,6 +120,28 @@ class ToolContractTest(unittest.TestCase):
             contracts.group_tool_evidence(inventory["flag"]), contracts.ADVERTISED
         )
 
+    def test_a_directory_only_claim_is_excluded_as_unknown_with_its_claim(self):
+        """A directory claim alone yields ``tools_unknown`` but keeps its sources.
+
+        docs/capability-contracts.md states the reason for an advertised-only
+        deployment; this pins it to the verdict code, which has no separate
+        ``tools_advertised`` reason.
+        """
+        claim = {
+            "status": "supported",
+            "verified": False,
+            "sources": ["openrouter", "models.dev"],
+            "checked_at": "2026-12-01T00:00:00Z",
+        }
+        inventory = contracts.inventory([
+            row("dir", "chat-1", tool_calling_advertised=claim)
+        ])
+        reasons = contracts.verdict(contracts.text(tools=True), inventory["dir"])
+        self.assertEqual(reasons, ["tools_unknown:chat-1"])
+        entry = inventory["dir"]["deployments"][0]
+        self.assertEqual(entry["tool_evidence"], contracts.ADVERTISED)
+        self.assertEqual(entry["tool_claim"]["sources"], ["models.dev", "openrouter"])
+
     def test_a_verified_round_trip_is_supported(self):
         inventory = contracts.inventory([
             row("tools", "chat-1", tool_calling=verified())
