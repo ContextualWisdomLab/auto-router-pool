@@ -179,27 +179,59 @@ _NON_MODEL_WORDS = (
     r"|top_p|max_tokens|config|configuration|input|request|function|functions"
     r"|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
 )
+# A non-model word ends where an identifier would not continue: ``functions``
+# alone is a parameter, but ``functions/custom`` or ``tool.v2`` is a model id.
+# ``\b`` is not enough because ``/`` and ``.`` are word boundaries; trailing
+# punctuation (``tool_choice.``, ``parameter:``) still ends the word, while
+# ``tool.v2`` or ``tools:free`` continues an id.
+_WORD_END = r"(?![a-z0-9_/@-]|[.:][a-z0-9_])"
 _INVALID_MODEL_RE = re.compile(
     r"\binvalid model(?:\s+(?:id|name))?"
-    r"(?:\s*[:;.,!?](?!\s*['\"`]?\b" + _NON_MODEL_WORDS + r"\b)"
-    r"|\s*$|\s+(?:['\"`](?!" + _NON_MODEL_WORDS + r"\b)[^'\"`\s]{1,120}['\"`]"
-    r"|(?!\b" + _NON_MODEL_WORDS + r"\b)[a-z0-9][a-z0-9_./:@-]{1,120}))"
+    r"(?:\s*[:;.,!?](?!\s*['\"`]?\b" + _NON_MODEL_WORDS + _WORD_END + r")"
+    r"|\s*$|\s+(?:['\"`](?!" + _NON_MODEL_WORDS + _WORD_END
+    + r")[^'\"`\s]{1,120}['\"`]"
+    r"|(?!\b" + _NON_MODEL_WORDS + _WORD_END
+    + r")[a-z0-9][a-z0-9_./:@-]{1,120}))"
 )
 _MODEL_DOES_NOT_EXIST_RE = re.compile(
     r"\bmodel(?:\s+id)?\s+"
-    r"(?:['\"`](?!" + _NON_MODEL_WORDS + r"\b)[^'\"`\s]{1,120}['\"`]"
-    r"|(?!" + _NON_MODEL_WORDS + r"\b)[a-z0-9][a-z0-9_./:@-]{1,120})"
+    r"(?:['\"`](?!" + _NON_MODEL_WORDS + _WORD_END + r")[^'\"`\s]{1,120}['\"`]"
+    r"|(?!" + _NON_MODEL_WORDS + _WORD_END + r")[a-z0-9][a-z0-9_./:@-]{1,120})"
     r"\s+does not exist\b"
 )
 
 
 def _is_model_gone_message(message: str) -> bool:
-    """Return whether a lower-cased 400/422 body says the model itself is gone."""
+    """Return whether a lower-cased 400/422 message says the model itself is gone.
+
+    ``message`` is the extracted error message (``error_message``), not the
+    ``str()`` of a JSON body: Python's repr escapes quotes, which defeated the
+    parameter exclusions and read ``invalid model: 'tool_choice' ...`` as a
+    withdrawal.
+    """
     return (
         any(marker in message for marker in MODEL_GONE_MARKERS)
         or bool(_INVALID_MODEL_RE.search(message))
         or bool(_MODEL_DOES_NOT_EXIST_RE.search(message))
     )
+
+
+def _error_codes(body) -> set[str]:
+    """Lower-cased structured ``code``/``type`` values of an error body."""
+    if not isinstance(body, dict):
+        return set()
+    found = {body.get("code"), body.get("type")}
+    error = body.get("error")
+    if isinstance(error, dict):
+        found.update({error.get("code"), error.get("type")})
+    return {str(value).lower() for value in found if value}
+
+
+def _is_model_gone_body(body) -> bool:
+    """Whether a 400/422 error body states the requested model is gone."""
+    if "model_not_found" in _error_codes(body):
+        return True
+    return _is_model_gone_message(error_message(body))
 
 
 # Words that make a 429 a temporary rate limit rather than a spent credential.
@@ -912,7 +944,7 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
                 # cause the removal pass confirms before deleting.
                 if (
                     not _request_shape_rejection(first.get("error_body"))
-                    and _is_model_gone_message(message)
+                    and _is_model_gone_body(first.get("error_body"))
                 ):
                     unknown = {"status": "unknown", "verified": False,
                                "method": "tool_roundtrip",
