@@ -3053,7 +3053,6 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             public = catalog.strip_routing_suffix(tail)
             if (
                 mid.lower() in retired_set
-                or tail.lower() in retired_set
                 or public.lower() in retired_set
             ):
                 continue
@@ -3131,7 +3130,8 @@ def _stealth_card(model: dict) -> tuple[dict, dict]:
         str(item).lower() for item in parameters
     }:
         info["supports_function_calling"] = True
-    if mid.lower() == SCALEDOWN_TOOLCALL:
+    mid_low = mid.lower()
+    if mid_low == SCALEDOWN_TOOLCALL or mid_low.startswith(SCALEDOWN_TOOLCALL + ":"):
         info["supports_function_calling"] = True
         info["tool_specialist"] = "toolcall"
         info["tool_specialist_doc"] = (

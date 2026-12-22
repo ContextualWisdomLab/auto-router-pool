@@ -1430,8 +1430,7 @@ class DisjointLiveFloorTest(unittest.TestCase):
             allow=lambda _m: True,
             admit=lambda _m: [],
         )
-        self.assertIsInstance(floor, dict)
-        self.assertTrue(floor)
+        self.assertEqual(floor, {"code": 80.0})
 
 
 if __name__ == "__main__":

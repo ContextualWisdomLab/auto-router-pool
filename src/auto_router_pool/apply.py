@@ -634,6 +634,11 @@ def _rollback_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
                 drift.append(f"{name}:tier_model_configs")
             if classifier_shape(actual_cfg) != classifier_shape(expected_cfg):
                 drift.append(f"{name}:classifier")
+            elif classifier_shape(expected_cfg)[0] == "llm":
+                exp_timeout = (expected_cfg.get("classifier_llm_config") or {}).get("timeout_ms")
+                act_timeout = (actual_cfg.get("classifier_llm_config") or {}).get("timeout_ms")
+                if act_timeout != exp_timeout:
+                    drift.append(f"{name}:classifier_timeout")
             contract_keys = (
                 "tier_definitions", "classification_examples",
                 "classification_prompt", "fallback_tier",

@@ -1049,7 +1049,7 @@ def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONC
             return {"status": "unknown", "verified": False,
                     "method": "tool_optional", "reason": f"http_{status}", **served}
         return {"status": "unknown", "verified": False,
-                "method": "tool_optional", "reason": f"http_{status}"}
+                "method": "tool_optional", "reason": f"http_{status}", **served}
     choices = first.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return {"status": "unknown", "verified": False,
