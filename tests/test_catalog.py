@@ -622,6 +622,27 @@ class RemovalTest(unittest.TestCase):
         ]
         self.assertEqual(catalog.ledger_removals(actions), {"gone": "discovery_404"})
 
+    def test_an_update_404_is_recorded_in_the_ledger(self):
+        class Missing(FakeClient):
+            def patch(self, path, body, timeout=None):
+                return {"error_status": 404}
+
+        body = {"model_name": "stale", "litellm_params": {},
+                "model_info": {"id": "id-stale"}}
+        actions = catalog.apply_plan(Missing(), [("update", body)])
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertEqual(catalog.ledger_removals(actions), {"stale": "update_404"})
+
+    def test_an_update_400_is_not_a_removal(self):
+        class Rejected(FakeClient):
+            def patch(self, path, body, timeout=None):
+                return {"error_status": 400}
+
+        body = {"model_name": "kept", "litellm_params": {},
+                "model_info": {"id": "id-kept"}}
+        actions = catalog.apply_plan(Rejected(), [("update", body)])
+        self.assertEqual(catalog.ledger_removals(actions), {})
+
     def test_a_404_from_the_deployment_deletes_it(self):
         class Gone(FakeClient):
             def get(self, path, timeout=None):

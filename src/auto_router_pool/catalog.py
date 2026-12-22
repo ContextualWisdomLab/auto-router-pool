@@ -552,17 +552,24 @@ def ledger_removals(actions) -> dict:
     The ledger is keyed by public name. A name with a ``remove_failed`` sibling
     still has a live deployment, so recording it would claim a removal that did
     not happen; the next run retries the delete instead.
+
+    An update that answered 404 carries ``removed``: the gateway no longer has
+    that deployment, so the name is recorded to stop re-planning it every tick.
     """
     failed = {
         item.get("model") for item in actions
         if item.get("action") == "remove_failed"
     }
-    return {
-        item["model"]: item.get("reason") or "discovery_404"
-        for item in actions
-        if item.get("action") == "removed" and item.get("model")
-        and item["model"] not in failed
-    }
+    gone = {}
+    for item in actions:
+        model = item.get("model")
+        if not model or model in failed:
+            continue
+        if item.get("action") == "removed":
+            gone[model] = item.get("reason") or "discovery_404"
+        elif item.get("removed") == model:
+            gone.setdefault(model, "update_404")
+    return gone
 
 
 def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
