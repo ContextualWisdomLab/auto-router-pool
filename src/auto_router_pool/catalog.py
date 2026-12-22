@@ -1053,7 +1053,7 @@ def remove_deployment(client, row: dict, reason: str) -> dict:
         "action": "removed" if status in (None, 404) else "remove_failed",
         "reason": reason,
     }
-    route = str((row.get("litellm_params") or {}).get("model") or "")
+    route = route_identity(row)
     if route:
         record["route"] = route
     if status not in (None, 404):
