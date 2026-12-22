@@ -184,6 +184,48 @@ class ParseTest(unittest.TestCase):
         self.assertIs(variants["max"]["open_weights"], False)
         self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
 
+    def test_calendarbench_schema_refetches_old_cached_scores(self):
+        cache = {"brand-2-sol": {
+            "fetched": __import__("time").time(),
+            "schema": aa.CACHE_SCHEMA - 1,
+            "variants": {"max": {"index": 57.3, "in": 2, "out": 10}},
+        }}
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page(MODELS)
+
+        variants, error = aa.get_variants(
+            "brand-2-sol", cache, ttl=3600, fetch=fetch,
+        )
+        self.assertIsNone(error)
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(variants["max"]["tasks"]["calendarBench"], 0.88)
+        self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
+
+    def test_fresh_schema_5_entries_predate_calendarbench_and_are_refetched(self):
+        # Schema 5 is what main wrote before CalendarBench was a task field,
+        # so a fresh schema-5 entry carries no calendarBench even when AA
+        # publishes one. It must be refetched now, not held for the full TTL.
+        cache = {"brand-2-sol": {
+            "fetched": __import__("time").time(), "schema": 5,
+            "variants": {"max": {"index": 57.3, "in": 2, "out": 10,
+                                 "tasks": {"livecodebench": 0.81}}},
+        }}
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page(MODELS)
+
+        variants, error = aa.get_variants(
+            "brand-2-sol", cache, ttl=3600, fetch=fetch,
+        )
+        self.assertIsNone(error)
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(variants["max"]["tasks"]["calendarBench"], 0.88)
+
     def test_a_stale_entry_is_refetched_even_when_nothing_probes_it(self):
         # A blocked or retired model is never handed to get_variants during a
         # tick, so its old entry would answer for it forever. refresh_stale is

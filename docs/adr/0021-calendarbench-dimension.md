@@ -1,4 +1,4 @@
-# ADR 0009. CalendarBench remains a measured routing dimension (2026-12-11)
+# ADR 0021. CalendarBench remains a measured routing dimension (2026-12-20)
 
 - Status: accepted
 - Date: 2026-12-11
@@ -13,7 +13,8 @@ floor failure and would make the benchmark a provider or suffix heuristic.
 
 ## Decision
 
-Parse `calendarBench` as a raw AA task observation, bump the score-cache schema,
+Parse `calendarBench` as a raw AA task observation, bump the score-cache schema
+(5 -> 6, so an entry cached before the field existed is refetched),
 and map it to the measured `calendar` construct. The `auto` operations tier
 requires that construct in the same multidimensional LP as its existing
 constructs. A missing score remains absent: the psychometric linker and tier
@@ -29,5 +30,5 @@ is introduced; existing cost objectives and feasibility reporting are reused.
 
 ## Reversal
 
-Remove the field and construct mapping, restore cache schema 2, and remove the
-calendar coordinate from the operations tier.
+Remove the field and construct mapping, restore score-cache schema 5,
+and remove the calendar coordinate from the operations tier.
