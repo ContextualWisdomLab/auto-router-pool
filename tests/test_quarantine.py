@@ -2735,6 +2735,22 @@ class ObserveQuarantineOwnershipMarkersTest(unittest.TestCase):
         self.assertTrue(info.get(quarantine.CLIPROXY_MANUAL_BLOCK))
         self.assertTrue(quarantine._other_block(info))
 
+    def test_recovery_never_unblocks_an_operator_manual_block(self):
+        # The operator's ban marker is a distinct owner: a pending receipt for the
+        # same deployment must not turn into an /model/unblock of that ban.
+        from auto_router_pool import operator_bans
+
+        self.assertIn(operator_bans.MARKER, quarantine._other_block_markers())
+        info = {"id": "dep-1"}
+        observed = {"id": "dep-1", "blocked": True, operator_bans.MARKER: True}
+        client = FakeClient()
+        resolution = quarantine._rollback_quarantine(
+            client, "g", info, observed, retry_marker=True,
+        )
+        self.assertEqual(resolution, "unresolved;other_block_owner")
+        self.assertEqual([call for call in client.calls if call[0] == "POST"], [])
+        self.assertTrue(info["blocked"])
+
     def test_sweep_preview_does_not_mutate_caller_rows(self):
         rows = [
             {"model_name": "m", "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 128000}},
