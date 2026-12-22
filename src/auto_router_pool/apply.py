@@ -12,7 +12,7 @@ from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
 from .pool import decision_classifier, row_kind
 from . import contracts
-from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, build, publishable
+from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, T_IMAGE, T_VIDEO, build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -423,6 +423,15 @@ _HARD_ROWS = ("no_deployment_evidence", "output_mismatch")
 _TEXT_KINDS = ("chat", "responses")
 
 
+def _tier_family(tier: str) -> tuple[str, ...]:
+    """The output families a tier's members may answer."""
+    if tier == T_IMAGE:
+        return ("image",)
+    if tier == T_VIDEO:
+        return ("video",)
+    return _TEXT_KINDS
+
+
 def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
                          unavailable=()) -> list[str]:
     """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
@@ -453,7 +462,7 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
 
 def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
          extras: dict | None = None, refused: list | dict | None = None,
-         unavailable=()):
+         unavailable=(), catalog: dict | None = None):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -465,6 +474,13 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
     supports = effort_supports(rows)
     by_name = {row["model_name"]: row for row in rows}
     inventory = contracts.inventory(rows)
+    # LiteLLM picks a deployment inside a group after the router picks the
+    # name, so a group mixing chat and video deployments can hand a text turn
+    # to a video endpoint. Every tier member and the default must belong to
+    # the tier's own family; a mismatch refuses the whole plan before any patch.
+    from .live import group_kinds
+
+    kinds = group_kinds(rows, catalog)
     changes = []
     for name, tier_map in routers.items():
         row = by_name.get(name)
@@ -544,6 +560,16 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             if refused is not None:
                 _refuse(refused, name, "no_serialized_text_tier")
             continue
+        for tier, entries in tiers.items():
+            for member in entries:
+                kind = kinds.get(member)
+                if kind is not None and kind not in _tier_family(tier):
+                    raise ValueError(
+                        f"incompatible routing family: {name}/{tier}/{member}"
+                    )
+        if default and kinds.get(default) is not None \
+                and kinds.get(default) not in _TEXT_KINDS:
+            raise ValueError(f"incompatible default routing family: {name}/{default}")
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
         # LiteLLM picks a capable tier model for context compaction when no
         # model is pinned. A pin survives tier changes and can keep pointing at
@@ -1056,6 +1082,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             and target not in exploration
             and source not in active_unavailable
             and target not in active_unavailable
+            and kinds.get(source, "chat") != "mixed"
             and kinds.get(target, "chat") == kinds.get(source, "chat")
             and (source not in tool_reach or tool_ready(target))
         )
@@ -1246,7 +1273,7 @@ def _router_tiers(row: dict) -> dict:
 ROUTING_WORKERS = 4
 
 
-def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
+def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None) -> dict:
     """Send the routing probe to one router and classify where it landed."""
     name = row.get("model_name")
     tiers = _router_tiers(row)
@@ -1256,6 +1283,11 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         for entry in entries or []:
             membership.setdefault(entry, tier)
     default = config.get("default_model")
+    kinds = kinds or {}
+
+    def compatible(member, tier):
+        """A served group proves a tier only when it answers that tier's family."""
+        return kinds.get(member, "chat") in _tier_family(tier)
     sender = getattr(client, "post_with_headers", None)
     answer, headers = {}, {}
     for _ in range(2):
@@ -1276,7 +1308,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
                 if row.get("model_group") == name
                 and str(row.get("status") or "").lower() in ("success", "successful")
                 and any(
-                    candidate in membership
+                    candidate in membership and compatible(candidate, membership[candidate])
                     for candidate in names_of.get(row.get("model_id"), [])
                 )
             ),
@@ -1285,7 +1317,8 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         if evidence:
             candidates = names_of.get(evidence.get("model_id"), [])
             served = next(
-                (candidate for candidate in candidates if candidate in membership),
+                (candidate for candidate in candidates if candidate in membership
+                 and compatible(candidate, membership[candidate])),
                 candidates[0],
             )
             return {
@@ -1315,12 +1348,18 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         "tiers": len(tiers),
         "members": len(membership),
     }
-    if served in membership:
+    if kinds.get(served) in ("video", "image", "mixed") and (
+        served not in membership or not compatible(served, membership[served])
+    ):
+        entry.update(ok=False, reason="incompatible_output")
+    elif served in membership and compatible(served, membership[served]):
         entry.update(ok=True, reason="tier", tier=membership[served])
     elif served and (via := next(
         (
             member for member in membership
             if served in _reachable(edges or {}, member)
+            and compatible(member, membership[member])
+            and compatible(served, membership[member])
         ),
         None,
     )):
@@ -1330,7 +1369,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         # path is named.
         entry.update(ok=True, reason="member_fallback", via=via,
                      tier=membership[via])
-    elif default and served == default:
+    elif default and served == default and kinds.get(served, "chat") in _TEXT_KINDS:
         entry.update(ok=True, reason="default_model")
     elif served == name:
         # The answer names the router instead of a member: routing works, but
@@ -1344,7 +1383,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
     return entry
 
 
-def routing_check(client, router_names=(), routes=None) -> dict:
+def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     """Send one request to each configured router and see where it lands.
 
     Writing a tier map proves LiteLLM accepted it, not that traffic reaches it:
@@ -1389,6 +1428,9 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     edges = _fallback_edges(
         (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
     )
+    from .live import group_kinds
+
+    kinds = group_kinds(rows, catalog)
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.
@@ -1397,10 +1439,13 @@ def routing_check(client, router_names=(), routes=None) -> dict:
             max_workers=min(ROUTING_WORKERS, len(watched_rows))
         ) as pool:
             results = list(pool.map(
-                lambda row: _route_one(client, row, names_of, routes, edges), watched_rows
+                lambda row: _route_one(client, row, names_of, routes, edges, kinds),
+                watched_rows,
             ))
     else:
-        results = [_route_one(client, row, names_of, routes, edges) for row in watched_rows]
+        results = [
+            _route_one(client, row, names_of, routes, edges, kinds) for row in watched_rows
+        ]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),
         "routers": results,

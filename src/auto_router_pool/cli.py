@@ -461,9 +461,9 @@ def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
     )
 
 
-def verification(litellm, rows: list[dict]) -> dict:
+def verification(litellm, rows: list[dict], catalog: dict | None = None) -> dict:
     """Live checks a plan cannot make: dispatch, tier integrity and settings."""
-    routing = routing_check(litellm, routes=recent_routes(litellm))
+    routing = routing_check(litellm, routes=recent_routes(litellm), catalog=catalog)
     tiers = tier_integrity(rows)
     settings_report = tuning.tune(litellm)
     ok = bool(
@@ -2128,14 +2128,14 @@ def _run_locked(args, settings: Settings) -> int:
     if not (premium and primary and budget):
         report = {"error": "insufficient valid candidates", "status": status}
         if args.verify:
-            report["verification"] = verification(litellm, rows)
+            report["verification"] = verification(litellm, rows, catalog=catalog)
         print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = assigned["runner_up"]
     if not runner_up:
         report = {"error": "no runner-up candidate", "status": status}
         if args.verify:
-            report["verification"] = verification(litellm, rows)
+            report["verification"] = verification(litellm, rows, catalog=catalog)
         print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = runner_up[0]
@@ -2674,7 +2674,7 @@ def _run_locked(args, settings: Settings) -> int:
     changes = plan(
         rows, router_map, default, classifier,
         extras=policies(router_map, unavailable=unavailable),
-        refused=refused_routers, unavailable=unavailable,
+        refused=refused_routers, unavailable=unavailable, catalog=catalog,
     )
     effective_tiers = effective_router_map(rows, changes)
     clock.mark("plan")
@@ -2908,7 +2908,7 @@ def _run_locked(args, settings: Settings) -> int:
         # so this adds the checks a plan cannot make about the live gateway:
         # where a routed request actually lands, whether the tier map is intact,
         # and whether the retry/cooldown/timeout settings still match the logs.
-        live = verification(litellm, rows)
+        live = verification(litellm, rows, catalog=catalog)
         print(json.dumps({
             **summary,
             "result": "verified" if live["ok"] else "verification_failed",
@@ -3008,6 +3008,7 @@ def _run_locked(args, settings: Settings) -> int:
                     effective_rows, router_map, default, classifier,
                     extras=policies(router_map, unavailable=unavailable),
                     refused=refused_routers, unavailable=unavailable,
+                    catalog=catalog,
                 )
                 effective_tiers = effective_router_map(effective_rows, changes)
                 output["changed"] = len(changes)
@@ -3037,7 +3038,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # Accepted config is not the same as working routing: send one
                 # tiny request per router and confirm it lands on a tier member.
                 output["routing"] = routing_check(
-                    litellm, routes=recent_routes(litellm)
+                    litellm, routes=recent_routes(litellm), catalog=catalog
                 )
         if args.apply and router_limits_pending and not changes:
             post_router = router_metadata_pass(
@@ -3051,7 +3052,7 @@ def _run_locked(args, settings: Settings) -> int:
             # outside the ``changes`` branch too, or the marker would be cleared
             # unverified by a recovery tick that wrote nothing.
             output["routing"] = routing_check(
-                litellm, routes=recent_routes(litellm)
+                litellm, routes=recent_routes(litellm), catalog=catalog
             )
         if args.apply and (output.get("limits") or {}).get("failed"):
             # A refused PATCH is not an applied tick: keep the pending marker
