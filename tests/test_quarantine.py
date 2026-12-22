@@ -2719,3 +2719,30 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
                 quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=()),
                 set(),
             )
+
+
+class ObserveQuarantineOwnershipMarkersTest(unittest.TestCase):
+    def test_observe_quarantine_copies_other_ownership_markers_from_readback(self):
+        info = {"id": "dep-1", "blocked": True}
+        observed = {
+            "id": "dep-1",
+            "blocked": True,
+            quarantine.MARKER: True,
+            quarantine.CLIPROXY_MANUAL_BLOCK: True,
+        }
+        quarantine._observe_quarantine(info, observed)
+        self.assertTrue(info.get(quarantine.MARKER))
+        self.assertTrue(info.get(quarantine.CLIPROXY_MANUAL_BLOCK))
+        self.assertTrue(quarantine._other_block(info))
+
+    def test_sweep_preview_does_not_mutate_caller_rows(self):
+        rows = [
+            {"model_name": "m", "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 128000}},
+            {"model_name": "m", "model_info": {"id": "d2", "blocked": False, "max_input_tokens": 128000}},
+        ]
+        actions = quarantine.sweep(None, rows, ["m"], lambda _n: (False, "err"), apply=False)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "blocked")
+        self.assertEqual(actions[0]["deployment"], "d2")
+        self.assertFalse(rows[1]["model_info"].get("blocked"))
+        self.assertNotIn(quarantine.MARKER, rows[1]["model_info"])

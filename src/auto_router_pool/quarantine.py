@@ -611,19 +611,24 @@ def _quarantine_readback(client, name, deployment) -> dict | None:
     return None
 
 
-def _other_block(info) -> bool:
-    return any(info.get(marker) for marker in (
+def _other_block_markers() -> tuple[str, ...]:
+    return (
         BUDGET_MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER,
         CLIPROXY_MANUAL_BLOCK, STRUCTURE_MARKER,
-    ))
+    )
+
+
+def _other_block(info) -> bool:
+    return any(info.get(marker) for marker in _other_block_markers())
 
 
 def _observe_quarantine(info, observed):
     info["blocked"] = bool(observed.get("blocked"))
-    if MARKER in observed:
-        info[MARKER] = observed[MARKER]
-    else:
-        info.pop(MARKER, None)
+    for marker in (MARKER, *_other_block_markers()):
+        if marker in observed:
+            info[marker] = observed[marker]
+        else:
+            info.pop(marker, None)
 
 
 def _quarantine_receipt(name, deployment) -> dict:
@@ -898,8 +903,8 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                         _observe_quarantine(info, observed)
                         actions.append({**record, "detail": "recovery_receipt_clear_failed"})
                         continue
-            info[MARKER] = True
-            info["blocked"] = True
+                info[MARKER] = True
+                info["blocked"] = True
             actions.append(
                 {
                     "model": name,
