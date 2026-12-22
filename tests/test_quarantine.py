@@ -1860,7 +1860,9 @@ class CliproxyQuotaRecoveryTest(unittest.TestCase):
 
 class CodexInconclusiveQuotaTest(unittest.TestCase):
     def test_empty_rate_limit_dict_is_inconclusive_not_exhausted(self):
-        import io, json, tempfile
+        import io
+        import json
+        import tempfile
         from pathlib import Path
         with tempfile.TemporaryDirectory() as home:
             oauth_dir = Path(home) / "oauth"
@@ -1906,7 +1908,9 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
         self.assertEqual(retained, {"dep-gpt5"})
 
     def test_inconclusive_paid_account_blocks_free_account_from_clearing_paid_exhaustion(self):
-        import io, json, tempfile
+        import io
+        import json
+        import tempfile
         from pathlib import Path
         with tempfile.TemporaryDirectory() as home:
             oauth_dir = Path(home) / "oauth"
@@ -1958,7 +1962,9 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
             self.assertEqual(fresh, set())
 
     def test_probe_codex_oauth_quota_respects_live_downgrade_to_free_and_null_rate_limit_paid(self):
-        import io, json, tempfile
+        import io
+        import json
+        import tempfile
         from pathlib import Path
 
         class FakeResp(io.BytesIO):
@@ -2028,7 +2034,10 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
         self.assertNotIn("dep-gemini", res)
 
     def test_partial_account_probe_failure_does_not_mark_new_exhaustion_for_codex_or_claude(self):
-        import io, json, tempfile, urllib.error
+        import io
+        import json
+        import tempfile
+        import urllib.error
         from pathlib import Path
 
         class FakeResp(io.BytesIO):
@@ -2104,7 +2113,10 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
             )
 
     def test_free_codex_account_cannot_clear_exhaustion_when_unknown_plan_account_unverified(self):
-        import io, json, tempfile, urllib.error
+        import io
+        import json
+        import tempfile
+        import urllib.error
         from pathlib import Path
 
         class FakeResp(io.BytesIO):
