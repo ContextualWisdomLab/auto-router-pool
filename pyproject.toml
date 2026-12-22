@@ -8,7 +8,10 @@ version = "0.2.0"
 description = "Keep LiteLLM complexity routers on the best index-per-dollar model that is actually reachable"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["scipy>=1.11"]
+dependencies = [
+    "scipy>=1.11",
+    "tomli>=1.1; python_version < '3.11'",
+]
 
 [project.scripts]
 auto-router-pool = "auto_router_pool.cli:main"

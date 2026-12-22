@@ -6,6 +6,21 @@ from unittest import mock
 from auto_router_pool import sbom
 
 
+class TomlBackportTest(unittest.TestCase):
+    def test_python_310_installs_the_toml_reader_sbom_imports(self):
+        # sbom falls back to ``tomli`` where ``tomllib`` is missing (< 3.11),
+        # and requires-python admits 3.10, so the backport must be declared.
+        pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        project = sbom.tomllib.loads(pyproject.read_text())["project"]
+        self.assertEqual(project["requires-python"], ">=3.10")
+        backport = [
+            item for item in project["dependencies"]
+            if item.replace(" ", "").startswith("tomli")
+        ]
+        self.assertEqual(len(backport), 1)
+        self.assertIn("python_version<'3.11'", backport[0].replace(" ", ""))
+
+
 class ComponentTest(unittest.TestCase):
     def test_a_component_carries_a_purl_and_its_hashes(self):
         entry = sbom.Component("scipy", "1.18.1", "BSD-3-Clause", ["ab" * 32]).as_dict()
