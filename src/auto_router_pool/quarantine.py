@@ -42,6 +42,14 @@ LIVE_FAILURE_MIN_ERRORS = 5
 LIVE_FAILURE_MIN_RATE = 0.80
 LIVE_FAILURE_WINDOW_MINUTES = 30
 LIVE_FAILURE_RETRY_HOURS = 24
+# LiteLLM merges a model_info PATCH with ``exclude_none=True``, so writing None
+# never removes a field. A cleared live-failure block is written with values the
+# gateway keeps; every reader gates on the marker and ``_parse_iso("")`` is None.
+LIVE_FAILURE_CLEARED = {
+    LIVE_FAILURE_MARKER: False,
+    LIVE_FAILURE_AT: "",
+    LIVE_FAILURE_REASON: "",
+}
 CLASSIFIER_RATE_LIMIT_MIN_ERRORS = 5
 CLASSIFIER_RATE_LIMIT_MIN_RATE = 0.50
 # A probe must never take capacity away from a model that is answering real
@@ -382,7 +390,8 @@ STALE_CREDIT_MARKER = "experientiallabs_credit_blocked"
 
 def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False, *,
                            operator_bans: AbstractSet[str] = frozenset(),
-                           workers: int = 8) -> list[dict]:
+                           workers: int = 8, now: datetime | None = None,
+                           retry_hours: int = LIVE_FAILURE_RETRY_HOURS) -> list[dict]:
     """Unblock deployments a direct health probe proves are answering.
 
     Old credit sweeps wrote ``experientiallabs_credit_blocked`` and a plain
@@ -394,7 +403,17 @@ def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False
     credential-level budget is owned by ``budget_sweep``, and every other
     marker is left to the sweep that wrote it; an operator ban and the manual
     block marker are never cleared.
+
+    A live-failure block records a failure in real traffic, which a 1-token
+    probe cannot disprove, so it is left alone for ``retry_hours`` after
+    ``LIVE_FAILURE_AT`` (the window ``live_failure_sweep`` waits). Past that, or
+    when the block carries no readable time (``live_failure_sweep`` can never
+    lift it), an ``ok`` probe recovers it: that is the path for a ban the
+    traffic log attributed to the wrong deployment.
     """
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
     candidates: list[tuple[dict, dict]] = []
     owned_markers = (
         MARKER, TRIAGE_MARKER, BUDGET_MARKER, STRUCTURE_MARKER,
@@ -407,6 +426,12 @@ def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False
         if row.get("model_name") in operator_bans:
             continue
         if any(info.get(marker) for marker in owned_markers):
+            continue
+        blocked_at = _parse_iso(info.get(LIVE_FAILURE_AT))
+        if (
+            info.get(LIVE_FAILURE_MARKER) and blocked_at is not None
+            and current_time - blocked_at < timedelta(hours=retry_hours)
+        ):
             continue
         candidates.append((row, info))
     if not candidates:
@@ -429,21 +454,15 @@ def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False
             metadata = {}
             if info.get(STALE_CREDIT_MARKER):
                 metadata[STALE_CREDIT_MARKER] = False
-            if info.get(LIVE_FAILURE_MARKER):
-                metadata.update({
-                    LIVE_FAILURE_MARKER: False,
-                    LIVE_FAILURE_AT: None,
-                    LIVE_FAILURE_REASON: None,
-                })
+            if any(info.get(field) for field in LIVE_FAILURE_CLEARED):
+                metadata.update(LIVE_FAILURE_CLEARED)
             if metadata:
                 client.patch(f"/model/{deployment}/update", {"model_info": metadata})
         info["blocked"] = False
         if info.get(STALE_CREDIT_MARKER) is not None:
             info[STALE_CREDIT_MARKER] = False
-        if info.get(LIVE_FAILURE_MARKER) is not None:
-            info[LIVE_FAILURE_MARKER] = False
-            info[LIVE_FAILURE_AT] = None
-            info[LIVE_FAILURE_REASON] = None
+        if any(info.get(field) for field in LIVE_FAILURE_CLEARED):
+            info.update(LIVE_FAILURE_CLEARED)
         actions.append({
             "model": row.get("model_name"), "deployment": deployment,
             "action": "unblocked", "reason": "health_recovered",
@@ -1167,19 +1186,10 @@ def live_failure_sweep(
                 })
                 continue
             client.patch(
-                f"/model/{deployment}/update",
-                {
-                    "model_info": {
-                        LIVE_FAILURE_MARKER: False,
-                        LIVE_FAILURE_AT: None,
-                        LIVE_FAILURE_REASON: None,
-                    }
-                },
+                f"/model/{deployment}/update", {"model_info": dict(LIVE_FAILURE_CLEARED)}
             )
         info["blocked"] = False
-        info[LIVE_FAILURE_MARKER] = False
-        info[LIVE_FAILURE_AT] = None
-        info[LIVE_FAILURE_REASON] = None
+        info.update(LIVE_FAILURE_CLEARED)
         actions.append({
             "model": row["model_name"],
             "deployment": deployment,
