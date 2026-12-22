@@ -293,6 +293,15 @@ score or a hand-picked model. Callers without a construct contract retain the
 legacy all-measured-dimensions behavior and continue to reject index-less
 rungs.
 
+A missing, non-finite or negative price on a contract rung is unmeasured,
+never `0`: the rung stays out of the program and out of the population that
+derives floors, it is reported in `gaps` as `unmeasured: price`, and a contract
+whose complete rungs are all unpriced fails as
+`role_assignment_unpriced_constructs`. An explicit `0` is a free route. A
+`quality_floors` coordinate outside the contract still constrains each rung's
+own measurement but never ranks anchors or derives floors, and an integer too
+large for a float is read as unmeasured rather than raising.
+
 ## A score band is measured per construct, never a constant
 
 `assign.resolution(ladders, dimension)` is the smallest positive gap between
