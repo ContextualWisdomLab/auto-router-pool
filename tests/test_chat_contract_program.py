@@ -478,6 +478,65 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertEqual(filled, {tiers.T_CHAT: [("live", "low")]})
         self.assertEqual(gaps[0]["relaxed_floor"], {"broad": 40.0, "reasoning": 40.0})
 
+    def test_a_task_only_refill_without_an_aggregate_index_fills_the_tier(self):
+        # Task-only rows carry no aggregate index. Their construct vector is
+        # still a measurement, so a live one refills the emptied text tier.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": None, "in": 1.0, "out": 1.0,
+                             "dims": {"broad": 60.0}}},
+            "live": {"low": {"index": None, "in": 0.1, "out": 0.1,
+                             "dims": {"broad": 40.0}}},
+        }
+        gaps = []
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix, gaps=gaps,
+        )
+        self.assertEqual(filled, {tiers.T_CHAT: [("live", "low")]})
+        self.assertEqual(gaps[0]["relaxed_floor"], {"broad": 40.0})
+
+    def test_a_refill_keeps_the_tiers_declared_coordinates(self):
+        # Without the tier's coordinates the stronger aggregate wins and its
+        # off-tier construct becomes the bar. The declared coordinate keeps
+        # the relaxed floor on the axis the tier is defined by.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 30.0, "in": 1.0, "out": 1.0,
+                             "dims": {"broad": 60.0}}},
+            "off-axis": {"low": {"index": 25.0, "in": 0.1, "out": 0.1,
+                                 "dims": {"science": 70.0}}},
+            "on-axis": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                                "dims": {"broad": 40.0}}},
+        }
+        plan = {tiers.T_CHAT: [("dead", "low")]}
+        undeclared = tiers._enforce_availability(
+            "auto", plan, {"dead"}, ladders=ladders, mix=mix,
+        )
+        self.assertEqual(undeclared, {tiers.T_CHAT: [("off-axis", "low")]})
+        gaps = []
+        declared = tiers._enforce_availability(
+            "auto", plan, {"dead"}, ladders=ladders, mix=mix, gaps=gaps,
+            tier_dimensions={tiers.T_CHAT: ("broad",)},
+        )
+        self.assertEqual(declared, {tiers.T_CHAT: [("on-axis", "low")]})
+        self.assertEqual(gaps[0]["relaxed_floor"], {"broad": 40.0})
+
+    def test_a_refill_does_not_widen_past_the_best_live_cell(self):
+        # The relaxed bar is the best live score with no slack, so a much
+        # weaker live model cannot join as a fallback of a different class.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-14": {"low": {"index": 14.0, "in": 0.5, "out": 0.5}},
+            "live-2": {"low": {"index": 2.0, "in": 0.1, "out": 0.1}},
+        }
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix,
+        )
+        self.assertEqual(filled, {tiers.T_CHAT: [("live-14", "low")]})
+
     def test_availability_refill_precedes_contract_filtering(self):
         # A dead template member may fail its output contract. Refill first so
         # its live text sibling is not lost when the contract pass runs.
