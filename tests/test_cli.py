@@ -202,6 +202,40 @@ class SettingsTest(unittest.TestCase):
 
 
 class MaintenanceTest(unittest.TestCase):
+    def test_health_report_prints_the_error_report_before_failing(self):
+        """A torn episode file must not hide the collected health summary."""
+        with TemporaryDirectory() as home:
+            client = mock.Mock()
+            client.get.side_effect = lambda path: {"data": []} if path == "/model/info" else {}
+            settings = cli.Settings(home=Path(home), key="test")
+            (Path(home) / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json")
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=client), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.run(cli.parse_args(["--health-report"])), 1)
+            result = json.loads(out.getvalue())
+            self.assertFalse(result["cliproxy_rate_limit"]["state_readable"])
+            self.assertEqual(result["cliproxy_rate_limit"]["state_error"], "state_read_failed")
+            self.assertIn("health", result)
+
+    def test_health_report_keeps_the_maintenance_rate_limit_measurement(self):
+        """--maintenance --health-report prints the probed report, not the stored one."""
+        with TemporaryDirectory() as home:
+            client = mock.Mock()
+            client.get.side_effect = lambda path: {"data": []} if path == "/model/info" else {}
+            settings = cli.Settings(home=Path(home), key="test")
+            (Path(home) / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json")
+            measured = {"stuck": [], "cleared": [{"deployment": "d1"}], "state_saved": None}
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=client), \
+                    mock.patch.object(cli, "cliproxy_rate_limit_report", return_value=measured), \
+                    redirect_stdout(io.StringIO()) as out:
+                code = cli.run(cli.parse_args(["--maintenance", "--health-report"]))
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["cliproxy_rate_limit"], measured)
+            # The torn file still fails the run after the report is printed.
+            self.assertEqual(code, 1)
+
     def test_price_lookup_uses_repaired_upstream_only_after_successful_patch(self):
         for status in ({}, {"error_status": 503}):
             with self.subTest(status=status), TemporaryDirectory() as home:
@@ -950,6 +984,70 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh("--apply", "--quarantine")
         self.assertEqual(code, 0)
         self.assertIn("structure_quarantine", output)
+
+    def test_sweep_verified_recovery_is_reconciled_before_availability(self):
+        """A deployment a sweep unblocked must not be excluded by the stale verdict."""
+        rate_limit_record = {
+            "deployment": "pool-primary", "model": "pool-primary",
+            "upstream": "u", "state": "not_recovering", "availability_held": True,
+        }
+        stale_report = {
+            "cooling": [], "not_recovering": [rate_limit_record], "other": [],
+            "cleared": [], "state_saved": True, "state_readable": True,
+            "cooling_count": 0, "not_recovering_count": 1, "stuck": [rate_limit_record],
+            "stuck_count": 1,
+        }
+        with mock.patch.object(cli.rate_limit, "cliproxy_rate_limit_watch",
+                               return_value=stale_report), \
+                mock.patch.object(cli, "blocked_recovery_sweep", return_value=[
+                    {"model": "pool-primary", "deployment": "pool-primary",
+                     "action": "unblocked", "reason": "health_recovered"},
+                ]), \
+                mock.patch.object(cli, "cliproxy_recovery_sweep", return_value=[]), \
+                mock.patch.object(cli, "live_failure_sweep", return_value=[]):
+            code, output = self.refresh("--apply", "--quarantine")
+        self.assertEqual(code, 0)
+        report = output["cliproxy_rate_limit"]
+        self.assertEqual(report["not_recovering"], [])
+        self.assertEqual(report["not_recovering_count"], 0)
+        self.assertEqual(report["cleared"][0]["reason"], "recovery_sweep_unblocked")
+        # The verified recovery reaches the plan: the frontier tier keeps the
+        # recovered model instead of falling to its sibling.
+        self.assertEqual(output["frontier"]["efforts"], {"pool-primary": "max"})
+
+    def test_preview_keeps_the_measured_not_recovering_list(self):
+        """A healthy preview's exclusion lists are its own measurements."""
+        self.cooldown = ({"pool-primary"}, True)
+        measured = {
+            "cooling": [], "not_recovering": [
+                {"deployment": "pool-primary", "model": "pool-primary",
+                 "state": "not_recovering", "availability_held": True},
+            ], "other": [], "cleared": [], "state_saved": None, "state_readable": True,
+            "cooling_count": 0, "not_recovering_count": 1, "stuck_count": 1,
+        }
+        with mock.patch.object(cli.rate_limit, "cliproxy_rate_limit_watch",
+                               return_value=measured), \
+                mock.patch.object(cli, "cliproxy_recovery_sweep", return_value=[]), \
+                mock.patch.object(cli, "blocked_recovery_sweep", return_value=[]), \
+                mock.patch.object(cli, "live_failure_sweep", return_value=[]):
+            code, output = self.refresh("--quarantine")
+        self.assertEqual(code, 0)
+        report = output["cliproxy_rate_limit"]
+        self.assertEqual([item["deployment"] for item in report["not_recovering"]],
+                         ["pool-primary"])
+        self.assertEqual(report["not_recovering_count"], 1)
+        # The measured verdict excludes the group from this preview's plan: the
+        # frontier tier falls to the sibling instead of naming the held model.
+        self.assertEqual(output["frontier"]["efforts"], {"pool-budget": "max"})
+
+    def test_an_unreadable_episode_file_stops_an_applied_tick(self):
+        """Without --quarantine the snapshot read is the only gate before planning."""
+        (self.home / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json")
+        code, result = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["result"], "rate_limit_state_read_failed")
+        self.assertEqual(self.patch_count, 0)
+        self.assertTrue((self.home / "auto-pool-replan-pending").exists())
 
     def test_an_unmeasured_population_claims_no_linked_scale(self):
         code, output = self.refresh("--apply")

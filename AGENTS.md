@@ -636,6 +636,67 @@ identically to `auto`. Closing caught `urllib.error.HTTPError` responses in
 file handles and eliminates all four Python 3.14 `ResourceWarning: Implicitly
 cleaning up <HTTPError>` messages so the full test suite runs warning-free.
 
+## Workstream C: a CLIProxyAPI rate limit that should have cleared but did not
+
+`rate_limit.cliproxy_rate_limit_watch` (ADR 0021) tracks one episode per
+CLIProxyAPI deployment in `cliproxy-rate-limit-episodes-v2.json` (schema v2, key
+`deployments`): when the limit started, the earliest announced reset, the reset
+source (`reset_seconds`, `retry-after` or `reset_time`), a redacted last
+upstream error, the newest probes and `probe_count`. A deployment is
+`not_recovering` when its announced reset plus `grace_seconds` has passed while
+the latest probe is still a rate limit, or when no reset was ever announced and
+the episode outlived `unannounced_bound_seconds`. Once a rate limit is observed,
+`availability_held` remains true through intervening 402/credit, 5xx and
+unmeasured probes; none is reclassified as rate-limit-not-recovering, but none
+releases routing eligibility until an `ok` probe clears the episode. A 402/credit
+answer is `budget_exhausted`, a 5xx is `upstream_error`; a `hosted_vllm` "Too Many Requests" is an ordinary throttle
+outside the `cliproxyapi-shared` credential and is never tracked.
+
+Rules:
+
+- Scope is CLIProxyAPI rows that are blocked or in a LiteLLM cooldown, plus any
+  row with an episode. Other credentials are never probed and never tracked.
+- The watcher never writes to the registry. Not-recovering deployments are
+  compiled as unavailable by the plan (`unavailable_ids` unioned with Redis
+  cooldown ids), so their groups leave the tiers until one probe answers; they
+  are never deleted and the recovery sweeps restore them on their own evidence.
+  A successful episode clear writes `auto-pool-replan-pending` so a maintenance
+  run cannot consume the recovery signal before a successful plan publication.
+  `plan_drift` includes Redis cooldown IDs, and the v2-aware `live.py` terminal
+  fallback picker honors active episodes too.
+- Every bound comes from `RateLimitPolicy` with documented environment
+  overrides (`AUTO_POOL_RATE_LIMIT_{GRACE,UNANNOUNCED,BACKOFF_BASE,
+  BACKOFF_MAX,PROBE_HISTORY}`); defaults reuse existing policy constants. Probe
+  timestamps use the injected clock at response receipt, not the start of a
+  sequential probe batch.
+  Backoff doubles from the base to the cap and never delays the detection
+  deadline. A preview writes nothing.
+- The v2 state file is the only episode memory and survives restarts; a legacy v1
+  file (ADR 0016, per-upstream) is read for migration but never overwritten, so
+  rollback cannot destroy v2 history. An unreadable existing v2 file is reported
+  and fails closed rather than becoming an empty state. The watcher,
+  `--health-report` (read-only snapshot) and the `--watch` no-change line all
+  read the same file, so one schema change must keep all three working.
+- Absence of evidence is not evidence of absence. An empty `/model/info` read
+  (`rows == []`, what `models()` returns on an unreadable registry) is an
+  outage: the watcher keeps every saved episode, reports them unprobed with
+  `registry_read_empty`, and writes nothing — an empty read must never delete
+  episodes as `deployment_gone`, or the next tick would re-admit every throttled
+  group without one answering probe. A migrated v1 episode carries the neutral
+  `cooldown` scope, never an inferred `blocked`: the v1 record does not say how
+  the deployment was held, and claiming blocked would end the episode on the
+  first unblocked row without a probe.
+- A recovery a sweep verified in this tick outranks the watcher's earlier
+  verdict. The sweeps run after the watcher, so `cli.py` collects their
+  `unblocked` actions and `rate_limit.reconcile_recovered` drops those
+  deployments from the report (recording `recovery_sweep_unblocked` in
+  `cleared`) before `unavailable_ids` and `plan_drift` run; `plan_drift`
+  counts them as returning groups. Conversely, a healthy run's exclusion
+  lists are its own measurements: `rate_limit.overlay_stored` falls back to
+  the persisted lists only when the episode save (or read) failed, so a
+  preview's fresh `not_recovering` verdict reaches the plan instead of being
+  replaced by the stale saved list.
+
 ## Never generate `-2`/`-3` counters in `plan_lmstudio`, and verify live terminal fallback health
 
 `extra_catalogs.plan_lmstudio` was the last remaining path that appended numeric

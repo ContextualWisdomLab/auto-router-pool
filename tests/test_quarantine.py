@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from auto_router_pool import quarantine
+from auto_router_pool import quarantine, rate_limit
 
 
 class FakeClient:
@@ -1358,205 +1358,8 @@ class RecentTrafficTest(unittest.TestCase):
         self.assertEqual(actions[0]["action"], "unblocked")
 
 
-class CliproxyRateLimitWatchTest(unittest.TestCase):
-    def _cp_row(self, name, dep_id, upstream, *, blocked=True):
-        return {
-            "model_name": name,
-            "litellm_params": {
-                "model": upstream,
-                "api_base": "http://host.docker.internal:8317/v1",
-                "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
-            },
-            "model_info": {"id": dep_id, "mode": "chat", "blocked": blocked},
-        }
-
-    def test_direct_response_reads_reset_seconds_and_fallbacks(self):
-        from auto_router_pool.quarantine import _cooldown_response
-        body = b'{"error":{"code":"model_cooldown","message":"All credentials are cooling down","reset_seconds":183853}}'
-        reading = _cooldown_response(429, body, {"Retry-After": "183853"})
-        self.assertEqual(reading["state"], "cooldown")
-        self.assertEqual(reading["reset_seconds"], 183853.0)
-        reading = _cooldown_response(
-            429, b'{"error":{"message":"cooling down","reset_time":"51h4m13s"}}', {}
-        )
-        self.assertEqual(reading["reset_seconds"], 51 * 3600 + 4 * 60 + 13.0)
-        self.assertEqual(_cooldown_response(200, b'{"id":"ok"}', {})["state"], "ok")
-        self.assertEqual(_cooldown_response(400, b'{"error":{"message":"bad"}}', {})["state"], "error")
-
-    def test_stuck_is_detected_only_after_the_measured_release_passes(self):
-        import tempfile
-        from pathlib import Path
-        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
-
-        def health(_mid):
-            return ("rate_limited", "all credentials are cooling down")
-
-        def probe(_upstream):
-            return {"state": "cooldown", "reset_seconds": 60}
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            first = quarantine.cliproxy_rate_limit_watch(
-                rows, health, probe, home=home, apply=True, now=1000,
-                workers=1, grace_seconds=10,
-            )
-            self.assertEqual(first["stuck_count"], 0)
-            self.assertEqual(len(first["cooling"]), 1)
-            second = quarantine.cliproxy_rate_limit_watch(
-                rows, health, probe, home=home, apply=True, now=1080,
-                workers=1, grace_seconds=10,
-            )
-            self.assertEqual(second["stuck_count"], 1)
-            self.assertEqual(second["stuck"][0]["reason"], "expected_release_passed_still_cooling")
-            self.assertEqual(second["stuck"][0]["upstream"], "gpt-6-astra")
-
-    def test_countdown_that_never_advances_is_reported_stuck(self):
-        import tempfile
-        from pathlib import Path
-        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
-
-        def health(_mid):
-            return ("rate_limited", "all credentials are cooling down")
-
-        def probe(_upstream):
-            return {"state": "cooldown", "reset_seconds": 500}
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            quarantine.cliproxy_rate_limit_watch(
-                rows, health, probe, home=home, apply=True, now=1000,
-                workers=1, grace_seconds=10,
-            )
-            second = quarantine.cliproxy_rate_limit_watch(
-                rows, health, probe, home=home, apply=True, now=1200,
-                workers=1, grace_seconds=10,
-            )
-            self.assertEqual(second["stuck_count"], 1)
-            self.assertEqual(second["stuck"][0]["reason"], "cooldown_countdown_not_advancing")
-
-    def test_direct_answer_clears_state_and_preview_does_not_write(self):
-        import tempfile
-        from pathlib import Path
-        rows = [self._cp_row("gpt-6-astra", "cp-astra", "openai/gpt-6-astra")]
-
-        def health(_mid):
-            return ("rate_limited", "all credentials are cooling down")
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            state_file = home / quarantine.CLIPROXY_RATE_LIMIT_STATE
-            preview = quarantine.cliproxy_rate_limit_watch(
-                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 60},
-                home=home, apply=False, now=1000, workers=1,
-            )
-            self.assertEqual(preview["stuck_count"], 0)
-            self.assertFalse(state_file.exists())
-            quarantine.cliproxy_rate_limit_watch(
-                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 60},
-                home=home, apply=True, now=1000, workers=1,
-            )
-            self.assertTrue(state_file.exists())
-            cleared = quarantine.cliproxy_rate_limit_watch(
-                rows, health, lambda _u: {"state": "ok"},
-                home=home, apply=True, now=1010, workers=1,
-            )
-            self.assertEqual(cleared["cleared"][0]["reason"], "direct_probe_answered")
-            self.assertNotIn("gpt-6-astra", json.loads(state_file.read_text())["models"])
-
-    def test_upstream_codex_quota_reset_marks_smooth_cooldown_stuck(self):
-        import tempfile
-        from pathlib import Path
-
-        rows = [
-            self._cp_row("gpt-6.3-astra", "cp-astra", "openai/gpt-6.3-astra"),
-            self._cp_row("devin-gpt", "cp-devin", "openai/devin/gpt-6-luna"),
-            self._cp_row("claude-opus", "cp-claude", "anthropic/claude-opus-5-5"),
-        ]
-
-        def health(_mid):
-            return ("rate_limited", "all credentials are cooling down")
-
-        def probe(_upstream):
-            return {"state": "cooldown", "reset_seconds": 167510}
-
-        quota_calls = []
-
-        def quota_probe():
-            quota_calls.append(1)
-            return {
-                "accounts": [
-                    {
-                        "file": "codex-pro.json",
-                        "plan_type": "pro",
-                        "allowed": True,
-                        "limit_reached": False,
-                        "used_percent": 1,
-                        "reset_at": 1798323526,
-                        "model_usage": {"gpt-6.3-astra": {"available": True}},
-                    },
-                    {
-                        "file": "codex-free.json",
-                        "plan_type": "free",
-                        "allowed": False,
-                        "limit_reached": True,
-                        "used_percent": 100,
-                        "reset_at": 1798170773,
-                        "model_usage": {},
-                    },
-                ],
-                "checked": 2,
-            }
-
-        owners = {
-            "gpt-6.3-astra": "openai",
-            "devin/gpt-6-luna": "openai",
-            "claude-opus-5-5": "anthropic",
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            report = quarantine.cliproxy_rate_limit_watch(
-                rows, health, probe, home=home, apply=True, now=1000, workers=1,
-                quota_probe=quota_probe, model_owners=owners,
-            )
-            # Only native openai Codex model is flagged; devin/* and anthropic are not.
-            self.assertEqual(report["stuck_count"], 1)
-            self.assertEqual(report["stuck"][0]["upstream"], "gpt-6.3-astra")
-            self.assertEqual(report["stuck"][0]["reason"], "upstream_quota_already_reset")
-            self.assertEqual(report["stuck"][0]["upstream_quota"]["account"], "codex-pro.json")
-            self.assertEqual(len(quota_calls), 1)
-
-    def test_open_free_codex_account_does_not_flag_when_pro_is_limited(self):
-        import tempfile
-        from pathlib import Path
-
-        rows = [self._cp_row("gpt-6.3-astra", "cp-astra", "openai/gpt-6.3-astra")]
-        quota = {
-            "accounts": [
-                {
-                    "file": "codex-pro.json",
-                    "plan_type": "pro",
-                    "allowed": False,
-                    "limit_reached": True,
-                    "used_percent": 100,
-                    "model_usage": {},
-                },
-                {
-                    "file": "codex-free.json",
-                    "plan_type": "free",
-                    "allowed": True,
-                    "limit_reached": False,
-                    "used_percent": 0,
-                    "model_usage": {},
-                },
-            ],
-            "checked": 2,
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            report = quarantine.cliproxy_rate_limit_watch(
-                rows,
-                lambda _mid: ("rate_limited", "all credentials are cooling down"),
-                lambda _u: {"state": "cooldown", "reset_seconds": 3600},
-                home=Path(tmp), apply=False, now=1000, workers=1,
-                quota_probe=quota, model_owners={"gpt-6.3-astra": "openai"},
-            )
-            self.assertEqual(report["stuck_count"], 0)
+class CliproxyQuotaRecoveryTest(unittest.TestCase):
+    """Direct Codex quota evidence and safe proxy cooldown reset."""
 
     def test_probe_codex_oauth_quota_skips_disabled_expired_and_redacts_tokens(self):
         import io
@@ -1647,8 +1450,13 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            state_file = home / quarantine.CLIPROXY_RATE_LIMIT_STATE
-            state_file.write_text(json.dumps({"models": {"gpt-6.3-astra": {"stuck": True}}}))
+            state_file = home / rate_limit.STATE_FILE
+            state_file.write_text(json.dumps({
+                "version": 2, "deployments": {"cp-astra": {
+                    "deployment": "cp-astra", "started_at": 900.0,
+                    "state": "not_recovering", "upstream": "gpt-6.3-astra",
+                }},
+            }))
 
             preview = quarantine.heal_stuck_cliproxy_cooldowns(
                 stuck_report, home=home, apply=False, now=1000.0,
@@ -1666,13 +1474,10 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             saved = json.loads(state_file.read_text())
             self.assertEqual(saved["last_reset_at"], 1000.0)
-            self.assertIn("gpt-6.3-astra", saved["models"])
+            self.assertIn("cp-astra", saved["deployments"])
 
-            # A watch tick preserves last_reset_at so throttling still holds.
-            quarantine.cliproxy_rate_limit_watch(
-                [], lambda _mid: ("ok", ""), lambda _u: {"state": "ok"},
-                home=home, apply=True, now=1100.0, workers=1,
-            )
+            # A v2 episode save preserves the reset throttle timestamp.
+            self.assertTrue(rate_limit.save_state(state_file, {}, 1100.0))
             self.assertEqual(json.loads(state_file.read_text())["last_reset_at"], 1000.0)
 
             throttled = quarantine.heal_stuck_cliproxy_cooldowns(
@@ -1688,6 +1493,83 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
             )
             self.assertEqual(again["action"], "reset")
             self.assertEqual(len(calls), 2)
+
+    def test_heal_refuses_a_restart_whose_throttle_cannot_be_recorded(self):
+        """Without a written ``last_reset_at`` every later tick would restart again."""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        stuck_report = {"stuck_count": 1, "stuck": [{"upstream": "u", "reason": "overdue"}]}
+        calls = []
+
+        def fake_reset(base, *, management_key=""):
+            calls.append(base)
+            return "service_restart"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(quarantine.jsonstore, "write_atomic", return_value=False):
+            for now in (1000.0, 1001.0):
+                healed = quarantine.heal_stuck_cliproxy_cooldowns(
+                    stuck_report, home=Path(tmp), apply=True, now=now,
+                    min_interval=600.0, reset_cooldowns=fake_reset,
+                )
+                self.assertEqual(healed["action"], "failed")
+                self.assertEqual(healed["reason"], "throttle_record_write_failed")
+        self.assertEqual(calls, [])
+
+    def test_heal_refuses_without_home_and_rolls_back_throttle_on_failed_reset(self):
+        import tempfile
+        from pathlib import Path
+
+        stuck_report = {"stuck_count": 1, "stuck": [{"upstream": "u", "reason": "overdue"}]}
+        calls = []
+
+        # Without home, apply=True must refuse so it cannot loop unthrottled.
+        no_home = quarantine.heal_stuck_cliproxy_cooldowns(
+            stuck_report, home=None, apply=True, now=1000.0,
+            reset_cooldowns=lambda base, *, management_key="": (calls.append(base) or "service_restart"),
+        )
+        self.assertEqual(no_home["action"], "failed")
+        self.assertEqual(no_home["reason"], "throttle_record_write_failed")
+        self.assertEqual(calls, [])
+
+        # When reset fails (returns None), last_reset_at is rolled back so next tick retries.
+        outcomes = [None, "service_restart"]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            first = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1000.0,
+                min_interval=600.0,
+                reset_cooldowns=lambda _b, *, management_key="": outcomes.pop(0),
+            )
+            self.assertEqual(first["action"], "failed")
+            self.assertEqual(first["reason"], "reset_unavailable")
+            saved = json.loads((home / rate_limit.STATE_FILE).read_text())
+            self.assertNotIn("last_reset_at", saved)
+
+            second = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1010.0,
+                min_interval=600.0,
+                reset_cooldowns=lambda _b, *, management_key="": outcomes.pop(0),
+            )
+            self.assertEqual(second["action"], "reset")
+
+        # When reset fails and rollback write also fails, report throttle_restore_failed.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            writes = [True, False]
+            with mock.patch.object(
+                quarantine.jsonstore, "write_atomic", side_effect=lambda *_a, **_kw: writes.pop(0)
+            ):
+                failed_restore = quarantine.heal_stuck_cliproxy_cooldowns(
+                    stuck_report, home=home, apply=True, now=2000.0,
+                    min_interval=600.0,
+                    reset_cooldowns=lambda _b, *, management_key="": None,
+                )
+            self.assertEqual(failed_restore["action"], "failed")
+            self.assertEqual(failed_restore["reason"], "throttle_restore_failed")
 
     def test_reset_cliproxy_cooldowns_sets_xdg_runtime_dir_for_systemd_user(self):
         import os
@@ -1710,94 +1592,6 @@ class CliproxyRateLimitWatchTest(unittest.TestCase):
         self.assertEqual(method, "service_restart")
         self.assertEqual(captured["cmd"], ["systemctl", "--user", "restart", quarantine.CLIPROXY_SERVICE])
         self.assertTrue(captured["env"].get("XDG_RUNTIME_DIR", "").startswith("/run/user/"))
-
-    def test_unblocked_provider_canaries_and_claude_quota_reset_are_detected(self):
-        import tempfile
-        from pathlib import Path
-
-        def _unblocked_cp(name, dep_id, upstream):
-            row = self._cp_row(name, dep_id, upstream)
-            row["model_info"]["blocked"] = False
-            row["model_info"]["mode"] = "chat"
-            return row
-
-        rows = [
-            _unblocked_cp("gpt-6-astra", "cp-astra", "openai/gpt-6-astra"),
-            _unblocked_cp("gpt-6-sol", "cp-sol", "openai/gpt-6-sol"),
-            _unblocked_cp("claude-opus-5-5", "cp-claude", "anthropic/claude-opus-5-5"),
-        ]
-        owners = {
-            "gpt-6-astra": "openai",
-            "gpt-6-sol": "openai",
-            "claude-opus-5-5": "anthropic",
-        }
-        # Only one canary per native provider (gpt-6-astra + claude-opus-5-5), not all rows.
-        probed_ids = []
-
-        def health(mid):
-            probed_ids.append(mid)
-            return ("rate_limited", "all credentials are cooling down")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            # Case 1: Claude 5h window still at 100% with future resets_at -> not stuck;
-            # Codex Pro already open -> stuck.
-            quotas_still_limited = {
-                "codex": {"accounts": [{
-                    "file": "codex-pro.json", "plan_type": "pro",
-                    "allowed": True, "limit_reached": False, "used_percent": 1,
-                    "model_usage": {},
-                }]},
-                "claude": {"accounts": [{
-                    "file": "claude-a.json", "allowed": False, "limit_reached": True,
-                    "windows": {
-                        "five_hour": {"utilization": 100.0, "resets_at": "2026-12-20T14:10:00+00:00"},
-                        "seven_day": {"utilization": 34.0, "resets_at": "2026-12-24T13:00:00+00:00"},
-                    },
-                }]},
-            }
-            now_before = 1797775200.0  # 2026-12-20T14:00:00Z
-            first = quarantine.cliproxy_rate_limit_watch(
-                rows, health, lambda _u: {"state": "cooldown", "reset_seconds": 3600},
-                home=home, apply=False, now=now_before, workers=1,
-                quota_probe=quotas_still_limited, model_owners=owners,
-            )
-            self.assertEqual(sorted(probed_ids), ["cp-astra", "cp-claude"])
-            self.assertEqual([x["upstream"] for x in first["stuck"]], ["gpt-6-astra"])
-
-            # Case 2: After Claude's resets_at has passed -> Claude is also flagged stuck.
-            now_after = 1797776400.0  # 2026-12-20T14:20:00Z
-            second = quarantine.cliproxy_rate_limit_watch(
-                rows, lambda _m: ("rate_limited", "all credentials are cooling down"),
-                lambda _u: {"state": "cooldown", "reset_seconds": 3600},
-                home=home, apply=False, now=now_after, workers=1,
-                quota_probe=quotas_still_limited, model_owners=owners,
-            )
-            self.assertEqual(
-                sorted(x["upstream"] for x in second["stuck"]),
-                ["claude-opus-5-5", "gpt-6-astra"],
-            )
-            claude_entry = next(x for x in second["stuck"] if x["upstream"] == "claude-opus-5-5")
-            self.assertEqual(claude_entry["reason"], "upstream_quota_already_reset")
-            self.assertEqual(claude_entry["upstream_quota"]["provider"], "claude")
-
-    def test_redis_cooling_unblocked_deployment_is_watched(self):
-        import tempfile
-        from pathlib import Path
-
-        row = self._cp_row("grok-4.6", "cp-grok", "openai/grok-4.6")
-        row["model_info"]["blocked"] = False
-        with tempfile.TemporaryDirectory() as tmp:
-            report = quarantine.cliproxy_rate_limit_watch(
-                [row],
-                lambda _m: ("rate_limited", "all credentials are cooling down"),
-                lambda _u: {"state": "cooldown", "reset_seconds": 0},
-                home=Path(tmp), apply=False, now=1000.0, workers=1,
-                cooling_deployments={"cp-grok"},
-            )
-            self.assertEqual(report["checked_groups"], 1)
-            self.assertEqual(report["stuck_count"], 1)
-            self.assertEqual(report["stuck"][0]["reason"], "reset_already_elapsed")
 
     def test_probe_claude_oauth_quota_parses_windows_and_redacts_tokens(self):
         import tempfile
