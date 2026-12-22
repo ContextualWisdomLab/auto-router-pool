@@ -990,6 +990,31 @@ class PurgeRemovedEndpointIdentityTest(unittest.TestCase):
         self.assertEqual(deleted2, [])
         self.assertEqual(len(report2["unverified"]), 2)
 
+    def test_remove_deployment_records_qualified_route_identity_for_purge(self):
+        import tempfile
+        from unittest import mock
+        row_a = {
+            "model_name": "gpt-4o",
+            "litellm_params": {"model": "openai/gpt-4o", "api_base": "https://a.example/v1"},
+            "model_info": {"id": "dep-a"},
+        }
+        del_client = mock.Mock()
+        del_client.post.return_value = {"error_status": 500}
+        action = catalog.remove_deployment(del_client, row_a, "discovery_404")
+        self.assertEqual(action["route"], catalog.route_identity(row_a))
+        purged = []
+        purge_client = mock.Mock()
+        purge_client.post.side_effect = lambda _p, body: (purged.append(body["id"]) or {})
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "discovery_404",
+                routes={"gpt-4o": [action["route"]]},
+            )
+            report = catalog.purge_removed(purge_client, [row_a], Path(home), apply=True)
+        self.assertEqual(purged, ["dep-a"])
+        self.assertEqual(len(report["removed"]), 1)
+        self.assertEqual(report["unverified"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -174,7 +174,7 @@ MODEL_GONE_MARKERS = (
     "no longer available for your account",
 )
 _NON_MODEL_WORDS = (
-    r"(?:parameter|field|tool|tool_choice|tools|option|argument|property|feature|setting"
+    r"(?:parameters?|field|tool|tool_choice|tools|option|argument|property|feature|setting"
     r"|capability|endpoint|schema|format|mode|type|value|header|key|name|temperature"
     r"|top_p|max_tokens|config|configuration|input|request|function|functions"
     r"|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
