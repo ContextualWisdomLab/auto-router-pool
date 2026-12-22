@@ -813,9 +813,16 @@ def _rollback_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
                 drift.append(f"{name}:tier_model_configs")
             if classifier_shape(actual_cfg) != classifier_shape(expected_cfg):
                 drift.append(f"{name}:classifier")
-            elif classifier_shape(expected_cfg)[0] == "llm":
-                exp_timeout = (expected_cfg.get("classifier_llm_config") or {}).get("timeout_ms")
-                act_timeout = (actual_cfg.get("classifier_llm_config") or {}).get("timeout_ms")
+            else:
+                # Each classifier form keeps its timeout in its own block; a
+                # decision classifier's raised timeout must be restored too.
+                block = (
+                    "opensource_classifier_config"
+                    if classifier_shape(expected_cfg)[0] == DECISION_CLASSIFIER
+                    else "classifier_llm_config"
+                )
+                exp_timeout = (expected_cfg.get(block) or {}).get("timeout_ms")
+                act_timeout = (actual_cfg.get(block) or {}).get("timeout_ms")
                 if act_timeout != exp_timeout:
                     drift.append(f"{name}:classifier_timeout")
             contract_keys = (

@@ -879,6 +879,30 @@ class OutputCapAndRollbackVerifyTest(unittest.TestCase):
         drift = apply._rollback_drift(after, [change])
         self.assertIn("auto:tiers", drift)
 
+    def test_rollback_drift_detects_unrestored_decision_classifier_timeout(self):
+        def cfg(timeout):
+            return {
+                "classifier_type": apply.DECISION_CLASSIFIER,
+                "opensource_classifier_config": {
+                    "deployment_name": "clef", "timeout_ms": timeout,
+                },
+            }
+
+        change = {
+            "model_name": "auto",
+            "id": "r1",
+            "litellm_params": {"complexity_router_config": cfg(30_000)},
+            "previous": {"complexity_router_config": cfg(10_000)},
+        }
+        after = {"auto": {
+            "model_name": "auto",
+            "litellm_params": {"complexity_router_config": cfg(30_000)},
+            "model_info": {},
+        }}
+        self.assertIn("auto:classifier_timeout", apply._rollback_drift(after, [change]))
+        after["auto"]["litellm_params"]["complexity_router_config"] = cfg(10_000)
+        self.assertNotIn("auto:classifier_timeout", apply._rollback_drift(after, [change]))
+
 
 if __name__ == "__main__":
     unittest.main()
