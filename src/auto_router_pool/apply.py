@@ -75,6 +75,125 @@ def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
     return dict(found)
 
 
+def _live_model_infos(rows: list[dict], model: str) -> list[dict]:
+    """Return ``model_info`` dicts for all live (unblocked) deployments of ``model``."""
+    if not model:
+        return []
+    return [
+        (row.get("model_info") or {})
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("model_name") == model
+        and not (row.get("model_info") or {}).get("blocked")
+    ]
+
+
+def _declared_effort_levels(infos: list[dict]) -> set[str] | None:
+    """Intersection of declared ``reasoning_effort_levels`` across ``infos``, or ``None``."""
+    declared: set[str] | None = None
+    for info in infos:
+        levels = info.get("reasoning_effort_levels")
+        if isinstance(levels, list):
+            values = {str(level) for level in levels if isinstance(level, str) and level}
+            declared = values if declared is None else declared & values
+    return declared
+
+
+def _rejects_reasoning_effort(rows: list[dict], model: str) -> bool:
+    """True when a live deployment of ``model`` explicitly rejects ``reasoning_effort``."""
+    for info in _live_model_infos(rows, model):
+        if info.get("supports_reasoning") is False:
+            return True
+        levels = info.get("reasoning_effort_levels")
+        if isinstance(levels, list) and not levels:
+            return True
+        params = info.get("supported_openai_params")
+        if isinstance(params, list) and params and "reasoning_effort" not in {
+            str(item) for item in params
+        }:
+            return True
+    return False
+
+
+def _forbids_reasoning_effort_value(rows: list[dict], model: str, value) -> bool:
+    """True when a live deployment of ``model`` explicitly forbids ``value``."""
+    if _rejects_reasoning_effort(rows, model):
+        return True
+    infos = _live_model_infos(rows, model)
+    if not infos or not isinstance(value, str) or not value:
+        return False
+    declared = _declared_effort_levels(infos)
+    if value == "none":
+        if any(info.get("supports_none_reasoning_effort") is False for info in infos):
+            return True
+        if (
+            declared is not None
+            and "none" not in declared
+            and "minimal" not in declared
+            and not all(info.get("supports_none_reasoning_effort") is True for info in infos)
+        ):
+            return True
+        return False
+    if value == "minimal":
+        if any(info.get("supports_minimal_reasoning_effort") is False for info in infos):
+            return True
+        if declared is not None and "minimal" not in declared:
+            return True
+        return False
+    if declared is not None and value not in declared:
+        return True
+    return False
+
+
+def classifier_reasoning_effort(rows: list[dict], model: str) -> str | None:
+    """Lowest supported reasoning effort for an LLM classifier model, or ``None``.
+
+    Reasoning-capable classifiers can spend their entire short classification
+    token budget in reasoning tokens and emit an empty answer unless reasoning
+    is explicitly disabled. Only live (unblocked) deployments of ``model`` are
+    inspected: if no deployment declares reasoning capability, or any live
+    deployment explicitly rejects ``reasoning_effort``, ``None`` is returned so
+    non-reasoning models never receive an invalid parameter.
+
+    Because capability probing (``client.REASONING_LEVELS``) starts at
+    ``"minimal"`` and never probes ``"none"``, ``"none"`` is selected when no
+    deployment sets ``supports_none_reasoning_effort=False`` and either
+    ``reasoning_effort_levels`` is absent, contains ``"none"`` or
+    ``"minimal"``, or every live deployment explicitly declares
+    ``supports_none_reasoning_effort=True``.
+    """
+    infos = _live_model_infos(rows, model)
+    if not infos or _rejects_reasoning_effort(rows, model):
+        return None
+    is_reasoning = any(
+        info.get("supports_reasoning") is True
+        or (
+            isinstance(info.get("reasoning_effort_levels"), list)
+            and len(info["reasoning_effort_levels"]) > 0
+        )
+        for info in infos
+    )
+    if not is_reasoning:
+        return None
+    declared_levels = _declared_effort_levels(infos)
+    if (
+        all(info.get("supports_none_reasoning_effort") is not False for info in infos)
+        and (
+            declared_levels is None
+            or "none" in declared_levels
+            or "minimal" in declared_levels
+            or all(info.get("supports_none_reasoning_effort") is True for info in infos)
+        )
+    ):
+        return "none"
+    if (
+        all(info.get("supports_minimal_reasoning_effort") is not False for info in infos)
+        and (declared_levels is None or "minimal" in declared_levels)
+    ):
+        return "minimal"
+    return None
+
+
 def classifier_shape(config: dict) -> tuple[str, str]:
     """``(kind, model)`` for whichever classifier form the config uses.
 
@@ -262,12 +381,24 @@ def classifier_drift(
         if kind == DECISION_CLASSIFIER:
             stale = _blocked(rows, model) or model in unhealthy
         else:
+            llm_cfg = config.get("classifier_llm_config") or {}
+            desired_effort = classifier_reasoning_effort(rows, model)
+            effort_stale = (
+                (desired_effort is not None and llm_cfg.get("reasoning_effort") != desired_effort)
+                or (
+                    desired_effort is None
+                    and "reasoning_effort" in llm_cfg
+                    and _forbids_reasoning_effort_value(
+                        rows, model, llm_cfg.get("reasoning_effort")
+                    )
+                )
+            )
             stale = (
                 not model
                 or _blocked(rows, model)
                 or model not in models
-                or ((config.get("classifier_llm_config") or {}).get("timeout_ms") or 0)
-                < CLASSIFIER_TIMEOUT_MS
+                or (llm_cfg.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                or effort_stale
                 # A usable decision model is the cheaper, more direct classifier,
                 # so staying on the chat judge is drift too.
                 or (
@@ -449,9 +580,21 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             )
             if classifier["type"] == "llm" and not classifier_changed:
                 current = config.get("classifier_llm_config") or {}
+                desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                effort_changed = (
+                    (desired_effort is not None and current.get("reasoning_effort") != desired_effort)
+                    or (
+                        desired_effort is None
+                        and "reasoning_effort" in current
+                        and _forbids_reasoning_effort_value(
+                            rows, classifier["model"], current.get("reasoning_effort")
+                        )
+                    )
+                )
                 classifier_changed = (
-                    current.get("timeout_ms") or 0
-                ) < CLASSIFIER_TIMEOUT_MS
+                    (current.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                    or effort_changed
+                )
         cap = context_cap(rows, tiers)
         out_cap = context_output_cap(rows, tiers)
         cap_changed = (
@@ -504,6 +647,16 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     current["timeout_ms"] = max(
                         int(current.get("timeout_ms") or 0), CLASSIFIER_TIMEOUT_MS
                     )
+                    desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                    if desired_effort is not None:
+                        current["reasoning_effort"] = desired_effort
+                    elif (
+                        "reasoning_effort" in current
+                        and _forbids_reasoning_effort_value(
+                            rows, classifier["model"], current.get("reasoning_effort")
+                        )
+                    ):
+                        current.pop("reasoning_effort", None)
                     config["classifier_type"] = "llm"
                     config["classifier_llm_config"] = current
                     # LiteLLM rejects opensource_classifier_config whenever
@@ -619,10 +772,19 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
                 drift.append(f"{name}:contract")
             if actual.get("tiers") != change["config"]["tiers"]:
                 drift.append(f"{name}:tiers")
-            if classifier and classifier_shape(actual) != (
-                classifier["type"], classifier["model"]
-            ):
-                drift.append(f"{name}:classifier")
+            if classifier:
+                if classifier_shape(actual) != (
+                    classifier["type"], classifier["model"]
+                ):
+                    drift.append(f"{name}:classifier")
+                elif classifier["type"] == "llm":
+                    expected_llm = change["config"].get("classifier_llm_config") or {}
+                    actual_llm = actual.get("classifier_llm_config") or {}
+                    if (
+                        ("reasoning_effort" in expected_llm) != ("reasoning_effort" in actual_llm)
+                        or expected_llm.get("reasoning_effort") != actual_llm.get("reasoning_effort")
+                    ):
+                        drift.append(f"{name}:classifier_reasoning_effort")
         if "model_info" in change:
             actual = got.get("model_info") or {}
             for field, value in change["model_info"].items():

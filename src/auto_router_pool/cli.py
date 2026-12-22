@@ -128,6 +128,7 @@ from .quarantine import (
     cliproxy_recovery_sweep,
     cliproxy_rate_limit_watch,
     heal_stuck_cliproxy_cooldowns,
+    oauth_exhausted_deployment_ids,
     probe_cliproxy_cooldown,
     probe_cliproxy_oauth_quotas,
     health_many,
@@ -568,10 +569,110 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     return effective
 
 
+def cliproxy_oauth_exhausted_ids(
+    rows: list[dict],
+    settings: Settings,
+    *,
+    previous_ids=(),
+    probe_status: dict | None = None,
+) -> set[str]:
+    """Return CLIProxyAPI deployment ids whose native OAuth provider is 100% exhausted."""
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    all_cp_ids = {
+        str((row.get("model_info") or {}).get("id") or "")
+        for row in rows
+        if isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and (row.get("model_info") or {}).get("id")
+    }
+    live_cp_ids = {
+        str((row.get("model_info") or {}).get("id") or "")
+        for row in rows
+        if isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and not (row.get("model_info") or {}).get("blocked")
+        and (row.get("model_info") or {}).get("id")
+    }
+    blocked_retained = {
+        str(dep_id)
+        for dep_id in (previous_ids or ())
+        if str(dep_id) in (all_cp_ids - live_cp_ids)
+    }
+    if not live_cp_ids:
+        if probe_status is not None:
+            # Only treat an empty result as observed when no CLIProxy deployments exist at all;
+            # when all CLIProxy deployments are temporarily blocked, the live OAuth probe did not run.
+            probe_status["observed"] = not all_cp_ids
+        return blocked_retained
+    retained = {str(dep_id) for dep_id in (previous_ids or ()) if str(dep_id) in live_cp_ids}
+    try:
+        quotas = probe_cliproxy_oauth_quotas(settings.home)
+        owners = cliproxy_model_owners(settings.cliproxy_base, settings.cpkey)
+    except Exception:
+        if probe_status is not None:
+            probe_status["observed"] = False
+        return retained | blocked_retained
+    if probe_status is not None:
+        codex_checked = int(((quotas or {}).get("codex") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
+        claude_checked = int(((quotas or {}).get("claude") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
+        probe_status["observed"] = bool(owners) and (codex_checked > 0 or claude_checked > 0)
+    return (
+        oauth_exhausted_deployment_ids(
+            rows, quotas, owners, credential=credential, previous_ids=retained
+        )
+        | blocked_retained
+    )
+
+
+OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
+
+
+def _parse_iso_timestamp(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
+    """Read the freshest persisted OAuth exhaustion observation across quota file and state.json."""
+    obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
+    state_dict = state if isinstance(state, dict) else {}
+    has_obs = isinstance(obs, dict) and isinstance(obs.get("oauth_exhausted_deployments"), list)
+    state_raw = state_dict.get("oauth_exhausted_deployments") or ()
+    if not has_obs:
+        return sorted({str(dep) for dep in state_raw if dep})
+    obs_ts = _parse_iso_timestamp(obs.get("checked_at"))
+    state_ts = _parse_iso_timestamp(state_dict.get("checked_at"))
+    if state_ts is not None and (obs_ts is None or state_ts > obs_ts):
+        # A newer state.json supersedes an older quota observation file (for example
+        # if writing oauth-quota-state.json failed before save_state() succeeded).
+        return sorted({str(dep) for dep in state_raw if dep})
+    return sorted({str(dep) for dep in obs["oauth_exhausted_deployments"] if dep})
+
+
+def _save_oauth_quota_ids(home: Path, deployments) -> bool:
+    """Persist live OAuth exhaustion separately from state.json; return write success."""
+    return bool(jsonstore.write_atomic(
+        Path(home) / OAUTH_QUOTA_STATE_FILE,
+        {
+            "oauth_exhausted_deployments": sorted({str(dep) for dep in deployments if dep}),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        },
+    ))
+
+
 def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
     *, classifier_demand_rpm: float | None = None,
+    oauth_exhausted=None,
+    oauth_exhausted_deployments=None,
 ):
     """Atomically persist the validated fingerprint, scores and compiled role/tier map."""
     state = {
@@ -597,6 +698,10 @@ def save_state(
             }
             for router, tier_map in tiers.items()
         }
+    if oauth_exhausted:
+        state["oauth_exhausted"] = sorted(set(oauth_exhausted))
+    if oauth_exhausted_deployments:
+        state["oauth_exhausted_deployments"] = sorted(set(oauth_exhausted_deployments))
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
     jsonstore.write_atomic(path, state)
@@ -1538,6 +1643,29 @@ def _run_locked(args, settings: Settings) -> int:
             print(json.dumps({"error": str(error), "result": "quality_evidence_refused"}))
             return 1
     state = load_json(state_path)
+    previous_oauth_exhausted = sorted(
+        str(name) for name in (state.get("oauth_exhausted") or ()) if name
+    )
+    previous_oauth_deployments = sorted(
+        str(dep) for dep in (state.get("oauth_exhausted_deployments") or ()) if dep
+    )
+    previous_oauth_probe_ids = _load_oauth_quota_ids(settings.home, state)
+    oauth_probe_status: dict = {}
+    oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(
+        rows, settings, previous_ids=previous_oauth_probe_ids,
+        probe_status=oauth_probe_status,
+    )
+    oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
+    oauth_quota_saved = True
+    if args.apply and oauth_probe_status.get("observed"):
+        oauth_quota_saved = _save_oauth_quota_ids(settings.home, oauth_exhausted_deployments)
+    oauth_exhausted_groups = sorted(
+        unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
+    )
+    oauth_drift = (
+        oauth_exhausted_groups != previous_oauth_exhausted
+        or oauth_exhausted_deployments != previous_oauth_deployments
+    )
     retirement_drift = bool(excluded_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
@@ -1566,9 +1694,10 @@ def _run_locked(args, settings: Settings) -> int:
         and not classifier_drift(
             rows, managed_routers, catalog,
             unhealthy_groups=unhealthy_decisions,
-            cooled_ids=cooled_ids,
+            cooled_ids=set(cooled_ids) | set(oauth_exhausted_ids),
             min_rpm=state.get("classifier_demand_rpm"),
         )
+        and not oauth_drift
         and not retirement_drift
         and not alias_drift
         and not routing_suffix_drift
@@ -1905,8 +2034,9 @@ def _run_locked(args, settings: Settings) -> int:
     # Availability is a constraint of the role program too, not only of tier
     # membership. A blocked or cooled group must not set a role floor or win a
     # role on price; it is compiled to x=0 before any solve.
-    units = live_units(rows, cooled_ids)
-    unavailable = unavailable_groups(rows, cooled_ids)
+    effective_cooled = set(cooled_ids) | set(oauth_exhausted_ids)
+    units = live_units(rows, effective_cooled)
+    unavailable = unavailable_groups(rows, effective_cooled)
     clock.mark("effort")
 
     # Link the measured population before any role is solved. Routing eligibility
@@ -2480,7 +2610,7 @@ def _run_locked(args, settings: Settings) -> int:
     for candidate in (
         [] if frozen_quality is not None else decision_candidates(
             rows, catalog, decision_scores,
-            cooled_ids=cooled_ids,
+            cooled_ids=effective_cooled,
             min_rpm=min_classifier_rpm,
             unhealthy_groups=unhealthy_decisions,
         )
@@ -2500,7 +2630,7 @@ def _run_locked(args, settings: Settings) -> int:
             rows, candidates, budget[2], unavailable=unavailable,
             quality_floors=quality_floors,
             min_rpm=min_classifier_rpm,
-            cooled_ids=cooled_ids,
+            cooled_ids=effective_cooled,
         )
         classifier = {
             "type": "llm",
@@ -2555,6 +2685,8 @@ def _run_locked(args, settings: Settings) -> int:
         # False when Redis answered; True when the lookup failed open
         # and cooldown was not compiled as availability 0 this tick.
         "no_cooldown_evidence": not cooldown_evidence,
+        "oauth_exhausted": oauth_exhausted_groups,
+        **({} if oauth_quota_saved else {"oauth_quota_persist_failed": True}),
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already
@@ -2821,6 +2953,8 @@ def _run_locked(args, settings: Settings) -> int:
             save_state(
                 state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
                 classifier_demand_rpm=min_classifier_rpm,
+                oauth_exhausted=oauth_exhausted_groups,
+                oauth_exhausted_deployments=oauth_exhausted_deployments,
             )
             replan_path.unlink(missing_ok=True)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
@@ -2862,7 +2996,7 @@ def _run_locked(args, settings: Settings) -> int:
                     unavailable=unavailable,
                     quality_floors=quality_floors,
                     min_rpm=min_classifier_rpm,
-                    cooled_ids=cooled_ids,
+                    cooled_ids=effective_cooled,
                 )
                 classifier = {
                     "type": "llm",
@@ -2963,6 +3097,8 @@ def _run_locked(args, settings: Settings) -> int:
         save_state(
             state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
             classifier_demand_rpm=min_classifier_rpm,
+            oauth_exhausted=oauth_exhausted_groups,
+            oauth_exhausted_deployments=oauth_exhausted_deployments,
         )
         replan_path.unlink(missing_ok=True)
     if args.smoke:

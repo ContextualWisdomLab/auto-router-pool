@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1451,6 +1452,9 @@ def probe_codex_oauth_quota(
     )
     open_fn = opener or urllib.request.urlopen
     accounts: list[dict] = []
+    paid_present = False
+    unverified = 0
+    unverified_paid = 0
     for path in sorted(oauth_dir.iterdir(), key=lambda p: p.name):
         if not path.is_file() or not path.name.endswith(".json"):
             continue
@@ -1468,6 +1472,7 @@ def probe_codex_oauth_quota(
         expired = _parse_iso(data.get("expired"))
         if expired is not None and expired <= now_dt:
             continue
+        file_plan = str(data.get("plan_type") or "").strip().lower()
         headers = {
             "Authorization": "Bearer " + token,
             "User-Agent": CODEX_USAGE_USER_AGENT,
@@ -1482,17 +1487,44 @@ def probe_codex_oauth_quota(
                 body = response.read() if hasattr(response, "read") else b""
         except urllib.error.HTTPError as error:
             error.close()
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
         except (OSError, urllib.error.URLError, TimeoutError):
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
         try:
             payload = json.loads(body.decode("utf-8", "replace")) if body else {}
         except ValueError:
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
         if not isinstance(payload, dict):
+            unverified += 1
+            if file_plan != "free":
+                unverified_paid += 1
+            if file_plan not in ("", "free"):
+                paid_present = True
             continue
+        raw_payload_plan = str(payload.get("plan_type") or "").strip().lower()
+        plan_type = raw_payload_plan or file_plan
+        if plan_type not in ("", "free"):
+            paid_present = True
         rate_limit = payload.get("rate_limit")
         if not isinstance(rate_limit, dict):
+            unverified += 1
+            if plan_type != "free":
+                unverified_paid += 1
             continue
         primary = rate_limit.get("primary_window")
         if not isinstance(primary, dict):
@@ -1500,17 +1532,48 @@ def probe_codex_oauth_quota(
         model_usage = payload.get("model_usage")
         if not isinstance(model_usage, dict):
             model_usage = {}
-        plan_type = str(payload.get("plan_type") or data.get("plan_type") or "").strip().lower()
+        raw_allowed = rate_limit.get("allowed")
+        raw_limit_reached = rate_limit.get("limit_reached")
+        used_percent = primary.get("used_percent")
+        has_allowed = isinstance(raw_allowed, bool)
+        has_limit_reached = isinstance(raw_limit_reached, bool)
+        has_used_percent = (
+            isinstance(used_percent, (int, float))
+            and not isinstance(used_percent, bool)
+            and math.isfinite(used_percent)
+        )
+        if not (has_allowed or has_limit_reached or has_used_percent):
+            # Missing quota fields are inconclusive, not proof of exhaustion.
+            unverified += 1
+            if plan_type != "free":
+                unverified_paid += 1
+            continue
+        allowed = (
+            raw_allowed
+            if has_allowed
+            else (not raw_limit_reached if has_limit_reached else float(used_percent) < 100.0)
+        )
+        limit_reached = (
+            raw_limit_reached
+            if has_limit_reached
+            else (float(used_percent) >= 100.0 if has_used_percent else not allowed)
+        )
         accounts.append({
             "file": path.name,
             "plan_type": plan_type,
-            "allowed": bool(rate_limit.get("allowed")),
-            "limit_reached": bool(rate_limit.get("limit_reached")),
-            "used_percent": primary.get("used_percent"),
+            "allowed": allowed,
+            "limit_reached": limit_reached,
+            "used_percent": used_percent if has_used_percent else None,
             "reset_at": primary.get("reset_at"),
             "model_usage": model_usage,
         })
-    return {"accounts": accounts, "checked": len(accounts)}
+    return {
+        "accounts": accounts,
+        "checked": len(accounts),
+        "paid_present": paid_present,
+        "unverified": unverified,
+        "unverified_paid": unverified_paid,
+    }
 
 
 def probe_claude_oauth_quota(
@@ -1532,6 +1595,7 @@ def probe_claude_oauth_quota(
     )
     open_fn = opener or urllib.request.urlopen
     accounts: list[dict] = []
+    unverified = 0
     for path in sorted(oauth_dir.iterdir(), key=lambda p: p.name):
         if not path.is_file() or not path.name.endswith(".json"):
             continue
@@ -1564,14 +1628,18 @@ def probe_claude_oauth_quota(
                 body = response.read() if hasattr(response, "read") else b""
         except urllib.error.HTTPError as error:
             error.close()
+            unverified += 1
             continue
         except (OSError, urllib.error.URLError, TimeoutError):
+            unverified += 1
             continue
         try:
             payload = json.loads(body.decode("utf-8", "replace")) if body else {}
         except ValueError:
+            unverified += 1
             continue
         if not isinstance(payload, dict):
+            unverified += 1
             continue
         windows: dict[str, dict] = {}
         limit_reached = False
@@ -1590,6 +1658,7 @@ def probe_claude_oauth_quota(
             if float(util) >= 100.0 and (resets_dt is None or resets_dt > now_dt):
                 limit_reached = True
         if not windows:
+            unverified += 1
             continue
         accounts.append({
             "file": path.name,
@@ -1597,7 +1666,7 @@ def probe_claude_oauth_quota(
             "limit_reached": limit_reached,
             "windows": windows,
         })
-    return {"accounts": accounts, "checked": len(accounts)}
+    return {"accounts": accounts, "checked": len(accounts), "unverified": unverified}
 
 
 def probe_cliproxy_oauth_quotas(
@@ -1640,7 +1709,15 @@ def _codex_upstream_available(
         acct for acct in accounts
         if isinstance(acct, dict) and str(acct.get("plan_type") or "").lower() not in ("", "free")
     ]
-    pool = paid if paid else [acct for acct in accounts if isinstance(acct, dict)]
+    paid_present = (
+        bool(codex.get("paid_present"))
+        or bool(paid)
+        or int(codex.get("unverified_paid") or 0) > 0
+    )
+    # If any paid or unverified unknown-plan account exists (even if its quota probe
+    # errored or was inconclusive), never fall back to a free account as proof that
+    # paid Codex models are available.
+    pool = paid if paid_present else [acct for acct in accounts if isinstance(acct, dict)]
     for acct in pool:
         if not acct.get("allowed") or acct.get("limit_reached"):
             continue
@@ -1659,8 +1736,32 @@ def _codex_upstream_available(
     return None
 
 
+_CLAUDE_MODEL_WINDOW_FAMILIES = ("opus", "sonnet", "haiku")
+
+
+def _claude_window_applies(window_key: str, upstream: str) -> bool:
+    """Return whether a Claude OAuth quota window governs ``upstream``.
+
+    All-model windows (such as ``five_hour`` and ``seven_day``) govern every
+    Claude deployment. Model-family windows (such as ``seven_day_sonnet`` or
+    ``seven_day_opus``) govern only deployments of that family so a Sonnet-only
+    weekly cap never marks Opus deployments exhausted.
+    """
+    lowered_key = str(window_key or "").lower()
+    lowered_model = str(upstream or "").lower()
+    for family in _CLAUDE_MODEL_WINDOW_FAMILIES:
+        if lowered_key.endswith("_" + family) or f"_{family}_" in lowered_key:
+            return family in lowered_model
+    return True
+
+
 def _claude_upstream_available(
-    upstream: str, owner: str | None, quota: dict | None, now_dt: datetime | None = None
+    upstream: str,
+    owner: str | None,
+    quota: dict | None,
+    now_dt: datetime | None = None,
+    *,
+    model_scoped: bool = False,
 ) -> dict | None:
     """Return upstream quota evidence if a native Claude OAuth account is open."""
     if owner != "anthropic" or "/" in upstream or not isinstance(quota, dict):
@@ -1678,17 +1779,30 @@ def _claude_upstream_available(
         windows = acct.get("windows")
         if isinstance(windows, dict) and windows:
             still_limited = False
-            for win in windows.values():
+            any_window_capped = False
+            for win_key, win in windows.items():
                 if not isinstance(win, dict):
                     continue
                 util = win.get("utilization")
                 if not isinstance(util, (int, float)) or isinstance(util, bool):
+                    continue
+                if float(util) >= 100.0:
+                    any_window_capped = True
+                if model_scoped and not _claude_window_applies(win_key, upstream):
                     continue
                 resets_dt = _parse_iso(win.get("resets_at"))
                 if float(util) >= 100.0 and (resets_dt is None or resets_dt > current):
                     still_limited = True
                     break
             if still_limited:
+                continue
+            if (
+                (acct.get("allowed") is False and not acct.get("limit_reached"))
+                or (
+                    not any_window_capped
+                    and (acct.get("allowed") is False or bool(acct.get("limit_reached")))
+                )
+            ):
                 continue
         elif not acct.get("allowed") or acct.get("limit_reached"):
             continue
@@ -1701,14 +1815,145 @@ def _claude_upstream_available(
 
 
 def _upstream_quota_available(
-    upstream: str, owner: str | None, quota: dict | None, now_dt: datetime | None = None
+    upstream: str,
+    owner: str | None,
+    quota: dict | None,
+    now_dt: datetime | None = None,
+    *,
+    model_scoped: bool = False,
 ) -> dict | None:
     """Return live upstream quota proof that a native OAuth provider already reset."""
     if owner == "openai":
         return _codex_upstream_available(upstream, owner, quota)
     if owner == "anthropic":
-        return _claude_upstream_available(upstream, owner, quota, now_dt=now_dt)
+        return _claude_upstream_available(
+            upstream, owner, quota, now_dt=now_dt, model_scoped=model_scoped
+        )
     return None
+
+
+def oauth_exhausted_deployment_ids(
+    rows: list[dict],
+    quotas: dict | None,
+    model_owners: dict[str, str] | None,
+    *,
+    credential: str | None = None,
+    now_dt: datetime | None = None,
+    previous_ids=(),
+) -> set[str]:
+    """Deployment ids whose native CLIProxyAPI OAuth provider has zero open accounts.
+
+    Compiles confirmed upstream OAuth exhaustion into the same transient
+    availability ``x = 0`` constraint as a cooldown without writing persistent
+    DB block flags. A provider whose quota probe checked zero accounts never
+    invents new exhaustion; if ``previous_ids`` records previously confirmed
+    exhaustion for live unblocked CLIProxy deployments, those ids are retained
+    across transient probe failures until a live check (``checked >= 1``)
+    observes an open account.
+    """
+    cred = (
+        os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+        if credential is None else str(credential).strip()
+    )
+    previous = {str(dep_id) for dep_id in (previous_ids or ()) if dep_id}
+    live_cp_rows: list[tuple[str, str]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        params = row.get("litellm_params") or {}
+        info = row.get("model_info") or {}
+        if params.get("litellm_credential_name") != cred or info.get("blocked"):
+            continue
+        dep_id = info.get("id")
+        if not isinstance(dep_id, str) or not dep_id:
+            continue
+        upstream = str(params.get("model") or "").split("/", 1)[-1]
+        if not upstream or "/" in upstream:
+            continue
+        live_cp_rows.append((dep_id, upstream))
+    if not live_cp_rows:
+        return set()
+    if not isinstance(quotas, dict) or not isinstance(model_owners, dict) or not model_owners:
+        return {dep_id for dep_id, _ in live_cp_rows if dep_id in previous}
+    def _has_quota_evidence(owner: str) -> bool:
+        section_key = "codex" if owner == "openai" else "claude"
+        section = quotas.get(section_key)
+        if not isinstance(section, dict) or int(section.get("checked") or 0) < 1:
+            return False
+        accts = section.get("accounts")
+        if not isinstance(accts, list) or not accts:
+            return False
+        if owner == "openai" and (
+            bool(section.get("paid_present"))
+            or int(section.get("unverified_paid") or 0) > 0
+        ):
+            relevant = [
+                acct for acct in accts
+                if isinstance(acct, dict)
+                and str(acct.get("plan_type") or "").lower() not in ("", "free")
+            ]
+        else:
+            relevant = [acct for acct in accts if isinstance(acct, dict)]
+        for acct in relevant:
+            if owner == "openai":
+                if (
+                    isinstance(acct.get("allowed"), bool)
+                    or isinstance(acct.get("limit_reached"), bool)
+                    or (
+                        isinstance(acct.get("used_percent"), (int, float))
+                        and not isinstance(acct.get("used_percent"), bool)
+                        and math.isfinite(acct["used_percent"])
+                    )
+                    or (isinstance(acct.get("model_usage"), dict) and bool(acct["model_usage"]))
+                ):
+                    return True
+            else:
+                if (
+                    (isinstance(acct.get("windows"), dict) and bool(acct["windows"]))
+                    or isinstance(acct.get("allowed"), bool)
+                    or isinstance(acct.get("limit_reached"), bool)
+                ):
+                    return True
+        return False
+
+    def _has_unverified_account(owner: str) -> bool:
+        section_key = "codex" if owner == "openai" else "claude"
+        section = quotas.get(section_key)
+        if not isinstance(section, dict):
+            return False
+        if owner == "openai" and (
+            bool(section.get("paid_present"))
+            or int(section.get("unverified_paid") or 0) > 0
+        ):
+            return int(section.get("unverified_paid") or 0) > 0
+        return int(section.get("unverified") or 0) > 0
+
+    provider_verified = {
+        owner: _has_quota_evidence(owner)
+        for owner in CLIPROXY_NATIVE_OAUTH_OWNERS
+    }
+    exhausted: set[str] = set()
+    for dep_id, upstream in live_cp_rows:
+        owner = model_owners.get(upstream)
+        if not owner:
+            # Missing owner in a partial /models response must not erase prior exhaustion.
+            if dep_id in previous:
+                exhausted.add(dep_id)
+            continue
+        if owner not in CLIPROXY_NATIVE_OAUTH_OWNERS:
+            continue
+        if not provider_verified.get(owner, False):
+            if dep_id in previous:
+                exhausted.add(dep_id)
+            continue
+        if _upstream_quota_available(
+            upstream, owner, quotas, now_dt=now_dt, model_scoped=True
+        ) is None:
+            # Do not declare brand-new provider exhaustion while another eligible
+            # account for that provider failed its probe and may still be open.
+            if not _has_unverified_account(owner) or dep_id in previous:
+                exhausted.add(dep_id)
+    return exhausted
 
 
 def probe_cliproxy_cooldown(

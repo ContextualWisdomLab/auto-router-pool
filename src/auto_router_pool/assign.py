@@ -50,7 +50,11 @@ def _scores(rung: dict) -> dict:
     invented, and it is compared against itself only. Nothing here averages two
     dimensions into one.
     """
-    return rung.get("dims") or {"intel": rung["index"]}
+    dims = rung.get("dims")
+    if dims:
+        return dims
+    index = rung.get("index")
+    return {"intel": index} if index is not None else {}
 
 
 def _vector(value, fill=0.0) -> dict:
@@ -231,7 +235,7 @@ def efficiency(entry: dict) -> tuple[float, float]:
     blended run is cheap. A zero index has no meaningful ratio and is capped.
     """
     index = entry.get("index") or 0
-    if index <= 0:
+    if index <= 0 or entry.get("price_measured") is False:
         return (float("inf"), float("inf"))
     return ((entry.get("in") or 0) / index, (entry.get("out") or 0) / index)
 
@@ -260,30 +264,47 @@ def _rungs(
             index = None
         raw_dims = entry.get("dims") or {}
         if allow_indexless:
-            # Skip if any required dimension is missing entirely
-            if dimensions and not all(name in raw_dims for name in dimensions):
-                continue
-            if any(
-                isinstance(raw_dims.get(name), bool)
-                or not isinstance(raw_dims.get(name), (int, float))
-                or not isfinite(raw_dims[name])
-                for name in (dimensions or ())
-                if name in raw_dims
-            ):
-                continue
-            dims = {
-                name: float(raw_dims[name])
-                for name in (dimensions or ())
-                if name in raw_dims
-            }
+            if dimensions is not None:
+                # Skip if any required dimension is missing entirely
+                if dimensions and not all(name in raw_dims for name in dimensions):
+                    continue
+                if any(
+                    isinstance(raw_dims.get(name), bool)
+                    or not isinstance(raw_dims.get(name), (int, float))
+                    or not isfinite(raw_dims[name])
+                    for name in dimensions
+                    if name in raw_dims
+                ):
+                    continue
+                dims = {
+                    name: float(raw_dims[name])
+                    for name in dimensions
+                    if name in raw_dims
+                }
+            else:
+                dims = {
+                    name: float(value)
+                    for name, value in raw_dims.items()
+                    if not isinstance(value, bool)
+                    and isinstance(value, (int, float))
+                    and isfinite(value)
+                }
+                if index is None and not dims:
+                    continue
         else:
             dims = {name: float(value) for name, value in raw_dims.items()}
+        raw_in = entry.get("in")
+        raw_out = entry.get("out")
+        in_measured = isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and isfinite(raw_in)
+        out_measured = isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and isfinite(raw_out)
+        price_measured = in_measured and out_measured
         rungs.append(
             {
                 "effort": effort,
                 "index": index,
-                "in": entry.get("in") or 0,
-                "out": entry.get("out") or 0,
+                "in": float(raw_in) if in_measured else 0,
+                "out": float(raw_out) if out_measured else 0,
+                "price_measured": price_measured,
                 # The linked task vector travels with the rung, so every
                 # program below can constrain each construct separately. The
                 # raw task scores stay on the ladder untouched.
@@ -1176,7 +1197,7 @@ def roles(ladders: dict, previous: dict | None = None,
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
-            effort_support=None) -> list[tuple]:
+            effort_support=None, allow_indexless: bool | None = None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -1225,6 +1246,8 @@ def members(ladders: dict, floor, mix=None, allow=None,
     ceil = None if ceiling is None else _vector(ceiling)
     drawn = []
     unavailable = set(unavailable or ())
+    free_set = set(free_models or ())
+    indexless_ok = ("intel" not in asked) if allow_indexless is None else bool(allow_indexless)
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
             continue
@@ -1238,7 +1261,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     "reason": "availability_zero",
                 })
             continue
-        rungs = _rungs(variants or {})
+        rungs = _rungs(variants or {}, allow_indexless=indexless_ok)
         if admit is not None:
             reasons = admit(name)
             if reasons:
@@ -1261,6 +1284,12 @@ def members(ladders: dict, floor, mix=None, allow=None,
         for rung in rungs:
             if supported is not None and rung["effort"] not in supported:
                 unsupported = True
+                continue
+            if (
+                not rung.get("price_measured", True)
+                and name not in free_set
+            ):
+                missing.add("price")
                 continue
             scores = _scores(rung)
             absent = [dimension for dimension in asked if dimension not in scores]
@@ -1287,7 +1316,11 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 for dimension in ceil
             ):
                 continue
-            if caps and not _within_caps(rung, caps):
+            if (
+                caps
+                and not (name in free_set and (rung.get("index") or 0) > 0)
+                and not _within_caps(rung, caps)
+            ):
                 capped = True
                 continue
             eligible.append(rung)
@@ -1328,8 +1361,16 @@ def members(ladders: dict, floor, mix=None, allow=None,
         if caps:
             for index, axis in enumerate(("in", "out")):
                 key = "cap:" + axis
-                dimensions[key] = [-efficiency(rung)[index] if rung["index"] > 0 else 0.0
-                                   for rung in rungs]
+                dimensions[key] = [
+                    0.0
+                    if (name in free_set and (rung.get("index") or 0) > 0)
+                    else (
+                        -efficiency(rung)[index]
+                        if (rung.get("index") or 0) > 0 and rung.get("price_measured", True)
+                        else 0.0
+                    )
+                    for rung in rungs
+                ]
                 floors[key] = -caps[index]
         goal = optimize.Goal(
             names=[rung["effort"] for rung in rungs],
@@ -1339,8 +1380,12 @@ def members(ladders: dict, floor, mix=None, allow=None,
             dims=dimensions, floors=floors,
             banned=[
                 (supported is not None and rung["effort"] not in supported)
+                or (
+                    not rung.get("price_measured", True)
+                    and name not in free_set
+                )
                 or any(dimension not in _scores(rung) for dimension in asked)
-                or bool(caps and rung["index"] <= 0)
+                or bool(caps and (rung.get("index") or 0) <= 0)
                 for rung in rungs
             ],
         )
@@ -1454,9 +1499,11 @@ def place(models, ladders: dict, band=None, mix=None,
     }
     if not rated:
         return empty
+    free_set = set(free_models or ())
     candidates = [
         rung for model in rated for rung in rungs[model]
         if all(name in _scores(rung) for name in dimensions)
+        and (rung.get("price_measured", True) or model in free_set)
     ]
     if not candidates:
         return {**empty, "skipped": list(rated)}
@@ -1467,7 +1514,9 @@ def place(models, ladders: dict, band=None, mix=None,
     }
     placements = dict(members(
         {model: ladders[model] for model in rated}, floor, mix,
+        free_models=free_models,
         effort_support=effort_support,
+        allow_indexless=False,
     ))
     chosen = {
         model: next(rung for rung in rungs[model] if rung["effort"] == effort)
@@ -1517,6 +1566,8 @@ def grow(
     constraints=None,
     unavailable=(),
     effort_support=None,
+    tier_dimensions: dict | None = None,
+    quality_floors: dict | None = None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -1531,8 +1582,13 @@ def grow(
     optimum is every model that satisfies the constraints -- the roster decides
     how wide a tier gets. ``limit`` exists only for callers that want less.
     """
-    rungs = {
-        name: _rungs(variants or {}) for name, variants in (ladders or {}).items()
+    indexed_rungs = {
+        name: _rungs(variants or {})
+        for name, variants in (ladders or {}).items()
+    }
+    all_rungs = {
+        name: _rungs(variants or {}, allow_indexless=True)
+        for name, variants in (ladders or {}).items()
     }
     grown = {}
     # ``admit`` is called as ``admit(tier, model)``; a contract is per tier.
@@ -1548,34 +1604,66 @@ def grow(
                 and ((levels := (effort_support or {}).get(model)) is None
                      or effort in levels)
             ]
-        if not rungs or (limit is not None and len(kept) >= limit):
+        if not all_rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
             continue
 
         placed = []
+        placed_any = []
         window = None
         for model, effort in kept:
-            here = next(
-                (r for r in (rungs.get(model) or []) if r["effort"] == effort), None
+            here_indexed = next(
+                (r for r in (indexed_rungs.get(model) or []) if r["effort"] == effort), None
             )
-            if here is not None:
-                placed.append(here)
+            if here_indexed is not None:
+                placed.append(here_indexed)
+            here_any = next(
+                (r for r in (all_rungs.get(model) or []) if r["effort"] == effort), None
+            )
+            if here_any is not None:
+                placed_any.append(here_any)
             if windows and model in windows:
                 window = windows[model] if window is None else min(window, windows[model])
-        if not placed:
+        if not placed_any:
             grown[tier] = kept
             continue
 
-        dimensions = sorted({name for rung in placed for name in _scores(rung)})
+        declared = set((tier_dimensions or {}).get(tier) or ())
+        quality_keys = set((quality_floors or {}).keys())
+        extra_quality = quality_keys - declared - {"intel"}
+        dim_source = placed_any if declared else (placed or placed_any)
+        dimensions = sorted({name for rung in dim_source for name in _scores(rung)})
+        if declared:
+            scoped = [name for name in dimensions if name in declared or name in quality_keys]
+            non_quality = [name for name in dimensions if name not in extra_quality]
+            if any(name in declared for name in scoped):
+                dimensions = scoped
+            elif non_quality == ["intel"]:
+                dimensions = [name for name in dimensions if name == "intel" or name in quality_keys]
+            elif non_quality:
+                grown[tier] = kept
+                continue
         steps = bands_for(ladders, dimensions, band)
-        # The cell is the intersection of the members' own measured floors, one
-        # coordinate at a time: a candidate must sit inside every dimension of
-        # the tier, which is what "same score" means for a vector.
+        # The cell is the intersection of all kept members' own measured floors
+        # (including kept indexless members), one coordinate at a time: a candidate
+        # must sit inside every dimension of the tier, which is what "same score"
+        # means for a vector.
         target = {
-            name: min(_scores(rung)[name] for rung in placed if name in _scores(rung))
+            name: min(_scores(rung)[name] for rung in placed_any if name in _scores(rung))
             for name in dimensions
+            if any(name in _scores(rung) for rung in placed_any)
         }
         target = {name: value for name, value in target.items() if value is not None}
+        if quality_floors:
+            for metric, threshold in quality_floors.items():
+                if metric in extra_quality:
+                    # Independent quality floors outside declared tier axes and
+                    # the aggregate "intel" axis stay at their configured
+                    # threshold instead of ratcheting to a higher seed score.
+                    target[metric] = threshold
+                else:
+                    existing = target.get(metric)
+                    target[metric] = threshold if existing is None else max(existing, threshold)
         have = {model for model, _ in kept}
         # Growth is the same membership program over the same cell: the floor is
         # the tier's own vector, the band is each dimension's measured step, and
@@ -1590,13 +1678,19 @@ def grow(
         # cap as the initial admission: without it, a candidate the cap excluded
         # could re-enter here because it meets the score cell.
         cap = caps(tier) if callable(caps) else None
+        ceiling = {
+            name: target[name] + steps.get(name, 0.0)
+            for name in target
+            if name in dimensions and name not in extra_quality
+        } or None
         extra = members(
             rest, target, mix,
             allow=(lambda model: allow(tier, model)) if allow else None,
             free_models=free_models, slack=0.0,
-            ceiling={name: target[name] + steps.get(name, 0.0) for name in target},
+            ceiling=ceiling,
             caps=cap,
             effort_support=effort_support,
+            unavailable=unavailable,
             admit=(
                 (lambda model, t=tier: per_tier_admit(t, model))
                 if per_tier_admit else None
@@ -1617,7 +1711,7 @@ def grow(
                         continue
                     rung = next(
                         (
-                            entry for entry in rungs.get(model, [])
+                            entry for entry in all_rungs.get(model, [])
                             if entry["effort"] == effort
                         ),
                         None,

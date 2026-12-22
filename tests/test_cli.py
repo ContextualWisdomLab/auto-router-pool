@@ -1739,10 +1739,6 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(output["tier_plan"]["task_scale"]["auto"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LiveFallbackDispatchTest(unittest.TestCase):
     """The host wrapper is now a flag, so only one script has to be scheduled."""
 
@@ -1786,4 +1782,126 @@ class LiveFallbackDispatchTest(unittest.TestCase):
             cli.run(cli.parse_args(["--live-fallbacks", "--env-file", str(env)]))
 
         self.assertNotIn("--apply", seen["argv"])
+
+
+class OAuthStateTest(unittest.TestCase):
+    def test_save_state_persists_and_clears_oauth_exhausted(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "auto-pool-state.json"
+            cli.save_state(
+                path, "fp-1", {"m": "h"},
+                oauth_exhausted=["gpt-6-astra", "claude-opus-5-5"],
+                oauth_exhausted_deployments=["dep-2", "dep-1"],
+            )
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["oauth_exhausted"], ["claude-opus-5-5", "gpt-6-astra"])
+            self.assertEqual(saved["oauth_exhausted_deployments"], ["dep-1", "dep-2"])
+
+            cli.save_state(
+                path, "fp-1", {"m": "h"},
+                oauth_exhausted=[],
+                oauth_exhausted_deployments=[],
+            )
+            cleared = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("oauth_exhausted", cleared)
+            self.assertNotIn("oauth_exhausted_deployments", cleared)
+
+    def test_cliproxy_oauth_exhausted_ids_retains_previous_ids_on_probe_exception(self):
+        from unittest import mock
+
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": cli.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+        ]
+        settings = cli.Settings()
+        with mock.patch("auto_router_pool.cli.probe_cliproxy_oauth_quotas", side_effect=OSError("timeout")):
+            retained = cli.cliproxy_oauth_exhausted_ids(
+                rows, settings, previous_ids=["dep-claude", "dep-gone"]
+            )
+            empty = cli.cliproxy_oauth_exhausted_ids(rows, settings)
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertEqual(empty, set())
+
+
+
+class OAuthQuotaStateSeparationTest(unittest.TestCase):
+    def test_oauth_quota_observation_persists_independently_of_state_fingerprint(self):
+        import json, tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            state_path = home_path / "state.json"
+            state = {
+                "fingerprint": "fp-old",
+                "scores": {},
+                "checked_at": "2026-12-21T00:00:00+00:00",
+                "oauth_exhausted_deployments": ["dep-state"],
+            }
+            state_path.write_text(json.dumps(state))
+            # Before any quota state file exists, fall back to state.json (non-empty).
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, state), ["dep-state"])
+            # Saving a confirmed exhaustion writes oauth-quota-state.json without touching state.json.
+            self.assertTrue(cli._save_oauth_quota_ids(home_path, ["dep-d"]))
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, state), ["dep-d"])
+            self.assertEqual(cli.load_json(state_path)["fingerprint"], "fp-old")
+            self.assertEqual(cli.load_json(state_path)["oauth_exhausted_deployments"], ["dep-state"])
+            # A newer state.json timestamp supersedes an older quota observation file
+            # (for example if quota file write failed before save_state() succeeded).
+            newer_state = {
+                "checked_at": "2099-01-01T00:00:00+00:00",
+                "oauth_exhausted_deployments": ["dep-newer"],
+            }
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, newer_state), ["dep-newer"])
+            # Write failure returns False to caller.
+            with mock.patch("auto_router_pool.cli.jsonstore.write_atomic", return_value=False):
+                self.assertFalse(cli._save_oauth_quota_ids(home_path, ["dep-x"]))
+
+    def test_failed_oauth_probe_sets_observed_false_so_stale_ids_are_not_restamped(self):
+        from unittest import mock
+        rows = [{
+            "model_name": "claude-opus-5-5",
+            "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": cli.CLIPROXY_CREDENTIAL},
+            "model_info": {"id": "dep-claude", "blocked": False},
+        }]
+        status = {}
+        with mock.patch("auto_router_pool.cli.probe_cliproxy_oauth_quotas", side_effect=OSError("timeout")):
+            retained = cli.cliproxy_oauth_exhausted_ids(
+                rows, cli.Settings(), previous_ids=["dep-claude"], probe_status=status,
+            )
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertFalse(status.get("observed"))
+
+    def test_all_blocked_cliproxy_deployments_retain_previous_ids_and_do_not_observe_empty(self):
+        rows = [{
+            "model_name": "claude-opus-5-5",
+            "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": cli.CLIPROXY_CREDENTIAL},
+            "model_info": {"id": "dep-claude", "blocked": True},
+        }]
+        status = {}
+        retained = cli.cliproxy_oauth_exhausted_ids(
+            rows, cli.Settings(), previous_ids=["dep-claude", "dep-removed"], probe_status=status,
+        )
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertFalse(status.get("observed"))
+        # When no CLIProxy deployments exist at all, empty result IS observed.
+        empty_status = {}
+        empty_result = cli.cliproxy_oauth_exhausted_ids(
+            [], cli.Settings(), previous_ids=["dep-claude"], probe_status=empty_status,
+        )
+        self.assertEqual(empty_result, set())
+        self.assertTrue(empty_status.get("observed"))
+
+
+if __name__ == "__main__":
+    unittest.main()
 

@@ -1436,6 +1436,11 @@ def routers(
                 constraints=constraints,
                 unavailable=unavailable,
                 effort_support=effort_support,
+                tier_dimensions={
+                    tier: _canonical(dims, merged)
+                    for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
+                },
+                quality_floors=quality_floors,
             )
             for name, tier_map in maps.items()
         }
