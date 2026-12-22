@@ -98,7 +98,9 @@ from .pool import (
     flaky_deployments,
     group_state,
     input_window,
+    classifier_demand_rpm,
     pick_classifier,
+    select_classifier,
     pick_default,
     pick_micro,
     live_units,
@@ -118,6 +120,7 @@ from .pool import (
     free_models,
 )
 from .quarantine import (
+    CLIPROXY_CREDENTIAL,
     blocked_recovery_sweep,
     TRIAGE_MARKER,
     budget_sweep,
@@ -125,13 +128,16 @@ from .quarantine import (
     cliproxy_recovery_sweep,
     cliproxy_rate_limit_watch,
     heal_stuck_cliproxy_cooldowns,
+    oauth_exhausted_deployment_ids,
     probe_cliproxy_cooldown,
-    probe_codex_oauth_quota,
+    probe_cliproxy_oauth_quotas,
     health_many,
     in_use_models,
+    decision_failure_stats_from_report,
     live_failure_sweep,
     spend_failure_report,
     failure_stats_from_report,
+    unhealthy_decision_groups,
     recent_routes,
     recent_traffic,
     verify_deployments,
@@ -140,8 +146,8 @@ from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
-    TIER_DIMENSIONS, TIER_FLOORS, dimension_map, policies, publishable,
-    redundant, routers, survivor,
+    T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
+    enforced_contract, policies, publishable, redundant, routers, survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -376,6 +382,25 @@ def role_tool_evidence(rows: list[dict]) -> dict[str, float | None]:
     return tools
 
 
+def role_tool_requirements() -> dict[str, bool]:
+    """Derive role tool rows from the contracts of the tiers they serve."""
+    role_tiers = {
+        "premium": (FRONTIER, "REASONING"),
+        "primary": (T_CODE, T_OPS, "MEDIUM", "COMPLEX", "REASONING"),
+        "runner_up": (T_CODE, T_OPS, "MEDIUM", "COMPLEX", "REASONING"),
+        "budget": (),
+    }
+    return {
+        role: any(
+            (contract := enforced_contract(router, tier)) is not None
+            and contract.get("tools") == contracts.TOOLS_REQUIRED
+            for router in ROUTERS
+            for tier in tiers
+        )
+        for role, tiers in role_tiers.items()
+    }
+
+
 def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
     """Overlay this run's verified probe answers onto in-memory rows only.
 
@@ -397,6 +422,20 @@ def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
         record = dict(patch.get("model_info", {}).get("tool_calling") or {})
         if record.get("verified") is True:
             row.setdefault("model_info", {})["tool_calling"] = record
+
+
+def filter_excluded_models(names, excluded, rows, retired=()) -> list[str]:
+    """Remove retired groups even when their deployment row remains registered.
+
+    Entries in ``excluded`` are removed only when the registry has no surviving
+    deployment for that group (the 404 removal ledger is deployment-scoped).
+    Entries in ``retired`` are removed unconditionally because the catalogue
+    lifecycle says retirement withdraws the public group, not just one row.
+    """
+    live_groups = {row.get("model_name") for row in rows if row.get("model_name")}
+    removed_groups = set(excluded) - live_groups
+    retired_groups = set(retired)
+    return [name for name in names if name not in removed_groups and name not in retired_groups]
 
 
 def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
@@ -480,6 +519,13 @@ def load_json(path: Path) -> dict:
 
 def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
     """Measure CLIProxyAPI cooldowns that should already have released."""
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    has_cliproxy = any(
+        isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        for row in rows
+    )
+    cooling_ids = cooldown_lookup(rows)[0] if has_cliproxy else frozenset()
     return cliproxy_rate_limit_watch(
         rows,
         lambda model_id: deployment_health_detail(litellm, model_id),
@@ -488,10 +534,11 @@ def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
         ),
         home=settings.home,
         apply=apply,
-        quota_probe=lambda: probe_codex_oauth_quota(settings.home),
+        quota_probe=lambda: probe_cliproxy_oauth_quotas(settings.home),
         model_owners=lambda: cliproxy_model_owners(
             settings.cliproxy_base, settings.cpkey
         ),
+        cooling_deployments=cooling_ids,
     )
 
 
@@ -522,9 +569,110 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     return effective
 
 
+def cliproxy_oauth_exhausted_ids(
+    rows: list[dict],
+    settings: Settings,
+    *,
+    previous_ids=(),
+    probe_status: dict | None = None,
+) -> set[str]:
+    """Return CLIProxyAPI deployment ids whose native OAuth provider is 100% exhausted."""
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    all_cp_ids = {
+        str((row.get("model_info") or {}).get("id") or "")
+        for row in rows
+        if isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and (row.get("model_info") or {}).get("id")
+    }
+    live_cp_ids = {
+        str((row.get("model_info") or {}).get("id") or "")
+        for row in rows
+        if isinstance(row, dict)
+        and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
+        and not (row.get("model_info") or {}).get("blocked")
+        and (row.get("model_info") or {}).get("id")
+    }
+    blocked_retained = {
+        str(dep_id)
+        for dep_id in (previous_ids or ())
+        if str(dep_id) in (all_cp_ids - live_cp_ids)
+    }
+    if not live_cp_ids:
+        if probe_status is not None:
+            # Only treat an empty result as observed when no CLIProxy deployments exist at all;
+            # when all CLIProxy deployments are temporarily blocked, the live OAuth probe did not run.
+            probe_status["observed"] = not all_cp_ids
+        return blocked_retained
+    retained = {str(dep_id) for dep_id in (previous_ids or ()) if str(dep_id) in live_cp_ids}
+    try:
+        quotas = probe_cliproxy_oauth_quotas(settings.home)
+        owners = cliproxy_model_owners(settings.cliproxy_base, settings.cpkey)
+    except Exception:
+        if probe_status is not None:
+            probe_status["observed"] = False
+        return retained | blocked_retained
+    if probe_status is not None:
+        codex_checked = int(((quotas or {}).get("codex") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
+        claude_checked = int(((quotas or {}).get("claude") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
+        probe_status["observed"] = bool(owners) and (codex_checked > 0 or claude_checked > 0)
+    return (
+        oauth_exhausted_deployment_ids(
+            rows, quotas, owners, credential=credential, previous_ids=retained
+        )
+        | blocked_retained
+    )
+
+
+OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
+
+
+def _parse_iso_timestamp(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
+    """Read the freshest persisted OAuth exhaustion observation across quota file and state.json."""
+    obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
+    state_dict = state if isinstance(state, dict) else {}
+    has_obs = isinstance(obs, dict) and isinstance(obs.get("oauth_exhausted_deployments"), list)
+    state_raw = state_dict.get("oauth_exhausted_deployments") or ()
+    if not has_obs:
+        return sorted({str(dep) for dep in state_raw if dep})
+    obs_ts = _parse_iso_timestamp(obs.get("checked_at"))
+    state_ts = _parse_iso_timestamp(state_dict.get("checked_at"))
+    if state_ts is not None and (obs_ts is None or state_ts > obs_ts):
+        # A newer state.json supersedes an older quota observation file (for example
+        # if writing oauth-quota-state.json failed before save_state() succeeded).
+        return sorted({str(dep) for dep in state_raw if dep})
+    return sorted({str(dep) for dep in obs["oauth_exhausted_deployments"] if dep})
+
+
+def _save_oauth_quota_ids(home: Path, deployments) -> bool:
+    """Persist live OAuth exhaustion separately from state.json; return write success."""
+    return bool(jsonstore.write_atomic(
+        Path(home) / OAUTH_QUOTA_STATE_FILE,
+        {
+            "oauth_exhausted_deployments": sorted({str(dep) for dep in deployments if dep}),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        },
+    ))
+
+
 def save_state(
     path: Path, fingerprint_value: str, hashes: dict[str, str],
     pool: dict | None = None, tiers: dict | None = None,
+    *, classifier_demand_rpm: float | None = None,
+    oauth_exhausted=None,
+    oauth_exhausted_deployments=None,
 ):
     """Atomically persist the validated fingerprint, scores and compiled role/tier map."""
     state = {
@@ -532,6 +680,12 @@ def save_state(
         "scores": hashes,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
+    if (
+        isinstance(classifier_demand_rpm, (int, float))
+        and not isinstance(classifier_demand_rpm, bool)
+        and classifier_demand_rpm > 0
+    ):
+        state["classifier_demand_rpm"] = float(classifier_demand_rpm)
     if pool:
         state["pool"] = pool
     if tiers:
@@ -544,6 +698,10 @@ def save_state(
             }
             for router, tier_map in tiers.items()
         }
+    if oauth_exhausted:
+        state["oauth_exhausted"] = sorted(set(oauth_exhausted))
+    if oauth_exhausted_deployments:
+        state["oauth_exhausted_deployments"] = sorted(set(oauth_exhausted_deployments))
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
     jsonstore.write_atomic(path, state)
@@ -1042,6 +1200,8 @@ def _run_locked(args, settings: Settings) -> int:
                 management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
                 apply=args.apply,
             )
+            if args.apply and output["cliproxy_rate_limit_heal"].get("action") == "reset":
+                (settings.home / "auto-pool-replan-pending").touch()
         if args.repair_cooldowns:
             output["cooldowns"] = repair_cooldowns(
                 litellm, rows, settings.home, apply=args.apply
@@ -1385,8 +1545,18 @@ def _run_locked(args, settings: Settings) -> int:
         pooled = set(managed) | set(
             catalogue(rows, args.prefix, csv(args.suffixes), aliases=group_aliases)
         )
+        decision_only = set(decision_models(rows))
+        decision_ids = {
+            str((row.get("model_info") or {}).get("id") or "")
+            for row in rows if row.get("model_name") in decision_only
+        }
+        chat_failure_stats = [
+            entry for entry in failure_stats_from_report(failure_report)
+            if entry.get("model_id") not in decision_ids
+        ]
         live_failure_quarantine = live_failure_sweep(
-            litellm, rows, pooled, failure_stats_from_report(failure_report),
+            litellm, rows, pooled | decision_only,
+            chat_failure_stats + decision_failure_stats_from_report(rows, failure_report),
             apply=args.apply,
         )
         if live_failure_quarantine and args.apply:
@@ -1428,7 +1598,13 @@ def _run_locked(args, settings: Settings) -> int:
         rows, retired=retired_models, removed=removed_models,
     )
     if excluded_models:
-        kept = [name for name in names if name not in excluded_models]
+        # A removed deployment is not enough to remove its whole group: another
+        # registered deployment may still serve the same model name. Keep the
+        # ledger for preventing re-registration, but only exclude groups with no
+        # surviving row in the current registry.
+        kept = filter_excluded_models(
+            names, removed_models, rows, retired=retired_models,
+        )
         if len(kept) != len(names):
             retirement_report["excluded_from_pool"] = sorted(
                 set(names) - set(kept)
@@ -1467,6 +1643,29 @@ def _run_locked(args, settings: Settings) -> int:
             print(json.dumps({"error": str(error), "result": "quality_evidence_refused"}))
             return 1
     state = load_json(state_path)
+    previous_oauth_exhausted = sorted(
+        str(name) for name in (state.get("oauth_exhausted") or ()) if name
+    )
+    previous_oauth_deployments = sorted(
+        str(dep) for dep in (state.get("oauth_exhausted_deployments") or ()) if dep
+    )
+    previous_oauth_probe_ids = _load_oauth_quota_ids(settings.home, state)
+    oauth_probe_status: dict = {}
+    oauth_exhausted_ids = cliproxy_oauth_exhausted_ids(
+        rows, settings, previous_ids=previous_oauth_probe_ids,
+        probe_status=oauth_probe_status,
+    )
+    oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
+    oauth_quota_saved = True
+    if args.apply and oauth_probe_status.get("observed"):
+        oauth_quota_saved = _save_oauth_quota_ids(settings.home, oauth_exhausted_deployments)
+    oauth_exhausted_groups = sorted(
+        unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
+    )
+    oauth_drift = (
+        oauth_exhausted_groups != previous_oauth_exhausted
+        or oauth_exhausted_deployments != previous_oauth_deployments
+    )
     retirement_drift = bool(excluded_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
@@ -1481,15 +1680,24 @@ def _run_locked(args, settings: Settings) -> int:
         and str(row.get("model_name") or "").lower() != str(row.get("model_name") or "")
         for row in rows
     )
+    unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
+    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     if (
         args.watch
         and frozen_quality is None
         and not fallback_pending
         and not replan_path.exists()
+        and cliproxy_rate_limit_heal.get("action") != "reset"
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
         and not context_drift(rows, managed_routers)
-        and not classifier_drift(rows, managed_routers, catalog)
+        and not classifier_drift(
+            rows, managed_routers, catalog,
+            unhealthy_groups=unhealthy_decisions,
+            cooled_ids=set(cooled_ids) | set(oauth_exhausted_ids),
+            min_rpm=state.get("classifier_demand_rpm"),
+        )
+        and not oauth_drift
         and not retirement_drift
         and not alias_drift
         and not routing_suffix_drift
@@ -1497,7 +1705,11 @@ def _run_locked(args, settings: Settings) -> int:
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
-        # when a selected model is actually unavailable.
+        # when a selected model is actually unavailable. Observed router RPM
+        # demand is intentionally not scanned on this fast path to avoid a
+        # full spend-log query every watch tick; gradual demand shifts are
+        # re-evaluated on scheduled full --refresh-scores --apply runs (or any
+        # replan triggered by drift, catalogue changes, or classifier failure).
         # A media tier is judged by its own modality; a chat probe of an image
         # or video group can only fail, and would make the watcher re-plan on
         # every tick.
@@ -1517,6 +1729,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # exists, and the tier keeps naming the blocked group.
                 rows = models(litellm)
                 current_fp = fingerprint(rows, names)
+                cooled_ids, cooldown_evidence = cooldown_lookup(rows)
                 unavailable = unavailable_chat(litellm, solvers, in_use=in_use)
         if (
             not unavailable and not quarantined
@@ -1821,9 +2034,9 @@ def _run_locked(args, settings: Settings) -> int:
     # Availability is a constraint of the role program too, not only of tier
     # membership. A blocked or cooled group must not set a role floor or win a
     # role on price; it is compiled to x=0 before any solve.
-    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
-    units = live_units(rows, cooled_ids)
-    unavailable = unavailable_groups(rows, cooled_ids)
+    effective_cooled = set(cooled_ids) | set(oauth_exhausted_ids)
+    units = live_units(rows, effective_cooled)
+    unavailable = unavailable_groups(rows, effective_cooled)
     clock.mark("effort")
 
     # Link the measured population before any role is solved. Routing eligibility
@@ -1886,9 +2099,7 @@ def _run_locked(args, settings: Settings) -> int:
             # not fall below the rate its incumbent has already served.
             capacities=measured_limits,
             tools=tools,
-            require_tools={
-                "premium": True, "primary": True, "runner_up": True,
-            },
+            require_tools=role_tool_requirements(),
             reasoning=reasoning,
             require_reasoning={"premium": True},
             gaps=role_gaps,
@@ -2381,10 +2592,29 @@ def _run_locked(args, settings: Settings) -> int:
         for name, reason in benchmark_errors.items():
             status.setdefault(name, f"benchmark_{reason}")
 
+    classifier_routers = classifier_target_routers(
+        rows,
+        router_map,
+        task_anchor_gaps=task_anchor_gaps,
+        task_ladders=task_ladders,
+        unavailable=unavailable,
+    )
+    min_classifier_rpm = classifier_demand_rpm(measured_limits, classifier_routers)
+    unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
+    for name in sorted(unhealthy_decisions):
+        status.setdefault(name, "classifier_live_rate_limited")
+
     decision = None
     # Decision-only benchmarks do not prove the configured chat-quality vector.
     # Keep those distinct task contracts out of this solve until measured.
-    for candidate in ([] if frozen_quality is not None else decision_candidates(rows, catalog, decision_scores)):
+    for candidate in (
+        [] if frozen_quality is not None else decision_candidates(
+            rows, catalog, decision_scores,
+            cooled_ids=effective_cooled,
+            min_rpm=min_classifier_rpm,
+            unhealthy_groups=unhealthy_decisions,
+        )
+    ):
         ok, reason = probe_decision_choice(litellm, candidate)
         if ok:
             decision = candidate
@@ -2396,12 +2626,16 @@ def _run_locked(args, settings: Settings) -> int:
         # Classification runs on every request. The cheapest model above the
         # same floor beats the runner-up: an Opus judge on each turn costs more
         # than the tiering it saves.
+        classifier_model, classifier_note = select_classifier(
+            rows, candidates, budget[2], unavailable=unavailable,
+            quality_floors=quality_floors,
+            min_rpm=min_classifier_rpm,
+            cooled_ids=effective_cooled,
+        )
         classifier = {
             "type": "llm",
-            "model": pick_classifier(
-                rows, candidates, budget[2], unavailable=unavailable,
-                quality_floors=quality_floors,
-            ),
+            "model": classifier_model,
+            **classifier_note,
         }
     if frozen_quality is not None and (not default or not classifier.get("model")):
         print(json.dumps({"result": "quality_assignment_infeasible",
@@ -2451,6 +2685,8 @@ def _run_locked(args, settings: Settings) -> int:
         # False when Redis answered; True when the lookup failed open
         # and cooldown was not compiled as availability 0 this tick.
         "no_cooldown_evidence": not cooldown_evidence,
+        "oauth_exhausted": oauth_exhausted_groups,
+        **({} if oauth_quota_saved else {"oauth_quota_persist_failed": True}),
         # Measured reliability of the pool, and what it removed from the solve:
         # a role is only worth its token price if the model answers.
         # No reliability floor is written down: a group's expected cost already
@@ -2684,6 +2920,9 @@ def _run_locked(args, settings: Settings) -> int:
     # match, a deployment that still states no rate would otherwise never be
     # patched, and every run would report the same plan as unchanged.
     limits_pending = bool(limit_plan.get("would_write"))
+    router_limits_pending = bool(
+        router_metadata_pass(litellm, rows, apply=False, limits=measured_limits)
+    )
     # A changed model fingerprint does not necessarily produce a router patch:
     # leaf-group fallbacks are separate registry state. Ask the same planner
     # whether the live graph disagrees with the just-solved tier map before the
@@ -2706,13 +2945,16 @@ def _run_locked(args, settings: Settings) -> int:
         or fallback_preview.get("pruned")
     )
     pending = (
-        fallback_pending or limits_pending or bool(auto_fallbacks)
-        or (args.apply and fallback_drift)
+        fallback_pending or limits_pending or router_limits_pending
+        or bool(auto_fallbacks) or (args.apply and fallback_drift)
     )
     if not changes and not (args.apply and pending):
         if not fallback_pending:
             save_state(
-                state_path, current_fp, hashes, pool=pool, tiers=effective_tiers
+                state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
+                classifier_demand_rpm=min_classifier_rpm,
+                oauth_exhausted=oauth_exhausted_groups,
+                oauth_exhausted_deployments=oauth_exhausted_deployments,
             )
             replan_path.unlink(missing_ok=True)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
@@ -2730,9 +2972,53 @@ def _run_locked(args, settings: Settings) -> int:
                 print(json.dumps({**output, "result": "preview"}, ensure_ascii=False))
                 return 0
 
+        effective_rows = rows
+        if args.apply and (changes or limits_pending):
+            # Mark pending before any deployment limit PATCH so --watch never
+            # skips recovery if a partial limit write fails or re-plan
+            # validation rejects after limits have already been written.
+            pending_path.touch()
+            # Apply deployment limit updates before publishing router configs so
+            # LLM classifier selection sees the exact RPM limits that actually
+            # succeeded in this run (failed PATCHes never count as live capacity).
+            output["limits"] = apply_limits(
+                litellm, rows, measured_limits,
+                apply=True, deployments=deployment_limits, measured_wins=True,
+            )
+            written_limits = output["limits"].get("written") or []
+            if (
+                classifier.get("type") == "llm"
+                and any("rpm" in (item.get("fields") or {}) for item in written_limits)
+            ):
+                effective_rows = rows_with_written_limits(rows, written_limits)
+                classifier_model, classifier_note = select_classifier(
+                    effective_rows, candidates, budget[2],
+                    unavailable=unavailable,
+                    quality_floors=quality_floors,
+                    min_rpm=min_classifier_rpm,
+                    cooled_ids=effective_cooled,
+                )
+                classifier = {
+                    "type": "llm",
+                    "model": classifier_model,
+                    **classifier_note,
+                }
+                output["classifier"] = classifier
+                changes = plan(
+                    effective_rows, router_map, default, classifier,
+                    extras=policies(router_map, unavailable=unavailable),
+                    refused=refused_routers, unavailable=unavailable,
+                )
+                effective_tiers = effective_router_map(effective_rows, changes)
+                output["changed"] = len(changes)
+                if changes:
+                    validate(litellm, changes)
+                    output["backup"] = str(backup(changes, settings.home))
+
+        if changes:
             # Only a validated complete plan may change router settings.
             router_cooldowns = exempt_router_cooldowns(
-                litellm, rows, settings.home, apply=True
+                litellm, effective_rows, settings.home, apply=True
             )
             output["router_cooldowns"] = router_cooldowns
             # Model writes may persist without the fallback update. Mark the
@@ -2743,7 +3029,7 @@ def _run_locked(args, settings: Settings) -> int:
             # The tier map just changed, so the router's own rpm/tpm must be
             # recomputed over the members now published, not the old map the
             # pre-plan metadata pass measured.
-            post_router = router_metadata_pass(litellm, models(litellm), apply=True)
+            post_router = router_metadata_pass(litellm, models(litellm), apply=True, limits=measured_limits)
             if post_router:
                 router_changes.extend(post_router)
                 output["router_metadata"] = router_changes
@@ -2753,6 +3039,13 @@ def _run_locked(args, settings: Settings) -> int:
                 output["routing"] = routing_check(
                     litellm, routes=recent_routes(litellm)
                 )
+        if args.apply and router_limits_pending and not changes:
+            post_router = router_metadata_pass(
+                litellm, effective_rows, apply=True, limits=measured_limits
+            )
+            if post_router:
+                router_changes.extend(post_router)
+                output["router_metadata"] = router_changes
         if args.apply and retry_pending and not changes:
             # The retry sees no config change to apply, so the check has to run
             # outside the ``changes`` branch too, or the marker would be cleared
@@ -2760,22 +3053,13 @@ def _run_locked(args, settings: Settings) -> int:
             output["routing"] = routing_check(
                 litellm, routes=recent_routes(litellm)
             )
-        if args.apply and (changes or limits_pending):
-            # A deployment the registry leaves unrated cannot be load-balanced: the
-            # router has no ceiling to divide traffic by. The spend log already
-            # proved what this deployment sustained, so that floor is written for
-            # the groups that still state nothing.
-            output["limits"] = apply_limits(
-                litellm, rows, measured_limits,
-                apply=True, deployments=deployment_limits, measured_wins=True,
-            )
-            if output["limits"].get("failed"):
-                # A refused PATCH is not an applied tick: keep the pending marker
-                # so the next run retries the deployments that still lack a rate.
-                output["result"] = "limits_failed"
+        if args.apply and (output.get("limits") or {}).get("failed"):
+            # A refused PATCH is not an applied tick: keep the pending marker
+            # so the next run retries the deployments that still lack a rate.
+            output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
     except (ValueError, RuntimeError) as error:
-        print(json.dumps({**summary, "result": "rejected", "error": str(error)}))
+        print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
         return 1
 
     clock.mark("routing")
@@ -2810,7 +3094,12 @@ def _run_locked(args, settings: Settings) -> int:
         pending_path.touch()
     else:
         pending_path.unlink(missing_ok=True)
-        save_state(state_path, current_fp, hashes, pool=pool, tiers=effective_tiers)
+        save_state(
+            state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
+            classifier_demand_rpm=min_classifier_rpm,
+            oauth_exhausted=oauth_exhausted_groups,
+            oauth_exhausted_deployments=oauth_exhausted_deployments,
+        )
         replan_path.unlink(missing_ok=True)
     if args.smoke:
         output["smoke"] = smoke(litellm)
@@ -2819,6 +3108,60 @@ def _run_locked(args, settings: Settings) -> int:
         "limits_failed", "routing_failed", "fallbacks_failed",
     ) else 0
 
+
+
+def classifier_target_routers(
+    rows: list[dict],
+    router_map: dict,
+    *,
+    task_anchor_gaps: dict | None = None,
+    task_ladders: dict | None = None,
+    unavailable=(),
+) -> list[str]:
+    """Return routers in ``router_map`` that ``plan()`` will actually update.
+
+    Unmanaged routers in the registry (such as an independent ``smart-pool``
+    with its own classifier) and routers refused or unpublishable in this tick
+    do not receive this classifier, so their RPM must not inflate its demand.
+    """
+    deployed = discover_router_names(rows)
+    gaps = task_anchor_gaps or {}
+    ladders = task_ladders or {}
+    return [
+        name
+        for name, tier_map in (router_map or {}).items()
+        if name in deployed
+        and not (name in gaps and name in ladders and not ladders[name])
+        and publishable(name, tier_map, unavailable)
+    ]
+
+
+def rows_with_written_limits(
+    rows: list[dict],
+    written: list[dict] | None,
+) -> list[dict]:
+    """Return shallow-copied registry rows reflecting only succeeded limit writes.
+
+    Failed PATCH attempts are absent from ``written`` and therefore never
+    treated as live capacity when re-selecting the LLM classifier.
+    """
+    updates = {
+        item["id"]: dict(item.get("fields") or {})
+        for item in (written or ())
+        if isinstance(item, dict) and item.get("id") and item.get("fields")
+    }
+    if not updates:
+        return list(rows or ())
+    merged = []
+    for row in rows or ():
+        info = row.get("model_info")
+        identifier = info.get("id") if isinstance(info, dict) else None
+        patch = updates.get(identifier)
+        if patch:
+            merged.append({**row, "model_info": {**info, **patch}})
+        else:
+            merged.append(row)
+    return merged
 
 def main(argv=None) -> int:
     """Return the controller exit status after parsing command-line arguments."""

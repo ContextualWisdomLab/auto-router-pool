@@ -62,6 +62,17 @@ class OutputContractTest(unittest.TestCase):
         ])
         self.assertEqual(contracts.verdict(contracts.text(), inventory["vision"]), [])
 
+    def test_vision_contract_rejects_chat_only_deployment(self):
+        inventory = contracts.inventory([row("plain", "chat-1")])
+        reasons = contracts.verdict(contracts.text(vision=True), inventory["plain"])
+        self.assertEqual(reasons, ["vision_unsupported:chat-1"])
+
+    def test_vision_contract_accepts_vision_deployment(self):
+        inventory = contracts.inventory([
+            row("vision", "chat-1", supports_vision=True),
+        ])
+        self.assertEqual(contracts.verdict(contracts.text(vision=True), inventory["vision"]), [])
+
     def test_an_ambiguous_chat_output_is_not_a_text_deployment(self):
         inventory = contracts.inventory([
             row("ambiguous", "chat-1", output_modalities=["text", "image"])
@@ -92,16 +103,15 @@ class OutputContractTest(unittest.TestCase):
 
 
 class ToolContractTest(unittest.TestCase):
-    def test_a_model_card_is_discovery_evidence_not_tool_eligibility(self):
+    def test_an_advertised_flag_is_not_admitted_for_tool_contract(self):
         # The deployment round-trip was never observed, but the model card
-        # advertises function calling. Keep the claim for discovery, but it
-        # must not authorize a route on this deployment.
+        # affirmatively advertises function calling. That resolves the row at
+        # the advertised level; it is not reported as a verified round-trip.
         inventory = contracts.inventory([
             row("flag", "chat-1", supports_function_calling=True)
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["flag"])
-        self.assertEqual(reasons, ["tools_advertised:chat-1"])
-        self.assertEqual(contracts.verdict(contracts.text(), inventory["flag"]), [])
+        self.assertEqual(reasons, ["tools_unknown:chat-1"])
         self.assertEqual(
             inventory["flag"]["deployments"][0]["tool_evidence"],
             contracts.ADVERTISED,
@@ -132,11 +142,10 @@ class ToolContractTest(unittest.TestCase):
     def test_one_unverified_sibling_vetoes_the_group(self):
         inventory = contracts.inventory([
             row("mixed", "good", tool_calling=verified()),
-            row("mixed", "bad", supports_function_calling=True,
-                tool_calling={"status": "supported", "verified": False}),
+            row("mixed", "bad"),
         ])
         reasons = contracts.verdict(contracts.text(tools=True), inventory["mixed"])
-        self.assertEqual(reasons, ["tools_advertised:bad"])
+        self.assertEqual(reasons, ["tools_unknown:bad"])
 
 
 class ReasoningContractTest(unittest.TestCase):
@@ -372,18 +381,16 @@ class SolverConstraintTest(unittest.TestCase):
         reasons = contracts.verdict(contracts.text(tools=True), evidence["card"])
         self.assertTrue(any(item.startswith("tools_unsupported") for item in reasons))
 
-    def test_solver_keeps_verified_group_and_explains_mixed_group_exclusion(self):
+    def test_a_tier_rejects_a_member_with_only_model_card_evidence(self):
+        ladders = {"card": ladder(60.0)}
         inventory = contracts.inventory([
-            row("verified-only", "tool-1", tool_calling=verified()),
-            row("mixed", "tool-2", tool_calling=verified()),
-            row("mixed", "card", supports_function_calling=True),
+            row("card", "chat-1", supports_function_calling=True),
         ])
         constraints = []
-        cheap = {"high": {"index": 80.0, "in": 0.1, "out": 0.1}}
         built = tiers.derived_tiers(
             "auto",
             {tiers.T_CODE: []},
-            {"verified-only": ladder(60.0), "mixed": cheap},
+            ladders,
             {"primary": 55.0},
             {"in": 24.0, "out": 6.0},
             lambda tier, model: True,
@@ -391,10 +398,93 @@ class SolverConstraintTest(unittest.TestCase):
             evidence=inventory,
             constraints=constraints,
         )
-        self.assertEqual(
-            [model for model, _ in built[tiers.T_CODE]], ["verified-only"]
+        self.assertNotIn(tiers.T_CODE, built)
+        self.assertEqual(constraints[0]["members"][0]["reasons"], ["tools_unknown:chat-1"])
+
+    def test_a_placed_frontier_rejects_advertised_tool_evidence(self):
+        # FRONTIER is placed by ``_top`` and never enters ``derived_tiers``, so
+        # the receipt pass must read the final tier map, not only floored tiers.
+        ladders = {
+            "premium": ladder(90.0),
+            "primary": ladder(80.0),
+            "runner_up": ladder(70.0),
+            "budget": ladder(60.0),
+        }
+        inventory = contracts.inventory([
+            row(name, name + "-1", supports_function_calling=True,
+                supports_reasoning=True)
+            for name in ladders
+        ])
+        constraints = []
+        built = tiers.routers(
+            "primary", "premium", "budget", "runner_up", (),
+            ladders=ladders,
+            gaps=[],
+            evidence=inventory,
+            constraints=constraints,
         )
-        self.assertIn("tools_advertised:card", json.dumps(constraints))
+        self.assertNotIn(tiers.FRONTIER, built["auto"])
+        self.assertFalse([
+            item for item in constraints
+            if item.get("router") == "auto" and item.get("tier") == tiers.FRONTIER
+        ])
+        # With verified tool support, FRONTIER is placed with premium.
+        verified_inventory = contracts.inventory([
+            row(name, name + "-1", tool_calling=verified(), supports_reasoning=True)
+            for name in ladders
+        ])
+        built_verified = tiers.routers(
+            "primary", "premium", "budget", "runner_up", (),
+            ladders=ladders,
+            gaps=[],
+            evidence=verified_inventory,
+            constraints=[],
+        )
+        self.assertEqual(
+            [name for name, _ in built_verified["auto"].get(tiers.FRONTIER, [])],
+            ["premium"],
+        )
+
+    def test_a_tool_blind_anchor_does_not_withhold_a_tool_tier(self):
+        # The role anchor is a chat model whose tool round-trip was never
+        # verified. Its quality vector is still a valid floor for a tool tier;
+        # only its own membership is barred. Withholding the tier here removed
+        # every compatible, measured candidate from routing.
+        ladders = {"plain": ladder(60.0), "armed": ladder(58.0)}
+        inventory = contracts.inventory([
+            row("plain", "chat-1"),
+            row("armed", "chat-2", tool_calling=verified()),
+        ])
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto",
+            {tiers.T_CODE: []},
+            ladders,
+            {"primary": 58.0},
+            {"in": 24.0, "out": 6.0},
+            lambda tier, model: True,
+            gaps=[],
+            evidence=inventory,
+            anchors={"primary": "plain"},
+            constraints=constraints,
+        )
+        # The tool-capable candidate is published, and the tool-blind anchor is
+        # rejected by the same per-candidate admission program.
+        self.assertEqual(
+            [model for model, _ in built[tiers.T_CODE]], ["armed"]
+        )
+        receipt = constraints[0]
+        self.assertTrue(receipt["feasible"])
+        self.assertEqual(receipt["anchor_contract"]["model"], "plain")
+        self.assertTrue(
+            receipt["anchor_contract"]["reasons"][0].startswith("tools_")
+        )
+        plain = [
+            member for member in receipt["members"]
+            if member["model"] == "plain"
+        ][0]
+        self.assertFalse(plain["admitted"])
+        self.assertEqual(plain["reason"], "contract")
 
     def test_an_output_mismatched_anchor_still_withholds_the_tier(self):
         # A video deployment's index is not a code measurement. The tool case
@@ -724,6 +814,15 @@ class FallbackContractTest(unittest.TestCase):
         result = apply.ensure_tier_fallbacks(gateway, rows, apply=True)
         self.assertIn({"source": "tool2", "target": "mixed"}, result["pruned"])
         self.assertIn({"tool": ["tool2"]}, gateway.settings["current_values"]["fallbacks"])
+
+
+
+
+class TextContractPositionalArgsTest(unittest.TestCase):
+    def test_fourth_positional_argument_remains_reasoning(self):
+        contract = contracts.text(True, contracts.CHAT, contracts.CONTRACT_VERSION, True)
+        self.assertTrue(contract["reasoning"])
+        self.assertFalse(contract["vision"])
 
 
 if __name__ == "__main__":

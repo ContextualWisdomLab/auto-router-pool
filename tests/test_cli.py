@@ -61,6 +61,40 @@ def info_row(name, blocked=False):
     return {"model_name": name, "model_info": {"blocked": blocked}}
 
 
+class ExcludedModelsTest(unittest.TestCase):
+    def test_removed_group_is_kept_when_a_sibling_deployment_survives(self):
+        rows = [info_row("model-a"), info_row("model-b")]
+        excluded = {"model-a", "model-removed"}
+        names = cli.filter_excluded_models(
+            ("model-a", "model-b", "model-removed"), excluded, rows
+        )
+        self.assertEqual(names, ["model-a", "model-b"])
+
+    def test_removed_group_without_a_registry_row_is_excluded(self):
+        rows = [info_row("model-a")]
+        excluded = {"model-removed"}
+        names = cli.filter_excluded_models(
+            ("model-a", "model-removed"), excluded, rows
+        )
+        self.assertEqual(names, ["model-a"])
+
+    def test_retired_group_is_excluded_even_when_registry_row_remains(self):
+        rows = [info_row("model-a"), info_row("retired")]
+        names = cli.filter_excluded_models(
+            ("model-a", "retired"), set(), rows, retired={"retired"},
+        )
+        self.assertEqual(names, ["model-a"])
+
+    def test_property_all_retired_candidates_are_removed(self):
+        # Property over every subset of the candidate names.
+        names = ("model-a", "model-b", "model-c")
+        rows = [info_row(name) for name in names]
+        for mask in range(1 << len(names)):
+            retired = {name for bit, name in enumerate(names) if mask & (1 << bit)}
+            kept = cli.filter_excluded_models(names, set(), rows, retired=retired)
+            self.assertEqual(set(kept), set(names) - retired)
+
+
 class CatalogueTest(unittest.TestCase):
     ROWS = [
         info_row("brand-2-sol"), info_row("brand-2-astra"),
@@ -97,7 +131,7 @@ class CatalogueTest(unittest.TestCase):
                          ["brand-2-sol"])
 
 
-class ExcludedModelsTest(unittest.TestCase):
+class ActiveExcludedModelsTest(unittest.TestCase):
     def test_removed_group_is_kept_when_a_sibling_deployment_is_live(self):
         rows = [
             {"model_name": "shared", "model_info": {"id": "dep-2"}},
@@ -867,6 +901,35 @@ class RefreshTest(unittest.TestCase):
                 self.router[key] = value
         self.patch_count += 1
 
+    def test_refresh_passes_verified_tool_evidence_to_the_role_program(self):
+        self.rows.append({
+            "model_name": "other-unmeasured",
+            "model_info": {"id": "other-unmeasured", "mode": "chat",
+                           "supports_function_calling": True},
+        })
+        with mock.patch.object(cli, "roles", wraps=cli.roles) as role_program:
+            code, _ = self.refresh()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(role_program.call_count, 1)
+        options = role_program.call_args.kwargs
+        self.assertEqual(options["tools"], {
+            "pool-primary": 1.0,
+            "pool-budget": 1.0,
+            "other-unmeasured": None,
+            "auto": None,
+        })
+        self.assertEqual(options["require_tools"], {
+            "premium": True, "primary": True, "runner_up": True,
+            "budget": False,
+        })
+
+    def test_role_tool_requirements_follow_enforced_contracts(self):
+        self.assertEqual(cli.role_tool_requirements(), {
+            "premium": True, "primary": True, "runner_up": True,
+            "budget": False,
+        })
+
     def test_a_tick_reports_missing_cooldown_evidence(self):
         # Redis unreachable or malformed: the lookup fails open with no ids, and
         # the summary must say so instead of reading as "nothing is cooling".
@@ -1362,6 +1425,41 @@ class RefreshTest(unittest.TestCase):
         self.assertIn({"other": ["keep"]}, self.fallbacks)
         self.assertTrue(output["tier_fallbacks"]["pruned"])
 
+    def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
+        self.rows.append({
+            "model_name": "free-decision",
+            "litellm_params": {"model": "openai/free-decision"},
+            "model_info": {
+                "id": "free-dec-1",
+                "mode": "decisions",
+                "blocked": False,
+                "is_free": True,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+        })
+        measured = {
+            "limits": {"auto": {"rpm": 120.0}},
+            "deployment_limits": {},
+        }
+        with mock.patch.object(cli, "measure_limits", return_value=measured):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        saved = json.loads(self.state_path.read_text())
+        self.assertEqual(saved.get("classifier_demand_rpm"), 120.0)
+        router_cfg = self.router["litellm_params"]["complexity_router_config"]
+        self.assertEqual(router_cfg.get("classifier_type"), "llm")
+
+        self.patch_count = 0
+        with mock.patch.object(
+            cli, "measure_limits",
+            side_effect=AssertionError("watch should use fast path"),
+        ):
+            code, output = self.refresh("--apply", "--watch")
+        self.assertEqual(code, 0)
+        self.assertEqual(output.get("skipped"), "no catalogue change")
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_reports_fallback_failure_with_nonzero_status(self):
         code, _ = self.refresh("--apply")
         self.assertEqual(code, 0)
@@ -1641,10 +1739,6 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(output["tier_plan"]["task_scale"]["auto"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LiveFallbackDispatchTest(unittest.TestCase):
     """The host wrapper is now a flag, so only one script has to be scheduled."""
 
@@ -1688,4 +1782,126 @@ class LiveFallbackDispatchTest(unittest.TestCase):
             cli.run(cli.parse_args(["--live-fallbacks", "--env-file", str(env)]))
 
         self.assertNotIn("--apply", seen["argv"])
+
+
+class OAuthStateTest(unittest.TestCase):
+    def test_save_state_persists_and_clears_oauth_exhausted(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "auto-pool-state.json"
+            cli.save_state(
+                path, "fp-1", {"m": "h"},
+                oauth_exhausted=["gpt-6-astra", "claude-opus-5-5"],
+                oauth_exhausted_deployments=["dep-2", "dep-1"],
+            )
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["oauth_exhausted"], ["claude-opus-5-5", "gpt-6-astra"])
+            self.assertEqual(saved["oauth_exhausted_deployments"], ["dep-1", "dep-2"])
+
+            cli.save_state(
+                path, "fp-1", {"m": "h"},
+                oauth_exhausted=[],
+                oauth_exhausted_deployments=[],
+            )
+            cleared = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("oauth_exhausted", cleared)
+            self.assertNotIn("oauth_exhausted_deployments", cleared)
+
+    def test_cliproxy_oauth_exhausted_ids_retains_previous_ids_on_probe_exception(self):
+        from unittest import mock
+
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": cli.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+        ]
+        settings = cli.Settings()
+        with mock.patch("auto_router_pool.cli.probe_cliproxy_oauth_quotas", side_effect=OSError("timeout")):
+            retained = cli.cliproxy_oauth_exhausted_ids(
+                rows, settings, previous_ids=["dep-claude", "dep-gone"]
+            )
+            empty = cli.cliproxy_oauth_exhausted_ids(rows, settings)
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertEqual(empty, set())
+
+
+
+class OAuthQuotaStateSeparationTest(unittest.TestCase):
+    def test_oauth_quota_observation_persists_independently_of_state_fingerprint(self):
+        import json, tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as home:
+            home_path = Path(home)
+            state_path = home_path / "state.json"
+            state = {
+                "fingerprint": "fp-old",
+                "scores": {},
+                "checked_at": "2026-12-21T00:00:00+00:00",
+                "oauth_exhausted_deployments": ["dep-state"],
+            }
+            state_path.write_text(json.dumps(state))
+            # Before any quota state file exists, fall back to state.json (non-empty).
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, state), ["dep-state"])
+            # Saving a confirmed exhaustion writes oauth-quota-state.json without touching state.json.
+            self.assertTrue(cli._save_oauth_quota_ids(home_path, ["dep-d"]))
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, state), ["dep-d"])
+            self.assertEqual(cli.load_json(state_path)["fingerprint"], "fp-old")
+            self.assertEqual(cli.load_json(state_path)["oauth_exhausted_deployments"], ["dep-state"])
+            # A newer state.json timestamp supersedes an older quota observation file
+            # (for example if quota file write failed before save_state() succeeded).
+            newer_state = {
+                "checked_at": "2099-01-01T00:00:00+00:00",
+                "oauth_exhausted_deployments": ["dep-newer"],
+            }
+            self.assertEqual(cli._load_oauth_quota_ids(home_path, newer_state), ["dep-newer"])
+            # Write failure returns False to caller.
+            with mock.patch("auto_router_pool.cli.jsonstore.write_atomic", return_value=False):
+                self.assertFalse(cli._save_oauth_quota_ids(home_path, ["dep-x"]))
+
+    def test_failed_oauth_probe_sets_observed_false_so_stale_ids_are_not_restamped(self):
+        from unittest import mock
+        rows = [{
+            "model_name": "claude-opus-5-5",
+            "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": cli.CLIPROXY_CREDENTIAL},
+            "model_info": {"id": "dep-claude", "blocked": False},
+        }]
+        status = {}
+        with mock.patch("auto_router_pool.cli.probe_cliproxy_oauth_quotas", side_effect=OSError("timeout")):
+            retained = cli.cliproxy_oauth_exhausted_ids(
+                rows, cli.Settings(), previous_ids=["dep-claude"], probe_status=status,
+            )
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertFalse(status.get("observed"))
+
+    def test_all_blocked_cliproxy_deployments_retain_previous_ids_and_do_not_observe_empty(self):
+        rows = [{
+            "model_name": "claude-opus-5-5",
+            "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": cli.CLIPROXY_CREDENTIAL},
+            "model_info": {"id": "dep-claude", "blocked": True},
+        }]
+        status = {}
+        retained = cli.cliproxy_oauth_exhausted_ids(
+            rows, cli.Settings(), previous_ids=["dep-claude", "dep-removed"], probe_status=status,
+        )
+        self.assertEqual(retained, {"dep-claude"})
+        self.assertFalse(status.get("observed"))
+        # When no CLIProxy deployments exist at all, empty result IS observed.
+        empty_status = {}
+        empty_result = cli.cliproxy_oauth_exhausted_ids(
+            [], cli.Settings(), previous_ids=["dep-claude"], probe_status=empty_status,
+        )
+        self.assertEqual(empty_result, set())
+        self.assertTrue(empty_status.get("observed"))
+
+
+if __name__ == "__main__":
+    unittest.main()
 

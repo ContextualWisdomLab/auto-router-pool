@@ -319,7 +319,7 @@ class RoutersTest(unittest.TestCase):
         built = tiers.contract(
             {tiers.T_VIDEO: [("v", None)], tiers.T_CODE: [("c", "medium")]},
             tiers.AUTO_DEFINITIONS, tiers.AUTO_EXAMPLES,
-            tiers.AUTO_PROMPT, tiers.T_CHAT,
+            tiers.T_CHAT,
         )
         self.assertEqual(built["fallback_tier"], tiers.T_CODE)
 
