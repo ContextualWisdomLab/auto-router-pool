@@ -190,10 +190,10 @@ class RouterRowTest(unittest.TestCase):
         # throttle routing for a reason no provider stated.
         self.assertEqual(limits.unknown([self.router()]), {})
 
-    def test_a_known_router_name_is_skipped_even_without_config(self):
+    def test_a_name_without_router_config_is_not_a_router(self):
         row = {"model_name": "auto", "litellm_params": {},
                "model_info": {"id": "router-id"}}
-        self.assertEqual(limits.unknown([row]), {})
+        self.assertEqual(limits.unknown([row]), {"auto": [row]})
 
 
 class ApplyTest(unittest.TestCase):

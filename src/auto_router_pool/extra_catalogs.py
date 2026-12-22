@@ -1474,6 +1474,29 @@ def lmstudio_public_name(upstream_id: str, colliding_tails: set[str]) -> str:
     return tail
 
 
+def _identity_name(upstream_id: str, occupied: set[str], namespace: str) -> str:
+    """Escape the full upstream id when a public tail is already occupied."""
+    encoded = "".join(
+        char if char.isalnum() and char.isascii() else f"_{ord(char):x}_"
+        for char in upstream_id
+    )
+    candidate = f"{namespace}-{encoded}"
+    if candidate in occupied:
+        raise ValueError(f"{namespace} public identity collision for {upstream_id}")
+    return candidate
+
+
+def lmstudio_identity_name(upstream_id: str, occupied: set[str]) -> str:
+    """A collision-free name from the upstream id, not a numeric counter.
+
+    Escaping each non-alphanumeric character preserves the entire model id and
+    cannot collide with another upstream path whose slashless spelling happens
+    to match. The prefix names the local transport, not a model provider; it
+    is present only when the plain and slashless names are already occupied.
+    """
+    return _identity_name(upstream_id, occupied, "lmstudio")
+
+
 def lmstudio_mode(model: dict) -> str | None:
     """The serving mode LM Studio advertises, when it can be trusted.
 
@@ -1638,9 +1661,9 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
                 public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
                 if public in by_name or public in allocated:
-                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "__"))
-                if public in by_name or public in allocated:
-                    public = f"{public}-{mode.replace('_', '-')}"
+                    public = _identity_name(
+                        upstream_id, set(by_name) | allocated, "lmstudio"
+                    )
             allocated.add(public)
         same = by_name.get(public, [])
 
@@ -3083,10 +3106,11 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         if previous is None:
             tail = str(mid).rsplit("/", 1)[-1]
             public = catalog.strip_routing_suffix(tail)
-            base, number = public, 2
-            while public in taken:
-                public = f"{base}-{number}"
-                number += 1
+            if public in taken:
+                # The existing group owns its public spelling. A new stealth
+                # deployment uses the full upstream id, not a counter or a
+                # provider suffix that would make the same model appear scored.
+                public = _identity_name(mid, taken, "stealth")
             taken.add(public)
             create_params = {
                 "model": f"openrouter/{mid}",

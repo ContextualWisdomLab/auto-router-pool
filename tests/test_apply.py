@@ -53,6 +53,18 @@ class FrozenClient(FakeClient):
         self.patches.append(body)
 
 
+class CustomRouterLabelTest(unittest.TestCase):
+    def test_fallback_override_replaces_a_custom_router_not_its_old_tiers(self):
+        custom = router("my-controller", 400000,
+                        {"SIMPLE": [("stale", "low")]}, "stale")
+        rows = [custom, model("stale", 400000), model("fresh", 400000)]
+        edges = apply.tier_fallback_targets(
+            rows, tiers_override={"my-controller": {
+                "SIMPLE": [("fresh", "low")],
+            }},
+        )
+        self.assertFalse(any(source == "stale" for source, _ in edges))
+
 class ReadbackTest(unittest.TestCase):
     def test_absent_output_cap_fails_closed_before_patch(self):
         client = FakeClient([model("auto", 400000, tiers={"SIMPLE": ["small"]})])
@@ -607,10 +619,8 @@ class AutoFallbackTest(unittest.TestCase):
         client = FallbackClient({"current_values": {"fallbacks": [
             {"auto": ["old"]}, {"other": ["keep"]}
         ]}})
-        self.assertTrue(apply.clear_auto_fallback(client))
-        self.assertEqual(client.posts, [("/config/update", {
-            "router_settings": {"fallbacks": [{"other": ["keep"]}]}
-        })])
+        self.assertFalse(apply.clear_auto_fallback(client))
+        self.assertEqual(client.posts, [])
 
     def test_every_auto_router_edge_is_removed(self):
         # ``auto-strix`` is the same kind of second router as ``auto``: leaving
@@ -619,9 +629,8 @@ class AutoFallbackTest(unittest.TestCase):
             {"auto": ["old"]}, {"auto-strix": ["old"]},
             {"auto-classify": ["old"]}, {"other": ["keep"]},
         ]}})
-        self.assertTrue(apply.clear_auto_fallback(client))
-        self.assertEqual(client.posts[0][1]["router_settings"]["fallbacks"],
-                         [{"other": ["keep"]}])
+        self.assertFalse(apply.clear_auto_fallback(client))
+        self.assertEqual(client.posts, [])
 
     def test_an_absent_auto_edge_is_not_rewritten(self):
         client = FallbackClient({"current_values": {"fallbacks": [
@@ -890,10 +899,10 @@ class RoutingClient:
         return payload, payload.pop("_headers", {})
 
 
-def live_router(tiers, default=None):
+def live_router(tiers, default=None, name="auto"):
     return {
-        "model_name": "auto",
-        "model_info": {"id": "auto", "blocked": False},
+        "model_name": name,
+        "model_info": {"id": name, "blocked": False},
         "litellm_params": {"complexity_router_config": {
             "tiers": tiers,
             "default_model": default,
@@ -1118,7 +1127,11 @@ class AutoFallbackEdgesTest(unittest.TestCase):
             {"auto": ["premium"]}, {"auto-strix": ["premium"]},
             {"leaf": ["other"]},
         ])
-        self.assertEqual(apply.auto_fallback_edges(client), ["auto", "auto-strix"])
+        self.assertEqual(apply.auto_fallback_edges(client), [])
+        self.assertEqual(
+            apply.auto_fallback_edges(client, routers=["auto", "auto-strix"]),
+            ["auto", "auto-strix"],
+        )
 
     def test_a_clean_graph_and_an_unreadable_one_report_nothing(self):
         self.assertEqual(apply.auto_fallback_edges(TierFallbackClient([{"leaf": ["x"]}])), [])

@@ -682,6 +682,31 @@ class ClampEffortPropertyTest(unittest.TestCase):
 
 
 
+
+class TemplateKeyIdentityTest(unittest.TestCase):
+    def test_template_key_distinguishes_strix_advisor_and_partial_classify(self):
+        four = {"SIMPLE": [], "MEDIUM": [], "COMPLEX": [], "REASONING": []}
+        self.assertEqual(tiers._template_key("auto-classify", four), "auto-classify")
+        self.assertEqual(tiers._template_key("auto-strix", four), "auto-strix")
+        self.assertEqual(tiers._template_key("auto-advisor", four), "auto-advisor")
+        # Withholding a tier still keeps auto-classify's identity.
+        partial = {"SIMPLE": [], "MEDIUM": [], "COMPLEX": []}
+        self.assertEqual(tiers._template_key("auto-classify", partial), "auto-classify")
+        # Unknown operator router sharing the 4-tier vocabulary never gets classify order-pinning.
+        self.assertNotEqual(tiers._template_key("custom-router", four), "auto-classify")
+
+
+
+
+class UnlabelledSeverityTemplateKeyTest(unittest.TestCase):
+    def test_unlabelled_severity_router_does_not_resolve_to_auto_strix(self):
+        severity_map = {
+            "SIMPLE": [], "MEDIUM": [], "COMPLEX": [], "REASONING": [],
+        }
+        self.assertEqual(tiers._template_key("custom-router", severity_map), "auto-advisor")
+        self.assertEqual(tiers._template_key("auto-strix", severity_map), "auto-strix")
+
+
 if __name__ == "__main__":
     unittest.main()
 

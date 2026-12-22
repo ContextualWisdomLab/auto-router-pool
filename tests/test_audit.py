@@ -18,7 +18,10 @@ def row(name, identifier=None, **info):
     model_info = {"id": identifier or f"dep-{name}", "mode": "chat", **info}
     return {
         "model_name": name,
-        "litellm_params": {"model": f"openai/{name}", "api_base": "https://example.test"},
+        "litellm_params": {
+            "model": f"openai/{name}", "api_base": "https://example.test",
+            **({"complexity_router_config": {"tiers": {}}} if name == "auto" else {}),
+        },
         "model_info": model_info,
     }
 

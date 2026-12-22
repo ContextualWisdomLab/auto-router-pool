@@ -31,6 +31,8 @@ class FakeClient:
 
 
 def row(name, identifier, **params):
+    if name in {"auto", "auto-classify", "auto-strix", "auto-advisor"}:
+        params.setdefault("complexity_router_config", {"tiers": {}})
     return {
         "model_name": name,
         "litellm_params": params,

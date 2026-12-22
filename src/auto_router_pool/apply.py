@@ -12,7 +12,9 @@ from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
 from .pool import decision_classifier, row_kind
 from . import contracts
-from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, build, publishable
+from .tiers import (
+    MIN_TIER_DEFINITIONS, build, contract_errors, policies, publishable,
+)
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -552,6 +554,11 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             config["context_compaction"].pop("model", None)
         contract = (extras or {}).get(name) or {}
         if contract.get("tier_definitions"):
+            contract = {**contract, **policies(
+                {name: tiers}, unavailable,
+                declared={name: contract.get("fallback_tier")},
+            )[name]}
+        if contract.get("tier_definitions"):
             # The engine refuses custom tiers together with its severity-order
             # contract: affinity ordering and the default-model fallback both
             # assume the severity taxonomy. Custom tiers therefore drop affinity
@@ -662,6 +669,11 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     # LiteLLM rejects opensource_classifier_config whenever
                     # classifier_type is not oss_classifier.
                     config.pop("opensource_classifier_config", None)
+            inconsistent = contract_errors(config)
+            if inconsistent:
+                if refused is not None:
+                    _refuse(refused, name, "contract_inconsistent", errors=inconsistent)
+                continue
             change["config"] = config
             change["litellm_params"] = {
                 **row["litellm_params"],
@@ -818,6 +830,12 @@ def apply(
             )
     applied: list[dict] = []
     for change in changes:
+        inconsistent = contract_errors(change["config"]) if "config" in change else []
+        if inconsistent:
+            raise RuntimeError(
+                f"contract inconsistent for {change['model_name']}: "
+                f"{', '.join(inconsistent)}"
+            )
         result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
         if isinstance(result, dict) and result.get("error_status") is not None:
             for old in applied:
@@ -1144,7 +1162,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
 
 
 def _managed_router_names(client, routers=None) -> set[str]:
-    """Router group names from an explicit set, ``/model/info``, or ``auto*``."""
+    """Router group names from an explicit set or structural registry rows."""
     from .limits import is_router
 
     if routers is not None:
@@ -1165,7 +1183,7 @@ def _is_managed_router_source(source: str, router_names: set[str]) -> bool:
     """Whether a fallback source belongs to a complexity router."""
     if router_names:
         return source in router_names
-    return source == "auto" or source.startswith("auto-")
+    return False
 
 
 def auto_fallback_edges(client, routers=None) -> list[str]:
@@ -1368,7 +1386,7 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     if status is not None:
         return {"ok": False, "error": f"model_info_{status}", "routers": []}
     rows = info.get("data") or []
-    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
+    watched = set(router_names) or discover_router_names(rows)
     # A model_group_alias lists the same deployment ids under a second name, so
     # one id can legitimately answer to several group names.
     names_of: dict[str, list[str]] = {}
@@ -1415,11 +1433,11 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     """
     from . import contracts
     from .tiers import (
-        ROUTER_OPERATION, ROUTERS, enforced_contract, reachable, serves_text,
+        ROUTER_OPERATION, enforced_contract, reachable, serves_text,
         tier_contract,
     )
 
-    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
+    watched = set(router_names) or discover_router_names(rows)
     inventory = contracts.inventory(rows)
     live: set[str] = set()
     registered: set[str] = set()

@@ -747,6 +747,49 @@ class RolesTest(unittest.TestCase):
         explicit = assign.roles(self.ladders, sources={name: name for name in self.ladders})
         self.assertEqual(explicit, expected)
 
+    def test_effort_variant_family_uses_base_group_when_both_are_measured(self):
+        from auto_router_pool import optimize
+
+        variants = optimize.Goal(
+            names=["claude-opus-5-5", "claude-opus-5-5-high", "other"],
+            in_usd=[1.0, 1.0, 5.0], out_usd=[1.0, 1.0, 5.0],
+            dims={"intel": [58.0, 58.0, 58.0]},
+        )
+        source = {"claude-opus-5-5-high": "anthropic/claude-opus-5-5-high"}
+        families = assign._identity_families(variants.names, source)
+        self.assertEqual(families["claude-opus-5-5-high"], "claude-opus-5-5")
+        chosen = optimize.choose_pool(
+            {"premium": variants, "primary": variants}, families=families,
+        )
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertIn("other", chosen.values())
+        self.assertEqual(len(set(chosen.values())), 2)
+
+    def test_an_effort_variant_group_is_the_same_family_as_its_upstream(self):
+        """Live 2026-12-20: group claude-opus-5-5-high carried upstream
+        anthropic/claude-opus-5-5 with a base_model naming its own -high slug, so
+        premium and primary both resolved to one endpoint (rpm 2, tpm 582)."""
+        ladders = {"claude-opus-5-5": ladder(max=58.0, high=56.0),
+                   "claude-opus-5-5-high": ladder(max=58.0, high=56.0),
+                   "other": ladder(max=50.0)}
+        sources = {"claude-opus-5-5-high": "anthropic/claude-opus-5-5-high"}
+        kept = assign._distinct_sources(sorted(ladders), sources)
+        self.assertEqual(
+            len({"claude-opus-5-5", "claude-opus-5-5-high"} & set(kept)), 1, kept,
+        )
+        chosen = assign.roles(ladders, sources=sources)
+        # A three-model roster cannot fill four distinct roles: the solver
+        # reports which relaxation it needed rather than claiming four
+        # independent providers.
+        self.assertIsNotNone(chosen["premium"])
+
+    def test_a_numbered_model_with_no_base_is_not_an_effort_clone(self):
+        names = ("claude-opus-5-5", "claude-opus-5-5-high", "solo-high")
+        families = assign._identity_families(names)
+        self.assertEqual(families["claude-opus-5-5-high"], "claude-opus-5-5")
+        self.assertEqual(families["solo-high"], "solo-high")
+
     def test_equivalent_benchmark_slug_is_an_own_measurement(self):
         """Provider namespaces and AA dot spelling do not imply borrowed quality."""
         candidates = {"provider/model-1.5": ladder(max=50)}
@@ -1764,6 +1807,48 @@ class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
         assigned = assign.roles(self.RUNGS, previous=previous, sources=self.SOURCES)
         self.assertEqual(assigned["runner_up"][0], "fast")
         self.assert_borrower_retained(assigned)
+
+
+class IdentityFamilyNormalizationTest(unittest.TestCase):
+    def test_effort_variant_folds_into_dotted_or_prefixed_base_name(self):
+        families = assign._identity_families(["openai/gpt-5.1", "openai/gpt-5.1-high"])
+        self.assertEqual(families["openai/gpt-5.1"], "gpt-5-1")
+        self.assertEqual(families["openai/gpt-5.1-high"], "gpt-5-1")
+
+
+class BorrowedEffortFamilyTest(unittest.TestCase):
+    def test_effort_variant_of_borrowed_base_joins_borrowed_family(self):
+        families = assign._identity_families(
+            ["base", "base-high"],
+            {"base": "other"},
+        )
+        self.assertEqual(families["base"], "other")
+        self.assertEqual(families["base-high"], "other")
+
+
+class PrefixedBorrowedCloneEffortVariantTest(unittest.TestCase):
+    def test_effort_variant_of_prefixed_borrowed_clone_joins_original_family(self):
+        families = assign._identity_families(
+            ["orig", "provider/clone", "clone-high"],
+            sources={"provider/clone": "orig"},
+        )
+        self.assertEqual(families["orig"], "orig")
+        self.assertEqual(families["provider/clone"], "orig")
+        self.assertEqual(families["clone-high"], "orig")
+
+    def test_colliding_unborrowed_slug_wins_deterministically_for_effort_variant(self):
+        for roster in (
+            ["orig", "clone", "provider/clone", "clone-high"],
+            ["provider/clone", "clone-high", "orig", "clone"],
+        ):
+            families = assign._identity_families(
+                roster,
+                sources={"provider/clone": "orig"},
+            )
+            self.assertEqual(families["clone"], "clone")
+            self.assertEqual(families["provider/clone"], "orig")
+            self.assertEqual(families["clone-high"], "clone")
+
 
 
 if __name__ == "__main__":

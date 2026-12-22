@@ -1143,6 +1143,23 @@ class LMStudioTest(unittest.TestCase):
         self.assertTrue(all("/" not in name for name in names))
         self.assertFalse(any(name.endswith(("-2", "-3")) for name in names))
 
+    def test_generated_lmstudio_names_never_gain_a_counter(self):
+        # Property over many colliding upstream paths and pre-occupied names.
+        # A trailing digit is allowed only when the upstream id itself ends in
+        # that digit; the planner never invents -2/_1/#2.
+        import re
+
+        for count in range(2, 8):
+            models = [
+                {"id": "a" * offset + "/" + "b-c" * (count - offset) + "/m", "type": "llm"}
+                for offset in range(1, count)
+            ]
+            occupied = [{"model_name": "m", "litellm_params": {}, "model_info": {}}]
+            planned = extra.plan_lmstudio(models, occupied, "http://example.test/v1")
+            names = [body["model_name"] for action, body in planned if action == "create"]
+            self.assertEqual(len(names), len(set(names)))
+            self.assertFalse(any(re.search(r"(?:-|_|#)[0-9]+$", name) for name in names), names)
+
     def test_owned_name_survives_catalog_changes_and_duplicates_fail_closed(self):
         api_base = "http://example.test/v1"
         models = [{"id": f"{org}/shared", "type": "llm"} for org in ("a", "b")]
@@ -1387,6 +1404,25 @@ class OpenRouterStealthTest(unittest.TestCase):
             "litellm_params": {"model": "openrouter/" + mid},
             "model_info": {"id": identifier, "openrouter_stealth_id": mid, **info},
         }
+
+    def test_stealth_collision_uses_upstream_identity_not_a_counter(self):
+        import re
+
+        payload = {"data": [
+            {"id": f"stealth/test-{index}-alpha", "context_length": 131072}
+            for index in range(2, 8)
+        ]}
+        existing = [
+            {"model_name": f"test-{index}-alpha", "litellm_params": {
+                "model": "openai/manual"}, "model_info": {"id": f"manual-{index}"}}
+            for index in range(2, 8)
+        ]
+        planned = extra.plan_openrouter_stealth(payload, existing, today="2026-12-08")
+        names = [body["model_name"] for action, body in planned if action == "create"]
+        self.assertEqual(len(names), 6)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(any(re.search(r"(?:-|_|#)[0-9]+$", name) for name in names), names)
+        self.assertTrue(all(name.startswith("stealth-") for name in names))
 
     def test_the_card_adds_refreshes_and_removes(self):
         rows = [

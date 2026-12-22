@@ -40,7 +40,7 @@ from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
-from .limits import is_router as limits_is_router
+from .limits import is_router
 from .apply import apply as apply_changes
 from .apply import (
     auto_fallback_edges,
@@ -72,7 +72,7 @@ from .catalog import sync as sync_catalog
 from .catalog import sync_batch
 from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
-from .limits import is_router, router_names as discover_router_names
+from .limits import router_names as discover_router_names
 from .maintenance import (
     chat_only_transport_pass,
     case_normalize_pass,
@@ -125,6 +125,7 @@ from .quarantine import (
     TRIAGE_MARKER,
     budget_sweep,
     cliproxy_model_owners,
+    CLIPROXY_PAUSE_DELAYS,
     cliproxy_recovery_sweep,
     heal_stuck_cliproxy_cooldowns,
     oauth_exhausted_deployment_ids,
@@ -202,16 +203,19 @@ def load_env(path: Path | None = None):
         os.environ.setdefault(name.strip(), value.strip())
 
 
-def filtered(names, prefix: str = "", suffixes=()) -> list[str]:
+def filtered(names, prefix: str = "", suffixes=(), exclude=()) -> list[str]:
     """Direct model ids, optionally narrowed by name prefix and suffix.
 
     Managed routers and internal advisory groups are never candidates, whichever
     catalogue they came from.
     """
+    from .tiers import ROUTERS
+
     allowed = tuple(suffixes)
+    excluded = set(exclude or ())
     found = []
     for name in names:
-        if not name or "/" in name or name in ROUTERS or name.startswith("__"):
+        if not name or name in ROUTERS or name in excluded or "/" in name or name.startswith("__"):
             continue
         if prefix and not name.startswith(prefix):
             continue
@@ -221,17 +225,26 @@ def filtered(names, prefix: str = "", suffixes=()) -> list[str]:
     return sorted(set(found))
 
 
-def discover(client: RegistryReader, prefix: str = "", suffixes=(), aliases=None) -> list[str]:
+def discover(
+    client: RegistryReader,
+    prefix: str = "",
+    suffixes=(),
+    aliases=None,
+    router_names=None,
+) -> list[str]:
     """Catalogue model ids from an optional catalogue proxy."""
+    from .tiers import ROUTERS
+
     payload = client.get("/v1/models")
     redirected = set(aliases or ())
+    excluded = set(ROUTERS) if router_names is None else set(router_names)
     entries = payload.get("data")
     if not isinstance(entries, list):
         return []
     return filtered(
         [name for item in entries if isinstance(item, dict)
          if isinstance(name := item.get("id"), str) and name not in redirected],
-        prefix, suffixes,
+        prefix, suffixes, exclude=excluded,
     )
 
 
@@ -307,7 +320,7 @@ def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
     names = [
         row["model_name"]
         for row in rows
-        if "complexity_router_config" not in (row.get("litellm_params") or {})
+        if not is_router(row)
         and row["model_name"] not in redirected
     ]
     return filtered(names, prefix, suffixes)
@@ -551,13 +564,12 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     Ownership and fallback reconciliation must describe configuration that can
     really be served, never a proposed map the writer refused to publish.
     """
-    known_routers = discover_router_names(rows) | set(ROUTERS)
     configs = {
         row["model_name"]: (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         for row in rows if is_router(row)
     }
     for change in changes:
-        if change.get("model_name") in known_routers and "config" in change:
+        if "config" in change and change.get("model_name") in configs:
             configs[change["model_name"]] = change["config"]
     effective = {}
     for router, config in configs.items():
@@ -1149,6 +1161,7 @@ def _run_locked(args, settings: Settings) -> int:
                 cliproxy_key=settings.cpkey,
                 management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
                 direct_verify=lambda model_id: verify_deployment(litellm, model_id),
+                pause_delays=CLIPROXY_PAUSE_DELAYS,
                 apply=args.apply,
             )
         if args.sync_batch:
@@ -1384,7 +1397,7 @@ def _run_locked(args, settings: Settings) -> int:
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes
     # them measures the config rather than the pool.
-    managed_routers = discover_router_names(rows) | set(ROUTERS)
+    managed_routers = discover_router_names(rows)
     not_routed = managed_routers | set(group_aliases or ())
 
     # Registration metadata is a claim; the external price catalogue is the
@@ -1558,6 +1571,7 @@ def _run_locked(args, settings: Settings) -> int:
             cliproxy_key=settings.cpkey,
             management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
             direct_verify=lambda model_id: verify_deployment(litellm, model_id),
+            pause_delays=CLIPROXY_PAUSE_DELAYS,
             apply=args.apply,
         )
         if cliproxy_recovery and args.apply:
@@ -1566,7 +1580,7 @@ def _run_locked(args, settings: Settings) -> int:
 
         managed: set[str] = set()
         for row in rows:
-            if row["model_name"] not in ROUTERS:
+            if not is_router(row):
                 continue
             config = (row.get("litellm_params") or {}).get(
                 "complexity_router_config"
@@ -1652,8 +1666,14 @@ def _run_locked(args, settings: Settings) -> int:
     # explicit opt-in for setups that treat its /v1/models as authoritative.
     if args.catalogue_proxy and settings.cpkey:
         cliproxy = Client(settings.cliproxy_base, settings.cpkey, timeout=30)
+        from .tiers import ROUTERS
+
         names = discover(
-            cliproxy, args.prefix, csv(args.suffixes), aliases=group_aliases
+            cliproxy,
+            args.prefix,
+            csv(args.suffixes),
+            aliases=group_aliases,
+            router_names=discover_router_names(rows) | set(ROUTERS),
         )
         source = "cliproxy"
     else:
@@ -1685,6 +1705,8 @@ def _run_locked(args, settings: Settings) -> int:
     current_fp = fingerprint(rows, names)
     quarantined: list[str] = []
 
+    router_names = discover_router_names(rows)
+
     state_path = settings.home / "auto-pool-state.json"
     cache_path = settings.home / "auto-pool-aa-cache.json"
     pending_path = settings.home / "auto-pool-fallback-pending"
@@ -1693,11 +1715,6 @@ def _run_locked(args, settings: Settings) -> int:
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
     # must remove it even when no model changed.
-    router_names = [
-        str(row.get("model_name") or "")
-        for row in rows
-        if isinstance(row, dict) and limits_is_router(row) and row.get("model_name")
-    ]
     auto_fallbacks = auto_fallback_edges(litellm, routers=router_names) if args.apply else []
     frozen_quality = None
     quality_floors = {}
@@ -1758,7 +1775,6 @@ def _run_locked(args, settings: Settings) -> int:
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
     # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
     # cannot see either: rebuild it under the canonical name (ADR 0008).
-    routing_suffix_drift = bool(suffix_drift(rows, managed_routers))
     case_drift = any(
         isinstance(row, dict)
         and not is_router(row)
@@ -1766,6 +1782,7 @@ def _run_locked(args, settings: Settings) -> int:
         and str(row.get("model_name") or "").lower() != str(row.get("model_name") or "")
         for row in rows
     )
+    routing_suffix_drift = bool(suffix_drift(rows, router_names))
     unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
     live_cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     rate_limit_drift = rate_limit.plan_drift(
@@ -1784,9 +1801,9 @@ def _run_locked(args, settings: Settings) -> int:
         and cliproxy_rate_limit_heal.get("action") != "reset"
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
-        and not context_drift(rows, managed_routers)
+        and not context_drift(rows, router_names)
         and not classifier_drift(
-            rows, managed_routers, catalog,
+            rows, router_names, catalog,
             unhealthy_groups=unhealthy_decisions,
             cooled_ids=set(cooled_ids) | set(oauth_exhausted_ids),
             min_rpm=state.get("classifier_demand_rpm"),
@@ -2118,7 +2135,7 @@ def _run_locked(args, settings: Settings) -> int:
         str(model)
         for row in rows
         if (model := (row.get("litellm_params") or {}).get("model"))
-        and not limits_is_router(row)
+        and not is_router(row)
     })
     limit_measurement = measure_limits(litellm, limit_upstream, db=True)
     measured_limits = limit_measurement["limits"]
@@ -2556,29 +2573,28 @@ def _run_locked(args, settings: Settings) -> int:
             tier_map, units, tier_gaps,
             min_tiers=(
                 MIN_TIERS
-                if any(tier in TIER_CONTRACTS["auto"] for tier in tier_map)
+                if any(tier in TIER_CONTRACTS.get("auto", {}) for tier in tier_map)
                 else 1
             ),
             router=router,
         )
         for router, tier_map in router_map.items()
     }
-    # ``auto`` is the chat router even though it carries the media tiers. A
-    # measured plan that filled no text tier at all must not be written: the
-    # patch would replace every chat tier with an image or video generator, and
-    # the declared fallback tier would be one of them. The writer refuses it,
-    # and the reason is reported here rather than left as a silent no-op.
-    if not publishable("auto", router_map.get("auto", {}), unavailable):
-        tier_gaps.append({
-            "router": "auto",
-            "tier": None,
-            "kept": [],
-            "reason": (
-                "no text tier measured; a media-only auto map would send every "
-                "text request to a generator, so the last validated text tiers "
-                "stay live"
-            ),
-        })
+    # Every configured router must retain a live text tier, even if its task
+    # taxonomy also carries media tiers. A media-only map would send chat
+    # requests to a generator; report that refusal before the writer runs.
+    for router_name, tier_map in router_map.items():
+        if not publishable(router_name, tier_map, unavailable):
+            tier_gaps.append({
+                "router": router_name,
+                "tier": None,
+                "kept": [],
+                "reason": (
+                    "no text tier measured; a media-only router map would send every "
+                    "text request to a generator, so the last validated text tiers "
+                    "stay live"
+                ),
+            })
     # A deterministic comparison against the plan the previous tick compiled:
     # membership, rung and fallback-order changes, with no inference from the
     # candidate list. The first run has no predecessor and reports no change.
@@ -2834,7 +2850,10 @@ def _run_locked(args, settings: Settings) -> int:
             "target": _rounded(frontier["target"]),
             "band": _rounded(frontier["band"]),
             "spread": round(frontier["spread"], 2),
-            "efforts": dict(router_map.get("auto", {}).get(FRONTIER, ())),
+            "efforts": {
+                router: dict(tier_map[FRONTIER])
+                for router, tier_map in router_map.items() if FRONTIER in tier_map
+            },
         },
         "specialized": specialized,
         # The tool evidence the tiers were compiled from: how many of the routed

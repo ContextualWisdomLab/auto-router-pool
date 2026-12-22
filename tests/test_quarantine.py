@@ -1016,6 +1016,41 @@ class SweepTest(unittest.TestCase):
         self.assertTrue(rows[1]["model_info"]["blocked"])
         self.assertTrue(rows[1]["model_info"][quarantine.MARKER])
 
+    def test_a_failed_group_probe_blocks_only_the_deployment_that_fails_alone(self):
+        # The live claude-haiku-5-5 case: the group probe fell back, and the
+        # positional rule blocked a sibling whose own health answered ok.
+        rows = [row("g", "first-bad"), row("g", "healthy"), row("g", "dead")]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda name: (False, "fallback_other"), apply=True,
+            health=lambda mid: "ok" if mid == "healthy" else "unhealthy",
+        )
+        self.assertEqual(
+            [(a["deployment"], a["action"]) for a in actions],
+            [("first-bad", "blocked"), ("dead", "blocked")],
+        )
+        self.assertFalse(rows[1]["model_info"]["blocked"])
+
+    def test_a_failed_group_probe_with_every_deployment_healthy_blocks_nothing(self):
+        rows = [row("g", "a"), row("g", "b")]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda name: (False, "fallback_other"), apply=True,
+            health=lambda mid: "ok",
+        )
+        self.assertEqual(actions, [{"model": "g", "action": "kept",
+                                    "reason": "fallback_other;deployments_healthy"}])
+        self.assertEqual(client.calls, [])
+
+    def test_a_group_whose_every_deployment_fails_still_keeps_one(self):
+        rows = [row("g", "a"), row("g", "b")]
+        actions = quarantine.sweep(
+            FakeClient(), rows, ["g"], lambda name: (False, "unavailable_500"),
+            apply=True, health=lambda mid: "unhealthy",
+        )
+        self.assertEqual([a["deployment"] for a in actions], ["b"])
+        self.assertFalse(rows[0]["model_info"]["blocked"])
+
     def test_a_group_registered_in_the_wrong_mode_is_not_narrowed(self):
         # The provider rejected the chat shape, so no deployment is proven dead;
         # narrowing would take a live model out of routing for a catalogue bug.

@@ -695,8 +695,24 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             continue
 
         # Narrow, never empty: the first live deployment is kept so a transient
-        # failure cannot take a whole group out of routing.
-        for row in live[1:]:
+        # failure cannot take a whole group out of routing. A group answer does
+        # not say which deployment failed, so when each deployment can be asked
+        # on its own, only one whose own health is not ``ok`` is narrowed; a
+        # healthy sibling is never blocked for another deployment's failure.
+        to_block = live[1:]
+        if health is not None:
+            states = health_many(
+                health, [(row.get("model_info") or {}).get("id") for row in live]
+            )
+            failing = [row for row, state in zip(live, states) if state != "ok"]
+            if not failing:
+                actions.append({
+                    "model": name, "action": "kept",
+                    "reason": f"{detail};deployments_healthy",
+                })
+                continue
+            to_block = failing if len(failing) < len(live) else live[1:]
+        for row in to_block:
             info = row.get("model_info") or {}
             if apply:
                 client.post("/model/block", {"model_id": info["id"]})
@@ -2128,6 +2144,9 @@ def cliproxy_catalog_ids(
         return None
 
 
+CLIPROXY_PAUSE_DELAYS: tuple[float, ...] = (2.0, 4.0, 8.0)
+
+
 def cliproxy_recovery_sweep(
     client,
     rows: list[dict],
@@ -2145,14 +2164,21 @@ def cliproxy_recovery_sweep(
     reset_cooldowns=None,
     reset_min_interval: float = CLIPROXY_COOLDOWN_RESET_MIN_INTERVAL,
     direct_verify=None,
+    pause_delays: tuple[float, ...] = (),
+    sleep=time.sleep,
 ) -> list[dict]:
     """Report or safely release owned CLIProxy blocks one deployment at a time.
 
     Health and the no-cache request are both pinned to each deployment ID. A
     public model-group response, a shared health result, or a missing serving-ID
-    header is not recovery evidence. Writes are allowed only after both probes
-    pass; every unblock, marker update, and exact registry readback must pass
-    before the local row is changed. Independent health reads use bounded
+    header is not recovery evidence. LiteLLM refuses a pinned request to a
+    blocked deployment ("currently paused") without calling the upstream, so
+    after an ``ok`` health read the block is lifted provisionally, the pinned
+    request is sent, and any answer other than an exact serving-ID match
+    restores the block; markers are cleared only after that proof. A "paused"
+    answer is retried over ``pause_delays`` because replicas reload the unblock
+    on a timer. Every unblock, marker update, and exact registry readback must
+    pass before the local row is changed. Independent health reads use bounded
     parallelism; direct verification and every write remain ordered. Legacy cooldown/reset arguments are kept in
     the signature for callers but are intentionally ignored: this sweep never
     restarts CLIProxyAPI or clears its global cooldown state.
@@ -2178,11 +2204,14 @@ def cliproxy_recovery_sweep(
         info = row.get("model_info")
         if not isinstance(info, dict) or not isinstance(info.get("id"), str):
             continue
+        # A retired name is a redirect: ``/model/info`` repeats the target's
+        # deployment under every alias source, so a retired name never vetoes
+        # the deployment by id. Only the retired row itself is skipped below.
         if info.get(LIVE_FAILURE_MARKER) or info.get(CLIPROXY_MANUAL_BLOCK) or any(
             key.endswith("_blocked") and value
             and key not in {MARKER, TRIAGE_MARKER, BUDGET_MARKER}
             for key, value in info.items()
-        ) or row.get("model_name") in retired_set:
+        ):
             protected.add(info["id"])
     for row in rows:
         params = row.get("litellm_params") or {}
@@ -2247,28 +2276,16 @@ def cliproxy_recovery_sweep(
                 "reason": "identity_unproven",
             })
             continue
-        evidence = direct_verify(deployment)
-        exact = (
-            isinstance(evidence, dict)
-            and evidence.get("ok") is True
-            and evidence.get("deployment_id") == deployment
-        )
-        if not exact:
-            reason = evidence.get("reason") if isinstance(evidence, dict) else "identity_unproven"
-            actions.append({
-                "model": row.get("model_name"),
-                "deployment": deployment,
-                "action": "kept",
-                "reason": str(reason or "identity_unproven"),
-            })
-            continue
         if not apply:
+            # The gateway answers a pinned request to a blocked deployment with
+            # "currently paused" and never calls the upstream, so the identity
+            # proof can only be taken inside an applied, reversible unblock.
             actions.append({
                 "model": row.get("model_name"),
                 "deployment": deployment,
                 "upstream": str((row.get("litellm_params") or {}).get("model") or ""),
-                "action": "would_unblock",
-                "reason": "exact_deployment_verified",
+                "action": "would_probe",
+                "reason": "health_ok;pinned_probe_needs_unblock",
             })
             continue
 
@@ -2277,6 +2294,37 @@ def cliproxy_recovery_sweep(
             actions.append({
                 "model": row.get("model_name"), "deployment": deployment,
                 "action": "failed", "detail": f"unblock_{unblock['error_status']}",
+            })
+            continue
+        evidence = direct_verify(deployment)
+        # Replicas reload the unblock on a timer; only the gateway's own
+        # "paused" refusal is retried, any upstream answer is final.
+        for delay in pause_delays:
+            if not (isinstance(evidence, dict)
+                    and evidence.get("reason") == "deployment_paused"):
+                break
+            sleep(delay)
+            evidence = direct_verify(deployment)
+        exact = (
+            isinstance(evidence, dict)
+            and evidence.get("ok") is True
+            and evidence.get("deployment_id") == deployment
+        )
+        if not exact:
+            reason = evidence.get("reason") if isinstance(evidence, dict) else "identity_unproven"
+            rollback = client.post("/model/block", {"model_id": deployment})
+            if rollback.get("error_status") is not None:
+                actions.append({
+                    "model": row.get("model_name"), "deployment": deployment,
+                    "action": "failed",
+                    "detail": f"{reason};reblock_{rollback['error_status']}",
+                })
+                continue
+            actions.append({
+                "model": row.get("model_name"),
+                "deployment": deployment,
+                "action": "kept",
+                "reason": str(reason or "identity_unproven"),
             })
             continue
         clear_fields = {

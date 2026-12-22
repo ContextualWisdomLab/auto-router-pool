@@ -127,8 +127,9 @@ def tier_contract(router: str, tier: str) -> dict | None:
     table = TIER_CONTRACTS.get(router)
     if table is not None:
         return table.get(tier)
-    if tier in TIER_CONTRACTS["auto"]:
-        return TIER_CONTRACTS["auto"][tier]
+    task_contracts = TIER_CONTRACTS.get("auto") or {}
+    if tier in task_contracts:
+        return task_contracts[tier]
     return SEVERITY_DEFAULT_CONTRACTS.get(tier)
 
 
@@ -267,6 +268,25 @@ def _record_advertised(constraints, router: str, tier: str, entries,
     })
 
 
+def _template_key(name: str, tier_map: dict) -> str | None:
+    """Which shipped template governs this router.
+
+    Named templates (``auto``, ``auto-classify``, ``auto-strix``,
+    ``auto-advisor``) resolve by identity even when a tier is withheld and
+    even when multiple templates share the same tier vocabulary. Only an
+    unknown operator label falls back to vocabulary matching, and never to
+    ``auto-classify`` (which has distinct order-pinning semantics).
+    """
+    if name in TIER_CONTRACTS:
+        return name
+    names = set(tier_map)
+    return next(
+        (key for key, table in TIER_CONTRACTS.items()
+         if key not in ("auto-classify", "auto-strix") and names == set(table)),
+        None,
+    )
+
+
 def _grow_admit(router: str, evidence, excluded=None, unavailable=()):
     """``admit(tier, model)`` for grow across contracts and availability."""
     if evidence is None and not unavailable:
@@ -360,6 +380,23 @@ AUTO_EXAMPLES = {
     T_VIDEO: "15초 제품 소개 영상을 생성 → " + T_VIDEO,
 }
 
+
+def _josa(word: str, consonant: str, vowel: str) -> str:
+    """``word`` plus the particle its final syllable takes (``을``/``를`` ...)."""
+    last = word[-1] if word else ""
+    if not ("가" <= last <= "힣"):
+        return word + vowel
+    final = (ord(last) - ord("가")) % 28
+    # ``(으)로`` keeps ``로`` after a final ㄹ (index 8).
+    if consonant == "으로" and final == 8:
+        return word + vowel
+    return word + (consonant if final else vowel)
+
+
+# Every task tier a classifier prompt can name. A published contract may only
+# name the tiers it publishes (``contract_errors``).
+TASK_TIERS = (T_SIMPLE, T_CHAT, T_CODE, T_OPS, FRONTIER, T_VISION, T_IMAGE, T_VIDEO)
+
 _PROMPT_HEAD = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
     "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. "
@@ -406,7 +443,7 @@ def classifier_prompt(published, fallback: str | None = None) -> str:
     order = " ".join(f"{index}. {step}." for index, step in enumerate(steps, 1))
     catch_all = ""
     if fallback in present:
-        catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
+        catch_all = f" 어느 tier에도 확신이 없으면 {_josa(fallback, '으로', '로')} 분류합니다."
     return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL).strip()
 
 
@@ -1295,20 +1332,64 @@ def contract(tier_map: dict, definitions: dict, examples: dict,
     }
 
 
-def policies(maps: dict, unavailable=()) -> dict:
+def contract_errors(config: dict) -> list[str]:
+    """Every way a router config's classifier contract disagrees with its tiers.
+
+    ``tiers``, ``tier_model_configs``, ``tier_definitions``, ``fallback_tier``,
+    the examples and the prompt must describe the same published tiers. An
+    empty list means consistent; anything else must stop the apply.
+    """
+    tiers = config.get("tiers") or {}
+    published = set(tiers)
+    errors: list[str] = []
+    definitions = config.get("tier_definitions")
+    if definitions is not None:
+        defined = [str(item.get("name")) for item in definitions if isinstance(item, dict)]
+        missing = sorted(published - set(defined))
+        extra = sorted(set(defined) - published)
+        if missing:
+            errors.append(f"tiers_without_definition:{'|'.join(missing)}")
+        if extra:
+            errors.append(f"definitions_without_tier:{'|'.join(extra)}")
+    configs = config.get("tier_model_configs")
+    if configs is not None:
+        for tier in sorted(set(configs) - published):
+            errors.append(f"model_configs_without_tier:{tier}")
+        for tier in sorted(set(configs) & published):
+            configured = [
+                member_name(entry) for entry in configs.get(tier) or []
+            ]
+            if configured != [member_name(entry) for entry in tiers.get(tier) or []]:
+                errors.append(f"model_configs_disagree:{tier}")
+    fallback = config.get("fallback_tier")
+    if fallback is not None and fallback not in published:
+        errors.append(f"fallback_tier_unpublished:{fallback}")
+    for key in ("classification_prompt", "classification_examples"):
+        text = config.get(key)
+        if not isinstance(text, str):
+            continue
+        named = sorted(tier for tier in TASK_TIERS if tier in text and tier not in published)
+        if named:
+            errors.append(f"{key}_names_unpublished:{'|'.join(named)}")
+    return errors
+
+
+def policies(maps: dict, unavailable=(), declared: dict | None = None) -> dict:
     """Per-router settings written in the same patch as the tiers.
 
     A router gets the custom tier contract when its map uses the task taxonomy,
     whatever label the operator chose for that router. Routers using a shipped
     severity template keep that template and receive only the routing policy.
-    Router names are labels, not built-in gateway behaviour.
+    Router names are labels, not built-in gateway behaviour. ``declared`` maps a
+    router to the catch-all tier its caller chose; it is kept while eligible.
     """
     task_tiers = set(AUTO_DEFINITIONS)
     out = {}
     for name, tier_map in maps.items():
         if task_tiers & set(tier_map or {}):
             out[name] = contract(
-                tier_map, AUTO_DEFINITIONS, AUTO_EXAMPLES, T_CHAT,
+                tier_map, AUTO_DEFINITIONS, AUTO_EXAMPLES,
+                (declared or {}).get(name) or T_CHAT,
                 unavailable=unavailable,
             )
         else:
@@ -1405,7 +1486,7 @@ def routers(
             name: derived_tiers(
                 name, tier_map, score_map(name), task_floors.get(name, floors) or {},
                 mix, allow, micro,
-                () if name == "auto-classify" else free_models,
+                () if _template_key(name, tier_map) == "auto-classify" else free_models,
                 caps=task_caps.get(name, caps),
                 gaps=gaps,
                 evidence=evidence,
@@ -1425,7 +1506,7 @@ def routers(
                 # The classification group keeps its order: a free model is a
                 # cost win for routed work, but the classifier needs stable,
                 # predictable labels, not the cheapest model that answers.
-                () if name == "auto-classify" else free_models,
+                () if _template_key(name, tier_map) == "auto-classify" else free_models,
                 admit=_grow_admit(name, evidence, excluded, unavailable),
                 caps=(
                     lambda tier, plan=TIER_FLOORS.get(name, {}),
@@ -1450,10 +1531,10 @@ def routers(
         maps = {
             name: _cheap_first(
                 tier_map, mix, score_map(name),
-                () if name == "auto-classify" else free_models,
+                () if _template_key(name, tier_map) == "auto-classify" else free_models,
                 prices, measured, scored_via,
             )
-            if name != "auto-classify" else tier_map
+            if _template_key(name, tier_map) != "auto-classify" else tier_map
             for name, tier_map in maps.items()
         }
     if exploration:

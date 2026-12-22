@@ -637,6 +637,36 @@ def _score_source(name: str, sources: dict | None) -> str:
     return str(base).removesuffix(":free").rsplit("/", 1)[-1].replace(".", "-")
 
 
+EFFORT_SUFFIXES = ("-high", "-low", "-medium", "-max", "-xhigh", "-minimal")
+
+
+def _identity_families(names, sources: dict | None = None) -> dict[str, str]:
+    """One group identity per source, folding only a witnessed effort variant."""
+    present = sorted(names, key=str)
+    src_map = sources or {}
+    stem_to_source: dict[str, str] = {}
+    for candidate in present:
+        resolved = _score_source(candidate, src_map)
+        stem_to_source.setdefault(candidate, resolved)
+        stem_to_source.setdefault(resolved, resolved)
+    # Prefer unborrowed entries when two names share a final slug so a prefixed
+    # clone never shadows an unborrowed model of the same slug.
+    for candidate in sorted(present, key=lambda item: (bool(src_map.get(item)), str(item))):
+        resolved = _score_source(candidate, src_map)
+        own_slug = str(candidate).removesuffix(":free").rsplit("/", 1)[-1].replace(".", "-")
+        stem_to_source.setdefault(own_slug, resolved)
+    families = {}
+    for name in present:
+        source = _score_source(name, sources)
+        for suffix in EFFORT_SUFFIXES:
+            stem = source[: -len(suffix)]
+            if source.endswith(suffix) and stem in stem_to_source:
+                source = stem_to_source[stem]
+                break
+        families[name] = source
+    return families
+
+
 def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
     """One entry per score source, in rank order.
 
@@ -644,10 +674,15 @@ def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
     are one point of evidence. Ranking both would let a clone set the second
     role's floor at the first role's level. The group that borrows nothing
     represents the source; otherwise the first in rank order does.
+
+    An effort-variant group (`*-high`, `*-low`, ...) carries its base model's
+    ladder and must not compete with its own base. The variant name strips the
+    suffix so the lookup finds the base group's ladder, not a clone's own slug.
     """
     groups: dict[str, list[str]] = {}
+    families = _identity_families(ranked, sources)
     for name in ranked:
-        groups.setdefault(_score_source(name, sources), []).append(name)
+        groups.setdefault(families[name], []).append(name)
     kept = [
         next((name for name in names if name not in (sources or {})), names[0])
         for names in groups.values()
@@ -1037,14 +1072,7 @@ def roles(ladders: dict, previous: dict | None = None,
     # A borrowed ladder is one measurement, so clones and their source cannot
     # both hold a role: they share one family for distinctness even though the
     # clone keeps its own name in the result.
-    families = {}
-    for name in rungs:
-        if name in (sources or {}):
-            base = _score_source(name, sources)
-            if base in rungs:
-                families[name] = base
-                continue
-        families[name] = name
+    families = _identity_families(rungs, sources)
 
     volumes = {}
     for role in goals:
