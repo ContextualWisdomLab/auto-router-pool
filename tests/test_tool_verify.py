@@ -220,6 +220,54 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["errors"][0]["error"], "readback_missing")
         self.assertFalse(report["coverage"]["complete"])
 
+    def test_an_unreadable_registry_fails_verdicts_and_diagnostics(self):
+        """A failed /model/info readback stores neither verdict nor diagnostics.
+
+        Covers both failure shapes (an ``error_status`` answer and a non-dict
+        body): each patch is reported ``stored=False``, a patch carrying
+        diagnostic fields is ``diagnostics_stored=False`` with its exact field
+        list, and a patch without diagnostics gets no diagnostic error.
+        """
+        rows = [row("a", "dep-a"), row("b", "dep-b")]
+        answers = {
+            "dep-a": {
+                "status": "supported", "reason": "ok",
+                "roundtrip": False, "serving_id_missing": True,
+            },
+            "dep-b": {"status": "unsupported", "reason": "http_400"},
+        }
+        failures = {
+            "error_status": {"error_status": 503, "data": []},
+            "non_dict": None,
+        }
+        for label, readback in failures.items():
+            with self.subTest(readback=label):
+                client = FakeClient()
+                client.get.return_value = readback
+                with TemporaryDirectory() as home:
+                    report = tool_verify.verify(
+                        client, rows, Path(home), apply=True, workers=1,
+                        probe=respond(answers),
+                    )
+                self.assertEqual(client.patch.call_count, 2)
+                client.get.assert_called_once_with("/model/info")
+                self.assertEqual(report["errors"], [{"error": "readback_failed"}])
+                self.assertEqual(report["written"], 0)
+                patches = {p["deployment"]: p for p in report["patches"]}
+                self.assertIs(patches["dep-a"]["stored"], False)
+                self.assertIs(patches["dep-b"]["stored"], False)
+                self.assertIs(patches["dep-a"]["diagnostics_stored"], False)
+                self.assertNotIn("diagnostics_stored", patches["dep-b"])
+                self.assertEqual(report["diagnostics_expected"], 1)
+                self.assertEqual(report["diagnostics_written"], 0)
+                self.assertEqual(report["diagnostic_errors"], [{
+                    "group": "a", "deployment": "dep-a",
+                    "error": "diagnostic_readback_failed",
+                    "fields": ["roundtrip", "serving_id_missing"],
+                }])
+                self.assertEqual(report["coverage"]["verified_deployments"], 0)
+                self.assertFalse(report["coverage"]["complete"])
+
     def test_a_confirmed_404_deletes_the_deployment(self):
         rows = [row("a", "dep-a")]
         client = FakeClient()
