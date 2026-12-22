@@ -1776,6 +1776,123 @@ class RequiredRoleConstructsTest(unittest.TestCase):
         self.assertEqual(floors["runner_up"], {"code": 80, "agentic": 80})
         self.assertEqual(floors["budget"], {"code": 70, "agentic": 70})
 
+    def test_quality_floors_outside_the_contract_keep_their_coordinates(self):
+        """A floor outside the contract constrains roles but does not set anchors."""
+        roster = {
+            "top": {"max": {"in": 8, "out": 8,
+                            "dims": {"code": 96, "agentic": 95, "lens": 50}}},
+            "primary": {"max": self.entry(90, 90, price=6, lens=60)},
+            "runner": {"max": {"in": 3, "out": 3,
+                               "dims": {"code": 80, "agentic": 80, "lens": 70}}},
+            "budget": {"max": {"in": 0.5, "out": 0.5,
+                               "dims": {"code": 70, "agentic": 70, "lens": 80,
+                                        "junk": "not-a-score"}}},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            assign.roles(
+                roster, quality_floors={"lens": 40},
+                required_constructs=("code", "agentic"),
+            )
+        goals = solve.call_args.args[0]
+        self.assertEqual(set(goals), {"premium", "primary", "runner_up", "budget"})
+        self.assertEqual(
+            goals["premium"].floors, {"code": 96.0, "agentic": 95.0, "lens": 40.0}
+        )
+        self.assertEqual(goals["premium"].dims["lens"], [50.0, 60.0, 70.0, 80.0])
+        # A malformed optional coordinate stays absent instead of being zeroed.
+        self.assertNotIn("junk", goals["budget"].dims)
+
+    def test_unpriced_contract_rungs_stay_unmeasured_instead_of_free(self):
+        """A missing price is not a $0 price: it cannot enter the cost objective."""
+        priced = {
+            "top": {"max": {"in": 8, "out": 8, "dims": {"code": 96}}},
+            "mid": {"max": {"in": 4, "out": 4, "dims": {"code": 90}}},
+            "low": {"max": {"in": 2, "out": 2, "dims": {"code": 85}}},
+            "free": {"max": {"in": 0, "out": 0, "dims": {"code": 80}}},
+        }
+        unpriced = {
+            "ghost": {"max": {"dims": {"code": 99}}},
+            "half": {"max": {"in": 1, "dims": {"code": 99}}},
+            "nan": {"max": {"in": float("nan"), "out": 1, "dims": {"code": 99}}},
+            "flag": {"max": {"in": True, "out": 1, "dims": {"code": 99}}},
+            "negative": {"max": {"in": -1, "out": 1, "dims": {"code": 99}}},
+            "huge-in": {"max": {"in": 10**400, "out": 1, "dims": {"code": 99}}},
+            "huge-out": {"max": {"in": 1, "out": -(10**400), "dims": {"code": 99}}},
+            "inf-in": {"max": {"in": float("inf"), "out": 1, "dims": {"code": 99}}},
+            "inf-out": {"max": {"in": 1, "out": float("-inf"), "dims": {"code": 99}}},
+        }
+        # One model with a priced lower rung and an unpriced top rung: the
+        # unpriced rung must not dominate (and so hide) the priced one.
+        mixed = {"mixed": {"max": {"dims": {"code": 99}},
+                           "high": {"in": 9, "out": 9, "dims": {"code": 95}}}}
+        gaps = []
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            chosen = assign.roles(
+                {**priced, **unpriced, **mixed}, gaps=gaps,
+                required_constructs=("code",),
+            )
+        names = {name for name, *_ in chosen.values()}
+        self.assertFalse(names & set(unpriced), chosen)
+        goals = solve.call_args.args[0]
+        offered = {name for goal in goals.values() for name in goal.names}
+        self.assertFalse(offered & set(unpriced))
+        self.assertIn("free", offered)
+        self.assertIn("mixed", offered)
+        # The withheld evidence is reported, not silently dropped.
+        report = [gap for gap in gaps if gap.get("unmeasured") == "price"]
+        self.assertEqual(len(report), 1)
+        self.assertEqual(
+            report[0]["rungs"],
+            sorted([*(f"{name}:max" for name in unpriced), "mixed:max"]),
+        )
+        # The quality population is the priceable roster: an unpriced 99 does
+        # not raise the premium floor above what a priced candidate reaches.
+        self.assertLessEqual(goals["premium"].floors["code"], 96.0)
+
+    def test_contract_with_only_unpriced_rungs_fails_explicitly(self):
+        roster = {
+            "ghost": {"max": {"dims": {"code": 99}}},
+            "half": {"max": {"in": 1, "out": None, "dims": {"code": 90}}},
+        }
+        with mock.patch.object(assign.optimize, "choose_pool") as solve:
+            with self.assertRaisesRegex(
+                assign.RoleAssignmentFailed,
+                "role_assignment_unpriced_constructs:code",
+            ):
+                assign.roles(roster, required_constructs=("code",))
+            solve.assert_not_called()
+
+    def test_legacy_missing_prices_keep_their_previous_treatment(self):
+        """Without a contract, an indexed rung's missing price is still zero."""
+        roster = {"legacy": {"max": {"index": 50, "in": None, "out": None}}}
+        chosen = assign.roles(roster)
+        self.assertEqual(chosen["premium"][0], "legacy")
+        self.assertEqual(chosen["premium"][3]["in"], 0)
+        self.assertEqual(chosen["premium"][3]["out"], 0)
+
+    def test_contract_anchor_uses_one_rung_when_required_scores_cross(self):
+        """Ignore optional scores and treat an overflowing index as unmeasured."""
+        roster = {
+            "top": {
+                "max": self.entry(96, 95, multimodal=1),
+                "high": {**self.entry(95, 97), "index": 10**400},
+            },
+            "primary": {"max": self.entry(90, 90)},
+            "runner": {"max": self.entry(80, 80)},
+            "budget": {"max": self.entry(70, 70)},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            assign.roles(roster, required_constructs=("code", "agentic"))
+        # The selected anchor has (96, 95), with measured steps of (1, 2).
+        self.assertEqual(solve.call_args.args[0]["premium"].floors,
+                         {"code": 95, "agentic": 93})
+
     def test_incomplete_rungs_cannot_set_the_resolution(self):
         roster = {
             "top": {"max": self.entry(96, 95), "low": self.entry(80, 80)},

@@ -240,6 +240,16 @@ def efficiency(entry: dict) -> tuple[float, float]:
     return ((entry.get("in") or 0) / index, (entry.get("out") or 0) / index)
 
 
+def _finite_score(value) -> bool:
+    """Whether ``value`` is a finite float-representable measurement, not bool."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _rungs(
     variants: dict,
     *,
@@ -248,19 +258,19 @@ def _rungs(
 ) -> list[dict]:
     """``[{effort, index, in, out, dims}]`` sorted by measured index.
 
-    Only an explicit role construct contract may request index-less rungs, and
-    then only its dimensions are copied. Such candidates are priced and solved
-    on those raw coordinates; no aggregate score is synthesized.
+    Only an explicit role construct contract may request index-less rungs. A
+    rung must then carry every contract coordinate, and every finite coordinate
+    it has is kept, so a quality floor outside the contract still has its own
+    measurement to constrain; the contract alone decides anchors, derived floors
+    and resolution in ``roles``. A malformed coordinate stays absent rather than
+    being zeroed. No aggregate score is synthesized.
     """
     rungs = []
     for effort, entry in (variants or {}).items():
         index = entry.get("index")
         if index is None and not allow_indexless:
             continue
-        if allow_indexless and (
-            isinstance(index, bool) or not isinstance(index, (int, float))
-            or not isfinite(index)
-        ):
+        if allow_indexless and not _finite_score(index):
             index = None
         raw_dims = entry.get("dims") or {}
         if allow_indexless:
@@ -268,35 +278,21 @@ def _rungs(
                 # Skip if any required dimension is missing entirely
                 if dimensions and not all(name in raw_dims for name in dimensions):
                     continue
-                if any(
-                    isinstance(raw_dims.get(name), bool)
-                    or not isinstance(raw_dims.get(name), (int, float))
-                    or not isfinite(raw_dims[name])
-                    for name in dimensions
-                    if name in raw_dims
-                ):
+                if not all(_finite_score(raw_dims[name]) for name in dimensions):
                     continue
-                dims = {
-                    name: float(raw_dims[name])
-                    for name in dimensions
-                    if name in raw_dims
-                }
-            else:
-                dims = {
-                    name: float(value)
-                    for name, value in raw_dims.items()
-                    if not isinstance(value, bool)
-                    and isinstance(value, (int, float))
-                    and isfinite(value)
-                }
-                if index is None and not dims:
-                    continue
+            dims = {
+                name: float(value)
+                for name, value in raw_dims.items()
+                if _finite_score(value)
+            }
+            if dimensions is None and index is None and not dims:
+                continue
         else:
             dims = {name: float(value) for name, value in raw_dims.items()}
         raw_in = entry.get("in")
         raw_out = entry.get("out")
-        in_measured = isinstance(raw_in, (int, float)) and not isinstance(raw_in, bool) and isfinite(raw_in)
-        out_measured = isinstance(raw_out, (int, float)) and not isinstance(raw_out, bool) and isfinite(raw_out)
+        in_measured = _finite_score(raw_in)
+        out_measured = _finite_score(raw_out)
         price_measured = in_measured and out_measured
         rungs.append(
             {
@@ -491,15 +487,17 @@ def _peak(rungs: list[dict]) -> dict:
     return out
 
 
-def _anchor_rung(rungs: list[dict], peak: dict) -> dict:
+def _anchor_rung(rungs: list[dict], peak: dict, *, required_only=False) -> dict:
     """The anchor model's own rung that represents its role floor.
 
     A model's per-construct peaks can come from different effort rungs. A
     role chooses one rung, so a floor assembled from unrelated peaks can be
     infeasible for the anchor model itself. The representative rung is the
     complete rung with the strongest weakest construct, then the highest
-    measured index, then the cheaper effort. In the one-dimensional case this
-    is the highest-index rung, which is the peak vector itself.
+    measured index, then the cheaper effort. Under an explicit contract only the
+    required coordinates count toward the weakest construct. In the
+    one-dimensional case this is the highest-index rung, which is the peak
+    vector itself.
     """
     dimensions = set(peak)
     complete = [
@@ -510,8 +508,9 @@ def _anchor_rung(rungs: list[dict], peak: dict) -> dict:
     return max(
         choices,
         key=lambda rung: (
-            min(_scores(rung).values()),
-            rung["index"],
+            min(_scores(rung)[name] for name in dimensions) if required_only
+            else min(_scores(rung).values()),
+            rung["index"] if rung["index"] is not None else float("-inf"),
             -_effort_rank(rung["effort"]),
         ),
     )
@@ -723,6 +722,7 @@ def roles(ladders: dict, previous: dict | None = None,
     }
     unavailable = set(unavailable or ())
     contract_dimensions = None
+    unpriced: list[str] = []
     if required_constructs is not None:
         contract_dimensions = tuple(sorted(set(required_constructs)))
         if not contract_dimensions or "intel" in contract_dimensions:
@@ -747,6 +747,33 @@ def roles(ladders: dict, previous: dict | None = None,
             ]
             for name, choices in rungs.items()
         }
+        # The objective is run cost, so a rung without a measured, non-negative
+        # input and output price cannot be priced and does not enter the
+        # program. It is not read as free either: zero would win every cost tie
+        # and raise the quality population's floors. The withheld rungs are
+        # reported so the missing price stays visible.
+        def priced(rung):
+            return (
+                rung.get("price_measured", True)
+                and rung["in"] >= 0 and rung["out"] >= 0
+            )
+        unpriced = sorted(
+            f"{name}:{rung['effort']}"
+            for name, choices in rungs.items()
+            for rung in choices
+            if not priced(rung)
+        )
+        rungs = {
+            name: [rung for rung in choices if priced(rung)]
+            for name, choices in rungs.items()
+        }
+        if unpriced and gaps is not None:
+            gaps.append({
+                "program": "roles",
+                "unmeasured": "price",
+                "reason": "required-construct rung has no measured input/output price",
+                "rungs": unpriced,
+            })
         # Resolution is read from the ladders, so an incomplete rung must leave
         # them too: otherwise it sets the step that every contract floor uses.
         ladders = {
@@ -756,10 +783,11 @@ def roles(ladders: dict, previous: dict | None = None,
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
         if contract_dimensions is not None:
-            raise RoleAssignmentFailed(
-                "role_assignment_incomplete_constructs:"
-                + "+".join(contract_dimensions)
+            reason = (
+                "role_assignment_unpriced_constructs:" if unpriced
+                else "role_assignment_incomplete_constructs:"
             )
+            raise RoleAssignmentFailed(reason + "+".join(contract_dimensions))
         return plans
     require_role_optimizer()
 
@@ -770,6 +798,13 @@ def roles(ladders: dict, previous: dict | None = None,
         name: source for name, source in (sources or {}).items()
         if _score_source(name, None) != _score_source(name, {name: source})
     }
+    if contract_dimensions is not None:
+        # A rung keeps its optional coordinates for quality floors, but only the
+        # contract ranks anchors and derives floors.
+        peaks = {
+            name: {dim: peak[dim] for dim in contract_dimensions}
+            for name, peak in peaks.items()
+        }
     excluded = unreliable(rates)
     # Borrowed ladders are not a second quality measurement, so they must not
     # widen the quality population or shrink the measured resolution. The
@@ -854,7 +889,11 @@ def roles(ladders: dict, previous: dict | None = None,
             anchor = eligible[min(rank, len(eligible) - 1)] if eligible else ranked[rank]
         else:
             anchor = ranked[rank]
-        anchor_vector = _scores(_anchor_rung(rungs[anchor], peaks[anchor]))
+        anchor_vector = _scores(_anchor_rung(
+            rungs[anchor], peaks[anchor], required_only=contract_dimensions is not None,
+        ))
+        if contract_dimensions is not None:
+            anchor_vector = {name: anchor_vector[name] for name in contract_dimensions}
         floors = {
             name: value - steps.get(name, 0.0)
             for name, value in anchor_vector.items()
