@@ -1742,8 +1742,19 @@ class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
             rungs,
             sources={"fast": "provider/unregistered-base"},
         )
+        # The borrower stays selectable and admissible: it holds one of the
+        # two roles whose floors its own ladder sets, and the assignment is a
+        # minimum-cost one. Which role holds it is the program's choice -- all
+        # rungs here cost the same, so several permutations are optimal.
         self.assertIsNotNone(assigned["premium"])
-        self.assertEqual(assigned["premium"][0], "fast")
+        self.assertIsNotNone(assigned["primary"])
+        self.assertIn(
+            "fast", (assigned["premium"][0], assigned["primary"][0])
+        )
+        self.assertEqual(
+            len({assigned[role][0] for role in ("premium", "primary", "runner_up")}),
+            3,
+        )
 
 
 if __name__ == "__main__":
