@@ -18,6 +18,7 @@ from .apply import VERIFY_DELAYS
 from .cli import Settings
 from .client import Client, deployment_health, models
 from .limits import is_router
+from .operator_bans import MARKER
 from .pool import MIN_INPUT_TOKENS, row_kind
 
 MAX_TERMINAL_PROBES = 12
@@ -647,7 +648,7 @@ def seed_unblock(
             continue
         # A stored operator marker is durable; omission from the current ban
         # list is not an explicit unban request.
-        if info.get("auto_pool_manual_block"):
+        if info.get(MARKER):
             continue
         if any(not (r.get("model_info") or {}).get("blocked")
                for r in rows if r["model_name"] == model_name):
