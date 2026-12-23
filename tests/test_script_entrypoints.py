@@ -21,39 +21,70 @@ def _is_main(node):
     return isinstance(node, ast.Constant) and node.value == "__main__"
 
 
+def _main_test(test):
+    """``True`` for ``__name__ == "__main__"``, ``False`` for ``!=``, else ``None``.
+
+    Either operand order; inside a running guard this is the value the test has.
+    """
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], (ast.Eq, ast.NotEq))):
+        return None
+    left, right = test.left, test.comparators[0]
+    if not ((_is_name(left) and _is_main(right)) or (_is_main(left) and _is_name(right))):
+        return None
+    return isinstance(test.ops[0], ast.Eq)
+
+
 def _is_main_guard(node):
     """``if __name__ == "__main__"`` in either operand order."""
-    test = getattr(node, "test", None)
-    if not (isinstance(node, ast.If) and isinstance(test, ast.Compare)
-            and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
-        return False
-    left, right = test.left, test.comparators[0]
-    return (_is_name(left) and _is_main(right)) or (_is_main(left) and _is_name(right))
+    return isinstance(node, ast.If) and _main_test(node.test) is True
 
 
-def _is_runner(call):
-    """``unittest.main(...)``: an unrelated ``main()`` runs no test."""
+def _runner_names(body):
+    """How this module spells ``unittest.main``: module aliases and direct imports."""
+    modules, functions = set(), set()
+    for node in body:
+        if isinstance(node, ast.Import):
+            modules |= {alias.asname or alias.name for alias in node.names
+                        if alias.name == "unittest"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "unittest" and not node.level:
+            functions |= {alias.asname or alias.name for alias in node.names
+                          if alias.name == "main"}
+    return modules, functions
+
+
+def _is_runner(call, names=({"unittest"}, set())):
+    """A call of ``unittest.main`` under any name this module imported it by.
+
+    An unrelated ``main()`` runs no test.
+    """
+    modules, functions = names
     func = call.func
+    if isinstance(func, ast.Name):
+        return func.id in functions
     return (isinstance(func, ast.Attribute) and func.attr == "main"
-            and isinstance(func.value, ast.Name) and func.value.id == "unittest")
+            and isinstance(func.value, ast.Name) and func.value.id in modules)
 
 
-def _runs_unittest_main(guard):
+def _runs_unittest_main(guard, names=({"unittest"}, set())):
     """Whether the guard body itself calls ``unittest.main()``.
 
     A call inside a function, lambda or class defined in the guard runs only if
     something else calls that definition, and one in a branch a constant test
-    disables never runs, so neither is counted.
+    or a nested ``__name__`` test disables never runs, so neither is counted.
     """
     pending = list(guard.body)
     while pending:
         node = pending.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
             continue
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
-            pending.extend(node.body if node.test.value else node.orelse)
-            continue
-        if isinstance(node, ast.Call) and _is_runner(node):
+        if isinstance(node, ast.If):
+            known = (bool(node.test.value) if isinstance(node.test, ast.Constant)
+                     else _main_test(node.test))
+            if known is not None:
+                pending.extend(node.body if known else node.orelse)
+                continue
+        if isinstance(node, ast.Call) and _is_runner(node, names):
             return True
         pending.extend(ast.iter_child_nodes(node))
     return False
@@ -81,8 +112,9 @@ def skipped_by_direct_run(source):
     it. Without one, it is every test class, since nothing calls the runner.
     """
     body = ast.parse(source).body
+    names = _runner_names(body)
     guards = [index for index, node in enumerate(body)
-              if _is_main_guard(node) and _runs_unittest_main(node)]
+              if _is_main_guard(node) and _runs_unittest_main(node, names)]
     if not guards:
         return _test_classes(body)
     return [node.lineno for node in body[guards[0] + 1:]]
@@ -134,6 +166,32 @@ class MainGuardIsLastTest(unittest.TestCase):
         self.assertEqual(skipped_by_direct_run(enabled), [])
         deferred = classes + "if __name__ == '__main__':\n    run = lambda: unittest.main()\n"
         self.assertEqual(skipped_by_direct_run(deferred), [5, 7, 9])
+
+    def test_every_spelling_of_unittest_main_is_a_runner(self):
+        test = "class A(TestCase):\n    pass\n"
+        for imports, call in (
+            ("from unittest import TestCase, main\n", "main()"),
+            ("from unittest import TestCase, main as run_tests\n", "run_tests()"),
+            ("import unittest as ut\nfrom unittest import TestCase\n", "ut.main()"),
+        ):
+            with self.subTest(call=call):
+                source = imports + test + "if __name__ == '__main__':\n    " + call + "\n"
+                self.assertEqual(skipped_by_direct_run(source), [])
+        # ``main`` imported from elsewhere is not the test runner.
+        other = "from app import main\nfrom unittest import TestCase\n" + test
+        self.assertEqual(
+            skipped_by_direct_run(other + "if __name__ == '__main__':\n    main()\n"), [3])
+
+    def test_a_nested_name_test_inside_the_guard_is_evaluated(self):
+        head = ("import unittest\nclass A(unittest.TestCase):\n    pass\n"
+                "if __name__ == '__main__':\n")
+        disabled = head + "    if __name__ != '__main__':\n        unittest.main()\n"
+        self.assertEqual(skipped_by_direct_run(disabled), [2])
+        enabled = head + "    if '__main__' == __name__:\n        unittest.main()\n"
+        self.assertEqual(skipped_by_direct_run(enabled), [])
+        otherwise = head + ("    if __name__ != '__main__':\n        pass\n"
+                            "    else:\n        unittest.main()\n")
+        self.assertEqual(skipped_by_direct_run(otherwise), [])
 
     def test_a_reversed_main_guard_is_recognised(self):
         source = (
