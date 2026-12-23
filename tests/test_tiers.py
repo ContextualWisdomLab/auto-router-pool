@@ -810,6 +810,20 @@ class FrontierRelaxationTest(unittest.TestCase):
         self.assertEqual(tiers._relaxable({"intel": 10.0}, 5.0), {"intel": 5.0})
         self.assertEqual(tiers._relaxable({"code": 3.0}, {"code": 5.0}), {"code": 0.0})
         self.assertEqual(tiers._relaxable({"code": 3.0}, {}), {"code": 3.0})
+        # The capped limit is what the widened membership program receives, so
+        # the 77-point model is excluded from the relaxed tier, not merely
+        # counted in the arithmetic: 85 - 77 = 8 exceeds the 5 left.
+        ladders = {
+            "anchor": ladder(max=80.0),
+            "weak": ladder(max=77.0),
+        }
+        report = assign.relax_members(
+            ladders, 90.0, {"in": 24.0, "out": 6.0},
+            slack=5.0, scale={"intel": 10.0},
+            limit=tiers._relaxable({"intel": 10.0}, 5.0), want=2,
+        )
+        self.assertNotIn("weak", [model for model, _ in report["members"]])
+        self.assertIn("floor_limit:intel", report["unrelaxable"][0]["reasons"])
 
     def test_frontier_without_a_rated_role_model_is_left_alone(self):
         ladders = {"top": ladder(max=60.0), "other": ladder(max=59.0)}
