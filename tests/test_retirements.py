@@ -356,9 +356,9 @@ class ReplacementSuggestionTest(unittest.TestCase):
 
 class RedirectTest(unittest.TestCase):
     @staticmethod
-    def row(name, identifier, mode="chat"):
+    def row(name, identifier, mode="chat", **info):
         return {"model_name": name, "litellm_params": {"model": f"openai/{name}"},
-                "model_info": {"id": identifier, "mode": mode}}
+                "model_info": {"id": identifier, "mode": mode, **info}}
 
     def expired(self, model, replacement=None, suggestion=None):
         record = {"model": model}
@@ -418,6 +418,49 @@ class RedirectTest(unittest.TestCase):
         )
         self.assertEqual(plan["aliases"], {"a": "c", "b": "c"})
 
+    def test_a_chain_never_aliases_onto_a_contract_the_source_did_not_serve(self):
+        # b's own successor was recorded against b, not a: a multi-hop target
+        # must still honour a's output, tools, context and reasoning contract,
+        # and a source with no remaining row cannot show compatibility at all.
+        tools = {"tool_calling": {"status": "supported", "verified": True}}
+        cases = {
+            "output": ([self.row("a", "1"), self.row("b", "2"),
+                        self.row("c", "3", mode="image_generation")]),
+            "tools": ([self.row("a", "1", **tools), self.row("b", "2", **tools),
+                       self.row("c", "3")]),
+            "context": ([self.row("a", "1", max_input_tokens=400000),
+                         self.row("b", "2", max_input_tokens=400000),
+                         self.row("c", "3", max_input_tokens=8192)]),
+            "reasoning": ([self.row("a", "1", supports_reasoning=True),
+                           self.row("b", "2", supports_reasoning=True),
+                           self.row("c", "3", supports_reasoning=False)]),
+            "advertised_tools": ([self.row("a", "1", supports_function_calling=True),
+                                  self.row("b", "2", supports_function_calling=True),
+                                  self.row("c", "3")]),
+            "no_source_evidence": ([self.row("b", "2"), self.row("c", "3")]),
+        }
+        report = {"expired": [self.expired("a", "b"), self.expired("b", "c")]}
+        for label, rows in cases.items():
+            with self.subTest(contract=label):
+                plan = retirements.redirect_plan(
+                    report, rows, {"a", "b"}, removed_ids={"1", "2"}, existing={},
+                )
+                self.assertNotIn("a", plan["aliases"])
+                self.assertIn({"from": "a", "action": "no_replacement"}, plan["actions"])
+
+    def test_a_chain_whose_target_honours_the_source_contract_is_kept(self):
+        tools = {"tool_calling": {"status": "supported", "verified": True}}
+        rows = [
+            self.row("a", "1", max_input_tokens=200000, supports_reasoning=True, **tools),
+            self.row("b", "2", max_input_tokens=200000, supports_reasoning=True, **tools),
+            self.row("c", "3", max_input_tokens=400000, supports_reasoning=True, **tools),
+        ]
+        report = {"expired": [self.expired("a", "b"), self.expired("b", "c")]}
+        plan = retirements.redirect_plan(
+            report, rows, {"a", "b"}, removed_ids={"1", "2"}, existing={},
+        )
+        self.assertEqual(plan["aliases"], {"a": "c", "b": "c"})
+
     def test_alias_expansion_does_not_count_as_a_surviving_group(self):
         rows = [self.row("gpt-4", "sol-1"), self.row("gpt-5.6-sol", "sol-1")]
         plan = retirements.redirect_plan(
@@ -455,12 +498,25 @@ class RedirectTest(unittest.TestCase):
     def test_a_saved_chain_is_followed_to_its_end(self):
         # Both hops were recorded before their deployments were deleted, so the
         # records are gone and only the saved decisions remain.
+        # b's own saved hop still resolves; a's second hop was chosen for b, and
+        # with a's rows gone nothing shows c serves a's contract (ADR 0010).
         rows = [self.row("c", "3")]
         plan = retirements.redirect_plan(
             {"expired": []}, rows, {"a", "b"}, removed_ids={"1", "2"},
             existing={}, saved={"a": "b", "b": "c"},
         )
-        self.assertEqual(plan["aliases"]["a"], "c")
+        self.assertEqual(plan["aliases"], {"b": "c"})
+        self.assertIn({"from": "a", "action": "no_replacement"}, plan["actions"])
+
+    def test_a_saved_chain_resolves_while_the_source_rows_show_compatibility(self):
+        # The tick that deletes a still reads its rows: the chain is judged
+        # against them, and a compatible end is aliased.
+        rows = [self.row("a", "1"), self.row("b", "2"), self.row("c", "3")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"a", "b"}, removed_ids={"1", "2"},
+            existing={}, saved={"a": "b", "b": "c"},
+        )
+        self.assertEqual(plan["aliases"], {"a": "c", "b": "c"})
 
     def test_a_saved_target_that_is_now_blocked_is_not_aliased(self):
         rows = [{"model_name": "gpt-6-luna",
