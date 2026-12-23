@@ -808,5 +808,78 @@ class ProbeWindowTest(unittest.TestCase):
         self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
 
 
+class RouterMarkerProbeTest(unittest.TestCase):
+    """A strategy-router marker is not a callable model, so it is never probed.
+
+    The gateway answers ``400 strategy router marker, not a callable model`` for
+    ``model=auto`` on ``/v1/embeddings``. A router row has ``mode=chat`` and no
+    capability keys, so ``capabilities.missing`` reported it every hour and the
+    endpoint probe POSTed its name each time.
+    """
+
+    ROUTER_ROWS = {
+        "label": {"model_name": "auto", "litellm_params": {}},
+        # A non-default label is recognised by its configuration, not its name.
+        "marker": {"model_name": "smart-pool",
+                   "litellm_params": {"model": "auto_router/complexity_router"}},
+        "config": {"model_name": "smart-pool",
+                   "litellm_params": {"complexity_router_config": {"tiers": {}}}},
+    }
+
+    def row(self, name, identifier, **params):
+        return {"model_name": name, "litellm_params": params,
+                "model_info": {"id": identifier, "mode": "chat"}}
+
+    def gateway(self, rows):
+        class Gateway(FakeClient):
+            def get(self, path, timeout=None):
+                self.calls.append(("GET", path, None))
+                return {"data": rows}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/embeddings":
+                    return {"error_status": 400}
+                return {"model": body["model"]}
+
+        return Gateway()
+
+    def posted_models(self, gateway):
+        return [call[2]["model"] for call in gateway.calls if call[0] == "POST"]
+
+    def test_a_router_row_is_never_probed_by_either_entry_point(self):
+        for label, router in self.ROUTER_ROWS.items():
+            with self.subTest(router=label):
+                marker = {**router, "model_info": {"id": "id-router", "mode": "chat"}}
+                gateway = self.gateway([marker])
+                self.assertEqual(
+                    catalog.probe_missing_capabilities(
+                        gateway, [marker], rotation=0), [])
+                self.assertEqual(
+                    catalog.probe_new_deployments(
+                        gateway, [marker["model_name"]]), [])
+                self.assertEqual(self.posted_models(gateway), [])
+                self.assertEqual(
+                    [call for call in gateway.calls if call[0] == "PATCH"], [])
+
+    def test_a_real_chat_deployment_beside_a_router_is_still_probed(self):
+        real = self.row("real", "id-real", model="openai/real")
+        for label, router in self.ROUTER_ROWS.items():
+            with self.subTest(router=label):
+                marker = {**router, "model_info": {"id": "id-router", "mode": "chat"}}
+                rows = [marker, real]
+                gateway = self.gateway(rows)
+                records = catalog.probe_missing_capabilities(
+                    gateway, rows, rotation=0)
+                self.assertEqual([record["model"] for record in records], ["real"])
+                posted = set(self.posted_models(gateway))
+                self.assertEqual(posted, {"real"})
+                self.assertNotIn(marker["model_name"], posted)
+                self.assertIn("/v1/embeddings", [
+                    call[1] for call in gateway.calls
+                    if call[0] == "POST" and call[2]["model"] == "real"
+                ])
+
+
 if __name__ == "__main__":
     unittest.main()

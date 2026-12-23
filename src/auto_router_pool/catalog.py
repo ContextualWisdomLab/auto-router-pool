@@ -26,6 +26,7 @@ import urllib.request
 
 from . import capabilities
 from . import jsonstore
+from . import limits
 from . import retirements
 from . import stored_credentials
 
@@ -1027,6 +1028,11 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     """
     results = []
     for name, row in _capability_rows(client, names, limit).items():
+        if limits.is_router(row):
+            # A complexity router marker (auto_router/...) is not a callable
+            # deployment, so probing it POSTs /v1/embeddings to a name
+            # LiteLLM answers 400 for. Never probe one.
+            continue
         identifier = _chat_identifier(row)
         if not identifier:
             continue
@@ -1064,6 +1070,10 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
     """
     pending = []
     for row in rows:
+        if limits.is_router(row):
+            # A complexity router marker is not a callable deployment; probing
+            # it POSTs /v1/embeddings to a name LiteLLM answers 400 for.
+            continue
         model_info = row.get("model_info") or {}
         if model_info.get("mode") != "chat" or model_info.get("blocked"):
             continue
