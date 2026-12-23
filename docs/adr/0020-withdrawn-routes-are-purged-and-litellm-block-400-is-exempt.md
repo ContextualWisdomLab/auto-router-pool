@@ -54,10 +54,14 @@ An audit of the current code (base `d7ae400`) found:
    `unknown / litellm_block_condition`. It is neither a tool verdict nor a
    withdrawal, so it never deletes and never reaches the ledger.
 3. **The ledger records per-route withdrawal timestamps.**
-   `catalog.record_removed` takes `routes` (`litellm_params.model` per group)
-   and stores each route's timestamp in `route_at` (while keeping `routes` for
+   `catalog.record_removed` takes `routes` (`catalog.route_identity` per group:
+   the upstream model plus endpoint, credential name and provider; the endpoint
+   drops userinfo, query and fragment and hashes its path, so no URL secret is
+   stored) and stores each route's timestamp in `route_at` (while keeping `routes` for
    backward compatibility and pruning routes whose own 24-hour TTL expired).
-   Both tool-probe and discovery deletions pass the route they deleted.
+   Both tool-probe and discovery deletions pass the route they deleted. A
+   catalogue update that answers 404 is recorded by name only: the gateway lost
+   the row, which is no evidence against the upstream route.
 4. **A tick purges withdrawn routes still inside their route TTL.**
    `catalog.purge_removed` runs on every refresh before discovery and planning.
    It deletes a row only when its route is still inside its own 24-hour
@@ -66,7 +70,8 @@ An audit of the current code (base `d7ae400`) found:
    whose own 24-hour window expired even after a sibling was withdrawn later,
    stays. A legacy entry with no routes is reported as `unverified` and never
    deleted on a name alone. Routers are never touched. A preview reports
-   `would_remove`; a failed delete is reported, not raised. The ledger entry is
+   `would_remove`; a failed delete is reported, not raised, and a delete that a
+   bounded `/model/info` readback cannot confirm is `failed`, not `removed`. The ledger entry is
    kept so discovery still cannot re-add the route. The result is
    `purge_removed` in the plan output.
 

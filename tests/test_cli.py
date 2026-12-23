@@ -1039,12 +1039,17 @@ class RefreshTest(unittest.TestCase):
         def get(path, timeout=None):
             if path == "/model/info":
                 model_info_calls[0] += 1
-                if model_info_calls[0] == 2:
+                # Call 2 is the purge readback; call 3 is the re-read after it.
+                if model_info_calls[0] == 3:
                     return {"error_status": 503}
             return orig_get(path)
 
         def post(path, body, timeout=None):
             if path == "/model/delete":
+                self.rows[:] = [
+                    row for row in self.rows
+                    if (row.get("model_info") or {}).get("id") != body["id"]
+                ]
                 return {}
             return orig_post(path, body, timeout=timeout)
 

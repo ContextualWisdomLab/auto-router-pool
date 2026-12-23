@@ -647,6 +647,47 @@ class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
         self.assertFalse(client_mod._is_model_gone_message("invalid model name is required"))
         self.assertFalse(client_mod._is_model_gone_message("invalid model name is not supported"))
 
+    def test_a_model_id_format_complaint_is_not_model_gone(self):
+        from auto_router_pool import client as client_mod
+        for message in (
+            "invalid model id is missing",
+            "invalid model id is required",
+            "invalid model id format",
+            "invalid model id: tool_choice is not supported",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(client_mod._is_model_gone_message(message))
+        for message in (
+            "invalid model id",
+            "invalid model id: gpt-x",
+            "invalid model id 'gpt-x'",
+            "invalid model id gpt-x",
+            "model id does not exist",
+            "model id gpt-x does not exist",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(client_mod._is_model_gone_message(message))
+
+    def test_non_scalar_error_codes_are_classified_without_raising(self):
+        from auto_router_pool import client as client_mod
+
+        for value in ({"kind": "x"}, ["x"]):
+            for error_body in (
+                {"code": value, "type": value, "message": "bad request"},
+                {"error": {"code": value, "type": value, "message": "bad request"}},
+            ):
+                class Reject:
+                    def post(self, path, body, timeout=None):
+                        return {"error_status": 400, "error_body": error_body}
+
+                with self.subTest(error_body=error_body):
+                    answer = client_mod.probe_tool_roundtrip(Reject(), "gpt")
+                    self.assertEqual(answer["status"], "unsupported")
+        # A usable string beside the malformed value still decides.
+        self.assertTrue(client_mod._is_model_gone_body(
+            {"error": {"type": {"kind": "x"}, "code": "model_not_found"}}
+        ))
+
     def test_quoted_parameter_rejection_body_is_not_model_gone(self):
         from auto_router_pool import client as client_mod
         body = {"error": {"message": "invalid model: 'tool_choice' is not supported for \"gpt\""}}
