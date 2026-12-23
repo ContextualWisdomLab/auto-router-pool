@@ -872,13 +872,17 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         # failure cannot take a whole group out of routing.
         for row in live[1:]:
             info = row.get("model_info") or {}
+            if _other_block(info):
+                # Another sweep or the operator owns this row, and it is still live.
+                actions.append({
+                    "model": name, "deployment": info["id"],
+                    "action": "skipped", "reason": "other_block_owner",
+                })
+                continue
             if apply:
                 deployment = info["id"]
                 record = {"model": name, "deployment": deployment, "action": "failed"}
                 if deployment in pending:
-                    continue
-                if _other_block(info):
-                    actions.append({**record, "action": "blocked"})
                     continue
                 if recovery_path is not None and not save_pending({
                     **pending, deployment: _quarantine_receipt(name, deployment),
