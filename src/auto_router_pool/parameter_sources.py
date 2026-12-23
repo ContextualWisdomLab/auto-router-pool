@@ -169,6 +169,28 @@ def load(home, name: str = CACHE_NAME) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _source(url: str | None) -> str:
+    return str(url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL)
+
+
+def cache_stamp(cache: dict, source: str) -> float | None:
+    """When a cache was fetched, or ``None`` when it is not evidence for ``source``.
+
+    A cache is evidence only for the catalogue it was read from, with a
+    readable stamp and a model mapping. ``refresh`` and ``enrich`` share this
+    one verdict so a cache refresh rejects is never applied by enrich.
+    """
+    if not isinstance(cache.get("models"), dict) or cache.get("source") != source:
+        return None
+    stamp = cache.get("fetched_at")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def refresh(home, *, url: str | None = None, ttl: int | None = None,
             force: bool = False, fetcher=None, now: float | None = None,
             name: str = CACHE_NAME, parser=parse) -> dict:
@@ -177,18 +199,11 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
     old = load(home, name)
     stamp = time.time() if now is None else now
     ttl = DEFAULT_TTL_SECONDS if ttl is None else ttl
-    source = str(url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL)
-    try:
-        fetched = datetime.datetime.fromisoformat(
-            str(old["fetched_at"]).replace("Z", "+00:00")
-        ).timestamp() if isinstance(old.get("fetched_at"), str) else None
-    except ValueError:
-        fetched = None
-    # A cache is evidence only for the catalogue it was read from, with a
-    # readable stamp; anything else is neither fresh nor a stale fallback.
-    cache_valid = (isinstance(old.get("models"), dict) and fetched is not None
-                   and old.get("source") == source)
-    age = stamp - fetched if cache_valid and fetched is not None else None
+    source = _source(url)
+    # An invalid cache is neither fresh nor a stale fallback.
+    fetched = cache_stamp(old, source)
+    cache_valid = fetched is not None
+    age = stamp - fetched if cache_valid else None
     if name != REASONING_CACHE_NAME and not force and age is not None and 0 <= age < ttl:
         return {"cached": True, "fetched_at": old["fetched_at"], "models": len(old["models"])}
     try:
@@ -225,11 +240,12 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
         name=REASONING_CACHE_NAME, parser=parse_reasoning,
     )
     cache = load(home)
-    raw_models = cache.get("models")
-    models = raw_models if isinstance(raw_models, dict) else {}
+    models = cache["models"] if cache_stamp(cache, _source(url)) is not None else {}
     reasoning_cache = load(home, REASONING_CACHE_NAME)
-    raw_reasoning = reasoning_cache.get("models")
-    reasoning_models = raw_reasoning if isinstance(raw_reasoning, dict) else {}
+    reasoning_models = (
+        reasoning_cache["models"]
+        if cache_stamp(reasoning_cache, MODELS_DEV_URL) is not None else {}
+    )
     changes, unmatched, reasoning_unmatched, ambiguous, written = [], 0, 0, 0, {}
     coverage = {
         "registry_rows": len(rows),

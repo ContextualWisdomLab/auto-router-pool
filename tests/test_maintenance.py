@@ -732,6 +732,47 @@ class SupportedParametersTest(unittest.TestCase):
                                                    fetcher=offline, now=100)
             self.assertFalse(unreadable["cached"])
 
+    def test_enrich_applies_only_a_cache_that_refresh_would_accept(self):
+        # refresh() and enrich() must agree on cache validity: a cache from
+        # another source, or one with an unreadable stamp, is not evidence.
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "openai/gpt-6", "supported_parameters": ["tools"]}]}
+        reasoning = {"openai": {"models": {"gpt-6": {"reasoning": True}}}}
+        rows = [row("gpt-6", "route-id", model="openai/gpt-6")]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            other = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                             url="https://b.test/models",
+                                             fetcher=offline, now=100)
+            self.assertEqual(other["changes"], [])
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                                  url="https://a.test/models",
+                                                  fetcher=offline, now=100)
+            self.assertEqual(unreadable["changes"], [])
+
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, fetcher=lambda _: reasoning,
+                now=100, name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            path = home / parameter_sources.REASONING_CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            stale_reasoning = parameter_sources.enrich(
+                FakeClient(), rows, home, apply=True, url="https://a.test/models",
+                fetcher=offline, now=100,
+            )
+            self.assertEqual(stale_reasoning["changes"], [])
+
     def test_a_non_object_provider_models_value_is_an_unsupported_shape(self):
         from auto_router_pool import parameter_sources
         payload = {"a": {"models": ["x"]},
