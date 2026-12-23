@@ -902,6 +902,15 @@ class LMStudioTest(unittest.TestCase):
         self.assertNotIn("cliproxy_route", result)
         self.assertEqual(result["lmstudio"], {"error": "RuntimeError: LM Studio catalog discovery timed out"})
 
+    def test_a_programming_error_in_one_syncer_is_not_swallowed(self):
+        # A provider outage is reported per syncer; a failed assertion is a bug
+        # in this code and must surface instead of becoming an error entry.
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "sync_cursor_cloud", side_effect=AssertionError("invariant"),
+        ):
+            with self.assertRaises(AssertionError):
+                extra.sync_all(FakeClient(), Path(home), [])
+
     def test_transformed_names_avoid_registry_and_plan_collisions(self):
         models = [
             {"id": identifier, "type": "llm"}

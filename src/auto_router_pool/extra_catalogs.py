@@ -3301,6 +3301,6 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
     ):
         try:
             output[name] = call()
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AssertionError) as error:
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
             output[name] = {"error": f"{type(error).__name__}: {str(error)[:160]}"}
     return output
