@@ -825,6 +825,43 @@ class FrontierRelaxationTest(unittest.TestCase):
         self.assertNotIn("weak", [model for model, _ in report["members"]])
         self.assertIn("floor_limit:intel", report["unrelaxable"][0]["reasons"])
 
+    @staticmethod
+    def _frontier_rung(code, reasoning=60.0, price=1.0):
+        """One rung measured on the frontier's constructs plus ``code``."""
+        return {"max": {"index": reasoning, "in": price, "out": price, "dims": {
+            "reasoning": reasoning, "science": reasoning, "agentic": reasoning,
+            "code": code,
+        }}}
+
+    def test_strict_frontier_drops_a_member_below_an_operator_floor(self):
+        # All three sit in the frontier band, so the strict placement is long
+        # enough and the relaxation never runs: the operator floor has to be a
+        # row of the strict program itself, not only of the widening.
+        ladders = {
+            "top": self._frontier_rung(code=9.0, price=1.0),
+            "mid": self._frontier_rung(code=9.0, price=2.0),
+            "bad": self._frontier_rung(code=1.0, price=3.0),
+        }
+        kept = tiers._frontier(
+            "top", "mid", "bad", ladders, None, quality_floors={"code": 5.0},
+        )
+        self.assertEqual(sorted(model for model, _ in kept), ["mid", "top"])
+
+    def test_a_model_below_an_operator_floor_does_not_set_the_frontier_target(self):
+        # "bad" is the strongest on the frontier's constructs but fails the
+        # operator floor. It must not set the band the others are measured
+        # against: with it out, the two compliant models are the frontier.
+        ladders = {
+            "bad": self._frontier_rung(code=1.0, reasoning=70.0),
+            "good1": self._frontier_rung(code=9.0, price=1.0),
+            "good2": self._frontier_rung(code=9.0, price=2.0),
+            "near": self._frontier_rung(code=9.0, reasoning=69.0),
+        }
+        kept = tiers._frontier(
+            "bad", "good1", "good2", ladders, None, quality_floors={"code": 5.0},
+        )
+        self.assertEqual(sorted(model for model, _ in kept), ["good1", "good2"])
+
     def test_relaxed_order_prices_an_indexless_member_by_its_measured_cost(self):
         # A task-vector tier admits a rung with no aggregate index. The relaxed
         # order must use that rung's own measured price like the strict order
