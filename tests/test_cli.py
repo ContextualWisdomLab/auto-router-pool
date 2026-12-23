@@ -1187,6 +1187,20 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(output["aa_refresh"], {"stale_refetched": 0, "upgraded_in_place": 1})
 
+    def test_a_structural_aa_failure_still_saves_the_refetch_progress(self):
+        """Discarding the cache on ``aa_unparseable`` retried the same oldest pages every tick."""
+        cache_file = self.home / "auto-pool-aa-cache.json"
+        cache_file.write_text(json.dumps({
+            "pool-retired": {"fetched": 1, "schema": 5, "variants": {"max": {
+                "index": 10, "numeric": {"frontiercode20": 10.0}}}},
+        }))
+        with mock.patch.object(cli.aa, "get_variants", return_value=({}, "missing_array")):
+            code, output = self.refresh()
+        self.assertEqual((code, output.get("result")), (1, "aa_unparseable"))
+        saved = json.loads(cache_file.read_text())["pool-retired"]
+        self.assertEqual(saved["schema"], cli.aa.CACHE_SCHEMA)
+        self.assertIn("refetch_tried", saved)
+
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""
         old = {"SIMPLE": ["pool-primary", "pool-budget"]}

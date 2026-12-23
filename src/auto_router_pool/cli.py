@@ -1974,7 +1974,11 @@ def _run_locked(args, settings: Settings) -> int:
 
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
-        # pinning a fingerprint that would hide the broken model forever.
+        # pinning a fingerprint that would hide the broken model forever. The
+        # AA cache is still saved: it holds only pages that parsed, and the
+        # upgrade-refetch cursor in it must advance, or the same oldest pages
+        # are retried on every failing tick.
+        cache_path.write_text(json.dumps(cache))
         print(
             json.dumps(
                 {"result": "aa_unparseable", "models": structural, "status": status},
