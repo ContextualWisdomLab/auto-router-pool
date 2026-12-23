@@ -997,10 +997,6 @@ class OutputCapAndRollbackVerifyTest(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DecisionClassifierPlanTest(unittest.TestCase):
     def row(self):
         row = router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]})
@@ -1641,3 +1637,7 @@ class TierFallbackTest(unittest.TestCase):
         integrity = apply.tier_integrity(rows)
         self.assertIn("smart-pool", integrity["routers"])
         self.assertTrue(integrity["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
