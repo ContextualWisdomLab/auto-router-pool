@@ -783,6 +783,17 @@ class RolesTest(unittest.TestCase):
         # reports which relaxation it needed rather than claiming four
         # independent providers.
         self.assertIsNotNone(chosen["premium"])
+        # The incident itself: premium and primary must not collapse onto the
+        # same endpoint, and primary must still be filled.
+        premium = required_assignment(chosen["premium"])[0]
+        primary = required_assignment(chosen["primary"])[0]
+        self.assertNotEqual(premium, primary)
+        self.assertIsNotNone(chosen["runner_up"])
+        self.assertIsNotNone(chosen["budget"])
+        self.assertEqual(
+            len({required_assignment(chosen[role])[0]
+                 for role in ("premium", "primary")}), 2,
+        )
 
     def test_a_numbered_model_with_no_base_is_not_an_effort_clone(self):
         names = ("claude-opus-5-5", "claude-opus-5-5-high", "solo-high")
@@ -795,6 +806,23 @@ class RolesTest(unittest.TestCase):
         candidates = {"provider/model-1.5": ladder(max=50)}
         solved = assign.roles(candidates, sources={"provider/model-1.5": "model-1-5"})
         self.assertTrue(all(value is not None for value in solved.values()))
+        # The mapping must be honoured as the model's own identity: its family
+        # is the normalized slug, not a borrowed source it would have to be
+        # de-duplicated against.
+        self.assertEqual(
+            assign._identity_families(
+                ["provider/model-1.5"], {"provider/model-1.5": "model-1-5"}
+            ),
+            {"provider/model-1.5": "model-1-5"},
+        )
+        # A wrongly borrowed mapping would exclude the only candidate from the
+        # ranking and leave every role None.
+        self.assertEqual(
+            assign._distinct_sources(
+                ["provider/model-1.5"], {"provider/model-1.5": "model-1-5"}
+            ),
+            ["provider/model-1.5"],
+        )
 
     def test_operational_tool_evidence_requires_verified_roundtrip(self):
         def row(name, status=None, verified=False, advertised=False):

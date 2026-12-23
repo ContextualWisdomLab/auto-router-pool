@@ -2164,7 +2164,7 @@ def cliproxy_recovery_sweep(
     reset_cooldowns=None,
     reset_min_interval: float = CLIPROXY_COOLDOWN_RESET_MIN_INTERVAL,
     direct_verify=None,
-    pause_delays: tuple[float, ...] = (),
+    pause_delays: tuple[float, ...] = CLIPROXY_PAUSE_DELAYS,
     sleep=time.sleep,
 ) -> list[dict]:
     """Report or safely release owned CLIProxy blocks one deployment at a time.
@@ -2296,15 +2296,24 @@ def cliproxy_recovery_sweep(
                 "action": "failed", "detail": f"unblock_{unblock['error_status']}",
             })
             continue
-        evidence = direct_verify(deployment)
-        # Replicas reload the unblock on a timer; only the gateway's own
-        # "paused" refusal is retried, any upstream answer is final.
-        for delay in pause_delays:
-            if not (isinstance(evidence, dict)
-                    and evidence.get("reason") == "deployment_paused"):
-                break
-            sleep(delay)
+        # The block is already lifted: from here on every failure -- including an
+        # exception from a truncated or non-JSON answer -- must restore it, or
+        # the deployment stays routable without an identity proof.
+        try:
             evidence = direct_verify(deployment)
+            # Replicas reload the unblock on a timer; only the gateway's own
+            # "paused" refusal is retried, any upstream answer is final.
+            for delay in pause_delays:
+                if not (isinstance(evidence, dict)
+                        and evidence.get("reason") == "deployment_paused"):
+                    break
+                sleep(delay)
+                evidence = direct_verify(deployment)
+        except Exception as error:
+            evidence = {
+                "ok": False,
+                "reason": f"direct_verify_error:{type(error).__name__}",
+            }
         exact = (
             isinstance(evidence, dict)
             and evidence.get("ok") is True
@@ -2332,37 +2341,37 @@ def cliproxy_recovery_sweep(
             for marker in (MARKER, TRIAGE_MARKER, BUDGET_MARKER)
             if info.get(marker)
         }
-        if clear_fields:
-            marker_patch = client.patch(
-                f"/model/{deployment}/update", {"model_info": clear_fields}
-            )
-            if marker_patch.get("error_status") is not None:
-                rollback = client.post("/model/block", {"model_id": deployment})
-                rollback_detail = (
-                    "reblocked" if rollback.get("error_status") is None
-                    else f"reblock_{rollback['error_status']}"
+        # ``/model/info`` decodes JSON too, so the marker write and readback get
+        # the same guarantee: an exception re-blocks instead of escaping.
+        failure = None
+        try:
+            if clear_fields:
+                marker_patch = client.patch(
+                    f"/model/{deployment}/update", {"model_info": clear_fields}
                 )
-                actions.append({
-                    "model": row.get("model_name"), "deployment": deployment,
-                    "action": "failed",
-                    "detail": f"metadata_{marker_patch['error_status']};{rollback_detail}",
-                })
-                continue
-        readback = client.get("/model/info")
-        live_rows = readback.get("data") if isinstance(readback, dict) else None
-        matches = [
-            item["model_info"] for item in live_rows if isinstance(item, dict)
-            and isinstance(item.get("model_info"), dict)
-            and item["model_info"].get("id") == deployment
-        ] if isinstance(live_rows, list) else []
-        # Alias projections repeat an ID. Every projection must agree on the
-        # cleared state; their count is not a count of physical deployments.
-        verified = bool(matches) and all(
-            live_info.get("blocked") is False
-            and all(live_info.get(marker) is False for marker in clear_fields)
-            for live_info in matches
-        )
-        if not verified:
+                if marker_patch.get("error_status") is not None:
+                    failure = f"metadata_{marker_patch['error_status']}"
+            if failure is None:
+                readback = client.get("/model/info")
+                live_rows = readback.get("data") if isinstance(readback, dict) else None
+                matches = [
+                    item["model_info"] for item in live_rows if isinstance(item, dict)
+                    and isinstance(item.get("model_info"), dict)
+                    and item["model_info"].get("id") == deployment
+                ] if isinstance(live_rows, list) else []
+                # Alias projections repeat an ID. Every projection must agree on
+                # the cleared state; their count is not a count of physical
+                # deployments.
+                verified = bool(matches) and all(
+                    live_info.get("blocked") is False
+                    and all(live_info.get(marker) is False for marker in clear_fields)
+                    for live_info in matches
+                )
+                if not verified:
+                    failure = "deployment_readback_mismatch"
+        except Exception as error:
+            failure = f"readback_error:{type(error).__name__}"
+        if failure is not None:
             rollback = client.post("/model/block", {"model_id": deployment})
             rollback_detail = (
                 "reblocked" if rollback.get("error_status") is None
@@ -2371,7 +2380,7 @@ def cliproxy_recovery_sweep(
             actions.append({
                 "model": row.get("model_name"), "deployment": deployment,
                 "action": "failed",
-                "detail": f"deployment_readback_mismatch;{rollback_detail}",
+                "detail": f"{failure};{rollback_detail}",
             })
             continue
         info["blocked"] = False

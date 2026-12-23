@@ -2016,3 +2016,92 @@ class StealthRefreshTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdentityCollisionIsolationTest(unittest.TestCase):
+    def test_one_ambiguous_stealth_model_does_not_abort_the_catalogue(self):
+        # 'model' and 'stealth-stealth_2f_model' are already occupied, so
+        # stealth/model cannot get a public name; the other stealth model and
+        # the withdrawal are still planned.
+        payload = {"data": [
+            {"id": "stealth/model", "context_length": 4096},
+            {"id": "stealth/other", "context_length": 4096},
+        ]}
+        existing = [
+            {"model_name": "model", "litellm_params": {}, "model_info": {"id": "m1"}},
+            {"model_name": "stealth-stealth_2f_model", "litellm_params": {},
+             "model_info": {"id": "m2"}}] + [
+            {"model_name": "gone", "litellm_params": {},
+             "model_info": {"id": "m3", "openrouter_stealth_id": "stealth/gone"}},
+        ]
+        actions = extra.plan_openrouter_stealth(payload, existing, today="2026-12-08")
+        kinds = [action for action, _ in actions]
+        self.assertIn("error", kinds)
+        self.assertIn("create", kinds)
+        self.assertIn("remove", kinds)
+        refused = [body for action, body in actions if action == "error"][0]
+        assert refused is not None
+        self.assertEqual(refused["model_name"], "model")
+        created = [body for action, body in actions if action == "create"][0]
+        assert created is not None
+        self.assertEqual(created["model_name"], "other")
+
+    def test_the_stealth_sync_reports_the_refusal_and_keeps_applying(self):
+        payload = {"data": [
+            {"id": "stealth/model", "context_length": 4096},
+            {"id": "stealth/other", "context_length": 4096},
+        ]}
+        existing = [
+            {"model_name": "model", "litellm_params": {}, "model_info": {"id": "m1"}},
+            {"model_name": "stealth-stealth_2f_model", "litellm_params": {},
+             "model_info": {"id": "m2"}},
+        ]
+        client = extra_catalogs_client()
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_openrouter_stealth(
+                client, Path(home), existing, apply=True,
+                fetch=lambda url: payload, now="2026-12-08",
+            )
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["model"], "model")
+        self.assertEqual(report["created"], 1)
+        posts = [call for call in client.calls if call[0] == "POST"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0][2]["model_name"], "other")
+
+
+def extra_catalogs_client():
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def post(self, path, body):
+            self.calls.append(("POST", path, body))
+            return {"id": "new-dep"}
+
+        def patch(self, path, body):
+            self.calls.append(("PATCH", path, body))
+            return {}
+
+    return Client()
+
+
+class LmstudioCollisionIsolationTest(unittest.TestCase):
+    def test_one_unnameable_lmstudio_model_does_not_abort_the_endpoint_plan(self):
+        # 'lmstudio-a-2f-b' and 'b' are occupied, so a/b cannot be named; 'c'
+        # is still planned and the sync reports the refusal instead of raising.
+        models = [{"id": "a/b", "type": "llm"}, {"id": "c", "type": "llm"}]
+        existing = [
+            {"model_name": "b", "litellm_params": {}, "model_info": {
+                "lmstudio_sync": extra.LMSTUDIO_OWNER, "lmstudio_model_id": "zzz"}},
+            {"model_name": "a-b", "litellm_params": {}, "model_info": {}},
+            {"model_name": "lmstudio-a_2f_b", "litellm_params": {},
+             "model_info": {}},
+        ]
+        planned = extra.plan_lmstudio(models, existing, "http://example.test/v1")
+        kinds = [action for action, _ in planned]
+        self.assertIn("error", kinds)
+        self.assertIn("create", kinds)
+        created = [body for action, body in planned if action == "create"][0]
+        assert created is not None
+        self.assertEqual(created["model_name"], "c")

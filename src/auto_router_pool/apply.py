@@ -829,6 +829,8 @@ def apply(
                 "cannot apply max_output_tokens without a supported rollback removal"
             )
     applied: list[dict] = []
+    # Pre-validate every contract before the first PATCH: an invalid change
+    # later in the list must not leave earlier ones applied and unverified.
     for change in changes:
         inconsistent = contract_errors(change["config"]) if "config" in change else []
         if inconsistent:
@@ -836,6 +838,7 @@ def apply(
                 f"contract inconsistent for {change['model_name']}: "
                 f"{', '.join(inconsistent)}"
             )
+    for change in changes:
         result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
         if isinstance(result, dict) and result.get("error_status") is not None:
             for old in applied:
@@ -1161,29 +1164,33 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             "missing": missing, "lingering": lingering}
 
 
-def _managed_router_names(client, routers=None) -> set[str]:
-    """Router group names from an explicit set or structural registry rows."""
+def _managed_router_names(client, routers=None) -> tuple[set[str], bool]:
+    """Router group names from an explicit set or structural registry rows.
+
+    The second element says whether the registry read itself failed: an empty
+    result must mean "the registry names no router", never "the registry could
+    not be asked", or clearing a stale complexity-router edge would be silently
+    skipped.
+    """
     from .limits import is_router
 
     if routers is not None:
-        return {str(name) for name in routers if name}
+        return {str(name) for name in routers if name}, True
     info = client.get("/model/info")
     if isinstance(info, dict) and info.get("error_status") is None:
         rows = info.get("data")
         if isinstance(rows, list):
-            return {
+            return ({
                 str(row.get("model_name") or "")
                 for row in rows
                 if isinstance(row, dict) and is_router(row) and row.get("model_name")
-            }
-    return set()
+            }, True)
+    return set(), False
 
 
 def _is_managed_router_source(source: str, router_names: set[str]) -> bool:
     """Whether a fallback source belongs to a complexity router."""
-    if router_names:
-        return source in router_names
-    return False
+    return source in router_names
 
 
 def auto_fallback_edges(client, routers=None) -> list[str]:
@@ -1197,7 +1204,11 @@ def auto_fallback_edges(client, routers=None) -> list[str]:
     result = client.get("/router/settings")
     if result.get("error_status") is not None:
         return []
-    router_names = _managed_router_names(client, routers)
+    router_names, readable = _managed_router_names(client, routers)
+    if not readable:
+        # An unreadable registry is not proof of a clean graph; the next
+        # readable tick decides (the write path re-checks anyway).
+        return []
     settings = result.get("current_values") or {}
     return sorted(
         source
@@ -1225,7 +1236,15 @@ def clear_auto_fallback(client, routers=None) -> bool:
         raise RuntimeError(
             f"router settings unavailable ({result['error_status']}); fallbacks unchanged"
         )
-    router_names = _managed_router_names(client, routers)
+    router_names, readable = _managed_router_names(client, routers)
+    if not readable:
+        # An unreadable registry is the same hazard as an unreadable settings
+        # read: the sweep cannot prove the graph clean, so it refuses loudly
+        # instead of quietly leaving every complexity-router edge in place.
+        raise RuntimeError(
+            "model info unavailable; cannot identify managed routers, "
+            "fallbacks unchanged"
+        )
     settings = result.get("current_values", {})
     edges: dict[str, list[str]] = {}
     for entry in settings.get("fallbacks") or []:
@@ -1438,6 +1457,13 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     )
 
     watched = set(router_names) or discover_router_names(rows)
+    if not watched:
+        # No discovery source named a router. Every row carrying a tier map is
+        # still a complexity router by structure, so an operator label that
+        # discovery missed is examined here instead of silently skipped.
+        watched = {
+            str(row.get("model_name") or "") for row in rows if _router_tiers(row)
+        }
     inventory = contracts.inventory(rows)
     live: set[str] = set()
     registered: set[str] = set()

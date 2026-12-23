@@ -443,7 +443,16 @@ def classifier_prompt(published, fallback: str | None = None) -> str:
     order = " ".join(f"{index}. {step}." for index, step in enumerate(steps, 1))
     catch_all = ""
     if fallback in present:
-        catch_all = f" 어느 tier에도 확신이 없으면 {_josa(fallback, '으로', '로')} 분류합니다."
+        # A Hangul tier name takes the particle directly ("...텍스트로
+        # 분류합니다"); a Latin identifier needs the word "tier" so the
+        # particle is not glued to a bare id ("chat tier로 분류합니다").
+        if "가" <= fallback[-1:] <= "힣":
+            catch_all = (
+                " 어느 tier에도 확신이 없으면 "
+                f"{_josa(fallback, '으로', '로')} 분류합니다."
+            )
+        else:
+            catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
     return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL).strip()
 
 

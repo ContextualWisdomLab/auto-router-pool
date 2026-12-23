@@ -227,6 +227,54 @@ class RecoveredProviderReturnsTest(unittest.TestCase):
         self.assertEqual(run_sweep(self.gateway, self.clock), [])
         self.assertEqual(self.gateway.writes, [])
 
+    def test_a_verify_transport_exception_restores_the_block(self):
+        # A truncated or non-JSON answer raises inside verify_deployment; the
+        # sweep must re-block anyway instead of leaving an unproven deployment
+        # routable (client.request_with_headers can raise ValueError and
+        # http.client.IncompleteRead on such answers).
+        self.clock.now = 200.0
+        def broken_verify(deployment):
+            raise ValueError("Expecting value: line 1 column 1")
+        actions = quarantine.cliproxy_recovery_sweep(
+            self.gateway, self.gateway.rows(),
+            lambda deployment: deployment_health_detail(self.gateway, deployment),
+            retired=set({"claude-fable-5"}),
+            direct_verify=broken_verify,
+            sleep=self.clock.sleep, apply=True, workers=1,
+        )
+        self.assertEqual(
+            [(a["action"], a["reason"]) for a in actions],
+            [("kept", "direct_verify_error:ValueError")],
+        )
+        info = self.gateway.deployments["cp-fable"]["model_info"]
+        self.assertTrue(info["blocked"])
+        self.assertTrue(info[quarantine.MARKER])
+        self.assertEqual(
+            [path for path, _ in self.gateway.writes],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_a_readback_exception_restores_the_block(self):
+        # /model/info also decodes JSON: an exception during the marker or
+        # readback phase re-blocks instead of escaping the sweep.
+        self.clock.now = 200.0
+        gateway = self.gateway
+
+        def broken_get(path, timeout=None):
+            if path == "/model/info":
+                raise ValueError("Expecting value: line 1 column 1")
+            return FakeGateway.get(gateway, path, timeout)
+
+        original_get = gateway.get
+        gateway.get = broken_get  # type: ignore[method-assign]
+        try:
+            actions = run_sweep(gateway, self.clock)
+        finally:
+            gateway.get = original_get  # type: ignore[method-assign]
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("readback_error", actions[0]["detail"])
+        self.assertTrue(gateway.deployments["cp-fable"]["model_info"]["blocked"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -641,20 +641,30 @@ EFFORT_SUFFIXES = ("-high", "-low", "-medium", "-max", "-xhigh", "-minimal")
 
 
 def _identity_families(names, sources: dict | None = None) -> dict[str, str]:
-    """One group identity per source, folding only a witnessed effort variant."""
+    """One group identity per source, folding only a witnessed effort variant.
+
+    A stem is claimed in a fixed order: the model that owns the spelling, then
+    a borrower registered under that exact name, then a borrower whose slug
+    merely normalizes to it. Borrowed slugs that disagree claim nothing, so the
+    result never depends on the order the names were visited in.
+    """
     present = sorted(names, key=str)
-    src_map = sources or {}
     stem_to_source: dict[str, str] = {}
+    borrowed: list[tuple[str, str, str]] = []
     for candidate in present:
-        resolved = _score_source(candidate, src_map)
+        slug = _score_source(candidate, None)
+        resolved = _score_source(candidate, sources)
+        stem_to_source[resolved] = resolved
+        if slug != resolved:
+            borrowed.append((candidate, slug, resolved))
+    for candidate, _, resolved in borrowed:
         stem_to_source.setdefault(candidate, resolved)
-        stem_to_source.setdefault(resolved, resolved)
-    # Prefer unborrowed entries when two names share a final slug so a prefixed
-    # clone never shadows an unborrowed model of the same slug.
-    for candidate in sorted(present, key=lambda item: (bool(src_map.get(item)), str(item))):
-        resolved = _score_source(candidate, src_map)
-        own_slug = str(candidate).removesuffix(":free").rsplit("/", 1)[-1].replace(".", "-")
-        stem_to_source.setdefault(own_slug, resolved)
+    aliases: dict[str, set[str]] = {}
+    for _, slug, resolved in borrowed:
+        aliases.setdefault(slug, set()).add(resolved)
+    for slug, claims in aliases.items():
+        if len(claims) == 1:
+            stem_to_source.setdefault(slug, next(iter(claims)))
     families = {}
     for name in present:
         source = _score_source(name, sources)
@@ -667,7 +677,8 @@ def _identity_families(names, sources: dict | None = None) -> dict[str, str]:
     return families
 
 
-def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
+def _distinct_sources(ranked: list[str], sources: dict | None,
+                      families: dict[str, str] | None = None) -> list[str]:
     """One entry per score source, in rank order.
 
     Two groups that borrow the same ladder carry the same measurement, so they
@@ -678,9 +689,13 @@ def _distinct_sources(ranked: list[str], sources: dict | None) -> list[str]:
     An effort-variant group (`*-high`, `*-low`, ...) carries its base model's
     ladder and must not compete with its own base. The variant name strips the
     suffix so the lookup finds the base group's ladder, not a clone's own slug.
+    ``families`` is a precomputed family map over the full roster (``roles``
+    passes the one it shares with the MILP) so ranking and distinctness can
+    never disagree about who is a variant of whom.
     """
     groups: dict[str, list[str]] = {}
-    families = _identity_families(ranked, sources)
+    if families is None:
+        families = _identity_families(ranked, sources)
     for name in ranked:
         groups.setdefault(families[name], []).append(name)
     kept = [
@@ -828,8 +843,11 @@ def roles(ladders: dict, previous: dict | None = None,
     # taken over the models the program may actually choose.
     ranked = [name for name in ranked if name not in excluded] or ranked
     # A group that borrows another's ladder (``base_model``) is the same
-    # measurement, so the two take one rank between them.
-    ranked = _distinct_sources(ranked, sources)
+    # measurement, so the two take one rank between them. The family map is
+    # computed once over the full rung roster and shared with the MILP below,
+    # so ranking and distinctness can never disagree about a variant.
+    families = _identity_families(rungs, sources)
+    ranked = _distinct_sources(ranked, sources, families=families)
     anchors = {
         "premium": 0,
         "primary": 1,
@@ -1071,8 +1089,7 @@ def roles(ladders: dict, previous: dict | None = None,
 
     # A borrowed ladder is one measurement, so clones and their source cannot
     # both hold a role: they share one family for distinctness even though the
-    # clone keeps its own name in the result.
-    families = _identity_families(rungs, sources)
+    # clone keeps its own name in the result. Same map as the ranking above.
 
     volumes = {}
     for role in goals:

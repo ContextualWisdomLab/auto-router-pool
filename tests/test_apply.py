@@ -607,6 +607,10 @@ class FallbackClient:
         self.posts = []
 
     def get(self, path):
+        # /model/info names no complexity router in these fixtures; the read
+        # succeeds, so an empty managed set is proven, not assumed.
+        if path == "/model/info":
+            return {"data": []}
         return self.result
 
     def post(self, path, body):
@@ -615,6 +619,22 @@ class FallbackClient:
 
 
 class AutoFallbackTest(unittest.TestCase):
+    def test_an_unreadable_registry_refuses_to_call_the_graph_clean(self):
+        # /model/info failing is not evidence that no complexity-router edge
+        # exists: clearing must be skipped loudly, not silently.
+        client = FallbackClient({"current_values": {"fallbacks": [{"my-router": ["old"]}]}})
+
+        def broken(path):
+            if path == "/model/info":
+                return {"error_status": 503}
+            return client.result
+
+        client.get = broken  # type: ignore[method-assign]
+        with self.assertRaisesRegex(RuntimeError, "model info unavailable"):
+            apply.clear_auto_fallback(client)
+        self.assertEqual(client.posts, [])
+        # The report pass stays silent rather than claiming a clean graph.
+        self.assertEqual(apply.auto_fallback_edges(client), [])
     def test_removes_only_the_auto_edge(self):
         client = FallbackClient({"current_values": {"fallbacks": [
             {"auto": ["old"]}, {"other": ["keep"]}
@@ -1105,6 +1125,20 @@ class TierIntegrityTest(unittest.TestCase):
         violation = result["routers"]["auto"]["contract_violations"]
         self.assertEqual(violation[0]["tier"], "default")
         self.assertTrue(violation[0]["reasons"][0].startswith("tools_unknown"))
+
+    def test_a_tier_map_is_examined_even_when_discovery_names_no_router(self):
+        # An operator label discovery missed still carries a tier map: the
+        # static check must inspect it structurally, never pass by silence.
+        rows = [
+            live_router({"SIMPLE": ["budget", "ghost"]}, name="my-controller"),
+            {"model_name": "budget", "model_info": {"id": "b", "blocked": False},
+             "litellm_params": {}},
+        ]
+        result = apply.tier_integrity(rows)
+        self.assertFalse(result["ok"])
+        self.assertIn(
+            "my-controller: unregistered tier members ['ghost']", result["issues"]
+        )
 
 
 class TierFallbackClient:

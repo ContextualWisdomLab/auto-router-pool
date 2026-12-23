@@ -119,3 +119,23 @@ class FailClosedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PrevalidationTest(unittest.TestCase):
+    def test_apply_rejects_the_whole_list_before_the_first_patch(self):
+        # An invalid change later in the list must never leave an earlier
+        # valid one applied without readback or rollback.
+        client = FakeClient([model("r", 400000, tiers={tiers.T_SIMPLE: ["a"]})])
+        def change(name, identifier, prompt):
+            return {
+                "model_name": name, "id": identifier, "previous": {},
+                "config": {"tiers": {tiers.T_SIMPLE: ["a"]},
+                           "classification_prompt": prompt},
+                "litellm_params": {},
+            }
+        good = change("r", "r-id", tiers.policies(
+            {"r": {tiers.T_SIMPLE: [("a", "low")]}})["r"]["classification_prompt"])
+        bad = change("s", "s-id", tiers.AUTO_PROMPT)
+        with self.assertRaisesRegex(RuntimeError, "contract inconsistent for s"):
+            apply.apply(client, [good, bad])
+        self.assertEqual(client.patches, [])

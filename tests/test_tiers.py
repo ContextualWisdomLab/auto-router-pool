@@ -909,3 +909,10 @@ class ExplorationSlotTest(unittest.TestCase):
                 micro=("tiny",),
             )
         self.assertEqual(out[tiers.T_SIMPLE][0], ("tiny", "low"))
+
+
+class CatchAllSentenceTest(unittest.TestCase):
+    def test_a_latin_fallback_identifier_keeps_the_word_tier(self):
+        prompt = tiers.classifier_prompt({"chat": [], "code": []}, "chat")
+        self.assertIn("어느 tier에도 확신이 없으면 chat tier로 분류합니다", prompt)
+        self.assertNotIn("chat로 분류합니다", prompt)

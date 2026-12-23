@@ -1475,9 +1475,15 @@ def lmstudio_public_name(upstream_id: str, colliding_tails: set[str]) -> str:
 
 
 def _identity_name(upstream_id: str, occupied: set[str], namespace: str) -> str:
-    """Escape the full upstream id when a public tail is already occupied."""
+    """Escape the full upstream id when a public tail is already occupied.
+
+    Only ASCII lowercase and digits are kept verbatim: an uppercase letter is
+    escaped too, so the generated name survives a later lowercase
+    normalization (``case_normalize_pass``) without two distinct upstream ids
+    merging into one group.
+    """
     encoded = "".join(
-        char if char.isalnum() and char.isascii() else f"_{ord(char):x}_"
+        char if char in "abcdefghijklmnopqrstuvwxyz0123456789" else f"_{ord(char):x}_"
         for char in upstream_id
     )
     candidate = f"{namespace}-{encoded}"
@@ -1661,9 +1667,17 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
                 public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
                 if public in by_name or public in allocated:
-                    public = _identity_name(
-                        upstream_id, set(by_name) | allocated, "lmstudio"
-                    )
+                    # One model whose escaped identity is itself occupied is
+                    # refused on its own; the endpoint's other models are
+                    # still planned and applied.
+                    try:
+                        public = _identity_name(
+                            upstream_id, set(by_name) | allocated, "lmstudio"
+                        )
+                    except ValueError as error:
+                        planned.append(("error", {"model_name": preferred,
+                                                  "detail": str(error)}))
+                        continue
             allocated.add(public)
         same = by_name.get(public, [])
 
@@ -1821,6 +1835,13 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         # registry: collect the failures and carry on with the independent ones.
         failures: list[dict] = []
         for action, body in planned:
+            if action == "error":
+                # The isolated refusal of one ambiguous model, planned above.
+                failures.append({
+                    "action": "create", "model": (body or {}).get("model_name"),
+                    "detail": str((body or {}).get("detail") or "identity_collision"),
+                })
+                continue
             if action == "delete":
                 result = client.post("/model/delete", {"id": body["deployment"]})
                 status = result.get("error_status")
@@ -3110,7 +3131,14 @@ def plan_openrouter_stealth(payload, rows: list[dict],
                 # The existing group owns its public spelling. A new stealth
                 # deployment uses the full upstream id, not a counter or a
                 # provider suffix that would make the same model appear scored.
-                public = _identity_name(mid, taken, "stealth")
+                # One ambiguous model is refused, not the whole catalogue: the
+                # other models' plans and the withdrawals still apply.
+                try:
+                    public = _identity_name(mid, taken, "stealth")
+                except ValueError as error:
+                    actions.append(("error", {"model_name": tail,
+                                              "detail": str(error)}))
+                    continue
             taken.add(public)
             create_params = {
                 "model": f"openrouter/{mid}",
@@ -3232,6 +3260,15 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         return report
     for action, body in actions:
         if action == "unchanged":
+            continue
+        if action == "error":
+            # One model whose public identity cannot be built must not abort
+            # the rest of the plan: the refusal is recorded and the other
+            # creates, updates and withdrawals still run.
+            report["errors"].append({
+                "action": "create", "model": (body or {}).get("model_name"),
+                "error": str((body or {}).get("detail") or "identity_collision"),
+            })
             continue
         if body is None:
             raise ValueError("catalogue action has no deployment payload")

@@ -2521,3 +2521,44 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
                 quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=()),
                 set(),
             )
+
+
+class CliproxyRecoveryDefaultsTest(unittest.TestCase):
+    def _row(self, dep):
+        return {"model_name": "g", "litellm_params": {
+                    "model": "openai/gpt",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": dep, "mode": "chat", "blocked": True,
+                               quarantine.MARKER: True}}
+
+    def test_paused_answers_are_retried_over_the_documented_default_delays(self):
+        # A caller that omits pause_delays still gets the module's documented
+        # reload-retry schedule, not a single probe.
+        attempts = []
+        pauses = []
+        class UnpausingClient:
+            def __init__(self):
+                self.calls = []
+            def post(self, path, body, timeout=None):
+                self.calls.append((path, body["model_id"]))
+                return {}
+            def patch(self, path, body):
+                return {}
+            def get(self, path):
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: False,
+                }}]}
+        client = UnpausingClient()
+        def verify(dep):
+            attempts.append(dep)
+            if len(attempts) <= 2:
+                return {"ok": False, "reason": "deployment_paused"}
+            return {"ok": True, "deployment_id": dep}
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, [self._row("cp-1")], lambda mid: "ok",
+            retired=set(), apply=True, workers=1, direct_verify=verify,
+            sleep=pauses.append,
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(pauses, list(quarantine.CLIPROXY_PAUSE_DELAYS[:2]))
