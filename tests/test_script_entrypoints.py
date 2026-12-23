@@ -51,30 +51,68 @@ def _is_canonical_guard(node):
             and isinstance(func.value, ast.Name) and func.value.id == "unittest")
 
 
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _module_scope(tree):
+    """Nodes whose bindings land in the module namespace.
+
+    A function, class or lambda body is its own scope, and so is a
+    comprehension's loop target; the definitions themselves, and a walrus inside
+    a comprehension, still bind at module scope.
+    """
+    pending = list(tree.body)
+    while pending:
+        node = pending.pop()
+        yield node
+        if isinstance(node, _SCOPES):
+            pending.extend(getattr(node, "decorator_list", ()))
+            continue
+        if isinstance(node, ast.comprehension):
+            pending.extend([node.iter, *node.ifs])
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def _binds_unittest(node):
+    """Whether ``node`` binds the module-scope name ``unittest`` to something else."""
+    if isinstance(node, ast.Name):
+        return node.id == "unittest" and not isinstance(node.ctx, ast.Load)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                         ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name == "unittest"
+    if isinstance(node, ast.MatchMapping):
+        return node.rest == "unittest"
+    if isinstance(node, ast.ImportFrom):
+        return any((alias.asname or alias.name) == "unittest" for alias in node.names)
+    if isinstance(node, ast.Import):
+        # ``import unittest`` and ``import unittest.mock`` bind the module
+        # itself; aliasing the name replaces it.
+        return any((alias.asname or alias.name.split(".")[0]) == "unittest"
+                   and alias.asname is not None
+                   for alias in node.names)
+    return False
+
+
 def _unittest_is_the_module(tree):
-    """``unittest`` is bound by a plain top-level import and nowhere else."""
-    plain = False
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                bound = alias.asname or alias.name.split(".")[0]
-                if bound != "unittest":
-                    continue
-                # ``import unittest`` and ``import unittest.mock`` both bind the
-                # module itself; any other import of that name replaces it.
-                if isinstance(node, ast.Import) and not alias.asname:
-                    plain = plain or node in tree.body
-                elif not (isinstance(node, ast.Import) and alias.name == "unittest"):
-                    return False
-        elif isinstance(node, ast.Name) and node.id == "unittest" \
-                and not isinstance(node.ctx, ast.Load):
-            return False
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
-                and node.name == "unittest":
-            return False
-        elif isinstance(node, (ast.Global, ast.Nonlocal)) and "unittest" in node.names:
-            return False
-    return plain
+    """``unittest`` is bound by a plain top-level import and nothing else rebinds it.
+
+    A local name ``unittest`` (a function variable, a guard-local import inside
+    a function) does not touch the module's binding and is allowed; ``global
+    unittest`` anywhere is not, because it lets a function rebind it.
+    """
+    plain = any(
+        isinstance(node, ast.Import)
+        and any(alias.name.split(".")[0] == "unittest" and alias.asname is None
+                for alias in node.names)
+        for node in tree.body
+    )
+    if not plain:
+        return False
+    if any(isinstance(node, (ast.Global, ast.Nonlocal)) and "unittest" in node.names
+           for node in ast.walk(tree)):
+        return False
+    return not any(_binds_unittest(node) for node in _module_scope(tree))
 
 
 def _test_classes(body):
@@ -167,10 +205,34 @@ class MainGuardIsLastTest(unittest.TestCase):
             "import unittest\nfrom unittest import TestCase\nfrom app import runner as unittest\n",
             "import unittest\nfrom unittest import TestCase\ndef unittest():\n    pass\n",
             "import unittest\nfrom unittest import TestCase\nfor unittest in ():\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "try:\n    pass\nexcept Exception as unittest:\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "match 1:\n    case unittest:\n        pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "match [1]:\n    case [*unittest]:\n        pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def rebind():\n    global unittest\n    unittest = None\n",
+            "import unittest\nfrom unittest import TestCase\n[(unittest := 1) for _ in ()]\n",
         ):
             with self.subTest(head=head):
                 lines = skipped_by_direct_run(head + test + guard)
                 self.assertEqual(len(lines), 1, lines)
+
+    def test_a_local_unittest_name_is_not_a_rebinding(self):
+        head = (
+            "import unittest\nfrom unittest import TestCase\n"
+            "def helper():\n    unittest = object()\n"
+            "    from app import runner as unittest\n"
+            "    try:\n        pass\n    except Exception as unittest:\n        pass\n"
+            "    return unittest\n"
+            "class Holder:\n    unittest = None\n"
+            "names = [unittest for unittest in ()]\n"
+            "class A(TestCase):\n    pass\n"
+        )
+        guard = "if __name__ == '__main__':\n    unittest.main()\n"
+        self.assertEqual(skipped_by_direct_run(head + guard), [])
+        self.assertEqual(skipped_by_direct_run("import unittest.mock\n" + head + guard), [])
 
     def test_a_reversed_main_guard_is_recognised(self):
         source = (
