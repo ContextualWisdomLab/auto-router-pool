@@ -927,8 +927,10 @@ def _attributed(record: dict, identifier: str) -> bool:
 
     A refused first call has no follow-up, so the first call alone names the row.
     A follow-up that failed or came back empty is not a completed round trip,
-    so the first call is the evidence there too. A completed round trip is
-    evidence only when its answer names the row.
+    so the first call is the evidence there too, unless ``final_served`` names a
+    sibling deployment: a follow-up answered elsewhere is rejected, not
+    attributed, even when the first call named the row. A completed round trip
+    is evidence only when its answer names the row.
 
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.

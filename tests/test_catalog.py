@@ -826,6 +826,15 @@ class ToolFollowUpTest(unittest.TestCase):
         self.assertFalse(stored["roundtrip"])
         self.assertEqual(stored["followup"], client.failure_cause(429, {}))
 
+    def test_an_empty_follow_up_is_stored_with_its_diagnosis(self):
+        stored = self.measure((BLANK, DEP1))["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertFalse(stored["roundtrip"])
+        self.assertEqual(stored["followup"], "empty_final_answer")
+
+    def test_an_empty_follow_up_from_another_deployment_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((BLANK, DEP2)))
+
     def test_a_completed_round_trip_without_a_served_header_is_not_stored(self):
         self.assertNotIn("tool_calling", self.measure((ANSWERED, {})))
 
