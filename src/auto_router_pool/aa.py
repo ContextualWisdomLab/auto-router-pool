@@ -354,11 +354,13 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         row_field_inventory = _task_inventory(model, tasks)
         existing = variants.get(effort)
         if not has_index and existing is not None and _finite(existing.get("index")):
-            merged_tasks = {**tasks, **(existing.get("tasks") or {})}
+            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
+            # Recomputed from the merged numbers so the exact spelling wins
+            # whichever row published it, as it does inside one row.
+            merged_tasks = _task_scores(merged_numeric)
             if merged_tasks:
                 existing["tasks"] = merged_tasks
                 existing["source"]["task_fields"] = sorted(merged_tasks)
-            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
             existing["numeric"] = merged_numeric
             merged_numeric_fields = _merge_by_path(
                 row_numeric_fields, existing.get("numeric_fields") or []
@@ -391,8 +393,8 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         prior_out = None
         prior_meta: dict[str, object] = {}
         if existing is not None and not _finite(existing.get("index")):
-            tasks = {**(existing.get("tasks") or {}), **tasks}
             numeric = {**(existing.get("numeric") or {}), **numeric}
+            tasks = _task_scores(numeric)
             numeric_fields = _merge_by_path(
                 existing.get("numeric_fields") or [], numeric_fields
             )
@@ -577,12 +579,18 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     entries = [(slug, entry) for slug, entry in (cache or {}).items()
                if isinstance(entry, dict) and "variants" in entry]
     stale = [slug for slug, entry in entries if entry.get("schema", 1) < CACHE_SCHEMA]
+    # Oldest first, but an entry whose refetch failed goes behind those not yet
+    # tried: ``fetched`` stays the time of the last good fetch, ``refetch_tried``
+    # is the cursor, so a few failing pages never hold the whole budget.
     owing = sorted(
         (item for item in entries
          if item[1].get("schema", 1) >= CACHE_SCHEMA and "upgraded_from" in item[1]),
-        key=lambda item: item[1].get("fetched") or 0,
+        key=lambda item: (item[1].get("refetch_tried") or 0, item[1].get("fetched") or 0),
     )
-    stale += [slug for slug, _ in owing[:UPGRADE_REFETCH_PER_TICK]]
+    due = [slug for slug, _ in owing[:UPGRADE_REFETCH_PER_TICK]]
+    for slug in due:
+        cache[slug]["refetch_tried"] = time.time()
+    stale += due
     for slug in stale:
         get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
     # Count what a fetch actually moved to the current schema: a fetch that failed
@@ -640,9 +648,15 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                return get_variants(
+                result = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
+                # The page answered under its published name: that entry now
+                # carries the old one's facts, so its upgrade debt is paid.
+                if (result[1] is None and isinstance(entry, dict)
+                        and "upgraded_from" in entry and published in cache):
+                    cache[slug] = cache[published]
+                return result
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"

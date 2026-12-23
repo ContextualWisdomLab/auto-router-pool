@@ -375,6 +375,55 @@ class ParseTest(unittest.TestCase):
         self.assertEqual([s for s, e in cache.items() if "upgraded_from" in e], [])
         self.assertEqual(len(fetched), aa.UPGRADE_REFETCH_PER_TICK * 2 + 1)
 
+    def test_a_failing_refetch_does_not_hold_the_whole_budget(self):
+        cache = {}
+        for number in range(aa.UPGRADE_REFETCH_PER_TICK + 2):
+            cache["brand-2-sol-%d" % number] = self._schema_5()["brand-2-sol"]
+            cache["brand-2-sol-%d" % number]["fetched"] = number
+        broken = {"brand-2-sol-%d" % n for n in range(aa.UPGRADE_REFETCH_PER_TICK)}
+
+        def fetch(url):
+            slug = url.rsplit("/", 1)[1]
+            if slug in broken:
+                raise OSError("offline")
+            return page([dict(MODELS[0], slug=slug)])
+
+        aa.refresh_stale(cache, fetch=fetch)
+        aa.refresh_stale(cache, fetch=fetch)
+        owing = {s for s, e in cache.items() if "upgraded_from" in e}
+        self.assertEqual(owing, broken)
+        self.assertEqual(cache["brand-2-sol-0"]["fetched"], 0)
+
+    def test_a_refetch_that_resolves_to_another_slug_pays_the_debt(self):
+        cache = self._schema_5()
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/brand-2-sol"):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            return page([dict(MODELS[0], slug="creator-brand-2-sol")])
+
+        original = (aa.resolve_slug, aa.model_index)
+        aa.resolve_slug = lambda slug, index: ("creator-brand-2-sol", None)
+        aa.model_index = lambda: {}
+        self.addCleanup(lambda: setattr(aa, "resolve_slug", original[0]))
+        self.addCleanup(lambda: setattr(aa, "model_index", original[1]))
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
+        self.assertNotIn("upgraded_from", cache["brand-2-sol"])
+        calls.clear()
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertEqual(calls, [])
+
+    def test_the_exact_spelling_wins_when_two_rows_of_one_effort_merge(self):
+        indexed = dict(MODELS[0], frontiercode20=10.0)
+        task_only = {"slug": "brand-2-sol", "effort": {"slug": "max"},
+                     "intelligenceIndex": None, "frontierCode20": 80.0}
+        for rows in ([indexed, task_only], [task_only, indexed]):
+            with self.subTest(first=rows[0].get("intelligenceIndex")):
+                rung = aa.parse_variants(page(rows), "brand-2-sol")["max"]
+                self.assertEqual(rung["tasks"]["frontierCode20"], 80.0)
+
     def test_an_undecidable_schema_5_entry_is_refetched_not_upgraded(self):
         """Two spellings, or a leaf beside a synthesised ``absent``, cannot be resolved from the cache."""
         for variant in (
