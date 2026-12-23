@@ -341,6 +341,21 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
     return sorted(names)
 
 
+def router_defaults(rows: list[dict]) -> set[str]:
+    """Default models of the managed routers: the path an unclassified request takes."""
+    names: set[str] = set()
+    for row in rows:
+        if row["model_name"] not in ROUTERS:
+            continue
+        params = row.get("litellm_params") or {}
+        config = params.get("complexity_router_config") or {}
+        for value in (config.get("default_model"),
+                      params.get("complexity_router_default_model")):
+            if value:
+                names.add(str(value))
+    return names
+
+
 def role_reasoning_evidence(rows: list[dict]) -> dict[str, float | None]:
     """Map explicit reasoning capability metadata to 1/0/unknown."""
     inventory = contracts.inventory(rows)
@@ -1346,7 +1361,11 @@ def run(args) -> int:
             print(json.dumps({"error": str(error), "result": "quality_evidence_refused"}))
             return 1
     state = load_json(state_path)
-    retirement_drift = bool(excluded_models & set(selected_models(rows)))
+    # A retired default is drift too: it sits outside the tiers and the
+    # fingerprint, so only the full plan replaces it.
+    retirement_drift = bool(
+        excluded_models & (set(selected_models(rows)) | router_defaults(rows))
+    )
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
@@ -2205,6 +2224,7 @@ def run(args) -> int:
         rows, router_map, default, classifier,
         extras=policies(router_map, unavailable=unavailable),
         refused=refused_routers, unavailable=unavailable,
+        retired=excluded_models,
     )
     effective_tiers = effective_router_map(rows, changes)
     clock.mark("plan")

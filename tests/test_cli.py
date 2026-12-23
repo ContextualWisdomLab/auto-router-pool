@@ -1250,6 +1250,59 @@ class RefreshTest(unittest.TestCase):
         self.assertIn({"other": ["keep"]}, self.fallbacks)
         self.assertTrue(output["tier_fallbacks"]["pruned"])
 
+    def test_watch_plans_a_full_refresh_when_a_managed_default_is_retired(self):
+        # A default outside the prefix, retired by the legacy list, must force
+        # a full re-plan on watch: skipping on fingerprint match would keep a
+        # model no request may reach serving as the router default.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        self.assertNotEqual(cfg.get("default_model"), "legacy-default")
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        # A watch run must not take the "no catalogue change" exit while a
+        # managed router's default is retired.
+        self.assertNotEqual(output.get("skipped"), "no catalogue change")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        # Once replaced, the drift is gone: the next watch tick skips again
+        # instead of re-planning on every tick.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_apply_rewrites_a_retired_default_without_other_changes(self):
+        # apply.plan had no params_changed for a default-only change, so a
+        # retired default stayed live on a normal --apply refresh too. The first
+        # apply publishes the tiers, so only the default differs afterwards.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get(
+                "complexity_router_default_model"), "legacy-default")
+
     def test_watch_reports_fallback_failure_with_nonzero_status(self):
         code, _ = self.refresh("--apply")
         self.assertEqual(code, 0)

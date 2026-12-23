@@ -296,7 +296,7 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
 
 def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
          extras: dict | None = None, refused: list | dict | None = None,
-         unavailable=()):
+         unavailable=(), retired=()):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -402,6 +402,12 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             or config.get("tier_model_configs") != configs
             or contract_changed
             or config.get("context_compaction") != previous_compaction
+            # A retired or removed default is not an incumbent: the admissible
+            # default replaces it even when nothing else about the router moved.
+            or bool(default) and bool({
+                config.get("default_model"),
+                row["litellm_params"].get("complexity_router_default_model"),
+            } & (set(retired) - {default}))
         )
         classifier_changed = False
         if classifier:
