@@ -1485,8 +1485,8 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                         if dimension not in measured or measured[dimension] < value:
                             ban = f"quality_floor:{dimension}"
                             break
-                if ban is None and with_caps and caps and not (free and index > 0) and (
-                    index <= 0 or not _within_caps(rung, caps)
+                if ban is None and caps and not (free and index > 0) and (
+                    index <= 0 or (with_caps and not _within_caps(rung, caps))
                 ):
                     ban = "price_cap"
                 out.append(optimize.Rung(
