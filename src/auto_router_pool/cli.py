@@ -2538,21 +2538,28 @@ def _run_locked(args, settings: Settings) -> int:
     # group the tier program did not place can still be the cheapest model that
     # proves a tool round-trip, and leaving a stale tool-unverified default in
     # place would be the degraded path the contract exists to prevent.
-    default_candidates: dict[str, dict] = {}
-    for row in rows:
-        name = row.get("model_name")
-        info = row.get("model_info") or {}
-        if not name or info.get("blocked") or name in default_candidates:
-            continue
-        if info.get("mode") not in (None, "chat"):
-            continue
-        if not contracts.admitted(default_contract, capability_evidence.get(name)):
-            continue
-        default_candidates[name] = candidates.get(name) or {}
+    # A retired group is fixed at x = 0 here as in the tiers: it can neither be
+    # chosen nor replace itself.
+    def default_population(contract: dict) -> dict[str, dict]:
+        population: dict[str, dict] = {}
+        for row in rows:
+            name = row.get("model_name")
+            info = row.get("model_info") or {}
+            if (not name or info.get("blocked") or name in population
+                    or name in excluded_models):
+                continue
+            if info.get("mode") not in (None, "chat"):
+                continue
+            if not contracts.admitted(contract, capability_evidence.get(name)):
+                continue
+            population[name] = candidates.get(name) or {}
+        return population
+
+    default_preference = [primary[0], premium[0], runner_up, budget[0]]
+    default_candidates = default_population(default_contract)
     if default_candidates:
         default, default_note = pick_default(
-            rows, default_candidates,
-            [primary[0], premium[0], runner_up, budget[0]],
+            rows, default_candidates, default_preference,
             floor=budget[2], unavailable=unavailable, quality_floors=quality_floors,
         )
         if not default:
@@ -2580,6 +2587,29 @@ def _run_locked(args, settings: Settings) -> int:
             "retained": "previous_default",
             "constraint": "text+tools",
         }
+    # Retaining the live default is the answer to an infeasible slot only while
+    # that default is itself admissible. A retired one is not (x = 0), so the
+    # slot's own program is relaxed in the role order -- quality floors, then the
+    # tool requirement -- and every dropped constraint is reported. Frozen
+    # quality evidence forbids dropping a floor, so that mode stays infeasible.
+    retired_defaults = sorted(router_defaults(rows) & excluded_models)
+    if not default and retired_defaults and frozen_quality is None:
+        relaxed: list[str] = []
+        for constraint, contract in (("quality_floors", default_contract),
+                                     ("require_tools", contracts.text())):
+            relaxed.append(constraint)
+            population = default_population(contract)
+            name, note = (pick_default(rows, population, default_preference,
+                                       unavailable=unavailable)
+                          if population else ("", {}))
+            if name:
+                default = name
+                default_note = {**note, "relaxed": list(relaxed),
+                                "replaces": retired_defaults}
+                break
+        else:
+            default_note = {**default_note, "relaxed": relaxed,
+                            "retired_default": retired_defaults}
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the
     # fallback, not the default.

@@ -489,6 +489,14 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                 "default_model"
             )
             broken = incumbent_violations(rows, inventory, current, unavailable)
+            # A retired default is not an incumbent either: retaining it would
+            # keep a model no request may reach on the unclassified path.
+            broken += [
+                "retired:%s" % model for model in sorted({
+                    current,
+                    row["litellm_params"].get("complexity_router_default_model"),
+                } & set(retired or ()))
+            ]
             if broken:
                 if refused is not None:
                     _refuse(refused, name, "default_violates_hard_rows",

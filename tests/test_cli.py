@@ -1485,6 +1485,46 @@ class RefreshTest(unittest.TestCase):
             self.router["litellm_params"].get(
                 "complexity_router_default_model"), "legacy-default")
 
+    def test_a_retired_default_is_replaced_when_no_candidate_meets_the_default_contract(self):
+        # With no candidate meeting the default program, the slot was
+        # infeasible and plan() retained the live default even when it was
+        # retired; the watcher then re-planned on every tick. The slot's program
+        # is relaxed instead, and every dropped constraint is reported.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        solve = cli.pick_default
+
+        def floored_infeasible(*args, **kwargs):
+            if kwargs.get("floor") is not None:
+                return "", {"basis": "infeasible", "effort": None, "index": None}
+            return solve(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "pick_default", side_effect=floored_infeasible))
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        note = output["default_model"]
+        self.assertIn(note["model"], ("pool-primary", "pool-budget"))
+        self.assertEqual(note["relaxed"], ["quality_floors"])
+        self.assertEqual(note["replaces"], ["legacy-default"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_config"]["default_model"],
+            note["model"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_default_model"], note["model"])
+        # The retirement drift is gone, so the next tick takes the fast path.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
         self.rows.append({
             "model_name": "free-decision",
