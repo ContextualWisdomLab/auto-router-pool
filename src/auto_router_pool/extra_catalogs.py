@@ -25,6 +25,7 @@ import urllib.request
 
 from . import catalog
 from . import client as client_mod
+from . import operator_bans
 from . import pricing
 from . import retirements
 
@@ -212,9 +213,8 @@ def _model_banned(banned, upstream, public=None):
     """Match the upstream id, its public tail, or the actual allocated name."""
     if not banned:
         return False
-    tail = (upstream or "").rsplit("/", 1)[-1]
-    return (upstream in banned or tail in banned or catalog.strip_routing_suffix(tail) in banned
-            or public in banned or (public and catalog.strip_routing_suffix(public) in banned))
+    return (operator_bans.upstream_banned(banned, upstream) or public in banned
+            or (public and catalog.strip_routing_suffix(public) in banned))
 
 
 def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = None, banned=None):
@@ -2568,9 +2568,8 @@ def plan_credential_models(
         tail_stems.setdefault(tail, set()).add(uid.split(":", 1)[0])
         candidates.append({**model, "id": uid, "mode": mode})
 
-    # Prefer chat models ahead of embeddings, sorted deterministically, bounded by cap.
+    # Prefer chat models ahead of embeddings, sorted deterministically.
     candidates.sort(key=lambda item: (0 if item["mode"] == "chat" else 1, item["id"]))
-    candidates = candidates[:max_per_credential]
     # Different vendors sharing a tail need a vendor-prefixed group; a paid
     # route and its own ``:free``/tagged variants are one tail, one group.
     colliding_tails = {t for t, stems in tail_stems.items() if len(stems) > 1}
@@ -2623,7 +2622,13 @@ def plan_credential_models(
     planned_orders: dict[str, int] = {}
     allocated: dict[str, str] = {}
     creates = 0
+    # A banned public name is only known after disambiguation, so the cap is
+    # counted here and a banned model hands its slot to the next candidate.
+    slots = max_per_credential
     for model in candidates:
+        if slots <= 0:
+            break
+        slots -= 1
         uid = model["id"]
         mode = model["mode"]
         tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
@@ -2636,6 +2641,7 @@ def plan_credential_models(
         previous = owned[0] if owned else None
         if previous:
             if previous["model_name"] in banned:
+                slots += 1
                 continue
             public = catalog.strip_routing_suffix(previous["model_name"])
         else:
@@ -2664,6 +2670,7 @@ def plan_credential_models(
                 public = qualified
         # The ban applies to the final public name, after any disambiguation.
         if public in banned:
+            slots += 1
             continue
         if not previous:
             allocated[public] = stem_id

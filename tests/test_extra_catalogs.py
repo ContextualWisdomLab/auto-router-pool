@@ -1831,6 +1831,20 @@ class BannedProviderRegistrationTest(unittest.TestCase):
             ["openai/org/blocked-extra:free"],
         )
 
+    def test_a_banned_public_name_does_not_spend_the_credential_slot(self):
+        # Two upstreams share a tail, so the first derives the public name the
+        # operator banned. The slot must go to the unbanned sibling, not to a
+        # model the cap excluded before its public name was derived.
+        models = [{"id": "org-a/shared"}, {"id": "org-b/shared"}]
+        planned = extra.plan_credential_models(
+            "cred", "provider", "https://example.test", models, [],
+            banned={"org-a-shared"}, max_per_credential=1,
+        )
+        self.assertEqual(
+            [body["litellm_params"]["model"] for _, body in planned],
+            ["openai/org-b/shared"],
+        )
+
     def test_bans_match_the_final_public_name(self):
         models = [{"id": "org-a/shared"}, {"id": "org-b/shared"}]
 

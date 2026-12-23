@@ -1495,21 +1495,12 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.patch_count, 0)
 
     def test_sync_catalogs_malformed_readback_stops_router_writes(self):
-        # Test that malformed readback from the gateway stops router writes
-        # when operator bans cannot verify the blocked state.
-        from auto_router_pool import operator_bans
-
-        # Create a malformed ban file in the test home directory
-        # (settings.home is set in setUp and used by the maintenance block)
-        ban_path = self.home / operator_bans.DEFAULT_FILENAME
-        # Malformed: not a list or dict with "models" key
-        ban_path.write_text('{"invalid": true}')
-
-        # Should handle malformed ban gracefully (exit with error)
+        # Malformed: neither a list nor a dict with only a "models" key.
+        writes = self.ban_gateway({"invalid": True})
         code, output = self.refresh("--sync-catalogs", "--apply", "--prefix", "pool-")
-        # The malformed ban should be caught and reported
         self.assertNotEqual(code, 0)
         self.assertIn("operator_bans_unreadable", output.get("error", ""))
+        self.assertEqual((writes, self.patch_count), ([], 0))
 
     def test_sync_catalogs_operator_bans_readback_verification(self):
         # Test that operator_bans.enforce raises ValueError on failed readback

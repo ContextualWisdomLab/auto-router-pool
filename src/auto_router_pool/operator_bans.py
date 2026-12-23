@@ -4,8 +4,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .catalog import strip_routing_suffix
+
 MARKER = "auto_pool_manual_block"
 DEFAULT_FILENAME = "auto-pool-bans.json"
+# Where each catalogue sync records the upstream id of a route it registered.
+UPSTREAM_FIELDS = (
+    "lmstudio_model_id", "cliproxy_upstream_model",
+    "credential_auto_sync_model_id", "openrouter_stealth_id",
+)
 
 
 def load(path: Path) -> set[str]:
@@ -27,9 +34,33 @@ def load(path: Path) -> set[str]:
     return set(entries)
 
 
+def upstream_banned(banned, upstream) -> bool:
+    """Match an upstream id exactly, or its public tail."""
+    if not banned or not isinstance(upstream, str):
+        return False
+    tail = upstream.rsplit("/", 1)[-1]
+    return upstream in banned or tail in banned or strip_routing_suffix(tail) in banned
+
+
 def matching(rows: list[dict], banned: set[str]) -> list[dict]:
-    """Return only rows whose exact public model name is operator-banned."""
-    return [row for row in rows if row.get("model_name") in banned]
+    """Return rows banned by exact public name or by their synced upstream id.
+
+    The catalogue planners refuse a banned upstream id, so a route they
+    registered before the ban has to match here or it would keep serving.
+    """
+    def banned_row(row):
+        info = row.get("model_info") or {}
+        if row.get("model_name") in banned or any(
+            upstream_banned(banned, info.get(field)) for field in UPSTREAM_FIELDS
+        ):
+            return True
+        # Only the credential planner folds a tag (``:free``) into its tail.
+        uid = info.get("credential_auto_sync_model_id")
+        return isinstance(uid, str) and upstream_banned(
+            banned, uid.rsplit("/", 1)[-1].split(":", 1)[0]
+        )
+
+    return [row for row in rows if banned_row(row)]
 
 
 def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[dict]:
@@ -77,9 +108,8 @@ def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[
         # A new sibling may have appeared after the initial snapshot. It must
         # not make the same banned group eligible through the other deployment.
         if any(
-            row.get("model_name") in banned
-            and not (row.get("model_info") or {}).get("blocked")
-            for row in read_rows
+            not (row.get("model_info") or {}).get("blocked")
+            for row in matching(read_rows, banned)
         ):
             raise ValueError("operator ban readback failed: new unblocked sibling")
         return read_rows

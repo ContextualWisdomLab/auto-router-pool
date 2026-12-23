@@ -93,3 +93,28 @@ def test_readback_requires_manual_marker():
             return {"data": [row("alpha", "a", blocked=True)]}
     with ExpectedError():
         operator_bans.enforce(MissingMarker(rows), rows, {"alpha"}, apply=True)
+
+
+def test_an_upstream_ban_blocks_the_registered_synced_route():
+    # The catalogue planners refuse a banned upstream id, so the route they
+    # registered before the ban must be blocked too -- and kept, not deleted.
+    for field in operator_bans.UPSTREAM_FIELDS:
+        for banned in ("org/upstream", "upstream"):
+            target, neighbour = row("public", "a"), row("other", "b")
+            target["model_info"][field] = "org/upstream"
+            neighbour["model_info"][field] = "org/upstream-extra"
+            rows = [target, neighbour]
+            client = Client(rows)
+            returned = operator_bans.enforce(client, rows, {banned}, apply=True)
+            assert len(returned) == 2
+            assert target["model_info"]["blocked"]
+            assert target["model_info"][operator_bans.MARKER]
+            assert neighbour["model_info"]["blocked"] is False
+            assert [path for path, _ in client.calls] == ["/model/block", "/model/a/update"]
+
+
+def test_only_the_credential_sync_matches_a_tagged_upstream_by_its_base():
+    rows = [row("one", "a"), row("two", "b")]
+    rows[0]["model_info"]["credential_auto_sync_model_id"] = "org/model:free"
+    rows[1]["model_info"]["lmstudio_model_id"] = "org/model:free"
+    assert operator_bans.matching(rows, {"model"}) == rows[:1]
