@@ -177,7 +177,7 @@ _NON_MODEL_WORDS = (
     r"(?:parameters?|field|tool|tool_choice|tools|option|argument|property|feature|setting"
     r"|capability|endpoint|schema|format|mode|type|value|header|key|name|temperature"
     r"|top_p|max_tokens|config|configuration|input|request|function|functions"
-    r"|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
+    r"|is|are|missing|required|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
 )
 # A non-model word ends where an identifier would not continue: ``functions``
 # alone is a parameter, but ``functions/custom`` or ``tool.v2`` is a model id.
