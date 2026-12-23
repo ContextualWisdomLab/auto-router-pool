@@ -117,10 +117,6 @@ class FailClosedTest(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PrevalidationTest(unittest.TestCase):
     def test_apply_rejects_the_whole_list_before_the_first_patch(self):
         # An invalid change later in the list must never leave an earlier
@@ -139,3 +135,7 @@ class PrevalidationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "contract inconsistent for s"):
             apply.apply(client, [good, bad])
         self.assertEqual(client.patches, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

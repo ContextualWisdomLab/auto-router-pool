@@ -2014,10 +2014,6 @@ class StealthRefreshTest(unittest.TestCase):
         self.assertEqual(seen["rows"], live)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class IdentityCollisionIsolationTest(unittest.TestCase):
     def test_one_ambiguous_stealth_model_does_not_abort_the_catalogue(self):
         # 'model' and 'stealth-stealth_2f_model' are already occupied, so
@@ -2105,3 +2101,7 @@ class LmstudioCollisionIsolationTest(unittest.TestCase):
         created = [body for action, body in planned if action == "create"][0]
         assert created is not None
         self.assertEqual(created["model_name"], "c")
+
+
+if __name__ == "__main__":
+    unittest.main()
