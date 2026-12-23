@@ -818,6 +818,29 @@ class SyncCursorCloudValidationTest(unittest.TestCase):
         self.assertEqual(result["added"], ["cloud-a"])
         self.assertEqual(result["removed"], [])
 
+    def test_unreadable_previous_snapshot_fails_closed_and_is_kept(self):
+        # A transient read failure is not an empty baseline: reporting every id
+        # as added and overwriting the file would erase the change history.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            path = home / "cursor-cloud-model-catalog.json"
+            baseline = json.dumps({"items": [{"id": "old"}]})
+            path.write_text(baseline)
+            original = Path.read_text
+
+            def unreadable(self, *args, **kwargs):
+                if self == path:
+                    raise PermissionError(13, "Permission denied")
+                return original(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", unreadable):
+                result = extra.sync_cursor_cloud(Client(), home)
+            self.assertEqual(result, {"error": "cursor_cloud_snapshot_unreadable"})
+            self.assertEqual(path.read_text(), baseline)
+
     def test_previous_items_not_a_list_is_ignored(self):
         class Client:
             def get(self, path, timeout=None):

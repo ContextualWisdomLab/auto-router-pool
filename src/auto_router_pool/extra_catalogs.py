@@ -154,8 +154,14 @@ def sync_cursor_cloud(client, home: Path) -> dict:
     previous = {}
     if path.exists():
         try:
-            loaded = json.loads(path.read_text())
-        except (OSError, ValueError):
+            text = path.read_text()
+        except OSError:
+            # Unreadable is not empty: keep the baseline instead of reporting
+            # every id as added and overwriting it.
+            return {"error": "cursor_cloud_snapshot_unreadable"}
+        try:
+            loaded = json.loads(text)
+        except ValueError:
             loaded = None
         if isinstance(loaded, dict):
             previous = loaded
