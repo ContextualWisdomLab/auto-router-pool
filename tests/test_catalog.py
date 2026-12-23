@@ -625,7 +625,7 @@ class RemovalTest(unittest.TestCase):
         self.assertEqual(records[0]["detail"], "deferred_unavailable_429")
         self.assertEqual([call for call in client.calls if call[1] == "/model/delete"], [])
 
-    def test_an_update_that_404s_is_flagged_for_the_ledger(self):
+    def test_an_update_that_404s_reports_the_lost_row(self):
         class Gone(FakeClient):
             def patch(self, path, body):
                 return {"error_status": 404}
@@ -855,7 +855,11 @@ class SyncTest(unittest.TestCase):
         self.assertNotIn("error", result)
 
 
-    def test_an_update_404_reaches_the_ledger_without_a_route(self):
+    def test_an_update_404_keeps_a_healthy_model_in_discovery(self):
+        # An update 404 means the gateway lost the row, not that the upstream
+        # withdrew the model. Ledgering it kept a healthy model out of
+        # discovery for 24 hours; the next tick must re-create it instead, and
+        # the post-create probe is what ledgers a real upstream 404.
         class Gone(FakeClient):
             def patch(self, path, body):
                 return {"error_status": 404}
@@ -866,19 +870,21 @@ class SyncTest(unittest.TestCase):
         sibling = {"model_name": "a", "litellm_params": {"model": "openai/a"},
                    "model_info": {"id": "id-b"}}
         client = Gone()
-        with tempfile.TemporaryDirectory() as home, \
-                mock.patch.object(catalog, "_catalog_snapshot",
-                                  return_value=({"a"}, {"a": {}})), \
-                mock.patch.object(catalog, "plan", return_value=planned):
-            result = catalog.sync(client, [], Path(home), apply=True)
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"a"}, {"a": {}})), \
+                    mock.patch.object(catalog, "plan", return_value=planned):
+                result = catalog.sync(client, [], Path(home), apply=True)
             ledger = catalog.load_removed(Path(home))
             purge = catalog.purge_removed(client, [sibling], Path(home), apply=True)
-        self.assertEqual(result["removed"], ["a"])
-        self.assertEqual(catalog.active_removed(ledger), {"a"})
-        # The gateway lost one row; that says nothing about the upstream route,
-        # so a sibling on the same route is reported and never deleted.
-        self.assertNotIn("routes", ledger["a"])
-        self.assertEqual([item["deployment"] for item in purge["unverified"]], ["id-b"])
+            replanned = catalog.plan(
+                {"a"}, {"a": entry("a")}, [], removed=catalog.active_removed(ledger),
+            )
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["actions"][0]["detail"], "error_404")
+        self.assertEqual(catalog.active_removed(ledger), set())
+        self.assertEqual(by_name(replanned, "a")[0], "create")
+        self.assertEqual(purge["unverified"], [])
         self.assertNotIn(("POST", "/model/delete", {"id": "id-b"}), client.calls)
 
 

@@ -60,8 +60,9 @@ An audit of the current code (base `d7ae400`) found:
    stored) and stores each route's timestamp in `route_at` (while keeping `routes` for
    backward compatibility and pruning routes whose own 24-hour TTL expired).
    Both tool-probe and discovery deletions pass the route they deleted. A
-   catalogue update that answers 404 is recorded by name only: the gateway lost
-   the row, which is no evidence against the upstream route.
+   catalogue update that answers 404 never reaches the ledger: the gateway lost
+   the row, which is no evidence against the upstream route, so the next tick
+   re-creates it and the post-create probe judges the upstream.
 4. **A tick purges withdrawn routes still inside their route TTL.**
    `catalog.purge_removed` runs on every refresh before discovery and planning.
    It deletes a row only when its route is still inside its own 24-hour
