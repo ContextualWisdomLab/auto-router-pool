@@ -453,7 +453,12 @@ def row_kind(row: dict, catalog: dict | None = None) -> str:
         str(endpoint).lower()
         for endpoint in (entry or {}).get("supported_endpoints") or []
     ]
-    if mode == "search" or any("/search" in endpoint for endpoint in endpoints):
+    # Like ``is_decision``: a chat model may also expose ``/v1/search``, and
+    # ``chat_capable`` admits it as text. Only a search-only surface is search.
+    if mode == "search" or (
+        any("/search" in endpoint for endpoint in endpoints)
+        and not any("chat/completions" in endpoint for endpoint in endpoints)
+    ):
         return "search"
     if mode.startswith("embedding"):
         return "embedding"
@@ -808,11 +813,17 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     for rank in (same_provider, bare_key, bare_upstream):
         if not rank:
             continue
-        modes = {str(entry.get("mode") or "").lower() for entry in rank}
-        # Several rows of one rank that disagree on mode are an ambiguity, not
-        # a measurement: returning the first would classify one model by
-        # another's row.
-        return rank[0] if len(modes) == 1 else None
+        # Several rows of one rank that disagree on mode or endpoints are an
+        # ambiguity, not a measurement: returning the first would classify one
+        # model by another's row, and catalogue order would decide the answer.
+        verdicts = {
+            (
+                str(entry.get("mode") or "").lower(),
+                frozenset(str(e).lower() for e in entry.get("supported_endpoints") or ()),
+            )
+            for entry in rank
+        }
+        return rank[0] if len(verdicts) == 1 else None
     return None
 
 

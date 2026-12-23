@@ -165,6 +165,19 @@ class ChatCapableTest(unittest.TestCase):
     def test_an_unregistered_group_is_not_chat(self):
         self.assertFalse(pool.chat_capable([], "m"))
 
+    def test_a_chat_model_that_also_searches_is_chat_family(self):
+        # chat_capable admits it, so row_kind must not call it search: a
+        # solver-chosen member would otherwise fail the apply family check.
+        row = self.row("chat")
+        row["model_info"]["supported_endpoints"] = ["/v1/chat/completions", "/v1/search"]
+        self.assertTrue(pool.chat_capable([row], "m"))
+        self.assertEqual(pool.row_kind(row), "chat")
+
+    def test_a_search_only_endpoint_list_is_search_family(self):
+        row = self.row("chat")
+        row["model_info"]["supported_endpoints"] = ["/v1/search"]
+        self.assertEqual(pool.row_kind(row), "search")
+
 
 class CatalogEntryTest(unittest.TestCase):
     """The catalogue is the reference, so the row must be this model's own."""
@@ -225,6 +238,24 @@ class CatalogEntryTest(unittest.TestCase):
     def test_a_free_suffix_still_finds_its_row(self):
         catalog = {"foo": {"mode": "chat"}}
         self.assertIs(pool.catalog_entry("openai/foo:free", catalog), catalog["foo"])
+
+    def test_same_mode_rows_that_disagree_on_endpoints_are_not_guessed(self):
+        # supports_decisions reads the row's endpoints, so two same-mode rows
+        # with different endpoint lists must not let catalogue order decide.
+        decide = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/decisions"]}
+        plain = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"]}
+        row = {"model_name": "m", "litellm_params": {"model": "foo"}, "model_info": {}}
+        answers = set()
+        for catalog in ({"one/foo": decide, "two/foo": plain},
+                        {"two/foo": plain, "one/foo": decide}):
+            self.assertIsNone(pool.catalog_entry("foo", catalog))
+            answers.add(pool.supports_decisions(row, catalog))
+        self.assertEqual(len(answers), 1)
+
+    def test_same_mode_rows_listing_endpoints_in_another_order_agree(self):
+        first = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/decisions"]}
+        second = {"mode": "chat", "supported_endpoints": ["/v1/decisions", "/v1/chat/completions"]}
+        self.assertIs(pool.catalog_entry("foo", {"one/foo": first, "two/foo": second}), first)
 
 
 class ContextFloorTest(unittest.TestCase):

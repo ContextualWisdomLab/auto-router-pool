@@ -347,6 +347,16 @@ class OutputCompatibilityTest(unittest.TestCase):
             apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("text", "low"),
                                                         ("mixed", "low")]}}, "text")
 
+    def test_a_chat_group_that_also_lists_search_is_a_text_member(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("text", "low")]}),
+                model("text", 200000),
+                model("web", 200000, mode="chat",
+                      supported_endpoints=["/v1/chat/completions", "/v1/search"])]
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("text", "low"), ("web", "low")]}}, "web",
+        )
+        self.assertEqual(changes[0]["config"]["tiers"][tiers.T_SIMPLE], ["text", "web"])
+
     def test_rejected_plan_does_not_mutate_existing_config(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("text", "low")]}),
                 model("text", 200000), model("video", 200000, mode="video_generation")]
