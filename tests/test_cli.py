@@ -1228,6 +1228,17 @@ class RefreshTest(unittest.TestCase):
             population = cli.reference_population(cache, {})
         self.assertEqual(list(population), ["creator-brand-2-sol"])
 
+    def test_a_stale_redirect_copy_never_outranks_its_target(self):
+        """Registered key first: ``setdefault`` adopted the copy's 57.3 over the target's 61.0."""
+        cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
+                                 "resolved_to": "creator-brand-2-sol"},
+                 "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
+        with mock.patch.dict(cli.aa._resolved, {}, clear=True):
+            cli.aa.remember_resolutions(cache)
+            population = cli.reference_population(
+                cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+        self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""
         old = {"SIMPLE": ["pool-primary", "pool-budget"]}

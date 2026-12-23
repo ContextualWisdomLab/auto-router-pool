@@ -616,6 +616,21 @@ def get_variants(
     entry = cache.get(slug)
     if isinstance(entry, dict) and "variants" in entry:
         _upgrade(entry)
+    # A redirect's own variants are a copy from when it was resolved; the
+    # published entry is the one later fetches keep current, so a fresh one is
+    # read through. Once that goes stale the registered URL is tried again, so a
+    # name that starts serving its own page is noticed.
+    target = entry.get("resolved_to") if isinstance(entry, dict) else None
+    followed = cache.get(target) if isinstance(target, str) else None
+    if (
+        not force
+        and isinstance(followed, dict)
+        and "variants" in followed
+        and followed.get("schema", 1) >= CACHE_SCHEMA
+        and time.time() - followed.get("fetched", 0) < ttl
+    ):
+        _resolved.setdefault(slug, target)
+        return followed["variants"], None
     if (
         not force
         and entry
@@ -673,6 +688,8 @@ def get_variants(
     cache[slug] = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
     }
+    # The name now serves its own page, so an earlier redirect no longer holds.
+    _resolved.pop(slug, None)
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway

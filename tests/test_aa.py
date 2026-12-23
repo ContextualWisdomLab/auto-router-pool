@@ -443,6 +443,29 @@ class ParseTest(unittest.TestCase):
         aa.remember_resolutions(json.loads(json.dumps(cache)))
         self.assertEqual(aa.resolved_slug("brand-2-sol"), "creator-brand-2-sol")
 
+    def test_a_redirect_reads_its_targets_current_variants(self):
+        """The redirect copy kept 57.3 after the published page was refetched at 61.0."""
+        cache = self._schema_5()
+        fetch = self._resolve_to_creator_slug()
+        aa.refresh_stale(cache, fetch=fetch)
+        aa.get_variants("creator-brand-2-sol", cache, force=True, fetch=lambda url: page(
+            [dict(MODELS[0], slug="creator-brand-2-sol", intelligenceIndex=61.0)]))
+        self.assertEqual(cache["brand-2-sol"]["variants"]["max"]["index"], 57.3)
+        fetch.calls.clear()
+        variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
+        self.assertEqual((variants["max"]["index"], error), (61.0, None))
+        self.assertEqual(fetch.calls, [])
+
+    def test_a_name_that_serves_its_own_page_drops_its_redirect(self):
+        cache = self._schema_5()
+        aa.refresh_stale(cache, fetch=self._resolve_to_creator_slug())
+        self.assertEqual(aa.resolved_slug("brand-2-sol"), "creator-brand-2-sol")
+        variants, error = aa.get_variants("brand-2-sol", cache, force=True,
+                                          fetch=lambda url: page([MODELS[0]]))
+        self.assertIsNone(error)
+        self.assertEqual(aa.resolved_slug("brand-2-sol"), "brand-2-sol")
+        self.assertNotIn("resolved_to", cache["brand-2-sol"])
+
     def test_the_exact_spelling_wins_when_two_rows_of_one_effort_merge(self):
         indexed = dict(MODELS[0], frontiercode20=10.0)
         task_only = {"slug": "brand-2-sol", "effort": {"slug": "max"},

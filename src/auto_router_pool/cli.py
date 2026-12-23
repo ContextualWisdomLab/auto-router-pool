@@ -280,6 +280,10 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
     for slug, entry in (cache or {}).items():
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue
+        # An AA redirect copies its target's variants at resolution time; the
+        # target's own entry is the current one.
+        if isinstance(cache.get(entry.get("resolved_to")), dict):
+            continue
         canonical = alias_slugs.get(slug) or slug
         population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
     for name, variants in (candidates or {}).items():
