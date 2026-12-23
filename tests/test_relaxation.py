@@ -354,6 +354,24 @@ class RelaxMembersStrictParityTest(unittest.TestCase):
         self.assertIn(("free-a", "max"), report["members"])
         self.assertNotIn("price_cap", [e["constraint"] for e in report["relaxations"]])
 
+    def test_dropping_the_price_cap_keeps_the_zero_index_ban(self):
+        # ``members`` bans a rung with no measured index whenever caps apply;
+        # dropping the cap as a relaxation drops only the cap, so the
+        # zero-index ban must survive it.
+        ladders = {
+            "dear": _ladder(80.0, dims={"code": 80.0}, cin=100.0, cout=100.0),
+            "unmeasured": {"max": {"index": 0.0, "in": 1.0, "out": 1.0,
+                                   "dims": {"code": 80.0}}},
+        }
+        report = assign.relax_members(
+            ladders, {"code": 70.0}, self.MIX, caps=(0.01, 0.01), want=2,
+        )
+        self.assertEqual(report["members"], [("dear", "max")])
+        self.assertIn("unmeasured", report["unrelaxable"][0]["excluded"])
+        self.assertEqual(
+            report["unrelaxable"][0]["excluded"]["unmeasured"], ["price_cap"],
+        )
+
     def test_indexless_task_member_stays_a_column(self):
         ladders = {
             "task-only": {"max": {"index": None, "in": 1.0, "out": 1.0,
