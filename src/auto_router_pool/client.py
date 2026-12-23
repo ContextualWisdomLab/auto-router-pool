@@ -266,7 +266,7 @@ def not_a_chat_model(result: dict) -> bool:
     return any(phrase in text for phrase in NOT_CHAT_PHRASES)
 
 
-NOT_CHAT_ROUTE = re.compile(r"does not serve chat\.?\s+post\s+(/v1/[a-z0-9_/]+)")
+NOT_CHAT_ROUTE = re.compile(r"does not serve chat\.?\s+post\s+(/v1/[a-z0-9_/-]+)")
 NON_CHAT_ROUTES = {"/v1/audio/transcriptions"}
 
 

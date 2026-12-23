@@ -152,6 +152,30 @@ class ChatProbeRegressionTest(unittest.TestCase):
         self.assertEqual(
             capabilities._endpoints({**source, "mode": "responses"}), ["/v1/responses"])
 
+    def test_plan_keeps_the_learned_non_chat_mode_over_the_catalogue(self):
+        OWNER = catalog.OWNER
+        learned = {"model_name": "whisper-1",
+                   "model_info": {"id": "w-id", "mode": "audio_transcription",
+                                  "supported_endpoints": [TRANSCRIPTION], OWNER: OWNER},
+                   "litellm_params": {"model": "openai/whisper-1"}}
+        entry = {"model": {"mode": "chat", "slug": "whisper-1",
+                           "output_modalities": ["text"], "status": "active"},
+                 "providers": [{"routable": True, "provider_model_id": "whisper-1",
+                                "input_nano_usd_per_million": 0,
+                                "output_nano_usd_per_million": 0}]}
+        planned = catalog.plan(["whisper-1"], {"whisper-1": entry}, [learned], prices={})
+        updates = [body for action, body in planned if action == "update"]
+        self.assertTrue(updates)
+        info = updates[0]["model_info"]
+        self.assertEqual(info["mode"], "audio_transcription")
+        self.assertEqual(info["supported_endpoints"], [TRANSCRIPTION])
+
+    def test_a_suffixed_route_is_not_stored_as_the_transcription_endpoint(self):
+        refusal = {"error_status": 400, "error_body": {"error": {
+            "message": "This model does not serve chat. POST /v1/audio/transcriptions-private",
+        }}}
+        self.assertIsNone(client.not_chat_route(refusal))
+
     def test_responses_endpoint_survives_alongside_audio_transcriptions(self):
         from auto_router_pool import capabilities
 
@@ -178,6 +202,13 @@ class ChatAdmissionTest(unittest.TestCase):
     def test_a_chat_group_that_also_exposes_decisions_stays_admitted(self):
         rows = [row("gpt-6-luna", endpoints=[CHAT, "/v1/decisions"])]
         self.assertTrue(pool.chat_capable(rows, "gpt-6-luna"))
+
+    def test_a_blocked_transcription_sibling_does_not_drop_a_chat_group(self):
+        rows = [
+            row("shared", endpoints=[TRANSCRIPTION], blocked=True),
+            row("shared", endpoints=[CHAT]),
+        ]
+        self.assertTrue(pool.chat_capable(rows, "shared"))
 
     def test_a_chat_group_with_a_transcription_sibling_is_not_a_tier_member(self):
         rows = [

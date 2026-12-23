@@ -809,6 +809,17 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
         params = reasoning_effort_allowed(params, info)
         if previous:
             info["id"] = previous.get("model_info", {}).get("id")
+            # A measured non-chat verdict is this deployment's own answer, not
+            # inherited catalogue claim: the probe named the route and the
+            # serving ID matched. Keep it over the catalogue's chat claim.
+            prev_info = previous.get("model_info") or {}
+            prev_endpoints = prev_info.get("supported_endpoints")
+            if (isinstance(prev_endpoints, list) and prev_endpoints
+                    and str(prev_info.get("mode") or "") == "audio_transcription"
+                    and prev_endpoints == ["/v1/audio/transcriptions"]):
+                info["mode"] = prev_info["mode"]
+                info["supported_endpoints"] = list(prev_endpoints)
+                params = reasoning_effort_allowed(params, info)
         route_key = (public_slug, str(params.get("model") or ""))
         if route_key in planned_names:
             continue
