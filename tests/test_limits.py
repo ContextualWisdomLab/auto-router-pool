@@ -195,6 +195,15 @@ class RouterRowTest(unittest.TestCase):
                "model_info": {"id": "router-id"}}
         self.assertEqual(limits.unknown([row]), {})
 
+    def test_a_malformed_parameter_field_is_read_without_raising(self):
+        # A truthy non-dict litellm_params has no router configuration; only
+        # the name can still identify a router.
+        plain = {"model_name": "m", "litellm_params": "openai/m"}
+        label = {"model_name": "auto", "litellm_params": ["auto_router/x"]}
+        self.assertFalse(limits.is_router(plain))
+        self.assertTrue(limits.is_router(label))
+        self.assertFalse(limits.is_router("auto"))
+
 
 class ApplyTest(unittest.TestCase):
     class Client:

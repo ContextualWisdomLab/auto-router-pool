@@ -881,5 +881,30 @@ class RouterMarkerProbeTest(unittest.TestCase):
                 ])
 
 
+    def test_a_malformed_row_does_not_stop_probing_the_rows_after_it(self):
+        # A registry row whose parameter fields are truthy but not objects
+        # must be skipped, not raise and abort the probe for every later row.
+        real = self.row("real", "id-real", model="openai/real")
+        malformed = [
+            {"model_name": "bad-params", "litellm_params": "openai/bad",
+             "model_info": {"id": "id-bad-params", "mode": "chat"}},
+            {"model_name": "bad-info", "litellm_params": {"model": "openai/bad"},
+             "model_info": ["mode", "chat"]},
+        ]
+        router = {**self.ROUTER_ROWS["marker"],
+                  "model_info": {"id": "id-router", "mode": "chat"}}
+        rows = [*malformed, router, real]
+        gateway = self.gateway(rows)
+        records = catalog.probe_missing_capabilities(gateway, rows, rotation=0)
+        self.assertEqual([record["model"] for record in records], ["real"])
+        self.assertEqual(set(self.posted_models(gateway)), {"real"})
+
+        gateway = self.gateway(rows)
+        records = catalog.probe_new_deployments(
+            gateway, [row["model_name"] for row in rows])
+        self.assertEqual([record["model"] for record in records], ["real"])
+        self.assertEqual(set(self.posted_models(gateway)), {"real"})
+
+
 if __name__ == "__main__":
     unittest.main()

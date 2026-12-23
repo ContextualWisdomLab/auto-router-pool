@@ -361,7 +361,13 @@ def is_router(row: dict) -> bool:
     """
     from .tiers import ROUTERS
 
+    if not isinstance(row, dict):
+        return False
     params = row.get("litellm_params") or {}
+    if not isinstance(params, dict):
+        # A malformed parameter field carries no router configuration; the
+        # name is still checked so a known router label stays a router.
+        params = {}
     model = str(params.get("model") or "")
     return (
         row.get("model_name") in ROUTERS
