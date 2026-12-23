@@ -76,16 +76,22 @@ the same model at `max`.
    (`assign.roles`): minimise the modelled price of the four roles subject to
    each role reaching a floor taken from the roster itself.
 
-   | role | floor (measured index) | effort |
+   | role | measured quality requirement | effort |
    |---|---|---|
-   | `premium` | within 1 point of the best | `xhigh` |
-   | `primary` | within 2 points, and not the premium model | `high` |
-   | `runner_up` | within 6 points, and neither of the two above | `high` |
-   | `budget` | no floor: best index per modelled dollar | `medium` |
+   | `premium` | first eligible roster anchor, minus measured per-dimension resolution | solved |
+   | `primary` | second eligible roster anchor, minus measured per-dimension resolution | solved |
+   | `runner_up` | third eligible roster anchor, minus measured per-dimension resolution | solved |
+   | `budget` | weakest roster anchor, minus measured per-dimension resolution | solved |
 
-   No price is written into the policy. The cheapest model that still clears its
-   floor wins, so a price change cannot silently demote a role, and a thin
-   catalogue reuses the previous role instead of failing the run. Every cost
+   Independent evaluation floors are additional constraints. Role anchors and
+   task-specific tier anchors are different programs. Each task tier uses its
+   own highest measured model/rung, including tied winners. There are no fixed
+   one-, two- or six-point quality bands and no role-specific constant efforts.
+   Provider-declared unsupported efforts remain unavailable solver columns.
+
+   No price is written into the policy. The cheapest admissible assignment wins.
+   Infeasibility is reported and retains the validated live map; a thin catalogue
+   does not authorize a hand-picked replacement. Every cost
    comparison prices **one run from the input and output prices separately**,
    weighted by the token mix this pool's traffic measured: extraction is
    prompt-heavy and long-horizon reasoning is answer-heavy, so averaging the two
@@ -100,10 +106,10 @@ the same model at `max`.
    becomes `classifier_type: oss_classifier` with
    `opensource_classifier_config.deployment_name`, because asking "which tier" is
    one cheap forward pass rather than a whole chat completion. When no decision
-   model can answer, it falls back to the LLM judge pinned to `runner_up` with a
-   30s timeout -- a model the router already selects and one with headroom, since
-   a stale classifier times out and the cheapest model is usually the first to be
-   rate-limited. `classifier_drift` treats both a dead decision deployment and an
+   model can answer, a separate cost-minimizing program chooses an available LLM
+   judge at its serving effort above the budget quality floor, with a 30s timeout.
+   It is not pinned to `runner_up`. Configured independent chat-quality evidence
+   also constrains this choice; decision-only scores cannot replace that contract. `classifier_drift` treats both a dead decision deployment and an
    LLM judge that outlived a usable decision model as drift, so the switch happens
    on the next run and reverses when credits or an upstream disappear.
 
@@ -128,9 +134,11 @@ the same model at `max`.
    price source is ranked last rather than guessed.
 
    A model that AA does not score can borrow another model's ladder and price
-   by setting `model_info.base_model` (or `aa_base_model` / `benchmark_base`) on
+   for descriptive reporting by setting `model_info.base_model` (or `aa_base_model` / `benchmark_base`) on
    one of its deployments, or by writing
    `<home>/auto-pool-base-models.json` as `{"gateway-model": "base-model"}`.
+   A different model's borrowed ladder cannot certify a role assignment. Canonical
+   metadata naming the model itself is not borrowed evidence.
    The `openai/` prefix on `litellm_params.model` is LiteLLM's provider
    namespace for the OpenAI-compatible gateway route; it is not the model's
    publisher and is ignored when matching prices or benchmarks.
@@ -140,7 +148,9 @@ the same model at `max`.
    than at the rung its best score was measured at. Candidates are ranked at
    that effort: at the deployment's declared `reasoning_effort` when one exists,
    and otherwise at the lowest rung they measured, which is the floor the default
-   path can promise. Ties keep the pool's preference order.
+   path can promise. The solver minimizes run USD above the budget quality floor,
+   then uses measured quality and the supplied preference order for ties. It does not select the frontier
+   model merely because that model scores highest.
 5. **Diff** each router's tiers, efforts, context floor and classifier, validate
    server-side, back up, patch, re-read, and roll back on any mismatch.
 6. **Cap the advertised window** at the smallest `max_input_tokens` among the
@@ -161,7 +171,7 @@ These adapters do not generate an evaluation dataset or certify a statistical mo
 
 The offline all-rung census requires an independently supplied expected-sample manifest. Missing or unexpected samples prevent capture; a saved census has an integrity digest and is never silently replaced. Current-form linking also requires its own manifest, units and score orientation rather than borrowing those claims from the base. Finite fields outside the task shortlist, including nested numerical fields, can be retained. A published comparison-page snapshot is explicitly not described as the publisher's complete catalogue. This census API is not yet the refresh's production equating path.
 
-The experimental fixed-loading SEM fits observed-data likelihood and conditional estimates offline. It always reports `validation_not_certified` and cannot supply routing coefficients. Empirical invariance, MNAR sensitivity and fitted-parameter uncertainty remain required. The task coverage report also records overlaps and unmapped benchmarks; it does not certify the current taxonomy as MECE.
+The experimental fixed-loading SEM fits observed-data likelihood and conditional estimates offline. It reports observed-information parameter covariance and first-order conditional-mean uncertainty separately from residual variance. It always reports `validation_not_certified` and cannot supply routing coefficients. Calibrated uncertainty coverage, empirical invariance and MNAR sensitivity remain required. The task coverage report also records overlaps and unmapped benchmarks; it does not certify the current taxonomy as MECE.
 
 ## Other catalogues and upkeep
 
@@ -947,6 +957,14 @@ reason and exits 0: the gateway keeps the last applied configuration.
 # :10 starts after the :00 tick has released the lock and 20 minutes before :30.
 10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
+
+`--watch --apply` intentionally skips full spend-log scans (`measure_limits`) when
+the catalogue fingerprint, drift checks, and solver availability are unchanged.
+Because of that fast-path trade-off, gradual changes in observed router RPM
+demand for LLM classifier selection take effect on the scheduled full
+`--refresh-scores --apply` cycle (every 8 hours at 04:10, 12:10, and 20:10),
+or immediately if you run a full `--apply` or if classifier unavailability/drift
+triggers a replan.
 
 The task wrapper pulls only as a side effect of running a task: a tick that is
 skipped (another branch checked out, tracked files modified, `--watch` found

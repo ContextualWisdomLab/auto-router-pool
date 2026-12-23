@@ -1,7 +1,13 @@
 """Malformed registry and health replies cannot become deployment evidence."""
 from unittest import TestCase, mock
 
-from auto_router_pool.client import Client, deployment_health_detail, models, verify_deployment
+from auto_router_pool.client import (
+    Client,
+    _request_shape_rejection,
+    deployment_health_detail,
+    models,
+    verify_deployment,
+)
 
 
 class ClientBoundaryTest(TestCase):
@@ -60,3 +66,21 @@ class ClientBoundaryTest(TestCase):
                 gateway, "get", return_value={"healthy_endpoints": endpoints}
             ):
                 self.assertEqual(deployment_health_detail(gateway, "deployment"), ("unknown", ""))
+
+    def test_kimi_tool_choice_thinking_error_is_request_shape_not_denial(self):
+        """Kimi's specified tool_choice rejection does not disprove tool support."""
+        body = {"error": {"message": "tool_choice 'specified' is incompatible with thinking enabled"}}
+        self.assertTrue(_request_shape_rejection(body))
+        self.assertFalse(_request_shape_rejection({"error": {"message": "model does not support tools"}}))
+
+    def test_patch_retries_transport_failure_and_returns_validation_error(self):
+        """A stalled worker is retried; a 400 validation answer is not."""
+        gateway = Client("http://example.invalid", "fixture")
+        with mock.patch.object(
+            gateway, "request", side_effect=[{"error_status": "unreachable"}, {"ok": True}]
+        ) as request:
+            self.assertEqual(gateway.patch("/model/id/update", {"x": 1}), {"ok": True})
+            self.assertEqual(request.call_count, 2)
+        with mock.patch.object(gateway, "request", return_value={"error_status": 400}) as request:
+            self.assertEqual(gateway.patch("/model/id/update", {}), {"error_status": 400})
+            self.assertEqual(request.call_count, 1)

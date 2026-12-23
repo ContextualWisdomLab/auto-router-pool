@@ -4,7 +4,10 @@ LiteLLM caps a router at eight published tiers and rejects a tier map that does
 not cover every definition, so the taxonomy is built to fit that budget exactly
 and to be written atomically with its classifier contract.
 
-``auto`` -- the task partition, disjoint by *what the request must produce*:
+Router names such as ``auto`` are operator-chosen model group labels created by
+this software; none of them is built into the gateway. The templates below use
+the primary router's task partition, disjoint by *what the request must
+produce*:
 
 * structured text (one-off extraction and rule application);
 * free-form text (conversation, summary, translation, creative writing) -- also
@@ -24,12 +27,13 @@ modelling, incident response.
 ``auto-advisor`` -- model behaviour monitoring: drift, regressions, root cause,
 guardrail review.
 
-LiteLLM registers **one** router with operator-defined tiers or an
-operator-written classifier prompt, and that budget belongs to ``auto``. The two
-focus routers therefore keep the shipped four tiers (``SIMPLE`` .. ``REASONING``)
-and are separated by *which models* they hand each tier: security work is priced
-and staffed for code reading at every level, monitoring starts on the cheapest
-model that still answers and climbs only when a case gets hard.
+The task-partition router carries operator-defined tiers and an operator-written
+classifier prompt; that template is the one using the task taxonomy below. The
+two focus templates keep the four severity-named tiers (``SIMPLE`` ..
+``REASONING``) and are separated by *which models* they hand each tier: security
+work is priced and staffed for code reading at every level, monitoring starts on
+the cheapest model that still answers and climbs only when a case gets hard.
+The router label is a deployment choice, never evidence about gateway behaviour.
 
 Effort assignments come from the Artificial Analysis ladder, not from the tier
 name. The top tier of each router is placed for equal score, because its entries
@@ -78,9 +82,9 @@ TIER_CONTRACTS = {
         T_CODE: contracts.text(tools=True),
         T_OPS: contracts.text(tools=True),
         FRONTIER: contracts.text(tools=True, reasoning=True),
-        # An image or screen *input* still answers with text: the contract is
-        # the output family, never the input modality.
-        T_VISION: contracts.text(),
+        # An image or screen input still answers with text, but every member
+        # must also prove that it accepts multimodal input.
+        T_VISION: contracts.text(vision=True),
         T_IMAGE: contracts.media(contracts.IMAGE, contracts.IMAGES),
         T_VIDEO: contracts.media(contracts.VIDEO, contracts.VIDEOS),
     },
@@ -105,9 +109,27 @@ TIER_CONTRACTS = {
 }
 
 
+SEVERITY_DEFAULT_CONTRACTS = {
+    "SIMPLE": contracts.text(),
+    "MEDIUM": contracts.text(),
+    "COMPLEX": contracts.text(tools=True),
+    "REASONING": contracts.text(tools=True, reasoning=True),
+}
+
+
 def tier_contract(router: str, tier: str) -> dict | None:
-    """The versioned contract one published tier routes under."""
-    return (TIER_CONTRACTS.get(router) or {}).get(tier)
+    """The versioned contract one published tier routes under.
+
+    A configured template name selects its specialised contract. A router with
+    an operator-chosen label still gets the contract of the taxonomy its tier
+    names use: the task taxonomy or the gateway's severity taxonomy.
+    """
+    table = TIER_CONTRACTS.get(router)
+    if table is not None:
+        return table.get(tier)
+    if tier in TIER_CONTRACTS["auto"]:
+        return TIER_CONTRACTS["auto"][tier]
+    return SEVERITY_DEFAULT_CONTRACTS.get(tier)
 
 
 # The operation every caller of a router uses. Each managed router is a
@@ -152,7 +174,7 @@ def enforced_contract(router: str, tier: str) -> dict | None:
     which inherits ``tools=True`` because it is the destination of a failed
     tool-bearing request as well as a plain one.
     """
-    if FALLBACK_TIERS.get(router) == tier:
+    if tier == T_CHAT:
         return contracts.text(tools=True)
     return tier_contract(router, tier)
 
@@ -338,22 +360,59 @@ AUTO_EXAMPLES = {
     T_VIDEO: "15초 제품 소개 영상을 생성 → " + T_VIDEO,
 }
 
-AUTO_PROMPT = (
+_PROMPT_HEAD = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
-    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. ① 입력의 이미지·화면 "
-    "해석이나 화면 조작이 완료 조건이면 이미지·화면 해석·화면 조작, ② 코드·데이터·도구 "
-    "작업이면 범위에 따라 코드·데이터·도구 사용 또는 복잡한 코딩·시스템 설계·기업 지식 "
-    "업무, ③ 나머지 "
-    "텍스트는 명시 정보 추출·단순 분류·고정 규칙 처리와 대화·요약·번역·창작 텍스트를 먼저 "
-    "비교하고, 검증 부담이 크면 최고난도 추론·심층 연구·복잡한 장기 작업으로 보냅니다. 어느 "
-    "tier에도 확신이 없으면 대화·요약·번역·창작 텍스트로 분류합니다. 요구 품질과 완료 조건을 "
-    "충족하는 가장 낮은 tier를 고르되, 해결되지 않은 복잡한 판단을 비용 때문에 낮추지 "
-    "않습니다. 이전 대화는 생략된 대상·제약·진행 상태를 해석하는 데 사용하고, '계속'·'네'·"
-    "'진행해' 같은 짧은 요청은 이어서 수행할 작업의 난도로 분류합니다. 이전 작업이 어려웠더라도 "
-    "현재 요청이 확정된 결과의 추출·정리·형식 변환이면 경량 tier를 고릅니다. 입력 길이, 항목 "
-    "수, 이미지·문서의 존재, 도구 호출 수만으로 난도를 높이지 않습니다. tier 이름과 "
+    "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. "
+)
+_PROMPT_TAIL = (
+    " 요구 품질과 완료 조건을 충족하는 가장 낮은 tier를 고르되, 해결되지 않은 복잡한 판단을 "
+    "비용 때문에 낮추지 않습니다. 이전 대화는 생략된 대상·제약·진행 상태를 해석하는 데 사용하고, "
+    "'계속'·'네'·'진행해' 같은 짧은 요청은 이어서 수행할 작업의 난도로 분류합니다. 이전 작업이 "
+    "어려웠더라도 현재 요청이 확정된 결과의 추출·정리·형식 변환이면 경량 tier를 고릅니다. 입력 "
+    "길이, 항목 수, 이미지·문서의 존재, 도구 호출 수만으로 난도를 높이지 않습니다. tier 이름과 "
     "reasoning_effort를 기계적으로 일치시키지 않고 tier_model_configs의 모델별 설정을 사용합니다."
 )
+
+
+def classifier_prompt(published, fallback: str | None = None) -> str:
+    """Classifier instructions that name only the tiers in ``published``.
+
+    The decision order is the one the taxonomy was written for: vision first,
+    then code and data, then text, with the hardest text escalated last. Each
+    step is emitted only when its tiers are published. A withheld tier degrades
+    to the nearest published one: complex code falls back to the code tier, and
+    the hardest text falls back to the strongest text tier still published. The
+    catch-all is named only when it is a published tier.
+    """
+    present = set(published)
+    steps = []
+    if T_VISION in present:
+        steps.append(f"입력의 이미지·화면 해석이나 화면 조작이 완료 조건이면 {T_VISION}")
+    if T_CODE in present and T_OPS in present:
+        steps.append(f"코드·데이터·도구 작업이면 범위에 따라 {T_CODE} 또는 {T_OPS}")
+    elif T_CODE in present or T_OPS in present:
+        steps.append(f"코드·데이터·도구 작업이면 {T_CODE if T_CODE in present else T_OPS}")
+    light = [tier for tier in (T_SIMPLE, T_CHAT) if tier in present]
+    hard = next((tier for tier in (FRONTIER, T_OPS, T_CODE) if tier in present), None)
+    if light and hard:
+        steps.append(
+            f"나머지 텍스트는 {' 또는 '.join(light)} 중에서 고르고, "
+            f"검증 부담이 크면 {hard} tier로 보냅니다"
+        )
+    elif light:
+        steps.append(f"나머지 텍스트는 {' 또는 '.join(light)} 중에서 고릅니다")
+    elif hard:
+        steps.append(f"나머지 텍스트는 검증 부담이 크면 {hard} tier로 보냅니다")
+    order = " ".join(f"{index}. {step}." for index, step in enumerate(steps, 1))
+    catch_all = ""
+    if fallback in present:
+        catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
+    return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL).strip()
+
+
+# The prompt for the full taxonomy. A router's own prompt is derived from the
+# tiers it publishes by :func:`classifier_prompt`, never reused unchanged.
+AUTO_PROMPT = classifier_prompt(AUTO_DEFINITIONS, T_CHAT)
 
 # Tiers are priced from the pool's measured token mix, not from a per-tier
 # profile: the shape of a request is a fact about this traffic. The mix is
@@ -461,7 +520,7 @@ def _compact(tier_map: dict) -> dict:
 
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
          gaps=None, router="auto", tier=FRONTIER, evidence=None, excluded=None,
-         merged=None, unavailable=()):
+         merged=None, unavailable=(), effort_support=None):
     """Top tier: equal-score placement, or no tier at all.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -513,6 +572,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     placed = place(
         models, ladders, band, mix, free_models, dimensions=asked,
         admit=_admits(router, tier, evidence, excluded, unavailable),
+        effort_support=effort_support,
     )
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
@@ -550,7 +610,8 @@ def unit_count(units: dict, model: str) -> int:
 
 
 def redundant(
-    tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1
+    tier_plan: dict, units: dict, gaps=None, *, min_tiers: int = 1,
+    router: str = "auto",
 ) -> dict:
     """Keep only the tiers that have a fallback unit behind them.
 
@@ -574,12 +635,12 @@ def redundant(
     """
     measured_text = {
         tier: entries for tier, entries in tier_plan.items()
-        if not is_media("auto", tier)
+        if not is_media(router, tier)
     }
     kept = {}
     withheld = []
     for tier, entries in tier_plan.items():
-        if is_media("auto", tier):
+        if is_media(router, tier):
             # A modality tier cannot hand an image or a video request to the
             # text fallback tier, so withholding it would turn a degraded route
             # into a rejected request. Media tiers are kept as measured.
@@ -605,7 +666,7 @@ def redundant(
         })
     kept_text = {
         tier: entries for tier, entries in kept.items()
-        if not is_media("auto", tier)
+        if not is_media(router, tier)
     }
     required_text = min(max(1, int(min_tiers)), len(measured_text))
     if len(kept_text) >= required_text:
@@ -630,7 +691,7 @@ def redundant(
             published[tier] = entries
     published_text = {
         tier: entries for tier, entries in published.items()
-        if not is_media("auto", tier)
+        if not is_media(router, tier)
     }
     if gaps is not None and withheld:
         gaps.append({
@@ -647,23 +708,23 @@ def redundant(
         # Keep media tiers as measured: a modality request cannot use a text
         # catch-all. Dead text tiers stay out.
         for tier, entries in kept.items():
-            if is_media("auto", tier):
+            if is_media(router, tier):
                 published[tier] = entries
         return published
     # No live text tier at all: refuse by returning no text tiers (media only
     # or empty). publishable() then blocks the write.
-    return {tier: entries for tier, entries in kept.items() if is_media("auto", tier)}
+    return {tier: entries for tier, entries in kept.items() if is_media(router, tier)}
 
 
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
               gaps=None, router="auto", evidence=None, excluded=None,
-              merged=None, unavailable=()):
+              merged=None, unavailable=(), effort_support=None):
     """Compile the frontier tier from premium, primary and runner-up roles with admission evidence."""
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
-        evidence, excluded, merged, unavailable,
+        evidence, excluded, merged, unavailable, effort_support,
     )
 
 
@@ -778,10 +839,30 @@ def add_exploration(router: str, tier_map: dict, models, constraints=None) -> di
     return tier_map
 
 
+def _score_spread(ladders: dict, dimensions) -> dict[str, float]:
+    """Finest positive adjacent gap across all measured roster values."""
+    out: dict[str, float] = {}
+    for dimension in dimensions:
+        values = []
+        for variants in (ladders or {}).values():
+            for entry in (variants or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                dims = entry.get("dims") or {}
+                value = entry.get("index") if dimension == "intel" and not dims else dims.get(dimension)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    values.append(float(value))
+        values = sorted(set(values))
+        gaps = [right - left for left, right in zip(values, values[1:]) if right > left]
+        out[dimension] = min(gaps) if gaps else 0.0
+    return out
+
+
 def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
-                  constraints=None, merged=None, unavailable=(), quality_floors=None) -> dict:
+                  constraints=None, merged=None, unavailable=(), quality_floors=None,
+                  effort_support=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -933,13 +1014,25 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         # rungs has no resolution and no slack, so the inequality stays exact.
         if isinstance(floor, dict):
             slack = dimensional_resolution(ladders, floor)
+            # The tier is one score cell, not an open-ended lower bound. Bound
+            # the upper side by the finest positive gap between measured values
+            # across the roster on the same coordinate. A coordinate with one
+            # observed value has no spread evidence and gets no ceiling.
+            spread = _score_spread(ladders, floor)
+            ceiling = {
+                dimension: floor[dimension] + spread[dimension]
+                for dimension in floor if spread.get(dimension, 0.0) > 0
+            } or None
         else:
             slack = assign_resolution(ladders)
+            spread = _score_spread(ladders, {"intel": floor}).get("intel", 0.0)
+            ceiling = floor + spread if spread > 0 else None
         if quality_floors:
             floor = dict(floor) if isinstance(floor, dict) else {"intel": float(floor)}
             slack = dict(slack) if isinstance(slack, dict) else {"intel": float(slack)}
             for metric, threshold in quality_floors.items():
-                floor[metric] = max(floor.get(metric, threshold), threshold)
+                existing = floor.get(metric)
+                floor[metric] = threshold if existing is None else max(existing, threshold)
                 slack[metric] = 0.0
         receipt: list[dict] = []
         picked = members(
@@ -948,8 +1041,10 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             free_models=free_models,
             caps=(caps or {}).get(role),
             slack=slack,
+            ceiling=ceiling,
             admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
+            effort_support=effort_support,
         )
         if constraints is not None:
             evidence_receipt = {
@@ -1008,7 +1103,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     # ``--micro`` is an explicit operator choice, separate from automatic
     # exploration. It remains limited to the light tier and is never added to
     # complex or reasoning tiers by the unmeasured-candidate report.
-    light = T_SIMPLE if name == "auto" else "SIMPLE"
+    light = T_SIMPLE if T_SIMPLE in out else "SIMPLE"
     if micro and light in out:
         chosen = [model for model in micro if model not in dict(out[light])]
         out[light] = [(model, "low") for model in chosen] + out[light]
@@ -1029,6 +1124,7 @@ def auto_tiers(
     evidence=None,
     merged=None,
     unavailable=(),
+    effort_support=None,
 ):
     """Build compact custom auto-tier seeds from role models, light models and media groups."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
@@ -1041,7 +1137,7 @@ def auto_tiers(
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
         FRONTIER: _frontier(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
-            evidence, None, merged, unavailable,
+            evidence, None, merged, unavailable, effort_support,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -1173,7 +1269,7 @@ def fallback_slot(router: str, tier_map: dict, declared: str | None,
     return next(iter(eligible), None)
 
 
-def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
+def contract(tier_map: dict, definitions: dict, examples: dict,
              fallback: str, router: str = "auto", unavailable=()) -> dict:
     """Classifier contract that must travel with the tier map.
 
@@ -1183,6 +1279,10 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
     (:func:`fallback_slot`): a text-contract tier, or none.
     """
     published = [tier for tier in tier_map if tier in definitions]
+    fallback_tier = fallback_slot(
+        router, {tier: tier_map[tier] for tier in published}, fallback,
+        unavailable=unavailable,
+    )
     return {
         "tier_definitions": [
             {"name": tier, "description": definitions[tier]} for tier in published
@@ -1190,29 +1290,28 @@ def contract(tier_map: dict, definitions: dict, examples: dict, prompt: str,
         "classification_examples": "\n".join(
             examples[tier] for tier in published if tier in examples
         ),
-        "classification_prompt": prompt,
-        "fallback_tier": fallback_slot(
-            router, {tier: tier_map[tier] for tier in published}, fallback,
-            unavailable=unavailable,
-        ),
+        "classification_prompt": classifier_prompt(published, fallback_tier),
+        "fallback_tier": fallback_tier,
     }
 
 
 def policies(maps: dict, unavailable=()) -> dict:
     """Per-router settings written in the same patch as the tiers.
 
-    Only ``auto`` carries operator-defined tiers and its own classifier prompt:
-    the engine accepts at most one such router, so the focus routers keep the
-    shipped taxonomy and receive the routing policy alone.
+    A router gets the custom tier contract when its map uses the task taxonomy,
+    whatever label the operator chose for that router. Routers using a shipped
+    severity template keep that template and receive only the routing policy.
+    Router names are labels, not built-in gateway behaviour.
     """
+    task_tiers = set(AUTO_DEFINITIONS)
     out = {}
-    if "auto" in maps:
-        out["auto"] = contract(
-            maps["auto"], AUTO_DEFINITIONS, AUTO_EXAMPLES, AUTO_PROMPT, T_CHAT,
-            unavailable=unavailable,
-        )
-    for name in ("auto-strix", "auto-advisor"):
-        if name in maps:
+    for name, tier_map in maps.items():
+        if task_tiers & set(tier_map or {}):
+            out[name] = contract(
+                tier_map, AUTO_DEFINITIONS, AUTO_EXAMPLES, T_CHAT,
+                unavailable=unavailable,
+            )
+        else:
             out[name] = {}
     for settings in out.values():
         settings.update(POLICY)
@@ -1249,6 +1348,7 @@ def routers(
     exploration=(),
     unavailable=(),
     quality_floors=None,
+    effort_support=None,
 ):
     """Map router name -> tier spec.
 
@@ -1285,7 +1385,7 @@ def routers(
         # on the published aggregate.
         "auto": auto_tiers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
-            specialized, free_models, gaps, evidence, merged, unavailable,
+            specialized, free_models, gaps, evidence, merged, unavailable, effort_support,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -1303,7 +1403,7 @@ def routers(
     if ladders and (floors or task_floors):
         maps = {
             name: derived_tiers(
-                name, tier_map, score_map(name), task_floors.get(name, floors),
+                name, tier_map, score_map(name), task_floors.get(name, floors) or {},
                 mix, allow, micro,
                 () if name == "auto-classify" else free_models,
                 caps=task_caps.get(name, caps),
@@ -1314,6 +1414,7 @@ def routers(
                 constraints=constraints,
                 merged=merged,
                 quality_floors=quality_floors,
+                effort_support=effort_support,
             )
             for name, tier_map in maps.items()
         }
@@ -1334,6 +1435,12 @@ def routers(
                 router=name,
                 constraints=constraints,
                 unavailable=unavailable,
+                effort_support=effort_support,
+                tier_dimensions={
+                    tier: _canonical(dims, merged)
+                    for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
+                },
+                quality_floors=quality_floors,
             )
             for name, tier_map in maps.items()
         }
@@ -1543,16 +1650,26 @@ def clamp_effort(effort: str | None, allowed) -> str | None:
     )
 
 
-def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
+def build(
+    tier_map: dict,
+    supports: dict | None = None,
+    *,
+    native_reasoning_models=None,
+) -> tuple[dict, dict]:
     """``(tiers, tier_model_configs)`` exactly as LiteLLM stores them.
 
     ``supports`` maps a model to the efforts it declares; an entry with no
-    declaration keeps the tier's effort unchanged. A provider-routing suffix
+    declaration keeps the tier's effort unchanged. ``native_reasoning_models``
+    names groups backed by native Anthropic deployments where LiteLLM already
+    translates ``reasoning_effort`` and must not receive it in
+    ``allowed_openai_params`` (which leaks the raw field and returns HTTP 400
+    ``Extra inputs are not permitted``). A provider-routing suffix
     (``-openrouter``/``-nim``) is never published: a tier is written under the
     canonical group name, so ``lfm-3-1.7b-openrouter`` reaches LiteLLM only as
     ``lfm-3-1.7b`` (ADR 0008).
     """
     supports = supports or {}
+    native = {str(name) for name in (native_reasoning_models or ()) if name}
     tiers = {}
     configs = {}
     for name, entries in tier_map.items():
@@ -1572,11 +1689,18 @@ def build(tier_map: dict, supports: dict | None = None) -> tuple[dict, dict]:
                 continue
             seen.add(public)
             published_names.append(public)
+            if published_effort:
+                entry_params: dict = {"reasoning_effort": published_effort}
+                if model not in native and public not in native:
+                    # LiteLLM validates request params against its static
+                    # model map; a non-Anthropic model missing from that map
+                    # would refuse the effort this tier solved for it.
+                    entry_params["allowed_openai_params"] = ["reasoning_effort"]
+            else:
+                entry_params = {}
             published_configs.append({
                 "model_name": public,
-                "litellm_params": (
-                    {"reasoning_effort": published_effort} if published_effort else {}
-                ),
+                "litellm_params": entry_params,
             })
         tiers[name] = published_names
         configs[name] = published_configs

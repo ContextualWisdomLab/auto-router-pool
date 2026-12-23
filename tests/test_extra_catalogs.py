@@ -39,7 +39,7 @@ class FakeClient:
             return {"data": self.info}
         return {"items": [{"id": "cloud-a"}]}
 
-    def post(self, path, body, timeout=None):
+    def post(self, path, body, timeout=None) -> dict:
         self.calls.append(("POST", path, body))
         return {"model_id": "new-id"}
 
@@ -264,7 +264,10 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
         for suffix in ("", "/v1", "/v1beta"):
             with self.subTest(suffix=suffix):
                 opener = mock.Mock()
-                opener.open.return_value = BytesIO(b'{"data":[{"id":"model"}]}')
+                opener.open.return_value = BytesIO(json.dumps({"data": [
+                    {"id": "model", "mode": "image_generation", "api_key": "fixture-secret"},
+                    {"id": "unknown", "mode": "untrusted-secret"},
+                ]}).encode())
                 out = StringIO()
                 with mock.patch.dict("sys.modules", {"psycopg": psycopg, "nacl": nacl, "nacl.secret": secret}), \
                         mock.patch.dict(os.environ, {"TARGET_CREDENTIAL_NAME": "fixture",
@@ -274,8 +277,28 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
                     exec(compile(extra.CLIPROXY_DISCOVERY, "proxy-discovery", "exec"), {})
                 self.assertEqual(opener.open.call_args.args[0].full_url,
                                  "http://host.docker.internal:8317/v1/models")
-                self.assertEqual(json.loads(out.getvalue()), ["model"])
+                self.assertEqual(json.loads(out.getvalue()), [
+                    {"id": "model", "mode": "image_generation"}, {"id": "unknown"},
+                ])
                 self.assertNotIn("fixture-secret", out.getvalue())
+                self.assertNotIn("untrusted-secret", out.getvalue())
+
+    def test_card_discovery_keeps_operation_while_legacy_callers_receive_ids(self):
+        """Only full catalogue reconciliation opts into sanitized operation cards."""
+        cards = [{"id": "model", "mode": "image_generation"}, {"id": "unknown"}]
+        response = subprocess.CompletedProcess([], 0, json.dumps(cards), "")
+        with mock.patch.object(extra.subprocess, "run", return_value=response):
+            self.assertEqual(extra.proxy_models("http://127.0.0.1:8317"), ["model", "unknown"])
+            self.assertEqual(extra.proxy_models("http://127.0.0.1:8317", include_cards=True), cards)
+
+    def test_card_discovery_rejects_unapproved_fields_at_the_process_boundary(self):
+        """A malformed container response cannot export arbitrary provider metadata."""
+        for card in ({"id": "model", "api_key": "fixture-secret"},
+                     {"id": "model", "mode": "not-an-operation"}, {"id": 1}, {"mode": "chat"}):
+            with self.subTest(card=card), mock.patch.object(extra.subprocess, "run", return_value=
+                    subprocess.CompletedProcess([], 0, json.dumps([card]), "")), \
+                    self.assertRaisesRegex(ValueError, "malformed"):
+                extra.proxy_models("http://127.0.0.1:8317", include_cards=True)
 
     def test_the_preferred_upstream_is_chosen(self):
         self.assertEqual(
@@ -890,6 +913,7 @@ class LMStudioTest(unittest.TestCase):
         self.assertEqual(len(names), 3)
         self.assertNotIn("a-b-c-m", {body["model_name"] for _, body in planned[:2]})
         self.assertTrue(all("/" not in name for name in names))
+        self.assertFalse(any(name.endswith(("-2", "-3")) for name in names))
 
     def test_owned_name_survives_catalog_changes_and_duplicates_fail_closed(self):
         api_base = "http://example.test/v1"
@@ -1201,7 +1225,7 @@ class UnusedCredentialsTest(unittest.TestCase):
         models = [{"id": uid} for uid in ("a/x", "b/x", "a-x")]
         first = plan("cred", "openai", "", models, [])
         names = {body["model_name"] for _, body in first}
-        self.assertEqual(names, {"a-x", "a-x-2", "b-x"})
+        self.assertEqual(names, {"a-x", "a__x", "b-x"})
 
         existing = []
         for idx, (_, body) in enumerate(first):
@@ -1215,6 +1239,50 @@ class UnusedCredentialsTest(unittest.TestCase):
         result = plan("cred", "openai", "", [{"id": "new/a-x"}], existing)
         self.assertEqual(result[0][0], "create")
         self.assertNotIn(result[0][1]["model_name"], names)
+
+    def test_credential_plan_is_not_blocked_by_the_whole_registry_size(self):
+        unrelated = [
+            {"model_name": f"m{i}", "litellm_params": {}, "model_info": {}}
+            for i in range(extra.CREDENTIAL_MAX + 5)
+        ]
+        planned = extra.plan_credential_models(
+            "cred", "openai", "", [{"id": "vendor/model"}], unrelated,
+        )
+        self.assertEqual(planned[0][0], "create")
+        self.assertEqual(planned[0][1]["model_name"], "model")
+
+    def test_openrouter_utc_pricing_overrides_choose_the_active_rate(self):
+        from datetime import datetime, timezone
+
+        card = {
+            "id": "deepseek/deepseek-v4.1-flash-1214",
+            "mode": "chat",
+            "pricing": {
+                "prompt": "0.00000015",
+                "completion": "0.0000006",
+                "input_cache_read": "0.000000003",
+                "overrides": [{
+                    "utc_days": ["monday", "tuesday", "wednesday", "thursday", "friday"],
+                    "utc_start": 100, "utc_end": 400,
+                    "prompt": "0.0000003", "completion": "0.0000012",
+                    "input_cache_read": "0.000000006",
+                }],
+            },
+        }
+        monday_peak = datetime(2026, 12, 14, 2, 0, tzinfo=timezone.utc)
+        with mock.patch.object(
+            extra.pricing, "_utc_moment", return_value=monday_peak,
+        ):
+            planned = extra.plan_credential_models(
+                "OpenRouter", "openrouter", "", [card], [],
+            )
+        _, body = planned[0]
+        params = body["litellm_params"]
+        self.assertEqual(params["input_cost_per_token"], 0.0000003)
+        self.assertEqual(params["output_cost_per_token"], 0.0000012)
+        self.assertEqual(params["cache_read_input_token_cost"], 0.000000006)
+        schedule = body["model_info"]["pricing_overrides"]
+        self.assertEqual(schedule["overrides"][0]["utc_start"], 100)
 
     def test_routing_suffixes_are_stripped_from_discovered_names(self):
         models = [
@@ -1330,6 +1398,15 @@ class UnusedCredentialsTest(unittest.TestCase):
                              {"error": "RuntimeError: credential catalog discovery timed out"})
 
             client.info.clear()
+            client.info.append({
+                "model_name": "existing-owned",
+                "litellm_params": {"litellm_credential_name": "new"},
+                "model_info": {
+                    "id": "old-id",
+                    "credential_auto_sync": extra.CREDENTIAL_OWNER,
+                    "credential_auto_sync_model_id": "existing",
+                },
+            })
             with mock.patch.object(extra, "discover_credentials", return_value=[
                 {"credential": "new", "provider": "openai", "models": [{"id": "example"}]},
             ]):

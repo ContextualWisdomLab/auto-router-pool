@@ -26,7 +26,8 @@ MARKERS = ('"initialModels":[', '"models":[')
 # Bumped when the parsed shape gains a fact a cached entry may be missing, so an
 # old cache entry is refetched instead of being read as "the fact is absent".
 # 4: reject nonfinite aggregate and task measurements on the routing path.
-CACHE_SCHEMA = 4
+# 5: retain task-scored rows that omit aggregate intelligenceIndex.
+CACHE_SCHEMA = 5
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -119,31 +120,39 @@ def numerical_population(html: str, *, source_url: str | None = None,
     """Inventory every published numerical row, including unindexed models.
 
     This is a source-snapshot census, not proof that the publisher's entire
-    catalogue appeared on one page. No routing eligibility or units are inferred.
+    catalogue appeared on one page. Every row retains its numerical observations
+    in ``measurements`` even without a model/rung identity. Only explicit
+    identities enter ``population``. No effort, eligibility or units are inferred.
     """
     rows = _model_rows(html)
     population: dict[str, dict] = {}
+    measurements = []
     unresolved = []
     digest = hashlib.sha256(html.encode()).hexdigest()
     for position, row in enumerate(rows):
         slug = row.get("slug")
         effort_info = row.get("effort")
         effort = effort_info.get("slug") if isinstance(effort_info, dict) else None
-        if not isinstance(slug, str) or not slug.strip() or not isinstance(effort, str) or not effort.strip():
-            unresolved.append({"row": position, "reason": "measurement_identity_incomplete"})
-            continue
-        if effort in population.get(slug, {}):
-            raise LayoutError("duplicate_measurement_identity")
-        numeric_fields = _numeric_fields(row)
-        population.setdefault(slug, {})[effort] = {
+        source_id = row.get("id")
+        source_id = source_id if isinstance(source_id, str) and source_id.strip() else None
+        entry = {
+            "source_id": source_id,
             "numeric": {key: value for key, value in row.items() if _finite(value)},
-            "numeric_fields": numeric_fields,
+            "numeric_fields": _numeric_fields(row),
             "tasks": {field: row[field] for field in TASK_FIELDS if _finite(row.get(field))},
             "field_inventory": _field_inventory(row),
             "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
                        "payload_sha256": digest},
         }
-    return {"population": population, "unresolved": unresolved,
+        measurements.append({**entry, "row": position, "slug": slug, "effort": effort})
+        if not isinstance(slug, str) or not slug.strip() or not isinstance(effort, str) or not effort.strip():
+            unresolved.append({"row": position, "source_id": source_id,
+                               "reason": "measurement_identity_incomplete"})
+            continue
+        if effort in population.get(slug, {}):
+            raise LayoutError("duplicate_measurement_identity")
+        population.setdefault(slug, {})[effort] = entry
+    return {"population": population, "measurements": measurements, "unresolved": unresolved,
             "rows_total": len(rows),
             "rows_identified": sum(len(variants) for variants in population.values()),
             "scope": "published_comparison_snapshot", "catalogue_complete": False,
@@ -175,30 +184,99 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         else:
             continue
         index = model.get("intelligenceIndex")
-        if not _finite(index):
-            listed += 1
-            continue
+        has_index = _finite(index)
         effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
         tasks = {
             field: model[field]
             for field in TASK_FIELDS
             if _finite(model.get(field))
         }
-        numeric = {
+        if not has_index and not tasks:
+            listed += 1
+            continue
+        def _merge_by_path(base_items: list[dict], override_items: list[dict]) -> list[dict]:
+            merged: dict[str, dict] = {}
+            for item in base_items:
+                path = item.get("path")
+                if isinstance(path, str):
+                    merged[path] = item
+            for item in override_items:
+                path = item.get("path")
+                if isinstance(path, str):
+                    merged[path] = item
+            return list(merged.values())
+
+        row_numeric = {
             field: value for field, value in model.items()
             if _finite(value)
         }
+        row_numeric_fields = _numeric_fields(model)
+        row_field_inventory = _field_inventory(model) + [
+            {"path": field, "status": "absent"}
+            for field in TASK_FIELDS
+            if field not in model
+        ]
+        existing = variants.get(effort)
+        if not has_index and existing is not None and _finite(existing.get("index")):
+            merged_tasks = {**tasks, **(existing.get("tasks") or {})}
+            if merged_tasks:
+                existing["tasks"] = merged_tasks
+                existing["source"]["task_fields"] = sorted(merged_tasks)
+            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
+            existing["numeric"] = merged_numeric
+            merged_numeric_fields = _merge_by_path(
+                row_numeric_fields, existing.get("numeric_fields") or []
+            )
+            measured_paths = {item["path"] for item in merged_numeric_fields}
+            existing["numeric_fields"] = merged_numeric_fields
+            existing["field_inventory"] = [
+                item for item in _merge_by_path(
+                    row_field_inventory, existing.get("field_inventory") or []
+                )
+                if item.get("path") not in measured_paths
+            ]
+            if existing.get("in") is None and model.get("price1mInputTokens") is not None:
+                existing["in"] = model["price1mInputTokens"]
+            if existing.get("out") is None and model.get("price1mOutputTokens") is not None:
+                existing["out"] = model["price1mOutputTokens"]
+            if "open_weights" not in existing and isinstance(model.get("isOpenWeights"), bool):
+                existing["open_weights"] = model["isOpenWeights"]
+            licence = model.get("licenseName")
+            if "license" not in existing and isinstance(licence, str) and licence.strip():
+                existing["license"] = licence.strip()
+            continue
+        numeric = row_numeric
+        numeric_fields = row_numeric_fields
+        field_inventory = row_field_inventory
+        prior_in = None
+        prior_out = None
+        prior_meta: dict[str, object] = {}
+        if existing is not None and not _finite(existing.get("index")):
+            tasks = {**(existing.get("tasks") or {}), **tasks}
+            numeric = {**(existing.get("numeric") or {}), **numeric}
+            numeric_fields = _merge_by_path(
+                existing.get("numeric_fields") or [], numeric_fields
+            )
+            measured_paths = {item["path"] for item in numeric_fields}
+            field_inventory = [
+                item for item in _merge_by_path(
+                    existing.get("field_inventory") or [], field_inventory
+                )
+                if item.get("path") not in measured_paths
+            ]
+            prior_in = existing.get("in")
+            prior_out = existing.get("out")
+            for key in ("license", "open_weights"):
+                if key in existing:
+                    prior_meta[key] = existing[key]
         variants[effort] = {
-            "index": index,
-            "in": model.get("price1mInputTokens"),
-            "out": model.get("price1mOutputTokens"),
+            **prior_meta,
+            "index": index if has_index else None,
+            "in": model.get("price1mInputTokens") if model.get("price1mInputTokens") is not None else prior_in,
+            "out": model.get("price1mOutputTokens") if model.get("price1mOutputTokens") is not None else prior_out,
             "numeric": numeric,
-            "numeric_fields": _numeric_fields(model),
-            "field_inventory": _field_inventory(model) + [
-                {"path": field, "status": "absent"}
-                for field in TASK_FIELDS
-                if field not in model
-            ],
+            "numeric_fields": numeric_fields,
+            "field_inventory": field_inventory,
             "source": {
                 "slug": name,
                 "url": source_url,
@@ -316,7 +394,9 @@ def get_decision_scores(
             errors[name] = str(error)
             continue
         except urllib.error.HTTPError as error:
-            if error.code == 404:
+            code = error.code
+            error.close()
+            if code == 404:
                 cache[slug] = {
                     "fetched": now, "score": None, "error": "no_aa_entry",
                 }
@@ -396,9 +476,11 @@ def get_variants(
     except LayoutError:
         return (entry["variants"] if entry else {}), "missing_array"
     except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
         # A 404 is the page saying "no such model", which is a skip, not a
         # layout break; 5xx and 429 stay structural so they are retried.
-        if error.code == 404:
+        if code == 404:
             # A provider identifier is not a slug: the gateway registers
             # ``nemotron-3.5-super-vl-120b-a12b`` while AA publishes one page per
             # comparison entry (``nemotron-3-5-super-vl``). One lookup against
@@ -462,10 +544,11 @@ def _is_model_page(slug: str) -> bool:
 
     The sitemap lists ``/models/nvidia`` alongside ``/models/nvidia-...``, and the
     prefix rule below would read a registered ``nvidia-nemotron-nano-3-30b`` as an
-    extension of the creator overview. A model page is always ``creator-model``,
-    so a dash-less slug is a creator index and never carries a score.
+    extension of the creator overview. The existing creator-disambiguation rule
+    requires a hyphenated slug. Nested provider/benchmark URLs are not model
+    identity pages and cannot enter resolution or its cached index.
     """
-    return "-" in slug
+    return "-" in slug and "/" not in slug
 
 
 def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
@@ -477,7 +560,7 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     rather than an empty one, because "no slugs" would turn every model into
     ``no_aa_entry``.
     """
-    cached = _cached_slugs()
+    cached = {slug for slug in _cached_slugs() if _is_model_page(slug)}
     fetched = _index_cache.get("fetched")
     if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
         return cached
@@ -490,7 +573,7 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
         _index_cache.update(fetched=time.time(), slugs=slugs)
-    return slugs
+    return slugs or cached
 
 
 def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:

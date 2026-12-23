@@ -345,6 +345,38 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(probed, ["dep-old"])
         self.assertNotIn("dep-only", probed)
 
+    def test_a_blocked_proven_sibling_still_contradicts_a_live_denial(self):
+        # Live claude-opus-5-5 and claude-fable-5-2 each had a stale http_400
+        # denial on their unblocked deployment while a temporarily blocked
+        # sibling already proved a tool round-trip.
+        denied: dict = {
+            "tool_calling": {
+                "status": "unsupported", "verified": True, "method": "tool_roundtrip",
+                "reason": "http_400",
+            }
+        }
+        proven: dict = {
+            "tool_calling": {
+                "status": "supported", "verified": True, "method": "tool_roundtrip",
+                "reason": "ok",
+            }
+        }
+        rows = [
+            row("opus", "dep-live", **denied),
+            row("opus", "dep-blocked", blocked=True, **proven),
+            row("uniform", "dep-only", **denied),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({
+                    "dep-live": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        probed = [patch["deployment"] for patch in report["patches"]]
+        self.assertEqual(probed, ["dep-live"])
+        self.assertNotIn("dep-only", probed)
+
     def test_a_negative_claim_is_not_re_probed_for_admission(self):
         rows = [row("a", "dep-a", supports_function_calling=False)]
         with TemporaryDirectory() as home:
@@ -382,10 +414,35 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.tool_probe_workers, 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 class PreviewEvidenceTest(unittest.TestCase):
+    def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
+        rows = [
+            row("supported", "dep-supported"),
+            row("unsupported", "dep-unsupported"),
+            row("unknown", "dep-unknown"),
+        ]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=False, workers=1,
+                probe=respond({
+                    "dep-supported": {"status": "supported", "reason": "ok"},
+                    "dep-unsupported": {"status": "unsupported", "reason": "http_400"},
+                    "dep-unknown": {"status": "unknown", "reason": "timeout"},
+                }),
+            )
+            cli.apply_preview_tool_evidence(rows, report)
+
+        self.assertEqual(cli.role_tool_evidence(rows), {
+            "supported": 1.0,
+            "unsupported": 0.0,
+            "unknown": None,
+        })
+        self.assertEqual(report["written"], 0)
+        client.patch.assert_not_called()
+        client.post.assert_not_called()
+
     def test_preview_overlay_maps_verified_results_without_gateway_write(self):
         rows = [
             row("supported", "dep-supported"),
@@ -409,3 +466,6 @@ class PreviewEvidenceTest(unittest.TestCase):
         self.assertEqual(evidence["unsupported"], 0.0)
         self.assertIsNone(evidence["unknown"])
         self.assertIsNone(evidence["advertised"])
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,8 +66,13 @@ def plan(rows: list[dict]) -> list[dict]:
     ``drop`` is empty when the route carries no ownership marker at all, which
     makes an operator-pinned duplicate visible without agreeing to delete it.
     """
+    from .limits import is_router
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
+        # A router is a configuration row that is updated in place, never a
+        # duplicate deployment to delete and re-register.
+        if is_router(row):
+            continue
         groups.setdefault(route(row), []).append(row)
     report = []
     for key, members in sorted(groups.items(), key=lambda item: str(item[0])):

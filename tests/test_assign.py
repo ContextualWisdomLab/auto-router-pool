@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from auto_router_pool import assign, cli, contracts, psychometrics, tiers
 
@@ -451,6 +452,33 @@ class MultidimensionalTest(unittest.TestCase):
         # The coder is stronger on the mean and on code; it still misses.
         self.assertEqual([name for name, _ in drawn], ["balanced"])
 
+    def test_membership_solves_supported_rungs_without_clamping_or_pruning(self):
+        """Unsupported measured rungs remain solver columns fixed unavailable."""
+        ladders = {"m": {
+            "low": {"index": 80.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 90.0, "in": 1.0, "out": 1.0},
+        }}
+        with mock.patch.object(assign.optimize, "choose", wraps=assign.optimize.choose) as solver:
+            result = assign.members(ladders, 70.0, effort_support={"m": {"high"}})
+        self.assertEqual(result, [("m", "high")])
+        goal = solver.call_args.args[0]
+        self.assertEqual(goal.names, ["low", "high"])
+        self.assertEqual(goal.banned, [True, False])
+        self.assertEqual(assign.members(ladders, 70.0, effort_support={"m": set()}), [])
+
+    def test_frontier_placement_solves_supported_alternative_before_growth(self):
+        """An unsupported cheap seed cannot hide a score-equal supported rung."""
+        ladders = {"m": {"low": {"index": 80.0, "in": 0.1, "out": 0.1},
+                         "high": {"index": 80.0, "in": 1.0, "out": 1.0}}}
+        result = assign.place(["m"], ladders, effort_support={"m": {"high"}})
+        self.assertEqual(result["entries"], [("m", "high", 80.0)])
+
+    def test_membership_solver_failure_never_uses_a_ranked_fallback(self):
+        """A failed optimization with measured feasible rungs is a reported failure."""
+        with mock.patch.object(assign.optimize, "choose", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "membership_solver_failed"):
+                assign.members({"m": self.vector(code=80.0)}, {"code": 70.0})
+
     def test_placement_keeps_only_the_members_the_band_can_hold(self):
         ladders = {
             "top": self.vector(code=90.0, reasoning=90.0),
@@ -617,21 +645,101 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(required_assignment(chosen["runner_up"])[0], "sol")
         self.assertEqual(required_assignment(chosen["budget"])[0], "budget")
 
+    def test_unavailable_group_is_fixed_out_of_the_role_program(self):
+        """A blocked/depleted group cannot set a floor or win a role."""
+        chosen = assign.roles(self.ladders, unavailable={"astra"})
+        names = {
+            item[0] for item in chosen.values() if item is not None
+        }
+        self.assertNotIn("astra", names)
+        self.assertIsNotNone(chosen["premium"])
+        self.assertIsNotNone(chosen["primary"])
+        self.assertIsNotNone(chosen["runner_up"])
+        self.assertIsNotNone(chosen["budget"])
+
+    def test_provider_effort_support_is_a_role_program_constraint(self):
+        """The role solver keeps unsupported measured rungs but cannot choose them."""
+        support = {name: {"max"} for name in self.ladders}
+        with mock.patch.object(assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool) as solver:
+            chosen = assign.roles(self.ladders, effort_support=support)
+        self.assertTrue(all(required_assignment(item)[3]["effort"] == "max"
+                            for item in chosen.values()))
+        goals = solver.call_args.args[0]
+        self.assertTrue(any(any(goal.banned) for goal in goals.values()))
+        self.assertTrue(all(len(goal.names) > len(self.ladders) for goal in goals.values()))
+
+    def test_unsupported_dominator_cannot_remove_supported_role_rungs(self):
+        roster = {name: {
+            "low": {"index": 90.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 85.0, "in": 1.0, "out": 1.0},
+        } for name in ("a", "b", "c", "d")}
+        roster["anchor-step"] = {"high": {"index": 85.0, "in": 2.0, "out": 2.0}}
+        chosen = assign.roles(roster, effort_support={name: {"high"} for name in roster})
+        self.assertTrue(all(required_assignment(item)[3]["effort"] == "high"
+                            for item in chosen.values()))
+
+    def test_unsupported_capacity_evidence_cannot_exclude_supported_alternatives(self):
+        roster = {
+            "measured": {"low": {"index": 90.0, "in": 0.1, "out": 0.1},
+                         "high": {"index": 10.0, "in": 1.0, "out": 1.0}},
+            **{name: {"high": {"index": 89.0, "in": 1.0, "out": 1.0},
+                      "max": {"index": 88.0, "in": 1.0, "out": 1.0}}
+               for name in ("a", "b", "c", "d")},
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, previous={"premium": "measured"},
+            capacities={"measured": {"tpm": 1000, "rpm": 10, "turns": 100}},
+            effort_support={name: {"high"} for name in roster}, gaps=gaps,
+        )
+        self.assertNotEqual(required_assignment(chosen["premium"])[0], "measured")
+        self.assertTrue(any(gap.get("relaxed") == "capacity_unmeasured:premium" for gap in gaps))
+
     def test_roles_never_reuse_a_model(self):
         chosen = assign.roles(self.ladders)
         names = [required_assignment(chosen[role])[0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
-    def test_borrower_only_ladder_does_not_raise_selectable_role_floors(self):
-        source = ladder(max=60.0, high=58.0)
-        borrower = ladder(max=100.0, high=98.0)
-        chosen = assign.roles(
-            {"source": source, "borrower": borrower, "other": ladder(max=55.0)},
-            sources={"borrower": "source"},
+    def test_borrower_ladder_is_a_candidate_but_not_a_second_rank(self):
+        source = {
+            "max": {"index": 60.0, "in": 5, "out": 5},
+            "high": {"index": 58.0, "in": 5, "out": 5},
+        }
+        borrower = {
+            "max": {"index": 60.0, "in": 0.1, "out": 0.1},
+            "high": {"index": 58.0, "in": 0.1, "out": 0.1},
+        }
+        goals = {}
+        choose_pool = assign.optimize.choose_pool
+
+        def capture(programs, *args, **kwargs):
+            goals.update(programs)
+            return choose_pool(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            chosen = assign.roles(
+                {
+                    "source": source,
+                    "borrower": borrower,
+                    "other-a": ladder(max=55.0),
+                    "other-b": ladder(max=50.0),
+                    "other-c": ladder(max=45.0),
+                },
+                sources={"borrower": "source"},
+            )
+
+        self.assertIn("borrower", [plan[0] for plan in chosen.values() if plan])
+        self.assertEqual(
+            assign._distinct_sources(
+                ["borrower", "source", "other-a"], {"borrower": "source"}
+            ),
+            ["source", "other-a"],
         )
-        self.assertEqual(required_assignment(chosen["premium"])[0], "source")
-        self.assertIsNotNone(chosen["primary"])
-        self.assertNotEqual(required_assignment(chosen["primary"])[0], "borrower")
+        for goal in goals.values():
+            self.assertIn("borrower", goal.names)
+        self.assertEqual(goals["primary"].floors["intel"], 53.0)
+        self.assertEqual(goals["runner_up"].floors["intel"], 48.0)
+        self.assertEqual(goals["budget"].floors["intel"], 43.0)
 
     def test_own_benchmark_identity_does_not_turn_every_model_into_a_borrower(self):
         """Registry base_model metadata can explicitly identify the model itself."""
@@ -683,24 +791,84 @@ class RolesTest(unittest.TestCase):
 
     def test_a_tool_role_rejects_a_cheaper_unmeasured_model(self):
         roster = {
+            "anchor-top": {"max": {"index": 70.0, "in": 20, "out": 20}},
             "cheap-unverified": ladder(max=60.0),
+            "second-unverified": ladder(max=60.0),
             "dear-verified": {"max": {"index": 60.0, "in": 5, "out": 5}},
-            "filler-a": ladder(max=40.0),
             "filler-b": ladder(max=30.0),
         }
         tools = {
+            "anchor-top": 1.0,
             "cheap-unverified": None,
+            "second-unverified": None,
             "dear-verified": 1.0,
-            "filler-a": 1.0,
             "filler-b": 1.0,
         }
         without = assign.roles(roster, tools=tools)
         with_tools = assign.roles(roster, tools=tools, require_tools={"primary": True})
         self.assertIsNotNone(without["primary"])
         self.assertIsNotNone(with_tools["primary"])
-        self.assertEqual(required_assignment(without["primary"])[0], "cheap-unverified")
-        self.assertNotEqual(required_assignment(with_tools["primary"])[0], "cheap-unverified")
+        # anchor-top uniquely holds premium and two cheap unverified models
+        # (1/1) strictly beat dear-verified (5/5) across primary+runner_up
+        # regardless of solver tie-breaking; requiring tools on primary bars
+        # both unverified models and forces dear-verified uniquely.
+        self.assertIn(without["primary"][0], {"cheap-unverified", "second-unverified"})
+        self.assertEqual(with_tools["primary"][0], "dear-verified")
 
+    def test_every_required_role_receives_the_tool_constraint(self):
+        roster = {
+            "cheap-unverified": ladder(max=60.0),
+            "verified-a": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "verified-b": {"max": {"index": 59.0, "in": 5, "out": 5}},
+            "verified-c": {"max": {"index": 58.0, "in": 5, "out": 5}},
+        }
+        chosen = assign.roles(
+            roster,
+            tools={
+                "cheap-unverified": None,
+                "verified-a": 1.0,
+                "verified-b": 1.0,
+                "verified-c": 1.0,
+            },
+            require_tools={
+                "premium": True,
+                "primary": True,
+                "runner_up": True,
+            },
+        )
+        for role in ("premium", "primary", "runner_up"):
+            self.assertIsNotNone(chosen[role])
+            self.assertNotEqual(chosen[role][0], "cheap-unverified")
+
+    def test_tool_required_role_keeps_tool_verified_unmeasured_candidate(self):
+        roster = {
+            "measured-tool": {"max": {"index": 60.0, "in": 5, "out": 5}},
+            "fresh-tool": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "filler": {"max": {"index": 40.0, "in": 1, "out": 1}},
+        }
+        capacities = {
+            "measured-tool": {"tpm": 9000, "rpm": 10, "turns": 100},
+        }
+        tools = {name: 1.0 for name in roster}
+        captured = {}
+        choose_pool = assign.optimize.choose_pool
+
+        def capture(goals, *args, **kwargs):
+            captured.update(goals)
+            return choose_pool(goals, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            assign.roles(
+                roster,
+                capacities=capacities,
+                tools=tools,
+                require_tools={"primary": True},
+            )
+
+        primary = captured["primary"]
+        self.assertIn("fresh-tool", primary.names)
+        fresh_index = primary.names.index("fresh-tool")
+        self.assertFalse(primary.banned[fresh_index])
     def test_a_model_barred_from_a_tool_role_does_not_set_its_floor(self):
         # The live roster failed here: the two strongest models were the only
         # ones above the premium and primary floors, and both were barred from
@@ -743,6 +911,41 @@ class RolesTest(unittest.TestCase):
         )
         self.assertIsNotNone(chosen["primary"])
         self.assertEqual(required_assignment(chosen["primary"])[0], "cheap-unverified")
+
+    def test_role_floor_comes_from_one_measured_rung_not_peak_pieces(self):
+        # Two rungs peak on different constructs. A floor assembled from both
+        # peaks is infeasible for every rung, including the anchor's own.
+        roster = {
+            "anchor": {
+                "max": {"index": 80.0, "in": 1, "out": 1,
+                        "dims": {"agentic": 80.0, "reasoning": 60.0}},
+                "high": {"index": 70.0, "in": 1, "out": 1,
+                         "dims": {"agentic": 60.0, "reasoning": 80.0}},
+            },
+            "second": ladder(max=70.0),
+            "third": ladder(max=60.0),
+            "fourth": ladder(max=50.0),
+        }
+        gaps = []
+        chosen = assign.roles(roster, gaps=gaps)
+        self.assertEqual(required_assignment(chosen["premium"])[0], "anchor")
+        self.assertNotIn("infeasible", [gap.get("relaxed") for gap in gaps])
+
+    def test_an_impossible_quality_floor_is_relaxed_and_reported(self):
+        roster = {
+            "top": ladder(max=80.0),
+            "second": ladder(max=70.0),
+            "third": ladder(max=60.0),
+            "fourth": ladder(max=50.0),
+        }
+        gaps = []
+        chosen = assign.roles(
+            roster, gaps=gaps, quality_floors={"reasoning": 999.0},
+        )
+        self.assertTrue(all(value is not None for value in chosen.values()))
+        relaxed = [gap.get("relaxed") for gap in gaps]
+        self.assertIn("quality_floors:budget", relaxed)
+        self.assertNotIn("infeasible", relaxed)
 
     def test_a_thin_roster_reports_the_separation_it_gave_up(self):
         chosen = assign.roles(
@@ -1115,6 +1318,18 @@ class GrowTest(unittest.TestCase):
         self.assertEqual(set(plain["frontier"]), set(boosted["frontier"]))
         self.assertEqual(plain["frontier"][0], ("paid", "max"))
 
+    def test_growth_cannot_add_unsupported_rungs(self):
+        ladders = {
+            "base": ladder(high=80.0),
+            "extra": ladder(low=80.0, high=80.0),
+            "unsupported": ladder(low=80.0),
+        }
+        result = assign.grow(
+            {"tier": [("base", "high"), ("unsupported", "low")]}, ladders,
+            effort_support={"base": {"high"}, "extra": {"high"}, "unsupported": set()},
+        )
+        self.assertEqual(result["tier"], [("base", "high"), ("extra", "high")])
+
     def test_padding_cannot_shrink_the_window(self):
         tier_map = {"tier": [("old", "max")]}
         grown = assign.grow(
@@ -1125,6 +1340,202 @@ class GrowTest(unittest.TestCase):
             windows={"old": 400000, "sol": 272000, "astra": 1000000},
         )
         self.assertEqual([model for model, _ in grown["tier"]], ["old", "astra"])
+
+
+
+
+class RequiredRoleConstructsTest(unittest.TestCase):
+    """Tests for vector-only required construct rungs (PR #157)."""
+
+    def test_vector_only_complete_rungs_enter_the_required_construct_program(self):
+        roster = {
+            'top': {'max': {'in': 8, 'out': 8, 'dims': {'code': 96, 'agentic': 95}}},
+            'primary': {'max': {'in': 6, 'out': 6, 'dims': {'code': 90, 'agentic': 90}}},
+            'runner': {'max': {'in': 3, 'out': 3, 'dims': {'code': 80, 'agentic': 80}}},
+            'budget': {'max': {'in': 0.5, 'out': 0.5, 'dims': {'code': 70, 'agentic': 70}}},
+        }
+        with mock.patch.object(
+            assign.optimize, 'choose_pool', wraps=assign.optimize.choose_pool
+        ) as solve:
+            chosen = assign.roles(roster, required_constructs=('code', 'agentic'))
+        self.assertEqual(
+            {role: result[0] for role, result in chosen.items()},
+            {'premium': 'top', 'primary': 'primary', 'runner_up': 'runner', 'budget': 'budget'},
+        )
+        self.assertTrue(all(result[2] is None for result in chosen.values()))
+        goals = solve.call_args.args[0]
+        self.assertEqual(
+            goals['premium'].dims,
+            {'code': [96.0, 90.0, 80.0, 70.0], 'agentic': [95.0, 90.0, 80.0, 70.0]},
+        )
+        self.assertEqual(goals['premium'].floors, {'code': 96.0, 'agentic': 95.0})
+
+    def test_partial_or_malformed_vector_only_rungs_fail_as_incomplete(self):
+        for bad_rung in (
+            {'in': 1, 'out': 1, 'dims': {'code': 99}},
+            {'in': 1, 'out': 1, 'dims': {'code': 99, 'agentic': float('nan')}},
+            {'in': 1, 'out': 1, 'dims': {'code': 99, 'agentic': 'not-a-score'}},
+        ):
+            with self.subTest(bad_rung=bad_rung):
+                roster = {'only': {'max': bad_rung}}
+                with mock.patch.object(assign.optimize, 'choose_pool') as solve:
+                    with self.assertRaisesRegex(
+                        assign.RoleAssignmentFailed,
+                        r'role_assignment_incomplete_constructs:agentic\+code',
+                    ):
+                        assign.roles(roster, required_constructs=('code', 'agentic'))
+                    solve.assert_not_called()
+
+    def test_vector_only_rungs_do_not_change_legacy_role_assignment(self):
+        roster = {
+            'vector': {'max': {'in': 1, 'out': 1, 'dims': {'code': 99, 'agentic': 99}}},
+        }
+        self.assertEqual(set(assign.roles(roster).values()), {None})
+
+class IndexlessTaskMembersTest(unittest.TestCase):
+    def test_members_admits_indexless_task_scored_model_to_task_tier(self):
+        ladders = {
+            "k-exaone": {
+                "max": {
+                    "index": None,
+                    "in": 0.0,
+                    "out": 0.0,
+                    "dims": {"instruction": 72.5, "knowledge": 61.0},
+                }
+            },
+            "paid-indexed": {
+                "max": {
+                    "index": 40.0,
+                    "in": 1.0,
+                    "out": 4.0,
+                    "dims": {"instruction": 70.0, "knowledge": 65.0},
+                }
+            },
+        }
+        report = []
+        picked = assign.members(
+            ladders,
+            {"instruction": 70.0},
+            report=report,
+        )
+        self.assertIn(("k-exaone", "max"), picked)
+        self.assertIn(("paid-indexed", "max"), picked)
+        # Scalar aggregate floor ("intel") over aggregate ladders still rejects index-less rungs cleanly.
+        aggregate_ladders = {
+            name: {
+                effort: {k: v for k, v in entry.items() if k != "dims"}
+                for effort, entry in variants.items()
+            }
+            for name, variants in ladders.items()
+        }
+        scalar = assign.members(aggregate_ladders, 35.0)
+        self.assertEqual(scalar, [("paid-indexed", "max")])
+
+    def test_members_with_caps_safely_excludes_indexless_rungs(self):
+        ladders = {
+            "k-exaone": {
+                "max": {
+                    "index": None,
+                    "in": 0.0,
+                    "out": 0.0,
+                    "dims": {"instruction": 72.5},
+                }
+            }
+        }
+        self.assertEqual(
+            assign.members(ladders, {"instruction": 70.0}, caps=(0.1, 0.2)),
+            [],
+        )
+
+    def test_members_does_not_treat_unmeasured_price_indexless_model_as_free(self):
+        ladders = {
+            "unpriced-paid": {
+                "max": {
+                    "index": None,
+                    "in": None,
+                    "out": None,
+                    "dims": {"instruction": 75.0},
+                }
+            },
+            "proven-free": {
+                "max": {
+                    "index": None,
+                    "in": None,
+                    "out": None,
+                    "dims": {"instruction": 75.0},
+                }
+            },
+        }
+        report = []
+        picked = assign.members(
+            ladders,
+            {"instruction": 70.0},
+            free_models=("proven-free",),
+            report=report,
+        )
+        self.assertEqual(picked, [("proven-free", "max")])
+        rejected = {item["model"]: item for item in report if not item["admitted"]}
+        self.assertIn("price", rejected["unpriced-paid"]["missing"])
+
+    def test_place_excludes_indexless_rungs_from_mixed_ladder(self):
+        ladders = {
+            "mixed": {
+                "high": {"index": 50.0, "in": 2.0, "out": 2.0, "dims": {"instruction": 70.0}},
+                "low": {"index": None, "in": 1.0, "out": 1.0, "dims": {"instruction": 70.0}},
+            }
+        }
+        placed = assign.place(["mixed"], ladders)
+        self.assertEqual(placed["entries"], [("mixed", "high", 50.0)])
+
+    def test_members_and_place_reject_unpriced_indexed_model_unless_free(self):
+        mix = {"in": 1.0, "out": 0.5}
+        ladders = {
+            "unpriced-indexed": {
+                "max": {
+                    "index": 46.5,
+                    "in": None,
+                    "out": None,
+                    "dims": {"code": 0.75},
+                },
+            },
+            "priced-indexed": {
+                "high": {
+                    "index": 45.0,
+                    "in": 1.0,
+                    "out": 2.0,
+                    "dims": {"code": 0.72},
+                },
+            },
+        }
+        # efficiency() never treats an unmeasured price as $0.
+        self.assertEqual(
+            assign.efficiency({"index": 46.5, "in": 0, "out": 0, "price_measured": False}),
+            (float("inf"), float("inf")),
+        )
+        # members() excludes unpriced indexed models both with and without caps.
+        report = []
+        picked = assign.members(
+            ladders, {"code": 0.70}, mix=mix, caps=(0.1, 0.2), report=report,
+        )
+        self.assertEqual(picked, [("priced-indexed", "high")])
+        entry = next(r for r in report if r["model"] == "unpriced-indexed")
+        self.assertFalse(entry["admitted"])
+        self.assertEqual(entry["reason"], "missing_measure")
+        self.assertIn("price", entry["missing"])
+        # Declaring the model in free_models admits it with caps intact.
+        picked_free = assign.members(
+            ladders, {"code": 0.70}, mix=mix, caps=(0.1, 0.2),
+            free_models={"unpriced-indexed"},
+        )
+        self.assertEqual(
+            sorted(picked_free),
+            [("priced-indexed", "high"), ("unpriced-indexed", "max")],
+        )
+        # place() excludes unpriced non-free models from both floor and entries.
+        placed = assign.place(
+            ["unpriced-indexed", "priced-indexed"], ladders, band=1.0, mix=mix,
+        )
+        self.assertEqual([m for m, _, _ in placed["entries"]], ["priced-indexed"])
 
 
 class ScheduleTest(unittest.TestCase):
@@ -1151,6 +1562,173 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual([tier["target"] for tier in tiers], [45.65, 57.05, 60.29])
         for tier in tiers:
             self.assertEqual([model for model, _, _ in tier["entries"]], ["astra"])
+
+
+
+class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
+    def test_one_sided_measured_price_is_preserved_for_schedule_and_rungs(self):
+        rungs = assign._rungs({
+            "low": {"index": 50.0, "in": 10.0, "out": None},
+            "high": {"index": 50.0, "in": 1.0, "out": 1.0},
+        })
+        by_effort = {r["effort"]: r for r in rungs}
+        self.assertEqual(by_effort["low"]["in"], 10.0)
+        self.assertEqual(by_effort["low"]["out"], 0)
+        self.assertFalse(by_effort["low"]["price_measured"])
+        self.assertTrue(by_effort["high"]["price_measured"])
+
+    def test_grow_records_member_receipt_for_task_only_candidate(self):
+        ladders = {
+            "seed-indexed": {
+                "max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}},
+            },
+            "task-only-peer": {
+                "max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}},
+            },
+        }
+        receipt = {
+            "router": "auto",
+            "tier": "SIMPLE",
+            "kept": ["seed-indexed"],
+            "members": [{"model": "seed-indexed", "admitted": True, "effort": "max"}],
+        }
+        constraints = [receipt]
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexed", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            constraints=constraints,
+            router="auto",
+        )
+        self.assertIn(("task-only-peer", "max"), grown["SIMPLE"])
+        models_in_receipt = {m["model"] for m in receipt["members"]}
+        self.assertIn("task-only-peer", models_in_receipt)
+
+    def test_grow_excludes_unavailable_peers_even_without_admit(self):
+        ladders = {
+            "seed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}}},
+            "peer-blocked": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}}},
+            "peer-live": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"gpqa": 0.80}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            unavailable={"peer-blocked"},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("peer-live", models)
+        self.assertNotIn("peer-blocked", models)
+
+    def test_grow_does_not_pull_extra_dimensions_from_indexless_kept_member_when_indexed_seed_exists(self):
+        ladders = {
+            "seed-indexed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"coding": 0.80}}},
+            "kept-indexless": {"max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"coding": 0.80, "math": 0.90}}},
+            "peer-indexed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"coding": 0.80}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexed", "max"), ("kept-indexless", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("peer-indexed", models)
+
+    def test_grow_scopes_dimensions_to_declared_tier_dimensions_for_indexless_seed(self):
+        ladders = {
+            "seed-indexless": {
+                "max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"code": 0.80, "agentic": 0.90}}
+            },
+            "peer-code-only": {
+                "max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"code": 0.80}}
+            },
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexless", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            tier_dimensions={"SIMPLE": ("code",)},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("peer-code-only", models)
+
+    def test_grow_target_includes_kept_indexless_member_within_declared_dimensions(self):
+        ladders = {
+            "seed-indexed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 85.0}}},
+            "seed-indexless": {"max": {"index": None, "in": 1.0, "out": 1.0, "dims": {"instruction": 80.0}}},
+            "peer-above-band": {"max": {"index": 65.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 90.0}}},
+            "aux-low": {"max": {"index": 30.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 30.0}}},
+            "aux-step": {"max": {"index": 35.0, "in": 1.0, "out": 1.0, "dims": {"instruction": 35.0}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-indexed", "max"), ("seed-indexless", "max")]},
+            ladders,
+            mix={"in": 24.0, "out": 6.0},
+            tier_dimensions={"SIMPLE": ("instruction",)},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertNotIn("peer-above-band", models)
+
+    def test_grow_preserves_independent_quality_floors_when_tier_dimensions_scoped(self):
+        ladders = {
+            "qualified": {"max": {"index": 50.0, "in": 1.0, "out": 1.0, "dims": {"code": 80.0, "agentic": 80.0, "suitability": 80.0}}},
+            "cheap-low": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0, "agentic": 80.0, "suitability": 79.0}}},
+            "unknown-suit": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0, "agentic": 80.0}}},
+            "better-suit": {"max": {"index": 50.0, "in": 0.5, "out": 0.5, "dims": {"code": 80.0, "agentic": 80.0, "suitability": 95.0}}},
+        }
+        grown = assign.grow(
+            {"T_CODE": [("qualified", "max")]},
+            ladders,
+            mix={"in": 20.0, "out": 5.0},
+            tier_dimensions={"T_CODE": ("code", "agentic")},
+            quality_floors={"suitability": 80.0},
+        )
+        models = [m for m, _ in grown["T_CODE"]]
+        self.assertIn("qualified", models)
+        self.assertIn("better-suit", models)
+        self.assertNotIn("cheap-low", models)
+        self.assertNotIn("unknown-suit", models)
+
+    def test_grow_does_not_ratchet_independent_quality_floor_to_higher_seed_score(self):
+        ladders = {
+            "seed-high-suit": {"max": {"index": 50.0, "in": 1.0, "out": 1.0, "dims": {"code": 80.0, "suitability": 95.0}}},
+            "peer-passing": {"max": {"index": 50.0, "in": 0.5, "out": 0.5, "dims": {"code": 80.0, "suitability": 85.0}}},
+            "peer-low": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0, "suitability": 79.0}}},
+            "peer-missing": {"max": {"index": 50.0, "in": 0.1, "out": 0.1, "dims": {"code": 80.0}}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed-high-suit", "max")]},
+            ladders,
+            mix={"in": 20.0, "out": 5.0},
+            tier_dimensions={"SIMPLE": ("code",)},
+            quality_floors={"suitability": 80.0},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("seed-high-suit", models)
+        self.assertIn("peer-passing", models)
+        self.assertNotIn("peer-low", models)
+        self.assertNotIn("peer-missing", models)
+
+    def test_grow_preserves_aggregate_intel_floor_and_ceiling_when_quality_floors_includes_intel(self):
+        ladders = {
+            "seed": {"max": {"index": 50.0, "in": 1.0, "out": 1.0}},
+            "peer-below": {"max": {"index": 45.0, "in": 0.5, "out": 0.5}},
+            "peer-same": {"max": {"index": 50.0, "in": 0.5, "out": 0.5}},
+            "peer-above": {"max": {"index": 60.0, "in": 0.5, "out": 0.5}},
+        }
+        grown = assign.grow(
+            {"SIMPLE": [("seed", "max")]},
+            ladders,
+            band=2.0,
+            mix={"in": 20.0, "out": 5.0},
+            tier_dimensions={"SIMPLE": ("code",)},
+            quality_floors={"intel": 45.0},
+        )
+        models = [m for m, _ in grown["SIMPLE"]]
+        self.assertIn("seed", models)
+        self.assertIn("peer-same", models)
+        self.assertNotIn("peer-below", models)
+        self.assertNotIn("peer-above", models)
 
 
 if __name__ == "__main__":

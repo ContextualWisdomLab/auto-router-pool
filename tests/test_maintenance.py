@@ -86,19 +86,53 @@ class RoutingSuffixPassTest(unittest.TestCase):
         self.assertEqual(changes[0]["action"], "would_update")
         self.assertEqual(client.calls, [])
 
-    def test_collision_with_existing_bare_group_is_reported_not_merged(self):
+    def test_same_mode_suffixed_group_normalizes_into_existing_bare_group(self):
         rows = [
-            row("lfm-3-1.7b", "a", model="openai/lfm-3-1.7b"),
-            row("lfm-3-1.7b-openrouter", "b",
-                model="openrouter/lfm-3-1.7b-openrouter"),
+            row("particle-1", "a", model="openai/particle-1"),
+            row("particle-1-openrouter", "b",
+                model="openrouter/particle-ai/particle-1:free"),
         ]
         client = FakeClient()
         changes = maintenance.routing_suffix_pass(client, rows, apply=True)
         self.assertEqual(changes, [{
-            "model": "lfm-3-1.7b-openrouter", "deployment": "b",
+            "model": "particle-1-openrouter", "deployment": "b",
+            "action": "updated", "from": "particle-1-openrouter",
+            "to": "particle-1", "merged": True,
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/b/update", {"model_name": "particle-1"}),
+        ])
+        self.assertEqual(rows[1]["model_name"], "particle-1")
+
+    def test_mode_conflict_with_existing_bare_group_is_skipped(self):
+        chat_row = row("lfm-3-1.7b", "a", model="openai/lfm-3-1.7b")
+        chat_row["model_info"]["mode"] = "chat"
+        embed_row = row("lfm-3-1.7b-vertex", "b", model="vertex_ai/lfm-3-1.7b")
+        embed_row["model_info"]["mode"] = "embedding"
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(
+            client, [chat_row, embed_row], apply=True
+        )
+        self.assertEqual(changes, [{
+            "model": "lfm-3-1.7b-vertex", "deployment": "b",
             "action": "skipped_collision", "to": "lfm-3-1.7b",
+            "reason": "mode_conflict",
         }])
         self.assertEqual(client.calls, [])
+
+    def test_additional_provider_suffixes_are_normalized(self):
+        rows = [row("gemini-4-neon-experiential", "a",
+                    model="openai/gemini-4-neon")]
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "gemini-4-neon-experiential", "deployment": "a",
+            "action": "updated", "from": "gemini-4-neon-experiential",
+            "to": "gemini-4-neon",
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/a/update", {"model_name": "gemini-4-neon"}),
+        ])
 
 
 class PooledTest(unittest.TestCase):
@@ -687,3 +721,194 @@ class SupportedParametersTest(unittest.TestCase):
             parameter_sources.refresh(home, fetcher=fetch, now=100)
             parameter_sources.refresh(home, fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS + 1)
             self.assertEqual(len(calls), 2)
+
+
+class NonTokenCostSyncTest(unittest.TestCase):
+    """OCR/page and video rates are valid cost measurements, not missing prices."""
+
+    def test_price_sync_backfills_ocr_page_cost(self):
+        from auto_router_pool import maintenance
+        row = {
+            "model_name": "mistral-ocr-2512",
+            "litellm_params": {"model": "openai/mistral-ocr-2512"},
+            "model_info": {"id": "ocr1", "mode": "ocr"},
+        }
+        prices = {
+            "mistral/mistral-ocr-2512": {
+                "litellm_provider": "mistral",
+                "mode": "ocr",
+                "ocr_cost_per_page": 0.002,
+            }
+        }
+        changes = maintenance.price_sync_pass(object(), [row], prices, apply=False)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["costs"], {"ocr_cost_per_page": 0.002})
+
+
+class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
+    def test_mixed_case_group_is_lowercased_and_collision_merges(self):
+        rows = [
+            row("DeepSeek-V4", "upper", model="openai/DeepSeek-V4"),
+            row("deepseek-v4", "lower", model="openai/deepseek-v4"),
+            row("auto", "router", model="auto_router/complexity_router",
+                complexity_router_config={"tiers": {"T": ["deepseek-v4"]}}),
+        ]
+        client = FakeClient()
+        changes = maintenance.case_normalize_pass(
+            client, rows, apply=True, aliases=("alias-route",)
+        )
+        self.assertEqual(changes, [{
+            "model": "DeepSeek-V4", "deployment": "upper",
+            "action": "updated", "from": "DeepSeek-V4",
+            "to": "deepseek-v4", "merged": True,
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/upper/update", {"model_name": "deepseek-v4"}),
+        ])
+
+    def test_context_and_price_sync_normalize_model_spelling_and_use_siblings(self):
+        prices = {"gpt-6.2-astra": {
+            "litellm_provider": "openai", "mode": "chat",
+            "max_input_tokens": 400000,
+            "input_cost_per_token": 8e-6, "output_cost_per_token": 32e-6,
+        }}
+        rows = [
+            row("gpt-6-2-astra", "dash", model="openai/devin/gpt-6-2-astra"),
+            row("gpt-6.3-astra", "sibling", model="openai/gpt-6.3-astra"),
+            row("gpt-6-3-astra", "new", model="openai/devin/gpt-6-3-astra"),
+        ]
+        rows[1]["model_info"].update({
+            "max_input_tokens": 922000,
+            "input_cost_per_token": 8e-6,
+            "output_cost_per_token": 32e-6,
+        })
+        context = maintenance.context_sync_pass(FakeClient(), rows, prices)
+        by_id = {change["deployment"]: change for change in context}
+        self.assertEqual(by_id["dash"]["max_input_tokens"], 400000)
+        self.assertEqual(by_id["new"]["max_input_tokens"], 922000)
+        priced = maintenance.price_sync_pass(FakeClient(), rows, prices)
+        self.assertEqual({change["deployment"] for change in priced}, {"dash", "new"})
+
+    def test_owned_numeric_suffix_group_is_moved_to_plain_group(self):
+        rows = [
+            row("gpt-6-astra", "base", model="openai/gpt-6-astra"),
+            row("gpt-6-astra-2", "dup", model="openai/devin/gpt-6-astra"),
+            row("grok-4", "older", model="openai/grok-4"),
+            row("grok-4-6", "real", model="openai/devin/grok-4-6"),
+        ]
+        rows[1]["model_info"].update({
+            "cliproxy_route_sync": "cliproxy-route-sync-v1",
+            "cliproxy_upstream_model": "devin/gpt-6-astra",
+            "mode": "chat",
+        })
+        rows[3]["model_info"].update({
+            "cliproxy_route_sync": "cliproxy-route-sync-v1",
+            "cliproxy_upstream_model": "devin/grok-4-6",
+            "mode": "chat",
+        })
+        client = FakeClient()
+        changes = maintenance.rename_numeric_suffix_groups(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "gpt-6-astra-2", "deployment": "dup",
+            "action": "updated", "from": "gpt-6-astra-2", "to": "gpt-6-astra",
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/dup/update", {"model_name": "gpt-6-astra"}),
+        ])
+
+    def test_router_metadata_neutralizes_claims_and_maximizes_limits(self):
+        rows = [
+            row("member", "m1", model="openai/member"),
+            row("auto", "r1", model="auto_router/complexity_router",
+                complexity_router_config={
+                    "tiers": {"T": ["member", "missing"]},
+                    "default_model": "member",
+                }),
+        ]
+        rows[0]["model_info"].update({"rpm": 90, "tpm": 9000})
+        rows[1]["model_info"].update({
+            "rpm": 2, "tpm": 20, "max_output_tokens": 64000,
+            "max_tokens": 128000, "supports_function_calling": True,
+            "tool_calling_advertised": {"status": "supported"},
+            "supports_function_calling_source": {"model": "other"},
+        })
+
+        class Client(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                rows[1]["model_info"].update(body["model_info"])
+                return {}
+
+        client = Client()
+        changes = maintenance.router_metadata_pass(client, rows, apply=True)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["model"], "auto")
+        self.assertEqual(
+            set(changes[0]["fields"]),
+            {"rpm", "tpm", "max_tokens", "supports_function_calling",
+             "tool_calling_advertised", "supports_function_calling_source"},
+        )
+        sent = client.calls[0][2]["model_info"]
+        self.assertEqual(sent["rpm"], 90)
+        self.assertEqual(sent["tpm"], 9000)
+        self.assertEqual(sent["max_tokens"], 64000)
+        self.assertFalse(sent["supports_function_calling"])
+        self.assertEqual(sent["tool_calling_advertised"]["status"], "unknown")
+        self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
+
+    def test_router_metadata_never_caps_uncapped_router_or_lowers_legacy_ceiling(self):
+        uncapped_router = row(
+            "auto", "r1", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        capped_member = row("capped", "m1", model="openai/capped")
+        capped_member["model_info"].update({"rpm": 90, "tpm": 9000})
+        uncapped_member = row("uncapped", "m2", model="openai/uncapped")
+
+        client = FakeClient()
+        self.assertEqual(
+            maintenance.router_metadata_pass(client, [capped_member, uncapped_member, uncapped_router], apply=True),
+            [],
+        )
+        self.assertEqual(client.calls, [])
+
+        # A legacy-capped router is raised by measured throughput of uncapped members
+        # and is never lowered when a member carries a smaller stated ceiling.
+        legacy_router = row(
+            "auto", "r2", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        legacy_router["model_info"].update({"rpm": 200, "tpm": 20000})
+
+        class PatchClient(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                legacy_router["model_info"].update(body["model_info"])
+                return {}
+
+        pclient = PatchClient()
+        # Member cap (90/9000) is lower than legacy router (200/20000): must not lower.
+        self.assertEqual(
+            maintenance.router_metadata_pass(pclient, [capped_member, uncapped_member, legacy_router], apply=True),
+            [],
+        )
+        # A thin sample (turns < MIN_TURNS) must not raise the legacy router ceiling.
+        self.assertEqual(
+            maintenance.router_metadata_pass(
+                pclient,
+                [capped_member, uncapped_member, legacy_router],
+                apply=True,
+                limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 3}},
+            ),
+            [],
+        )
+        # Observed throughput with >= MIN_TURNS on uncapped member (500/80000) raises legacy router monotonically.
+        changes = maintenance.router_metadata_pass(
+            pclient,
+            [capped_member, uncapped_member, legacy_router],
+            apply=True,
+            limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 100}},
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(legacy_router["model_info"]["rpm"], 500)
+        self.assertEqual(legacy_router["model_info"]["tpm"], 80000)
