@@ -13,30 +13,46 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent
 
 
+def _is_name(node):
+    return isinstance(node, ast.Name) and node.id == "__name__"
+
+
+def _is_main(node):
+    return isinstance(node, ast.Constant) and node.value == "__main__"
+
+
 def _is_main_guard(node):
+    """``if __name__ == "__main__"`` in either operand order."""
     test = getattr(node, "test", None)
-    return (
-        isinstance(node, ast.If)
-        and isinstance(test, ast.Compare)
-        and isinstance(test.left, ast.Name)
-        and test.left.id == "__name__"
-        and len(test.ops) == 1
-        and isinstance(test.ops[0], ast.Eq)
-        and isinstance(test.comparators[0], ast.Constant)
-        and test.comparators[0].value == "__main__"
-    )
+    if not (isinstance(node, ast.If) and isinstance(test, ast.Compare)
+            and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+        return False
+    left, right = test.left, test.comparators[0]
+    return (_is_name(left) and _is_main(right)) or (_is_main(left) and _is_name(right))
+
+
+def _is_runner(call):
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id == "main"
+    return (isinstance(func, ast.Attribute) and func.attr == "main"
+            and isinstance(func.value, ast.Name) and func.value.id == "unittest")
 
 
 def _runs_unittest_main(guard):
-    """Whether the guard calls ``unittest.main()`` (or a bare ``main()``)."""
-    for node in ast.walk(guard):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name) and func.id == "main":
-                return True
-            if (isinstance(func, ast.Attribute) and func.attr == "main"
-                    and isinstance(func.value, ast.Name) and func.value.id == "unittest"):
-                return True
+    """Whether the guard body itself calls ``unittest.main()`` (or a bare ``main()``).
+
+    A call inside a function, lambda or class defined in the guard runs only if
+    something else calls that definition, so it is not counted.
+    """
+    pending = list(guard.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call) and _is_runner(node):
+            return True
+        pending.extend(ast.iter_child_nodes(node))
     return False
 
 
@@ -104,6 +120,19 @@ class MainGuardIsLastTest(unittest.TestCase):
         self.assertEqual(skipped_by_direct_run(inverted), [5, 7, 9])
         self.assertEqual(skipped_by_direct_run(classes + "if __name__ == '__main__':\n    unittest.main()\n"), [])
         self.assertEqual(skipped_by_direct_run("class Helper:\n    pass\ndef test_x():\n    pass\n"), [])
+        uncalled = classes + "if __name__ == '__main__':\n    def run():\n        unittest.main()\n"
+        self.assertEqual(skipped_by_direct_run(uncalled), [5, 7, 9])
+        deferred = classes + "if __name__ == '__main__':\n    run = lambda: unittest.main()\n"
+        self.assertEqual(skipped_by_direct_run(deferred), [5, 7, 9])
+
+    def test_a_reversed_main_guard_is_recognised(self):
+        source = (
+            "import unittest\n"
+            "class A(unittest.TestCase):\n    pass\n"
+            "if '__main__' == __name__:\n    unittest.main()\n"
+        )
+        self.assertEqual(skipped_by_direct_run(source), [])
+        self.assertEqual(skipped_by_direct_run(source + "class Late(unittest.TestCase):\n    pass\n"), [6])
 
 
 if __name__ == "__main__":
