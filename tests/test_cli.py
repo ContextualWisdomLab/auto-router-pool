@@ -981,6 +981,20 @@ class RefreshTest(unittest.TestCase):
         )["observed"]["code"]
         self.assertEqual(sorted(observed.values()), [50.0, 75.0])
 
+    def test_reference_population_counts_a_base_model_benchmark_once(self):
+        # ``edge-chat`` borrows ``base-chat``'s AA ladder; the cached row and
+        # the candidate are one benchmark observation, not two.
+        cache = {"base-chat": {"variants": {"max": {"tasks": {"frontierCode20": 75}}}}}
+        candidates = {
+            "edge-chat": {"max": {"tasks": {"frontierCode20": 75}}},
+            "other": {"max": {"tasks": {"frontierCode20": 50}}},
+        }
+        with mock.patch.object(cli.aa, "resolved_slug", side_effect=lambda slug: slug):
+            population = cli.reference_population(
+                cache, candidates, base_models={"edge-chat": "base-chat"}
+            )
+        self.assertEqual(sorted(population), ["base-chat", "other"])
+
     def test_same_model_alias_does_not_move_other_candidates_scores(self):
         candidates = {
             "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
