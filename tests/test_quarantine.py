@@ -2562,3 +2562,7 @@ class CliproxyRecoveryDefaultsTest(unittest.TestCase):
         self.assertEqual(actions[0]["action"], "unblocked")
         self.assertEqual(len(attempts), 3)
         self.assertEqual(pauses, list(quarantine.CLIPROXY_PAUSE_DELAYS[:2]))
+
+
+if __name__ == "__main__":
+    unittest.main()

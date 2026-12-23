@@ -1,4 +1,5 @@
 """Synthetic tests for identified observed-data FIML evidence."""
+import unittest
 from unittest import TestCase
 
 from auto_router_pool.sem import SEMError, fit_fiml
@@ -321,3 +322,7 @@ class FIMLTest(TestCase):
     def test_invalid_heldout_fraction_is_rejected(self):
         with self.assertRaisesRegex(SEMError, "heldout"):
             fit_fiml(rows(), MODEL, heldout_fraction=0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
