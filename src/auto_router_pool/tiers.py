@@ -994,13 +994,19 @@ def _relaxable(limit: dict, slack) -> dict:
 
 
 def _order_like_members(entries, ladders: dict, mix, free_models=()) -> list:
-    """Order relaxed members by the same measured cost keys as strict members."""
+    """Order relaxed members by the same measured cost keys as strict members.
+
+    A task-vector tier admits rungs with no aggregate index (``members`` reads
+    them with ``allow_indexless``), so the lookup must see them too: a member
+    the program admitted on its measured price is not an unpriced one.
+    """
     from .assign import _effort_rank, _rungs, run_cost
 
     def key(item):
         """Free first, then measured run cost, effort rank and name."""
         model, effort = item
-        rung = next((r for r in _rungs((ladders or {}).get(model) or {})
+        rung = next((r for r in _rungs((ladders or {}).get(model) or {},
+                                       allow_indexless=True)
                      if r["effort"] == effort), None)
         price = run_cost(rung, mix) if rung is not None else float("inf")
         return (0 if model in free_models else 1, price, _effort_rank(effort), model)
