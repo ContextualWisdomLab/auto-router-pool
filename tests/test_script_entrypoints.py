@@ -58,8 +58,9 @@ def _module_scope(tree):
     """Nodes whose bindings land in the module namespace.
 
     A function, class or lambda body is its own scope, and so is a
-    comprehension's loop target; the definitions themselves, and a walrus inside
-    a comprehension, still bind at module scope.
+    comprehension's loop target. What is evaluated where the definition stands
+    -- the definition's name, decorators, default values, class bases and
+    keywords -- and a walrus inside a comprehension still bind at module scope.
     """
     pending = list(tree.body)
     while pending:
@@ -67,6 +68,11 @@ def _module_scope(tree):
         yield node
         if isinstance(node, _SCOPES):
             pending.extend(getattr(node, "decorator_list", ()))
+            if isinstance(node, ast.ClassDef):
+                pending.extend([*node.bases, *node.keywords])
+            else:
+                pending.extend(node.args.defaults)
+                pending.extend(d for d in node.args.kw_defaults if d is not None)
             continue
         if isinstance(node, ast.comprehension):
             pending.extend([node.iter, *node.ifs])
@@ -214,6 +220,15 @@ class MainGuardIsLastTest(unittest.TestCase):
             "import unittest\nfrom unittest import TestCase\n"
             "def rebind():\n    global unittest\n    unittest = None\n",
             "import unittest\nfrom unittest import TestCase\n[(unittest := 1) for _ in ()]\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f(x=(unittest := 1)):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f(*, x=(unittest := 1)):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\ng = lambda x=(unittest := 1): x\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "class B((unittest := object)):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "class B(metaclass=(unittest := type)):\n    pass\n",
         ):
             with self.subTest(head=head):
                 lines = skipped_by_direct_run(head + test + guard)
