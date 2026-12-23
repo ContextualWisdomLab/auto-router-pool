@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest import mock
 
@@ -239,23 +240,43 @@ class CatalogEntryTest(unittest.TestCase):
         catalog = {"foo": {"mode": "chat"}}
         self.assertIs(pool.catalog_entry("openai/foo:free", catalog), catalog["foo"])
 
-    def test_same_mode_rows_that_disagree_on_endpoints_are_not_guessed(self):
-        # supports_decisions reads the row's endpoints, so two same-mode rows
-        # with different endpoint lists must not let catalogue order decide.
+    def test_same_mode_rows_that_disagree_on_endpoints_drop_the_endpoints(self):
+        # Supports_decisions reads the row's endpoints, so two same-mode rows
+        # with different endpoint lists must not let catalogue order decide: the
+        # mode evidence is kept and the endpoint list is dropped.
         decide = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/decisions"]}
         plain = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"]}
         row = {"model_name": "m", "litellm_params": {"model": "foo"}, "model_info": {}}
         answers = set()
+        entries = set()
         for catalog in ({"one/foo": decide, "two/foo": plain},
                         {"two/foo": plain, "one/foo": decide}):
-            self.assertIsNone(pool.catalog_entry("foo", catalog))
+            entry = pool.catalog_entry("foo", catalog)
+            self.assertEqual(entry, {"mode": "chat"})
+            entries.add(json.dumps(entry, sort_keys=True))
             answers.add(pool.supports_decisions(row, catalog))
+        self.assertEqual(len(entries), 1)
         self.assertEqual(len(answers), 1)
 
     def test_same_mode_rows_listing_endpoints_in_another_order_agree(self):
+        # Endpoint order inside one row is not disagreement between rows.
         first = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/decisions"]}
         second = {"mode": "chat", "supported_endpoints": ["/v1/decisions", "/v1/chat/completions"]}
-        self.assertIs(pool.catalog_entry("foo", {"one/foo": first, "two/foo": second}), first)
+        entry = pool.catalog_entry("foo", {"one/foo": first, "two/foo": second})
+        self.assertEqual(entry, first)
+
+    def test_media_mode_rows_keep_mode_when_endpoints_disagree(self):
+        # row_kind must still see video_generation so the model stays out of
+        # text tiers; endpoints are dropped, not the mode evidence.
+        catalog = {
+            "openai/sora-x": {"mode": "video_generation", "supported_endpoints": ["/v1/videos"]},
+            "azure/openai/sora-x": {"mode": "video_generation"},
+        }
+        row = {"model_name": "sora-x", "litellm_params": {"model": "openrouter/openai/sora-x"},
+               "model_info": {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"]}}
+        entry = pool.catalog_entry("openrouter/openai/sora-x", catalog)
+        self.assertEqual(entry, {"mode": "video_generation"})
+        self.assertEqual(pool.row_kind(row, catalog), "video")
 
 
 class ContextFloorTest(unittest.TestCase):

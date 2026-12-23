@@ -813,17 +813,21 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     for rank in (same_provider, bare_key, bare_upstream):
         if not rank:
             continue
-        # Several rows of one rank that disagree on mode or endpoints are an
-        # ambiguity, not a measurement: returning the first would classify one
-        # model by another's row, and catalogue order would decide the answer.
-        verdicts = {
-            (
-                str(entry.get("mode") or "").lower(),
-                frozenset(str(e).lower() for e in entry.get("supported_endpoints") or ()),
-            )
+        # Rows that disagree on mode are a genuine ambiguity: returning the
+        # first would classify one model by another's row, so catalogue order
+        # would decide the answer.
+        modes = {str(entry.get("mode") or "").lower() for entry in rank}
+        if len(modes) != 1:
+            return None
+        # Rows that share a mode but list different endpoints keep their mode
+        # evidence (a video row must still stay out of text tiers); only the
+        # endpoint list is not a single trusted verdict, so it is dropped.
+        mode = modes.pop()
+        endpoints = {
+            frozenset(str(e).lower() for e in entry.get("supported_endpoints") or ())
             for entry in rank
         }
-        return rank[0] if len(verdicts) == 1 else None
+        return rank[0] if len(endpoints) == 1 else {"mode": mode}
     return None
 
 
