@@ -818,6 +818,19 @@ class SyncCursorCloudValidationTest(unittest.TestCase):
         self.assertEqual(result["added"], ["cloud-a"])
         self.assertEqual(result["removed"], [])
 
+    def test_a_non_utf8_previous_snapshot_is_an_empty_snapshot(self):
+        # Undecodable bytes are corrupt content, like malformed JSON: the
+        # function reports instead of raising UnicodeDecodeError.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_bytes(b"\xff\xfe\x00garbage")
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
     def test_unreadable_previous_snapshot_fails_closed_and_is_kept(self):
         # A transient read failure is not an empty baseline: reporting every id
         # as added and overwriting the file would erase the change history.
@@ -829,14 +842,14 @@ class SyncCursorCloudValidationTest(unittest.TestCase):
             path = home / "cursor-cloud-model-catalog.json"
             baseline = json.dumps({"items": [{"id": "old"}]})
             path.write_text(baseline)
-            original = Path.read_text
+            original = Path.read_bytes
 
             def unreadable(self, *args, **kwargs):
                 if self == path:
                     raise PermissionError(13, "Permission denied")
                 return original(self, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_text", unreadable):
+            with mock.patch.object(Path, "read_bytes", unreadable):
                 result = extra.sync_cursor_cloud(Client(), home)
             self.assertEqual(result, {"error": "cursor_cloud_snapshot_unreadable"})
             self.assertEqual(path.read_text(), baseline)
