@@ -121,6 +121,24 @@ class SweepMutationClient(FakeClient):
         return {"data": deepcopy(self.registry)}
 
 
+class StaleReplicaClient(SweepMutationClient):
+    """The first ``stale_gets`` readbacks come from a replica that has not reloaded."""
+
+    def __init__(self, rows, stale_info, *, stale_gets=1, **kwargs):
+        super().__init__(rows, **kwargs)
+        self.stale_info = stale_info
+        self.stale_gets = stale_gets
+
+    def get(self, path):
+        data = super().get(path)["data"]
+        if self.stale_gets > 0:
+            self.stale_gets -= 1
+            for entry in data:
+                if entry["model_info"]["id"] in self.stale_info:
+                    entry["model_info"] = deepcopy(self.stale_info[entry["model_info"]["id"]])
+        return {"data": data}
+
+
 def row(name, mid, blocked=False, marked=False, window=400000):
     info = {"id": mid, "mode": "chat", "blocked": blocked, "max_input_tokens": window}
     if marked:
@@ -1226,6 +1244,91 @@ class SweepTest(unittest.TestCase):
             self.assertEqual(actions[0]["detail"], "unresolved;other_block_owner")
             self.assertEqual(client.calls, [("GET", "/model/info", None)])
             self.assertIn('"b"', path.read_text())
+
+    def test_stale_replica_readback_does_not_undo_a_complete_block(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b")]
+            stale = {"b": {"id": "b", "mode": "chat", "blocked": True, "max_input_tokens": 400000}}
+            client = StaleReplicaClient(rows, stale)
+            slept = []
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"),
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=slept.append,
+            )
+            self.assertEqual(actions, [{"model": "g", "deployment": "b",
+                                        "action": "blocked", "reason": "unavailable_500"}])
+            self.assertEqual(slept, [0.5])
+            self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+            self.assertEqual(path.read_text().strip(), "{}")
+
+    def test_unconverged_readback_keeps_receipt_instead_of_compensating(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b")]
+            stale = {"b": {"id": "b", "mode": "chat", "blocked": True, "max_input_tokens": 400000}}
+            client = StaleReplicaClient(rows, stale, stale_gets=5)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"),
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual(actions, [{"model": "g", "deployment": "b", "action": "failed",
+                                        "detail": "metadata_unconfirmed;unresolved;readback_unconverged"}])
+            self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+            self.assertIn('"b"', path.read_text())
+
+    def test_stale_unblocked_readback_after_marker_failure_keeps_receipt_honest(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b")]
+            stale = {"b": {"id": "b", "mode": "chat", "blocked": False, "max_input_tokens": 400000}}
+            client = StaleReplicaClient(rows, stale, patch_error=500)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"),
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            # The retry sees the block, so it is compensated, not forgotten.
+            self.assertEqual(actions[0]["detail"], "metadata_500;block_rolled_back")
+            self.assertIn("/model/unblock", [call[1] for call in client.calls])
+            self.assertFalse(client.get("/model/info")["data"][1]["model_info"]["blocked"])
+            self.assertEqual(path.read_text().strip(), "{}")
+
+    def test_pending_receipt_is_not_cleared_by_one_stale_unblocked_readback(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+            rows = [row("g", "a"), row("g", "b", blocked=True)]
+            stale = {"b": {"id": "b", "mode": "chat", "blocked": False, "max_input_tokens": 400000}}
+            client = StaleReplicaClient(rows, stale)
+            actions = quarantine.sweep(
+                client, rows, [], lambda _: (True, "ok"),
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual(actions[0]["action"], "unblocked")
+            self.assertIn("/model/unblock", [call[1] for call in client.calls])
+            self.assertFalse(client.get("/model/info")["data"][1]["model_info"]["blocked"])
+
+    def test_settled_first_readback_never_sleeps(self):
+        rows = [row("g", "a"), row("g", "b", blocked=True, marked=True)]
+        slept = []
+        observed = quarantine._settled_readback(
+            SweepMutationClient(rows), "g", "b", lambda seen: seen.get("blocked"),
+            (0.5, 1.0), slept.append,
+        )
+        self.assertTrue(observed["blocked"])
+        self.assertEqual(slept, [])
+
+    def test_a_row_without_model_info_is_skipped_not_crashed(self):
+        rows = [row("g", "a"), row("g", "b"), {"model_name": "g"}]
+        rows[2]["litellm_params"] = {"model": "openai/g"}
+        client = SweepMutationClient(rows[:2])
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda _: (False, "unavailable_500"), apply=True,
+        )
+        self.assertEqual(actions, [
+            {"model": "g", "deployment": "b", "action": "blocked", "reason": "unavailable_500"},
+            {"model": "g", "action": "skipped", "reason": "no_deployment_id"},
+        ])
 
     def test_unwritable_receipt_prevents_block(self):
         with TemporaryDirectory() as tmp:
