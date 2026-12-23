@@ -297,3 +297,37 @@ class AuditVisionEvidenceTest(unittest.TestCase):
         self.assertTrue(evidence["vision-model"]["deployments"][0]["vision"])
         contract = contracts.text(tools=True, vision=True)
         self.assertEqual(contracts.verdict(contract, evidence["vision-model"]), [])
+
+    def test_audit_evidence_rejects_a_row_without_vision_and_reads_modalities(self):
+        from auto_router_pool import contracts
+
+        def chat_row(name, deployment, **info):
+            return {
+                "model_name": name,
+                "litellm_params": {"model": "openai/" + name},
+                "model_info": {
+                    "id": deployment,
+                    "mode": "chat",
+                    "tool_calling": {"status": "supported", "verified": True},
+                    **info,
+                },
+            }
+
+        rows = [
+            chat_row("text-only", "dep-t"),
+            chat_row("image-input", "dep-i", input_modalities=["text", "image"]),
+        ]
+        evidence = audit.evidence(audit.run(rows))
+        contract = contracts.text(tools=True, vision=True)
+
+        blind = evidence["text-only"]
+        self.assertIs(blind["deployments"][0]["vision"], False)
+        reasons = contracts.verdict(contract, blind)
+        self.assertEqual(
+            [r for r in reasons if r.startswith("vision_unsupported:")],
+            ["vision_unsupported:%s" % blind["deployments"][0]["deployment"]],
+        )
+
+        seeing = evidence["image-input"]
+        self.assertIs(seeing["deployments"][0]["vision"], True)
+        self.assertEqual(contracts.verdict(contract, seeing), [])
