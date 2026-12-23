@@ -27,7 +27,10 @@ MARKERS = ('"initialModels":[', '"models":[')
 # old cache entry is refetched instead of being read as "the fact is absent".
 # 4: reject nonfinite aggregate and task measurements on the routing path.
 # 5: retain task-scored rows that omit aggregate intelligenceIndex.
-CACHE_SCHEMA = 5
+# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``).
+#    A schema-5 entry already holds every published top-level number in
+#    ``numeric``, so it is upgraded in place (``_upgrade``) rather than refetched.
+CACHE_SCHEMA = 6
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -44,6 +47,66 @@ TASK_FIELDS = (
     "mkaClimbWsr", "automationBenchPartialScore",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
+
+
+def _task_key(row: dict, field: str) -> str | None:
+    """The row key that carries ``field``: exact spelling first, then any case.
+
+    AA renames a field's case without changing the eval (``frontierCode20`` ->
+    ``frontiercode20``), and an exact lookup turned that into "not measured".
+    """
+    if _finite(row.get(field)):
+        return field
+    folded = field.lower()
+    for key, value in row.items():
+        if isinstance(key, str) and key.lower() == folded and _finite(value):
+            return key
+    return field if field in row else None
+
+
+def _task_scores(row: dict) -> dict:
+    """Finite TASK_FIELDS scores stored under their canonical names."""
+    tasks = {}
+    for field in TASK_FIELDS:
+        key = _task_key(row, field)
+        if key is not None and _finite(row.get(key)):
+            tasks[field] = row[key]
+    return tasks
+
+
+def _absent_task_fields(row: dict) -> list[dict]:
+    """TASK_FIELDS the row does not publish under any spelling."""
+    published = {key.lower() for key in row if isinstance(key, str)}
+    return [{"path": field, "status": "absent"}
+            for field in TASK_FIELDS if field.lower() not in published]
+
+
+def _upgrade(entry: dict) -> None:
+    """Bring a schema-5 cache entry to the current schema without a fetch.
+
+    Schema 5 dropped a case-renamed task score from ``tasks`` but kept it in
+    ``numeric`` (every finite top-level field, as published), so the tasks are
+    recomputed from ``numeric``. Older schemas lack facts ``numeric`` cannot
+    supply and are left for ``refresh_stale`` to refetch.
+    """
+    if entry.get("schema", 1) != 5:
+        return
+    for variant in (entry.get("variants") or {}).values():
+        if not isinstance(variant, dict):
+            continue
+        tasks = {**_task_scores(variant.get("numeric") or {}), **(variant.get("tasks") or {})}
+        if tasks:
+            variant["tasks"] = tasks
+            if isinstance(variant.get("source"), dict):
+                variant["source"]["task_fields"] = sorted(tasks)
+        if isinstance(variant.get("field_inventory"), list):
+            variant["field_inventory"] = [
+                item for item in variant["field_inventory"]
+                if not (isinstance(item, dict) and item.get("path") in tasks
+                        and item.get("status") == "absent")
+            ]
+    # A fixed 5 -> 6 step: a later bump still refetches what this cannot supply.
+    entry["schema"] = 6
 
 
 class LayoutError(ValueError):
@@ -139,7 +202,7 @@ def numerical_population(html: str, *, source_url: str | None = None,
             "source_id": source_id,
             "numeric": {key: value for key, value in row.items() if _finite(value)},
             "numeric_fields": _numeric_fields(row),
-            "tasks": {field: row[field] for field in TASK_FIELDS if _finite(row.get(field))},
+            "tasks": _task_scores(row),
             "field_inventory": _field_inventory(row),
             "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
                        "payload_sha256": digest},
@@ -186,11 +249,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         index = model.get("intelligenceIndex")
         has_index = _finite(index)
         effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
-        tasks = {
-            field: model[field]
-            for field in TASK_FIELDS
-            if _finite(model.get(field))
-        }
+        tasks = _task_scores(model)
         if not has_index and not tasks:
             listed += 1
             continue
@@ -211,11 +270,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
             if _finite(value)
         }
         row_numeric_fields = _numeric_fields(model)
-        row_field_inventory = _field_inventory(model) + [
-            {"path": field, "status": "absent"}
-            for field in TASK_FIELDS
-            if field not in model
-        ]
+        row_field_inventory = _field_inventory(model) + _absent_task_fields(model)
         existing = variants.get(effort)
         if not has_index and existing is not None and _finite(existing.get("index")):
             merged_tasks = {**tasks, **(existing.get("tasks") or {})}
@@ -430,6 +485,9 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     answer", and this is where that is acted on. Only entries that cannot answer
     are fetched, so a cache at the current schema costs no traffic.
     """
+    for entry in (cache or {}).values():
+        if isinstance(entry, dict) and "variants" in entry:
+            _upgrade(entry)
     stale = [
         slug for slug, entry in (cache or {}).items()
         if isinstance(entry, dict)
@@ -458,6 +516,8 @@ def get_variants(
 ):
     """Return ``(variants, error)``; cached numbers are reused inside ``ttl``."""
     entry = cache.get(slug)
+    if isinstance(entry, dict) and "variants" in entry:
+        _upgrade(entry)
     if (
         not force
         and entry

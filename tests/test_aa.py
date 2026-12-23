@@ -204,6 +204,71 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
         self.assertNotIn("schema", cache["brand-2-sol"])
 
+    def test_task_fields_are_matched_regardless_of_published_case(self):
+        """AA renamed ``frontierCode20`` to ``frontiercode20``; the score is the same eval."""
+        row = dict(MODELS[0], frontiercode20=71.0, frontiercode=64.0,
+                   automationbenchPartialScore=0.5)
+        del row["automationBenchPartialScore"]
+        tasks = aa.parse_variants(page([row]), "brand-2-sol")["max"]["tasks"]
+        self.assertEqual(tasks["frontierCode20"], 71.0)
+        self.assertEqual(tasks["frontierCode"], 64.0)
+        self.assertEqual(tasks["automationBenchPartialScore"], 0.5)
+        self.assertNotIn("frontiercode20", tasks)
+        census = aa.numerical_population(page([row]))["population"]["brand-2-sol"]["max"]
+        self.assertEqual(census["tasks"]["frontierCode20"], 71.0)
+        # ``numeric`` keeps the publisher's spelling.
+        self.assertEqual(census["numeric"]["frontiercode20"], 71.0)
+
+    def test_exact_case_wins_over_another_spelling(self):
+        row = dict(MODELS[0], frontierCode20=80.0, frontiercode20=10.0)
+        tasks = aa.parse_variants(page([row]), "brand-2-sol")["max"]["tasks"]
+        self.assertEqual(tasks["frontierCode20"], 80.0)
+
+    def test_a_field_published_under_another_case_is_not_absent(self):
+        row = dict(MODELS[0], frontiercode20=71.0)
+        inventory = aa.parse_variants(page([row]), "brand-2-sol")["max"]["field_inventory"]
+        self.assertNotIn({"path": "frontierCode20", "status": "absent"}, inventory)
+        self.assertIn({"path": "mmmuPro", "status": "absent"}, inventory)
+
+    def test_task_fields_do_not_collide_when_case_is_folded(self):
+        self.assertEqual(len({f.lower() for f in aa.TASK_FIELDS}), len(aa.TASK_FIELDS))
+
+    def test_a_previous_schema_entry_recovers_tasks_from_numeric_without_a_fetch(self):
+        """Schema-5 rows kept ``frontiercode20`` in ``numeric`` only; no refetch is needed."""
+        cache = {"brand-2-sol": {"fetched": 10, "schema": 5, "variants": {"max": {
+            "index": 57.3, "in": 2, "out": 10,
+            "numeric": {"intelligenceIndex": 57.3, "frontiercode20": 71.0, "gpqa": 0.8},
+            "tasks": {"gpqa": 0.8},
+            "field_inventory": [{"path": "frontierCode20", "status": "absent"},
+                                {"path": "mmmuPro", "status": "absent"}],
+            "source": {"slug": "brand-2-sol", "task_fields": ["gpqa"]},
+        }}}}
+
+        def fetch(url):
+            raise AssertionError("a migratable entry must not be refetched")
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        entry = cache["brand-2-sol"]
+        self.assertEqual(entry["schema"], aa.CACHE_SCHEMA)
+        rung = entry["variants"]["max"]
+        self.assertEqual(rung["tasks"], {"gpqa": 0.8, "frontierCode20": 71.0})
+        self.assertEqual(rung["source"]["task_fields"], ["frontierCode20", "gpqa"])
+        self.assertEqual(rung["field_inventory"], [{"path": "mmmuPro", "status": "absent"}])
+        variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["tasks"]["frontierCode20"], 71.0)
+
+    def test_get_variants_migrates_a_previous_schema_entry_in_place(self):
+        cache = {"brand-2-sol": {"fetched": 10, "schema": 5, "variants": {"max": {
+            "index": 1, "numeric": {"frontiercode": 3.0}}}}}
+
+        def fetch(url):
+            raise AssertionError("no fetch")
+
+        variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["tasks"], {"frontierCode": 3.0})
+
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
         self.assertEqual(variants, {})
