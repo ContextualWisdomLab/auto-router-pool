@@ -807,6 +807,37 @@ class SyncCursorCloudValidationTest(unittest.TestCase):
         self.assertEqual(result["added"], ["cloud-a", "cloud-b"])
         self.assertEqual(result["removed"], ["old"])
 
+    def test_corrupt_previous_snapshot_is_an_empty_snapshot(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_text("{not json")
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
+    def test_previous_items_not_a_list_is_ignored(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        for value in (5, True, "x", {"id": "old"}):
+            with self.subTest(items=value), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                (home / "cursor-cloud-model-catalog.json").write_text(
+                    json.dumps({"items": value})
+                )
+                result = extra.sync_cursor_cloud(Client(), home)
+                self.assertEqual(result["added"], ["cloud-a"])
+                self.assertEqual(result["removed"], [])
+
+    def test_error_status_is_a_fixed_token_not_upstream_text(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"error_status": "Service Unavailable <script>"}
+        self.assertEqual(self._snapshot(Client()), {"error": "http_error"})
+
     def test_previous_catalog_not_a_dict_is_ignored(self):
         class Client:
             def get(self, path, timeout=None):

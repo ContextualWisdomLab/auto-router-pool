@@ -131,8 +131,11 @@ def sync_cursor_cloud(client, home: Path) -> dict:
     payload = client.get(CURSOR_CLOUD_PATH)
     if not isinstance(payload, dict):
         return {"error": "invalid_cursor_cloud_catalog"}
-    if payload.get("error_status") is not None:
-        return {"error": f"http_{payload['error_status']}"}
+    status = payload.get("error_status")
+    if status is not None:
+        # The upstream text is untrusted: reflect only a fixed token.
+        return {"error": "http_" + str(status) if isinstance(status, int) and 100 <= status <= 599
+                else "http_error"}
     items = payload.get("items")
     if not isinstance(items, list) or not items:
         return {"error": "invalid_cursor_cloud_catalog"}
@@ -148,10 +151,17 @@ def sync_cursor_cloud(client, home: Path) -> dict:
     if len(ids) != len(set(ids)):
         return {"error": "duplicate_cursor_cloud_model_ids"}
     path = home / "cursor-cloud-model-catalog.json"
-    previous = json.loads(path.read_text()) if path.exists() else {}
-    if not isinstance(previous, dict):
-        previous = {}
-    old = {item.get("id") for item in (previous.get("items") or []) if isinstance(item, dict)}
+    previous = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text())
+        except (OSError, ValueError):
+            loaded = None
+        if isinstance(loaded, dict):
+            previous = loaded
+    raw_items = previous.get("items")
+    old = {item.get("id") for item in raw_items if isinstance(item, dict)} \
+        if isinstance(raw_items, list) else set()
     new = set(ids)
     atomic(path, {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
