@@ -56,6 +56,11 @@ OP_OUTPUT = {
     VIDEOS: VIDEO,
 }
 
+# Image operations a deployment may name beside chat. On such a deployment an
+# ``image`` request parameter can be the generation or edit input, so it is no
+# evidence that chat accepts an image.
+IMAGE_ENDPOINTS = frozenset({IMAGES, "/v1/images/edits", "/v1/images/variations"})
+
 MODE_ENDPOINTS = {
     "chat": CHAT,
     "embedding": EMBEDDINGS,
@@ -190,22 +195,31 @@ def advertised_claim(info: dict) -> dict | None:
 def supports_vision(info: dict) -> bool:
     """Whether deployment metadata declares image/vision input support.
 
-    Any one source is evidence: the ``supports_vision`` flag, ``image`` in
-    ``input_modalities``, or an explicit ``image`` token in
-    ``supported_parameters``/``supported_openai_params``.
+    ``supports_vision is True`` or ``image`` in ``input_modalities`` is direct
+    evidence. An ``image`` token in ``supported_parameters`` or
+    ``supported_openai_params`` is secondary evidence only: it counts when the
+    flag is not explicitly ``False``, no input modality is declared, and the
+    deployment names no image generation or edit endpoint, where the same
+    token can be the generation input rather than a vision input.
     """
     def tokens(key: str) -> set[str]:
+        """Normalised lower-cased items from one list-valued metadata field."""
         values = info.get(key)
         if not isinstance(values, (list, tuple, set)):
             return set()
         return {str(item).strip().lower() for item in values if item}
 
-    return bool(
-        info.get("supports_vision") is True
-        or "image" in tokens("input_modalities")
-        or "image" in tokens("supported_parameters")
-        or "image" in tokens("supported_openai_params")
-    )
+    flag = info.get("supports_vision")
+    if flag is True or IMAGE in tokens("input_modalities"):
+        return True
+    if (
+        flag is False
+        or info.get("input_modalities")
+        or IMAGES in _endpoints(info)
+        or IMAGE_ENDPOINTS & tokens("supported_endpoints")
+    ):
+        return False
+    return IMAGE in tokens("supported_parameters") | tokens("supported_openai_params")
 
 
 def deployment(row: dict) -> dict:
