@@ -2005,6 +2005,26 @@ class CapacityReportTest(unittest.TestCase):
             {"a": (10.0, 100.0), "b": (0.0, 0.0), "c": (7.0, 0.0)},
         )
 
+    def test_cooled_deployments_add_no_capacity(self):
+        rows = cli.unavailable_rows(self.ROWS, {"a1"})
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertNotIn("blocked", self.ROWS[0]["model_info"])
+        self.assertEqual(cli.group_capacity(rows, ["a"]), {"a": (0.0, 0.0)})
+        self.assertEqual(cli.unavailable_rows(self.ROWS, ()), self.ROWS)
+
+    def test_a_policy_named_only_in_the_env_file_stops_the_run(self):
+        with TemporaryDirectory() as home:
+            env = Path(home) / "env"
+            env.write_text("AUTO_POOL_POLICY=/late.json\n", encoding="utf-8")
+            args = cli.parse_args(["--env-file", str(env), "--home", home])
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False), redirect_stdout(out):
+                os.environ.pop("AUTO_POOL_POLICY", None)
+                with mock.patch.object(cli.policy_module, "SOURCE", None):
+                    code = cli.run(args)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["error"], "policy_unloaded")
+
     def test_before_and_after_name_blocked_and_unmeasured(self):
         report = cli.capacity_report(
             self.ROWS,

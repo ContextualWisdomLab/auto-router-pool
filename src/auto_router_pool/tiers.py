@@ -523,7 +523,7 @@ def _compact(tier_map: dict) -> dict:
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
          gaps=None, router="auto", tier=FRONTIER, evidence=None, excluded=None,
          merged=None, unavailable=(), effort_support=None, capacity=None,
-         relaxations=None, floors=None):
+         relaxations=None, floors=None, quality_floors=None):
     """Top tier: equal-score placement, widened only by a reported relaxation.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -581,13 +581,17 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
         admit=_admits(router, tier, evidence, excluded, unavailable),
         effort_support=effort_support,
     )
-    kept = [(model, effort) for model, effort, _ in placed["entries"]]
+    # Roles may share a model, so the placement can name it more than once;
+    # the tier is short when it has fewer *distinct* members than the policy.
+    kept = list(dict.fromkeys(
+        (model, effort) for model, effort, _ in placed["entries"]
+    ))
     want = _POLICY.tier_min_members
     if len(kept) < want:
         kept = _relax_top(
             models, ladders, band, mix, free_models, asked, router, tier,
             evidence, unavailable, effort_support, capacity, relaxations, kept,
-            floors,
+            floors, quality_floors,
         )
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
         gap = {
@@ -615,22 +619,32 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
 
 def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
                evidence, unavailable, effort_support, capacity, relaxations,
-               kept, floors=None):
+               kept, floors=None, quality_floors=None):
     """Widen a short frontier placement with the elastic membership program.
 
-    The floor is the placement's own: the best measured coordinate among the
-    role models minus one measured step. The whole roster competes for the
-    remaining places, under the same contract and availability rows; the
-    frontier has no ceiling. The floor may relax only down to the strongest
-    anchor in ``floors`` (the tier beneath the frontier); without one it does
-    not relax at all. The relaxation is reported like a floored tier's.
+    The floor is the placement's own, taken over the same candidates the
+    strict ``place`` admitted: role models that pass the tier's contract and
+    availability rows and carry a measured price (or are free), at their best
+    measured coordinate minus one measured step. The whole roster competes for
+    the remaining places under the same rows; the frontier has no ceiling.
+    The floor may relax only down to the strongest anchor in ``floors`` (the
+    tier beneath the frontier); without one it does not relax at all, and an
+    operator ``quality_floors`` value is never relaxed. The receipt is written
+    whenever the program relaxed something or fell short, so a frontier that
+    could not widen still says why.
     """
     from .assign import _rungs, _scores, bands_for
 
     dimensions = list(asked) if asked else ["intel"]
+    admit = _admits(router, tier, evidence, None, unavailable)
+    blocked = set(unavailable or ())
+    free = set(free_models or ())
     rungs = [
-        rung for model in models for rung in _rungs((ladders or {}).get(model) or {})
+        rung for model in models
+        if model not in blocked and not (admit is not None and admit(model))
+        for rung in _rungs((ladders or {}).get(model) or {})
         if all(name in _scores(rung) for name in dimensions)
+        and (rung.get("price_measured", True) or model in free)
     ]
     if not rungs:
         return kept
@@ -641,20 +655,22 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
     }
     relaxation = relax_members(
         ladders, floor if asked else floor["intel"], mix,
-        admit=_admits(router, tier, evidence, None, unavailable),
+        admit=admit,
         unavailable=unavailable, effort_support=effort_support,
         want=_POLICY.tier_min_members, capacity=capacity,
         scale=steps, fixed=kept,
         limit=_cut_floor_below(
             floors, None, floor if asked else floor["intel"], inclusive=True,
         ),
+        hard=quality_floors, free_models=free_models,
     )
     widened = relaxation["members"]
-    if len(widened) <= len(kept):
-        return kept
+    final = (
+        _order_like_members(widened, ladders, mix, free_models)
+        if len(widened) > len(kept) else kept
+    )
     if relaxations is not None and (
         relaxation["relaxations"] or relaxation["unrelaxable"]
-        or len(widened) > len(kept)
     ):
         relaxations.append({
             "program": "tier_membership",
@@ -663,11 +679,11 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
             "role": "frontier",
             "status": relaxation["status"],
             "want": relaxation["want"],
-            "members": [model for model, _ in widened],
-            "relaxed": relaxation["relaxations"],
+            "members": [model for model, _ in final],
+            "relaxed": relaxation["relaxations"] if final is not kept else [],
             "unrelaxable": relaxation["unrelaxable"],
         })
-    return _order_like_members(widened, ladders, mix, free_models)
+    return final
 
 
 def unit_count(units: dict, model: str) -> int:
@@ -790,14 +806,14 @@ def redundant(
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
               gaps=None, router="auto", evidence=None, excluded=None,
               merged=None, unavailable=(), effort_support=None, capacity=None,
-              relaxations=None, floors=None):
+              relaxations=None, floors=None, quality_floors=None):
     """Compile the frontier tier from premium, primary and runner-up roles with admission evidence."""
     return _top(
         ("premium", "primary", "runner_up"),
         {"premium": premium, "primary": primary, "runner_up": runner_up},
         ladders, band, None, free_models, gaps, router, FRONTIER,
         evidence, excluded, merged, unavailable, effort_support,
-        capacity, relaxations, floors,
+        capacity, relaxations, floors, quality_floors,
     )
 
 
@@ -961,6 +977,20 @@ def _cut_floor_below(floors: dict, role: str | None, floor,
                 below.append(float(candidate))
         result[dimension] = float(value) - max(below) if below else 0.0
     return result
+
+
+def _relaxable(limit: dict, slack) -> dict:
+    """The floor relaxation left once the measured slack is already spent.
+
+    ``relax_membership`` measures a shortfall from ``floor - slack``, so the
+    anchor bound (``floor - anchor_below``) must lose the slack the strict
+    program already gave; otherwise the two add up past the anchor.
+    """
+    room = slack if isinstance(slack, dict) else {"intel": slack or 0.0}
+    return {
+        dimension: max(0.0, bound - float(room.get(dimension) or 0.0))
+        for dimension, bound in limit.items()
+    }
 
 
 def _order_like_members(entries, ladders: dict, mix, free_models=()) -> list:
@@ -1180,8 +1210,10 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 admit=_admits(name, tier, evidence, None, unavailable),
                 unavailable=unavailable, effort_support=effort_support,
                 want=_POLICY.tier_min_members, capacity=capacity, scale=scale,
-                fixed=picked, limit=_cut_floor_below(floors, role, floor),
-                hard=quality_floors,
+                fixed=picked, limit=_relaxable(
+                    _cut_floor_below(floors, role, floor), slack,
+                ),
+                hard=quality_floors, free_models=free_models,
             )
             if len(relaxation["members"]) > len(picked):
                 picked = _order_like_members(relaxation["members"], ladders, mix, free_models)
@@ -1280,6 +1312,7 @@ def auto_tiers(
     capacity=None,
     relaxations=None,
     floors=None,
+    quality_floors=None,
 ):
     """Build compact custom auto-tier seeds from role models, light models and media groups."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
@@ -1293,7 +1326,7 @@ def auto_tiers(
         FRONTIER: _frontier(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
             evidence, None, merged, unavailable, effort_support,
-            capacity, relaxations, floors,
+            capacity, relaxations, floors, quality_floors,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -1545,6 +1578,7 @@ def routers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
             specialized, free_models, gaps, evidence, merged, unavailable, effort_support,
             capacity, relaxations, (task_floors or {}).get("auto", floors),
+            quality_floors,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),

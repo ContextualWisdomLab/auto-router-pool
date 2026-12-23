@@ -414,9 +414,10 @@ def usable_capacity(rows, groups, headroom: float | None = None) -> dict:
     keep), so it contributes nothing. A deployment with no stated or measured
     rate is *unmeasured*, not unlimited: it is listed in ``unmeasured`` and adds
     zero, so the figure never exceeds what some provider has proven or stated.
-    A rate is read from ``model_info`` and from ``litellm_params`` (LiteLLM
-    enforces either as the deployment's ceiling), taking the larger. Blocked
-    and unmeasured deployments are listed by id, so the report names them.
+    A rate is read from ``model_info`` and from ``litellm_params``: LiteLLM
+    enforces either as the deployment's ceiling, so when both state one the
+    smaller is the one that binds. Blocked and unmeasured deployments are
+    listed by id, so the report names them.
     ``headroom`` (``policy.capacity_headroom``) scales the total and rounds
     down, because a planning figure above a proven rate is a self-inflicted 429.
     """
@@ -439,12 +440,16 @@ def usable_capacity(rows, groups, headroom: float | None = None) -> dict:
         key = _allowance_key(row)
         rated = False
         for field in ("rpm", "tpm"):
-            for value in (info.get(field), params.get(field)):
-                if (isinstance(value, (int, float)) and not isinstance(value, bool)
-                        and value > 0):
-                    rated = True
-                    slot = best.setdefault(key, {"rpm": 0.0, "tpm": 0.0})
-                    slot[field] = max(slot[field], float(value))
+            stated = [
+                float(value) for value in (info.get(field), params.get(field))
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > 0
+            ]
+            if not stated:
+                continue
+            rated = True
+            slot = best.setdefault(key, {"rpm": 0.0, "tpm": 0.0})
+            slot[field] = max(slot[field], min(stated))
         if not rated:
             unmeasured.append(identity)
     total = {
