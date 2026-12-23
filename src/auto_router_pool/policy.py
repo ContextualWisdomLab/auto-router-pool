@@ -36,7 +36,9 @@ Defaults and why:
 ``tier_min_members`` 2
     Members the membership relaxation aims for before it stops widening a tier.
 ``min_tiers`` 2 / ``max_tiers`` 8 / ``min_tier_definitions`` 2
-    LiteLLM's custom tier contract: it rejects fewer than two definitions.
+    LiteLLM's custom tier contract: it rejects fewer than two definitions and
+    more than eight tiers. An operator may tighten these bounds, never loosen
+    them past what the engine accepts (``ENGINE_*`` below).
 ``exploration_report_candidates`` 2
     Unmeasured candidates listed per router in the discovery receipt.
 """
@@ -48,6 +50,9 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 ENV = "AUTO_POOL_POLICY"
+# What the gateway engine itself accepts; a policy may only tighten these.
+ENGINE_MIN_TIERS = 2
+ENGINE_MAX_TIERS = 8
 
 
 class PolicyError(ValueError):
@@ -98,6 +103,11 @@ class Policy:
                 or not 0 < float(headroom) <= 1):
             raise PolicyError("capacity_headroom must be in (0, 1]")
         object.__setattr__(self, "capacity_headroom", float(headroom))
+        for name in ("min_tiers", "min_tier_definitions"):
+            if getattr(self, name) < ENGINE_MIN_TIERS:
+                raise PolicyError(f"{name} must be >= {ENGINE_MIN_TIERS} (engine minimum)")
+        if self.max_tiers > ENGINE_MAX_TIERS:
+            raise PolicyError(f"max_tiers must be <= {ENGINE_MAX_TIERS} (engine maximum)")
         if self.max_tiers < self.min_tiers:
             raise PolicyError("max_tiers must be >= min_tiers")
 
@@ -137,4 +147,23 @@ def load(path: str | os.PathLike | None = None) -> Policy:
     return from_mapping(values)
 
 
+# The file the import-time policy came from (``None``: the defaults).
+SOURCE: str | None = os.environ.get(ENV) or None
 CURRENT = load()
+
+
+def check_environment() -> None:
+    """Refuse a policy that was named only after the planner was imported.
+
+    The thresholds are read once, when ``policy`` is imported, and copied into
+    module constants (``limits.MIN_TURNS``, ``tiers.MIN_TIERS``). A variable
+    that first appears later -- for example from ``--env-file`` -- would be
+    silently ignored and the plan would run on the defaults, so the CLI calls
+    this after loading its environment and stops with ``PolicyError``.
+    """
+    named = os.environ.get(ENV) or None
+    if named != SOURCE:
+        raise PolicyError(
+            f"{ENV} changed after import ({SOURCE!r} -> {named!r}); "
+            "set it in the process environment, not only in --env-file"
+        )

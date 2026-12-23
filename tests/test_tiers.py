@@ -737,7 +737,13 @@ class FrontierRelaxationTest(unittest.TestCase):
             relaxations=relaxations,
         )
         self.assertEqual(routers["auto"][tiers.FRONTIER], [("top", "max")])
-        self.assertFalse([item for item in relaxations if item["tier"] == tiers.FRONTIER])
+        # The shortfall is still reported, with the rule that stopped it.
+        receipt = next(item for item in relaxations if item["tier"] == tiers.FRONTIER)
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertEqual(receipt["members"], ["top"])
+        self.assertEqual(receipt["relaxed"], [])
+        self.assertEqual(receipt["unrelaxable"][0]["short_by"], 1)
+        self.assertIn("floor_limit:intel", receipt["unrelaxable"][0]["reasons"])
 
     def test_frontier_widens_down_to_the_premium_anchor(self):
         ladders = {
@@ -756,6 +762,54 @@ class FrontierRelaxationTest(unittest.TestCase):
         self.assertEqual(receipt["role"], "frontier")
         self.assertEqual(receipt["relaxed"][0]["constraint"], "floor:intel")
         self.assertAlmostEqual(receipt["relaxed"][0]["amount"], 5.0)
+
+    def test_frontier_widening_respects_operator_quality_floors(self):
+        ladders = {
+            "top": {"max": {"index": 60.0, "in": 1.0, "out": 1.0,
+                            "dims": {"intel": 60.0, "safety": 9.0}}},
+            "next": {"max": {"index": 55.0, "in": 1.0, "out": 1.0,
+                             "dims": {"intel": 55.0, "safety": 1.0}}},
+            "low": ladder(max=30.0),
+        }
+        relaxations = []
+        kept = tiers._relax_top(
+            ["top"], ladders, None, None, (), None, "auto", tiers.FRONTIER,
+            None, (), None, None, relaxations, [("top", "max")],
+            floors={"premium": 52.0, "budget": 30.0},
+            quality_floors={"safety": 5.0},
+        )
+        self.assertEqual(kept, [("top", "max")])
+        self.assertIn("quality_floor:safety", relaxations[0]["unrelaxable"][0]["reasons"])
+
+    def test_frontier_floor_ignores_a_contract_rejected_role_model(self):
+        # The rejected premium (90) must not set the frontier floor: the floor
+        # comes from the admitted primary (80), so a 65 model can join down to
+        # the 60 budget anchor.
+        ladders = {
+            "rejected": ladder(max=90.0), "primary": ladder(max=80.0),
+            "mid": ladder(max=65.0),
+        }
+        evidence = {"rejected": None}
+        relaxations = []
+        with mock.patch.object(
+            tiers, "_admits",
+            return_value=lambda model: ["contract"] if model == "rejected" else [],
+        ):
+            kept = tiers._relax_top(
+                ["rejected", "primary"], ladders, None, None, (), None, "auto",
+                tiers.FRONTIER, evidence, (), None, None, relaxations,
+                [("primary", "max")], floors={"budget": 60.0},
+            )
+        self.assertEqual(sorted(model for model, _ in kept), ["mid", "primary"])
+        self.assertAlmostEqual(relaxations[0]["relaxed"][0]["amount"], 15.0)
+
+    def test_derived_relaxation_does_not_stack_slack_past_the_anchor(self):
+        # floor 90, measured slack 5, anchor below 80: the strict program
+        # already reaches 85, so the relaxation may add only 5 more -- a 77
+        # model stays out even though 90 - 5 - 77 = 8 < 10.
+        self.assertEqual(tiers._relaxable({"intel": 10.0}, 5.0), {"intel": 5.0})
+        self.assertEqual(tiers._relaxable({"code": 3.0}, {"code": 5.0}), {"code": 0.0})
+        self.assertEqual(tiers._relaxable({"code": 3.0}, {}), {"code": 3.0})
 
     def test_frontier_without_a_rated_role_model_is_left_alone(self):
         ladders = {"top": ladder(max=60.0), "other": ladder(max=59.0)}

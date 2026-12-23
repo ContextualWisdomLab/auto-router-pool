@@ -320,6 +320,64 @@ class RelaxMembersTest(unittest.TestCase):
         })
 
 
+class RelaxMembersStrictParityTest(unittest.TestCase):
+    """The widened program admits nothing the strict ``members`` would ban."""
+
+    MIX = {"in": 1.0, "out": 1.0}
+
+    def test_unmeasured_price_is_banned_unless_free(self):
+        ladders = {
+            "anchor": _ladder(60.0),
+            "unpriced": {"max": {"index": 59.0}},
+            "freebie": {"max": {"index": 58.0}},
+        }
+        report = assign.relax_members(ladders, 59.5, self.MIX, want=3)
+        names = [m for m, _ in report["members"]]
+        self.assertNotIn("unpriced", names)
+        self.assertNotIn("freebie", names)
+        self.assertIn("missing_measure", report["unrelaxable"][0]["reasons"])
+        report = assign.relax_members(
+            ladders, 59.5, self.MIX, want=3, free_models={"freebie"},
+        )
+        self.assertIn("freebie", [m for m, _ in report["members"]])
+        self.assertNotIn("unpriced", [m for m, _ in report["members"]])
+
+    def test_free_member_keeps_its_price_cap_exemption(self):
+        ladders = {
+            "free-a": _ladder(60.0, cin=100.0, cout=100.0),
+            "b": _ladder(59.0, cin=0.1, cout=0.1),
+        }
+        report = assign.relax_members(
+            ladders, 59.5, self.MIX, caps=(1.0, 1.0), want=2,
+            free_models={"free-a"}, fixed=[("free-a", "max")],
+        )
+        self.assertIn(("free-a", "max"), report["members"])
+        self.assertNotIn("price_cap", [e["constraint"] for e in report["relaxations"]])
+
+    def test_indexless_task_member_stays_a_column(self):
+        ladders = {
+            "task-only": {"max": {"index": None, "in": 1.0, "out": 1.0,
+                                  "dims": {"code": 70.0}}},
+            "b": _ladder(50.0, dims={"code": 65.0}),
+            "c": _ladder(50.0, dims={"code": 66.0}),
+        }
+        report = assign.relax_members(
+            ladders, {"code": 68.0}, self.MIX, want=2,
+            fixed=[("task-only", "max")], limit={"code": 8.0},
+        )
+        self.assertIn(("task-only", "max"), report["members"])
+        self.assertEqual(len(report["members"]), 2)
+
+    def test_aggregate_floor_still_rejects_indexless_rungs(self):
+        ladders = {
+            "task-only": {"max": {"index": None, "in": 1.0, "out": 1.0,
+                                  "dims": {"code": 70.0}}},
+            "a": _ladder(60.0),
+        }
+        report = assign.relax_members(ladders, 59.0, self.MIX, want=2)
+        self.assertEqual(report["members"], [("a", "max")])
+
+
 class UsableCapacityTest(unittest.TestCase):
     @staticmethod
     def row(name, ident, credential="k1", model=None, rpm=None, tpm=None,
@@ -361,10 +419,18 @@ class UsableCapacityTest(unittest.TestCase):
         self.assertEqual(figure["unmeasured"], ["bare"])
 
     def test_rate_stated_on_litellm_params_counts(self):
-        rows = [self.row("g", "1", params={"rpm": 40}), self.row("g", "2", tpm=7, params={"tpm": 9})]
+        rows = [self.row("g", "1", params={"rpm": 40})]
         figure = limits.usable_capacity(rows, ["g"])
-        self.assertEqual((figure["rpm"], figure["tpm"]), (40, 9))
+        self.assertEqual(figure["rpm"], 40)
         self.assertEqual(figure["unmeasured"], [])
+
+    def test_the_smaller_of_two_stated_ceilings_binds(self):
+        # LiteLLM enforces either value as the ceiling, so planning on the
+        # larger would overstate what the deployment can actually take.
+        for info, params in ((1000, 5000), (5000, 1000)):
+            with self.subTest(info=info, params=params):
+                rows = [self.row("g", "1", tpm=info, params={"tpm": params})]
+                self.assertEqual(limits.usable_capacity(rows, ["g"])["tpm"], 1000)
 
     def test_headroom_scales_down(self):
         rows = [self.row("g", "1", rpm=9, tpm=99)]

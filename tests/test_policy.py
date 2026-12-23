@@ -30,8 +30,9 @@ class PolicyValidationTest(unittest.TestCase):
             "capacity_bucket_seconds": [0, -1, 1.5, True],
             "tier_min_units": [0],
             "tier_min_members": [0],
-            "min_tiers": [0],
-            "min_tier_definitions": [0],
+            "min_tiers": [0, 1],
+            "min_tier_definitions": [0, 1],
+            "max_tiers": [9],
             "capacity_min_minutes": [-1, 2.0],
             "capacity_min_turns": [-1],
             "exploration_report_candidates": [-1, False],
@@ -53,6 +54,14 @@ class PolicyValidationTest(unittest.TestCase):
     def test_tier_count_range_must_be_ordered(self):
         with self.assertRaisesRegex(PolicyError, "max_tiers"):
             Policy(min_tiers=5, max_tiers=4)
+
+    def test_engine_bounds_may_be_tightened_not_loosened(self):
+        tight = Policy(min_tiers=3, max_tiers=6, min_tier_definitions=3)
+        self.assertEqual((tight.min_tiers, tight.max_tiers), (3, 6))
+        with self.assertRaisesRegex(PolicyError, "min_tier_definitions must be >= 2"):
+            Policy(min_tier_definitions=1)
+        with self.assertRaisesRegex(PolicyError, "max_tiers must be <= 8"):
+            Policy(max_tiers=9)
 
     def test_headroom_is_stored_as_a_float(self):
         self.assertIsInstance(Policy(capacity_headroom=1).capacity_headroom, float)
@@ -120,6 +129,23 @@ class PolicyLoadTest(unittest.TestCase):
                 policy.load(self.write(folder, {"tier_min_units": 0}))
 
 
+class CheckEnvironmentTest(unittest.TestCase):
+    def test_unchanged_environment_passes(self):
+        with mock.patch.object(policy, "SOURCE", "/p.json"), \
+                mock.patch.dict(os.environ, {policy.ENV: "/p.json"}):
+            policy.check_environment()
+        with mock.patch.object(policy, "SOURCE", None), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(policy.ENV, None)
+            policy.check_environment()
+
+    def test_a_policy_named_after_import_is_refused(self):
+        with mock.patch.object(policy, "SOURCE", None), \
+                mock.patch.dict(os.environ, {policy.ENV: "/late.json"}):
+            with self.assertRaisesRegex(PolicyError, "env-file"):
+                policy.check_environment()
+
+
 # Literals a planner may compare against: binary-variable rounding and the
 # scipy MILP status code for "infeasible". Neither is a quality threshold.
 ALLOWED_COMPARISONS = {
@@ -134,7 +160,12 @@ THRESHOLD_ARGS = {"band", "tolerance", "slack", "limit", "want", "spread"}
 
 
 def _literal(node) -> float | None:
-    """The numeric value of a literal node, or ``None`` for anything else."""
+    """The numeric value of a literal node (signed or not), else ``None``."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = _literal(node.operand)
+        if inner is None:
+            return None
+        return -inner if isinstance(node.op, ast.USub) else inner
     if (isinstance(node, ast.Constant) and isinstance(node.value, (int, float))
             and not isinstance(node.value, bool)):
         return float(node.value)
@@ -189,6 +220,12 @@ class NoWrittenDownBandTest(unittest.TestCase):
                         if arg.arg in THRESHOLD_ARGS and value not in (None, 0.0, 1.0):
                             found.append(f"{module}:{node.name}:{arg.arg}={value}")
         self.assertEqual(found, [])
+
+    def test_signed_literals_are_literals(self):
+        self.assertEqual(_literal(ast.parse("-3", mode="eval").body), -3.0)
+        self.assertEqual(_literal(ast.parse("+2.5", mode="eval").body), 2.5)
+        self.assertIsNone(_literal(ast.parse("-x", mode="eval").body))
+        self.assertIsNone(_literal(ast.parse("not 3", mode="eval").body))
 
     def test_no_comparison_against_a_written_down_threshold(self):
         found = []

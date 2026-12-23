@@ -1431,13 +1431,16 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                   slack: float | dict = 0.0, ceiling=None, admit=None,
                   unavailable=(), effort_support=None, want: int = 1,
                   capacity=None, scale=None, fixed=(), limit=None,
-                  hard=None) -> dict:
+                  hard=None, free_models=()) -> dict:
     """``members`` widened by the smallest reported relaxation, when it is short.
 
     The columns and their bans are exactly those of ``members``: a model the
     tier's contract rejects, a group with no live deployment, an effort the
-    provider does not support and a rung missing a required measurement are
-    fixed at zero and never relaxed (they are safety rows). The relaxable rows,
+    provider does not support, a rung missing a required measurement and a
+    non-free rung with no measured price are fixed at zero and never relaxed
+    (they are safety rows). Index-less rungs are columns exactly when
+    ``members`` would admit them (a task-vector floor), and a free model keeps
+    the strict pass's exemption from the price cap. The relaxable rows,
     in the order they are given up, are the score cell's ceiling, then the
     tier's price-per-index cap (dropped as a whole, because it is cost policy),
     then the quality floor (``optimize.relax_membership``). ``fixed`` members
@@ -1453,6 +1456,8 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
     top = None if ceiling is None else _vector(ceiling)
     unavailable = set(unavailable or ())
     capacity = capacity or {}
+    free_set = set(free_models or ())
+    indexless_ok = "intel" not in asked
 
     def columns(with_caps: bool) -> list:
         """Every rung as a relaxation column, banned by the safety rows."""
@@ -1466,18 +1471,22 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
             elif admit is not None and admit(name):
                 model_ban = "contract"
             supported = (effort_support or {}).get(name)
-            for rung in _rungs(variants or {}):
+            free = name in free_set
+            for rung in _rungs(variants or {}, allow_indexless=indexless_ok):
                 ban = model_ban
+                index = rung.get("index") or 0
                 if ban is None and supported is not None and rung["effort"] not in supported:
                     ban = "unsupported_effort"
+                if ban is None and not rung.get("price_measured", True) and not free:
+                    ban = "missing_measure"
                 if ban is None:
                     measured = _scores(rung)
                     for dimension, value in sorted((hard or {}).items()):
                         if dimension not in measured or measured[dimension] < value:
                             ban = f"quality_floor:{dimension}"
                             break
-                if ban is None and with_caps and caps and (
-                    rung["index"] <= 0 or not _within_caps(rung, caps)
+                if ban is None and with_caps and caps and not (free and index > 0) and (
+                    index <= 0 or not _within_caps(rung, caps)
                 ):
                     ban = "price_cap"
                 out.append(optimize.Rung(
