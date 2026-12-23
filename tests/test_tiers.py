@@ -825,6 +825,22 @@ class FrontierRelaxationTest(unittest.TestCase):
         self.assertNotIn("weak", [model for model, _ in report["members"]])
         self.assertIn("floor_limit:intel", report["unrelaxable"][0]["reasons"])
 
+    def test_relaxed_order_prices_an_indexless_member_by_its_measured_cost(self):
+        # A task-vector tier admits a rung with no aggregate index. The relaxed
+        # order must use that rung's own measured price like the strict order
+        # does, not read it as infinitely expensive and push it behind a dearer
+        # indexed member.
+        ladders = {
+            "cheap": {"max": {"index": None, "in": 1.0, "out": 1.0,
+                              "dims": {"code": 70.0}}},
+            "dear": {"max": {"index": 90.0, "in": 20.0, "out": 20.0,
+                             "dims": {"code": 80.0}}},
+        }
+        ordered = tiers._order_like_members(
+            [("dear", "max"), ("cheap", "max")], ladders, {"in": 1.0, "out": 1.0},
+        )
+        self.assertEqual(ordered, [("cheap", "max"), ("dear", "max")])
+
     def test_frontier_without_a_rated_role_model_is_left_alone(self):
         ladders = {"top": ladder(max=60.0), "other": ladder(max=59.0)}
         kept = tiers._relax_top(
