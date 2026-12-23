@@ -469,19 +469,48 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("hero", code)
         self.assertNotIn("weak", code)
 
-    def test_an_unfillable_tier_is_withheld_and_says_why(self):
-        # Nothing on this roster reaches the primary/premium floors, so those
-        # tiers are withheld and the floor that nothing met is reported. There is
-        # no template to stand in for a measured membership.
+    def test_a_short_tier_widens_by_the_smallest_reported_relaxation(self):
+        # Nothing reaches the primary floor (60), but the budget anchor (30)
+        # sits below it, so the code tier relaxes its floor just far enough to
+        # hold a fallback list (to 40, the second-best model) and reports the
+        # amount instead of being withheld.
         ladders = {
             "p": ladder(max=40.0), "m": ladder(max=45.0),
             "b": ladder(max=30.0), "r": ladder(max=35.0),
         }
-        gaps = []
+        gaps, relaxations = [], []
         routers = tiers.routers(
             "p", "m", "b", "r", (), ladders=ladders, band=3.0,
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
-            gaps=gaps,
+            gaps=gaps, relaxations=relaxations,
+        )
+        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
+        self.assertEqual(sorted(code), ["m", "p"])
+        receipt = next(
+            item for item in relaxations
+            if item["router"] == "auto" and item["tier"] == tiers.T_CODE
+        )
+        self.assertEqual(receipt["role"], "primary")
+        self.assertEqual(receipt["want"], 2)
+        floor = [entry for entry in receipt["relaxed"]
+                 if entry["constraint"] == "floor:intel"]
+        # One rung per model means no measured resolution, so no slack: the
+        # amount is the floor (60) minus the weaker admitted model (40).
+        self.assertAlmostEqual(floor[0]["amount"], 20.0)
+        self.assertFalse([gap for gap in gaps if gap["tier"] == tiers.T_CODE])
+
+    def test_an_unfillable_bottom_tier_is_withheld_and_says_why(self):
+        # The only anchor is the floor itself: there is no measured tier below
+        # to relax towards, so the tier is withheld and the floor reported.
+        ladders = {
+            "p": ladder(max=40.0), "m": ladder(max=45.0),
+            "b": ladder(max=30.0), "r": ladder(max=35.0),
+        }
+        gaps, relaxations = [], []
+        routers = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders, band=3.0,
+            floors={"budget": 60.0, "primary": 60.0, "premium": 65.0},
+            gaps=gaps, relaxations=relaxations,
         )
         self.assertNotIn(tiers.T_CODE, routers["auto"])
         reported = [gap for gap in gaps if gap["tier"] == tiers.T_CODE]
@@ -491,6 +520,12 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(reported[0]["router"], "auto")
         self.assertEqual(reported[0]["candidates"], len(ladders))
         self.assertEqual(reported[0]["kept"], [])
+        receipt = next(
+            item for item in relaxations
+            if item["router"] == "auto" and item["tier"] == tiers.T_CODE
+        )
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertIn("floor_limit:intel", receipt["unrelaxable"][0]["reasons"])
 
     def test_a_filled_tier_reports_no_gap(self):
         ladders = {
@@ -680,6 +715,79 @@ class ClampEffortPropertyTest(unittest.TestCase):
             r = clamp_effort(eff, allowed)
             self.assertIn(r, allowed)
 
+
+
+class FrontierRelaxationTest(unittest.TestCase):
+    def setUp(self):
+        from auto_router_pool import assign
+
+        previous = assign.TOKEN_MIX
+        assign.set_token_mix({"in": 1.0, "out": 1.0})
+        self.addCleanup(assign.set_token_mix, previous)
+
+    def test_frontier_never_relaxes_below_the_premium_anchor(self):
+        # Premium and primary share the frontier's own level, so the tier
+        # beneath the frontier sits at its floor: the budget model may not be
+        # pulled up into the frontier even though a weaker anchor exists.
+        ladders = {"top": ladder(max=60.0), "low": ladder(max=30.0)}
+        relaxations = []
+        routers = tiers.routers(
+            "top", "top", "low", "top", (), ladders=ladders,
+            floors={"budget": 30.0, "primary": 60.0, "premium": 60.0},
+            relaxations=relaxations,
+        )
+        self.assertEqual(routers["auto"][tiers.FRONTIER], [("top", "max")])
+        self.assertFalse([item for item in relaxations if item["tier"] == tiers.FRONTIER])
+
+    def test_frontier_widens_down_to_the_premium_anchor(self):
+        ladders = {
+            "top": ladder(max=60.0), "next": ladder(max=55.0),
+            "low": ladder(max=30.0),
+        }
+        relaxations = []
+        routers = tiers.routers(
+            "top", "next", "low", "next", (), ladders=ladders,
+            floors={"budget": 30.0, "primary": 50.0, "premium": 52.0},
+            relaxations=relaxations,
+        )
+        frontier = [model for model, _ in routers["auto"][tiers.FRONTIER]]
+        self.assertEqual(sorted(frontier), ["next", "top"])
+        receipt = next(item for item in relaxations if item["tier"] == tiers.FRONTIER)
+        self.assertEqual(receipt["role"], "frontier")
+        self.assertEqual(receipt["relaxed"][0]["constraint"], "floor:intel")
+        self.assertAlmostEqual(receipt["relaxed"][0]["amount"], 5.0)
+
+    def test_frontier_without_a_rated_role_model_is_left_alone(self):
+        ladders = {"top": ladder(max=60.0), "other": ladder(max=59.0)}
+        kept = tiers._relax_top(
+            ["missing"], ladders, None, None, (), None, "auto", tiers.FRONTIER,
+            None, (), None, None, [], [],
+        )
+        self.assertEqual(kept, [])
+
+
+class TemperatureContractTest(unittest.TestCase):
+    def test_tier_model_configs_never_carry_sampling_parameters(self):
+        """Temperature is a deployment's own parameter, never a tier setting.
+
+        A deployment inherits ``temperature`` only from a sibling deployment
+        (``extra_catalogs.INHERIT_PARAM_FIELDS``) and declares support through
+        ``supported_openai_params``; the tier config carries the solved effort
+        and nothing else, so a router never forces a sampling value.
+        """
+        from auto_router_pool import extra_catalogs
+
+        self.assertIn("temperature", extra_catalogs.INHERIT_PARAM_FIELDS)
+        _, configs = tiers.build(
+            {"t": [("a", "high"), ("b", None), ("c", "low")]},
+            {"a": {"high"}, "c": {"low"}},
+            native_reasoning_models={"c"},
+        )
+        keys = {
+            key for entries in configs.values() for entry in entries
+            for key in entry["litellm_params"]
+        }
+        self.assertLessEqual(keys, {"reasoning_effort", "allowed_openai_params"})
 
 
 if __name__ == "__main__":
