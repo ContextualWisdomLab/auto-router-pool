@@ -502,7 +502,6 @@ class SlugResolutionTest(unittest.TestCase):
 
 class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):
     def test_duplicate_task_only_rows_merge_task_scores_instead_of_overwriting(self):
-        import json
 
         payload = [
             {
