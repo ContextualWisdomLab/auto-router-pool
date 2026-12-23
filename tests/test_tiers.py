@@ -460,6 +460,40 @@ class RoutersTest(unittest.TestCase):
         floor = tiers._best_live_floor(ladders, None, caps=(0.1, 0.1))
         self.assertEqual(floor, {"code": 70.0, "reasoning": 60.0})
 
+    def test_an_over_cap_task_rung_does_not_erase_the_aggregate_refill_floor(self):
+        # The only task-measured rung is over the price ceiling, so it cannot
+        # set the bar. The cap-qualified siblings report the aggregate index
+        # alone, which makes the roster aggregate-only: the bar is the best of
+        # them (10.0), not the empty vector the over-cap task rung would leave.
+        ladders = {
+            "over": {"max": {"index": 90.0, "in": 100.0, "out": 100.0,
+                             "dims": {"code": 95.0, "reasoning": 85.0}}},
+            "strong": {"low": {"index": 10.0, "in": 0.1, "out": 0.1}},
+            "weak": {"low": {"index": 2.0, "in": 0.02, "out": 0.02}},
+        }
+        caps = (0.1, 0.1)
+        self.assertEqual(tiers._best_live_floor(ladders, None, caps=caps), 10.0)
+
+        picked, _, floor = tiers._fill_live_siblings(
+            ladders, None, None, None, None, (), caps=caps,
+        )
+        self.assertEqual(floor, 10.0)
+        self.assertEqual([model for model, _ in picked], ["strong"])
+
+    def test_a_cap_qualified_task_rung_still_makes_the_roster_task_measured(self):
+        # The cap only moves the over-cap rung out of the comparison. Once a
+        # cap-qualified rung carries a task vector the bar stays a vector, and
+        # an aggregate-only sibling with the higher index cannot set it.
+        ladders = {
+            "over": {"max": {"index": 90.0, "in": 100.0, "out": 100.0,
+                             "dims": {"code": 95.0}}},
+            "task": {"low": {"index": 4.0, "in": 0.04, "out": 0.04,
+                             "dims": {"code": 30.0}}},
+            "aggregate": {"low": {"index": 10.0, "in": 0.1, "out": 0.1}},
+        }
+        floor = tiers._best_live_floor(ladders, None, caps=(0.1, 0.1))
+        self.assertEqual(floor, {"code": 30.0})
+
     def test_task_floor_ranks_constructs_before_the_aggregate_index(self):
         # Without an anchor the bar is a measured construct vector. The model
         # with the higher aggregate index does not win on index alone: the

@@ -310,9 +310,12 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
         # A task-only rung carries no aggregate index, but its construct
         # vector is still a measurement that can set the relaxed bar.
         for rung in _rungs(variants or {}, allow_indexless=True):
-            task_measured = task_measured or bool(rung["dims"])
+            # The cap is checked first: a rung that cannot enter ``live`` must
+            # not decide that the roster is task-measured, or its score would
+            # empty the construct set the cap-qualified siblings are ranked on.
             if caps and not _clears_caps(rung, caps):
                 continue
+            task_measured = task_measured or bool(rung["dims"])
             live.append(rung)
     shared = None
     for rung in live:
