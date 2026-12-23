@@ -979,8 +979,8 @@ def apply_plan(client, planned) -> list[dict]:
         if status is not None:
             record["detail"] = f"error_{status}"
             # An update that answers 404 names a deployment the gateway no
-            # longer has. Nothing to delete, but re-planning it every tick is
-            # the loop this ledger exists to break.
+            # longer has. It is reported, never ledgered: a lost gateway row is
+            # no evidence against the upstream, so the next tick re-creates it.
             if status == 404:
                 record["removed"] = name
         results.append(record)
@@ -1525,13 +1525,13 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
         actions.extend(probe_missing_capabilities(client, rows))
-        # An update 404 (``removed`` key) is recorded by name only: the gateway
-        # lost that row, which does not prove the upstream route is withdrawn,
-        # so no route is stored for ``purge_removed`` to delete siblings by.
+        # Only a deletion after the upstream answered 404 is a withdrawal. An
+        # update 404 (``removed`` key) means the gateway lost the row, not that
+        # the upstream stopped serving it, so it stays out of the ledger: the
+        # next tick re-creates the row and its probe judges the upstream.
         gone_items = [
             item for item in actions
-            if (item.get("action") == "removed" or item.get("removed"))
-            and item.get("model")
+            if item.get("action") == "removed" and item.get("model")
         ]
         gone = sorted({item["model"] for item in gone_items})
         if gone:
