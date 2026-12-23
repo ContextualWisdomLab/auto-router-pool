@@ -105,12 +105,13 @@ def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[
             and (row.get("model_info") or {}).get(MARKER)
         }):
             raise ValueError("operator ban readback failed")
-        # A new sibling may have appeared after the initial snapshot. It must
-        # not make the same banned group eligible through the other deployment.
+        # A new sibling may have appeared after the initial snapshot. Blocked is
+        # not enough: recovery guards an upstream-only ban by the marker alone.
         if any(
-            not (row.get("model_info") or {}).get("blocked")
+            not ((row.get("model_info") or {}).get("blocked")
+                 and (row.get("model_info") or {}).get(MARKER))
             for row in matching(read_rows, banned)
         ):
-            raise ValueError("operator ban readback failed: new unblocked sibling")
+            raise ValueError("operator ban readback failed: new unmarked sibling")
         return read_rows
     return rows

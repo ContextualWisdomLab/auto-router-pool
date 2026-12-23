@@ -86,6 +86,24 @@ def test_readback_rejects_a_new_unblocked_sibling():
         raise AssertionError("an unblocked sibling must fail the readback")
 
 
+def test_readback_rejects_a_new_blocked_sibling_without_the_marker():
+    # An upstream ban under another public name is guarded in recovery only by
+    # the marker, so a blocked but unmarked sibling must fail the readback.
+    initial = [row("alpha", "a")]
+    persisted = [row("alpha", "a", blocked=True), row("other", "b", blocked=True)]
+    persisted[0]["model_info"][operator_bans.MARKER] = True
+    for item in (*initial, *persisted):
+        item["model_info"]["lmstudio_model_id"] = "org/upstream"
+    try:
+        operator_bans.enforce(Client(persisted), initial, {"upstream"}, apply=True)
+    except ValueError as error:
+        assert "readback" in str(error)
+    else:
+        raise AssertionError("an unmarked sibling must fail the readback")
+    persisted[1]["model_info"][operator_bans.MARKER] = True
+    assert operator_bans.enforce(Client(persisted), initial, {"upstream"}, apply=True) == persisted
+
+
 def test_readback_requires_manual_marker():
     rows = [row("alpha", "a")]
     class MissingMarker(Client):
