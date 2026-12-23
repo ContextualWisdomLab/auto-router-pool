@@ -643,6 +643,9 @@ class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
         self.assertFalse(client_mod._is_model_gone_message("model function does not exist"))
         self.assertFalse(client_mod._is_model_gone_message("invalid model: tool_choice."))
         self.assertFalse(client_mod._is_model_gone_message("invalid model for function calling"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model name is missing"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model name is required"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model name is not supported"))
 
     def test_quoted_parameter_rejection_body_is_not_model_gone(self):
         from auto_router_pool import client as client_mod
