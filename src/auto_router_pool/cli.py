@@ -39,7 +39,8 @@ from .psychometrics import link, load_base_form, scale_report
 from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
-from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
+from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits, usable_capacity
+from .policy import CURRENT as POLICY
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
@@ -146,7 +147,8 @@ from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
     T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
-    enforced_contract, policies, publishable, redundant, routers, survivor,
+    enforced_contract, member_name, policies, publishable, redundant, routers,
+    survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -572,6 +574,45 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     return effective
 
 
+def router_members(tier_maps: dict) -> dict[str, set]:
+    """``{router: member groups}`` across every tier of each router map."""
+    return {
+        router: {
+            name for entries in (tier_map or {}).values()
+            for name in (member_name(entry) for entry in entries or ()) if name
+        }
+        for router, tier_map in (tier_maps or {}).items()
+    }
+
+
+def group_capacity(rows: list[dict], names) -> dict[str, tuple[float, float]]:
+    """``{group: (rpm, tpm)}`` each group can plan on, for relaxation ranking."""
+    out = {}
+    for name in names or ():
+        figure = usable_capacity(rows, [name])
+        out[name] = (float(figure["rpm"]), float(figure["tpm"]))
+    return out
+
+
+def capacity_report(rows: list[dict], before: dict, after: dict) -> dict:
+    """Usable RPM/TPM per router over the live and the planned tier members.
+
+    ``before`` is the tier map the registry serves now and ``after`` the map
+    this plan would publish. Both figures come from ``limits.usable_capacity``
+    over the same rows, so the difference is the membership change alone; the
+    blocked and unmeasured deployments behind each figure are named.
+    """
+    old = router_members(before)
+    new = router_members(after)
+    report = {}
+    for router in sorted(set(old) | set(new)):
+        report[router] = {
+            "before": usable_capacity(rows, old.get(router, ())),
+            "after": usable_capacity(rows, new.get(router, ())),
+        }
+    return report
+
+
 def cliproxy_oauth_exhausted_ids(
     rows: list[dict],
     settings: Settings,
@@ -631,6 +672,7 @@ OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
 
 
 def _parse_iso_timestamp(value) -> datetime | None:
+    """An aware ``datetime`` from ISO text (UTC when naive), else ``None``."""
     if not isinstance(value, str) or not value.strip():
         return None
     try:
@@ -2352,6 +2394,11 @@ def _run_locked(args, settings: Settings) -> int:
         names, candidates, set(scored), stealth, free, rows, catalog,
     )
     task_tier_gaps: list[dict] = []
+    # Every relaxation a short tier needed to keep a fallback list, with its
+    # amount, and the proven capacity the relaxation ranks candidates by.
+    tier_relaxations: list[dict] = []
+    fallback_relaxations: list[dict] = []
+    member_capacity = group_capacity(rows, candidates)
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2378,6 +2425,8 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            capacity=member_capacity,
+            relaxations=tier_relaxations,
         )
         # A partial task-scale link can certify some dimensions but leave a
         # required construct unmeasured (for example an anchor inversion).
@@ -2423,7 +2472,10 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                capacity=member_capacity,
+                relaxations=fallback_relaxations,
             )
+            tier_relaxations[:] = fallback_relaxations
             tier_gaps.extend(fallback_gaps)
             for router_name, missing in task_relaxed.items():
                 tier_gaps.append({
@@ -2879,6 +2931,13 @@ def _run_locked(args, settings: Settings) -> int:
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
+        # The smallest relaxation each short tier took instead of being
+        # withheld, and the usable RPM/TPM before and after this plan.
+        "tier_relaxations": tier_relaxations,
+        "capacity": capacity_report(
+            rows, effective_router_map(rows, []), router_map,
+        ),
+        "policy": POLICY.as_dict(),
         "capability_contracts": {
             "version": contracts.CONTRACT_VERSION,
             "excluded": contract_excluded,
