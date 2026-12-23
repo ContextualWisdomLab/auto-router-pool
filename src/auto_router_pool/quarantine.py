@@ -2377,6 +2377,18 @@ def cliproxy_recovery_sweep(
                 "reblocked" if rollback.get("error_status") is None
                 else f"reblock_{rollback['error_status']}"
             )
+            # The marker write may have landed before the readback failed; a
+            # re-blocked row without its marker is never a sweep candidate again.
+            if clear_fields:
+                try:
+                    restore = client.patch(
+                        f"/model/{deployment}/update",
+                        {"model_info": {marker: True for marker in clear_fields}},
+                    )
+                    if restore.get("error_status") is not None:
+                        rollback_detail += f";marker_restore_{restore['error_status']}"
+                except Exception as error:
+                    rollback_detail += f";marker_restore_error:{type(error).__name__}"
             actions.append({
                 "model": row.get("model_name"), "deployment": deployment,
                 "action": "failed",

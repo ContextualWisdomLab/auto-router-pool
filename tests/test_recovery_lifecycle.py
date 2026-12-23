@@ -273,7 +273,40 @@ class RecoveredProviderReturnsTest(unittest.TestCase):
             gateway.get = original_get  # type: ignore[method-assign]
         self.assertEqual(actions[0]["action"], "failed")
         self.assertIn("readback_error", actions[0]["detail"])
-        self.assertTrue(gateway.deployments["cp-fable"]["model_info"]["blocked"])
+        info = gateway.deployments["cp-fable"]["model_info"]
+        self.assertTrue(info["blocked"])
+        # The marker patch landed before the readback raised; the rollback must
+        # restore it, or the next sweep (which requires a marker) skips the
+        # re-blocked deployment forever.
+        self.assertTrue(info[quarantine.MARKER])
+        self.assertEqual(
+            run_sweep(gateway, self.clock)[0]["action"], "unblocked",
+        )
+
+    def test_a_readback_mismatch_restores_the_marker(self):
+        self.clock.now = 200.0
+        gateway = self.gateway
+
+        def stale_get(path, timeout=None):
+            answer = FakeGateway.get(gateway, path, timeout)
+            if path == "/model/info":
+                answer = {"data": [
+                    {**item, "model_info": {**item["model_info"], "blocked": True}}
+                    for item in answer["data"]
+                ]}
+            return answer
+
+        original_get = gateway.get
+        gateway.get = stale_get  # type: ignore[method-assign]
+        try:
+            actions = run_sweep(gateway, self.clock)
+        finally:
+            gateway.get = original_get  # type: ignore[method-assign]
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("deployment_readback_mismatch", actions[0]["detail"])
+        info = gateway.deployments["cp-fable"]["model_info"]
+        self.assertTrue(info["blocked"])
+        self.assertTrue(info[quarantine.MARKER])
 
 
 if __name__ == "__main__":
