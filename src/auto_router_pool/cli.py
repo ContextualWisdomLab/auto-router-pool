@@ -40,6 +40,7 @@ from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits, usable_capacity
+from . import policy as policy_module
 from .policy import CURRENT as POLICY
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
@@ -586,11 +587,39 @@ def router_members(tier_maps: dict) -> dict[str, set]:
 
 
 def group_capacity(rows: list[dict], names) -> dict[str, tuple[float, float]]:
-    """``{group: (rpm, tpm)}`` each group can plan on, for relaxation ranking."""
+    """``{group: (rpm, tpm)}`` each group can plan on, for relaxation ranking.
+
+    The rows are indexed by group once, so the cost is one pass over the
+    registry however many candidates the roster carries.
+    """
+    wanted = set(names or ())
+    by_group: dict[str, list[dict]] = {}
+    for row in rows or ():
+        if isinstance(row, dict) and row.get("model_name") in wanted:
+            by_group.setdefault(row["model_name"], []).append(row)
     out = {}
-    for name in names or ():
-        figure = usable_capacity(rows, [name])
+    for name in sorted(wanted):
+        figure = usable_capacity(by_group.get(name, ()), [name])
         out[name] = (float(figure["rpm"]), float(figure["tpm"]))
+    return out
+
+
+def unavailable_rows(rows: list[dict], cooled_ids) -> list[dict]:
+    """``rows`` with every cooled or quota-exhausted deployment marked blocked.
+
+    A deployment in Redis cooldown or behind an exhausted OAuth quota cannot
+    serve this tick even though its registry row is unblocked, so its stated
+    rate must not count as usable capacity. Rows are copied, never mutated.
+    """
+    cooled = {str(item) for item in cooled_ids or ()}
+    if not cooled:
+        return list(rows or ())
+    out = []
+    for row in rows or ():
+        ident = str(((row or {}).get("model_info") or {}).get("id") or "")
+        if ident and ident in cooled:
+            row = {**row, "model_info": {**(row.get("model_info") or {}), "blocked": True}}
+        out.append(row)
     return out
 
 
@@ -1068,6 +1097,11 @@ def parse_args(argv=None):
 def run(args) -> int:
     """Execute a locked controller tick, refusing unverified or infeasible router writes."""
     settings = Settings.from_env(args.env_file)
+    try:
+        policy_module.check_environment()
+    except policy_module.PolicyError as error:
+        print(json.dumps({"error": "policy_unloaded", "detail": str(error)}, ensure_ascii=False))
+        return 2
     if args.home:
         settings.home = args.home
     if args.micro is not None:
@@ -2398,7 +2432,8 @@ def _run_locked(args, settings: Settings) -> int:
     # amount, and the proven capacity the relaxation ranks candidates by.
     tier_relaxations: list[dict] = []
     fallback_relaxations: list[dict] = []
-    member_capacity = group_capacity(rows, candidates)
+    capacity_rows = unavailable_rows(rows, effective_cooled)
+    member_capacity = group_capacity(capacity_rows, candidates)
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2934,8 +2969,10 @@ def _run_locked(args, settings: Settings) -> int:
         # The smallest relaxation each short tier took instead of being
         # withheld, and the usable RPM/TPM before and after this plan.
         "tier_relaxations": tier_relaxations,
+        # ``after`` is the map that would actually be served: the serialized
+        # plan plus every router the plan leaves untouched.
         "capacity": capacity_report(
-            rows, effective_router_map(rows, []), router_map,
+            capacity_rows, effective_router_map(rows, []), effective_tiers,
         ),
         "policy": POLICY.as_dict(),
         "capability_contracts": {
