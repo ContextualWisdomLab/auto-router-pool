@@ -32,23 +32,26 @@ def _is_main_guard(node):
 
 
 def _is_runner(call):
+    """``unittest.main(...)``: an unrelated ``main()`` runs no test."""
     func = call.func
-    if isinstance(func, ast.Name):
-        return func.id == "main"
     return (isinstance(func, ast.Attribute) and func.attr == "main"
             and isinstance(func.value, ast.Name) and func.value.id == "unittest")
 
 
 def _runs_unittest_main(guard):
-    """Whether the guard body itself calls ``unittest.main()`` (or a bare ``main()``).
+    """Whether the guard body itself calls ``unittest.main()``.
 
     A call inside a function, lambda or class defined in the guard runs only if
-    something else calls that definition, so it is not counted.
+    something else calls that definition, and one in a branch a constant test
+    disables never runs, so neither is counted.
     """
     pending = list(guard.body)
     while pending:
         node = pending.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+            pending.extend(node.body if node.test.value else node.orelse)
             continue
         if isinstance(node, ast.Call) and _is_runner(node):
             return True
@@ -122,6 +125,13 @@ class MainGuardIsLastTest(unittest.TestCase):
         self.assertEqual(skipped_by_direct_run("class Helper:\n    pass\ndef test_x():\n    pass\n"), [])
         uncalled = classes + "if __name__ == '__main__':\n    def run():\n        unittest.main()\n"
         self.assertEqual(skipped_by_direct_run(uncalled), [5, 7, 9])
+        for body in ("    if False:\n        unittest.main()\n",
+                     "    if 0:\n        unittest.main()\n    else:\n        pass\n",
+                     "    main()\n"):
+            disabled = classes + "if __name__ == '__main__':\n" + body
+            self.assertEqual(skipped_by_direct_run(disabled), [5, 7, 9], body)
+        enabled = classes + "if __name__ == '__main__':\n    if True:\n        unittest.main()\n"
+        self.assertEqual(skipped_by_direct_run(enabled), [])
         deferred = classes + "if __name__ == '__main__':\n    run = lambda: unittest.main()\n"
         self.assertEqual(skipped_by_direct_run(deferred), [5, 7, 9])
 
