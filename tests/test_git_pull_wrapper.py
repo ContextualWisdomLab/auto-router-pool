@@ -281,6 +281,72 @@ class GitPullWrapperTest(unittest.TestCase):
         self.assertEqual(self.pull(script="gateway-task.sh").returncode, 0)
         self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
 
+    def test_default_gateway_runs_the_cli_when_origin_is_unreachable(self):
+        """Without the opt-in flag a failed fetch is ignored, as on main."""
+        started = self.base / "cli-started"
+        launcher = self.work / ".venv/bin/python"
+        launcher.write_text('#!/bin/sh\n: > "$STARTED"\nexit "${GATEWAY_RC:-0}"\n')
+        os.environ["STARTED"] = str(started)
+        self.addCleanup(os.environ.pop, "STARTED", None)
+        self.git("remote", "set-url", "origin", str(self.base / "missing.git"), cwd=self.work)
+
+        result = self.pull(script="gateway-task.sh", gateway_rc=23)
+
+        self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+        self.assertTrue(started.exists(), "the CLI never ran")
+        self.assertNotIn("failed", result.stdout + result.stderr)
+        self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
+
+    def test_default_gateway_skips_match_main(self):
+        """Branch, dirty and diverged skips exit 0 without running the CLI."""
+        started = self.base / "cli-started"
+        launcher = self.work / ".venv/bin/python"
+        launcher.write_text('#!/bin/sh\n: > "$STARTED"\nexit 23\n')
+        os.environ["STARTED"] = str(started)
+        self.addCleanup(os.environ.pop, "STARTED", None)
+        readme = self.work / "README.md"
+        original = readme.read_text()
+
+        self.git("checkout", "-q", "-b", "feature", cwd=self.work)
+        result = self.pull(script="gateway-task.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skipped (checked out: feature, not main)", result.stdout)
+        self.git("checkout", "-q", "main", cwd=self.work)
+
+        readme.write_text(original + "local edit\n")
+        result = self.pull(script="gateway-task.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skipped (tracked files modified)", result.stdout)
+        readme.write_text(original)
+
+        self.git("add", "README.md", cwd=self.work)
+        readme.write_text(original + "local commit\n")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t",
+                 "commit", "-qam", "local only", cwd=self.work)
+        self.publish("README.md", "upstream commit\n")
+        result = self.pull(script="gateway-task.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skipped (main is not a fast-forward of origin/main)", result.stdout)
+
+        self.assertFalse(started.exists())
+        self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
+
+    def test_recorded_gateway_stops_before_the_cli_when_origin_is_unreachable(self):
+        started = self.base / "cli-started"
+        launcher = self.work / ".venv/bin/python"
+        launcher.write_text('#!/bin/sh\n: > "$STARTED"\nexit 0\n')
+        os.environ["STARTED"] = str(started)
+        self.addCleanup(os.environ.pop, "STARTED", None)
+        self.git("remote", "set-url", "origin", str(self.base / "missing.git"), cwd=self.work)
+
+        result = self.pull(args=("--record-receipt",), script="gateway-task.sh")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (git fetch origin main)", result.stderr)
+        self.assertFalse(started.exists())
+        row = self.receipt("gateway-task.sh")
+        self.assertEqual((row["status"], row["exit_code"]), ("failed", "1"))
+
     def race_with_unrelated_fetch(self):
         # The unrelated topic is a sibling of origin/main: HEAD is an ancestor
         # of both, so validating FETCH_HEAD is insufficient if the wrapper later

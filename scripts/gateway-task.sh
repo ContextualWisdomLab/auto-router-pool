@@ -49,9 +49,10 @@ if "$record_tick"; then
         echo "gateway-task: failed (git fetch origin main)" >&2
         exit 1
     fi
-elif ! git fetch --quiet origin main 2>/dev/null; then
-    echo "gateway-task: failed (git fetch origin main)" >&2
-    exit 1
+else
+    # Default mode keeps the original contract: an unreachable origin runs the
+    # task on the current checkout rather than skipping the tick.
+    git fetch --quiet origin main 2>/dev/null
 fi
 
 branch="$(git branch --show-current 2>/dev/null || true)"
