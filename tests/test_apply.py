@@ -903,6 +903,99 @@ class OutputCapAndRollbackVerifyTest(unittest.TestCase):
         after["auto"]["litellm_params"]["complexity_router_config"] = cfg(10_000)
         self.assertNotIn("auto:classifier_timeout", apply._rollback_drift(after, [change]))
 
+    def default_change(self):
+        """A router whose default moved ``old`` -> ``new`` next to a cap change."""
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}, default="old")
+        row["litellm_params"]["complexity_router_default_model"] = "old"
+        previous = copy.deepcopy(row["litellm_params"])
+        config = copy.deepcopy(previous["complexity_router_config"])
+        config["default_model"] = "new"
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "previous": previous,
+            "config": config,
+            "litellm_params": {
+                **previous,
+                "complexity_router_config": config,
+                "complexity_router_default_model": "new",
+            },
+            "model_info": {"max_input_tokens": 131072},
+            "previous_max_input_tokens": 500000,
+        }
+        return row, change
+
+    def test_rollback_drift_detects_each_unrestored_default_model(self):
+        # The rollback patch carries both default-model fields, so each one is
+        # compared on its own: either can stay at the new value.
+        row, change = self.default_change()
+        for field, label in (
+            ("nested", "auto:default_model"),
+            ("root", "auto:complexity_router_default_model"),
+        ):
+            with self.subTest(field=field):
+                after = {"auto": copy.deepcopy(row)}
+                params = after["auto"]["litellm_params"]
+                if field == "nested":
+                    params["complexity_router_config"]["default_model"] = "new"
+                else:
+                    params["complexity_router_default_model"] = "new"
+                self.assertEqual(apply._rollback_drift(after, [change]), [label])
+        self.assertEqual(apply._rollback_drift({"auto": row}, [change]), [])
+
+    def test_a_default_that_stays_changed_is_not_reported_as_rolled_back(self):
+        # Forward verification fails on the input cap, the rollback restores
+        # every checked field except one default: apply() must say the
+        # rollback could not be verified, never plain "rolled back".
+        class KeepsDefault(FakeClient):
+            def __init__(self, rows, keep):
+                super().__init__(rows)
+                self.keep = keep
+
+            def patch(self, path, body):
+                params = copy.deepcopy(body.get("litellm_params") or {})
+                if params.get("complexity_router_default_model") == "new":
+                    # Forward patch: everything lands except the input cap.
+                    body = {"litellm_params": params}
+                else:
+                    # Rollback patch: the old default does not come back.
+                    if self.keep == "nested":
+                        params["complexity_router_config"]["default_model"] = "new"
+                    else:
+                        params["complexity_router_default_model"] = "new"
+                    body = {**body, "litellm_params": params}
+                super().patch(path, body)
+
+        for keep, label in (
+            ("nested", "auto:default_model"),
+            ("root", "auto:complexity_router_default_model"),
+        ):
+            with self.subTest(keep=keep):
+                row, change = self.default_change()
+                client = KeepsDefault([row], keep)
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"verification failed \(auto:max_input_tokens\); "
+                    r"rollback could not be verified \(" + label + r"\)",
+                ):
+                    apply.apply(client, [change])
+
+    def test_a_fully_restored_default_is_still_reported_as_rolled_back(self):
+        class DropsCap(FakeClient):
+            def patch(self, path, body):
+                if "litellm_params" in body and (
+                    body["litellm_params"].get("complexity_router_default_model") == "new"
+                ):
+                    body = {"litellm_params": body["litellm_params"]}
+                super().patch(path, body)
+
+        row, change = self.default_change()
+        with self.assertRaisesRegex(RuntimeError, r"auto:max_input_tokens\); rolled back$"):
+            apply.apply(DropsCap([row]), [change])
+        self.assertEqual(row["litellm_params"]["complexity_router_default_model"], "old")
+        self.assertEqual(
+            row["litellm_params"]["complexity_router_config"]["default_model"], "old"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

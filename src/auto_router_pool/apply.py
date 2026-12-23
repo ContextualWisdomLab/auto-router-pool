@@ -833,6 +833,18 @@ def _rollback_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
             )
             if any(actual_cfg.get(k) != expected_cfg.get(k) for k in contract_keys):
                 drift.append(f"{name}:contract")
+            # The plan writes the default in two places (the nested config and
+            # the root litellm_params), and the rollback patch carries both
+            # saved values. Each is read back on its own: a restore that left
+            # either one at the new default is not a verified rollback.
+            if actual_cfg.get("default_model") != expected_cfg.get("default_model"):
+                drift.append(f"{name}:default_model")
+            actual_params = got.get("litellm_params") or {}
+            if (
+                actual_params.get("complexity_router_default_model")
+                != prev_params.get("complexity_router_default_model")
+            ):
+                drift.append(f"{name}:complexity_router_default_model")
         for key, value in (before.get("model_info") or {}).items():
             if (got.get("model_info") or {}).get(key) != value:
                 drift.append(f"{name}:{key}")
