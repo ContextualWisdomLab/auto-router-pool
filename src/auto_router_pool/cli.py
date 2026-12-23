@@ -362,7 +362,7 @@ def router_defaults(rows: list[dict]) -> set[str]:
     """Default models of the managed routers: the path an unclassified request takes."""
     names: set[str] = set()
     for row in rows:
-        if row["model_name"] not in ROUTERS:
+        if not is_router(row):
             continue
         params = row.get("litellm_params") or {}
         config = params.get("complexity_router_config") or {}

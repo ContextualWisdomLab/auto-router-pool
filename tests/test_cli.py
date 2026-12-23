@@ -1527,6 +1527,18 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
         self.assertEqual(self.patch_count, 0)
 
+    def test_router_defaults_follow_the_router_structure_not_its_label(self):
+        def router(name):
+            return {"model_name": name, "litellm_params": {
+                "complexity_router_config": {"tiers": {}},
+                "complexity_router_default_model": "old"}}
+
+        plain = {"model_name": "pool-primary", "litellm_params": {
+            "complexity_router_default_model": "not-a-router"}}
+        for label in ("auto", "smart-pool"):
+            with self.subTest(label=label):
+                self.assertEqual(cli.router_defaults([router(label), plain]), {"old"})
+
     def test_the_rpm_replan_still_replaces_a_retired_default(self):
         # A written RPM limit re-selects the LLM classifier and re-plans. That
         # second plan() call had no retirement set, so a router whose only
