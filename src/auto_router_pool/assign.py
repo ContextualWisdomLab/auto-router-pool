@@ -1553,7 +1553,7 @@ def _within_caps(rung: dict, caps) -> bool:
 
 def place(models, ladders: dict, band=None, mix=None,
           free_models=(), dimensions=None, admit=None, excluded=None,
-          effort_support=None) -> dict:
+          effort_support=None, quality_floors=None) -> dict:
     """Frontier placement as a vector program with the roster's own floor.
 
     The tier's floor is the best measured coordinate minus one measured
@@ -1580,7 +1580,22 @@ def place(models, ladders: dict, band=None, mix=None,
     deployment is not allowed to set the target the compatible members are then
     measured against, and every rejected model is returned in ``excluded`` with
     the dimension that rejected it.
+
+    ``quality_floors`` are the operator's declared floors. Like the contract
+    they are rows of this program, not a filter on its answer: a rung that
+    lacks a measured coordinate or scores below one is a banned column, so it
+    neither sets the frontier target nor joins the placement, and its model is
+    reported in ``skipped``. Without them the placement is unchanged.
     """
+    hard = dict(quality_floors or {})
+
+    def clears(rung: dict) -> bool:
+        """Whether the rung meets every operator floor on a measured score."""
+        scores = _scores(rung)
+        return all(
+            name in scores and scores[name] >= value for name, value in hard.items()
+        )
+
     blocked = []
     if admit is not None:
         allowed = []
@@ -1625,6 +1640,7 @@ def place(models, ladders: dict, band=None, mix=None,
         rung for model in rated for rung in rungs[model]
         if all(name in _scores(rung) for name in dimensions)
         and (rung.get("price_measured", True) or model in free_set)
+        and clears(rung)
     ]
     if not candidates:
         return {**empty, "skipped": list(rated)}
@@ -1633,8 +1649,14 @@ def place(models, ladders: dict, band=None, mix=None,
         - steps.get(name, 0.0)
         for name in dimensions
     }
+    # The membership program takes the operator floors as extra coordinates at
+    # zero slack, the same rows ``derived_tiers`` gives a floored tier.
+    required = {
+        **floor,
+        **{name: max(floor.get(name, value), value) for name, value in hard.items()},
+    }
     placements = dict(members(
-        {model: ladders[model] for model in rated}, floor, mix,
+        {model: ladders[model] for model in rated}, required, mix,
         free_models=free_models,
         effort_support=effort_support,
         allow_indexless=False,
