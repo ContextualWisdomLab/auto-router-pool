@@ -135,6 +135,29 @@ class DefaultSlotTest(unittest.TestCase):
             refused[0]["violations"],
         )
 
+    def test_another_provider_same_tail_video_row_is_not_incumbent_evidence(self):
+        # ``other/video-upstream`` being video_generation says nothing about
+        # the default's own ``provider/video-upstream``; the plan keeps the
+        # text incumbent instead of refusing it on another provider's row.
+        rows = self.rows("text-default")
+        rows[-1]["model_name"] = "unrelated-image"  # image-as-chat row renamed away
+        text_default = model("text-default", 500000)
+        text_default["litellm_params"]["model"] = "provider/video-upstream"
+        rows.append(text_default)
+        refused = []
+        apply.plan(
+            rows, {"auto": TEXT_PLAN}, None, refused=refused,
+            catalog={"other/video-upstream": {"mode": "video_generation"}},
+        )
+        self.assertFalse(
+            any(
+                entry.get("reason") == "default_violates_hard_rows"
+                and any("video-upstream" in str(v) for v in entry.get("violations", []))
+                for entry in refused
+            ),
+            refused,
+        )
+
     def test_live_incumbent_is_retained(self):
         refused = []
         plan = {tiers.T_CHAT: [("coder", "low")], tiers.T_VIDEO: [("video", None)]}

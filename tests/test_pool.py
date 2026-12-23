@@ -166,6 +166,43 @@ class ChatCapableTest(unittest.TestCase):
         self.assertFalse(pool.chat_capable([], "m"))
 
 
+class CatalogEntryTest(unittest.TestCase):
+    """The catalogue is the reference, so the row must be this model's own."""
+
+    def test_exact_and_bare_tail_matches_are_kept(self):
+        catalog = {"gemma-embed": {"mode": "embedding"}}
+        self.assertIs(pool.catalog_entry("gemma-embed", catalog), catalog["gemma-embed"])
+        self.assertIs(
+            pool.catalog_entry("lm_studio/gemma-embed", catalog),
+            catalog["gemma-embed"],
+        )
+
+    def test_a_same_provider_row_is_matched_by_tail(self):
+        catalog = {"openai/gpt-x": {"mode": "chat"}}
+        self.assertIs(
+            pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+            catalog["openai/gpt-x"],
+        )
+
+    def test_another_provider_same_tail_entry_is_not_used(self):
+        # ``other/foo`` being video_generation says nothing about
+        # ``provider/foo``: classifying one provider's default by another
+        # provider's row can block a valid plan on invented evidence.
+        catalog = {"other/foo": {"mode": "video_generation"}}
+        self.assertIsNone(pool.catalog_entry("provider/foo", catalog))
+
+    def test_an_ambiguous_bare_tail_is_not_guessed(self):
+        catalog = {
+            "one/foo": {"mode": "chat"},
+            "two/foo": {"mode": "video_generation"},
+        }
+        self.assertIsNone(pool.catalog_entry("provider/foo", catalog))
+
+    def test_a_free_suffix_still_finds_its_row(self):
+        catalog = {"foo": {"mode": "chat"}}
+        self.assertIs(pool.catalog_entry("openai/foo:free", catalog), catalog["foo"])
+
+
 class ContextFloorTest(unittest.TestCase):
     def rows(self, *windows):
         return [

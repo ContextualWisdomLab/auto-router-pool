@@ -432,6 +432,16 @@ def _tier_family(tier: str) -> tuple[str, ...]:
     return _TEXT_KINDS
 
 
+def _active_kinds(rows: list[dict], name: str, catalog=None) -> set[str]:
+    """API families of every deployment the runtime may choose in a group."""
+    return {
+        row_kind(row, catalog)
+        for row in rows
+        if row.get("model_name") == name
+        and not (row.get("model_info") or {}).get("blocked")
+    }
+
+
 def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
                          unavailable=(), catalog: dict | None = None) -> list[str]:
     """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
@@ -477,11 +487,11 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
     inventory = contracts.inventory(rows)
     # LiteLLM picks a deployment inside a group after the router picks the
     # name, so a group mixing chat and video deployments can hand a text turn
-    # to a video endpoint. Every tier member and the default must belong to
-    # the tier's own family; a mismatch refuses the whole plan before any patch.
-    from .live import group_kinds
-
-    kinds = group_kinds(rows, catalog)
+    # to a video endpoint. Every tier member and the default is judged
+    # deployment by deployment (chat + responses is a text group; one live
+    # video sibling is not), and a mismatch refuses the whole plan before any
+    # patch -- a group-level label such as ``mixed`` would reject the valid
+    # text combination along with the real one.
     changes = []
     for name, tier_map in routers.items():
         row = by_name.get(name)
@@ -564,15 +574,26 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                 _refuse(refused, name, "no_serialized_text_tier")
             continue
         for tier, entries in tiers.items():
+            family = _tier_family(tier)
             for member in entries:
-                kind = kinds.get(member)
-                if kind is not None and kind not in _tier_family(tier):
+                if member not in by_name:
+                    continue
+                member_kinds = _active_kinds(rows, member, catalog)
+                bad = sorted(k for k in member_kinds if k not in family)
+                if bad:
                     raise ValueError(
-                        f"incompatible routing family: {name}/{tier}/{member}"
+                        f"incompatible routing family: {name}/{tier}/{member}/{bad[0]}"
                     )
-        if default and kinds.get(default) is not None \
-                and kinds.get(default) not in _TEXT_KINDS:
-            raise ValueError(f"incompatible default routing family: {name}/{default}")
+        if default and default in by_name:
+            # The same per-deployment question the retained-incumbent check
+            # asks: a group mixing chat and responses deployments is still a
+            # text group, while one live video sibling makes it incompatible.
+            bad = sorted(k for k in _active_kinds(rows, default, catalog)
+                         if k not in _TEXT_KINDS)
+            if bad:
+                raise ValueError(
+                    f"incompatible default routing family: {name}/{default}/{bad[0]}"
+                )
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
         # LiteLLM picks a capable tier model for context compaction when no
         # model is pinned. A pin survives tier changes and can keep pointing at
@@ -1288,9 +1309,17 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
     default = config.get("default_model")
     kinds = kinds or {}
 
-    def compatible(member, tier):
-        """A served group proves a tier only when it answers that tier's family."""
-        return kinds.get(member, "chat") in _tier_family(tier)
+    def compatible(member):
+        """A served group proves this ``/v1/chat/completions`` probe only when
+        it is a text group.
+
+        The tier's own output family is a plan-validation concern (handled by
+        ``plan``), not this probe's: a VIDEO tier's video member answers a
+        different operation and stays unproven here, exactly like the
+        non-member fallback check already rejects. ``kinds`` is the group-level
+        family, and an unlabelled group defaults to text.
+        """
+        return kinds.get(member, "chat") in _TEXT_KINDS
     sender = getattr(client, "post_with_headers", None)
     answer, headers = {}, {}
     for _ in range(2):
@@ -1311,7 +1340,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
                 if row.get("model_group") == name
                 and str(row.get("status") or "").lower() in ("success", "successful")
                 and any(
-                    candidate in membership and compatible(candidate, membership[candidate])
+                    candidate in membership and compatible(candidate)
                     for candidate in names_of.get(row.get("model_id"), [])
                 )
             ),
@@ -1321,7 +1350,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
             candidates = names_of.get(evidence.get("model_id"), [])
             served = next(
                 (candidate for candidate in candidates if candidate in membership
-                 and compatible(candidate, membership[candidate])),
+                 and compatible(candidate)),
                 candidates[0],
             )
             return {
@@ -1351,18 +1380,18 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
         "tiers": len(tiers),
         "members": len(membership),
     }
-    if kinds.get(served) in ("video", "image", "mixed") and (
-        served not in membership or not compatible(served, membership[served])
+    if kinds.get(served) not in (None, "chat", "responses") and (
+        served not in membership or not compatible(served)
     ):
         entry.update(ok=False, reason="incompatible_output")
-    elif served in membership and compatible(served, membership[served]):
+    elif served in membership and compatible(served):
         entry.update(ok=True, reason="tier", tier=membership[served])
     elif served and (via := next(
         (
             member for member in membership
             if served in _reachable(edges or {}, member)
-            and compatible(member, membership[member])
-            and compatible(served, membership[member])
+            and compatible(member)
+            and compatible(served)
         ),
         None,
     )):

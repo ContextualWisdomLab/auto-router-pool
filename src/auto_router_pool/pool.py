@@ -777,15 +777,37 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     """
     if not catalog or not upstream:
         return None
-    for key in (upstream, upstream.removesuffix(":free")):
+    stripped = upstream.removesuffix(":free")
+    for key in (upstream, stripped):
         if key in catalog:
             return catalog[key]
     # A route may be registered under a provider prefix the catalogue spells
     # differently (``openai/gpt-x`` vs ``gpt-x``): match on the model tail.
-    tail = upstream.removesuffix(":free").split("/")[-1]
+    # Provider identity still bounds the fallback: ``provider/foo`` may use a
+    # bare ``foo`` row, but never ``other/foo`` -- the same tail under another
+    # provider can be a different model with a different modality.
+    provider, _, tail = stripped.rpartition("/")
+    # The provider is the last path segment: ``openrouter/openai/gpt-x`` is
+    # served by ``openai``, so it may use OpenAI's catalogue row.
+    provider = provider.rsplit("/", 1)[-1]
+    same_provider, bare = [], []
     for key, entry in catalog.items():
-        if key.split("/")[-1] == tail:
-            return entry
+        key_provider, _, key_tail = key.rpartition("/")
+        if key_tail != tail:
+            continue
+        if not provider or not key_provider:
+            # A side without a provider segment cannot contradict the other:
+            # a bare upstream matches any prefix and a bare key matches any
+            # upstream prefix (the historical single-provider catalogue shape).
+            (same_provider if not key_provider else bare).append(entry)
+        elif key_provider.rsplit("/", 1)[-1] == provider:
+            same_provider.append(entry)
+    if same_provider:
+        return same_provider[0]
+    if len(bare) == 1:
+        return bare[0]
+    # A bare tail under several providers is an ambiguity, not a measurement:
+    # returning the first would classify one provider's model by another's.
     return None
 
 

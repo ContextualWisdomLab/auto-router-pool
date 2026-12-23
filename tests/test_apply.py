@@ -308,6 +308,27 @@ class OutputCompatibilityTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incompatible"):
                     apply.plan(rows, {"auto": tier_map}, default)
 
+    def test_a_chat_and_responses_group_is_a_valid_text_tier(self):
+        # group_kinds() labels this combination ``mixed``, but every active
+        # deployment answers a text operation, so the tier is publishable and
+        # the group may hold the default slot.
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("text", "low")]}),
+                model("text", 200000), model("responses", 200000, mode="responses")]
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("text", "low"), ("responses", "low")]}},
+            "responses",
+        )
+        self.assertEqual(changes[0]["config"]["tiers"][tiers.T_SIMPLE],
+                         ["text", "responses"])
+
+    def test_a_chat_and_responses_group_can_hold_a_retained_default(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("text", "low")]}, "both"),
+                model("text", 200000), model("responses", 200000, mode="responses")]
+        rows[-1]["model_name"] = "both"
+        rows[-2]["model_name"] = "both"
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("both", "low")]}}, None)
+        self.assertTrue(changes)
+
     def test_catalog_video_mode_rejects_a_chat_label(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("text", "low")]}),
                 model("text", 200000), model("mixed", 200000)]
@@ -1043,6 +1064,41 @@ class RoutingCheckTest(unittest.TestCase):
             "model_group": "auto", "model_id": "video-id", "status": "success",
         }])
         self.assertFalse(result["ok"])
+
+    def test_a_video_tier_member_does_not_answer_the_chat_probe(self):
+        # The probe is a /v1/chat/completions request; a VIDEO tier's video
+        # member answers a different operation, so a direct answer is not
+        # proof of dispatch -- the same standard the non-member fallback uses.
+        rows = [live_router({tiers.T_VIDEO: ["video"]}),
+                {"model_name": "video", "model_info": {
+                    "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}]
+        client = RoutingClient(rows, [{"model": "video", "choices": [{}]}])
+        result = apply.routing_check(client)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
+
+    def test_video_spend_success_inside_a_video_tier_is_not_text_evidence(self):
+        rows = [live_router({tiers.T_VIDEO: ["video"]}),
+                {"model_name": "video", "model_info": {
+                    "id": "video-id", "mode": "video_generation"}, "litellm_params": {}}]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "video-id", "status": "success",
+            "startTime": "2026-12-01T12:00:00+00:00",
+        }])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "unavailable_429")
+
+    def test_a_text_member_of_a_video_tier_still_proves_the_probe(self):
+        # The judgment is per operation, not per tier name: a group that
+        # answers /v1/chat/completions proves the chat probe even when the
+        # configured tier is the VIDEO slot of a stale map.
+        rows = [live_router({tiers.T_VIDEO: ["text"]}),
+                {"model_name": "text", "model_info": {
+                    "id": "text-id"}, "litellm_params": {}}]
+        client = RoutingClient(rows, [{"model": "text", "choices": [{}]}])
+        result = apply.routing_check(client)
+        self.assertTrue(result["ok"])
 
     def test_a_failed_request_reports_the_status(self):
         client = RoutingClient(
