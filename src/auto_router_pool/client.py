@@ -170,12 +170,13 @@ LITELLM_BLOCK_CONDITION = "no healthy deployments for this model"
 # withdrawal a 404 states, phrased by providers that answer 400 instead.
 MODEL_GONE_MARKERS = (
     "model_not_found", "model not found", "no such model",
-    "model does not exist", "unknown provider for model",
+    "model does not exist", "model id does not exist",
+    "unknown provider for model",
     "no longer available for your account",
 )
 _NON_MODEL_WORDS = (
     r"(?:parameters?|field|tool|tool_choice|tools|option|argument|property|feature|setting"
-    r"|capability|endpoint|schema|format|mode|type|value|header|key|name|temperature"
+    r"|capability|endpoint|schema|format|mode|type|value|header|key|id|name|temperature"
     r"|top_p|max_tokens|config|configuration|input|request|function|functions"
     r"|is|are|missing|required|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
 )
@@ -217,13 +218,17 @@ def _is_model_gone_message(message: str) -> bool:
 
 
 def _error_codes(body) -> set[str]:
-    """Lower-cased structured ``code``/``type`` values of an error body."""
+    """Lower-cased structured ``code``/``type`` values of an error body.
+
+    Upstream JSON is untrusted: a dict or list value is unhashable, so values
+    are collected in a list and only their text enters the set.
+    """
     if not isinstance(body, dict):
         return set()
-    found = {body.get("code"), body.get("type")}
+    found = [body.get("code"), body.get("type")]
     error = body.get("error")
     if isinstance(error, dict):
-        found.update({error.get("code"), error.get("type")})
+        found += [error.get("code"), error.get("type")]
     return {str(value).lower() for value in found if value}
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -548,12 +549,14 @@ def _within_removed_ttl(stamp, moment: datetime) -> bool:
 
 
 def _public_endpoint(api_base) -> str:
-    """``api_base`` reduced to scheme, host, port and path.
+    """``api_base`` reduced to scheme, host, port and a digest of its path.
 
     The identity is written to the removal ledger and to plan reports, so URL
     userinfo (``user:pass@``), query values and fragments -- where a token can
     ride -- are dropped. Two endpoints that differ only in those parts are the
-    same route.
+    same route. A path can carry a token too, but it also tells two endpoints
+    on one host apart, so it is hashed rather than dropped: dropping it would
+    let a withdrawal on one path delete a healthy deployment on another.
     """
     text = str(api_base or "").strip()
     if not text:
@@ -570,9 +573,12 @@ def _public_endpoint(api_base) -> str:
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:
         netloc = f"{netloc}:{port}"
-    return urllib.parse.urlunsplit(
-        (parts.scheme.lower(), netloc, parts.path, "", "")
-    ).rstrip("/")
+    endpoint = f"{parts.scheme.lower()}://{netloc}"
+    path = parts.path.rstrip("/")
+    if path:
+        digest = hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()
+        endpoint = f"{endpoint}/path-sha256-{digest[:16]}"
+    return endpoint
 
 
 def route_identity(row: dict) -> str:
@@ -582,8 +588,8 @@ def route_identity(row: dict) -> str:
     qualifiers (``api_base``, ``litellm_credential_name``/``model_info.credential``,
     ``custom_llm_provider``) so two deployments sharing the same model string on
     different endpoints or credentials are tracked independently. The endpoint
-    carries no userinfo, query or fragment (``_public_endpoint``), and the
-    credential is its registry name, never its secret.
+    carries no userinfo, query, fragment or readable path (``_public_endpoint``),
+    and the credential is its registry name, never its secret.
     """
     params = row.get("litellm_params") or {}
     info = row.get("model_info") or {}
@@ -982,9 +988,45 @@ def apply_plan(client, planned) -> list[dict]:
     return results
 
 
+def _deleted_readback(client, identifiers: set[str], verify_delays, sleep) -> set[str] | None:
+    """Which of ``identifiers`` the registry still lists after a delete.
+
+    ``/model/info`` is retried within a bound because sibling replicas reload
+    late. ``None`` means no readback was usable, so nothing is confirmed.
+    """
+    from .apply import VERIFY_DELAYS  # apply imports this module
+
+    if verify_delays is None:
+        verify_delays = (
+            VERIFY_DELAYS if isinstance(getattr(client, "base", None), str)
+            else (0.0, 0.0)
+        )
+    live = None
+    for delay in (*verify_delays, None):
+        try:
+            info = client.get("/model/info")
+        except Exception:
+            info = None
+        if (
+            isinstance(info, dict) and info.get("error_status") is None
+            and isinstance(info.get("data"), list)
+        ):
+            live = identifiers & {
+                str((row.get("model_info") or {}).get("id"))
+                for row in info["data"] if isinstance(row, dict)
+            }
+            if not live:
+                break
+        if delay:
+            sleep(delay)
+    return live
+
+
 def purge_removed(client, rows: list[dict], home: Path,
                   apply: bool = False,
-                  now: datetime | None = None) -> dict:
+                  now: datetime | None = None,
+                  verify_delays: tuple[float, ...] | None = None,
+                  sleep=time.sleep) -> dict:
     """Remove ledgered models that are still registered in the pool.
 
     A confirmed withdrawal (``tool_probe_404`` / ``discovery_404``) is written
@@ -999,7 +1041,8 @@ def purge_removed(client, rows: list[dict], home: Path,
     healthy capacity. A legacy entry without routes is reported in
     ``unverified`` and never deleted on a name alone. Routers are
     configuration and are never touched. A failed delete is reported, not
-    raised. Without ``apply`` the rows are listed in ``would_remove`` and
+    raised, and an accepted delete counts as ``removed`` only once a bounded
+    ``/model/info`` readback no longer lists the row. Without ``apply`` the rows are listed in ``would_remove`` and
     nothing is written. The ledger entry is kept so discovery does not
     re-register the route inside the cooling window.
     """
@@ -1010,6 +1053,7 @@ def purge_removed(client, rows: list[dict], home: Path,
     alive = active_removed(ledger, now=moment)
     report: dict = {"removed": [], "would_remove": [], "failed": [],
                      "unverified": []}
+    accepted: list[dict] = []
     for row in rows:
         name = row.get("model_name")
         if not name or name not in alive or is_router(row):
@@ -1058,7 +1102,19 @@ def purge_removed(client, rows: list[dict], home: Path,
         if status not in (None, 404):
             report["failed"].append({**record, "detail": f"error_{status}"})
             continue
-        report["removed"].append(record)
+        accepted.append(record)
+    if accepted:
+        live = _deleted_readback(
+            client, {str(record["deployment"]) for record in accepted},
+            verify_delays, sleep,
+        )
+        for record in accepted:
+            if live is None:
+                report["failed"].append({**record, "detail": "remove_readback_failed"})
+            elif str(record["deployment"]) in live:
+                report["failed"].append({**record, "detail": "remove_readback_stale"})
+            else:
+                report["removed"].append(record)
     # The ledger entry is kept: it is what stops discovery re-registering the
     # route inside the cooling window.
     return report
@@ -1469,9 +1525,13 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
         actions.extend(probe_missing_capabilities(client, rows))
+        # An update 404 (``removed`` key) is recorded by name only: the gateway
+        # lost that row, which does not prove the upstream route is withdrawn,
+        # so no route is stored for ``purge_removed`` to delete siblings by.
         gone_items = [
             item for item in actions
-            if item.get("action") == "removed" and item.get("model")
+            if (item.get("action") == "removed" or item.get("removed"))
+            and item.get("model")
         ]
         gone = sorted({item["model"] for item in gone_items})
         if gone:
