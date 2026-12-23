@@ -1905,7 +1905,8 @@ class OAuthStateTest(unittest.TestCase):
 
 class OAuthQuotaStateSeparationTest(unittest.TestCase):
     def test_oauth_quota_observation_persists_independently_of_state_fingerprint(self):
-        import json, tempfile
+        import json
+        import tempfile
         from unittest import mock
         with tempfile.TemporaryDirectory() as home:
             home_path = Path(home)
