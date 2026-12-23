@@ -1512,7 +1512,9 @@ class RefreshTest(unittest.TestCase):
         self.assertGreater(self.patch_count, 0)
         note = output["default_model"]
         self.assertIn(note["model"], ("pool-primary", "pool-budget"))
-        self.assertEqual(note["relaxed"], ["quality_floors"])
+        # The budget index floor is the last quality constraint dropped, and
+        # its drop is reported on its own.
+        self.assertEqual(note["relaxed"], ["quality_floors", "index_floor"])
         self.assertEqual(note["replaces"], ["legacy-default"])
         self.assertEqual(
             self.router["litellm_params"]["complexity_router_config"]["default_model"],
@@ -1524,6 +1526,41 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh("--apply", "--watch")
         self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
         self.assertEqual(self.patch_count, 0)
+
+    def test_the_rpm_replan_still_replaces_a_retired_default(self):
+        # A written RPM limit re-selects the LLM classifier and re-plans. That
+        # second plan() call had no retirement set, so a router whose only
+        # difference was its retired default planned no change and kept it.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        calls = []
+        real_plan = cli.plan
+
+        def recording_plan(*args, **kwargs):
+            calls.append(kwargs.get("retired"))
+            return real_plan(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "plan", side_effect=recording_plan))
+        self.enterContext(mock.patch.object(cli, "apply_limits", return_value={
+            "written": [{"id": "pool-budget", "fields": {"rpm": 1000}}],
+        }))
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(output["classifier"]["type"], "llm")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls, [{"legacy-default"}, {"legacy-default"}])
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get("default_model"),
+            "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get("complexity_router_default_model"),
+            "legacy-default")
 
     def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
         self.rows.append({

@@ -2589,18 +2589,22 @@ def _run_locked(args, settings: Settings) -> int:
         }
     # Retaining the live default is the answer to an infeasible slot only while
     # that default is itself admissible. A retired one is not (x = 0), so the
-    # slot's own program is relaxed in the role order -- quality floors, then the
-    # tool requirement -- and every dropped constraint is reported. Frozen
-    # quality evidence forbids dropping a floor, so that mode stays infeasible.
+    # slot's own program is relaxed in the role order -- the per-construct
+    # quality floors, then the budget tier's index floor, then the tool
+    # requirement -- and every dropped constraint is reported. Frozen quality
+    # evidence forbids dropping a floor, so that mode stays infeasible.
     retired_defaults = sorted(router_defaults(rows) & excluded_models)
     if not default and retired_defaults and frozen_quality is None:
         relaxed: list[str] = []
-        for constraint, contract in (("quality_floors", default_contract),
-                                     ("require_tools", contracts.text())):
+        for constraint, contract, index_floor in (
+            ("quality_floors", default_contract, budget[2]),
+            ("index_floor", default_contract, None),
+            ("require_tools", contracts.text(), None),
+        ):
             relaxed.append(constraint)
             population = default_population(contract)
             name, note = (pick_default(rows, population, default_preference,
-                                       unavailable=unavailable)
+                                       floor=index_floor, unavailable=unavailable)
                           if population else ("", {}))
             if name:
                 default = name
@@ -3058,6 +3062,7 @@ def _run_locked(args, settings: Settings) -> int:
                     effective_rows, router_map, default, classifier,
                     extras=policies(router_map, unavailable=unavailable),
                     refused=refused_routers, unavailable=unavailable,
+                    retired=excluded_models,
                 )
                 effective_tiers = effective_router_map(effective_rows, changes)
                 output["changed"] = len(changes)
