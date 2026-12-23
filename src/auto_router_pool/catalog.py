@@ -888,28 +888,19 @@ def _row_name(row: dict) -> str | None:
 
 def _capability_rows(client, names, limit: int | None) -> dict:
     """``{name: row}`` for the requested names, in the order they were asked for."""
-    by_name, _ = _capability_rows_with_counts(client, names, limit)
-    return by_name
-
-
-def _capability_rows_with_counts(client, names, limit: int | None) -> tuple[dict, dict[str, int]]:
-    """``({name: first_row}, {name: total_rows})`` for the requested names."""
     info = client.get("/model/info")
     rows = info.get("data") if isinstance(info, dict) else None
     if not isinstance(rows, list):
-        return {}, {}
+        return {}
     wanted = list(dict.fromkeys(names or ()))
     if limit is not None:
         wanted = wanted[:limit]
     by_name = {}
-    counts: dict[str, int] = {}
     for row in rows:
         name = _row_name(row)
-        if name in wanted:
-            counts[name] = counts.get(name, 0) + 1
-            if name not in by_name:
-                by_name[name] = row
-    return by_name, counts
+        if name in wanted and name not in by_name:
+            by_name[name] = row
+    return by_name
 
 
 def _chat_identifier(row: dict) -> str | None:
@@ -1060,8 +1051,7 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     does not register it again only to delete it again.
     """
     results = []
-    selected, counts = _capability_rows_with_counts(client, names, limit)
-    for name, row in selected.items():
+    for name, row in _capability_rows(client, names, limit).items():
         identifier = _chat_identifier(row)
         if not identifier:
             continue
@@ -1070,13 +1060,14 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
             results.append(remove_deployment(client, row, "discovery_404"))
             continue
         if "non_chat" in measured:
-            served_id = measured.get("served")
-            if counts.get(name, 1) > 1 and str(served_id or "") != str(identifier):
+            # A fallback can answer even for a one-row group, so only a matching
+            # serving ID proves this deployment refused.
+            if not _attributed(measured, identifier):
                 results.append({
                     "model": name,
                     "action": "non_chat",
                     "reason": "not_chat",
-                    "detail": "unattributed_sibling",
+                    "detail": "unattributed",
                 })
                 continue
             results.append(_store_non_chat(client, name, identifier, measured["non_chat"]))

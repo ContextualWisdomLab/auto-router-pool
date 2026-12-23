@@ -23,8 +23,9 @@ NOT_CHAT_MESSAGE = (
 class RecordingGateway:
     """Answers the chat probe with the provider's refusal and records every call."""
 
-    def __init__(self, rows, answer=None):
+    def __init__(self, rows, answer=None, served=None):
         self.rows = rows
+        self.served = served
         self.calls = []
         self.patches = []
         self.answer = answer or {
@@ -41,6 +42,10 @@ class RecordingGateway:
         if path == CHAT:
             return self.answer
         return {"error_status": 404}
+
+    def post_with_headers(self, path, body, timeout=None):
+        headers = {"x-litellm-model-id": self.served} if self.served else {}
+        return self.post(path, body, timeout), headers
 
     def patch(self, path, body):
         self.patches.append((path, body))
@@ -67,7 +72,7 @@ class ChatProbeRegressionTest(unittest.TestCase):
 
     def test_an_undeclared_row_that_refuses_chat_records_the_route_it_names(self):
         rows = [row("deepgram-nova-3")]
-        gateway = RecordingGateway(rows)
+        gateway = RecordingGateway(rows, served="deepgram-nova-3-id")
         records = catalog.probe_new_deployments(gateway, ["deepgram-nova-3"])
         self.assertEqual(gateway.chat_posts(), [("POST", CHAT)])
         self.assertEqual(records[0]["action"], "non_chat")
@@ -79,7 +84,7 @@ class ChatProbeRegressionTest(unittest.TestCase):
 
     def test_the_recorded_route_keeps_the_row_out_of_the_next_run(self):
         rows = [row("deepgram-nova-3")]
-        gateway = RecordingGateway(rows)
+        gateway = RecordingGateway(rows, served="deepgram-nova-3-id")
         catalog.probe_new_deployments(gateway, ["deepgram-nova-3"])
         learned = [row("deepgram-nova-3", mode="audio_transcription", endpoints=[TRANSCRIPTION])]
         second = RecordingGateway(learned)
@@ -88,7 +93,7 @@ class ChatProbeRegressionTest(unittest.TestCase):
 
     def test_a_refusal_without_a_named_route_writes_nothing(self):
         rows = [row("mystery")]
-        gateway = RecordingGateway(rows, answer={
+        gateway = RecordingGateway(rows, served="mystery-id", answer={
             "error_status": 400,
             "error_body": {"error": {"message": "This model does not serve chat."}},
         })
@@ -98,7 +103,7 @@ class ChatProbeRegressionTest(unittest.TestCase):
 
     def test_an_unrecognized_named_route_is_not_learned(self):
         rows = [row("mystery")]
-        gateway = RecordingGateway(rows, answer={
+        gateway = RecordingGateway(rows, served="mystery-id", answer={
             "error_status": 400,
             "error_body": {"error": {
                 "message": "This model does not serve chat. POST /v1/private/control",
@@ -129,8 +134,23 @@ class ChatProbeRegressionTest(unittest.TestCase):
             "error_body": {"error": {"message": NOT_CHAT_MESSAGE}},
         })
         records = catalog.probe_new_deployments(gateway, ["shared-name"])
-        self.assertEqual(records[0]["detail"], "unattributed_sibling")
+        self.assertEqual(records[0]["detail"], "unattributed")
         self.assertEqual(gateway.patches, [])
+
+    def test_a_one_row_refusal_needs_a_matching_serving_id(self):
+        for served in (None, "id-fallback"):
+            with self.subTest(served=served):
+                gateway = RecordingGateway([row("m", identifier="id-m")], served=served)
+                records = catalog.probe_new_deployments(gateway, ["m"])
+                self.assertEqual(records[0]["detail"], "unattributed")
+                self.assertEqual(gateway.patches, [])
+
+    def test_a_responses_only_chat_row_keeps_its_chat_route(self):
+        source = {"supported_endpoints": ["/v1/responses"]}
+        self.assertEqual(
+            capabilities._endpoints({**source, "mode": "chat"}), [CHAT, "/v1/responses"])
+        self.assertEqual(
+            capabilities._endpoints({**source, "mode": "responses"}), ["/v1/responses"])
 
     def test_responses_endpoint_survives_alongside_audio_transcriptions(self):
         from auto_router_pool import capabilities

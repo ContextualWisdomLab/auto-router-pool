@@ -57,6 +57,11 @@ def _endpoints(source: dict) -> list[str]:
     known = (CHAT, "/v1/responses", EMBEDDINGS, IMAGES, VIDEOS, AUDIO_TRANSCRIPTIONS)
     found = [item for item in stated if item in known]
     if found:
+        # Consumers look chat rows up by the chat route, so a chat-mode row that
+        # names only the Responses route keeps the route its mode implies.
+        if (CHAT not in found and "/v1/responses" in found
+                and str(source.get("mode") or "").lower() == "chat"):
+            return [CHAT, *found]
         return found
     mode = str(source.get("mode") or "").lower()
     if mode in MODE_ENDPOINTS:
