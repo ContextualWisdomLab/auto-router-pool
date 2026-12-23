@@ -1787,6 +1787,9 @@ def _run_locked(args, settings: Settings) -> int:
     # one asks. Refetch those once, here, so a blocked or unroutable model does
     # not carry a stale fact into the coverage audit just because it was never
     # probed this tick.
+    # A schema the cached numbers can already answer is upgraded without a fetch,
+    # and counted apart from the refetches.
+    upgraded_in_place = aa.upgrade_cache(cache)
     stale_refetched = aa.refresh_stale(cache, base=settings.aa_base)
     previous_scores = state.get("scores", {})
     # Keeping an admissible incumbent in its role stops a benchmark refresh that
@@ -2843,9 +2846,11 @@ def _run_locked(args, settings: Settings) -> int:
         # registry name and the benchmark page differ" is visible instead of
         # looking like a model AA never scored.
         "aa_slugs": aa.resolved_slugs(),
-        # Cache entries an older parser wrote and this tick refetched, so a model
-        # that is not probed still contributes facts the current parser reads.
-        "aa_refresh": {"stale_refetched": stale_refetched},
+        # Cache entries an older parser wrote and this tick refetched or upgraded
+        # in place, so a model that is not probed still contributes facts the
+        # current parser reads.
+        "aa_refresh": {"stale_refetched": stale_refetched,
+                       "upgraded_in_place": upgraded_in_place},
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,

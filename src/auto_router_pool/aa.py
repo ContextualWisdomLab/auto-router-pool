@@ -74,14 +74,20 @@ def _task_scores(row: dict) -> dict:
     return tasks
 
 
-def _absent_task_fields(row: dict) -> list[dict]:
-    """TASK_FIELDS the row does not publish under any spelling."""
-    published = {key.lower() for key in row if isinstance(key, str)}
-    return [{"path": field, "status": "absent"}
-            for field in TASK_FIELDS if field.lower() not in published]
+def _task_inventory(row: dict, tasks: dict) -> list[dict]:
+    """``_field_inventory`` reconciled with the canonical task scores.
+
+    A canonical name that some spelling measured is not inventoried, and one with
+    no exact key is absent. An exact-case null or nonnumeric key is already
+    recorded under the canonical path, so it is not recorded twice.
+    """
+    return [item for item in _field_inventory(row) if item.get("path") not in tasks] + [
+        {"path": field, "status": "absent"}
+        for field in TASK_FIELDS if field not in row and field not in tasks
+    ]
 
 
-def _upgrade(entry: dict) -> None:
+def _upgrade(entry: dict) -> bool:
     """Bring a schema-5 cache entry to the current schema without a fetch.
 
     Schema 5 dropped a case-renamed task score from ``tasks`` but kept it in
@@ -90,7 +96,7 @@ def _upgrade(entry: dict) -> None:
     supply and are left for ``refresh_stale`` to refetch.
     """
     if entry.get("schema", 1) != 5:
-        return
+        return False
     for variant in (entry.get("variants") or {}).values():
         if not isinstance(variant, dict):
             continue
@@ -102,11 +108,23 @@ def _upgrade(entry: dict) -> None:
         if isinstance(variant.get("field_inventory"), list):
             variant["field_inventory"] = [
                 item for item in variant["field_inventory"]
-                if not (isinstance(item, dict) and item.get("path") in tasks
-                        and item.get("status") == "absent")
+                if not (isinstance(item, dict) and item.get("path") in tasks)
             ]
     # A fixed 5 -> 6 step: a later bump still refetches what this cannot supply.
     entry["schema"] = 6
+    return True
+
+
+def upgrade_cache(cache: dict) -> int:
+    """Upgrade every cache entry that ``_upgrade`` can answer; count them.
+
+    The count is reported apart from ``refresh_stale``'s, which counts fetches:
+    an entry upgraded here cost no AA traffic.
+    """
+    return sum(
+        1 for entry in (cache or {}).values()
+        if isinstance(entry, dict) and "variants" in entry and _upgrade(entry)
+    )
 
 
 class LayoutError(ValueError):
@@ -270,7 +288,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
             if _finite(value)
         }
         row_numeric_fields = _numeric_fields(model)
-        row_field_inventory = _field_inventory(model) + _absent_task_fields(model)
+        row_field_inventory = _task_inventory(model, tasks)
         existing = variants.get(effort)
         if not has_index and existing is not None and _finite(existing.get("index")):
             merged_tasks = {**tasks, **(existing.get("tasks") or {})}
@@ -485,9 +503,8 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     answer", and this is where that is acted on. Only entries that cannot answer
     are fetched, so a cache at the current schema costs no traffic.
     """
-    for entry in (cache or {}).values():
-        if isinstance(entry, dict) and "variants" in entry:
-            _upgrade(entry)
+    # An entry ``upgrade_cache`` can answer is never refetched.
+    upgrade_cache(cache)
     stale = [
         slug for slug, entry in (cache or {}).items()
         if isinstance(entry, dict)
@@ -496,9 +513,9 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     ]
     for slug in stale:
         get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
-    # Count what actually moved to the current schema: a fetch that failed leaves
-    # the entry stale and is retried next tick, and reporting it as refetched
-    # would hide that.
+    # Count what a fetch actually moved to the current schema: a fetch that failed
+    # leaves the entry stale and is retried next tick, and reporting it as
+    # refetched would hide that. In-place upgrades are ``upgrade_cache``'s count.
     return sum(
         1 for slug in stale
         if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA

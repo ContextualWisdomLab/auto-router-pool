@@ -1177,6 +1177,16 @@ class RefreshTest(unittest.TestCase):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
 
+    def test_an_in_place_cache_upgrade_is_reported_apart_from_refetches(self):
+        """A schema upgrade costs no fetch, so it is not counted as a refetch."""
+        (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
+            "pool-retired": {"fetched": 1, "schema": 5, "variants": {"max": {
+                "index": 10, "numeric": {"frontiercode20": 10.0}}}},
+        }))
+        code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(output["aa_refresh"], {"stale_refetched": 0, "upgraded_in_place": 1})
+
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""
         old = {"SIMPLE": ["pool-primary", "pool-budget"]}

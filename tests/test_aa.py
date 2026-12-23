@@ -230,6 +230,31 @@ class ParseTest(unittest.TestCase):
         self.assertNotIn({"path": "frontierCode20", "status": "absent"}, inventory)
         self.assertIn({"path": "mmmuPro", "status": "absent"}, inventory)
 
+    def test_a_canonical_task_field_is_inventoried_once_and_never_while_measured(self):
+        """A null under another spelling is absent; an exact null is not listed twice."""
+        def canonical(extra):
+            rung = aa.parse_variants(page([dict(MODELS[0], **extra)]), "brand-2-sol")["max"]
+            return (rung.get("tasks", {}).get("frontierCode20"),
+                    [i for i in rung["field_inventory"] if i["path"] == "frontierCode20"])
+
+        absent = {"path": "frontierCode20", "status": "absent"}
+        self.assertEqual(canonical({"frontiercode20": None}), (None, [absent]))
+        self.assertEqual(canonical({"frontierCode20": None}), (None, [absent]))
+        self.assertEqual(canonical({"frontierCode20": "n/a"}),
+                         (None, [{"path": "frontierCode20", "status": "unknown"}]))
+        self.assertEqual(canonical({"frontierCode20": None, "frontiercode20": 71.0}), (71.0, []))
+
+    def test_upgrade_cache_counts_what_it_upgrades_without_a_fetch(self):
+        cache = {
+            "five": {"fetched": 1, "schema": 5, "variants": {"max": {"numeric": {"frontiercode": 3.0}}}},
+            "four": {"fetched": 1, "schema": 4, "variants": {"max": {"index": 1}}},
+            "current": {"fetched": 1, "schema": aa.CACHE_SCHEMA, "variants": {}},
+        }
+        self.assertEqual(aa.upgrade_cache(cache), 1)
+        self.assertEqual(aa.upgrade_cache(cache), 0)
+        self.assertEqual(cache["five"]["schema"], aa.CACHE_SCHEMA)
+        self.assertEqual(cache["four"]["schema"], 4)
+
     def test_task_fields_do_not_collide_when_case_is_folded(self):
         self.assertEqual(len({f.lower() for f in aa.TASK_FIELDS}), len(aa.TASK_FIELDS))
 
