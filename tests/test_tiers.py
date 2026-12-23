@@ -707,10 +707,6 @@ class UnlabelledSeverityTemplateKeyTest(unittest.TestCase):
         self.assertEqual(tiers._template_key("auto-strix", severity_map), "auto-strix")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CheapFirstTest(unittest.TestCase):
     LADDERS = {
         "pricey": {"max": {"index": 60, "in": 10.0, "out": 30.0}},
@@ -916,3 +912,7 @@ class CatchAllSentenceTest(unittest.TestCase):
         prompt = tiers.classifier_prompt({"chat": [], "code": []}, "chat")
         self.assertIn("어느 tier에도 확신이 없으면 chat tier로 분류합니다", prompt)
         self.assertNotIn("chat로 분류합니다", prompt)
+
+
+if __name__ == "__main__":
+    unittest.main()

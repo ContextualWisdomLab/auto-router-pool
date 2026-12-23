@@ -517,10 +517,6 @@ class RouterCooldownTest(unittest.TestCase):
         self.assertEqual([call for call in client.calls if call[0] == "PATCH"], [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CooldownCapTest(unittest.TestCase):
     """Capping must not overwrite a cooldown the gateway wrote meanwhile."""
 
@@ -1020,3 +1016,7 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertEqual(legacy_router["model_info"]["rpm"], 500)
         self.assertEqual(legacy_router["model_info"]["tpm"], 80000)
+
+
+if __name__ == "__main__":
+    unittest.main()

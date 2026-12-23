@@ -178,10 +178,6 @@ class ConstructFloorTest(unittest.TestCase):
         self.assertIn("agentic", gap["missing_evidence"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class MergeDirectionTest(unittest.TestCase):
     """The audit's merge direction decides whether a name may be substituted."""
 
@@ -241,3 +237,7 @@ class GrowCapTest(unittest.TestCase):
         names = {model for model, _ in capped["SIMPLE"]}
         self.assertIn("cheap", names)
         self.assertNotIn("dear", names)
+
+
+if __name__ == "__main__":
+    unittest.main()

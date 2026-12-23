@@ -2,14 +2,14 @@
 
 ``unittest.main()`` builds its suite from the classes defined when it is called
 and then exits, so a class written after the ``__main__`` guard is silently
-skipped in a direct script run.
+skipped in a direct script run. Every test module is checked, so a new one
+cannot reintroduce the gap unnoticed.
 """
 import ast
 import unittest
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
-GUARDED = ("test_extra_catalogs.py", "test_contract_consistency.py")
 
 
 def _is_main_guard(node):
@@ -21,13 +21,33 @@ def _is_main_guard(node):
     )
 
 
+def late_statements(source):
+    """Line numbers of the top-level statements that follow a ``__main__`` guard."""
+    body = ast.parse(source).body
+    guards = [index for index, node in enumerate(body) if _is_main_guard(node)]
+    if not guards:
+        return []
+    return [node.lineno for node in body[guards[0] + 1:]]
+
+
 class MainGuardIsLastTest(unittest.TestCase):
-    def test_no_definition_follows_the_main_guard(self):
-        for name in GUARDED:
-            with self.subTest(module=name):
-                body = ast.parse((TESTS / name).read_text()).body
-                guards = [i for i, node in enumerate(body) if _is_main_guard(node)]
-                self.assertEqual(guards, [len(body) - 1])
+    def test_every_test_module_ends_with_its_main_guard(self):
+        modules = sorted(TESTS.glob("test_*.py"))
+        self.assertIn(Path(__file__).resolve(), modules)
+        for path in modules:
+            with self.subTest(module=path.name):
+                self.assertEqual(late_statements(path.read_text()), [])
+
+    def test_a_class_after_the_guard_is_reported(self):
+        source = (
+            "import unittest\n"
+            "class Early(unittest.TestCase):\n    pass\n"
+            "if __name__ == '__main__':\n    unittest.main()\n"
+            "class Late(unittest.TestCase):\n    pass\n"
+        )
+        self.assertEqual(late_statements(source), [6])
+        self.assertEqual(late_statements(source.split("class Late")[0]), [])
+        self.assertEqual(late_statements("import unittest\n"), [])
 
 
 if __name__ == "__main__":

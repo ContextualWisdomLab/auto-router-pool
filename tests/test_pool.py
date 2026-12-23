@@ -353,10 +353,6 @@ class PickMicroTest(unittest.TestCase):
         self.assertEqual(pool.pick_micro({"ghost": {}, "empty": {"low": {}}}), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DefaultModelTest(unittest.TestCase):
     """The default path has no tier config, so it runs at the model's own effort."""
 
@@ -1081,3 +1077,7 @@ class DecisionPriorityTest(unittest.TestCase):
             pool.decision_candidates([zero_priced], min_rpm=120.0),
             [],
         )
+
+
+if __name__ == "__main__":
+    unittest.main()
