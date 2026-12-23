@@ -36,6 +36,7 @@ file, so the state can never hold a block in place.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -158,7 +159,12 @@ def _num(value) -> float | None:
     """A finite float, or ``None`` for anything else (including booleans)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if math.isfinite(value) else None
+    try:
+        number = float(value)
+    except OverflowError:
+        # An integer beyond the float range is as unusable as infinity.
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _iso(ts: float | None) -> str | None:
@@ -186,15 +192,22 @@ def duration_seconds(value) -> float | None:
     number = _num(value)
     if number is not None:
         return max(0.0, number)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # A number that is not finite or beyond the float range: its digits
+        # must not be re-read as text, which would turn them into infinity.
+        return None
     text = str(value or "").strip().lower()
     if not text:
         return None
     if re.fullmatch(r"\d+(?:\.\d+)?", text):
-        return float(text)
-    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", text)
-    if not parts:
-        return None
-    return sum(float(number) * {"h": 3600.0, "m": 60.0, "s": 1.0}[unit] for number, unit in parts)
+        seconds = float(text)
+    else:
+        parts = re.findall(r"(\d+(?:\.\d+)?)\s*([hms])", text)
+        if not parts:
+            return None
+        seconds = sum(float(number) * {"h": 3600.0, "m": 60.0, "s": 1.0}[unit] for number, unit in parts)
+    # A text of hundreds of digits parses to infinity, which is no duration.
+    return seconds if math.isfinite(seconds) else None
 
 
 def classify_response(status, body, headers=None) -> dict:
@@ -281,12 +294,14 @@ def probe_cliproxy(base: str, api_key: str, model: str, *, timeout: float = 10.0
     except urllib.error.HTTPError as error:
         try:
             body = error.read()
-        except OSError:
+        except (OSError, http.client.HTTPException):
+            # A body cut short (IncompleteRead) is not an OSError; the status
+            # line and headers already received still classify the answer.
             body = b""
         finally:
             error.close()
         return classify_response(error.code, body, error.headers or {})
-    except (OSError, urllib.error.URLError, TimeoutError) as error:
+    except (OSError, urllib.error.URLError, TimeoutError, http.client.HTTPException) as error:
         return {"state": "unreachable", "detail": redact(error)[:160]}
 
 

@@ -1,5 +1,6 @@
 """CLIProxyAPI rate-limit episodes (ADR 0021): detection, backoff, clearing, persistence."""
 
+import http.client
 import io
 import json
 import random
@@ -85,6 +86,24 @@ class ParseTest(unittest.TestCase):
         self.assertIsNone(rate_limit.duration_seconds("Wed, 21 Oct 2026"))
         self.assertIsNone(rate_limit.duration_seconds(True))
         self.assertIsNone(rate_limit.duration_seconds(float("nan")))
+
+    def test_integer_too_large_for_a_float_is_not_a_number(self):
+        """An oversized integer is unusable, like infinity: the next source is read."""
+        huge = 10 ** 400
+        self.assertIsNone(rate_limit._num(huge))
+        self.assertIsNone(rate_limit._num(-huge))
+        self.assertIsNone(rate_limit.duration_seconds(huge))
+        self.assertIsNone(rate_limit.duration_seconds(float("inf")))
+        # The same digits as text, or as h/m/s text, parse to infinity: no duration either.
+        self.assertIsNone(rate_limit.duration_seconds("9" * 400))
+        self.assertIsNone(rate_limit.duration_seconds("9" * 400 + "h"))
+        body = '{"error":{"code":"model_cooldown","reset_seconds":%d}}' % huge
+        reading = rate_limit.classify_response(429, body, {"Retry-After": "120"})
+        self.assertEqual((reading["state"], reading["reset_seconds"], reading["reset_source"]),
+                         ("cooldown", 120.0, "retry-after"))
+        reading = rate_limit.classify_response(429, body)
+        self.assertEqual((reading["state"], reading["reset_seconds"], reading["reset_source"]),
+                         ("cooldown", None, None))
 
     def test_redact_hides_accounts_and_tokens(self):
         text = rate_limit.redact("acct someone@example.com key " + "a" * 40)
@@ -177,6 +196,30 @@ class ProbeTest(unittest.TestCase):
             rate_limit.probe_cliproxy("http://p", "k", "m", opener=raises(urllib.error.URLError("down")))["state"],
             "unreachable")
         self.assertEqual(rate_limit.probe_cliproxy(" ", "k", "m")["state"], "unavailable")
+
+
+    def test_truncated_or_malformed_responses_are_classified_not_raised(self):
+        """http.client's own errors are not OSError; none may abort the watcher."""
+        def raises(error):
+            def opener(request, timeout):
+                raise error
+            return opener
+        # An error status whose body is cut short keeps its status and headers.
+        truncated = urllib.error.HTTPError("u", 429, "x", {"Retry-After": "30"}, None)
+        truncated.read = mock.Mock(side_effect=http.client.IncompleteRead(b'{"err', 400))
+        reading = rate_limit.probe_cliproxy("http://p", "k", "m", opener=raises(truncated))
+        self.assertEqual((reading["state"], reading["reset_seconds"], reading["reset_source"]),
+                         ("cooldown", 30.0, "retry-after"))
+        # A 200 whose body is cut short proves nothing: unmeasured, never ``ok``.
+        class Cut(FakeResponse):
+            def read(self):
+                raise http.client.IncompleteRead(b"{", 400)
+        reading = rate_limit.probe_cliproxy("http://p", "k", "m", opener=lambda r, timeout: Cut(200, b""))
+        self.assertEqual(reading["state"], "unreachable")
+        # A reply that is not HTTP at all is raised by urlopen itself.
+        reading = rate_limit.probe_cliproxy(
+            "http://p", "k", "m", opener=raises(http.client.BadStatusLine("NOT-HTTP")))
+        self.assertEqual(reading["state"], "unreachable")
 
 
 class EpisodePropertyTest(unittest.TestCase):
@@ -981,6 +1024,60 @@ class MaintenanceCliExitTest(unittest.TestCase):
             self.assertEqual(code, 1)
             payload = json.loads(buf.getvalue())
             self.assertIs(payload["cliproxy_rate_limit"]["state_readable"], False)
+
+
+    def _run_maintenance(self, home, argv, report):
+        from contextlib import ExitStack, redirect_stdout
+        from auto_router_pool import cli
+
+        settings = cli.Settings(
+            litellm_base="http://litellm.test", key="k", home=home,
+            cliproxy_base="http://cliproxy.test",
+        )
+        fake_client = mock.Mock()
+        fake_client.get.return_value = {"data": []}
+        fake_client.post.return_value = {}
+        buf = io.StringIO()
+        passes = ("prompt_cache_drop_pass", "provider_prefix_pass", "routing_suffix_pass",
+                  "case_normalize_pass", "router_metadata_pass", "rename_numeric_suffix_groups",
+                  "context_sync_pass", "effort_suffix_pass", "chat_only_transport_pass",
+                  "price_sync_pass")
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(cli, "Client", return_value=fake_client))
+            stack.enter_context(mock.patch.object(cli, "models", return_value=[]))
+            for name in passes:
+                stack.enter_context(mock.patch.object(cli, name, return_value=[]))
+            stack.enter_context(mock.patch.object(cli, "cliproxy_rate_limit_report", return_value=report))
+            stack.enter_context(redirect_stdout(buf))
+            code = cli._run_locked(cli.parse_args(argv), settings)
+        return code, json.loads(buf.getvalue())
+
+    def test_maintenance_fails_closed_when_the_episode_state_cannot_be_saved(self):
+        """A failed episode write must not look like a clean tick (quarantine is off here)."""
+        report = {"state_readable": True, "state_saved": False, "state_error": "state_write_failed"}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            code, payload = self._run_maintenance(home, ["--maintenance", "--apply"], report)
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["cliproxy_rate_limit"]["state_error"], "state_write_failed")
+            self.assertTrue((home / "auto-pool-replan-pending").exists())
+
+    def test_maintenance_preview_with_failed_save_exits_nonzero_without_a_marker(self):
+        report = {"state_readable": True, "state_saved": False, "state_error": "state_write_failed"}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            code, _ = self._run_maintenance(home, ["--maintenance"], report)
+            self.assertEqual(code, 1)
+            self.assertFalse((home / "auto-pool-replan-pending").exists())
+
+    def test_maintenance_with_a_saved_or_unwritten_state_still_exits_zero(self):
+        for saved in (True, None):
+            report = {"state_readable": True, "state_saved": saved}
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                code, _ = self._run_maintenance(home, ["--maintenance", "--apply"], report)
+                self.assertEqual(code, 0)
+                self.assertFalse((home / "auto-pool-replan-pending").exists())
 
 
 if __name__ == "__main__":

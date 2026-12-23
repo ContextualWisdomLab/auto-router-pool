@@ -1192,9 +1192,17 @@ def _run_locked(args, settings: Settings) -> int:
             output["cliproxy_rate_limit"] = cliproxy_rate_limit_report(
                 litellm, rows, settings, args.apply
             )
-            rate_limit_unreadable = rate_limit_unreadable or (
+            # A failed episode write is as unsafe as an unreadable file: the
+            # next tick would not know this tick's probes. Fail closed, as the
+            # quarantine path of a refresh does, and keep the replan marker so
+            # the unsaved observation is never taken for durable state.
+            rate_limit_unsaved = (
                 output["cliproxy_rate_limit"].get("state_readable") is False
+                or output["cliproxy_rate_limit"].get("state_saved") is False
             )
+            rate_limit_unreadable = rate_limit_unreadable or rate_limit_unsaved
+            if args.apply and rate_limit_unsaved:
+                (settings.home / "auto-pool-replan-pending").touch()
             output["cliproxy_rate_limit_heal"] = heal_stuck_cliproxy_cooldowns(
                 output["cliproxy_rate_limit"],
                 home=settings.home,
