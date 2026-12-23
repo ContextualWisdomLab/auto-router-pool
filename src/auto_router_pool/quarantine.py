@@ -18,6 +18,7 @@ import json
 import math
 import os
 from pathlib import Path
+from types import MappingProxyType
 from typing import AbstractSet
 import subprocess
 import time
@@ -591,7 +592,15 @@ def _write_error(send, path, body) -> str | None:
     )
 
 
-def _quarantine_readback(client, name, deployment) -> dict | None:
+_ABSENT = MappingProxyType({})
+
+
+def _quarantine_readback(client, name, deployment, absent=None):
+    """Return the deployment's ``model_info``, ``None`` when unreadable.
+
+    ``absent`` is returned instead when the registry read succeeded and no row
+    carries ``deployment`` at all, which a failed read cannot prove.
+    """
     try:
         payload = client.get("/model/info")
     except Exception:
@@ -609,21 +618,27 @@ def _quarantine_readback(client, name, deployment) -> dict | None:
     ]
     if len(matches) == 1 and isinstance(matches[0].get("blocked"), bool):
         return matches[0]
+    if absent is not None and not any(
+        isinstance(row, dict) and isinstance(row.get("model_info"), dict)
+        and row["model_info"].get("id") == deployment
+        for row in data
+    ):
+        return absent
     return None
 
 
-def _settled_readback(client, name, deployment, settled, delays, sleep) -> dict | None:
+def _settled_readback(client, name, deployment, settled, delays, sleep, absent=None):
     """Re-read until ``settled(observed)`` or the delays run out; return the last read.
 
     A sibling replica may still serve the pre-write row for one reload cycle, so
     one readback is not evidence against a write the gateway acknowledged.
     """
-    observed = _quarantine_readback(client, name, deployment)
+    observed = _quarantine_readback(client, name, deployment, absent)
     for delay in delays:
         if observed is not None and settled(observed):
             break
         sleep(delay)
-        observed = _quarantine_readback(client, name, deployment)
+        observed = _quarantine_readback(client, name, deployment, absent)
     return observed
 
 
@@ -693,6 +708,7 @@ def _rollback_quarantine(client, name, info, observed, *, retry_marker) -> str:
 
 
 _RESOLVED_QUARANTINE = {
+    "deployment_absent": "cleared",
     "not_blocked": "cleared",
     "block_rolled_back": "unblocked",
     "ownership_persisted": "retained",
@@ -729,8 +745,8 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         else tuple(verify_delays or ())
     )
 
-    def readback(name, deployment, settled):
-        return _settled_readback(client, name, deployment, settled, delays, sleep)
+    def readback(name, deployment, settled, absent=None):
+        return _settled_readback(client, name, deployment, settled, delays, sleep, absent)
     if apply and recovery_path is not None:
         try:
             recovery_path.stat()
@@ -763,13 +779,20 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
 
     for deployment, receipt in list(pending.items()):
         name = receipt["model"]
-        # The receipt exists because a block was sent: distrust "not blocked" until settled.
-        observed = readback(name, deployment, lambda seen: seen.get("blocked"))
+        # A block was sent, so "not blocked", "unowned" and "absent" are all
+        # distrusted until a reload window of re-reads agrees on them.
+        observed = readback(name, deployment, lambda seen: seen.get("blocked") and (
+            seen.get(MARKER) or _other_block(seen)
+        ), _ABSENT)
         info = next((
             row["model_info"] for row in rows if row.get("model_name") == name
             and (row.get("model_info") or {}).get("id") == deployment
         ), {"id": deployment})
-        resolution = _rollback_quarantine(client, name, info, observed, retry_marker=False)
+        if observed is _ABSENT:
+            # Deleted from the registry: there is no block left to undo.
+            resolution = "deployment_absent"
+        else:
+            resolution = _rollback_quarantine(client, name, info, observed, retry_marker=False)
         action = "failed"
         if resolution in _RESOLVED_QUARANTINE:
             if finish(deployment):
@@ -885,7 +908,9 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             )
             continue
 
-        if any(receipt["model"] == name for receipt in pending.values()):
+        # An unresolved receipt on one of this group's rows means its live count
+        # is unknown; a receipt naming a row that left the group says nothing.
+        if any((row.get("model_info") or {}).get("id") in pending for row in group):
             continue
 
         if len(live) < 2:

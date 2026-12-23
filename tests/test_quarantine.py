@@ -1308,6 +1308,76 @@ class SweepTest(unittest.TestCase):
             self.assertIn("/model/unblock", [call[1] for call in client.calls])
             self.assertFalse(client.get("/model/info")["data"][1]["model_info"]["blocked"])
 
+    def test_recovery_waits_for_a_marker_still_replicating(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+            rows = [row("g", "a"), row("g", "b", blocked=True, marked=True)]
+            stale = {"b": {"id": "b", "mode": "chat", "blocked": True, "max_input_tokens": 400000}}
+            client = StaleReplicaClient(rows, stale)
+            actions = quarantine.sweep(
+                client, rows, [], lambda _: (True, "ok"),
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual(actions, [{"model": "g", "deployment": "b",
+                                        "action": "retained", "detail": "ownership_persisted"}])
+            self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+            self.assertEqual(path.read_text().strip(), "{}")
+
+    def test_receipt_for_a_deleted_deployment_clears_only_after_settled_reads(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            path.write_text(json.dumps({"gone": quarantine._quarantine_receipt("g", "gone")}))
+            rows = [row("g", "a"), row("g", "b")]
+            client = SweepMutationClient(rows)
+            slept = []
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"),
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=slept.append,
+            )
+            self.assertEqual(actions, [
+                {"model": "g", "deployment": "gone", "action": "cleared",
+                 "detail": "deployment_absent"},
+                {"model": "g", "deployment": "b", "action": "blocked",
+                 "reason": "unavailable_500"},
+            ])
+            self.assertEqual(slept, [0.5])
+            self.assertEqual(path.read_text().strip(), "{}")
+            self.assertEqual([c[1] for c in client.calls if c[0] == "POST"], ["/model/block"])
+
+    def test_unreadable_registry_keeps_the_receipt(self):
+        class Failing(SweepMutationClient):
+            def get(self, path):
+                self.calls.append(("GET", path, None))
+                return {"error_status": 503}
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+            rows = [row("g", "a"), row("g", "b", blocked=True)]
+            actions = quarantine.sweep(
+                Failing(rows), rows, [], lambda _: (True, "ok"),
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual(actions[0]["detail"], "unresolved;readback_unavailable")
+            self.assertIn('"b"', path.read_text())
+
+    def test_receipt_outside_the_group_does_not_freeze_narrowing(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            # The deployment now serves another group, so the receipt cannot be read back.
+            path.write_text(json.dumps({"x": quarantine._quarantine_receipt("g", "x")}))
+            rows = [row("g", "a"), row("g", "b"), row("h", "x", blocked=True)]
+            client = SweepMutationClient(rows)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"),
+                apply=True, recovery_path=path, verify_delays=(), sleep=lambda _: None,
+            )
+            self.assertEqual(actions[0]["detail"], "unresolved;readback_unavailable")
+            self.assertEqual(actions[1], {"model": "g", "deployment": "b",
+                                          "action": "blocked", "reason": "unavailable_500"})
+            self.assertIn('"x"', path.read_text())
+
     def test_settled_first_readback_never_sleeps(self):
         rows = [row("g", "a"), row("g", "b", blocked=True, marked=True)]
         slept = []
