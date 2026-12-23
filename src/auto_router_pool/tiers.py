@@ -579,7 +579,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     placed = place(
         models, ladders, band, mix, free_models, dimensions=asked,
         admit=_admits(router, tier, evidence, excluded, unavailable),
-        effort_support=effort_support,
+        effort_support=effort_support, quality_floors=quality_floors,
     )
     # Roles may share a model, so the placement can name it more than once;
     # the tier is short when it has fewer *distinct* members than the policy.
