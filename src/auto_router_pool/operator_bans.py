@@ -63,11 +63,38 @@ def matching(rows: list[dict], banned: set[str]) -> list[dict]:
     return [row for row in rows if banned_row(row)]
 
 
+def _held(row: dict) -> bool:
+    info = row.get("model_info") or {}
+    return bool(info.get("blocked") and info.get(MARKER))
+
+
+def _readback(client, banned: set[str], expected: set[str]) -> tuple[list[dict], list[dict]]:
+    """Read the registry back; return it and the matching rows not yet held.
+
+    Blocked is not enough: recovery guards an upstream-only ban by the marker
+    alone, so a matching row counts only when it is blocked and marked.
+    """
+    fresh = client.get("/model/info")
+    read_rows = fresh.get("data") if isinstance(fresh, dict) else None
+    if not isinstance(read_rows, list):
+        raise ValueError("operator ban readback failed")
+    held = {str((row.get("model_info") or {}).get("id")) for row in read_rows if _held(row)}
+    if expected.difference(held):
+        raise ValueError("operator ban readback failed")
+    return read_rows, [row for row in matching(read_rows, banned) if not _held(row)]
+
+
 def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[dict]:
-    """Block every matching deployment, preserving registrations and identity."""
+    """Block every matching deployment, preserving registrations and identity.
+
+    A banned route registered after the snapshot gets the same block and mark
+    in one more pass. If a matching row is still not held after that pass, the
+    readback fails, and the run stops before any router write.
+    """
     actions = []
     expected_deployments: set[str] = set()
-    for row in matching(rows, banned):
+
+    def ban(row: dict) -> None:
         info = row.setdefault("model_info", {})
         deployment = info.get("id")
         if not deployment:
@@ -89,29 +116,17 @@ def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[
         info[MARKER] = True
         actions.append({"model": row.get("model_name"), "deployment": deployment,
                         "action": "blocked" if apply else "would_block"})
-    if apply:
-        fresh = client.get("/model/info")
-        read_rows = fresh.get("data") if isinstance(fresh, dict) else None
-        if not isinstance(read_rows, list):
-            raise ValueError("operator ban readback failed")
-        readback = {
-            str((row.get("model_info") or {}).get("id")): row
-            for row in read_rows
-            if (row.get("model_info") or {}).get("id") is not None
-        }
-        if expected_deployments.difference({
-            deployment for deployment, row in readback.items()
-            if (row.get("model_info") or {}).get("blocked")
-            and (row.get("model_info") or {}).get(MARKER)
-        }):
-            raise ValueError("operator ban readback failed")
-        # A new sibling may have appeared after the initial snapshot. Blocked is
-        # not enough: recovery guards an upstream-only ban by the marker alone.
-        if any(
-            not ((row.get("model_info") or {}).get("blocked")
-                 and (row.get("model_info") or {}).get(MARKER))
-            for row in matching(read_rows, banned)
-        ):
+
+    for row in matching(rows, banned):
+        ban(row)
+    if not apply:
+        return rows
+    read_rows, late = _readback(client, banned, expected_deployments)
+    if late:
+        # Registered after the snapshot: ban it now rather than leave it serving.
+        for row in late:
+            ban(row)
+        read_rows, late = _readback(client, banned, expected_deployments)
+        if late:
             raise ValueError("operator ban readback failed: new unmarked sibling")
-        return read_rows
-    return rows
+    return read_rows

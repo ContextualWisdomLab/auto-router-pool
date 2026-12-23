@@ -74,34 +74,61 @@ def test_readback_requires_every_expected_deployment_and_marker():
         operator_bans.enforce(Partial(rows), rows, {"alpha"}, apply=True)
 
 
-def test_readback_rejects_a_new_unblocked_sibling():
-    initial = [row("alpha", "a")]
-    persisted = [row("alpha", "a", blocked=True), row("alpha", "b")]
-    persisted[0]["model_info"][operator_bans.MARKER] = True
-    try:
-        operator_bans.enforce(Client(persisted), initial, {"alpha"}, apply=True)
-    except ValueError as error:
-        assert "readback" in str(error)
-    else:
-        raise AssertionError("an unblocked sibling must fail the readback")
+class Registry(Client):
+    """A gateway whose readback is a fresh copy of what the writes persisted."""
+    def __init__(self, rows, persist=True):
+        super().__init__(rows)
+        self.persist = persist
+
+    def _info(self, ident):
+        return next(r["model_info"] for r in self.rows if r["model_info"]["id"] == ident)
+
+    def post(self, path, body):
+        if self.persist and path == "/model/block":
+            self._info(body["model_id"])["blocked"] = True
+        return super().post(path, body)
+
+    def patch(self, path, body):
+        if self.persist:
+            self._info(path.split("/")[2]).update(body["model_info"])
+        return super().patch(path, body)
+
+    def get(self, path):
+        return {"data": json.loads(json.dumps(self.rows))}
 
 
-def test_readback_rejects_a_new_blocked_sibling_without_the_marker():
-    # An upstream ban under another public name is guarded in recovery only by
-    # the marker, so a blocked but unmarked sibling must fail the readback.
+def registered_late(blocked):
+    # ``b`` is registered (by a catalogue sync) after the snapshot that held
+    # only ``a``, under another public name but the banned upstream id.
     initial = [row("alpha", "a")]
-    persisted = [row("alpha", "a", blocked=True), row("other", "b", blocked=True)]
-    persisted[0]["model_info"][operator_bans.MARKER] = True
+    persisted = [row("alpha", "a"), row("other", "b", blocked=blocked)]
     for item in (*initial, *persisted):
         item["model_info"]["lmstudio_model_id"] = "org/upstream"
-    try:
-        operator_bans.enforce(Client(persisted), initial, {"upstream"}, apply=True)
-    except ValueError as error:
-        assert "readback" in str(error)
-    else:
-        raise AssertionError("an unmarked sibling must fail the readback")
-    persisted[1]["model_info"][operator_bans.MARKER] = True
-    assert operator_bans.enforce(Client(persisted), initial, {"upstream"}, apply=True) == persisted
+    return initial, persisted
+
+
+def test_a_sibling_registered_after_the_snapshot_is_banned_too():
+    for blocked, writes in ((False, ["/model/block", "/model/b/update"]),
+                            (True, ["/model/b/update"])):
+        initial, persisted = registered_late(blocked)
+        client = Registry(persisted)
+        returned = operator_bans.enforce(client, initial, {"upstream"}, apply=True)
+        late = next(r for r in returned if r["model_info"]["id"] == "b")
+        assert late["model_info"]["blocked"] and late["model_info"][operator_bans.MARKER]
+        assert [p for p, _ in client.calls][2:] == writes
+        assert len(returned) == 2
+
+
+def test_a_late_sibling_that_stays_unheld_fails_the_readback():
+    for blocked in (False, True):
+        initial, persisted = registered_late(blocked)
+        try:
+            operator_bans.enforce(Registry(persisted, persist=False), initial,
+                                  {"upstream"}, apply=True)
+        except ValueError as error:
+            assert "readback" in str(error)
+        else:
+            raise AssertionError("an unheld sibling must fail the readback")
 
 
 def test_readback_requires_manual_marker():
