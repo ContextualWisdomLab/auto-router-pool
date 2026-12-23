@@ -1,4 +1,7 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from auto_router_pool import live
 
@@ -390,8 +393,6 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertEqual(chosen, "gemini-3.8-flash")
 
     def test_cliproxy_cooling_groups_reads_active_release_state(self):
-        import json
-        import tempfile
         from pathlib import Path
 
         rows = [{
@@ -414,8 +415,6 @@ class CrossFamilyTest(unittest.TestCase):
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), set())
 
     def test_cliproxy_cooling_groups_falls_back_to_v1_when_v2_is_torn(self):
-        import json
-        import tempfile
         from pathlib import Path
 
         rows = [{
@@ -437,9 +436,23 @@ class CrossFamilyTest(unittest.TestCase):
             (home / "cliproxy-rate-limit-state.json").write_text("also-broken[")
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), set())
 
+    def test_cliproxy_cooling_groups_uses_the_index_without_a_usable_v2(self):
+        rows = [{"model_name": "g", "model_info": {"id": "d1"},
+                 "litellm_params": {"model": "openai/u"}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episode-index.json").write_text(
+                json.dumps({"version": 2, "deployments": ["d1"]}))
+            # The first v2 write failed: only the inventory exists.
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), {"g"})
+            v2 = home / "cliproxy-rate-limit-episodes-v2.json"
+            v2.write_text(json.dumps({"version": 2, "deployments": []}))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), {"g"})
+            # A valid empty map is authoritative over a stale inventory.
+            v2.write_text(json.dumps({"version": 2, "deployments": {}}))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), set())
+
     def test_cliproxy_cooling_groups_reads_per_deployment_v2_episodes(self):
-        import json
-        import tempfile
         from pathlib import Path
 
         rows = [{
@@ -472,8 +485,6 @@ class CrossFamilyTest(unittest.TestCase):
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), {"gpt-6-luna"})
 
     def test_cliproxy_cooling_groups_fails_closed_via_index_when_v2_unreadable_or_nondict(self):
-        import json
-        import tempfile
         from pathlib import Path
 
         rows = [{

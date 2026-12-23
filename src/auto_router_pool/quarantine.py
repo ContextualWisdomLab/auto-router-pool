@@ -2015,6 +2015,18 @@ def heal_stuck_cliproxy_cooldowns(
     stored = jsonstore.read(state_path, {}) if state_path is not None else {}
     if not isinstance(stored, dict):
         stored = {}
+    # The throttle shares the episode file. Writing it without a complete
+    # episode document would create a v2 file that hides the v1 history (or
+    # replaces a torn v2 one), so an unsaved episode state refuses the reset.
+    if state_path is not None and (
+        report.get("state_saved") is False or not isinstance(stored.get("deployments"), dict)
+    ):
+        return {
+            "action": "failed",
+            "reason": "episode_state_unsaved",
+            "stuck_upstreams": upstreams,
+            "reasons": reasons,
+        }
     last_reset = stored.get("last_reset_at")
     if isinstance(last_reset, (int, float)) and not isinstance(last_reset, bool):
         elapsed = now_ts - float(last_reset)

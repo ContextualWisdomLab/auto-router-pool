@@ -177,13 +177,15 @@ def _iso(ts: float | None) -> str | None:
         return None
 
 
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# The address part is optional so a long word without ``@`` is consumed in one
+# match; requiring it would rescan every suffix of the word (quadratic).
+_EMAIL = re.compile(r"[\w.+-]+(@[\w-]+(?:\.[\w-]+)+)?")
 _TOKEN = re.compile(r"\b[A-Za-z0-9_\-]{32,}\b")
 
 
 def redact(text) -> str:
     """Drop account e-mails and token-shaped strings from a diagnostic snippet."""
-    text = _EMAIL.sub("<account>", str(text or ""))
+    text = _EMAIL.sub(lambda match: "<account>" if match.group(1) else match.group(), str(text or ""))
     return _TOKEN.sub("<redacted>", text)[:240]
 
 
@@ -260,6 +262,18 @@ def classify_response(status, body, headers=None) -> dict:
     return {**reading, "state": "server_error" if server else "error"}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect, so a 3xx surfaces as an ``HTTPError``.
+
+    urllib would copy ``Authorization`` to the new host, and would turn the
+    POST into a GET whose 200 is no evidence that the model answered.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Never build a follow-up request."""
+        return None
+
+
 def probe_cliproxy(base: str, api_key: str, model: str, *, timeout: float = 10.0, opener=None) -> dict:
     """Ask CLIProxyAPI directly for one upstream model with a one-token chat turn.
 
@@ -285,7 +299,7 @@ def probe_cliproxy(base: str, api_key: str, model: str, *, timeout: float = 10.0
         url, data=payload, method="POST",
         headers={"Authorization": "Bearer " + str(api_key or ""), "Content-Type": "application/json"},
     )
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or urllib.request.build_opener(_NoRedirect).open
     try:
         with open_fn(request, timeout=timeout) as response:
             return classify_response(
@@ -363,7 +377,8 @@ def observe(record: dict | None, reading: dict, now: float, policy: RateLimitPol
     starts one. Every other probe is appended, the earliest announced reset is
     kept (a later, longer announcement does not move the deadline), and the next
     probe is scheduled ``policy.backoff(failures)`` ahead -- or at the detection
-    deadline when that comes first, so backoff never delays the verdict.
+    deadline when that comes first, whatever this probe answered, so neither
+    backoff nor an intervening 402/5xx delays the verdict.
     """
     kind = str((reading or {}).get("state") or "unmeasured")
     if kind == "ok":
@@ -403,8 +418,9 @@ def observe(record: dict | None, reading: dict, now: float, policy: RateLimitPol
     deadline = detection_deadline(record, policy)
     # A probe exactly at the deadline still reads ``cooling`` (overdue is not
     # yet positive), so the cap must include equality: otherwise backoff would
-    # push the next probe past the moment the verdict becomes due.
-    if state == "cooling" and deadline is not None and deadline >= now:
+    # push the next probe past the moment the verdict becomes due. It holds for
+    # every state: a 5xx in between must not postpone the check either.
+    if deadline is not None and deadline >= now:
         next_at = min(next_at, deadline)
     record["next_probe_at"] = next_at
     return record
@@ -454,7 +470,12 @@ def load_state(path: Path | None) -> dict[str, dict]:
     stored = jsonstore.read(path, None)
     if stored is None and not Path(path).exists():
         if Path(path).name == STATE_FILE:
-            stored = jsonstore.read(Path(path).with_name(LEGACY_STATE_FILE), {})
+            # An existing but unreadable legacy file must not read as empty: the
+            # next save would create a v2 file that hides its history for good.
+            legacy_path = Path(path).with_name(LEGACY_STATE_FILE)
+            stored = jsonstore.read(legacy_path, None if legacy_path.exists() else {})
+            if stored is None:
+                raise ValueError("state_read_failed")
         else:
             return {}
     elif stored is None:
@@ -483,10 +504,8 @@ def load_state(path: Path | None) -> dict[str, dict]:
                 "deployment": deployment, "model": None,
                 "upstream": str(upstream), "credential": None,
                 # The v1 record does not say whether the deployment was
-                # registry-blocked or only in LiteLLM's cooldown; claiming
-                # ``blocked`` would let the watcher end the episode the moment
-                # the row reads unblocked, without one direct probe. The
-                # neutral scope keeps the episode until a probe answers.
+                # registry-blocked or only in LiteLLM's cooldown, so it gets
+                # the neutral scope instead of an inferred ``blocked``.
                 "scope": "cooldown",
             }, started)
             record.update(
@@ -838,11 +857,12 @@ def cliproxy_rate_limit_watch(
     because the proxy pools accounts per model, and its answer is applied to
     every deployment of that upstream.
 
-    An episode ends on the first answering probe, when its deployment leaves
-    the registry, or when a deployment that entered blocked is unblocked (a
-    recovery sweep only unblocks on its own successful probe). An unblocked
-    deployment whose LiteLLM cooldown merely expired stays tracked until it
-    answers, so it cannot cycle back into a tier and fail again.
+    An episode ends on the first answering probe, or when its deployment leaves
+    the registry or changes upstream. A lifted block is not evidence by itself
+    (``live_failure_sweep`` lifts one on elapsed time alone), so it makes the
+    episode due at once and the probe decides. An unblocked deployment whose
+    LiteLLM cooldown merely expired stays tracked until it answers, so it
+    cannot cycle back into a tier and fail again.
 
     The function never writes to the registry. A preview (``apply=False``)
     reports what it measured but leaves the state file untouched.
@@ -894,7 +914,7 @@ def cliproxy_rate_limit_watch(
             "blocked": blocked,
         }
 
-    # An episode whose deployment is restored or gone has ended.
+    # An episode whose deployment is gone or re-pointed has ended.
     for deployment in sorted(episodes):
         record = episodes[deployment]
         current = proxied.get(deployment)
@@ -905,8 +925,6 @@ def cliproxy_rate_limit_watch(
             != str(current["identity"].get("upstream") or "")
         ):
             reason = "upstream_changed"
-        elif record.get("scope", "blocked") == "blocked" and not current["blocked"]:
-            reason = "no_longer_blocked"
         else:
             continue
         episodes.pop(deployment)
@@ -950,7 +968,8 @@ def cliproxy_rate_limit_watch(
     } | cooled_untracked
     deferred = set()
     for deployment, record in episodes.items():
-        if due(record, now_ts):
+        lifted = record.get("scope", "blocked") == "blocked" and not scoped[deployment]["blocked"]
+        if lifted or due(record, now_ts):
             to_probe.add(deployment)
         else:
             deferred.add(deployment)

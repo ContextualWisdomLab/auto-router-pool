@@ -225,7 +225,11 @@ def cliproxy_cooling_groups(
         v2_path = home_dir / "cliproxy-rate-limit-episodes-v2.json"
         v1_path = home_dir / "cliproxy-rate-limit-state.json"
         path = v2_path if v2_path.exists() else (v1_path if v1_path.exists() else None)
-        if path is None or path in seen_paths:
+        if path is None:
+            # A failed first v2 write can leave only the ID inventory behind.
+            cooling_ids.update(_index_ids(home_dir))
+            continue
+        if path in seen_paths:
             continue
         seen_paths.add(path)
         try:
@@ -266,6 +270,11 @@ def cliproxy_cooling_groups(
                     if isinstance(identifier, str) and identifier:
                         cooling_ids.add(identifier)
                         cooling_upstreams.add(str(entry.get("upstream") or ""))
+            continue
+        if path == v2_path:
+            # A v2 document without a deployments map is as unreadable as a
+            # torn one; a valid empty map above never consults the inventory.
+            cooling_ids.update(_index_ids(home_dir))
             continue
         # v1 compatibility while a deployment may still be running old code.
         entries = payload.get("models")

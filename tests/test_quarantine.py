@@ -1509,6 +1509,7 @@ class CliproxyQuotaRecoveryTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(quarantine.jsonstore, "write_atomic", return_value=False):
+            (Path(tmp) / rate_limit.STATE_FILE).write_text('{"version": 2, "deployments": {}}')
             for now in (1000.0, 1001.0):
                 healed = quarantine.heal_stuck_cliproxy_cooldowns(
                     stuck_report, home=Path(tmp), apply=True, now=now,
@@ -1538,6 +1539,7 @@ class CliproxyQuotaRecoveryTest(unittest.TestCase):
         outcomes = [None, "service_restart"]
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
+            (home / rate_limit.STATE_FILE).write_text('{"version": 2, "deployments": {}}')
             first = quarantine.heal_stuck_cliproxy_cooldowns(
                 stuck_report, home=home, apply=True, now=1000.0,
                 min_interval=600.0,
@@ -1559,6 +1561,7 @@ class CliproxyQuotaRecoveryTest(unittest.TestCase):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
+            (home / rate_limit.STATE_FILE).write_text('{"version": 2, "deployments": {}}')
             writes = [True, False]
             with mock.patch.object(
                 quarantine.jsonstore, "write_atomic", side_effect=lambda *_a, **_kw: writes.pop(0)
@@ -1570,6 +1573,34 @@ class CliproxyQuotaRecoveryTest(unittest.TestCase):
                 )
             self.assertEqual(failed_restore["action"], "failed")
             self.assertEqual(failed_restore["reason"], "throttle_restore_failed")
+
+    def test_heal_never_creates_a_throttle_only_file_over_unsaved_episodes(self):
+        import tempfile
+        from pathlib import Path
+
+        stuck = [{"upstream": "u", "reason": "overdue"}]
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            v2 = home / rate_limit.STATE_FILE
+            v2.with_name(rate_limit.LEGACY_STATE_FILE).write_text(json.dumps({"models": {
+                "u": {"deployments": ["d1"], "first_seen": 1.0, "last_seen": 2.0}}}))
+
+            def heal(saved):
+                return quarantine.heal_stuck_cliproxy_cooldowns(
+                    {"stuck": stuck, "state_saved": saved}, home=home, apply=True, now=1000.0,
+                    reset_cooldowns=lambda _b, *, management_key="": calls.append(1))
+
+            # A failed save, and a report that never saved, both leave v1 readable.
+            for saved in (False, None):
+                self.assertEqual(heal(saved)["reason"], "episode_state_unsaved")
+                self.assertFalse(v2.exists())
+                self.assertEqual(rate_limit.load_state(v2)["d1"]["started_at"], 1.0)
+            # An older v2 document is not touched after a failed save either.
+            v2.write_text('{"version": 2, "deployments": {}}')
+            self.assertEqual(heal(False)["reason"], "episode_state_unsaved")
+            self.assertNotIn("last_reset_at", json.loads(v2.read_text()))
+        self.assertEqual(calls, [])
 
     def test_reset_cliproxy_cooldowns_sets_xdg_runtime_dir_for_systemd_user(self):
         import os

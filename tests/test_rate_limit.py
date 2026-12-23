@@ -5,8 +5,11 @@ import io
 import json
 import random
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -111,6 +114,14 @@ class ParseTest(unittest.TestCase):
         self.assertNotIn("a" * 40, text)
         self.assertEqual(rate_limit.redact(None), "")
 
+    def test_redact_is_linear_on_a_long_word_and_still_redacts_after_it(self):
+        started = time.process_time()
+        text = rate_limit.redact("a" * 100_000 + " bob@example.com")
+        # The quadratic scan needs tens of seconds for this input.
+        self.assertLess(time.process_time() - started, 2.0)
+        self.assertEqual(text, "<redacted> <account>")
+        self.assertEqual(rate_limit.redact("x@y a.b+c@d-e.co.kr, plain"), "x@y <account>, plain")
+
     def test_live_cliproxy_cooldown_shape(self):
         # Verbatim shape of the 2026-12-20 live answer for gpt-6-astra.
         body = json.dumps({"error": {
@@ -197,6 +208,37 @@ class ProbeTest(unittest.TestCase):
             "unreachable")
         self.assertEqual(rate_limit.probe_cliproxy(" ", "k", "m")["state"], "unavailable")
 
+
+    def test_a_redirect_is_never_followed_with_the_key(self):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{self.server.server_port}/elsewhere")
+                self.end_headers()
+
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            reading = rate_limit.probe_cliproxy(
+                f"http://127.0.0.1:{server.server_port}", "test-key", "m")
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        self.assertEqual(seen, [])
+        self.assertEqual((reading["state"], reading["status"]), ("error", 302))
 
     def test_truncated_or_malformed_responses_are_classified_not_raised(self):
         """http.client's own errors are not OSError; none may abort the watcher."""
@@ -328,6 +370,14 @@ class EpisodePropertyTest(unittest.TestCase):
             "other": [rate_limit.entry(unavailable_record, 5001, probed=True)]
         }), {"d1"})
 
+    def test_an_intervening_error_does_not_postpone_the_deadline_probe(self):
+        for reading, state in (({"state": "server_error"}, "upstream_error"),
+                               ({"state": "budget"}, "budget_exhausted"),
+                               ({}, "unmeasured")):
+            record = rate_limit.observe(None, cooling(100), 0, POLICY, IDENTITY)
+            record = rate_limit.observe(record, reading, 50, POLICY, IDENTITY)
+            self.assertEqual((record["state"], record["next_probe_at"]), (state, 110))
+
     def test_earlier_announcement_moves_the_deadline_forward(self):
         record = rate_limit.observe(None, cooling(1000), 0, POLICY, IDENTITY)
         record = rate_limit.observe(record, {**cooling(100), "last_upstream_error": "x"}, 10, POLICY, IDENTITY)
@@ -423,6 +473,19 @@ class StateTest(unittest.TestCase):
                 "nostart": {"deployment": "nostart"},
             }}))
             self.assertEqual(list(rate_limit.load_state(path)), ["ok"])
+
+    def test_unreadable_legacy_file_is_an_error_not_an_empty_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / rate_limit.STATE_FILE
+            self.assertEqual(rate_limit.load_state(path), {})
+            path.with_name(rate_limit.LEGACY_STATE_FILE).write_text('{"models": {')
+            with self.assertRaisesRegex(ValueError, "state_read_failed"):
+                rate_limit.load_state(path)
+            report = rate_limit.cliproxy_rate_limit_watch(
+                [cp_row("g", "d1", "u")], lambda _d: ("ok", ""), lambda _u: cooling(1),
+                home=Path(tmp), apply=True, now=0, workers=1, policy=POLICY)
+            self.assertEqual(report["state_error"], "state_read_failed")
+            self.assertFalse(path.exists())
 
     def test_version_one_file_is_migrated_with_its_start_time(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -633,17 +696,17 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(failed["not_recovering"], [])
         self.assertEqual(failed["not_recovering_count"], 0)
 
-    def test_block_lift_preview_reports_cleared_without_writing_marker(self):
+    def test_answered_block_lift_preview_reports_cleared_without_writing_marker(self):
         record = rate_limit.observe(None, cooling(1), 0, POLICY, IDENTITY)
         assert record is not None
         rate_limit.save_state(self.home / rate_limit.STATE_FILE, {"d1": record}, 0)
         self.answer = {"state": "ok", "status": 200}
         preview = self.watch([cp_row("g", "d1", "u", blocked=False)], 100, apply=False)
-        self.assertEqual(preview["cleared"][0]["reason"], "no_longer_blocked")
+        self.assertEqual(preview["cleared"][0]["reason"], "probe_answered")
         self.assertFalse(rate_limit.recovery_pending(self.home))
         applied = self.watch([cp_row("g", "d1", "u", blocked=False)], 101, apply=True)
-        # The episode survived the preview; the applied run now lifts the block.
-        self.assertEqual(applied["cleared"][0]["reason"], "no_longer_blocked")
+        # The episode survived the preview; the applied run now ends it.
+        self.assertEqual(applied["cleared"][0]["reason"], "probe_answered")
         self.assertTrue(rate_limit.recovery_pending(self.home))
 
     def test_migrated_episode_keeps_a_neutral_scope_until_probed(self):
@@ -674,7 +737,20 @@ class WatchTest(unittest.TestCase):
         self.assertLessEqual(record["next_probe_at"], 110.0)
         self.assertTrue(rate_limit.due(record, 110.0))
 
-    def test_episode_ends_when_unblocked_gone_moved_or_upstream_changes(self):
+    def test_a_lifted_block_is_probed_at_once_and_only_an_answer_ends_the_episode(self):
+        self.watch([cp_row("g", "d1", "u", auto_pool_live_failure_blocked=True)], 0)
+        lifted = [cp_row("g", "d1", "u", blocked=False)]
+        # t=10 is inside the backoff (next probe t=50): the lift makes it due.
+        still = self.watch(lifted, 10)
+        self.assertEqual((still["cleared"], len(self.probe_calls)), ([], 2))
+        self.assertEqual(still["cooling"][0]["started_at"], rate_limit._iso(0))
+        self.assertEqual(rate_limit.unavailable_ids(still), {"d1"})
+        # The lift is consumed once; later ticks follow the backoff again.
+        self.assertEqual(self.watch(lifted, 11)["deferred"], 1)
+        self.answer = {"state": "ok", "status": 200}
+        self.assertEqual(self.watch(lifted, 5000)["cleared"][0]["reason"], "probe_answered")
+
+    def test_episode_ends_when_gone_moved_or_upstream_changes(self):
         rows = [cp_row("g", "d1", "u"), cp_row("h", "d2", "v"),
                 cp_row("k", "d3", "w"), cp_row("j", "d4", "z")]
         self.watch(rows, 0)
@@ -683,7 +759,7 @@ class WatchTest(unittest.TestCase):
                  cp_row("j", "d4", "new-upstream")]
         cleared = self.watch(moved, 10)["cleared"]
         self.assertEqual({c["deployment"]: c["reason"] for c in cleared},
-                         {"d1": "no_longer_blocked", "d2": "deployment_gone",
+                         {"d2": "deployment_gone",
                           "d3": "left_cliproxy", "d4": "upstream_changed"})
 
     def test_recovery_sweep_is_not_held_by_a_flagged_episode(self):
@@ -704,7 +780,8 @@ class WatchTest(unittest.TestCase):
                 return {}
         actions = quarantine.blocked_recovery_sweep(Client(), rows, lambda _d: "ok", apply=True, workers=1)
         self.assertEqual(actions[0]["action"], "unblocked")
-        self.assertEqual(self.watch(rows, 5001)["cleared"][0]["reason"], "no_longer_blocked")
+        self.answer = {"state": "ok", "status": 200}
+        self.assertEqual(self.watch(rows, 5001)["cleared"][0]["reason"], "probe_answered")
 
     def test_success_with_no_held_availability_does_not_write_pending(self):
         record = rate_limit.observe(None, cooling(100), 0, POLICY,
@@ -839,12 +916,12 @@ class WatchTest(unittest.TestCase):
             return real_write(path, data)
 
         with mock.patch.object(rate_limit.jsonstore, "write_atomic", side_effect=selective_write):
-            report = self.watch([cp_row("g", "d1", "u", blocked=False)], 100)
+            report = self.watch([cp_row("g", "d1", "new", blocked=False)], 100)
         self.assertFalse(report["recovery_pending_saved"])
         self.assertEqual(report["recovery_pending_error"], "recovery_marker_write_failed")
 
     def test_an_earlier_marker_write_failure_is_not_hidden_by_a_later_success(self):
-        """Two block lifts in one run: the first marker write fails, the second lands."""
+        """Two re-pointed deployments in one run: the first marker write fails."""
         episodes = {}
         for dep in ("d1", "d2"):
             record = rate_limit.observe(None, cooling(1), 0, POLICY,
@@ -863,7 +940,7 @@ class WatchTest(unittest.TestCase):
                     return False
             return real_write(path, data)
 
-        rows = [cp_row("g", "d1", "u", blocked=False), cp_row("g", "d2", "u", blocked=False)]
+        rows = [cp_row("g", "d1", "new", blocked=False), cp_row("g", "d2", "new", blocked=False)]
         with mock.patch.object(rate_limit.jsonstore, "write_atomic",
                                side_effect=first_marker_write_fails):
             report = self.watch(rows, 100)
