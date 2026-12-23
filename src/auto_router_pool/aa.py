@@ -29,7 +29,9 @@ MARKERS = ('"initialModels":[', '"models":[')
 # 5: retain task-scored rows that omit aggregate intelligenceIndex.
 # 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``).
 #    A schema-5 entry already holds every published top-level number in
-#    ``numeric``, so it is upgraded in place (``_upgrade``) rather than refetched.
+#    ``numeric``, so its rungs are upgraded in place (``_upgrade``) and answer at
+#    once; it still owes one refetch, because schema 5 dropped a whole effort row
+#    that carried only a case-renamed task score, which ``numeric`` cannot show.
 CACHE_SCHEMA = 6
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
@@ -74,6 +76,31 @@ def _task_scores(row: dict) -> dict:
     return tasks
 
 
+_CANONICAL_TASKS = {field.lower(): field for field in TASK_FIELDS}
+
+
+def _canonical_path(path: object) -> object:
+    """A top-level task field's canonical name in any published case."""
+    return _CANONICAL_TASKS.get(path.lower(), path) if isinstance(path, str) else path
+
+
+def _canonical_inventory(items: list, tasks: dict) -> list[dict]:
+    """Inventory items with task paths folded onto their canonical names.
+
+    A task leaf is recorded once: the exact-case leaf wins over another spelling
+    whatever the key order, and a canonical name ``tasks`` measured is dropped.
+    """
+    kept: dict = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        path = _canonical_path(item.get("path"))
+        if path in tasks or (path in kept and item.get("path") != path):
+            continue
+        kept[path] = {**item, "path": path}
+    return list(kept.values())
+
+
 def _task_inventory(row: dict, tasks: dict) -> list[dict]:
     """``_field_inventory`` reconciled with the canonical task scores.
 
@@ -81,19 +108,34 @@ def _task_inventory(row: dict, tasks: dict) -> list[dict]:
     name, whatever case AA published it in. A canonical name that some spelling
     measured is not inventoried, and one with no leaf at all is absent.
     """
-    canonical = {field.lower(): field for field in TASK_FIELDS}
-    items: list[dict] = []
-    seen: set[str] = set()
-    for item in _field_inventory(row):
-        path = canonical.get(item["path"].lower(), item["path"])
-        if path in tasks or path in seen:
-            continue
-        seen.add(path)
-        items.append({**item, "path": path})
+    items = _canonical_inventory(_field_inventory(row), tasks)
+    recorded = {item["path"] for item in items}
     return items + [
         {"path": field, "status": "absent"}
-        for field in TASK_FIELDS if field not in seen and field not in tasks
+        for field in TASK_FIELDS if field not in recorded and field not in tasks
     ]
+
+
+def _undecidable(variant: dict, tasks: dict) -> bool:
+    """Whether a schema-5 rung cannot say what a fresh parse would record.
+
+    Two finite spellings of one task field leave the winning row unknown, and a
+    leaf stored under another spelling sits beside an ``absent`` schema 5 may
+    have synthesised, so its status cannot be recovered either.
+    """
+    spellings: dict = {}
+    for key, value in (variant.get("numeric") or {}).items():
+        path = _canonical_path(key)
+        if path in TASK_FIELDS and _finite(value):
+            spellings.setdefault(path, set()).add(key)
+    if any(len(keys) > 1 for keys in spellings.values()):
+        return True
+    return any(
+        isinstance(item, dict) and _canonical_path(item.get("path")) in TASK_FIELDS
+        and item.get("path") != _canonical_path(item.get("path"))
+        and _canonical_path(item.get("path")) not in tasks
+        for item in variant.get("field_inventory") or ()
+    )
 
 
 def _upgrade(entry: dict) -> bool:
@@ -101,26 +143,30 @@ def _upgrade(entry: dict) -> bool:
 
     Schema 5 dropped a case-renamed task score from ``tasks`` but kept it in
     ``numeric`` (every finite top-level field, as published), so the tasks are
-    recomputed from ``numeric``. Older schemas lack facts ``numeric`` cannot
-    supply and are left for ``refresh_stale`` to refetch.
+    recomputed from ``numeric``. A rung whose spellings make that ambiguous
+    leaves the entry at schema 5. An upgraded entry is marked ``upgraded_from``:
+    schema 5 dropped whole rows that only a case-renamed task scored, so
+    ``refresh_stale`` still refetches it once. Older schemas lack facts
+    ``numeric`` cannot supply and are left for ``refresh_stale`` to refetch.
     """
     if entry.get("schema", 1) != 5:
         return False
-    for variant in (entry.get("variants") or {}).values():
-        if not isinstance(variant, dict):
-            continue
-        tasks = {**_task_scores(variant.get("numeric") or {}), **(variant.get("tasks") or {})}
+    variants = [v for v in (entry.get("variants") or {}).values() if isinstance(v, dict)]
+    recovered = [
+        {**_task_scores(v.get("numeric") or {}), **(v.get("tasks") or {})} for v in variants
+    ]
+    if any(_undecidable(v, tasks) for v, tasks in zip(variants, recovered)):
+        return False
+    for variant, tasks in zip(variants, recovered):
         if tasks:
             variant["tasks"] = tasks
             if isinstance(variant.get("source"), dict):
                 variant["source"]["task_fields"] = sorted(tasks)
         if isinstance(variant.get("field_inventory"), list):
-            variant["field_inventory"] = [
-                item for item in variant["field_inventory"]
-                if not (isinstance(item, dict) and item.get("path") in tasks)
-            ]
+            variant["field_inventory"] = _canonical_inventory(variant["field_inventory"], tasks)
     # A fixed 5 -> 6 step: a later bump still refetches what this cannot supply.
     entry["schema"] = 6
+    entry["upgraded_from"] = 5
     return True
 
 
@@ -225,12 +271,16 @@ def numerical_population(html: str, *, source_url: str | None = None,
         effort = effort_info.get("slug") if isinstance(effort_info, dict) else None
         source_id = row.get("id")
         source_id = source_id if isinstance(source_id, str) and source_id.strip() else None
+        tasks = _task_scores(row)
         entry = {
             "source_id": source_id,
             "numeric": {key: value for key, value in row.items() if _finite(value)},
             "numeric_fields": _numeric_fields(row),
-            "tasks": _task_scores(row),
-            "field_inventory": _field_inventory(row),
+            "tasks": tasks,
+            # Raw spellings stay in ``numeric``; a task leaf is reported under
+            # the canonical name ``tasks`` uses, so one record never calls a
+            # field both measured and absent.
+            "field_inventory": _canonical_inventory(_field_inventory(row), tasks),
             "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
                        "payload_sha256": digest},
         }
@@ -311,11 +361,14 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
             )
             measured_paths = {item["path"] for item in merged_numeric_fields}
             existing["numeric_fields"] = merged_numeric_fields
+            # A canonical task the merged rows measured is not absent, whichever
+            # spelling measured it.
             existing["field_inventory"] = [
                 item for item in _merge_by_path(
                     row_field_inventory, existing.get("field_inventory") or []
                 )
                 if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in merged_tasks
             ]
             if existing.get("in") is None and model.get("price1mInputTokens") is not None:
                 existing["in"] = model["price1mInputTokens"]
@@ -345,6 +398,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
                     existing.get("field_inventory") or [], field_inventory
                 )
                 if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in tasks
             ]
             prior_in = existing.get("in")
             prior_out = existing.get("out")
@@ -512,13 +566,14 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     answer", and this is where that is acted on. Only entries that cannot answer
     are fetched, so a cache at the current schema costs no traffic.
     """
-    # An entry ``upgrade_cache`` can answer is never refetched.
+    # An upgraded entry answers at once but still owes its refetch: the rows an
+    # older parser dropped are not in the cache to upgrade.
     upgrade_cache(cache)
     stale = [
         slug for slug, entry in (cache or {}).items()
         if isinstance(entry, dict)
         and "variants" in entry
-        and entry.get("schema", 1) < CACHE_SCHEMA
+        and (entry.get("schema", 1) < CACHE_SCHEMA or "upgraded_from" in entry)
     ]
     for slug in stale:
         get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
@@ -528,6 +583,7 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     return sum(
         1 for slug in stale
         if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA
+        and "upgraded_from" not in (cache.get(slug) or {})
     )
 
 

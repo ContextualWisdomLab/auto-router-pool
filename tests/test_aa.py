@@ -252,6 +252,34 @@ class ParseTest(unittest.TestCase):
             paths = [i["path"] for i in inventory if i["path"].lower() == "frontiercode20"]
             self.assertEqual(paths, ["frontierCode20"], extra)
 
+    def test_an_exact_case_leaf_wins_whatever_the_key_order(self):
+        """``frontiercode20=None`` before ``frontierCode20="n/a"`` recorded ``absent``."""
+        for extra in ({"frontiercode20": None, "frontierCode20": "n/a"},
+                      {"frontierCode20": "n/a", "frontiercode20": None}):
+            row = {**MODELS[0], **extra}
+            inventory = aa.parse_variants(page([row]), "brand-2-sol")["max"]["field_inventory"]
+            self.assertEqual(
+                [i for i in inventory if i["path"].lower() == "frontiercode20"],
+                [{"path": "frontierCode20", "status": "unknown"}], list(extra))
+
+    def test_census_inventory_never_calls_a_measured_task_absent(self):
+        row = dict(MODELS[0], frontierCode20=None, frontiercode20=71.0)
+        census = aa.numerical_population(page([row]))["population"]["brand-2-sol"]["max"]
+        self.assertEqual(census["tasks"]["frontierCode20"], 71.0)
+        self.assertEqual(
+            [i for i in census["field_inventory"] if i["path"].lower() == "frontiercode20"], [])
+
+    def test_a_task_measured_by_a_merged_row_is_not_left_absent(self):
+        """The indexed row has no code score; a task-only row of the same effort does."""
+        task_only = {"slug": "brand-2-sol", "effort": {"slug": "max"},
+                     "intelligenceIndex": None, "frontiercode20": 71.0}
+        for rows in ([MODELS[0], task_only], [task_only, MODELS[0]]):
+            with self.subTest(first=rows[0].get("intelligenceIndex")):
+                rung = aa.parse_variants(page(rows), "brand-2-sol")["max"]
+                self.assertEqual(rung["tasks"]["frontierCode20"], 71.0)
+                self.assertNotIn({"path": "frontierCode20", "status": "absent"},
+                                 rung["field_inventory"])
+
     def test_upgrade_cache_counts_what_it_upgrades_without_a_fetch(self):
         cache = {
             "five": {"fetched": 1, "schema": 5, "variants": {"max": {"numeric": {"frontiercode": 3.0}}}},
@@ -266,21 +294,26 @@ class ParseTest(unittest.TestCase):
     def test_task_fields_do_not_collide_when_case_is_folded(self):
         self.assertEqual(len({f.lower() for f in aa.TASK_FIELDS}), len(aa.TASK_FIELDS))
 
-    def test_a_previous_schema_entry_recovers_tasks_from_numeric_without_a_fetch(self):
-        """Schema-5 rows kept ``frontiercode20`` in ``numeric`` only; no refetch is needed."""
-        cache = {"brand-2-sol": {"fetched": 10, "schema": 5, "variants": {"max": {
+    @staticmethod
+    def _schema_5(**variant):
+        return {"brand-2-sol": {"fetched": 10, "schema": 5, "variants": {"max": {
             "index": 57.3, "in": 2, "out": 10,
             "numeric": {"intelligenceIndex": 57.3, "frontiercode20": 71.0, "gpqa": 0.8},
             "tasks": {"gpqa": 0.8},
             "field_inventory": [{"path": "frontierCode20", "status": "absent"},
                                 {"path": "mmmuPro", "status": "absent"}],
             "source": {"slug": "brand-2-sol", "task_fields": ["gpqa"]},
+            **variant,
         }}}}
 
-        def fetch(url):
-            raise AssertionError("a migratable entry must not be refetched")
+    def test_a_previous_schema_entry_recovers_tasks_from_numeric_without_a_fetch(self):
+        """Schema-5 rows kept ``frontiercode20`` in ``numeric``; the rungs answer at once."""
+        cache = self._schema_5()
 
-        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        def fetch(url):
+            raise AssertionError("an upgraded entry answers inside its TTL")
+
+        self.assertEqual(aa.upgrade_cache(cache), 1)
         entry = cache["brand-2-sol"]
         self.assertEqual(entry["schema"], aa.CACHE_SCHEMA)
         rung = entry["variants"]["max"]
@@ -290,6 +323,45 @@ class ParseTest(unittest.TestCase):
         variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
         self.assertIsNone(error)
         self.assertEqual(variants["max"]["tasks"]["frontierCode20"], 71.0)
+
+    def test_an_upgraded_entry_still_owes_one_refetch(self):
+        """Schema 5 dropped whole rows only a case-renamed task scored; ``numeric`` cannot show them."""
+        cache = self._schema_5()
+
+        def offline(url):
+            raise OSError("offline")
+
+        # A failed refetch keeps the upgraded rungs answering and is retried.
+        self.assertEqual(aa.refresh_stale(cache, fetch=offline), 0)
+        self.assertEqual(cache["brand-2-sol"]["variants"]["max"]["tasks"]["frontierCode20"], 71.0)
+        self.assertEqual(cache["brand-2-sol"]["upgraded_from"], 5)
+        task_only = {"slug": "brand-2-sol-low", "effort": {"slug": "low"},
+                     "intelligenceIndex": None, "frontiercode20": 40.0}
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page([MODELS[0], task_only])
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
+        self.assertEqual(len(fetched), 1)
+        self.assertNotIn("upgraded_from", cache["brand-2-sol"])
+        self.assertEqual(cache["brand-2-sol"]["variants"]["low"]["tasks"], {"frontierCode20": 40.0})
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertEqual(len(fetched), 1)
+
+    def test_an_undecidable_schema_5_entry_is_refetched_not_upgraded(self):
+        """Two spellings, or a leaf beside a synthesised ``absent``, cannot be resolved from the cache."""
+        for variant in (
+            {"numeric": {"intelligenceIndex": 57.3, "frontiercode20": 80.0, "frontierCode20": 10.0}},
+            {"numeric": {"intelligenceIndex": 57.3},
+             "field_inventory": [{"path": "frontiercode20", "status": "unknown"},
+                                 {"path": "frontierCode20", "status": "absent"}]},
+        ):
+            with self.subTest(variant=variant):
+                cache = self._schema_5(**variant)
+                self.assertEqual(aa.upgrade_cache(cache), 0)
+                self.assertEqual(cache["brand-2-sol"]["schema"], 5)
 
     def test_get_variants_migrates_a_previous_schema_entry_in_place(self):
         cache = {"brand-2-sol": {"fetched": 10, "schema": 5, "variants": {"max": {
