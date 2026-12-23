@@ -394,26 +394,54 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(owing, broken)
         self.assertEqual(cache["brand-2-sol-0"]["fetched"], 0)
 
-    def test_a_refetch_that_resolves_to_another_slug_pays_the_debt(self):
-        cache = self._schema_5()
-        calls = []
-
+    def _resolve_to_creator_slug(self):
         def fetch(url):
-            calls.append(url)
+            fetch.calls.append(url)
             if url.endswith("/brand-2-sol"):
                 raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
             return page([dict(MODELS[0], slug="creator-brand-2-sol")])
 
-        original = (aa.resolve_slug, aa.model_index)
+        fetch.calls = []
+        original = (aa.resolve_slug, aa.model_index, dict(aa._resolved))
         aa.resolve_slug = lambda slug, index: ("creator-brand-2-sol", None)
         aa.model_index = lambda: {}
-        self.addCleanup(lambda: setattr(aa, "resolve_slug", original[0]))
-        self.addCleanup(lambda: setattr(aa, "model_index", original[1]))
+
+        def restore():
+            aa.resolve_slug, aa.model_index = original[0], original[1]
+            aa._resolved.clear()
+            aa._resolved.update(original[2])
+
+        self.addCleanup(restore)
+        return fetch
+
+    def test_a_refetch_that_resolves_to_another_slug_pays_the_debt(self):
+        cache = self._schema_5()
+        fetch = self._resolve_to_creator_slug()
         self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
         self.assertNotIn("upgraded_from", cache["brand-2-sol"])
-        calls.clear()
+        fetch.calls.clear()
         self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
-        self.assertEqual(calls, [])
+        self.assertEqual(fetch.calls, [])
+
+    def test_an_entry_refused_an_upgrade_is_settled_by_a_resolved_refetch(self):
+        """An undecidable schema-5 entry kept 404ing and refetching both URLs every tick."""
+        cache = self._schema_5(numeric={"intelligenceIndex": 57.3,
+                                        "frontiercode20": 80.0, "frontierCode20": 10.0})
+        fetch = self._resolve_to_creator_slug()
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
+        self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
+        fetch.calls.clear()
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertEqual(fetch.calls, [])
+
+    def test_a_cached_redirect_is_remembered_by_a_new_process(self):
+        """Both names stayed in the cache, but only ``_resolved`` knew they were one model."""
+        cache = self._schema_5()
+        aa.refresh_stale(cache, fetch=self._resolve_to_creator_slug())
+        self.assertEqual(cache["brand-2-sol"]["resolved_to"], "creator-brand-2-sol")
+        aa._resolved.clear()
+        aa.remember_resolutions(json.loads(json.dumps(cache)))
+        self.assertEqual(aa.resolved_slug("brand-2-sol"), "creator-brand-2-sol")
 
     def test_the_exact_spelling_wins_when_two_rows_of_one_effort_merge(self):
         indexed = dict(MODELS[0], frontiercode20=10.0)

@@ -1783,6 +1783,9 @@ def _run_locked(args, settings: Settings) -> int:
             return 0
 
     cache = load_json(cache_path)
+    # A redirect a past tick resolved is one model under two names; without this
+    # a new process would count the registered and published entries twice.
+    aa.remember_resolutions(cache)
     # An entry written by an older parser cannot answer the questions the current
     # one asks. Refetch those once, here, so a blocked or unroutable model does
     # not carry a stale fact into the coverage audit just because it was never
@@ -1977,8 +1980,9 @@ def _run_locked(args, settings: Settings) -> int:
         # pinning a fingerprint that would hide the broken model forever. The
         # AA cache is still saved: it holds only pages that parsed, and the
         # upgrade-refetch cursor in it must advance, or the same oldest pages
-        # are retried on every failing tick.
-        cache_path.write_text(json.dumps(cache))
+        # are retried on every failing tick. The write is atomic: a save cut
+        # short must leave the previous cache, not an unreadable file.
+        jsonstore.write_atomic(cache_path, cache)
         print(
             json.dumps(
                 {"result": "aa_unparseable", "models": structural, "status": status},
@@ -1989,7 +1993,7 @@ def _run_locked(args, settings: Settings) -> int:
 
     hashes = score_hashes(cache)
     updates = changed_scores(hashes, previous_scores)
-    cache_path.write_text(json.dumps(cache))
+    jsonstore.write_atomic(cache_path, cache)
 
     # Effort cost is measured, not guessed: the gateway's own spend log records
     # the rung each routed request ran at and the output tokens it produced.

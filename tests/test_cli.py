@@ -1201,6 +1201,33 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(saved["schema"], cli.aa.CACHE_SCHEMA)
         self.assertIn("refetch_tried", saved)
 
+    def test_an_interrupted_cache_save_keeps_the_previous_cache(self):
+        """A save cut short must not leave an unreadable cache that the next tick reads as empty."""
+        from auto_router_pool import jsonstore
+
+        cache_file = self.home / "auto-pool-aa-cache.json"
+        before = json.dumps({"pool-retired": {"fetched": 1, "schema": 5, "variants": {
+            "max": {"index": 10, "numeric": {"frontiercode20": 10.0}}}}})
+        cache_file.write_text(before)
+
+        def interrupted(*args, **kwargs):
+            raise OSError("interrupted")
+
+        with mock.patch.object(cli.aa, "get_variants", return_value=({}, "missing_array")), \
+                mock.patch.object(jsonstore.os, "replace", side_effect=interrupted):
+            code, output = self.refresh()
+        self.assertEqual((code, output.get("result")), (1, "aa_unparseable"))
+        self.assertEqual(cache_file.read_text(), before)
+
+    def test_a_cached_aa_redirect_is_one_model_in_the_reference_population(self):
+        cache = {"brand-2-sol": {"variants": {"max": {"index": 1}},
+                                 "resolved_to": "creator-brand-2-sol"},
+                 "creator-brand-2-sol": {"variants": {"max": {"index": 1}}}}
+        with mock.patch.dict(cli.aa._resolved, {}, clear=True):
+            cli.aa.remember_resolutions(cache)
+            population = cli.reference_population(cache, {})
+        self.assertEqual(list(population), ["creator-brand-2-sol"])
+
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""
         old = {"SIMPLE": ["pool-primary", "pool-budget"]}

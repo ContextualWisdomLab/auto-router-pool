@@ -651,11 +651,12 @@ def get_variants(
                 result = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
-                # The page answered under its published name: that entry now
-                # carries the old one's facts, so its upgrade debt is paid.
-                if (result[1] is None and isinstance(entry, dict)
-                        and "upgraded_from" in entry and published in cache):
-                    cache[slug] = cache[published]
+                # The page answered under its published name. The registered
+                # name's entry -- upgraded, refused an upgrade, or absent --
+                # becomes a redirect to it, so it stops owing a refetch and a
+                # later process still knows the two names are one model.
+                if result[1] is None and isinstance(cache.get(published), dict):
+                    cache[slug] = {**cache[published], "resolved_to": published}
                 return result
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
@@ -691,6 +692,14 @@ def _cached_slugs() -> set[str]:
 # tick can report "the page is under another name" instead of leaving the reader
 # to conclude AA never scored the model.
 _resolved: dict[str, str] = {}
+
+
+def remember_resolutions(cache: dict) -> None:
+    """Restore ``registered -> published`` from redirect entries a past tick cached."""
+    for slug, entry in (cache or {}).items():
+        target = entry.get("resolved_to") if isinstance(entry, dict) else None
+        if isinstance(target, str) and target and target != slug:
+            _resolved.setdefault(slug, target)
 
 
 def resolved_slugs() -> dict[str, str]:
