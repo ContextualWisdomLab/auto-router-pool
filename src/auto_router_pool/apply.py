@@ -433,7 +433,7 @@ def _tier_family(tier: str) -> tuple[str, ...]:
 
 
 def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
-                         unavailable=()) -> list[str]:
+                         unavailable=(), catalog: dict | None = None) -> list[str]:
     """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
     only if it still satisfies every constraint).
 
@@ -442,7 +442,8 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
     merely unverified; ``pool.row_kind`` reads the same registration and
     modality claims the planner uses, so a media model labelled ``chat`` is
     caught the same way. A group in cooldown or with no live deployment has
-    availability 0, which is the same hard row as a block.
+    availability 0, which is the same hard row as a block. ``catalog`` provides
+    upstream modality evidence for registrations that are stale.
     """
     if not name:
         return ["no_default"]
@@ -452,7 +453,7 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
     for row in rows:
         if row.get("model_name") != name or (row.get("model_info") or {}).get("blocked"):
             continue
-        kind = row_kind(row)
+        kind = row_kind(row, catalog)
         if kind not in _TEXT_KINDS:
             reasons.append(
                 "output_mismatch:%s:%s" % ((row.get("model_info") or {}).get("id") or name, kind)
@@ -504,7 +505,9 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             current = (row["litellm_params"]["complexity_router_config"]).get(
                 "default_model"
             )
-            broken = incumbent_violations(rows, inventory, current, unavailable)
+            broken = incumbent_violations(
+                rows, inventory, current, unavailable, catalog=catalog
+            )
             if broken:
                 if refused is not None:
                     _refuse(refused, name, "default_violates_hard_rows",

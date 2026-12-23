@@ -117,6 +117,24 @@ class DefaultSlotTest(unittest.TestCase):
                 any(v.startswith("output_mismatch") for v in refused[0]["violations"]),
                 default)
 
+    def test_catalog_video_registered_as_chat_is_not_a_retained_default(self):
+        rows = self.rows("catalog-video")
+        catalog_video = model("catalog-video", 500000, mode="chat")
+        catalog_video["litellm_params"]["model"] = "provider/video-upstream"
+        rows.append(catalog_video)
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": TEXT_PLAN}, None, refused=refused,
+            catalog={"video-upstream": {"mode": "video_generation"}},
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "default_violates_hard_rows")
+        self.assertTrue(
+            any(v.startswith("output_mismatch") and ":video" in v
+                for v in refused[0]["violations"]),
+            refused[0]["violations"],
+        )
+
     def test_live_incumbent_is_retained(self):
         refused = []
         plan = {tiers.T_CHAT: [("coder", "low")], tiers.T_VIDEO: [("video", None)]}
