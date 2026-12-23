@@ -176,6 +176,18 @@ class ChatProbeRegressionTest(unittest.TestCase):
         }}}
         self.assertIsNone(client.not_chat_route(refusal))
 
+    def test_a_media_mode_row_naming_responses_keeps_its_own_endpoint(self):
+        # A media row that also names the Responses route must resolve to the
+        # route its mode implies, and must not be registered as chat-admitted.
+        for mode, implied in capabilities.MODE_ENDPOINTS.items():
+            if CHAT in implied:
+                continue
+            with self.subTest(mode=mode):
+                source = {"mode": mode, "supported_endpoints": ["/v1/responses"]}
+                self.assertEqual(capabilities._endpoints(source), list(implied))
+                declared = capabilities.from_catalogues(None, source)
+                self.assertFalse(capabilities.chat_admitted(declared))
+
     def test_responses_endpoint_survives_alongside_audio_transcriptions(self):
         from auto_router_pool import capabilities
 

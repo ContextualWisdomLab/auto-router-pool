@@ -55,7 +55,15 @@ def _endpoints(source: dict) -> list[str]:
     """Endpoints a catalogue row names, keeping only the ones this router uses."""
     stated = [item for item in _strings(source.get("supported_endpoints"))]
     known = (CHAT, "/v1/responses", EMBEDDINGS, IMAGES, VIDEOS, AUDIO_TRANSCRIPTIONS)
-    found = [item for item in stated if item in known]
+    # A media-mode row (image, video, embedding, transcription) that also names
+    # the Responses route is still that media deployment: keeping the chat route
+    # would chat-admit it and drop the endpoint its mode implies.
+    implied = MODE_ENDPOINTS.get(str(source.get("mode") or "").lower(), ())
+    media = bool(implied) and CHAT not in implied
+    found = [
+        item for item in stated
+        if item in known and not (media and item == "/v1/responses")
+    ]
     if found:
         # Consumers look chat rows up by the chat route, so a chat-mode row that
         # names only the Responses route keeps the route its mode implies.
