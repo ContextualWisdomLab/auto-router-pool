@@ -244,6 +244,14 @@ class ParseTest(unittest.TestCase):
                          (None, [{"path": "frontierCode20", "status": "unknown"}]))
         self.assertEqual(canonical({"frontierCode20": None, "frontiercode20": 71.0}), (71.0, []))
 
+    def test_a_case_renamed_null_task_field_is_inventoried_once(self):
+        """``"frontiercode20": null`` with no exact key was listed under both spellings."""
+        for extra in ({"frontiercode20": None}, {"frontiercode20": "n/a"},
+                      {"frontiercode20": None, "frontierCode20": None}):
+            inventory = aa.parse_variants(page([dict(MODELS[0], **extra)]), "brand-2-sol")["max"]["field_inventory"]
+            paths = [i["path"] for i in inventory if i["path"].lower() == "frontiercode20"]
+            self.assertEqual(paths, ["frontierCode20"], extra)
+
     def test_upgrade_cache_counts_what_it_upgrades_without_a_fetch(self):
         cache = {
             "five": {"fetched": 1, "schema": 5, "variants": {"max": {"numeric": {"frontiercode": 3.0}}}},

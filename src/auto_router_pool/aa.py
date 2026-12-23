@@ -77,13 +77,22 @@ def _task_scores(row: dict) -> dict:
 def _task_inventory(row: dict, tasks: dict) -> list[dict]:
     """``_field_inventory`` reconciled with the canonical task scores.
 
-    A canonical name that some spelling measured is not inventoried, and one with
-    no exact key is absent. An exact-case null or nonnumeric key is already
-    recorded under the canonical path, so it is not recorded twice.
+    A task field's null or nonnumeric leaf is recorded once, under its canonical
+    name, whatever case AA published it in. A canonical name that some spelling
+    measured is not inventoried, and one with no leaf at all is absent.
     """
-    return [item for item in _field_inventory(row) if item.get("path") not in tasks] + [
+    canonical = {field.lower(): field for field in TASK_FIELDS}
+    items: list[dict] = []
+    seen: set[str] = set()
+    for item in _field_inventory(row):
+        path = canonical.get(item["path"].lower(), item["path"])
+        if path in tasks or path in seen:
+            continue
+        seen.add(path)
+        items.append({**item, "path": path})
+    return items + [
         {"path": field, "status": "absent"}
-        for field in TASK_FIELDS if field not in row and field not in tasks
+        for field in TASK_FIELDS if field not in seen and field not in tasks
     ]
 
 
