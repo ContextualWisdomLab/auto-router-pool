@@ -1297,7 +1297,8 @@ def _router_tiers(row: dict) -> dict:
 ROUTING_WORKERS = 4
 
 
-def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None) -> dict:
+def _route_one(client, row: dict, names_of: dict, routes, edges=None, families=None,
+               deployment_kinds=None) -> dict:
     """Send the routing probe to one router and classify where it landed."""
     name = row.get("model_name")
     tiers = _router_tiers(row)
@@ -1307,7 +1308,8 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
         for entry in entries or []:
             membership.setdefault(entry, tier)
     default = config.get("default_model")
-    kinds = kinds or {}
+    families = families or {}
+    deployment_kinds = deployment_kinds or {}
 
     def compatible(member):
         """A served group proves this ``/v1/chat/completions`` probe only when
@@ -1316,10 +1318,18 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
         The tier's own output family is a plan-validation concern (handled by
         ``plan``), not this probe's: a VIDEO tier's video member answers a
         different operation and stays unproven here, exactly like the
-        non-member fallback check already rejects. ``kinds`` is the group-level
-        family, and an unlabelled group defaults to text.
+        non-member fallback check already rejects. ``families`` holds every
+        deployment family of the group, judged as ``plan`` judges it: a group
+        of chat and responses deployments is text, one live video sibling is
+        not, and an unlabelled group defaults to text.
         """
-        return kinds.get(member, "chat") in _TEXT_KINDS
+        return families.get(member, set()) <= set(_TEXT_KINDS)
+
+    def text_evidence(log_row):
+        """A spend row proves text dispatch only when the deployment that
+        served it answers text: a blocked video sibling's success is a video
+        request, whatever the group's live family is now."""
+        return deployment_kinds.get(log_row.get("model_id"), "chat") in _TEXT_KINDS
     sender = getattr(client, "post_with_headers", None)
     answer, headers = {}, {}
     for _ in range(2):
@@ -1339,6 +1349,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
                 row for row in (routes or [])
                 if row.get("model_group") == name
                 and str(row.get("status") or "").lower() in ("success", "successful")
+                and text_evidence(row)
                 and any(
                     candidate in membership and compatible(candidate)
                     for candidate in names_of.get(row.get("model_id"), [])
@@ -1380,9 +1391,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
         "tiers": len(tiers),
         "members": len(membership),
     }
-    if kinds.get(served) not in (None, "chat", "responses") and (
-        served not in membership or not compatible(served)
-    ):
+    if served and not compatible(served):
         entry.update(ok=False, reason="incompatible_output")
     elif served in membership and compatible(served):
         entry.update(ok=True, reason="tier", tier=membership[served])
@@ -1401,7 +1410,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None, kinds=None
         # path is named.
         entry.update(ok=True, reason="member_fallback", via=via,
                      tier=membership[via])
-    elif default and served == default and kinds.get(served, "chat") in _TEXT_KINDS:
+    elif default and served == default and compatible(served):
         entry.update(ok=True, reason="default_model")
     elif served == name:
         # The answer names the router instead of a member: routing works, but
@@ -1460,9 +1469,23 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     edges = _fallback_edges(
         (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
     )
-    from .live import group_kinds
-
-    kinds = group_kinds(rows, catalog)
+    # The same per-deployment families ``plan`` validates with: a blocked
+    # deployment counts only when its group has no live one.
+    families: dict[str, set[str]] = {}
+    blocked_families: dict[str, set[str]] = {}
+    deployment_kinds: dict[str, str] = {}
+    for item in rows:
+        group = item.get("model_name")
+        if not group:
+            continue
+        kind = row_kind(item, catalog)
+        identifier = (item.get("model_info") or {}).get("id")
+        if identifier:
+            deployment_kinds[identifier] = kind
+        target = blocked_families if (item.get("model_info") or {}).get("blocked") else families
+        target.setdefault(group, set()).add(kind)
+    for group, kinds in blocked_families.items():
+        families.setdefault(group, kinds)
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.
@@ -1471,12 +1494,14 @@ def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
             max_workers=min(ROUTING_WORKERS, len(watched_rows))
         ) as pool:
             results = list(pool.map(
-                lambda row: _route_one(client, row, names_of, routes, edges, kinds),
+                lambda row: _route_one(client, row, names_of, routes, edges, families,
+                                       deployment_kinds),
                 watched_rows,
             ))
     else:
         results = [
-            _route_one(client, row, names_of, routes, edges, kinds) for row in watched_rows
+            _route_one(client, row, names_of, routes, edges, families, deployment_kinds)
+            for row in watched_rows
         ]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),

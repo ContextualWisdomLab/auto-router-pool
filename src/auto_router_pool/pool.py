@@ -790,24 +790,29 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     # The provider is the last path segment: ``openrouter/openai/gpt-x`` is
     # served by ``openai``, so it may use OpenAI's catalogue row.
     provider = provider.rsplit("/", 1)[-1]
-    same_provider, bare = [], []
+    # Evidence ranks by how much of the identity it shares: the provider's own
+    # row, then a bare key (no provider to contradict, the historical
+    # single-provider catalogue shape), then -- for a bare upstream -- a single
+    # provider-qualified row. Insertion order never decides between ranks.
+    same_provider, bare_key, bare_upstream = [], [], []
     for key, entry in catalog.items():
         key_provider, _, key_tail = key.rpartition("/")
         if key_tail != tail:
             continue
-        if not provider or not key_provider:
-            # A side without a provider segment cannot contradict the other:
-            # a bare upstream matches any prefix and a bare key matches any
-            # upstream prefix (the historical single-provider catalogue shape).
-            (same_provider if not key_provider else bare).append(entry)
+        if not key_provider:
+            bare_key.append(entry)
+        elif not provider:
+            bare_upstream.append(entry)
         elif key_provider.rsplit("/", 1)[-1] == provider:
             same_provider.append(entry)
-    if same_provider:
-        return same_provider[0]
-    if len(bare) == 1:
-        return bare[0]
-    # A bare tail under several providers is an ambiguity, not a measurement:
-    # returning the first would classify one provider's model by another's.
+    for rank in (same_provider, bare_key, bare_upstream):
+        if not rank:
+            continue
+        modes = {str(entry.get("mode") or "").lower() for entry in rank}
+        # Several rows of one rank that disagree on mode are an ambiguity, not
+        # a measurement: returning the first would classify one model by
+        # another's row.
+        return rank[0] if len(modes) == 1 else None
     return None
 
 

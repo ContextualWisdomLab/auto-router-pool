@@ -1100,6 +1100,49 @@ class RoutingCheckTest(unittest.TestCase):
         result = apply.routing_check(client)
         self.assertTrue(result["ok"])
 
+    MIXED_TEXT = [
+        {"model_name": "both", "model_info": {"id": "chat-id"}, "litellm_params": {}},
+        {"model_name": "both", "model_info": {"id": "resp-id", "mode": "responses"},
+         "litellm_params": {}},
+    ]
+
+    def test_a_chat_and_responses_group_proves_the_probe(self):
+        # ``plan`` accepts this group as a text tier member; the probe must
+        # accept the same group when it answers, not call it mixed output.
+        rows = [live_router({"SIMPLE": ["both"]}), *self.MIXED_TEXT]
+        client = RoutingClient(rows, [{"model": "both", "choices": [{}],
+                                       "_headers": {"x-litellm-model-id": "resp-id"}}])
+        result = apply.routing_check(client)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["routers"][0]["reason"], "tier")
+
+    def test_chat_and_responses_spend_success_is_text_evidence(self):
+        rows = [live_router({"SIMPLE": ["both"]}), *self.MIXED_TEXT]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "chat-id", "status": "success",
+            "startTime": "2026-12-01T12:00:00+00:00",
+        }])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["routers"][0]["reason"], "spend_logs")
+
+    def test_a_blocked_video_siblings_success_is_not_text_evidence(self):
+        # The group's live family is chat, but the logged success came from
+        # its blocked video deployment: that request was a video operation.
+        rows = [live_router(self.TIERS),
+                {"model_name": "budget", "model_info": {"id": "chat-id"},
+                 "litellm_params": {}},
+                {"model_name": "budget", "model_info": {
+                    "id": "video-id", "mode": "video_generation", "blocked": True},
+                 "litellm_params": {}}]
+        client = RoutingClient(rows, [{"error_status": 429}])
+        result = apply.routing_check(client, routes=[{
+            "model_group": "auto", "model_id": "video-id", "status": "success",
+            "startTime": "2026-12-01T12:00:00+00:00",
+        }])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "unavailable_429")
+
     def test_a_failed_request_reports_the_status(self):
         client = RoutingClient(
             [live_router(self.TIERS)], [{"error_status": 503}]
@@ -1539,7 +1582,10 @@ class TierFallbackTest(unittest.TestCase):
 
 
 class RoutingCheckCatalogTest(unittest.TestCase):
-    def test_routing_check_forwards_catalog_to_group_kinds(self):
+    def test_routing_check_uses_the_catalog_to_classify_the_served_group(self):
+        # ``video-model`` is registered as chat; only the catalogue says it is a
+        # video generator. The router serves it, so the catalogue must decide
+        # its family: a video group is not a text tier member.
         rows = [
             {
                 "model_name": "auto-router",
@@ -1560,13 +1606,6 @@ class RoutingCheckCatalogTest(unittest.TestCase):
                 "litellm_params": {"model": "openai/video-model"},
             },
         ]
-        captured = {}
-        from auto_router_pool import live as live_mod
-        real_group_kinds = live_mod.group_kinds
-
-        def spy_group_kinds(seen_rows, catalog=None):
-            captured["catalog"] = catalog
-            return real_group_kinds(seen_rows, catalog)
 
         class StubClient:
             def get(self, path):
@@ -1576,11 +1615,12 @@ class RoutingCheckCatalogTest(unittest.TestCase):
                     return {"current_values": {}}
                 return {}
 
-            def post(self, path, payload):
-                return {"id": "probe-1"}
+            def post_with_headers(self, path, payload):
+                return {"model": "video-model"}, {"x-litellm-model-id": "video-id"}
 
         catalog = {"openai/video-model": {"mode": "video_generation"}}
-        from unittest import mock
-        with mock.patch("auto_router_pool.live.group_kinds", side_effect=spy_group_kinds):
-            apply.routing_check(StubClient(), router_names=("auto-router",), catalog=catalog)
-        self.assertEqual(captured["catalog"], catalog)
+        result = apply.routing_check(StubClient(), router_names=("auto-router",), catalog=catalog)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
+        plain = apply.routing_check(StubClient(), router_names=("auto-router",))
+        self.assertTrue(plain["ok"], plain)

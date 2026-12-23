@@ -145,18 +145,13 @@ class DefaultSlotTest(unittest.TestCase):
         text_default["litellm_params"]["model"] = "provider/video-upstream"
         rows.append(text_default)
         refused = []
-        apply.plan(
+        changes = apply.plan(
             rows, {"auto": TEXT_PLAN}, None, refused=refused,
             catalog={"other/video-upstream": {"mode": "video_generation"}},
         )
-        self.assertFalse(
-            any(
-                entry.get("reason") == "default_violates_hard_rows"
-                and any("video-upstream" in str(v) for v in entry.get("violations", []))
-                for entry in refused
-            ),
-            refused,
-        )
+        self.assertEqual(refused, [])
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["config"]["default_model"], "text-default")
 
     def test_live_incumbent_is_retained(self):
         refused = []

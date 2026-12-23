@@ -198,6 +198,30 @@ class CatalogEntryTest(unittest.TestCase):
         }
         self.assertIsNone(pool.catalog_entry("provider/foo", catalog))
 
+    def test_the_providers_own_row_outranks_an_earlier_bare_key(self):
+        # The bare row comes first in insertion order; the provider's own
+        # row is still the evidence for ``openai/gpt-x``.
+        catalog = {"gpt-x": {"mode": "chat"}, "openai/gpt-x": {"mode": "evaluation"}}
+        self.assertIs(
+            pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+            catalog["openai/gpt-x"],
+        )
+
+    def test_a_bare_key_is_the_fallback_when_the_provider_has_no_row(self):
+        catalog = {"gpt-x": {"mode": "chat"}, "other/gpt-x": {"mode": "evaluation"}}
+        self.assertIs(pool.catalog_entry("openai/gpt-x", catalog), catalog["gpt-x"])
+
+    def test_same_provider_rows_that_disagree_are_not_guessed(self):
+        catalog = {
+            "openai/gpt-x": {"mode": "chat"},
+            "azure/openai/gpt-x": {"mode": "video_generation"},
+        }
+        self.assertIsNone(pool.catalog_entry("openrouter/openai/gpt-x", catalog))
+
+    def test_a_bare_upstream_with_disagreeing_provider_rows_is_not_guessed(self):
+        catalog = {"one/foo": {"mode": "chat"}, "two/foo": {"mode": "video_generation"}}
+        self.assertIsNone(pool.catalog_entry("foo:free", catalog))
+
     def test_a_free_suffix_still_finds_its_row(self):
         catalog = {"foo": {"mode": "chat"}}
         self.assertIs(pool.catalog_entry("openai/foo:free", catalog), catalog["foo"])
