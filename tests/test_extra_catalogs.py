@@ -831,6 +831,31 @@ class SyncCursorCloudValidationTest(unittest.TestCase):
         self.assertEqual(result["added"], ["cloud-a"])
         self.assertEqual(result["removed"], [])
 
+    def test_a_non_ascii_snapshot_survives_a_non_utf8_default_encoding(self):
+        # The snapshot is decoded as UTF-8, so it must also be written as
+        # UTF-8 whatever the locale says; otherwise a valid baseline reads as
+        # corrupt and every id is reported as added again.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "modèle-é"}]}
+        real_fdopen = os.fdopen
+
+        def latin1_default(fd, mode="r", *args, encoding=None, **kwargs):
+            if "b" not in mode and encoding is None:
+                encoding = "latin-1"
+            return real_fdopen(fd, mode, *args, encoding=encoding, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(extra.os, "fdopen", latin1_default):
+            home = Path(tmp)
+            first = extra.sync_cursor_cloud(Client(), home)
+            second = extra.sync_cursor_cloud(Client(), home)
+            raw = (home / "cursor-cloud-model-catalog.json").read_bytes()
+        self.assertEqual(first["added"], ["modèle-é"])
+        self.assertEqual(second["added"], [])
+        self.assertEqual(second["removed"], [])
+        self.assertIn("modèle-é".encode("utf-8"), raw)
+
     def test_unreadable_previous_snapshot_fails_closed_and_is_kept(self):
         # A transient read failure is not an empty baseline: reporting every id
         # as added and overwriting the file would erase the change history.

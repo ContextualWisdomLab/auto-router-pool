@@ -106,7 +106,9 @@ def atomic(path: Path, value) -> None:
     """Write JSON through a sibling temp file, so a reader never sees half."""
     fd, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as handle:
+        # ensure_ascii=False keeps ids readable, so the encoding is named:
+        # every reader decodes UTF-8, whatever the locale default is.
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.write("\n")
         os.replace(temporary, path)
@@ -589,7 +591,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
     }
     if apply:
         state_path = home / "cursor-chat-model-sync-state.json"
-        state = json.loads(state_path.read_text()) if state_path.exists() else {
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {
             "owner": CURSOR_OWNER, "deployments": {},
         }
         if state.get("owner") != CURSOR_OWNER or not isinstance(state.get("deployments"), dict):
@@ -2791,7 +2793,7 @@ def sync_unused_credentials(
     targets = unused_credential_names(credentials, rows)
 
     state_path = home / "unused-credentials-sync-state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     failed_models: dict[str, dict] = dict(state.get("failed_models") or {})
     failed_creds: dict[str, dict] = dict(state.get("failed_credentials") or {})
 
