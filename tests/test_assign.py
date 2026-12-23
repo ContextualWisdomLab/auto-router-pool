@@ -1732,29 +1732,38 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
 
 
 class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
+    RUNGS = {
+        "fast": ladder(high=60.0),
+        "mid": ladder(high=50.0),
+        "low": ladder(high=40.0),
+    }
+    SOURCES = {"fast": "provider/unregistered-base"}
+
+    def assert_borrower_retained(self, assigned):
+        # The borrower stays selectable: it holds one of the three distinct
+        # quality roles. Which one is the program's choice -- every rung costs
+        # the same and every floor (premium 40, the rest 30, set by the
+        # non-borrowing population) admits all three models, so every
+        # permutation of the three is a minimum-cost assignment.
+        holders = [assigned[role] for role in ("premium", "primary", "runner_up")]
+        self.assertTrue(all(holder is not None for holder in holders))
+        names = [holder[0] for holder in holders]
+        self.assertIn("fast", names)
+        self.assertEqual(len(set(names)), 3)
+
     def test_borrowed_ladder_candidate_without_registered_base_is_not_dropped(self):
-        rungs = {
-            "fast": ladder(high=60.0),
-            "mid": ladder(high=50.0),
-            "low": ladder(high=40.0),
-        }
-        assigned = assign.roles(
-            rungs,
-            sources={"fast": "provider/unregistered-base"},
+        self.assert_borrower_retained(
+            assign.roles(self.RUNGS, sources=self.SOURCES)
         )
-        # The borrower stays selectable and admissible: it holds one of the
-        # two roles whose floors its own ladder sets, and the assignment is a
-        # minimum-cost one. Which role holds it is the program's choice -- all
-        # rungs here cost the same, so several permutations are optimal.
-        self.assertIsNotNone(assigned["premium"])
-        self.assertIsNotNone(assigned["primary"])
-        self.assertIn(
-            "fast", (assigned["premium"][0], assigned["primary"][0])
-        )
-        self.assertEqual(
-            len({assigned[role][0] for role in ("premium", "primary", "runner_up")}),
-            3,
-        )
+
+    def test_a_tied_runner_up_placement_of_the_borrower_is_accepted(self):
+        # Incumbency settles the tie on the permutation that puts the borrower
+        # in runner_up; that optimum is as valid as the unpinned one.
+        previous = {"premium": "mid", "primary": "low", "runner_up": "fast",
+                    "budget": "low"}
+        assigned = assign.roles(self.RUNGS, previous=previous, sources=self.SOURCES)
+        self.assertEqual(assigned["runner_up"][0], "fast")
+        self.assert_borrower_retained(assigned)
 
 
 if __name__ == "__main__":
