@@ -694,6 +694,8 @@ AA renamed `frontierCode20` to `frontiercode20` without changing the eval, and
 the exact-key `TASK_FIELDS` lookup measured `code` 0/73 on every tick, so every
 tier that needs `code` was withheld. `aa._task_scores` matches exact case first,
 then any case, and stores the canonical name. A cache-shape change that the
-cached `numeric` can already answer is upgraded in place (`aa._upgrade`), not
-refetched: a schema bump that forces a refetch of every page is an AA fetch
+cached `numeric` can already answer is upgraded in place (`aa._upgrade`) and
+answers at once. It is marked `upgraded_from` and owes one refetch for the rows
+the old parser dropped, paid `aa.UPGRADE_REFETCH_PER_TICK` pages per tick,
+oldest first: a schema bump that refetches every page in one tick is an AA fetch
 storm.

@@ -350,6 +350,31 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
         self.assertEqual(len(fetched), 1)
 
+    def test_the_upgrade_refetch_debt_is_paid_a_few_pages_per_tick(self):
+        """76 upgraded pages must not become 76 fetches in one tick."""
+        cache = {}
+        for number in range(aa.UPGRADE_REFETCH_PER_TICK * 2 + 1):
+            cache["brand-2-sol-%d" % number] = self._schema_5()["brand-2-sol"]
+            cache["brand-2-sol-%d" % number]["fetched"] = number
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page([dict(MODELS[0], slug=url.rsplit("/", 1)[1])])
+
+        paid = aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(paid, len(fetched))
+        self.assertEqual(len(fetched), aa.UPGRADE_REFETCH_PER_TICK)
+        # Oldest first, and the rest are still answering from their upgraded rungs.
+        self.assertTrue(all(url.endswith("-%d" % n) for url, n in
+                            zip(fetched, range(aa.UPGRADE_REFETCH_PER_TICK))))
+        owing = [s for s, e in cache.items() if "upgraded_from" in e]
+        self.assertEqual(len(owing), aa.UPGRADE_REFETCH_PER_TICK + 1)
+        for _ in range(2):
+            aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual([s for s, e in cache.items() if "upgraded_from" in e], [])
+        self.assertEqual(len(fetched), aa.UPGRADE_REFETCH_PER_TICK * 2 + 1)
+
     def test_an_undecidable_schema_5_entry_is_refetched_not_upgraded(self):
         """Two spellings, or a leaf beside a synthesised ``absent``, cannot be resolved from the cache."""
         for variant in (

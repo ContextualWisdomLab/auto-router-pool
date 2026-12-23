@@ -122,5 +122,8 @@ first, then case-insensitively, and stores it under the canonical name;
 `numeric` keeps the published spelling, and a field published under another
 case is not inventoried as `absent`. `CACHE_SCHEMA` is `6`. A schema-5 entry
 already holds every published top-level number in `numeric`, so `aa._upgrade`
-rebuilds its `tasks` in place instead of refetching all cached pages (76 in
-the live cache); older schemas still refetch.
+rebuilds its `tasks` in place, so the entry answers at once. Schema 5 also
+dropped whole effort rows that only a case-renamed task scored, which `numeric`
+cannot show, so an upgraded entry is marked `upgraded_from` and refetched once,
+`aa.UPGRADE_REFETCH_PER_TICK` pages per tick (oldest first) rather than all 76
+live pages in one tick; older schemas still refetch immediately.

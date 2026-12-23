@@ -33,6 +33,10 @@ MARKERS = ('"initialModels":[', '"models":[')
 #    once; it still owes one refetch, because schema 5 dropped a whole effort row
 #    that carried only a case-renamed task score, which ``numeric`` cannot show.
 CACHE_SCHEMA = 6
+# An upgraded entry owes one refetch for the rows schema 5 dropped. The debt is
+# paid a few pages per tick, oldest first, so an upgrade never becomes the AA
+# fetch storm that refetching the whole cache would be.
+UPGRADE_REFETCH_PER_TICK = 4
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -567,14 +571,18 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     are fetched, so a cache at the current schema costs no traffic.
     """
     # An upgraded entry answers at once but still owes its refetch: the rows an
-    # older parser dropped are not in the cache to upgrade.
+    # older parser dropped are not in the cache to upgrade. That debt is paid
+    # ``UPGRADE_REFETCH_PER_TICK`` pages at a time, oldest first.
     upgrade_cache(cache)
-    stale = [
-        slug for slug, entry in (cache or {}).items()
-        if isinstance(entry, dict)
-        and "variants" in entry
-        and (entry.get("schema", 1) < CACHE_SCHEMA or "upgraded_from" in entry)
-    ]
+    entries = [(slug, entry) for slug, entry in (cache or {}).items()
+               if isinstance(entry, dict) and "variants" in entry]
+    stale = [slug for slug, entry in entries if entry.get("schema", 1) < CACHE_SCHEMA]
+    owing = sorted(
+        (item for item in entries
+         if item[1].get("schema", 1) >= CACHE_SCHEMA and "upgraded_from" in item[1]),
+        key=lambda item: item[1].get("fetched") or 0,
+    )
+    stale += [slug for slug, _ in owing[:UPGRADE_REFETCH_PER_TICK]]
     for slug in stale:
         get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
     # Count what a fetch actually moved to the current schema: a fetch that failed
