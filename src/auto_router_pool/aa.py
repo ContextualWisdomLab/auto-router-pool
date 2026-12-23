@@ -563,13 +563,26 @@ def fetch_page(url: str, timeout: float = 20) -> str:
 
 
 def cache_complete(cache: dict) -> bool:
-    """Whether every cached population entry has the current parser schema."""
+    """Whether every cached population entry is settled under the current schema.
+
+    An entry is settled when it was parsed at the current schema, or when a
+    refetch at this schema confirmed AA no longer publishes the page (a 404 with
+    no renamed page in AA's index). A withdrawn page can never reach the current
+    schema, so without the second clause one retired model would defer the base
+    form forever. A transient failure (5xx, 429, network) sets no mark and keeps
+    blocking.
+    """
     entries = list((cache or {}).values())
     return bool(entries) and all(
         isinstance(entry, dict)
-        and entry.get("schema", 1) >= CACHE_SCHEMA
-        and isinstance(entry.get("variants"), dict)
-        and bool(entry.get("variants"))
+        and (
+            entry.get("absent_schema", 0) >= CACHE_SCHEMA
+            or (
+                entry.get("schema", 1) >= CACHE_SCHEMA
+                and isinstance(entry.get("variants"), dict)
+                and bool(entry.get("variants"))
+            )
+        )
         for entry in entries
     )
 
@@ -676,7 +689,15 @@ def get_variants(
             # AA's own URL space decides whether this is "unmeasured" or "we
             # guessed the URL wrong", and two matching pages stay ambiguous
             # rather than one of them being picked.
-            published, note = resolve_slug(slug, model_index())
+            index = model_index()
+            published, note = resolve_slug(slug, index)
+            if index and published is None and note is None and isinstance(entry, dict):
+                # The page is gone and AA's own index carries no renamed page
+                # for it: the absence is confirmed for this schema. The old
+                # numbers stay as they were certified; the mark only says a
+                # refetch cannot bring the entry to the current schema. An
+                # unreadable (empty) index leaves the 404 unconfirmed.
+                entry["absent_schema"] = CACHE_SCHEMA
             if published and published != slug:
                 _resolved[slug] = published
                 variants, retry_error = get_variants(

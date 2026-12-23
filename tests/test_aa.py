@@ -1,5 +1,6 @@
 import io
 import json
+import types
 from email.message import Message
 import time
 import unittest
@@ -704,6 +705,113 @@ class NotFoundTest(unittest.TestCase):
     def test_other_http_errors_stay_structural(self):
         variants, error = aa.get_variants("brand-2-sol", {}, fetch=self.fetch(503))
         self.assertEqual((variants, error), ({}, "fetch_error"))
+
+
+class WithdrawnEntryCompletenessTest(unittest.TestCase):
+    """A page AA withdrew must not hold the base-form capture open forever."""
+
+    DIMENSIONS = types.MappingProxyType(
+        {"code": "livecodebench", "calendar": "calendarBench"})
+    INDEX = frozenset({"brand-2-sol", "other-model"})
+
+    def cache(self):
+        return {
+            "withdrawn-model": {
+                "fetched": 10, "schema": 5,
+                "variants": {"max": {"index": 40, "in": 1, "out": 1,
+                                     "tasks": {"livecodebench": 0.5}}},
+            },
+            "brand-2-sol": {
+                "fetched": __import__("time").time(), "schema": aa.CACHE_SCHEMA,
+                "variants": {"max": {"index": 57.3, "in": 2, "out": 10,
+                                     "tasks": {"livecodebench": 0.81,
+                                               "calendarBench": 0.88}}},
+            },
+        }
+
+    def fetch(self, code):
+        def call(url):
+            raise urllib.error.HTTPError(url, code, "x", Message(), io.BytesIO(b""))
+        return call
+
+    def migrate(self, cache):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from auto_router_pool import psychometrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "base.json"
+            path.write_text(json.dumps({
+                "version": psychometrics.LEGACY_BASE_FORM_VERSION,
+                "fields": {"code": "livecodebench"},
+                "observed": {"code": {"withdrawn-model": 0.5, "brand-2-sol": 0.81}},
+            }))
+            population = {
+                slug: entry.get("variants") or {} for slug, entry in cache.items()
+            }
+            with patch.object(aa, "model_index", return_value=self.INDEX):
+                complete = aa.cache_complete(cache)
+            return psychometrics.load_base_form(
+                path, population, dict(self.DIMENSIONS), complete=complete,
+            )
+
+    def test_confirmed_404_stops_blocking_completeness_and_calendar_migrates(self):
+        from unittest.mock import patch
+
+        cache = self.cache()
+        with patch.object(aa, "model_index", return_value=self.INDEX):
+            for _ in range(2):
+                aa.refresh_stale(cache, fetch=self.fetch(404))
+        self.assertTrue(aa.cache_complete(cache))
+        form, status = self.migrate(cache)
+        self.assertIn("migrated", status)
+        self.assertEqual(form["observed"]["calendar"], {"brand-2-sol": 0.88})
+        # The withdrawn model's certified legacy scores are not rewritten.
+        self.assertEqual(form["observed"]["code"]["withdrawn-model"], 0.5)
+
+    def test_transient_failure_on_refetch_still_blocks_completeness(self):
+        from unittest.mock import patch
+
+        for failure in (self.fetch(503), self.fetch(429), self.fetch_offline):
+            with self.subTest(failure=failure):
+                cache = self.cache()
+                with patch.object(aa, "model_index", return_value=self.INDEX):
+                    for _ in range(2):
+                        aa.refresh_stale(cache, fetch=failure)
+                self.assertFalse(aa.cache_complete(cache))
+                _, status = self.migrate(cache)
+                self.assertIn("deferred", status)
+
+    def test_404_with_unreadable_index_is_not_confirmed_absence(self):
+        # An empty index means the renamed-page lookup could not run, so the
+        # 404 alone does not prove the model is gone from AA.
+        from unittest.mock import patch
+
+        cache = self.cache()
+        with patch.object(aa, "model_index", return_value=set()):
+            aa.refresh_stale(cache, fetch=self.fetch(404))
+        self.assertFalse(aa.cache_complete(cache))
+
+    def test_republished_page_clears_the_absence_mark(self):
+        from unittest.mock import patch
+
+        cache = self.cache()
+        with patch.object(aa, "model_index", return_value=self.INDEX):
+            aa.refresh_stale(cache, fetch=self.fetch(404))
+        republished = [dict(MODELS[0], slug="withdrawn-model")]
+        _, error = aa.get_variants(
+            "withdrawn-model", cache, fetch=lambda url: page(republished),
+        )
+        self.assertIsNone(error)
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertEqual(cache["withdrawn-model"]["schema"], aa.CACHE_SCHEMA)
+        self.assertTrue(aa.cache_complete(cache))
+
+    @staticmethod
+    def fetch_offline(url):
+        raise OSError("offline")
 
 
 class CacheTest(unittest.TestCase):
