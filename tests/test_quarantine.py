@@ -2751,6 +2751,18 @@ class ObserveQuarantineOwnershipMarkersTest(unittest.TestCase):
         self.assertEqual([call for call in client.calls if call[0] == "POST"], [])
         self.assertTrue(info["blocked"])
 
+    def test_apply_reports_a_deployment_held_by_another_owner(self):
+        rows = [row("g", "a"), row("g", "b")]
+        rows[1]["model_info"][quarantine.CLIPROXY_MANUAL_BLOCK] = True
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda _: (False, "unavailable_500"), apply=True,
+        )
+        self.assertEqual(
+            actions, [{"model": "g", "deployment": "b", "action": "blocked"}],
+        )
+        self.assertEqual(client.calls, [])
+
     def test_sweep_preview_does_not_mutate_caller_rows(self):
         rows = [
             {"model_name": "m", "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 128000}},

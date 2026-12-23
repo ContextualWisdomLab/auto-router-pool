@@ -875,7 +875,10 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             if apply:
                 deployment = info["id"]
                 record = {"model": name, "deployment": deployment, "action": "failed"}
-                if deployment in pending or _other_block(info):
+                if deployment in pending:
+                    continue
+                if _other_block(info):
+                    actions.append({**record, "action": "blocked"})
                     continue
                 if recovery_path is not None and not save_pending({
                     **pending, deployment: _quarantine_receipt(name, deployment),
