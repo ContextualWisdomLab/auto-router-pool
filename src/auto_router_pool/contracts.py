@@ -60,6 +60,10 @@ OP_OUTPUT = {
 # ``image`` request parameter can be the generation or edit input, so it is no
 # evidence that chat accepts an image.
 IMAGE_ENDPOINTS = frozenset({IMAGES, "/v1/images/edits", "/v1/images/variations"})
+# Image operation modes in the pinned engine's price map. ``image_edit`` is not
+# in ``MODE_ENDPOINTS`` on purpose: an edit model cannot serve the generation
+# operation, but its mode still names an image operation.
+IMAGE_MODES = frozenset({"image_generation", "image", "image_edit"})
 
 MODE_ENDPOINTS = {
     "chat": CHAT,
@@ -197,10 +201,11 @@ def supports_vision(info: dict) -> bool:
 
     ``supports_vision is True`` or ``image`` in ``input_modalities`` is direct
     evidence. An ``image`` token in ``supported_parameters`` or
-    ``supported_openai_params`` is secondary evidence only: it counts when the
-    flag is not explicitly ``False``, no input modality is declared, and the
-    deployment names no image generation or edit endpoint, where the same
-    token can be the generation input rather than a vision input.
+    ``supported_openai_params`` is secondary evidence of chat image input only:
+    it counts when the flag is not explicitly ``False``, no input modality is
+    declared, the deployment serves chat, and it names no image generation or
+    edit endpoint or mode, where the same token can be that operation's input
+    rather than a vision input.
     """
     def tokens(key: str) -> set[str]:
         """Normalised lower-cased items from one list-valued metadata field."""
@@ -212,11 +217,14 @@ def supports_vision(info: dict) -> bool:
     flag = info.get("supports_vision")
     if flag is True or IMAGE in tokens("input_modalities"):
         return True
+    operations = _endpoints(info)
     if (
         flag is False
         or info.get("input_modalities")
-        or IMAGES in _endpoints(info)
+        or CHAT not in operations
+        or IMAGES in operations
         or IMAGE_ENDPOINTS & tokens("supported_endpoints")
+        or str(info.get("mode") or "").strip().lower() in IMAGE_MODES
     ):
         return False
     return IMAGE in tokens("supported_parameters") | tokens("supported_openai_params")

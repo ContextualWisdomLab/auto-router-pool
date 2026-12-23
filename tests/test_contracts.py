@@ -119,6 +119,25 @@ class OutputContractTest(unittest.TestCase):
                 ])
                 self.assertFalse(inventory["mixed"]["deployments"][0]["vision"])
 
+    def test_image_parameter_needs_a_chat_operation_and_no_image_mode(self):
+        # ``image_edit`` is a real mode in the engine's price map but has no
+        # operation mapping. Its ``image`` parameter is the edit input, and a
+        # non-chat operation has no chat image input to prove either.
+        for mode, stated in (
+            ("image_edit", {}),
+            ("IMAGE_EDIT", {"supported_endpoints": [contracts.CHAT]}),
+            ("audio_transcription", {}),
+        ):
+            with self.subTest(mode=mode, stated=stated):
+                inventory = contracts.inventory([
+                    row("edit", "edit-1", mode=mode,
+                        supported_parameters=["image"], **stated),
+                ])
+                self.assertFalse(inventory["edit"]["deployments"][0]["vision"])
+                reasons = contracts.verdict(contracts.text(vision=True), inventory["edit"])
+                assert reasons is not None
+                self.assertIn("vision_unsupported:edit-1", reasons)
+
     def test_vision_tier_excludes_explicit_no_vision_despite_image_parameter(self):
         # The same row shape with the declaration removed is admitted, so the
         # exclusion is the vision contract and not the floor or the ladder.
