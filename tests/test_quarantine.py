@@ -1345,6 +1345,27 @@ class SweepTest(unittest.TestCase):
             self.assertEqual(path.read_text().strip(), "{}")
             self.assertEqual([c[1] for c in client.calls if c[0] == "POST"], ["/model/block"])
 
+    def test_receipt_for_a_block_that_never_landed_clears_after_the_reload_window(self):
+        # Interrupted after the receipt write but before /model/block: the row is
+        # really unblocked. Only a full window of unblocked reads clears the
+        # receipt; keeping it forever would stop this group being narrowed.
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+            rows = [row("g", "a"), row("g", "b")]
+            client = SweepMutationClient(rows)
+            slept = []
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"),
+                apply=True, recovery_path=path, verify_delays=(0.5, 1.0), sleep=slept.append,
+            )
+            self.assertEqual(slept, [0.5, 1.0])
+            self.assertEqual(actions, [
+                {"model": "g", "deployment": "b", "action": "cleared", "detail": "not_blocked"},
+                {"model": "g", "deployment": "b", "action": "blocked", "reason": "unavailable_500"},
+            ])
+            self.assertEqual(path.read_text().strip(), "{}")
+
     def test_unreadable_registry_keeps_the_receipt(self):
         class Failing(SweepMutationClient):
             def get(self, path):
