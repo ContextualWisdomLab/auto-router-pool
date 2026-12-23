@@ -1207,6 +1207,26 @@ class RefreshTest(unittest.TestCase):
                          [["pool-primary", "max"], ["pool-budget", "max"]])
         self.assertEqual(self.patch_count, 0)
 
+    def test_classifier_lost_after_limit_writes_is_not_saved_as_applied(self):
+        """A replan with no classifier keeps the live routers and the retry marker."""
+        written = {"written": [{"deployment": "x", "fields": {"rpm": 1}}], "failed": []}
+        infeasible = (None, {"capacity_status": "infeasible"})
+        with mock.patch.object(cli, "select_classifier",
+                               side_effect=[("pool-budget", {}), infeasible]) as select, \
+                mock.patch.object(cli, "apply_limits", return_value=written), \
+                mock.patch.object(cli, "rows_with_written_limits",
+                                  side_effect=lambda rows, _written: rows), \
+                mock.patch.object(cli, "apply_changes") as publish:
+            code, output = self.refresh("--apply")
+        self.assertEqual(select.call_count, 2)
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "routing_plan_infeasible")
+        self.assertEqual(output["refused_routers"]["auto"]["reason"], "classifier_infeasible")
+        self.assertEqual(output["limits"], written)
+        publish.assert_not_called()
+        self.assertFalse(self.state_path.exists())
+        self.assertTrue((self.state_path.parent / "auto-pool-replan-pending").exists())
+
     def test_one_refused_router_prevents_partial_router_application(self):
         """A sibling plan cannot make an incomplete required router program succeed."""
         original = cli.plan

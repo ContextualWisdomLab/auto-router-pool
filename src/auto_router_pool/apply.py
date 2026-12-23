@@ -462,6 +462,14 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
     writing one without the other is rejected at load time.
     """
     classifier = _classifier_spec(classifier)
+    if classifier is not None and not classifier["model"]:
+        # No admissible classifier was solved. Writing the empty name would send
+        # every request to the default or fallback tier, so the live routers are
+        # kept and the reason is reported.
+        if refused is not None:
+            for name in routers:
+                _refuse(refused, name, "classifier_infeasible")
+        return []
     supports = effort_supports(rows)
     by_name = {row["model_name"]: row for row in rows}
     inventory = contracts.inventory(rows)
