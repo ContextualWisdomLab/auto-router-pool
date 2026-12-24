@@ -1516,6 +1516,42 @@ class OpenRouterStealthTest(unittest.TestCase):
             self.PAYLOAD, rows, today="2026-12-08")
         self.assertFalse(any(action == "remove" for action, _ in actions))
 
+    def test_plan_collision_reaches_the_preview_report_with_its_cause(self):
+        # "model" is an existing operator group, and the escaped identity is
+        # occupied too, so the plan refuses the model outright.
+        payload = {"data": [{"id": "stealth/model", "context_length": 131072}]}
+        rows = [
+            {"model_name": "model", "litellm_params": {"model": "openai/manual"},
+             "model_info": {"id": "d1"}},
+            {"model_name": "stealth-stealth_2f_model",
+             "litellm_params": {"model": "openai/other"}, "model_info": {"id": "d2"}},
+        ]
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_openrouter_stealth(
+                FakeClient(), Path(home), rows, apply=False,
+                fetch=lambda url: payload, now="2026-12-08",
+            )
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["model"], "model")
+        self.assertIn("identity", report["errors"][0]["error"])
+        self.assertIn("preview", report)
+
+    def test_apply_records_a_plan_collision_exactly_once(self):
+        payload = {"data": [{"id": "stealth/model", "context_length": 131072}]}
+        rows = [
+            {"model_name": "model", "litellm_params": {"model": "openai/manual"},
+             "model_info": {"id": "d1"}},
+            {"model_name": "stealth-stealth_2f_model",
+             "litellm_params": {"model": "openai/other"}, "model_info": {"id": "d2"}},
+        ]
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_openrouter_stealth(
+                FakeClient(), Path(home), rows, apply=True,
+                fetch=lambda url: payload, now="2026-12-08",
+            )
+        self.assertEqual(len(report["errors"]), 1)
+        self.assertEqual(report["errors"][0]["model"], "model")
+
     def test_apply_adds_and_removes_through_the_gateway(self):
         rows = [self.owned("stealth/gone-alpha", "dep-gone")]
         client = FakeClient()

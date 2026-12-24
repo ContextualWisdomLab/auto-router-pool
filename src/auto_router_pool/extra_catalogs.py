@@ -3255,6 +3255,19 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         "created": 0, "updated": 0, "removed": 0,
         "errors": [],
     }
+    # A plan-stage identity collision refuses one model before anything is
+    # written, so the caller must see the refusal and its cause whether or not
+    # this run applies; the apply loop below adds only failures that happened
+    # while writing.
+    for action, body in actions:
+        if action == "error":
+            # One model whose public identity cannot be built must not abort
+            # the rest of the plan: the refusal is recorded and the other
+            # creates, updates and withdrawals still run.
+            report["errors"].append({
+                "action": "create", "model": (body or {}).get("model_name"),
+                "error": str((body or {}).get("detail") or "identity_collision"),
+            })
     if not apply:
         report["preview"] = [
             {"action": action,
@@ -3266,16 +3279,9 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         atomic(home / "openrouter-stealth-report.json", report)
         return report
     for action, body in actions:
-        if action == "unchanged":
-            continue
-        if action == "error":
-            # One model whose public identity cannot be built must not abort
-            # the rest of the plan: the refusal is recorded and the other
-            # creates, updates and withdrawals still run.
-            report["errors"].append({
-                "action": "create", "model": (body or {}).get("model_name"),
-                "error": str((body or {}).get("detail") or "identity_collision"),
-            })
+        if action == "unchanged" or action == "error":
+            # Plan errors are already recorded above, before anything was
+            # written.
             continue
         if body is None:
             raise ValueError("catalogue action has no deployment payload")
