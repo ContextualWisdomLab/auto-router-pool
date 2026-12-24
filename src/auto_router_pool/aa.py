@@ -891,10 +891,12 @@ def current_model_index(fetch=fetch_page,
     # A truncated or interleaved response lists models but is not the full
     # sitemap; treating it as current could mark a live model withdrawn. Only
     # a document that parses as XML counts as read, which also admits a
-    # trailing comment.
+    # trailing comment, and only a sitemap whose root is ``urlset`` counts.
     try:
-        ET.fromstring(xml)
+        root = ET.fromstring(xml)
     except ET.ParseError:
+        return set()
+    if root.tag.rsplit("}", 1)[-1] != "urlset":
         return set()
     slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
