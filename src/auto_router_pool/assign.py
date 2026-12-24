@@ -749,10 +749,18 @@ def variant_witnesses(rows: list[dict], aliases=()) -> dict[str, str]:
             other_source = _score_source(other, None)
             if other_source not in (stem, source):
                 continue
-            if cards.get(name) and (
-                other_source in cards[name] or other in cards[name]
-            ):
-                claimed.add(other)
+            # Evidence within one group must agree on exactly one base:
+            # two deployments naming different bases cancel each other out.
+            card_evidence = cards.get(name)
+            if card_evidence:
+                if (
+                    len(card_evidence) == 1
+                    and (
+                        other_source in card_evidence
+                        or other in card_evidence
+                    )
+                ):
+                    claimed.add(other)
             elif routes.get(name) and routes.get(other) and (
                 routes[name] & routes[other]
             ):

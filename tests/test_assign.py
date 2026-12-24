@@ -2132,6 +2132,16 @@ class VariantWitnessesTest(unittest.TestCase):
         self.assertEqual(assign.variant_witnesses([]), {})
         self.assertEqual(assign.variant_witnesses(None), {})
 
+    def test_conflicting_card_evidence_within_a_group_witnesses_nothing(self):
+        # Two deployments of one group claiming different bases contradict
+        # each other; the group then attests no relationship at all.
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base-high", base_model="openai/base-high"),
+            self.row("base-high", "openai/base", base_model="openai/base"),
+        ]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
     def test_alias_rows_witness_nothing(self):
         """A group alias is a redirect that repeats its target's deployment;
         mixing its evidence with the target's would aggregate two claims."""
