@@ -567,10 +567,11 @@ def cache_complete(cache: dict) -> bool:
 
     An entry is settled when it was parsed at the current schema, or when a
     refetch at this schema confirmed AA no longer publishes the page (a 404 with
-    no renamed page in AA's index). A withdrawn page can never reach the current
-    schema, so without the second clause one retired model would defer the base
-    form forever. A transient failure (5xx, 429, network) sets no mark and keeps
-    blocking.
+    no single renamed page in a sitemap read during that refetch). A withdrawn
+    page can never reach the current schema, so without the second clause one
+    retired model would defer the base form forever. A transient failure (5xx,
+    429, network) or a sitemap that could not be read then sets no mark and
+    keeps blocking.
     """
     entries = list((cache or {}).values())
     return bool(entries) and all(
