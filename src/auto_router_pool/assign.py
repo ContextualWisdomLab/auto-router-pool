@@ -674,6 +674,12 @@ def _identity_families(names, sources: dict | None = None,
         if len(claims) == 1:
             stem_to_source.setdefault(slug, next(iter(claims)))
     families = {}
+    # The fold is decided per score source, not per group name: every group
+    # sharing one ladder is one measurement, so they share one family. Two
+    # witnesses folding the same source to different targets contradict each
+    # other; that source then claims nothing and its groups stay separate.
+    folded: dict[str, str] = {}
+    conflicted: set[str] = set()
     for name in present:
         source = _score_source(name, sources)
         for suffix in EFFORT_SUFFIXES:
@@ -683,13 +689,19 @@ def _identity_families(names, sources: dict | None = None,
             base = (witnesses or {}).get(name)
             if base is None or stem_to_source[stem] != _score_source(base, sources):
                 continue
-            source = stem_to_source[stem]
+            target = stem_to_source[stem]
+            claimed = folded.setdefault(source, target)
+            if claimed != target:
+                conflicted.add(source)
+                del folded[source]
             break
-        families[name] = source
+    for name in present:
+        source = _score_source(name, sources)
+        families[name] = source if source in conflicted else folded.get(source, source)
     return families
 
 
-def variant_witnesses(rows: list[dict]) -> dict[str, str]:
+def variant_witnesses(rows: list[dict], aliases=()) -> dict[str, str]:
     """Verify effort-variant identities from canonical ids and model cards.
 
     A fold needs evidence that two groups share one upstream model, not a
@@ -698,14 +710,17 @@ def variant_witnesses(rows: list[dict]) -> dict[str, str]:
     ``aa_base_model`` / ``benchmark_base``) naming the base group's identity,
     or a deployment whose upstream route is exactly the base group's upstream
     route -- the canonical id the provider serves. Evidence naming several
-    distinct bases claims nothing.
+    distinct bases claims nothing. A group alias is a redirect that repeats
+    its target's deployment, so alias rows carry no identity of their own and
+    are kept out of the evidence.
     """
     routes: dict[str, set[str]] = {}
     cards: dict[str, set[str]] = {}
+    redirected = set(aliases or ())
     for row in rows or []:
         info = row.get("model_info") or {}
         name = row.get("model_name")
-        if not isinstance(name, str) or not name:
+        if not isinstance(name, str) or not name or name in redirected:
             continue
         route = (row.get("litellm_params") or {}).get("model")
         if isinstance(route, str) and route:

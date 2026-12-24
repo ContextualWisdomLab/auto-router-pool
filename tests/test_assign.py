@@ -746,6 +746,37 @@ class RolesTest(unittest.TestCase):
         # own measurement. Without the fix the anchor falls to other-a (50).
         self.assertGreater(goals["premium"].floors["intel"], 55.0)
 
+    def test_a_borrower_shares_the_witnessed_family_of_its_source(self):
+        """clone borrows base-high's ladder, and base-high folds to base on
+        its witness; the shared family map must keep clone and base-high from
+        holding two roles at once, or one measurement serves two roles."""
+        ladders = {
+            "base": ladder(max=60.0),
+            "base-high": ladder(max=60.0),
+            "clone": ladder(max=60.0),
+            "other-a": ladder(max=50.0),
+            "other-b": ladder(max=40.0),
+        }
+        sources = {"clone": "base-high"}
+        witnesses = {"base-high": "base"}
+        families = assign._identity_families(
+            ladders, sources, witnesses=witnesses,
+        )
+        self.assertEqual(families["clone"], families["base-high"])
+        chosen = assign.roles(
+            ladders, sources=sources, witnesses=witnesses,
+        )
+        self.assertIsNotNone(chosen["premium"])
+        self.assertIsNotNone(chosen["primary"])
+        premium = required_assignment(chosen["premium"])[0]
+        primary = required_assignment(chosen["primary"])[0]
+        self.assertNotEqual(premium, primary)
+        # The borrowed pair never splits across two roles.
+        held = {required_assignment(chosen[role])[0]
+                for role in ("premium", "primary", "runner_up", "budget")
+                if chosen[role]}
+        self.assertFalse({"clone", "base-high"} <= held)
+
     def test_role_anchor_ranking_also_guards_reasoning_requirements(self):
         ladders = {
             "base": ladder(max=60.0),
@@ -1951,6 +1982,39 @@ class IdentityFamilyNormalizationTest(unittest.TestCase):
         )
         self.assertEqual(families["base-high"], "base-high")
 
+    def test_a_fold_applies_to_every_group_sharing_the_score_source(self):
+        """One ladder is one family, whoever borrows it.
+
+        ``clone`` borrows ``base-high``'s ladder (sources name it), and
+        ``base-high`` folds into ``base`` on its witness. If the fold were
+        applied per name, clone would stay in family ``base-high`` while its
+        measurement moved to ``base`` -- two roles could then take the same
+        measurement.
+        """
+        families = assign._identity_families(
+            ["base", "base-high", "clone"],
+            sources={"clone": "base-high"},
+            witnesses={"base-high": "base"},
+        )
+        self.assertEqual(families["base-high"], "base")
+        self.assertEqual(families["clone"], "base")
+        self.assertEqual(families["clone"], families["base-high"])
+
+    def test_a_borrowed_source_takes_the_witnessed_family_of_its_owner(self):
+        """clone borrows tall-high's ladder; tall-high folds to tall on its
+        witness, so clone -- the same measurement -- folds with it. The fold
+        is decided per score source and applied to every name sharing it, and
+        two witnesses claiming different targets for one source contradict
+        each other: that source then stays unfolded."""
+        families = assign._identity_families(
+            ["base", "base-high", "clone", "tall", "tall-high"],
+            sources={"clone": "tall-high"},
+            witnesses={"base-high": "base", "tall-high": "tall"},
+        )
+        self.assertEqual(families["tall-high"], "tall")
+        self.assertEqual(families["clone"], "tall")
+        self.assertEqual(families["base-high"], "base")
+
 
 class BorrowedEffortFamilyTest(unittest.TestCase):
     def test_effort_variant_of_borrowed_base_joins_borrowed_family(self):
@@ -2067,6 +2131,20 @@ class VariantWitnessesTest(unittest.TestCase):
     def test_empty_rows_are_empty_witnesses(self):
         self.assertEqual(assign.variant_witnesses([]), {})
         self.assertEqual(assign.variant_witnesses(None), {})
+
+    def test_alias_rows_witness_nothing(self):
+        """A group alias is a redirect that repeats its target's deployment;
+        mixing its evidence with the target's would aggregate two claims."""
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base"),
+            # The alias repeats base's row under another name.
+            self.row("base:free", "openai/base"),
+        ]
+        self.assertEqual(
+            assign.variant_witnesses(rows, aliases={"base:free": "base"}),
+            {"base-high": "base"},
+        )
 
 
 
