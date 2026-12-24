@@ -945,6 +945,57 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         self.assertEqual(cache["w"]["absent_schema"], aa.CACHE_SCHEMA)
         self.assertTrue(aa.cache_complete(cache))
 
+    def test_configured_base_certifies_against_its_own_sitemap(self):
+        # AA_BASE points at a mirror. The public sitemap omits the slug, but
+        # absence may only be certified by the configured host's sitemap; that
+        # one is unreadable here, so the entry stays blocking.
+        cache = self.cache()
+        sitemaps = []
+
+        def fetch(url):
+            if url.endswith("/sitemap.xml"):
+                sitemaps.append(url)
+                if url.startswith("https://artificialanalysis.ai/"):
+                    return self.INDEX_XML
+                raise OSError("mirror sitemap down")
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        aa.refresh_stale(cache, base="https://mirror.test/models/", fetch=fetch)
+        self.assertEqual(sitemaps, ["https://mirror.test/sitemap.xml"])
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertFalse(aa.cache_complete(cache))
+
+    def test_stale_alias_whose_rename_also_404s_is_checked_against_current_index(self):
+        # The cached index still resolves ``x-old`` to ``x-old-v2``; both pages
+        # 404. The current sitemap lists neither, so ``x-old`` is settled and
+        # its stale rename is dropped. If the current sitemap still lists the
+        # rename, the sitemap and the page disagree and nothing is certified.
+        import time
+        from unittest.mock import patch
+
+        for current, settled in ((("other-model",), True),
+                                 (("other-model", "x-old-v2"), False)):
+            with self.subTest(current=current), \
+                    patch.dict(aa._resolved, {}, clear=True):
+                aa._index_cache.update(fetched=time.time(), slugs={"x-old-v2"})
+                cache = {"x-old": {"fetched": 10, "schema": 5,
+                                   "variants": {"max": {"index": 40}}}}
+                xml = "<urlset>" + "".join(
+                    f"<url><loc>https://artificialanalysis.ai/models/{s}</loc></url>"
+                    for s in current
+                ) + "</urlset>"
+
+                def fetch(url, xml=xml):
+                    if url.endswith("/sitemap.xml"):
+                        return xml
+                    raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+                aa.refresh_stale(cache, fetch=fetch)
+                self.assertEqual("absent_schema" in cache["x-old"], settled)
+                self.assertEqual(aa.cache_complete(cache), settled)
+                if settled:
+                    self.assertEqual(aa.resolved_slug("x-old"), "x-old")
+
 
 class CacheTest(unittest.TestCase):
     def test_cached_page_is_not_refetched(self):

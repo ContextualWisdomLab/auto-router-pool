@@ -633,7 +633,7 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     def current_index() -> set[str]:
         """Read the sitemap at most once for this refresh."""
         if not reads:
-            reads.append(current_model_index(fetch))
+            reads.append(current_model_index(fetch, site_root(base)))
         return reads[0]
 
     for slug in stale:
@@ -716,18 +716,40 @@ def get_variants(
             # AA's own URL space decides whether this is "unmeasured" or "we
             # guessed the URL wrong", and two matching pages stay ambiguous
             # rather than one of them being picked.
+            def follow(target):
+                """Retry under the renamed page and alias this slug to it."""
+                _resolved[slug] = target
+                found, retry_error = get_variants(
+                    target, cache, base=base, ttl=ttl, force=True, fetch=fetch,
+                    current_index=current_index,
+                )
+                if retry_error is None and target in cache:
+                    cache[slug] = {**cache[target], "resolved_slug": target}
+                return found, retry_error
+
             index = model_index()
             published, note = resolve_slug(slug, index)
+            failed_rename = None
+            if published and published != slug:
+                variants, retry_error = follow(published)
+                if (retry_error is None or retry_error != "no_aa_entry"
+                        or not isinstance(entry, dict)):
+                    return variants, retry_error
+                # The cached index named a rename whose page is gone too. That
+                # index may be a day old, so the slug is judged again below
+                # against a sitemap read now, like any other 404.
+                failed_rename, published, note = published, None, None
             if published is None and isinstance(entry, dict):
-                # Absence is certified only by a sitemap read now. The cached
-                # index above is good enough to follow a rename, but it can be
-                # a day old or the fallback of a failed read, and a 404 against
-                # a stale index that omits a republished page would mark a live
-                # model withdrawn. An unreadable current index leaves the 404
+                # Absence is certified only by a sitemap read now, from the
+                # host the pages came from. The cached index above is good
+                # enough to follow a rename, but it can be a day old or the
+                # fallback of a failed read, and a 404 against a stale index
+                # that omits a republished page would mark a live model
+                # withdrawn. An unreadable current index leaves the 404
                 # unconfirmed, exactly like a 5xx or a 429.
                 current = (
                     current_index() if current_index is not None
-                    else current_model_index(fetch)
+                    else current_model_index(fetch, site_root(base))
                 )
                 if current:
                     published, note = resolve_slug(slug, current)
@@ -737,19 +759,13 @@ def get_variants(
                         # several (``ambiguous`` is a confirmed fact about the
                         # index, not a failed read): no page can bring this
                         # entry to the current schema. The old numbers stay as
-                        # they were certified; the mark only settles the entry.
+                        # they were certified; the mark only settles the entry,
+                        # and a rename the stale index invented is forgotten.
                         entry["absent_schema"] = CACHE_SCHEMA
-            if published and published != slug:
-                _resolved[slug] = published
-                variants, retry_error = get_variants(
-                    published, cache, base=base, ttl=ttl, force=True, fetch=fetch,
-                    current_index=current_index,
-                )
-                if retry_error is None and published in cache:
-                    cache[slug] = {
-                        **cache[published], "resolved_slug": published,
-                    }
-                return variants, retry_error
+                        if failed_rename:
+                            _resolved.pop(slug, None)
+                    elif published not in (slug, failed_rename):
+                        return follow(published)
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
@@ -838,6 +854,16 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
         return cached
     return current_model_index(fetch, base) or cached
+
+
+def site_root(base: str) -> str:
+    """The host root a ``/models/`` page base belongs to, where its sitemap is.
+
+    ``AA_BASE`` can point at a mirror; a 404 from that host is judged against
+    that host's sitemap, never the public one.
+    """
+    root = str(base).rstrip("/")
+    return root.removesuffix("/models")
 
 
 def current_model_index(fetch=fetch_page,
