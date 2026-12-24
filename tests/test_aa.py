@@ -997,6 +997,27 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         self.assertNotIn("absent_schema", cache["withdrawn-model"])
         self.assertFalse(aa.cache_complete(cache))
 
+    def test_prefixed_sitemap_confirms_absence(self):
+        # A sitemap that names its tags through a namespace prefix
+        # (``<sm:urlset><sm:url><sm:loc>...``) is a valid current index: the
+        # slug is certified absent and completeness passes, instead of the
+        # literal-tag extraction reading no locations and leaving the 404
+        # unconfirmed.
+        aa._index_cache.update(fetched=0, slugs=set())
+        cache = self.cache()
+
+        def fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return ("<sm:urlset xmlns:sm=\"http://www.sitemaps.org/"
+                        "schemas/sitemap/0.9\">"
+                        "<sm:url><sm:loc>https://artificialanalysis.ai/models/"
+                        "other-model</sm:loc></sm:url></sm:urlset>")
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(cache["withdrawn-model"]["absent_schema"], aa.CACHE_SCHEMA)
+        self.assertTrue(aa.cache_complete(cache))
+
     def test_absent_schema_entry_is_not_refetched_each_tick(self):
         # Once the 404 is confirmed against a current index, the mark settles
         # the entry: the next tick selects no stale entries and makes no AA
