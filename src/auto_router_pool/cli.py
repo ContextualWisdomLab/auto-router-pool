@@ -2236,7 +2236,9 @@ def _run_locked(args, settings: Settings) -> int:
             sources=base_models,
             # A name stem alone is not a shared identity: fold effort
             # variants only when a canonical id or model card witnessed it.
-            witnesses=variant_witnesses(rows),
+            # Alias rows repeat their target's deployment and carry no
+            # identity of their own, so they witness nothing.
+            witnesses=variant_witnesses(rows, aliases=group_aliases or ()),
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
             unavailable=unavailable,
