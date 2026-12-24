@@ -54,6 +54,21 @@ def _is_canonical_guard(node):
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 
 
+def _postpones_annotations(tree):
+    """Whether the module evaluates annotations at definition time.
+
+    ``from __future__ import annotations`` stores every annotation unevaluated,
+    so a walrus inside one binds nothing at module scope. Defaults, bases and
+    keywords are still evaluated with or without it.
+    """
+    return any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    )
+
+
 def _module_scope(tree):
     """Nodes whose bindings land in the module namespace.
 
@@ -61,8 +76,11 @@ def _module_scope(tree):
     comprehension's loop target. What is evaluated where the definition stands
     -- the definition's name, decorators, default values, class bases,
     keywords, argument annotations and return annotation -- and a walrus inside
-    a comprehension still bind at module scope.
+    a comprehension still bind at module scope. Under postponed annotations the
+    annotation expressions are the exception: they are never executed, so a
+    walrus there rebinds nothing.
     """
+    postponed = _postpones_annotations(tree)
     pending = list(tree.body)
     while pending:
         node = pending.pop()
@@ -74,16 +92,17 @@ def _module_scope(tree):
             else:
                 pending.extend(node.args.defaults)
                 pending.extend(d for d in node.args.kw_defaults if d is not None)
-                pending.extend(
-                    arg.annotation for arg in (
-                        *node.args.posonlyargs, *node.args.args,
-                        *node.args.kwonlyargs, node.args.vararg, node.args.kwarg,
+                if not postponed:
+                    pending.extend(
+                        arg.annotation for arg in (
+                            *node.args.posonlyargs, *node.args.args,
+                            *node.args.kwonlyargs, node.args.vararg, node.args.kwarg,
+                        )
+                        if arg is not None and arg.annotation is not None
                     )
-                    if arg is not None and arg.annotation is not None
-                )
-                returns = getattr(node, "returns", None)
-                if returns is not None:
-                    pending.append(returns)
+                    returns = getattr(node, "returns", None)
+                    if returns is not None:
+                        pending.append(returns)
             continue
         if isinstance(node, ast.comprehension):
             pending.extend([node.iter, *node.ifs])
@@ -272,6 +291,40 @@ class MainGuardIsLastTest(unittest.TestCase):
                     self.skipTest("annotation walrus is a SyntaxError on this Python")
                 lines = skipped_by_direct_run(head + test + guard)
                 self.assertEqual(len(lines), 1, lines)
+
+    def test_postponed_annotation_walrus_is_not_a_rebinding(self):
+        # With ``from __future__ import annotations`` the annotation expression
+        # is stored unevaluated, so its walrus never rebinds the module.
+        # CPython 3.10-3.13 reject a source-level walrus in a postponed
+        # annotation outright, so the node is spliced into the tree here; the
+        # grammar that accepts it still must not see a module binding.
+        module = ast.parse(
+            "from __future__ import annotations\n"
+            "import unittest\nfrom unittest import TestCase\n"
+            "class A(TestCase):\n    pass\n"
+            "if __name__ == '__main__':\n    unittest.main()\n"
+        )
+        definition = ast.parse(
+            "def f(x: (unittest := 1)) -> (unittest := 2):\n    pass\n"
+        ).body[0]
+        module.body.insert(2, definition)
+        self.assertTrue(_unittest_is_the_module(module))
+        self.assertEqual(skipped_by_direct_run(ast.unparse(module)), [])
+        # The same annotation walrus without the future import is evaluated at
+        # definition time and keeps being reported as a rebinding.
+        eager = ast.parse(
+            "import unittest\nfrom unittest import TestCase\n"
+            "class A(TestCase):\n    pass\n"
+            "if __name__ == '__main__':\n    unittest.main()\n"
+        )
+        eager.body.insert(2, ast.parse(ast.unparse(definition)).body[0])
+        source = ast.unparse(eager)
+        class_line = next(
+            node.lineno for node in ast.parse(source).body
+            if isinstance(node, ast.ClassDef) and node.name == "A"
+        )
+        self.assertFalse(_unittest_is_the_module(eager))
+        self.assertEqual(skipped_by_direct_run(source), [class_line])
 
     def test_a_local_unittest_name_is_not_a_rebinding(self):
         head = (
