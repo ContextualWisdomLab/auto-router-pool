@@ -1828,19 +1828,26 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         "models": [body["model_name"] for _, body in planned],
         "deleted": [body for action, body in planned if action == "delete"],
     }
+    # A plan-stage name collision refuses one model before anything is written,
+    # so the caller must see it whether or not this run applies; the apply loop
+    # below adds only failures that happened while writing.
+    failures: list[dict] = [
+        # The isolated refusal of one ambiguous model, planned above.
+        {
+            "action": "create", "model": (body or {}).get("model_name"),
+            "detail": str((body or {}).get("detail") or "identity_collision"),
+        }
+        for action, body in planned
+        if action == "error"
+    ]
     atomic(home / "lmstudio-sync-preview.json", [{"action": action, **body} for action, body in planned])
     if apply:
         created = updated = deleted = 0
         # One refused route must not keep the endpoint's other models out of the
         # registry: collect the failures and carry on with the independent ones.
-        failures: list[dict] = []
         for action, body in planned:
             if action == "error":
-                # The isolated refusal of one ambiguous model, planned above.
-                failures.append({
-                    "action": "create", "model": (body or {}).get("model_name"),
-                    "detail": str((body or {}).get("detail") or "identity_collision"),
-                })
+                # Already recorded above, before anything was written.
                 continue
             if action == "delete":
                 result = client.post("/model/delete", {"id": body["deployment"]})
@@ -1874,8 +1881,8 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         report["created"] = created
         report["updated"] = updated
         report["deleted_count"] = deleted
-        if failures:
-            report["failed"] = failures
+    if failures:
+        report["failed"] = failures
     atomic(home / "lmstudio-sync-report.json", report)
     return report
 

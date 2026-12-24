@@ -1172,6 +1172,54 @@ class LMStudioTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ambiguous LM Studio route"):
             extra.plan_lmstudio(models, [first, duplicate], api_base)
 
+    def test_planned_name_collision_reaches_the_report_without_applying(self):
+        # Collision on every plausible public name: "x-y", then the escaped
+        # upstream id, which is also occupied.
+        occupied = [
+            {"model_name": "y", "litellm_params": {"model": "lm_studio/other",
+                 "litellm_credential_name": "local"}, "model_info": {"id": "d1"}},
+            {"model_name": "x-y", "litellm_params": {}, "model_info": {"id": "d2", "lmstudio_sync": "lmstudio-sync-v1"}},
+            {"model_name": "lmstudio-x_2f_y", "litellm_params": {}, "model_info": {"id": "d3"}},
+        ]
+        planned = extra.plan_lmstudio([{"id": "x/y", "type": "llm"}], occupied, "http://example.test/v1", credential="local")
+        errors = [body for action, body in planned if action == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["model_name"], "y")
+        self.assertEqual(errors[0]["detail"], "lmstudio public identity collision for x/y")
+
+        # The preview report must surface the refused model without applying.
+        class Refusing(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append(("POST", path))
+                if path == "/model/create":
+                    return {"error_status": 500}
+                return {"ok": True}
+
+        catalog = [{"id": "x/y", "type": "llm"}]
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "lmstudio_catalog", return_value=("http://example.test/v1", catalog)
+        ):
+            report = extra._sync_lmstudio(
+                Refusing(), Path(home), occupied, None, False, "local",
+            )
+        self.assertEqual(len(report["failed"]), 1)
+        self.assertEqual(report["failed"][0]["action"], "create")
+        self.assertEqual(report["failed"][0]["model"], "y")
+        self.assertEqual(report["failed"][0]["detail"], "lmstudio public identity collision for x/y")
+        self.assertEqual([], report["deleted"])
+
+        # Applying records it once, and runtime failures are not duplicated.
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            extra, "lmstudio_catalog", return_value=("http://example.test/v1", catalog)
+        ):
+            report = extra._sync_lmstudio(
+                Refusing(), Path(home), occupied, None, True, "local",
+            )
+        self.assertEqual(len(report["failed"]), 1)
+        self.assertEqual(report["failed"][0]["action"], "create")
+        self.assertEqual(report["failed"][0]["model"], "y")
+        self.assertEqual(report["failed"][0]["detail"], "lmstudio public identity collision for x/y")
+
     def test_model_type_takes_precedence_and_unknown_models_are_skipped(self):
         models = [
             {"id": "embed-chat", "type": "llm"},
