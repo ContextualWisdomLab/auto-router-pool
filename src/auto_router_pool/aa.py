@@ -898,7 +898,12 @@ def current_model_index(fetch=fetch_page,
         return set()
     if root.tag.rsplit("}", 1)[-1] != "urlset":
         return set()
-    slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
+    # The document may prefix its tags with a namespace (``<sm:loc>``), which
+    # the literal-tag extraction would miss and leave the index empty; the
+    # local tag name is what identifies a location element.
+    slugs = {elem.text.split("/models/", 1)[1] for elem in root.iter()
+             if elem.tag.rsplit("}", 1)[-1] == "loc" and elem.text
+             and "/models/" in elem.text}
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
     slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
