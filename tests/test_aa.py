@@ -729,8 +729,20 @@ class WithdrawnEntryCompletenessTest(unittest.TestCase):
             },
         }
 
+    def setUp(self):
+        from unittest.mock import patch
+        patcher = patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def fetch(self, code):
+        # The sitemap answers with INDEX; every model page answers ``code``.
         def call(url):
+            if url.endswith("/sitemap.xml"):
+                return "<urlset>" + "".join(
+                    f"<url><loc>https://artificialanalysis.ai/models/{s}</loc></url>"
+                    for s in sorted(self.INDEX)
+                ) + "</urlset>"
             raise urllib.error.HTTPError(url, code, "x", Message(), io.BytesIO(b""))
         return call
 
@@ -785,13 +797,14 @@ class WithdrawnEntryCompletenessTest(unittest.TestCase):
                 self.assertIn("deferred", status)
 
     def test_404_with_unreadable_index_is_not_confirmed_absence(self):
-        # An empty index means the renamed-page lookup could not run, so the
-        # 404 alone does not prove the model is gone from AA.
-        from unittest.mock import patch
+        # An unreadable sitemap means the renamed-page lookup could not run,
+        # so the 404 alone does not prove the model is gone from AA.
+        def fetch(url):
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
 
         cache = self.cache()
-        with patch.object(aa, "model_index", return_value=set()):
-            aa.refresh_stale(cache, fetch=self.fetch(404))
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
         self.assertFalse(aa.cache_complete(cache))
 
     def test_republished_page_clears_the_absence_mark(self):
@@ -812,6 +825,125 @@ class WithdrawnEntryCompletenessTest(unittest.TestCase):
     @staticmethod
     def fetch_offline(url):
         raise OSError("offline")
+
+
+class StaleIndexAndSettledAbsentTest(unittest.TestCase):
+    """A 404 certifies absence only against a sitemap read this tick, and a
+    settled absent entry is never refetched again."""
+
+    INDEX_XML = "<urlset>" + "".join(
+        f"<url><loc>https://artificialanalysis.ai/models/{s}</loc></url>"
+        for s in ("brand-2-sol", "other-model")
+    ) + "</urlset>"
+
+    def cache(self):
+        return {
+            "withdrawn-model": {
+                "fetched": 10, "schema": 5,
+                "variants": {"max": {"index": 40, "in": 1, "out": 1}},
+            },
+            "brand-2-sol": {
+                "fetched": __import__("time").time(), "schema": aa.CACHE_SCHEMA,
+                "variants": {"max": {"index": 57.3, "in": 2, "out": 10}},
+            },
+        }
+
+    def test_current_index_confirms_absence_and_completes(self):
+        # A freshly readable sitemap that carries no renamed page for the slug
+        # lets the 404 certify absence; completeness then passes.
+        cache = self.cache()
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/sitemap.xml"):
+                return self.INDEX_XML
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertIn("https://artificialanalysis.ai/sitemap.xml", calls)
+        self.assertEqual(cache["withdrawn-model"]["absent_schema"], aa.CACHE_SCHEMA)
+        self.assertTrue(aa.cache_complete(cache))
+
+    def setUp(self):
+        from unittest.mock import patch
+        patcher = patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_stale_or_unreadable_index_does_not_confirm_absence(self):
+        # When this tick's sitemap cannot be read, the stale cached index must not
+        # certify withdrawal: a 404 then behaves like a 5xx/429 and keeps the
+        # entry blocking. The cached index is fresh by its own TTL, nonempty,
+        # and omits the slug: exactly the index that used to certify absence.
+        import time
+        aa._index_cache.update(fetched=time.time(), slugs={"brand-2-sol", "other-model"})
+        cache = self.cache()
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/sitemap.xml"):
+                raise OSError("sitemap down")
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        count = aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(count, 0)
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertFalse(aa.cache_complete(cache))
+
+    def test_absent_schema_entry_is_not_refetched_each_tick(self):
+        # Once the 404 is confirmed against a current index, the mark settles
+        # the entry: the next tick selects no stale entries and makes no AA
+        # page fetch for the withdrawn model.
+        cache = self.cache()
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/sitemap.xml"):
+                return self.INDEX_XML
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(cache["withdrawn-model"]["absent_schema"], aa.CACHE_SCHEMA)
+
+        calls.clear()
+        count = aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(count, 0)
+        self.assertEqual([u for u in calls if not u.endswith("/sitemap.xml")], [])
+        self.assertIn("absent_schema", cache["withdrawn-model"])
+        # A later successful fetch clears the mark and refetches to schema.
+        republished = [{"slug": "withdrawn-model", "intelligenceIndex": 50,
+                        "price1mInputTokens": 1, "price1mOutputTokens": 4}]
+        variants, error = aa.get_variants(
+            "withdrawn-model", cache,
+            fetch=lambda url: page(republished),
+        )
+        self.assertIsNone(error)
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertEqual(cache["withdrawn-model"]["schema"], aa.CACHE_SCHEMA)
+        self.assertEqual(variants["max"]["index"], 50)
+
+    def test_ambiguous_rename_confirms_absence_against_current_index(self):
+        # Two pages share the withdrawn slug as a prefix; no single renamed
+        # page exists, so the current index still certifies that the slug
+        # itself cannot reach the current schema.
+        cache = {"w": {"fetched": 10, "schema": 5, "variants": {"max": {"index": 40}}}}
+        index = ("w-1", "w-2")
+        xml = "<urlset>" + "".join(
+            f"<url><loc>https://artificialanalysis.ai/models/{s}</loc></url>"
+            for s in index
+        ) + "</urlset>"
+
+        def fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return xml
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(cache["w"]["absent_schema"], aa.CACHE_SCHEMA)
+        self.assertTrue(aa.cache_complete(cache))
 
 
 class CacheTest(unittest.TestCase):
