@@ -1603,6 +1603,64 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         self.assertEqual(reset_calls, [])
         self.assertEqual(actions, [])
 
+    def test_a_lost_unblock_response_reblocks_instead_of_releasing(self):
+        """The provisional unblock sits inside the recovery boundary.
+
+        If the unblock reached the server but the response was lost, the sweep
+        must not move on: the marker stays, the block is restored, and no
+        unverified route escapes the next sweep's blocked-only filter.
+        """
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+        probed = []
+
+        class LostResponse(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    return {"error_status": "unreachable"}
+                return {}
+
+        client = LostResponse()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: (probed.append(mid), "ok")[1],
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1, direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_unreachable", actions[0]["detail"])
+        self.assertIn("reblocked", actions[0]["detail"])
+        # Health probes run before writes; pinned verification must not run
+        # after a failed unblock.
+        self.assertEqual(probed, ["cp-1"])
+        direct_calls = [c[2]["model_id"] for c in client.calls if c[0] == "POST"]
+        self.assertEqual([c for c in direct_calls if c != "cp-1"], [])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_a_raised_unblock_transport_error_is_boundary_failure_too(self):
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class Raising(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    raise TimeoutError("response lost")
+                return {}
+
+        client = Raising()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1, direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_error:TimeoutError", actions[0]["detail"])
+        self.assertEqual([c[1] for c in client.calls][1:], ["/model/block"])
+
 
 class RecentTrafficTest(unittest.TestCase):
     class SpendClient:

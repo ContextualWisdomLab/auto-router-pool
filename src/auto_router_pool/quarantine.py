@@ -2289,11 +2289,29 @@ def cliproxy_recovery_sweep(
             })
             continue
 
-        unblock = client.post("/model/unblock", {"model_id": deployment})
+        # The unblock itself is inside the recovery boundary: a lost response
+        # or a raised transport error may still have lifted the block, and this
+        # sweep only releases a deployment it could pin-verify. Any uncertain
+        # outcome keeps the quarantine marker and tries to restore the block,
+        # so the deployment stays a sweep candidate instead of becoming an
+        # unverified, permanently unblocked route.
+        try:
+            unblock = client.post("/model/unblock", {"model_id": deployment})
+        except Exception as error:
+            unblock = {"error_status": f"unblock_error:{type(error).__name__}"}
         if unblock.get("error_status") is not None:
+            try:
+                rollback = client.post("/model/block", {"model_id": deployment})
+            except Exception as error:
+                rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
+            rollback_detail = (
+                ";reblocked" if rollback.get("error_status") is None
+                else f";reblock_{rollback['error_status']}"
+            )
             actions.append({
                 "model": row.get("model_name"), "deployment": deployment,
-                "action": "failed", "detail": f"unblock_{unblock['error_status']}",
+                "action": "failed",
+                "detail": f"unblock_{unblock['error_status']}{rollback_detail}",
             })
             continue
         # The block is already lifted: from here on every failure -- including an
