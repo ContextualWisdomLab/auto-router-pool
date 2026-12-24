@@ -918,6 +918,29 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
                     {"max": {"index": 40, "in": 1, "out": 1}},
                 )
 
+    def test_partial_sitemap_does_not_confirm_absence(self):
+        # A truncated sitemap lists another model but omits the withdrawn slug
+        # and never closes urlset. It is not a usable current index, so the
+        # 404 stays unconfirmed and the entry keeps blocking.
+        aa._index_cache.update(fetched=0, slugs=set())
+        cache = self.cache()
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/sitemap.xml"):
+                return "<urlset><url><loc>https://artificialanalysis.ai/models/other-model</loc></url>"
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        _, error = aa.get_variants(
+            "withdrawn-model", cache, force=True, fetch=fetch,
+        )
+        self.assertEqual(error, "fetch_error")
+        self.assertEqual(calls, ["https://artificialanalysis.ai/models/withdrawn-model",
+                                 "https://artificialanalysis.ai/sitemap.xml"])
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertFalse(aa.cache_complete(cache))
+
     def test_absent_schema_entry_is_not_refetched_each_tick(self):
         # Once the 404 is confirmed against a current index, the mark settles
         # the entry: the next tick selects no stale entries and makes no AA
