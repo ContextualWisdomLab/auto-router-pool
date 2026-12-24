@@ -265,6 +265,92 @@ class CatalogEntryTest(unittest.TestCase):
         entry = pool.catalog_entry("foo", {"one/foo": first, "two/foo": second})
         self.assertEqual(entry, first)
 
+    def test_a_null_catalogue_row_on_the_fallback_path_is_skipped(self):
+        # An exact-key null returns early; only a tail match reaches the loop
+        # that ranks rows, so the null must be a *bare-key* row for an upstream
+        # that is not itself a key.
+        self.assertIsNone(pool.catalog_entry("openai/foo", {"foo": None}))
+        # A malformed row never hides a valid one that matches the same rank.
+        good = {"mode": "chat"}
+        self.assertIs(
+            pool.catalog_entry("openrouter/openai/foo",
+                               {"openai/foo": None, "azure/openai/foo": good}),
+            good,
+        )
+        self.assertIs(pool.catalog_entry("foo", {"a/foo": None, "b/foo": good}), good)
+        # The callers that reach it keep working instead of raising.
+        row = {"model_name": "foo", "litellm_params": {"model": "provider/foo"},
+               "model_info": {"mode": "chat"}}
+        self.assertTrue(pool.chat_capable([row], "foo", {"foo": None}))
+        self.assertIsNone(pool.model_price(row, [row], {"foo": None}))
+
+    def test_same_mode_rows_that_disagree_on_endpoints_keep_a_shared_price(self):
+        # The merged row is the evidence ``model_price`` reads: a price every
+        # row states identically is not in dispute, only the endpoint list is.
+        prices = {"input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/responses"],
+                  **prices}
+        bare = {"mode": "chat", **prices}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": listed, "azure/openai/gpt-x": bare},
+                        {"azure/openai/gpt-x": bare, "openai/gpt-x": listed}):
+            self.assertEqual(
+                pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+                {"mode": "chat", **prices},
+            )
+            self.assertEqual(pool.model_price(row, [row], catalog), 2e-06)
+
+    def test_a_shared_input_price_survives_a_row_that_omits_the_output_price(self):
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        sparse = {"mode": "chat", "input_cost_per_token": 2e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": listed, "azure/openai/gpt-x": sparse},
+                        {"azure/openai/gpt-x": sparse, "openai/gpt-x": listed}):
+            self.assertEqual(
+                pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+                {"mode": "chat", "input_cost_per_token": 2e-06},
+            )
+            self.assertEqual(pool.model_price(row, [row], catalog), 2e-06)
+
+    def test_an_output_only_price_every_row_states_is_kept(self):
+        # No row states an input price, so nothing is disputed: the agreed
+        # output price is what ``model_price`` already used for one row.
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "output_cost_per_token": 4e-06}
+        bare = {"mode": "chat", "output_cost_per_token": 4e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        catalog = {"openai/gpt-x": listed, "azure/openai/gpt-x": bare}
+        self.assertEqual(pool.model_price(row, [row], catalog), 4e-06)
+
+    def test_a_malformed_unhashable_price_is_a_disagreement_not_a_crash(self):
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "input_cost_per_token": []}
+        bare = {"mode": "chat", "input_cost_per_token": []}
+        entry = pool.catalog_entry(
+            "openrouter/openai/gpt-x", {"openai/gpt-x": listed, "azure/openai/gpt-x": bare}
+        )
+        self.assertEqual(entry, {"mode": "chat"})
+
+    def test_same_mode_rows_that_disagree_on_endpoints_and_price_keep_no_price(self):
+        # ``rank[0]``'s price would let catalogue order decide again, and the
+        # output price they still agree on must not survive alone: without an
+        # input price ``model_price`` would read it as one.
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        other = {"mode": "chat", "input_cost_per_token": 3e-06, "output_cost_per_token": 4e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": listed, "azure/openai/gpt-x": other},
+                        {"azure/openai/gpt-x": other, "openai/gpt-x": listed}):
+            self.assertEqual(
+                pool.catalog_entry("openrouter/openai/gpt-x", catalog), {"mode": "chat"}
+            )
+            self.assertIsNone(pool.model_price(row, [row], catalog))
+
     def test_media_mode_rows_keep_mode_when_endpoints_disagree(self):
         # row_kind must still see video_generation so the model stays out of
         # text tiers; endpoints are dropped, not the mode evidence.

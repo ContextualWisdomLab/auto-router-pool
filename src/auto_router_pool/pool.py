@@ -771,6 +771,18 @@ def decision_models(rows: list[dict]) -> list[str]:
     )
 
 
+def _agreed_price(rank: list[dict], field: str) -> float | int | None:
+    """The numeric ``field`` every row states identically, else None.
+
+    Compared by equality, not hashing: a malformed catalogue value such as a
+    list is a disagreement, not a crash.
+    """
+    value = rank[0].get(field)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return value if all(entry.get(field) == value for entry in rank) else None
+
+
 def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     """The external catalogue's row for a deployment's upstream model string.
 
@@ -801,6 +813,10 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     # provider-qualified row. Insertion order never decides between ranks.
     same_provider, bare_key, bare_upstream = [], [], []
     for key, entry in catalog.items():
+        # A null or otherwise non-mapping row is no evidence about any model;
+        # the catalogue is loaded from JSON without validating its entries.
+        if not isinstance(entry, dict):
+            continue
         key_provider, _, key_tail = key.rpartition("/")
         if key_tail != tail:
             continue
@@ -827,7 +843,26 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
             frozenset(str(e).lower() for e in entry.get("supported_endpoints") or ())
             for entry in rank
         }
-        return rank[0] if len(endpoints) == 1 else {"mode": mode}
+        if len(endpoints) == 1:
+            return rank[0]
+        merged: dict = {"mode": mode}
+        # A token price is kept only when every row states the same one. If the
+        # rows disagree the price is unmeasured: taking ``rank[0]``'s would let
+        # catalogue order decide it again. ``model_price`` reads a lone output
+        # price as the input price, so an output price that survives while the
+        # rows still dispute the input price is dropped with it.
+        price_in, price_out = (
+            _agreed_price(rank, field)
+            for field in ("input_cost_per_token", "output_cost_per_token")
+        )
+        if price_in is not None:
+            merged["input_cost_per_token"] = price_in
+        if price_out is not None and (
+            price_in is not None
+            or all(entry.get("input_cost_per_token") is None for entry in rank)
+        ):
+            merged["output_cost_per_token"] = price_out
+        return merged
     return None
 
 
