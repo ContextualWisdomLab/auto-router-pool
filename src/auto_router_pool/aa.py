@@ -887,6 +887,11 @@ def current_model_index(fetch=fetch_page,
         return set()
     if not isinstance(xml, str):
         return set()
+    # A truncated or interleaved response lists models but is not the full
+    # sitemap; treating it as current could mark a live model withdrawn. Only
+    # a well-formed listing (closed urlset) counts as read.
+    if not xml.strip().endswith("</urlset>"):
+        return set()
     slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
     slugs = {slug for slug in slugs if _is_model_page(slug)}
