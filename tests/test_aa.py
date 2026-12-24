@@ -941,6 +941,42 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         self.assertNotIn("absent_schema", cache["withdrawn-model"])
         self.assertFalse(aa.cache_complete(cache))
 
+    def test_malformed_but_tag_complete_sitemap_is_rejected(self):
+        # Interleaved tags can still end with </urlset> and list other models.
+        # Only a document that parses counts as read, so the 404 stays
+        # unconfirmed and the entry keeps blocking.
+        aa._index_cache.update(fetched=0, slugs=set())
+        cache = self.cache()
+
+        def fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return ("<urlset><url><loc>https://artificialanalysis.ai/models/"
+                        "other-model</loc></urlset></url>")
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        _, error = aa.get_variants(
+            "withdrawn-model", cache, force=True, fetch=fetch,
+        )
+        self.assertEqual(error, "fetch_error")
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertFalse(aa.cache_complete(cache))
+
+    def test_valid_sitemap_with_trailing_comment_is_accepted(self):
+        # A well-formed document with a trailing comment is a usable current
+        # index: the slug is certified absent and completeness passes.
+        aa._index_cache.update(fetched=0, slugs=set())
+        cache = self.cache()
+
+        def fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return (self.INDEX_XML
+                        + "<!-- generated 2026-12-24T00:00:00Z -->")
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(cache["withdrawn-model"]["absent_schema"], aa.CACHE_SCHEMA)
+        self.assertTrue(aa.cache_complete(cache))
+
     def test_absent_schema_entry_is_not_refetched_each_tick(self):
         # Once the 404 is confirmed against a current index, the mark settles
         # the entry: the next tick selects no stale entries and makes no AA

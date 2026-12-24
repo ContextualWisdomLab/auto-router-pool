@@ -15,6 +15,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from xml.etree import ElementTree as ET
 
 DEFAULT_BASE = "https://artificialanalysis.ai/models/"
 DECISION_BASE = "https://artificialanalysis.ai/decision-models/"
@@ -889,8 +890,11 @@ def current_model_index(fetch=fetch_page,
         return set()
     # A truncated or interleaved response lists models but is not the full
     # sitemap; treating it as current could mark a live model withdrawn. Only
-    # a well-formed listing (closed urlset) counts as read.
-    if not xml.strip().endswith("</urlset>"):
+    # a document that parses as XML counts as read, which also admits a
+    # trailing comment.
+    try:
+        ET.fromstring(xml)
+    except ET.ParseError:
         return set()
     slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
