@@ -783,6 +783,12 @@ def _agreed_price(rank: list[dict], field: str) -> float | int | None:
     return value if all(entry.get(field) == value for entry in rank) else None
 
 
+def _price_uncontested(rank: list[dict], field: str) -> bool:
+    """Whether no row can dispute ``field``: nobody states it, or all agree."""
+    values = [entry.get(field) for entry in rank]
+    return all(v is None for v in values) or _agreed_price(rank, field) is not None
+
+
 def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     """The external catalogue's row for a deployment's upstream model string.
 
@@ -843,18 +849,23 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
             frozenset(str(e).lower() for e in entry.get("supported_endpoints") or ())
             for entry in rank
         }
-        if len(endpoints) == 1:
-            return rank[0]
-        merged: dict = {"mode": mode}
-        # A token price is kept only when every row states the same one. If the
-        # rows disagree the price is unmeasured: taking ``rank[0]``'s would let
-        # catalogue order decide it again. ``model_price`` reads a lone output
-        # price as the input price, so an output price that survives while the
-        # rows still dispute the input price is dropped with it.
         price_in, price_out = (
             _agreed_price(rank, field)
             for field in ("input_cost_per_token", "output_cost_per_token")
         )
+        uncontested_in = _price_uncontested(rank, "input_cost_per_token")
+        uncontested_out = _price_uncontested(rank, "output_cost_per_token")
+        if len(endpoints) == 1 and uncontested_in and uncontested_out:
+            # Endpoints agree and no row can dispute either price, so nothing
+            # is disputed and ``rank[0]`` carries no price a different row
+            # order would have hidden. Returning it verbatim keeps assertIs
+            # identity for single-entry ranks and leaves agreed rows alone.
+            return rank[0]
+        merged: dict = {"mode": mode}
+        # A token price is kept only when every row states the same one. If the
+        # rows disagree the price is unmeasured: taking ``rank[0]``'s would let
+        # catalogue order decide it again. The output price rides on the input
+        # price, because ``model_price`` reads a lone output price as the input.
         if price_in is not None:
             merged["input_cost_per_token"] = price_in
         if price_out is not None and (

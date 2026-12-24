@@ -315,6 +315,20 @@ class CatalogEntryTest(unittest.TestCase):
             )
             self.assertEqual(pool.model_price(row, [row], catalog), 2e-06)
 
+    def test_same_endpoints_and_disagreeing_prices_give_no_price_either_order(self):
+        # P4: even when endpoints agree, catalogue order must not let one row's
+        # price win. ``model_price`` must stay None both orders.
+        a = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+             "input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        b = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+             "input_cost_per_token": 3e-06, "output_cost_per_token": 4e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": a, "azure/openai/gpt-x": b},
+                        {"azure/openai/gpt-x": b, "openai/gpt-x": a}):
+            self.assertEqual(pool.catalog_entry("openrouter/openai/gpt-x", catalog), {"mode": "chat"})
+            self.assertIsNone(pool.model_price(row, [row], catalog))
+
     def test_an_output_only_price_every_row_states_is_kept(self):
         # No row states an input price, so nothing is disputed: the agreed
         # output price is what ``model_price`` already used for one row.
