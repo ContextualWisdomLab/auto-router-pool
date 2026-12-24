@@ -710,6 +710,7 @@ def get_variants(
         # A 404 is the page saying "no such model", which is a skip, not a
         # layout break; 5xx and 429 stay structural so they are retried.
         if code == 404:
+            current = None
             # A provider identifier is not a slug: the gateway registers
             # ``nemotron-3.5-super-vl-120b-a12b`` while AA publishes one page per
             # comparison entry (``nemotron-3-5-super-vl``). One lookup against
@@ -768,6 +769,12 @@ def get_variants(
                         return follow(published)
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
+            if current is not None and not current:
+                # The sitemap could not be read (or carried no model page), so
+                # this 404 was never confirmed as a withdrawal: report the
+                # transport failure and let the next tick retry, exactly like
+                # a 5xx, instead of the confirmed "no_aa_entry".
+                return (entry["variants"] if entry else {}), "fetch_error"
             return (entry["variants"] if entry else {}), "no_aa_entry"
         return (entry["variants"] if entry else {}), "fetch_error"
     except Exception:
@@ -859,11 +866,10 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
 def site_root(base: str) -> str:
     """The host root a ``/models/`` page base belongs to, where its sitemap is.
 
-    ``AA_BASE`` can point at a mirror; a 404 from that host is judged against
-    that host's sitemap, never the public one.
+    ``AA_BASE`` can point at a mirror, with or without a path prefix; a 404
+    from that host is judged against that host's sitemap, never the public one.
     """
-    root = str(base).rstrip("/")
-    return root.removesuffix("/models")
+    return "/".join(str(base).rstrip("/").split("/")[:3])
 
 
 def current_model_index(fetch=fetch_page,

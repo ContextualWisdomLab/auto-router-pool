@@ -892,6 +892,32 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         self.assertNotIn("absent_schema", cache["withdrawn-model"])
         self.assertFalse(aa.cache_complete(cache))
 
+    def test_unreadable_or_empty_sitemap_reports_fetch_error(self):
+        # A 404 whose current sitemap could not be read (or read as no model
+        # pages at all) is unconfirmed, so it must surface as a transport
+        # error and be retried, never as the confirmed "no_aa_entry".
+        for sitemap in (None, "<urlset/>"):
+            with self.subTest(sitemap=sitemap):
+                aa._index_cache.update(fetched=0, slugs=set())
+                cache = self.cache()
+
+                def fetch(url, sitemap=sitemap):
+                    if url.endswith("/sitemap.xml"):
+                        if sitemap is None:
+                            raise OSError("sitemap down")
+                        return sitemap
+                    raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+                _, error = aa.get_variants(
+                    "withdrawn-model", cache, force=True, fetch=fetch,
+                )
+                self.assertEqual(error, "fetch_error")
+                self.assertNotIn("absent_schema", cache["withdrawn-model"])
+                self.assertEqual(
+                    cache["withdrawn-model"]["variants"],
+                    {"max": {"index": 40, "in": 1, "out": 1}},
+                )
+
     def test_absent_schema_entry_is_not_refetched_each_tick(self):
         # Once the 404 is confirmed against a current index, the mark settles
         # the entry: the next tick selects no stale entries and makes no AA
@@ -949,21 +975,26 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         # AA_BASE points at a mirror. The public sitemap omits the slug, but
         # absence may only be certified by the configured host's sitemap; that
         # one is unreadable here, so the entry stays blocking.
-        cache = self.cache()
-        sitemaps = []
+        for base, sitemap_url in (
+            ("https://mirror.test/models/", "https://mirror.test/sitemap.xml"),
+            ("https://mirror.test/aa/models/", "https://mirror.test/sitemap.xml"),
+        ):
+            with self.subTest(base=base):
+                cache = self.cache()
+                sitemaps = []
 
-        def fetch(url):
-            if url.endswith("/sitemap.xml"):
-                sitemaps.append(url)
-                if url.startswith("https://artificialanalysis.ai/"):
-                    return self.INDEX_XML
-                raise OSError("mirror sitemap down")
-            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+                def fetch(url, sitemaps=sitemaps):
+                    if url.endswith("/sitemap.xml"):
+                        sitemaps.append(url)
+                        if url.startswith("https://artificialanalysis.ai/"):
+                            return self.INDEX_XML
+                        raise OSError("mirror sitemap down")
+                    raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
 
-        aa.refresh_stale(cache, base="https://mirror.test/models/", fetch=fetch)
-        self.assertEqual(sitemaps, ["https://mirror.test/sitemap.xml"])
-        self.assertNotIn("absent_schema", cache["withdrawn-model"])
-        self.assertFalse(aa.cache_complete(cache))
+                aa.refresh_stale(cache, base=base, fetch=fetch)
+                self.assertEqual(sitemaps, [sitemap_url])
+                self.assertNotIn("absent_schema", cache["withdrawn-model"])
+                self.assertFalse(aa.cache_complete(cache))
 
     def test_stale_alias_whose_rename_also_404s_is_checked_against_current_index(self):
         # The cached index still resolves ``x-old`` to ``x-old-v2``; both pages
