@@ -59,8 +59,9 @@ def _module_scope(tree):
 
     A function, class or lambda body is its own scope, and so is a
     comprehension's loop target. What is evaluated where the definition stands
-    -- the definition's name, decorators, default values, class bases and
-    keywords -- and a walrus inside a comprehension still bind at module scope.
+    -- the definition's name, decorators, default values, class bases,
+    keywords, argument annotations and return annotation -- and a walrus inside
+    a comprehension still bind at module scope.
     """
     pending = list(tree.body)
     while pending:
@@ -73,6 +74,16 @@ def _module_scope(tree):
             else:
                 pending.extend(node.args.defaults)
                 pending.extend(d for d in node.args.kw_defaults if d is not None)
+                pending.extend(
+                    arg.annotation for arg in (
+                        *node.args.posonlyargs, *node.args.args,
+                        *node.args.kwonlyargs, node.args.vararg, node.args.kwarg,
+                    )
+                    if arg is not None and arg.annotation is not None
+                )
+                returns = getattr(node, "returns", None)
+                if returns is not None:
+                    pending.append(returns)
             continue
         if isinstance(node, ast.comprehension):
             pending.extend([node.iter, *node.ifs])
@@ -231,6 +242,34 @@ class MainGuardIsLastTest(unittest.TestCase):
             "class B(metaclass=(unittest := type)):\n    pass\n",
         ):
             with self.subTest(head=head):
+                lines = skipped_by_direct_run(head + test + guard)
+                self.assertEqual(len(lines), 1, lines)
+
+    def test_a_walrus_in_an_annotation_is_reported(self):
+        # Python 3.10-3.13 evaluate argument and return annotations at
+        # definition time in module scope; 3.14 rejects them as a SyntaxError,
+        # so a head its own interpreter cannot compile proves nothing here.
+        test = "class A(TestCase):\n    pass\n"
+        guard = "if __name__ == '__main__':\n    unittest.main()\n"
+        for head in (
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f(x: (unittest := 1)):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f(*args: (unittest := 1)):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f(*, x: (unittest := 1) = None):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f(x: int, /, *, kw_only: (unittest := 1)):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f(**kwargs: (unittest := 1)):\n    pass\n",
+            "import unittest\nfrom unittest import TestCase\n"
+            "def f() -> (unittest := 1):\n    pass\n",
+        ):
+            with self.subTest(head=head):
+                try:
+                    compile(head, "<head>", "exec")
+                except SyntaxError:
+                    self.skipTest("annotation walrus is a SyntaxError on this Python")
                 lines = skipped_by_direct_run(head + test + guard)
                 self.assertEqual(len(lines), 1, lines)
 
