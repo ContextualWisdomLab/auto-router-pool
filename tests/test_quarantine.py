@@ -1622,10 +1622,13 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
                 return {}
 
         client = LostResponse()
+        verified = []
         actions = quarantine.cliproxy_recovery_sweep(
             client, rows, lambda mid: (probed.append(mid), "ok")[1],
             catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
-            workers=1, direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
         )
         self.assertEqual(actions[0]["action"], "failed")
         self.assertIn("unblock_unreachable", actions[0]["detail"])
@@ -1633,8 +1636,7 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         # Health probes run before writes; pinned verification must not run
         # after a failed unblock.
         self.assertEqual(probed, ["cp-1"])
-        direct_calls = [c[2]["model_id"] for c in client.calls if c[0] == "POST"]
-        self.assertEqual([c for c in direct_calls if c != "cp-1"], [])
+        self.assertEqual(verified, [])
         self.assertEqual(
             [c[1] for c in client.calls],
             ["/model/unblock", "/model/block"],
@@ -1652,13 +1654,17 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
                 return {}
 
         client = Raising()
+        verified = []
         actions = quarantine.cliproxy_recovery_sweep(
             client, rows, lambda mid: "ok",
             catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
-            workers=1, direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
         )
         self.assertEqual(actions[0]["action"], "failed")
         self.assertIn("unblock_error:TimeoutError", actions[0]["detail"])
+        self.assertEqual(verified, [])
         self.assertEqual([c[1] for c in client.calls][1:], ["/model/block"])
 
 
@@ -2620,6 +2626,75 @@ class CliproxyRecoveryDefaultsTest(unittest.TestCase):
         self.assertEqual(actions[0]["action"], "unblocked")
         self.assertEqual(len(attempts), 3)
         self.assertEqual(pauses, list(quarantine.CLIPROXY_PAUSE_DELAYS[:2]))
+
+    def test_paused_retry_budget_outlasts_one_replica_reload_cycle(self):
+        # LiteLLM replicas reload configuration every ~30s; a retry schedule
+        # that expires inside one cycle would re-block a healthy unblock.
+        self.assertGreater(sum(quarantine.CLIPROXY_PAUSE_DELAYS), 30.0)
+
+    def test_a_stale_marker_readback_is_retried_before_reblocking(self):
+        # The first readback after the marker PATCH can land on a replica that
+        # has not reloaded yet; the sweep must retry across the convergence
+        # budget and only re-block after it expires.
+        rows = [self._row("cp-1")]
+        pauses = []
+
+        class ConvergingClient:
+            def __init__(self):
+                self.reads = 0
+
+            def post(self, path, body, timeout=None):
+                return {}
+
+            def patch(self, path, body):
+                return {}
+
+            def get(self, path):
+                self.reads += 1
+                if self.reads == 1:
+                    # A replica that has not reloaded the marker patch yet.
+                    return {"data": [{"model_info": {
+                        "id": "cp-1", "blocked": False,
+                        quarantine.MARKER: True,
+                    }}]}
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: False,
+                }}]}
+
+        actions = quarantine.cliproxy_recovery_sweep(
+            ConvergingClient(), rows, lambda mid: "ok",
+            retired=set(), apply=True, workers=1,
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+            sleep=pauses.append,
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")
+        self.assertEqual(pauses, [quarantine.VERIFY_DELAYS[0]])
+
+    def test_a_marker_readback_that_never_converges_still_reblocks(self):
+        rows = [self._row("cp-1")]
+        pauses = []
+
+        class StaleClient:
+            def post(self, path, body, timeout=None):
+                return {}
+
+            def patch(self, path, body):
+                return {}
+
+            def get(self, path):
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: True,
+                }}]}
+
+        actions = quarantine.cliproxy_recovery_sweep(
+            StaleClient(), rows, lambda mid: "ok",
+            retired=set(), apply=True, workers=1,
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+            sleep=pauses.append,
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("deployment_readback_mismatch", actions[0]["detail"])
+        self.assertEqual(pauses, list(quarantine.VERIFY_DELAYS))
 
 
 if __name__ == "__main__":

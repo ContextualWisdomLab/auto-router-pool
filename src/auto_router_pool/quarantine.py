@@ -31,6 +31,9 @@ from .extra_catalogs import litellm_container, retired_names
 from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, batch_models, card_declares_free, decision_models, input_window
 
+# Replica convergence budget shared with the apply readbacks (sums to ~31.5s).
+VERIFY_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0)
+
 MARKER = "auto_pool_quarantined"
 TRIAGE_MARKER = "auto_pool_triage_blocked"
 BUDGET_MARKER = "auto_pool_budget_blocked"
@@ -2144,7 +2147,12 @@ def cliproxy_catalog_ids(
         return None
 
 
-CLIPROXY_PAUSE_DELAYS: tuple[float, ...] = (2.0, 4.0, 8.0)
+# Replicas reload an unblock on a timer (LiteLLM's
+# PROXY_CONFIG_RELOAD_INTERVAL_SECONDS is 30s), so the paused-verification
+# retries must outlast one reload cycle: a healthy unblock probed only inside
+# the first ~14s would be re-blocked while the block was already lifted. The
+# sum matches apply.VERIFY_DELAYS (~31.5s).
+CLIPROXY_PAUSE_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0)
 
 
 def cliproxy_recovery_sweep(
@@ -2370,21 +2378,31 @@ def cliproxy_recovery_sweep(
                 if marker_patch.get("error_status") is not None:
                     failure = f"metadata_{marker_patch['error_status']}"
             if failure is None:
-                readback = client.get("/model/info")
-                live_rows = readback.get("data") if isinstance(readback, dict) else None
-                matches = [
-                    item["model_info"] for item in live_rows if isinstance(item, dict)
-                    and isinstance(item.get("model_info"), dict)
-                    and item["model_info"].get("id") == deployment
-                ] if isinstance(live_rows, list) else []
-                # Alias projections repeat an ID. Every projection must agree on
-                # the cleared state; their count is not a count of physical
-                # deployments.
-                verified = bool(matches) and all(
-                    live_info.get("blocked") is False
-                    and all(live_info.get(marker) is False for marker in clear_fields)
-                    for live_info in matches
-                )
+                # Replicas reload configuration on a timer, so a readback right
+                # after the PATCH can still show the stale marker. Retry across
+                # one reload cycle (VERIFY_DELAYS, ~31.5s) before concluding a
+                # mismatch; re-block only when the deadline has passed.
+                verified = False
+                for delay in (None,) + VERIFY_DELAYS:
+                    if delay is not None:
+                        sleep(delay)
+                    readback = client.get("/model/info")
+                    live_rows = readback.get("data") if isinstance(readback, dict) else None
+                    matches = [
+                        item["model_info"] for item in live_rows if isinstance(item, dict)
+                        and isinstance(item.get("model_info"), dict)
+                        and item["model_info"].get("id") == deployment
+                    ] if isinstance(live_rows, list) else []
+                    # Alias projections repeat an ID. Every projection must agree on
+                    # the cleared state; their count is not a count of physical
+                    # deployments.
+                    verified = bool(matches) and all(
+                        live_info.get("blocked") is False
+                        and all(live_info.get(marker) is False for marker in clear_fields)
+                        for live_info in matches
+                    )
+                    if verified:
+                        break
                 if not verified:
                     failure = "deployment_readback_mismatch"
         except Exception as error:
