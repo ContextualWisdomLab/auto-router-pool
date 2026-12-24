@@ -640,13 +640,21 @@ def _score_source(name: str, sources: dict | None) -> str:
 EFFORT_SUFFIXES = ("-high", "-low", "-medium", "-max", "-xhigh", "-minimal")
 
 
-def _identity_families(names, sources: dict | None = None) -> dict[str, str]:
+def _identity_families(names, sources: dict | None = None,
+                       witnesses: dict | None = None) -> dict[str, str]:
     """One group identity per source, folding only a witnessed effort variant.
 
     A stem is claimed in a fixed order: the model that owns the spelling, then
     a borrower registered under that exact name, then a borrower whose slug
     merely normalizes to it. Borrowed slugs that disagree claim nothing, so the
     result never depends on the order the names were visited in.
+
+    An effort-suffixed source folds into its stem's family only when a witness
+    attests the shared identity: ``witnesses`` maps the variant to the base
+    group a canonical id or model card verified, and the stem must resolve to
+    that same group's source. A name stem alone is not an identity -- two
+    independently measured models may differ by an effort token -- so an
+    unwitnessed variant stays its own family.
     """
     present = sorted(names, key=str)
     stem_to_source: dict[str, str] = {}
@@ -670,11 +678,73 @@ def _identity_families(names, sources: dict | None = None) -> dict[str, str]:
         source = _score_source(name, sources)
         for suffix in EFFORT_SUFFIXES:
             stem = source[: -len(suffix)]
-            if source.endswith(suffix) and stem in stem_to_source:
-                source = stem_to_source[stem]
-                break
+            if not source.endswith(suffix) or stem not in stem_to_source:
+                continue
+            base = (witnesses or {}).get(name)
+            if base is None or stem_to_source[stem] != _score_source(base, sources):
+                continue
+            source = stem_to_source[stem]
+            break
         families[name] = source
     return families
+
+
+def variant_witnesses(rows: list[dict]) -> dict[str, str]:
+    """Verify effort-variant identities from canonical ids and model cards.
+
+    A fold needs evidence that two groups share one upstream model, not a
+    shared name stem. Two kinds count, and a name suffix alone counts for
+    neither: the variant's own model-card metadata (``base_model`` /
+    ``aa_base_model`` / ``benchmark_base``) naming the base group's identity,
+    or a deployment whose upstream route is exactly the base group's upstream
+    route -- the canonical id the provider serves. Evidence naming several
+    distinct bases claims nothing.
+    """
+    routes: dict[str, set[str]] = {}
+    cards: dict[str, set[str]] = {}
+    for row in rows or []:
+        info = row.get("model_info") or {}
+        name = row.get("model_name")
+        if not isinstance(name, str) or not name:
+            continue
+        route = (row.get("litellm_params") or {}).get("model")
+        if isinstance(route, str) and route:
+            routes.setdefault(name, set()).add(route)
+        base = (
+            info.get("base_model") or info.get("aa_base_model")
+            or info.get("benchmark_base")
+        )
+        if isinstance(base, str) and base:
+            cards.setdefault(name, set()).add(_score_source(base, None))
+    names = sorted(set(routes) | set(cards), key=str)
+    witnesses: dict[str, str] = {}
+    for name in names:
+        source = _score_source(name, None)
+        stem = next(
+            (source[: -len(suffix)] for suffix in EFFORT_SUFFIXES
+             if source.endswith(suffix)),
+            None,
+        )
+        if stem is None:
+            continue
+        claimed: set[str] = set()
+        for other in names:
+            if other == name:
+                continue
+            other_source = _score_source(other, None)
+            if other_source not in (stem, source):
+                continue
+            if cards.get(name) and (
+                other_source in cards[name] or other in cards[name]
+            ):
+                claimed.add(other)
+            elif routes.get(name) and routes.get(other) and (
+                routes[name] & routes[other]
+            ):
+                claimed.add(other)
+        if len(claimed) == 1:
+            witnesses[name] = next(iter(claimed))
+    return witnesses
 
 
 def _distinct_sources(ranked: list[str], sources: dict | None,
@@ -726,7 +796,8 @@ def roles(ladders: dict, previous: dict | None = None,
           quality_floors: dict | None = None,
           effort_support: dict | None = None,
           unavailable=(),
-          required_constructs=None) -> dict[str, tuple | None]:
+          required_constructs=None,
+          witnesses: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -842,11 +913,18 @@ def roles(ladders: dict, previous: dict | None = None,
     # the roster for quality nothing admissible can deliver. The ranking is
     # taken over the models the program may actually choose.
     ranked = [name for name in ranked if name not in excluded] or ranked
+    # The full ranked roster before family de-duplication: a role with a
+    # capability requirement re-derives its own representatives from the
+    # members that satisfy it, so one incapable representative cannot stand
+    # in for a capable family member.
+    ranked_all = list(ranked)
     # A group that borrows another's ladder (``base_model``) is the same
     # measurement, so the two take one rank between them. The family map is
     # computed once over the full rung roster and shared with the MILP below,
-    # so ranking and distinctness can never disagree about a variant.
-    families = _identity_families(rungs, sources)
+    # so ranking and distinctness can never disagree about a variant. A
+    # variant folds only when a canonical id or model card witnessed the
+    # shared identity (``witnesses``); a name stem alone is not one.
+    families = _identity_families(rungs, sources, witnesses=witnesses)
     ranked = _distinct_sources(ranked, sources, families=families)
     anchors = {
         "premium": 0,
@@ -881,7 +959,10 @@ def roles(ladders: dict, previous: dict | None = None,
         # barred from the role -- verified incapable, or never measured -- keeps
         # its rank for every role that can take it, but its peak must not set a
         # floor no admissible model can reach: that is an infeasible program
-        # whose cause is a model the role was never allowed to choose.
+        # whose cause is a model the role was never allowed to choose. Family
+        # representatives are therefore re-chosen inside the capable subset: a
+        # common representative that fails the role's capability check must not
+        # stand in for a family member that passes it.
         required = {
             key for key, enabled in (
                 ("tools", (require_tools or {}).get(role)),
@@ -889,15 +970,22 @@ def roles(ladders: dict, previous: dict | None = None,
             ) if enabled
         }
         if required:
-            eligible = []
-            for name in ranked:
-                values = {
-                    "tools": (tools or {}).get(name),
-                    "reasoning": (reasoning or {}).get(name),
-                }
-                if all(values[key] == 1 for key in required):
-                    eligible.append(name)
-            anchor = eligible[min(rank, len(eligible) - 1)] if eligible else ranked[rank]
+            evidence_rows = [
+                (tools or {}) if "tools" in required else None,
+                (reasoning or {}) if "reasoning" in required else None,
+            ]
+            capable = [
+                name for name in ranked_all
+                if all(
+                    (row or {}).get(name) == 1
+                    for row in evidence_rows if row is not None
+                )
+            ]
+            role_ranked = _distinct_sources(capable, sources, families=families)
+            anchor = (
+                role_ranked[min(rank, len(role_ranked) - 1)]
+                if role_ranked else ranked[rank]
+            )
         else:
             anchor = ranked[rank]
         anchor_vector = _scores(_anchor_rung(rungs[anchor], peaks[anchor]))

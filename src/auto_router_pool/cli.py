@@ -34,6 +34,7 @@ from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
     set_reasoning_multipliers, set_token_mix, traffic_mix,
+    variant_witnesses,
 )
 from .psychometrics import link, load_base_form, scale_report
 from .plandiff import price_source, role_feasibility, tier_diff
@@ -2233,6 +2234,9 @@ def _run_locked(args, settings: Settings) -> int:
             gaps=role_gaps,
             # A group scored from another's ladder is the same evidence.
             sources=base_models,
+            # A name stem alone is not a shared identity: fold effort
+            # variants only when a canonical id or model card witnessed it.
+            witnesses=variant_witnesses(rows),
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
             unavailable=unavailable,

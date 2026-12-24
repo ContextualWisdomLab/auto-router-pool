@@ -44,8 +44,12 @@ both premium and primary to one provider.
 - Detect router rows structurally, pass explicit configured names to router
   operations, and do not treat a name prefix as a built-in.
 - Treat an effort variant as the same distinctness family as a measured base
-  group only when that base group exists in the roster, in both score-source
-  ranking and the role LP.
+  group only when a canonical id or model card witnessed the shared identity
+  (registry ``base_model`` / ``aa_base_model`` / ``benchmark_base`` naming the
+  base, or an identical upstream route on a deployment) -- in both score-source
+  ranking and the role LP. A name stem alone, including a trailing effort
+  token, is never a witness: independently measured models differing by an
+  effort suffix stay separate groups.
 
 ## Consequences
 
