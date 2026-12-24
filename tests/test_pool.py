@@ -76,6 +76,28 @@ class FingerprintTest(unittest.TestCase):
             pool.fingerprint(self.rows(False), ["model-primary", "model-premium"]),
         )
 
+    def test_identity_evidence_change_invalidates_watch_fingerprint(self):
+        """A role fold rests on upstream routes and card metadata; a change to
+        either must re-plan the roles on the next watch tick."""
+        rows = [{"model_name": "base-high",
+                 "litellm_params": {"model": "anthropic/base-high"},
+                 "model_info": {}}]
+        previous = pool.fingerprint(rows, ["base-high"])
+        # Same upstream route under a different spelling: identity evidence.
+        rerouted = [{"model_name": "base-high",
+                     "litellm_params": {"model": "anthropic/base"},
+                     "model_info": {}}]
+        self.assertNotEqual(pool.fingerprint(rerouted, ["base-high"]), previous)
+        # Card metadata arriving later: identity evidence too.
+        carded = [{"model_name": "base-high",
+                   "litellm_params": {"model": "anthropic/base"},
+                   "model_info": {"base_model": "anthropic/base"}}]
+        self.assertNotEqual(pool.fingerprint(carded, ["base-high"]), previous)
+        self.assertEqual(
+            pool.fingerprint(carded, ["base-high"]),
+            pool.fingerprint([dict(c) for c in carded], ["base-high"]),
+        )
+
 
 class ScoreHashTest(unittest.TestCase):
     def test_fetch_timestamp_does_not_count_as_a_score_change(self):
