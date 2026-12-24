@@ -997,6 +997,28 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         self.assertNotIn("absent_schema", cache["withdrawn-model"])
         self.assertFalse(aa.cache_complete(cache))
 
+    def test_image_location_does_not_become_a_rename_to_follow(self):
+        # A sitemap image URL whose path carries /models/ must not enter the
+        # model index: with the image slug in it, the 404 lookup would follow
+        # the picture path as a renamed model page instead of certifying the
+        # withdrawal against the real page locations.
+        cache = self.cache()
+        xml = ("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" "
+               "xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\">"
+               "<url><loc>https://artificialanalysis.ai/models/other-model</loc>"
+               "<image:image><image:loc>https://artificialanalysis.ai/images/models/"
+               "withdrawn-model-hero.jpg</image:loc></image:image></url></urlset>")
+
+        def fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return xml
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertNotIn("withdrawn-model-hero.jpg", aa.resolved_slugs())
+        self.assertEqual(cache["withdrawn-model"]["absent_schema"], aa.CACHE_SCHEMA)
+        self.assertTrue(aa.cache_complete(cache))
+
     def test_prefixed_sitemap_confirms_absence(self):
         # A sitemap that names its tags through a namespace prefix
         # (``<sm:urlset><sm:url><sm:loc>...``) is a valid current index: the
@@ -1342,6 +1364,18 @@ class SlugResolutionTest(unittest.TestCase):
         })
         observed = psychometrics.capture(population, {"code": "index"})["observed"]["code"]
         self.assertEqual(len(observed), 1)
+
+    def test_sitemap_image_locations_are_not_model_pages(self):
+        """An <image:loc> shares the loc name but is a picture, not a page."""
+        from unittest.mock import patch
+
+        xml = ("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" "
+               "xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\">"
+               "<url><loc>https://example.test/models/known-model</loc>"
+               "<image:image><image:loc>https://example.test/images/models/"
+               "known-model-hero.jpg</image:loc></image:image></url></urlset>")
+        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True):
+            self.assertEqual(aa.model_index(fetch=lambda _: xml), {"known-model"})
 
     def test_a_404_retries_the_resolved_slug(self):
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,

@@ -899,10 +899,16 @@ def current_model_index(fetch=fetch_page,
     if root.tag.rsplit("}", 1)[-1] != "urlset":
         return set()
     # The document may prefix its tags with a namespace (``<sm:loc>``), which
-    # the literal-tag extraction would miss and leave the index empty; the
-    # local tag name is what identifies a location element.
-    slugs = {elem.text.split("/models/", 1)[1] for elem in root.iter()
-             if elem.tag.rsplit("}", 1)[-1] == "loc" and elem.text
+    # the literal-tag extraction would miss and leave the index empty. Only a
+    # page location counts: ``<image:loc>`` shares the local tag name but
+    # names a picture in the image extension's namespace, and a picture path
+    # carrying ``/models/`` must not enter the index, or a 404 lookup would
+    # follow it as if it were a renamed model page. Deriving the expected tag
+    # from the root's own name accepts a prefixed or bare ``loc`` and never
+    # the image extension's.
+    loc_tag = root.tag[:-len("urlset")] + "loc"
+    slugs = {elem.text.split("/models/", 1)[1] for url in root
+             for elem in url if elem.tag == loc_tag and elem.text
              and "/models/" in elem.text}
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
     slugs = {slug for slug in slugs if _is_model_page(slug)}
