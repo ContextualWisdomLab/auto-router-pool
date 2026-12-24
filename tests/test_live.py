@@ -293,6 +293,21 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertEqual(live.group_kinds(rows)["mixed"], "mixed")
         self.assertEqual(live.tier_handoffs(rows), {})
 
+    def test_chat_and_responses_groups_keep_their_tier_handoff(self):
+        # Both deployments answer a text turn, so the group is text and the
+        # A -> B failover is kept (in either deployment order); a live video
+        # sibling still makes the group unresolved.
+        for order in (("chat", "responses"), ("responses", "chat")):
+            rows = [router(["a", "b"])]
+            for name in ("a", "b"):
+                rows += [row(name, mode=mode) for mode in order]
+            self.assertEqual(live.group_kinds(rows)["a"], "chat")
+            self.assertEqual(live.tier_handoffs(rows), {"a": ["b"]})
+        rows = [router(["a", "b"]), row("a"), row("a", mode="responses"),
+                row("a", mode="video_generation"), row("b")]
+        self.assertEqual(live.group_kinds(rows)["a"], "mixed")
+        self.assertEqual(live.tier_handoffs(rows), {})
+
     def test_fully_blocked_video_group_preserves_video_family(self):
         rows = [
             row("vid-only", window=0, mode="video_generation", blocked=True),

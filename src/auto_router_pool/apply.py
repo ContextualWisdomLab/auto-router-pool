@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
-from .pool import decision_classifier, row_kind
+from .pool import CHAT_MODES, decision_classifier, row_kind
 from . import contracts
 from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, T_IMAGE, T_VIDEO, build, publishable
 
@@ -245,7 +245,7 @@ def context_cap(rows: list[dict], tiers: dict) -> int | None:
         name = row["model_name"]
         # An image, video or embedding deployment never receives the routed chat
         # request, so its window cannot bound what the router advertises.
-        if info.get("mode") not in (None, "chat", "completion"):
+        if info.get("mode") is not None and info.get("mode") not in CHAT_MODES:
             continue
         interactive.add(name)
         value = info.get("max_input_tokens")
@@ -275,7 +275,7 @@ def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
         if info.get("blocked"):
             continue
         name = row["model_name"]
-        if info.get("mode") not in (None, "chat", "completion"):
+        if info.get("mode") is not None and info.get("mode") not in CHAT_MODES:
             continue
         interactive.add(name)
         value = info.get("max_output_tokens")

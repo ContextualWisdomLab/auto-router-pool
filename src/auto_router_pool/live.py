@@ -76,8 +76,11 @@ def group_kinds(rows: list[dict], catalog: dict | None = None) -> dict[str, str]
         target.setdefault(row["model_name"], set()).add(row_kind(row, catalog))
     for name, kinds in blocked_families.items():
         families.setdefault(name, kinds)
+    # Chat and responses deployments both answer a text turn, so a group holding
+    # only those two is one text group, not an unresolved family.
     return {
-        name: next(iter(kinds)) if len(kinds) == 1 else "mixed"
+        name: next(iter(kinds)) if len(kinds) == 1
+        else "chat" if kinds == {"chat", "responses"} else "mixed"
         for name, kinds in families.items()
     }
 
