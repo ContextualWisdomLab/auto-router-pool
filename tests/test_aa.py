@@ -977,6 +977,26 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         self.assertEqual(cache["withdrawn-model"]["absent_schema"], aa.CACHE_SCHEMA)
         self.assertTrue(aa.cache_complete(cache))
 
+    def test_well_formed_non_sitemap_root_is_rejected(self):
+        # A valid XML document whose root is not a sitemap (an HTML error page
+        # served with 200, for example) is not a current index even when it
+        # carries <loc> entries, so the 404 stays unconfirmed.
+        aa._index_cache.update(fetched=0, slugs=set())
+        cache = self.cache()
+
+        def fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return ("<html><body><loc>https://artificialanalysis.ai/models/"
+                        "other-model</loc></body></html>")
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        _, error = aa.get_variants(
+            "withdrawn-model", cache, force=True, fetch=fetch,
+        )
+        self.assertEqual(error, "fetch_error")
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertFalse(aa.cache_complete(cache))
+
     def test_absent_schema_entry_is_not_refetched_each_tick(self):
         # Once the 404 is confirmed against a current index, the mark settles
         # the entry: the next tick selects no stale entries and makes no AA
