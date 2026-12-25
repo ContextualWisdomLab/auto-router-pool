@@ -163,6 +163,12 @@ def scheduled_receipt(receipts, plan: dict) -> dict:
     are not this receipt. The next scheduled run is the one that proves the
     default branch was actually loaded, so the caller does not force-run the
     scheduler to manufacture evidence.
+
+    Receipts are ordered by their started instant (UTC). When several scheduled
+    runs share the earliest instant at or after the promotion they cannot be
+    distinguished by time alone: if they disagree about whether the run read the
+    reviewed plan cleanly, verification is fail-closed (verified=False) instead
+    of letting the result depend on input order.
     """
     validate_plan(plan)
     try:
@@ -180,7 +186,14 @@ def scheduled_receipt(receipts, plan: dict) -> dict:
                     "receipt": None}
         if started >= promoted:
             ordered.append((started, item))
-    for _, item in sorted(ordered, key=lambda pair: pair[0]):
+    if not ordered:
+        return {"verified": False, "reason": "no_scheduled_run", "receipt": None}
+    ordered.sort(key=lambda pair: pair[0])
+    earliest = ordered[0][0]
+    earliest_group = [item for started, item in ordered if started == earliest]
+
+    results = []
+    for item in earliest_group:
         problems = []
         if item.get("exit_status") != 0:
             problems.append("exit_status")
@@ -190,12 +203,18 @@ def scheduled_receipt(receipts, plan: dict) -> dict:
             problems.append("applied_digest")
         if item.get("readback_digest") != plan["config_digest"]:
             problems.append("readback_digest")
+        results.append((not problems,
+                        "ok" if not problems else "+".join(problems), item))
+    # Receipts at the same earliest instant are indistinguishable by time. If
+    # they disagree, fail closed so the result cannot depend on input order.
+    if len({verified for verified, _, _ in results}) > 1:
         return {
-            "verified": not problems,
-            "reason": "ok" if not problems else "+".join(problems),
-            "receipt": item,
+            "verified": False,
+            "reason": "equal_earliest_conflict",
+            "receipt": earliest_group[0],
         }
-    return {"verified": False, "reason": "no_scheduled_run", "receipt": None}
+    verified, reason, item = results[0]
+    return {"verified": verified, "reason": reason, "receipt": item}
 
 
 def cohort_decision(metrics: dict, stop: dict) -> dict:
