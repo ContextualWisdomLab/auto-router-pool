@@ -180,6 +180,25 @@ class ExplorationTest(unittest.TestCase):
         self.assertEqual(found, [])
 
 
+class PreviewEvidenceTest(unittest.TestCase):
+    def test_preview_tool_patch_updates_every_row_sharing_deployment_id(self):
+        rows = [
+            {"model_name": "alias-a", "model_info": {"id": "dep-1"}},
+            {"model_name": "alias-b", "model_info": {"id": "dep-1"}},
+        ]
+        cli.apply_preview_tool_evidence(rows, {"patches": [{
+            "deployment": "dep-1", "status": "supported",
+            "model_info": {"tool_calling": {"status": "supported", "verified": True}},
+        }]})
+        self.assertEqual(
+            [row["model_info"]["tool_calling"] for row in rows],
+            [
+                {"status": "supported", "verified": True},
+                {"status": "supported", "verified": True},
+            ],
+        )
+
+
 class SettingsTest(unittest.TestCase):
     def test_home_honours_environment(self):
         with mock.patch.dict(os.environ, {"AUTO_POOL_HOME": "/tmp/arp"}):
@@ -1905,7 +1924,8 @@ class OAuthStateTest(unittest.TestCase):
 
 class OAuthQuotaStateSeparationTest(unittest.TestCase):
     def test_oauth_quota_observation_persists_independently_of_state_fingerprint(self):
-        import json, tempfile
+        import json
+        import tempfile
         from unittest import mock
         with tempfile.TemporaryDirectory() as home:
             home_path = Path(home)

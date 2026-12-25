@@ -269,6 +269,7 @@ def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
     proven: return ``None`` instead of guessing a larger number.
     """
     capacities: dict[str, int] = {}
+    undeclared: set[str] = set()
     interactive: set[str] = set()
     for row in rows:
         info = row.get("model_info") or {}
@@ -281,11 +282,13 @@ def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
         value = info.get("max_output_tokens")
         if type(value) is int and value > 0:
             capacities[name] = min(capacities.get(name, value), value)
+        else:
+            undeclared.add(name)
     names = {
         model for models in tiers.values() for model in models
         if model and model in interactive
     }
-    if not names or any(name not in capacities for name in names):
+    if not names or any(name not in capacities or name in undeclared for name in names):
         return None
     return min(capacities[name] for name in names)
 
@@ -793,6 +796,76 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
     return drift
 
 
+def _rollback_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
+    """Return router config or limit fields a rollback did not restore."""
+    drift: list[str] = []
+    for change in changes:
+        name = change["model_name"]
+        got = after.get(name, {})
+        before = _patch_body(change, rollback=True)
+        prev_params = before.get("litellm_params")
+        if isinstance(prev_params, dict) and "complexity_router_config" in prev_params:
+            expected_cfg = prev_params.get("complexity_router_config") or {}
+            actual_cfg = (got.get("litellm_params") or {}).get("complexity_router_config") or {}
+            if actual_cfg.get("tiers") != expected_cfg.get("tiers"):
+                drift.append(f"{name}:tiers")
+            if actual_cfg.get("tier_model_configs") != expected_cfg.get("tier_model_configs"):
+                drift.append(f"{name}:tier_model_configs")
+            if classifier_shape(actual_cfg) != classifier_shape(expected_cfg):
+                drift.append(f"{name}:classifier")
+            else:
+                # Each classifier form keeps its timeout in its own block; a
+                # decision classifier's raised timeout must be restored too.
+                block = (
+                    "opensource_classifier_config"
+                    if classifier_shape(expected_cfg)[0] == DECISION_CLASSIFIER
+                    else "classifier_llm_config"
+                )
+                exp_timeout = (expected_cfg.get(block) or {}).get("timeout_ms")
+                act_timeout = (actual_cfg.get(block) or {}).get("timeout_ms")
+                if act_timeout != exp_timeout:
+                    drift.append(f"{name}:classifier_timeout")
+            contract_keys = (
+                "tier_definitions", "classification_examples",
+                "classification_prompt", "fallback_tier",
+                "classification_mode", "session_affinity",
+                "classifier_fallback",
+            )
+            if any(actual_cfg.get(k) != expected_cfg.get(k) for k in contract_keys):
+                drift.append(f"{name}:contract")
+            # The plan writes the default in two places (the nested config and
+            # the root litellm_params), and the rollback patch carries both
+            # saved values. Each is read back on its own: a restore that left
+            # either one at the new default is not a verified rollback.
+            if actual_cfg.get("default_model") != expected_cfg.get("default_model"):
+                drift.append(f"{name}:default_model")
+            actual_params = got.get("litellm_params") or {}
+            if (
+                actual_params.get("complexity_router_default_model")
+                != prev_params.get("complexity_router_default_model")
+            ):
+                drift.append(f"{name}:complexity_router_default_model")
+        for key, value in (before.get("model_info") or {}).items():
+            if (got.get("model_info") or {}).get(key) != value:
+                drift.append(f"{name}:{key}")
+    return drift
+
+
+def _read_until(client, check, changes, delays, sleep) -> list[str]:
+    """Re-read ``/model/info`` until ``check`` reports no drift or the delays run out."""
+    drift: list[str] = []
+    for attempt in range(len(delays) + 1):
+        payload = client.get("/model/info")
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        after = {row["model_name"]: row for row in rows if isinstance(row, dict)}
+        drift = check(after, changes)
+        if not drift:
+            return []
+        if attempt < len(delays):
+            sleep(delays[attempt])
+    return drift
+
+
 def apply(
     client,
     changes: list[dict],
@@ -833,19 +906,20 @@ def apply(
         if verify_delays is None and isinstance(getattr(client, "base", None), str)
         else tuple(verify_delays or ())
     )
-    drift: list[str] = []
-    for attempt in range(len(delays) + 1):
-        payload = client.get("/model/info")
-        rows = payload.get("data", []) if isinstance(payload, dict) else []
-        after = {row["model_name"]: row for row in rows if isinstance(row, dict)}
-        drift = _verify_drift(after, changes)
-        if not drift:
-            return
-        if attempt < len(delays):
-            sleep(delays[attempt])
+    drift = _read_until(client, _verify_drift, changes, delays, sleep)
+    if not drift:
+        return
 
     for old in changes:
         client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
+    # A rollback is reported only after it is read back: an accepted restore
+    # request does not prove the previous limits are live again.
+    unrestored = _read_until(client, _rollback_drift, changes, delays, sleep)
+    if unrestored:
+        raise RuntimeError(
+            f"verification failed ({', '.join(drift)}); rollback could not be "
+            f"verified ({', '.join(unrestored)})"
+        )
     raise RuntimeError(f"verification failed ({', '.join(drift)}); rolled back")
 
 

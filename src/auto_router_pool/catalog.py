@@ -546,6 +546,32 @@ def record_removed(home: Path, names, reason: str) -> dict:
     return ledger
 
 
+def ledger_removals(actions) -> dict:
+    """Public names whose every deployment was deleted this run, with a reason.
+
+    The ledger is keyed by public name. A name with a ``remove_failed`` sibling
+    still has a live deployment, so recording it would claim a removal that did
+    not happen; the next run retries the delete instead.
+
+    An update that answered 404 carries ``removed``: the gateway no longer has
+    that deployment, so the name is recorded to stop re-planning it every tick.
+    """
+    failed = {
+        item.get("model") for item in actions
+        if item.get("action") == "remove_failed"
+    }
+    gone = {}
+    for item in actions:
+        model = item.get("model")
+        if not model or model in failed:
+            continue
+        if item.get("action") == "removed":
+            gone[model] = item.get("reason") or "discovery_404"
+        elif item.get("removed") == model:
+            gone.setdefault(model, "update_404")
+    return gone
+
+
 def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
     """Ledger names still inside the cooling window."""
     moment = now or datetime.now(timezone.utc)
@@ -826,8 +852,77 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     return planned
 
 
-def apply_plan(client, planned) -> list[dict]:
-    """Write created and updated deployments; report every attempted action."""
+PROBE_BUDGET_SECONDS = 60
+# Where the pending capability pass stopped, so the next refresh resumes there.
+PROBE_CURSOR = "capability-probe-cursor.json"
+
+
+class _PassBudget:
+    """The time left in one capability pass, spent request by request.
+
+    A probe makes several requests in a row, so one that starts just before the
+    deadline would otherwise run for its whole timeout. Each request gets no more
+    than the time left. A request the pass cut short that then failed leaves the
+    measurement partial, which ``spent`` records, and a request after the deadline
+    is refused. Only a complete measurement is written.
+    """
+
+    def __init__(self, client, deadline: float):
+        """Wrap ``client`` so its probe requests count against ``deadline``."""
+        self.client = client
+        self.deadline = deadline
+        self.spent = False
+
+    def expired(self) -> bool:
+        """Whether no time is left for another model."""
+        return time.monotonic() >= self.deadline
+
+    def _send(self, timeout, send):
+        """Run one request with the time left, or refuse it once none is left."""
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            self.spent = True
+            return {"error_status": "budget_exhausted"}
+        limit = remaining if timeout is None else min(timeout, remaining)
+        result = send(limit)
+        if (timeout is not None and limit < timeout and isinstance(result, dict)
+                and result.get("error_status") == "unreachable"):
+            self.spent = True
+        return result
+
+    def get(self, path, timeout=None):
+        """A registry read keeps the client's own timeout: one listing per pass."""
+        return self.client.get(path, timeout=timeout)
+
+    def post(self, path, body, timeout=None):
+        """A probe or delete request, within the time left."""
+        return self._send(
+            timeout, lambda limit: self.client.post(path, body, timeout=limit)
+        )
+
+    def post_with_headers(self, path, body, timeout=None):
+        """A probe request within the time left, returning ``(payload, headers)``."""
+        headers = {}
+
+        def send(limit):
+            from .client import _post_with_headers
+            payload, seen = _post_with_headers(self.client, path, body, limit)
+            headers.update(seen)
+            return payload
+
+        return self._send(timeout, send), headers
+
+    def patch(self, path, body):
+        """Write a finished measurement; one write is not a probe, so it is not capped."""
+        return self.client.patch(path, body)
+
+
+def apply_plan(client, planned, deadline: float | None = None) -> list[dict]:
+    """Write deployments and spend a bounded pass measuring new chat rows.
+
+    Rows not reached before the budget remain without measured capability keys;
+    the pending pass resumes them on a later refresh.
+    """
     results = []
     created: list[str] = []
     for action, body in planned:
@@ -853,7 +948,9 @@ def apply_plan(client, planned) -> list[dict]:
             if status == 404:
                 record["removed"] = name
         results.append(record)
-    results.extend(probe_new_deployments(client, created))
+    if deadline is None:
+        deadline = time.monotonic() + PROBE_BUDGET_SECONDS
+    results.extend(probe_new_deployments(client, created, deadline=deadline))
     return results
 
 
@@ -900,7 +997,10 @@ def _capability_rows(client, names, limit: int | None) -> dict:
         name = _row_name(row)
         if name in wanted and name not in by_name:
             by_name[name] = row
-    return by_name
+    # The caller names the order: a resume cursor asks for the models the last
+    # pass did not reach first. Rebuilding the dict in registry order would ask
+    # the same leading models on every refresh.
+    return {name: by_name[name] for name in wanted if name in by_name}
 
 
 def _chat_identifier(row: dict) -> str | None:
@@ -925,6 +1025,13 @@ def _attributed(record: dict, identifier: str) -> bool:
     cannot be pinned to the row is ``unknown`` and is not stored; the next tick
     asks again because ``capabilities.missing`` still reports the key.
 
+    A refused first call has no follow-up, so the first call alone names the
+    row. A follow-up that failed or came back empty is not a completed round
+    trip, so the first call is the evidence there too. The follow-up's
+    deployment id, when the gateway reported one, still has to name this row;
+    a missing id on a failed follow-up is an outage, not another deployment.
+    A completed round trip is evidence only when its answer names the row.
+
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.
     """
@@ -934,16 +1041,23 @@ def _attributed(record: dict, identifier: str) -> bool:
     served = record.get("served")
     if not served or str(served) != str(identifier):
         return False
+    # A record with no follow-up (a refusal, a first-turn miss) is decided by
+    # the first call. Once a follow-up was sent, a reported deployment id has
+    # to name this row. A failed follow-up that reports no id stays attributed
+    # to the first call; a completed answer with no id does not.
     final = record.get("final_served")
-    if final and str(final) != str(identifier):
+    if final is not None and str(final) != str(identifier):
         return False
-    return True
+    if "roundtrip" not in record:
+        return "final_served" not in record or bool(final)
+    return record["roundtrip"] is False or bool(final)
 
 
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
         effort_probe,
+        probe_tool_optional,
         probe_tool_roundtrip,
         probe_with_usage,
         supported_endpoints,
@@ -951,9 +1065,15 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
 
     ok, reason, _ = probe_with_usage(client, name)
     if not ok:
-        # A 404 is a withdrawal (the provider stopped serving it); anything else
-        # is a rate limit or an outage, which says nothing about capabilities.
-        return {"remove": reason == "unavailable_404", "reason": reason}
+        if reason != "unavailable_404":
+            return {"remove": False, "reason": reason}
+        # A group response does not identify a deployment. Require two 404s
+        # pinned to the row that would be deleted; any other result defers it.
+        for _ in range(2):
+            _, pinned_reason, _ = probe_with_usage(client, identifier)
+            if pinned_reason != "unavailable_404":
+                return {"remove": False, "reason": "unconfirmed_404"}
+        return {"remove": True, "reason": reason}
     effort = effort_probe(client, name)
     measured: dict = {
         "levels": effort["levels"],
@@ -964,6 +1084,23 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
     # round-trip is stored; a 429, a shape error or an advertised flag leaves
     # the deployment unknown, which a tool-required tier excludes.
     tool = probe_tool_roundtrip(client, name)
+    # A second, lighter probe (optional tool_choice) recovers deployments that
+    # reject a forced tool_choice but still emit tool calls when the choice is
+    # left to the model. It is only consulted after a verified negative from
+    # the strict probe, so a verified "supported" from the strict probe is never
+    # downgraded.
+    if (tool.get("verified") and tool.get("status") == "unsupported"
+            and _attributed(tool, identifier)):
+        optional = probe_tool_optional(client, name)
+        if optional.get("verified") and optional.get("status") == "supported":
+            if _attributed(optional, identifier):
+                tool = optional
+            else:
+                # The optional call proved something, but not that this row
+                # served it. Keeping the strict refusal would store a negative
+                # the second probe already superseded, and the next pass would
+                # not ask again.
+                tool = {"verified": False, "reason": "unattributed_optional"}
     if tool.get("verified") and _attributed(tool, identifier):
         measured["tool_calling"] = {
             "status": tool["status"],
@@ -971,6 +1108,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
             "method": tool.get("method"),
             "reason": tool.get("reason"),
         }
+        # The follow-up's outcome is kept beside the verdict, as tool_verify does.
+        for key in ("roundtrip", "followup"):
+            if key in tool:
+                measured["tool_calling"][key] = tool[key]
     elif tool.get("verified"):
         # The round-trip finished somewhere else in the group; that says
         # nothing about this deployment.
@@ -1011,7 +1152,10 @@ def _store_capabilities(client, name: str, identifier: str, measured: dict) -> d
     return record
 
 
-def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
+def probe_new_deployments(
+    client, names, limit: int | None = None, deadline: float | None = None,
+    completed: list | None = None,
+) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
     Discovery registers what the catalogue claims. The claims are often true of
@@ -1026,11 +1170,30 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     does not register it again only to delete it again.
     """
     results = []
+    budget = None if deadline is None else _PassBudget(client, deadline)
+    probing = client if budget is None else budget
     for name, row in _capability_rows(client, names, limit).items():
+        if budget is not None and budget.expired():
+            break
         identifier = _chat_identifier(row)
         if not identifier:
+            if completed is not None:
+                completed.append(name)
             continue
-        measured = _measure_capabilities(client, name, identifier)
+        measured = _measure_capabilities(probing, name, identifier)
+        if budget is not None and budget.spent:
+            # The pass ran out mid-measurement: a partial ladder is not evidence,
+            # so nothing is written and the model stays first in line next time.
+            results.append({"model": name, "action": "capabilities",
+                            "detail": "deferred_budget"})
+            break
+        if completed is not None:
+            # A finished attempt, including a rate limit or an outage, is done
+            # for this pass. Recording it here is what lets the next refresh
+            # start after an unreachable model instead of asking it again. A
+            # model that used up the budget stays unrecorded, so it is first
+            # next time rather than being skipped.
+            completed.append(name)
         if measured.get("remove"):
             results.append(remove_deployment(client, row, "discovery_404"))
             continue
@@ -1043,24 +1206,24 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     return results
 
 
-PROBE_ROTATION_SECONDS = 1800
 
-
-def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
-                               rotation: int | None = None) -> list[dict]:
-    """Probe registered chat models that still have no capability answer.
+def probe_missing_capabilities(
+    client, rows: list[dict], limit: int | None = None,
+    deadline: float | None = None, completed: list | None = None,
+) -> list[dict]:
+    """Probe every registered chat model that still has no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
     left is a model neither catalogue describes, so the only remaining source
     is the deployment itself; it is asked when it can answer, and a run that
     finds it unreachable leaves the keys absent for the next run instead of
-    writing a guess. ``limit`` keeps one tick from probing the whole registry.
+    writing a guess. ``deadline`` bounds one pass, and ``completed`` receives
+    every model the pass finished so the caller's cursor resumes after it.
 
-    The window moves one ``limit`` per ``PROBE_ROTATION_SECONDS``. A model that
-    cannot answer (a spent credit, a withdrawn route) stays pending by design, so
-    a window that always started at the first pending name would be filled by
-    the same unreachable models every tick and never reach the healthy ones
-    behind them; their tool-calling record would stay unmeasured forever.
+    The caller orders ``rows``. A model that cannot answer (a spent credit, a
+    withdrawn route) stays pending by design, so a pass that always started at
+    the first pending name would be spent on the same unreachable models every
+    tick and never reach the healthy ones behind them.
     """
     pending = []
     for row in rows:
@@ -1074,11 +1237,10 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
             pending.append(name)
     if not pending:
         return []
-    if rotation is None:
-        rotation = int(time.time() // PROBE_ROTATION_SECONDS)
-    start = (rotation * limit) % len(pending)
-    window = (pending[start:] + pending[:start])[:limit]
-    return probe_new_deployments(client, window, limit=limit)
+    window = pending if limit is None else pending[:limit]
+    return probe_new_deployments(
+        client, window, limit=limit, deadline=deadline, completed=completed,
+    )
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
@@ -1254,16 +1416,43 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "removed_recently": sorted(removed),
     }
     if apply:
-        actions = apply_plan(client, changes)
-        # Registered rows no catalogue could describe are asked directly, a
-        # bounded number per run so one tick cannot probe the whole registry.
-        actions.extend(probe_missing_capabilities(client, rows))
-        gone = sorted(
-            {item["model"] for item in actions
-             if item.get("action") == "removed" and item.get("model")}
-        )
-        if gone:
-            record_removed(Path(home), gone, "discovery_404")
+        # One budget covers the models this run created and the ones already
+        # registered that still have no capability answer. The cursor records
+        # every model the pass finished, so the next refresh starts after it
+        # instead of asking the same unreachable models again.
+        deadline = time.monotonic() + PROBE_BUDGET_SECONDS
+        actions = apply_plan(client, changes, deadline=deadline)
+        cursor = jsonstore.read(Path(home) / PROBE_CURSOR, {})
+        finished = [
+            name for name in ((cursor.get("finished") or []) if isinstance(cursor, dict) else [])
+            if isinstance(name, str)
+        ]
+        known = [
+            name for name in (row.get("model_name") for row in rows) if isinstance(name, str)
+        ]
+        # Start after the last model the previous pass finished, then wrap.
+        # Finished models come last, so an unreachable one is not asked again
+        # until every model behind it has had its turn.
+        start = 0
+        for name in reversed(finished):
+            if name in known:
+                start = known.index(name) + 1
+                break
+        pending = known[start:] + known[:start]
+        rows_by_name: dict[str, list[dict]] = {}
+        for row in rows:
+            rows_by_name.setdefault(row.get("model_name"), []).append(row)
+        ordered = [row for name in pending for row in rows_by_name.get(name, ())]
+        completed = []
+        actions.extend(probe_missing_capabilities(
+            client, ordered, deadline=deadline, completed=completed,
+        ))
+        if completed:
+            jsonstore.write_atomic(Path(home) / PROBE_CURSOR, {"finished": completed})
+        removed_reasons = ledger_removals(actions)
+        gone = sorted(removed_reasons)
+        for model, reason in removed_reasons.items():
+            record_removed(Path(home), [model], reason)
         summary["removed"] = gone
         summary["actions"] = actions
     else:

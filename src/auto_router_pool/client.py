@@ -538,6 +538,22 @@ def probe_with_usage(client: ProbeWriter, model: str):
     if status is not None:
         if not_a_chat_model(result):
             return False, "not_chat", None
+        # A blocked model answers 400, but that 400 is a quarantine state, not a
+        # withdrawal: the deployment still exists and may be unblocked later.
+        # Mark it distinctly so discovery does not delete it.
+        if status == 400:
+            msg = error_message(result.get("error_body"))
+            if any(
+                phrase in msg
+                for phrase in (
+                    "no healthy deployments",
+                    "is blocked",
+                    "model blocked",
+                    "blocked by",
+                    "deployment blocked",
+                )
+            ):
+                return False, "unavailable_400_blocked", None
         return False, f"unavailable_{status}", None
     served = result.get("model")
     if served and served != model:
@@ -963,8 +979,7 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
         )
         if not isinstance(second, dict):
             second, second_headers = {}, {}
-        result.setdefault("final_served",
-                          second_headers.get("x-litellm-model-id"))
+        result["final_served"] = second_headers.get("x-litellm-model-id")
         sstatus = second.get("error_status")
         if sstatus is not None:
             result["roundtrip"] = False
@@ -993,6 +1008,117 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
     return {"status": "unknown", "verified": False,
             "method": "tool_roundtrip", "reason": "no_probe_method",
             "cause": "behaviour_unproven", "attempts": tried}
+
+
+def probe_tool_optional(client: Client, model: str, nonce: str = TOOL_PROBE_NONCE):
+    """A lighter tool probe that leaves ``tool_choice`` unset (auto).
+
+    Some providers reject a forced ``tool_choice`` (returning 400/422) while
+    still emitting tool calls when the choice is left to the model. This probe
+    is a second method so such a deployment is not dropped from tool tiers on
+    the strength of one rejected forced call. It is weaker evidence than
+    :func:`probe_tool_roundtrip` (the model chose to call, it was not forced)
+    and is only used when the strict probe returned a verified negative.
+    """
+    first, first_headers = _post_with_headers(
+        client, "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}.",
+                }
+            ],
+            "tools": [TOOL_PROBE],
+            "cache": dict(NO_CACHE),
+        },
+        timeout=PROBE_TIMEOUT,
+    )
+    if not isinstance(first, dict):
+        first, first_headers = {}, {}
+    served = {"served": first_headers.get("x-litellm-model-id"),
+              "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
+              "retries": first_headers.get("x-litellm-attempted-retries")}
+    status = first.get("error_status")
+    if status is not None:
+        # Any HTTP error here is unresolved, never a verified denial; only a
+        # budget rejection gets its own reason.
+        budget = status in (400, 422) and budget_exceeded(
+            error_message(first.get("error_body"))
+        )
+        return {"status": "unknown", "verified": False, "method": "tool_optional",
+                "reason": "budget_exceeded" if budget else f"http_{status}", **served}
+    choices = first.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_response"}
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_response"}
+    calls = message.get("tool_calls") or []
+    if not isinstance(calls, list) or not calls:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "no_tool_call", **served}
+    call = calls[0]
+    if not isinstance(call, dict):
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "malformed_response"}
+    function = call.get("function")
+    if not isinstance(function, dict) or function.get("name") != TOOL_PROBE_NAME:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "wrong_function", **served}
+    try:
+        arguments = json.loads(function.get("arguments") or "")
+    except (TypeError, ValueError):
+        arguments = None
+    if not isinstance(arguments, dict) or arguments.get("nonce") != nonce:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "bad_arguments", **served}
+    call_id = call.get("id")
+    if not call_id:
+        return {"status": "unknown", "verified": False,
+                "method": "tool_optional", "reason": "missing_call_id", **served}
+    # Complete the round trip.
+    second, second_headers = _post_with_headers(
+        client, "/v1/chat/completions",
+        {
+            "model": model,
+            "messages": [
+                {"role": "user",
+                 "content": f"Call {TOOL_PROBE_NAME} with nonce {nonce}."},
+                message,
+                {"role": "tool", "tool_call_id": call_id,
+                 "content": json.dumps({"nonce": nonce, "ok": True})},
+            ],
+            "tools": [TOOL_PROBE],
+            "cache": dict(NO_CACHE),
+        },
+        timeout=PROBE_TIMEOUT,
+    )
+    if not isinstance(second, dict):
+        second, second_headers = {}, {}
+    served.setdefault("final_served", second_headers.get("x-litellm-model-id"))
+    # The first call is the proof of support. A follow-up that fails or comes
+    # back empty diagnoses the round trip, as in probe_tool_roundtrip, so it is
+    # recorded beside the verdict instead of revoking it.
+    record = {"status": "supported", "verified": True,
+              "method": "tool_optional", "reason": "ok", **served}
+    status = second.get("error_status")
+    if status is not None:
+        return {**record, "roundtrip": False,
+                "followup": failure_cause(status, second.get("error_body"))}
+    choices = second.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {**record, "roundtrip": False, "followup": "malformed_final"}
+    final_message = choices[0].get("message")
+    if not isinstance(final_message, dict):
+        return {**record, "roundtrip": False, "followup": "malformed_final"}
+    final = final_message.get("content")
+    if not isinstance(final, str) or not final.strip():
+        return {**record, "roundtrip": False, "followup": "empty_final_answer"}
+    return {**record, "roundtrip": True}
 
 
 def probe(client: ProbeWriter, model: str):

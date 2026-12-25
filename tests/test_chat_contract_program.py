@@ -8,9 +8,10 @@ Observed: ``auto`` was applied with image/video tiers only; its catch-all
 model with ``reasoning.effort``, and a group with "No deployments available".
 Each test below pins one constraint of the program, not a patch.
 """
+import json
 import unittest
 
-from auto_router_pool import apply, assign, tiers
+from auto_router_pool import apply, assign, contracts, tiers
 from test_apply import model, router
 
 
@@ -275,6 +276,468 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertEqual(refused[0]["reason"], "no_text_tier")
         self.assertFalse(tiers.publishable("auto-classify", plan, {"gpt-6-luna"}))
         self.assertEqual(tiers.redundant(plan, units={"gpt-6-luna": 0}), {})
+
+    def test_a_live_sibling_fills_a_text_tier_when_floor_members_are_unavailable(self):
+        # 2026-12-07 10:50 KST: the text tier held only gpt-6-luna and
+        # minimax-m3.1-flash, both in cooldown with no available deployments.
+        # The membership program had already excluded them from the default
+        # slot, but not from the tier, so publishable() refused the empty map
+        # and the dead config stayed live (429). A live sibling below the
+        # floor must be admitted when the floor-qualified set has x = 0.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "minimax-m3.1-flash": {"low": {"index": 19.0, "in": 0.5, "out": 0.5}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        dead = {"gpt-6-luna", "minimax-m3.1-flash"}
+        gaps, constraints = [], []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            gaps=gaps, constraints=constraints, unavailable=dead,
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["nemotron-3.5-lightning"])
+        self.assertTrue(constraints[0]["feasible"])
+        self.assertEqual(constraints[0]["relaxed"], "availability_floor")
+        self.assertEqual(constraints[0]["relaxed_floor"], 14.0)
+        self.assertNotIn("gpt-6-luna", names)
+        self.assertNotIn("minimax-m3.1-flash", names)
+        json.dumps(constraints[0])
+        json.dumps(gaps)
+        # After redundant() the published text tier still has a live unit.
+        kept = tiers.redundant(
+            built,
+            {"gpt-6-luna": 0, "minimax-m3.1-flash": 0, "nemotron-3.5-lightning": 3},
+        )
+        self.assertIn(tiers.T_CHAT, kept)
+        self.assertTrue(tiers.publishable("auto", kept, dead))
+
+    def test_a_live_floor_member_is_not_replaced_by_a_below_floor_sibling(self):
+        # Floor relaxation is only for availability 0, not a way to promote a
+        # cheaper model when a qualifying live member already exists.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True, constraints=constraints,
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["gpt-6-luna"])
+        self.assertNotIn("relaxed", constraints[0])
+
+    def test_an_all_unavailable_roster_still_withholds_the_text_tier(self):
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        dead = {"gpt-6-luna", "nemotron-3.5-lightning"}
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True, unavailable=dead,
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+        self.assertFalse(tiers.publishable("auto", built, dead))
+
+    def test_a_dead_below_floor_model_does_not_relax_the_floor(self):
+        # floor 18, a live model at 14, a dead model at 15: nobody reached
+        # the floor. The dead model's availability 0 must not open the
+        # tier to the live 14 sibling (the previous trigger fired on any
+        # no_deployment_evidence receipt).
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead-below": {"low": {"index": 15.0, "in": 0.5, "out": 0.5}},
+            "live-weaker": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            constraints=constraints, unavailable={"dead-below"},
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+        self.assertFalse(constraints[0]["feasible"])
+        self.assertNotIn("relaxed", constraints[0])
+        self.assertFalse(tiers.publishable("auto", built, {"dead-below"}))
+
+    def test_relaxed_floor_is_the_best_live_score_not_the_cheapest(self):
+        # After relaxation the bar is the strongest live candidate, so a
+        # cheaper weaker model does not lead a hard tier.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-strong": {"low": {"index": 16.0, "in": 0.8, "out": 0.8}},
+            "live-cheap": {"low": {"index": 10.0, "in": 0.01, "out": 0.01}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            constraints=constraints, unavailable={"gpt-6-luna"},
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["live-strong"])
+        self.assertEqual(constraints[0]["relaxed"], "availability_floor")
+        self.assertEqual(constraints[0]["relaxed_floor"], 16.0)
+        json.dumps(constraints[0])
+
+    def test_template_path_refills_a_dead_text_tier_with_a_live_sibling(self):
+        # auto_tiers / a focus template can name only unavailable members
+        # without going through derived_tiers (no floors). The final
+        # availability pass must still add a live sibling.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "gpt-6-luna": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "nemotron-3.5-lightning": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        plan = {tiers.T_CHAT: [("gpt-6-luna", "low")]}
+        filled = tiers._enforce_availability(
+            "auto", plan, {"gpt-6-luna"},
+            ladders=ladders, mix=mix, allow=lambda tier, model: True,
+        )
+        self.assertEqual(
+            [model for model, _ in filled[tiers.T_CHAT]],
+            ["nemotron-3.5-lightning"],
+        )
+
+    def test_a_price_capped_model_does_not_set_the_relaxed_floor(self):
+        # The strongest live model is over the budget ceiling, so it cannot set
+        # the relaxed floor. The cap-qualified sibling fills the tier instead.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-strong": {"low": {"index": 16.0, "in": 10.0, "out": 10.0}},
+            "live-cheap": {"low": {"index": 10.0, "in": 0.01, "out": 0.01}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 18.0},
+            mix, lambda tier, model: True,
+            caps={"budget": (0.1, 0.1)}, constraints=constraints,
+            unavailable={"dead"},
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertEqual(names, ["live-cheap"])
+        self.assertEqual(constraints[0]["relaxed_floor"], 10.0)
+
+    def test_a_task_measured_tier_refills_with_a_live_sibling(self):
+        # A dead member of a task-measured tier is refilled with the live model
+        # that reports the same constructs, instead of leaving the tier empty.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0,
+                             "dims": {"coding": 60.0, "reasoning": 60.0}}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"coding": 40.0, "reasoning": 40.0}}},
+        }
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix, allow=lambda tier, model: True,
+        )
+        self.assertEqual([model for model, _ in filled[tiers.T_CHAT]], ["live"])
+
+    def test_a_task_refill_never_takes_an_unmeasured_model(self):
+        # The top-index rung has no task vector. It must not become the bar and
+        # displace the live model that measures the same constructs.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "intel-only": {"low": {"index": 22.0, "in": 0.1, "out": 0.1}},
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0,
+                             "dims": {"coding": 60.0, "reasoning": 60.0}}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"coding": 40.0, "reasoning": 40.0}}},
+        }
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix, allow=lambda tier, model: True,
+        )
+        self.assertEqual([model for model, _ in filled[tiers.T_CHAT]], ["live"])
+
+    def test_a_task_refill_without_asked_dimensions_uses_one_rungs_vector(self):
+        # The two live rungs measure different sets of constructs. Compare
+        # them on the shared one without turning their union into a requirement.
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0,
+                             "dims": {"broad": 60.0, "reasoning": 60.0}}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                             "dims": {"broad": 40.0, "reasoning": 40.0}}},
+            "other": {"low": {"index": 22.0, "in": 0.1, "out": 0.1,
+                              "dims": {"broad": 35.0, "science": 75.0}}},
+        }
+        gaps = []
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, gaps=gaps,
+        )
+        self.assertEqual(filled, {tiers.T_CHAT: [("live", "low")]})
+        self.assertEqual(gaps[0]["relaxed_floor"], {"broad": 40.0, "reasoning": 40.0})
+
+    def test_a_task_only_refill_without_an_aggregate_index_fills_the_tier(self):
+        # Task-only rows carry no aggregate index. Their construct vector is
+        # still a measurement, so a live one refills the emptied text tier.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": None, "in": 1.0, "out": 1.0,
+                             "dims": {"broad": 60.0}}},
+            "live": {"low": {"index": None, "in": 0.1, "out": 0.1,
+                             "dims": {"broad": 40.0}}},
+        }
+        gaps = []
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix, gaps=gaps,
+        )
+        self.assertEqual(filled, {tiers.T_CHAT: [("live", "low")]})
+        self.assertEqual(gaps[0]["relaxed_floor"], {"broad": 40.0})
+
+    def test_a_refill_keeps_the_tiers_declared_coordinates(self):
+        # Without the tier's coordinates the stronger aggregate wins and its
+        # off-tier construct becomes the bar. The declared coordinate keeps
+        # the relaxed floor on the axis the tier is defined by.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 30.0, "in": 1.0, "out": 1.0,
+                             "dims": {"broad": 60.0}}},
+            "off-axis": {"low": {"index": 25.0, "in": 0.1, "out": 0.1,
+                                 "dims": {"science": 70.0}}},
+            "on-axis": {"low": {"index": 14.0, "in": 0.1, "out": 0.1,
+                                "dims": {"broad": 40.0}}},
+        }
+        plan = {tiers.T_CHAT: [("dead", "low")]}
+        undeclared = tiers._enforce_availability(
+            "auto", plan, {"dead"}, ladders=ladders, mix=mix,
+        )
+        self.assertEqual(undeclared, {tiers.T_CHAT: [("off-axis", "low")]})
+        gaps = []
+        declared = tiers._enforce_availability(
+            "auto", plan, {"dead"}, ladders=ladders, mix=mix, gaps=gaps,
+            tier_dimensions={tiers.T_CHAT: ("broad",)},
+        )
+        self.assertEqual(declared, {tiers.T_CHAT: [("on-axis", "low")]})
+        self.assertEqual(gaps[0]["relaxed_floor"], {"broad": 40.0})
+
+    def test_a_refill_does_not_widen_past_the_best_live_cell(self):
+        # The relaxed bar is the best live score with no slack, so a much
+        # weaker live model cannot join as a fallback of a different class.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-14": {"low": {"index": 14.0, "in": 0.5, "out": 0.5}},
+            "live-2": {"low": {"index": 2.0, "in": 0.1, "out": 0.1}},
+        }
+        filled = tiers._enforce_availability(
+            "auto", {tiers.T_CHAT: [("dead", "low")]}, {"dead"},
+            ladders=ladders, mix=mix,
+        )
+        self.assertEqual(filled, {tiers.T_CHAT: [("live-14", "low")]})
+
+    def test_availability_refill_precedes_contract_filtering(self):
+        # A dead template member may fail its output contract. Refill first so
+        # its live text sibling is not lost when the contract pass runs.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "dead-image": {"low": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "live-chat": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        evidence = contracts.inventory([
+            {"model_name": "dead-image", "model_info": {"id": "dead-image", "mode": "image"}},
+            {"model_name": "live-chat", "model_info": {
+                "id": "live-chat", "mode": "chat",
+                "tool_calling": {"status": contracts.SUPPORTED, "verified": True},
+            }},
+        ])
+        plan = {tiers.T_CHAT: [("dead-image", "low")]}
+        filled = tiers._enforce_availability(
+            "auto", plan, {"dead-image"}, ladders=ladders, mix=mix,
+            allow=lambda tier, model: True, evidence=evidence,
+        )
+        filtered = tiers._enforce_contracts("auto", filled, evidence)
+        self.assertEqual([model for model, _ in filtered[tiers.T_CHAT]], ["live-chat"])
+
+    def test_empty_score_cell_is_not_a_single_member_tier(self):
+        ladders = {"below": {
+            "low": {"index": 17, "in": 1, "out": 1},
+            "high": {"index": 18, "in": 2, "out": 2},
+        }}
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 20},
+            {"in": 24, "out": 6}, lambda tier, model: True,
+        )
+        self.assertNotIn(tiers.T_CHAT, built)
+
+    def test_widening_does_not_borrow_aggregate_resolution_for_code(self):
+        ladders = {
+            "anchor": {
+                "low": {"index": 40, "dims": {"code": 80}, "in": 1, "out": 1},
+                "high": {"index": 50, "dims": {"code": 80}, "in": 2, "out": 2},
+            },
+            "below": {"low": {"index": 20, "dims": {"code": 75}, "in": 1, "out": 1}},
+        }
+        built = tiers.derived_tiers(
+            "auto-strix", {"SIMPLE": []}, ladders, {"budget": {"code": 80}},
+            {"in": 24, "out": 6}, lambda tier, model: True,
+        )
+        self.assertEqual(built["SIMPLE"], [("anchor", "low")])
+
+    def test_singleton_retry_preserves_construct_map_for_the_next_tier(self):
+        ladders = {"anchor": {"low": {
+            "index": 40, "dims": {"code": 80}, "in": 1, "out": 1,
+        }}}
+        built = tiers.derived_tiers(
+            "auto-strix", {"SIMPLE": [], "MEDIUM": []}, ladders,
+            {"budget": {"code": 80}, "primary": {"code": 80}},
+            {"in": 24, "out": 6}, lambda tier, model: True, merged={"agentic": "code"},
+        )
+        self.assertEqual(built["MEDIUM"], [("anchor", "low")])
+
+    def test_widened_slack_receipt_admits_the_kept_member(self):
+        # Floor 20, resolution 1, A at 20 and 21, B at 18. One measured step
+        # of slack does not reach B; the single-member widening retry does.
+        # B stays in the published tier and its receipt says admitted, while
+        # the first solve's floor qualification is kept.
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "A": {
+                "low": {"index": 20.0, "in": 1.0, "out": 1.0},
+                "high": {"index": 21.0, "in": 2.0, "out": 2.0},
+            },
+            "B": {"low": {"index": 18.0, "in": 0.5, "out": 0.5}},
+        }
+        constraints = []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 20.0},
+            mix, lambda tier, model: True, constraints=constraints,
+        )
+        names = [model for model, _ in built[tiers.T_CHAT]]
+        self.assertIn("A", names)
+        self.assertIn("B", names)
+        by_model = {item["model"]: item for item in constraints[0]["members"]}
+        self.assertTrue(by_model["B"]["admitted"])
+        self.assertFalse(by_model["B"]["floor_qualified"])
+        self.assertTrue(by_model["A"]["floor_qualified"])
+        self.assertEqual(constraints[0]["kept"], names)
+
+    def test_widened_retry_reports_the_floor_it_admitted_at(self):
+        # Same roster as the widened-slack receipt. The widened solve admits B
+        # at floor - (slack + step) = 18. Nothing was unavailable, so the report
+        # must not call this an availability relaxation, and the floor it states
+        # must be the one B cleared, not the best live score (21).
+        mix = {"in": 24.0, "out": 6.0}
+        ladders = {
+            "A": {
+                "low": {"index": 20.0, "in": 1.0, "out": 1.0},
+                "high": {"index": 21.0, "in": 2.0, "out": 2.0},
+            },
+            "B": {"low": {"index": 18.0, "in": 0.5, "out": 0.5}},
+        }
+        gaps, constraints = [], []
+        built = tiers.derived_tiers(
+            "auto", {tiers.T_CHAT: []}, ladders, {"budget": 20.0},
+            mix, lambda tier, model: True, constraints=constraints, gaps=gaps,
+        )
+        self.assertEqual([model for model, _ in built[tiers.T_CHAT]], ["A", "B"])
+        self.assertEqual(constraints[0]["kept"], ["A", "B"])
+        self.assertEqual(constraints[0]["relaxed"], tiers.RESOLUTION_WIDENED)
+        self.assertEqual(constraints[0]["relaxed_floor"], 18.0)
+        widened = [gap for gap in gaps if gap.get("relaxed")]
+        self.assertEqual(len(widened), 1)
+        self.assertEqual(widened[0]["relaxed"], tiers.RESOLUTION_WIDENED)
+        self.assertEqual(widened[0]["relaxed_floor"], 18.0)
+        json.dumps(constraints[0])
+
+    def test_routers_refills_a_template_tier_before_the_contract_filters_it(self):
+        # The template's only member is unavailable and an image model, so the
+        # output contract would remove it. Availability runs first: the live
+        # chat sibling refills the tier, and the contract pass then checks the
+        # refilled member instead of deleting the whole tier. The catch-all
+        # tier inherits tools=True, so the sibling carries a verified round-trip.
+        ladders = {
+            "budget": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        verified = {"status": contracts.SUPPORTED, "verified": True}
+        evidence = contracts.inventory([
+            {"model_name": "budget", "model_info": {"id": "budget", "mode": "image"}},
+            {"model_name": "sibling", "model_info": {
+                "id": "sibling", "mode": "chat", "tool_calling": verified,
+            }},
+        ])
+        built = tiers.routers(
+            "budget", "budget", "budget", "budget", (),
+            ladders=ladders, unavailable={"budget"}, evidence=evidence,
+        )
+        chat = built["auto"][tiers.T_CHAT]
+        self.assertEqual([model for model, _ in chat], ["sibling"])
+
+    def test_routers_refills_an_unavailable_template_without_evidence(self):
+        # No floors and no evidence: grow must keep the unavailable seed so
+        # the availability pass sees an emptied tier, not one that was empty.
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", (),
+            ladders=ladders, unavailable={"dead"},
+        )
+        self.assertEqual(built["auto"].get(tiers.T_CHAT), [("sibling", "low")])
+
+    def test_missing_deployment_evidence_does_not_mask_an_unavailable_seed(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "unregistered": {"medium": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        verified = {"status": contracts.SUPPORTED, "verified": True}
+        evidence = contracts.inventory([
+            {"model_name": name, "model_info": {
+                "id": name, "mode": "chat", "tool_calling": verified,
+            }} for name in ("dead", "sibling")
+        ])
+        built = tiers.routers(
+            "unregistered", "dead", "dead", "dead",
+            ladders=ladders, unavailable={"dead"}, evidence=evidence,
+        )
+        self.assertEqual(built["auto"].get(tiers.T_CHAT), [("sibling", "low")])
+
+    def test_routers_refills_a_tier_grow_would_empty(self):
+        # floors is None and evidence is None, so derived_tiers never runs.
+        # The template names only an unavailable member. grow must not delete
+        # it before the availability refill, or the text tier disappears even
+        # though a live ladder sibling exists. No auto fallback is added.
+        ladders = {
+            "budget": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        built = tiers.routers(
+            "budget", "budget", "budget", "budget", (),
+            ladders=ladders, unavailable={"budget"},
+        )
+        chat = built["auto"][tiers.T_CHAT]
+        self.assertIn("sibling", [model for model, _ in chat])
+        self.assertNotIn("budget", [model for model, _ in chat])
+        self.assertNotIn("fallbacks", built)
+
+    def test_template_refill_keeps_the_tier_price_cap(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "over-cap": {"low": {"index": 16.0, "in": 0.1, "out": 10.0}},
+            "live": {"low": {"index": 10.0, "in": 0.01, "out": 0.01}},
+        }
+        gaps = []
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", ladders=ladders,
+            caps={"budget": (0.1, 0.1)}, unavailable={"dead"}, gaps=gaps,
+        )
+        self.assertEqual(built["auto"][tiers.T_CHAT], [("live", "low")])
+        note = next(g for g in gaps if g["router"] == "auto" and g["tier"] == tiers.T_CHAT)
+        self.assertEqual(note["relaxed_floor"], 10.0)
 
 
 if __name__ == "__main__":

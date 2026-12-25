@@ -1551,6 +1551,14 @@ def place(models, ladders: dict, band=None, mix=None,
     }
 
 
+AVAILABILITY_ZERO = "availability_zero"
+
+
+def _without_availability(reasons):
+    """Keep contract failures separate from an unavailable template seed."""
+    return [reason for reason in (reasons or ()) if reason != AVAILABILITY_ZERO]
+
+
 def grow(
     tier_map: dict,
     ladders: dict,
@@ -1597,13 +1605,21 @@ def grow(
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
         if per_tier_admit is not None or unavailable or effort_support:
-            kept = [
-                (model, effort) for model, effort in kept
-                if model not in unavailable
-                and (per_tier_admit is None or not per_tier_admit(tier, model))
-                and ((levels := (effort_support or {}).get(model)) is None
-                     or effort in levels)
-            ]
+            # Availability 0 is not a reason to delete the member here. A
+            # template tier emptied by unavailability has to stay visible so
+            # the later refill can tell it from a tier that was already
+            # empty. A contract miss or an unsupported effort still removes it.
+            retained = []
+            for model, effort in kept:
+                levels = (effort_support or {}).get(model)
+                if levels is not None and effort not in levels:
+                    continue
+                reasons = list(per_tier_admit(tier, model) or ()) if per_tier_admit else []
+                if model in unavailable:
+                    reasons.append(AVAILABILITY_ZERO)
+                if not _without_availability(reasons) or AVAILABILITY_ZERO in reasons:
+                    retained.append((model, effort))
+            kept = retained
         if not all_rungs or (limit is not None and len(kept) >= limit):
             grown[tier] = kept
             continue
@@ -1706,6 +1722,15 @@ def grow(
                     continue
                 item["kept"] = [model for model, _ in grown[tier]]
                 known = {member.get("model") for member in item["members"]}
+                added = {model for model, _ in extra[:room]}
+                for member in item["members"]:
+                    # A member grow itself added is published. An earlier
+                    # below-floor mark must not survive once it is in the
+                    # final kept list. Members grow did not add stay as the
+                    # first solve recorded them.
+                    if member.get("model") in added and not member.get("admitted"):
+                        member["admitted"] = True
+                        member["grown"] = True
                 for model, effort in grown[tier]:
                     if model in known:
                         continue

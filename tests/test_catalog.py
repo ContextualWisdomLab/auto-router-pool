@@ -515,6 +515,32 @@ class FakeClient:
         return {"data": []}
 
 
+class BlockedModelProbeTest(unittest.TestCase):
+    def _probe(self, message):
+        class C(FakeClient):
+            def post(self, path, body=None, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 400, "error_body": {"error": {"message": message}}}
+                return {"model_id": "new-id"}
+        return C()
+
+    def test_blocked_message_is_not_removed(self):
+        from auto_router_pool import catalog
+        client = self._probe("Model is blocked")
+        result = catalog._measure_capabilities(client, "m", "id-m")
+        self.assertFalse(result.get("remove"))
+        self.assertEqual(result.get("reason"), "unavailable_400_blocked")
+
+    def test_bad_requests_do_not_remove_a_deployment(self):
+        for message in ("bad request", "Budget has been exceeded", "max_tokens must be positive"):
+            with self.subTest(message=message):
+                client = self._probe(message)
+                result = catalog._measure_capabilities(client, "m", "id-m")
+                self.assertEqual(result, {"remove": False, "reason": "unavailable_400"})
+                self.assertEqual(len(client.calls), 1)
+
+
 class ApplyTest(unittest.TestCase):
     def test_create_and_update_hit_the_right_routes(self):
         client = FakeClient()
@@ -587,6 +613,36 @@ class ApplyTest(unittest.TestCase):
 
 
 class RemovalTest(unittest.TestCase):
+    def test_a_failed_sibling_delete_keeps_the_name_out_of_the_ledger(self):
+        actions = [
+            {"model": "twin", "action": "removed", "reason": "discovery_404"},
+            {"model": "twin", "action": "remove_failed", "reason": "discovery_404",
+             "detail": "error_500"},
+            {"model": "gone", "action": "removed", "reason": "discovery_404"},
+        ]
+        self.assertEqual(catalog.ledger_removals(actions), {"gone": "discovery_404"})
+
+    def test_an_update_404_is_recorded_in_the_ledger(self):
+        class Missing(FakeClient):
+            def patch(self, path, body, timeout=None):
+                return {"error_status": 404}
+
+        body = {"model_name": "stale", "litellm_params": {},
+                "model_info": {"id": "id-stale"}}
+        actions = catalog.apply_plan(Missing(), [("update", body)])
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertEqual(catalog.ledger_removals(actions), {"stale": "update_404"})
+
+    def test_an_update_400_is_not_a_removal(self):
+        class Rejected(FakeClient):
+            def patch(self, path, body, timeout=None):
+                return {"error_status": 400}
+
+        body = {"model_name": "kept", "litellm_params": {},
+                "model_info": {"id": "id-kept"}}
+        actions = catalog.apply_plan(Rejected(), [("update", body)])
+        self.assertEqual(catalog.ledger_removals(actions), {})
+
     def test_a_404_from_the_deployment_deletes_it(self):
         class Gone(FakeClient):
             def get(self, path, timeout=None):
@@ -606,7 +662,32 @@ class RemovalTest(unittest.TestCase):
             catalog.probe_new_deployments(client, ["gone"]),
             [{"model": "gone", "action": "removed", "reason": "discovery_404"}],
         )
-        self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
+        probes = [body["model"] for _, path, body in client.calls
+                  if path == "/v1/chat/completions"]
+        self.assertEqual(probes, ["gone", "id-gone", "id-gone"])
+        self.assertEqual(client.calls[-1], ("POST", "/model/delete", {"id": "id-gone"}))
+
+    def test_a_group_404_does_not_delete_a_deployment_that_can_answer(self):
+        class Recovered(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {"model_name": "m", "model_info": {"id": "id-m", "mode": "chat"}},
+                ]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    if len(self.calls) < 3:
+                        return {"error_status": 404}
+                    return {"model": "id-m"}
+                return {}
+
+        client = Recovered()
+        result = catalog.probe_new_deployments(client, ["m"])
+        self.assertEqual(result, [
+            {"model": "m", "action": "capabilities", "detail": "deferred_unconfirmed_404"},
+        ])
+        self.assertEqual([body["model"] for _, _, body in client.calls], ["m", "id-m", "id-m"])
 
     def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
         class Busy(FakeClient):
@@ -743,6 +824,24 @@ class ToolAttributionTest(unittest.TestCase):
             "new-id",
         ))
 
+    def test_a_failed_follow_up_keeps_the_first_turn_attributed(self):
+        self.assertTrue(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_completed_round_trip_must_name_the_target(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": True, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_failed_follow_up_answered_elsewhere_is_not_attributed(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": "other-id"},
+            "new-id",
+        ))
+
     def test_a_fallback_answer_is_not_stored_as_tool_evidence(self):
         class Fallback:
             def get(self, path, timeout=None):
@@ -779,6 +878,68 @@ class ToolAttributionTest(unittest.TestCase):
         catalog.probe_new_deployments(gateway, ["new"])
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
 
+    def optional_probe_patch(self, final, *, first_id="id-new", final_id="id-new"):
+        """Measure through the real probe sequence: strict refusal, then optional call."""
+        target = {"x-litellm-model-id": "id-new"}
+        first = {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+            "id": "call-1",
+            "function": {
+                "name": client.TOOL_PROBE_NAME,
+                "arguments": json.dumps({"nonce": client.TOOL_PROBE_NONCE}),
+            },
+        }]}}]}
+        refusals = [({"error_status": 400}, target)] * len(client.TOOL_PROBE_METHODS)
+        tool_responses = refusals + [
+            (first, {"x-litellm-model-id": first_id} if first_id else {}),
+            (final, {"x-litellm-model-id": final_id} if final_id else {}),
+        ]
+        gateway = mock.Mock()
+        gateway.get.return_value = {"data": [{
+            "model_name": "new",
+            "model_info": {"id": "id-new", "mode": "chat"},
+        }]}
+        gateway.post.return_value = {"model": "new"}
+        gateway.post_with_headers.side_effect = tool_responses
+        catalog.probe_new_deployments(gateway, ["new"])
+        self.assertEqual(gateway.post_with_headers.call_count, len(tool_responses))
+        path, body = gateway.patch.call_args.args
+        self.assertEqual(path, "/model/id-new/update")
+        return body["model_info"]
+
+    def test_valid_optional_call_survives_a_failed_followup(self):
+        for final, final_id, reason in (
+            ({"error_status": 429}, None, "http_429"),
+            ({"choices": [{"message": {"content": " "}}]}, "id-new", "empty_final_answer"),
+        ):
+            with self.subTest(reason=reason):
+                info = self.optional_probe_patch(final, final_id=final_id)
+                self.assertEqual(info["tool_calling"], {
+                    "status": "supported", "verified": True, "method": "tool_optional",
+                    "reason": "ok", "roundtrip": False, "followup": reason,
+                })
+
+    def test_two_matching_responses_verify_a_healthy_optional_round_trip(self):
+        info = self.optional_probe_patch({"choices": [{"message": {"content": "done"}}]})
+        self.assertEqual(info["tool_calling"], {
+            "status": "supported", "verified": True, "method": "tool_optional",
+            "reason": "ok", "roundtrip": True,
+        })
+
+    def test_unattributed_optional_round_trip_leaves_tool_support_unknown(self):
+        final = {"choices": [{"message": {"content": "done"}}]}
+        for first_id, final_id in (
+            ("id-new", None), ("id-new", "id-other"), (None, "id-new"), ("id-other", "id-new"),
+        ):
+            with self.subTest(first_id=first_id, final_id=final_id):
+                info = self.optional_probe_patch(final, first_id=first_id, final_id=final_id)
+                self.assertNotIn("tool_calling", info)
+
+    def test_a_failed_follow_up_answered_elsewhere_is_not_stored(self):
+        info = self.optional_probe_patch(
+            {"error_status": 429}, first_id="id-new", final_id="id-other",
+        )
+        self.assertNotIn("tool_calling", info)
+
 
 class ProbeWindowTest(unittest.TestCase):
     def rows(self, count):
@@ -788,24 +949,186 @@ class ProbeWindowTest(unittest.TestCase):
             for index in range(count)
         ]
 
-    def asked(self, rotation):
+    def asked(self, limit=None):
         seen = []
         original = catalog.probe_new_deployments
-        catalog.probe_new_deployments = lambda client, names, limit=None: seen.extend(names) or []
+        catalog.probe_new_deployments = (
+            lambda client, names, limit=None, **_: seen.extend(
+                names if limit is None else names[:limit]
+            ) or []
+        )
         try:
-            catalog.probe_missing_capabilities(None, self.rows(25), limit=10, rotation=rotation)
+            catalog.probe_missing_capabilities(None, self.rows(25), limit=limit)
         finally:
             catalog.probe_new_deployments = original
         return seen
 
-    def test_the_window_moves_so_unreachable_models_cannot_hold_it(self):
-        first = self.asked(0)
-        second = self.asked(1)
-        self.assertEqual(first, ["m%02d" % index for index in range(10)])
-        self.assertEqual(second, ["m%02d" % index for index in range(10, 20)])
-        # It wraps, so every pending model is reached within a full cycle.
-        wrapped = self.asked(2) + self.asked(3)
-        self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
+    def test_every_pending_model_is_probed_by_default(self):
+        seen = self.asked()
+        self.assertEqual(
+            seen, ["m%02d" % index for index in range(25)]
+        )
+
+    def test_an_explicit_limit_still_caps_the_pass(self):
+        seen = self.asked(limit=10)
+        self.assertEqual(seen, ["m%02d" % index for index in range(10)])
+
+
+class VirtualClock:
+    """Time that moves only when a fake request takes some."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        """The current virtual time, in place of ``time.monotonic``."""
+        return self.now
+
+
+def chat_row(name):
+    return {"model_name": name, "model_info": {"id": "id-" + name, "mode": "chat"}}
+
+
+class TimedRegistry:
+    """A gateway whose requests take virtual time, so a pass's budget is observable.
+
+    Every request takes one second. An effort probe on a ``hanging`` model takes
+    longer than the probe's own timeout, so it answers unreachable at that
+    timeout, as a stalled deployment does. Writes are recorded by model name.
+    """
+
+    def __init__(self, clock, names, hanging=()):
+        self.clock = clock
+        self.rows = [chat_row(name) for name in names]
+        self.hanging = set(hanging)
+        self.patched = []
+
+    def get(self, path, timeout=None):
+        """The registry listing."""
+        return {"data": list(self.rows)}
+
+    def post(self, path, body, timeout=None):
+        """A chat, embedding or registration request, timed on the virtual clock."""
+        if path == "/model/new":
+            self.rows.append(chat_row(body["model_name"]))
+            return {}
+        hangs = "reasoning_effort" in body and body.get("model") in self.hanging
+        cost = 45 if hangs else 1
+        limit = 120 if timeout is None else timeout
+        if cost > limit:
+            self.clock.now += limit
+            return {"error_status": "unreachable"}
+        self.clock.now += cost
+        if path == "/v1/embeddings":
+            return {"data": [{"embedding": [0.0]}]}
+        if "tools" in body:
+            return {"model": body["model"],
+                    "choices": [{"message": {"content": "no call"}}]}
+        return {"model": body["model"], "choices": [{"message": {"content": "ok"}}]}
+
+    def patch(self, path, body):
+        """Record the model whose capabilities were written."""
+        self.patched.append(path.split("/")[2][len("id-"):])
+        return {}
+
+
+class RefreshBudgetTest(unittest.TestCase):
+    """One refresh's capability work fits one budget and resumes where the last stopped."""
+
+    def refresh(self, registry, home, plan=()):
+        # A live client reads the catalogue through the stored credential
+        # boundary, so the snapshot is the seam, not a host key.
+        with mock.patch.object(catalog, "_catalog_snapshot", return_value=(set(), {})), \
+                mock.patch.object(catalog, "plan", return_value=list(plan)), \
+                mock.patch.object(catalog.time, "monotonic", side_effect=registry.clock.monotonic):
+            return catalog.sync(
+                registry, list(registry.rows), Path(home), apply=True,
+            )
+
+    def test_a_refresh_spends_no_more_than_its_budget(self):
+        clock = VirtualClock()
+        names = ["m%02d" % index for index in range(25)]
+        registry = TimedRegistry(clock, names, hanging=names)
+        started = clock.now
+        with tempfile.TemporaryDirectory() as home:
+            self.refresh(registry, home)
+        self.assertLessEqual(clock.now - started, catalog.PROBE_BUDGET_SECONDS)
+
+    def test_refreshes_reach_every_model_by_resuming_where_the_last_stopped(self):
+        clock = VirtualClock()
+        names = ["m%02d" % index for index in range(24)]
+        healthy = names[4:]
+        registry = TimedRegistry(clock, names, hanging=names[:4])
+        with tempfile.TemporaryDirectory() as home:
+            for _ in range(12):
+                started = clock.now
+                self.refresh(registry, home)
+                self.assertLessEqual(clock.now - started, catalog.PROBE_BUDGET_SECONDS)
+                if set(healthy) <= set(registry.patched):
+                    break
+        self.assertEqual(sorted(set(healthy) - set(registry.patched)), [])
+
+    def test_a_measurement_cut_by_the_budget_is_not_written(self):
+        clock = VirtualClock()
+        registry = TimedRegistry(clock, ["m00"])
+        with mock.patch.object(catalog.time, "monotonic", side_effect=clock.monotonic):
+            results = catalog.probe_new_deployments(
+                registry, ["m00"], deadline=clock.now + 2,
+            )
+        self.assertEqual(results, [
+            {"model": "m00", "action": "capabilities", "detail": "deferred_budget"},
+        ])
+        self.assertEqual(registry.patched, [])
+
+    def test_new_models_and_the_pending_pass_share_one_budget(self):
+        clock = VirtualClock()
+        registry = TimedRegistry(clock, ["m00", "m01"], hanging=["a-new", "m00"])
+        created = [("create", {
+            "model_name": "a-new", "litellm_params": {}, "model_info": {"mode": "chat"},
+        })]
+        started = clock.now
+        with tempfile.TemporaryDirectory() as home:
+            self.refresh(registry, home, plan=created)
+        self.assertLessEqual(clock.now - started, catalog.PROBE_BUDGET_SECONDS)
+
+
+class StripSuffixPropertyTest(unittest.TestCase):
+    def test_strip_is_idempotent(self):
+        from auto_router_pool import catalog
+        for name in ("gpt-4o-openrouter", "llama-nim", "gpt-4o", "foo-openrouter-nim", ""):
+            once = catalog.strip_routing_suffix(name)
+            twice = catalog.strip_routing_suffix(once)
+            self.assertEqual(once, twice)
+
+    def test_strip_never_grows(self):
+        from auto_router_pool import catalog
+        for name in ("gpt-4o-openrouter", "llama-nim", "gpt-4o"):
+            self.assertLessEqual(len(catalog.strip_routing_suffix(name)), len(name))
+
+
+
+
+
+class Probe400BlockAndCursorSafeguardsTest(unittest.TestCase):
+    def test_unrelated_400_with_word_block_is_not_classified_as_blocked(self):
+        from auto_router_pool import client as client_mod
+
+        class Fake:
+            def post(self, _path, _body, timeout=None):
+                return {"error_status": 400, "error_body": {"error": {"message": "invalid block size parameter"}}}
+        ok, reason, _ = client_mod.probe_with_usage(Fake(), "m")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "unavailable_400")
+
+    def test_optional_probe_400_stays_unknown_not_verified_unsupported(self):
+        from auto_router_pool import client as client_mod
+
+        class Fake:
+            def post_with_headers(self, _path, _body, timeout=None):
+                return {"error_status": 400, "error_body": "bad shape"}, {}
+        res = client_mod.probe_tool_optional(Fake(), "m")
+        self.assertEqual(res["status"], "unknown")
+        self.assertFalse(res["verified"])
 
 
 if __name__ == "__main__":

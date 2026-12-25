@@ -1,5 +1,8 @@
 import copy
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from auto_router_pool import apply, tiers
 
@@ -180,6 +183,18 @@ class EffortEvidenceTest(unittest.TestCase):
         )
         self.assertEqual(changes, [])
         self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
+
+
+class InputOnlyClient(FakeClient):
+    """Accepts the input window and silently drops the output window."""
+
+    def patch(self, path, body):
+        if "model_info" in body:
+            body = {**body, "model_info": {
+                key: value for key, value in body["model_info"].items()
+                if key != "max_output_tokens"
+            }}
+        super().patch(path, body)
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
@@ -523,6 +538,104 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 131072)
         self.assertEqual(client.patches, [{"model_info": {"max_input_tokens": 131072}}])
 
+    def test_backup_keeps_the_previous_output_limit(self):
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 131072, max_output_tokens=4096)]
+        rows[0]["model_info"]["max_output_tokens"] = 16000
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+        )
+        self.assertEqual(changes[0]["previous_max_output_tokens"], 16000)
+        with tempfile.TemporaryDirectory() as home:
+            path = apply.backup(changes, Path(home))
+            saved = json.loads(path.read_text())
+        self.assertEqual(saved[0]["previous_max_output_tokens"], 16000)
+        restored = apply._patch_body({
+            "previous": saved[0]["previous"],
+            "model_info": saved[0]["model_info"],
+            "previous_max_input_tokens": saved[0]["previous_max_input_tokens"],
+            "previous_max_output_tokens": saved[0]["previous_max_output_tokens"],
+        }, rollback=True)
+        self.assertEqual(restored["model_info"]["max_output_tokens"], 16000)
+
+    def test_rollback_restores_both_context_caps(self):
+        change = {
+            "previous": {}, "previous_max_input_tokens": 500000,
+            "previous_max_output_tokens": 12000,
+            "litellm_params": {},
+            "model_info": {"max_input_tokens": 131072, "max_output_tokens": 4096},
+        }
+        self.assertEqual(
+            apply._patch_body(change, rollback=True),
+            {"litellm_params": {}, "model_info": {
+                "max_input_tokens": 500000, "max_output_tokens": 12000,
+            }},
+        )
+
+    def test_verification_fails_on_drifted_max_output_tokens(self):
+        # The input window lands and the output window does not: only the
+        # output check can see the drift, and the input change is rolled back.
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 131072, max_output_tokens=4096)]
+        rows[0]["model_info"]["max_output_tokens"] = 16000
+        client = InputOnlyClient(rows)
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        with self.assertRaisesRegex(RuntimeError, r"verification failed \(.*\); rolled back"):
+            apply.apply(client, changes)
+        self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
+        self.assertEqual(rows[0]["model_info"]["max_output_tokens"], 16000)
+
+    def test_apply_restores_the_output_cap_after_an_input_cap_drift(self):
+        class OutputOnlyClient(FakeClient):
+            def patch(self, path, body):
+                super().patch(path, {"model_info": {"max_output_tokens":
+                    body["model_info"]["max_output_tokens"]}})
+
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]})
+        row["model_info"]["max_output_tokens"] = 16000
+        rows = [row, model("small", 131072, max_output_tokens=4096)]
+        client = OutputOnlyClient(rows)
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        with self.assertRaisesRegex(RuntimeError, r"verification failed \(.*\); rolled back"):
+            apply.apply(client, changes)
+        self.assertEqual(client.patches, [
+            {"model_info": {"max_output_tokens": 4096}},
+            {"model_info": {"max_output_tokens": 16000}},
+        ])
+        self.assertEqual(row["model_info"]["max_output_tokens"], 16000)
+
+    def test_apply_does_not_report_a_rollback_if_the_output_cap_stays_live(self):
+        class DropsRollback(FakeClient):
+            def patch(self, path, body):
+                if body.get("model_info") == {"max_output_tokens": 4096}:
+                    super().patch(path, {"model_info": {"max_output_tokens": 2048}})
+                else:
+                    self.patches.append(body)
+
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]})
+        row["model_info"]["max_output_tokens"] = 16000
+        client = DropsRollback([row])
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "model_info": {"max_output_tokens": 4096},
+            "previous_max_output_tokens": 16000,
+        }
+        with self.assertRaisesRegex(RuntimeError, "rollback could not be verified"):
+            apply.apply(client, [change])
+        self.assertEqual(row["model_info"]["max_output_tokens"], 2048)
+
+    def test_a_new_output_cap_without_a_reversible_patch_refuses_the_batch(self):
+        client = FakeClient([])
+        changes = [
+            {"model_name": "auto", "id": "auto-id", "previous_max_input_tokens": 500000,
+             "model_info": {"max_input_tokens": 131072}},
+            {"model_name": "auto-advisor", "id": "auto-advisor-id",
+             "previous_max_output_tokens": None, "model_info": {"max_output_tokens": 4096}},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "without a supported rollback removal"):
+            apply.apply(client, changes)
+        self.assertEqual(client.patches, [])
+
     def test_verification_failure_rolls_back(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FrozenClient(rows)
@@ -739,8 +852,149 @@ class MediaCapTest(unittest.TestCase):
         self.assertEqual(apply.context_cap(rows, {"T": ["chatty", "painter"]}), 400000)
 
 
-if __name__ == "__main__":
-    unittest.main()
+
+
+class OutputCapAndRollbackVerifyTest(unittest.TestCase):
+    def test_context_output_cap_returns_none_when_sibling_lacks_output_limit(self):
+        rows = [
+            {"model_name": "m", "model_info": {"id": "d1", "mode": "chat", "max_output_tokens": 8192}},
+            {"model_name": "m", "model_info": {"id": "d2", "mode": "chat"}},
+        ]
+        self.assertIsNone(apply.context_output_cap(rows, {"SIMPLE": ["m"]}))
+
+    def test_rollback_drift_detects_unrestored_router_config(self):
+        change = {
+            "model_name": "auto",
+            "id": "r1",
+            "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": ["new"]}}},
+            "previous": {"complexity_router_config": {"tiers": {"SIMPLE": ["old"]}}},
+        }
+        after = {
+            "auto": {
+                "model_name": "auto",
+                "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": ["new"]}}},
+                "model_info": {},
+            }
+        }
+        drift = apply._rollback_drift(after, [change])
+        self.assertIn("auto:tiers", drift)
+
+    def test_rollback_drift_detects_unrestored_decision_classifier_timeout(self):
+        def cfg(timeout):
+            return {
+                "classifier_type": apply.DECISION_CLASSIFIER,
+                "opensource_classifier_config": {
+                    "deployment_name": "clef", "timeout_ms": timeout,
+                },
+            }
+
+        change = {
+            "model_name": "auto",
+            "id": "r1",
+            "litellm_params": {"complexity_router_config": cfg(30_000)},
+            "previous": {"complexity_router_config": cfg(10_000)},
+        }
+        after = {"auto": {
+            "model_name": "auto",
+            "litellm_params": {"complexity_router_config": cfg(30_000)},
+            "model_info": {},
+        }}
+        self.assertIn("auto:classifier_timeout", apply._rollback_drift(after, [change]))
+        after["auto"]["litellm_params"]["complexity_router_config"] = cfg(10_000)
+        self.assertNotIn("auto:classifier_timeout", apply._rollback_drift(after, [change]))
+
+    def default_change(self):
+        """A router whose default moved ``old`` -> ``new`` next to a cap change."""
+        row = router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}, default="old")
+        row["litellm_params"]["complexity_router_default_model"] = "old"
+        previous = copy.deepcopy(row["litellm_params"])
+        config = copy.deepcopy(previous["complexity_router_config"])
+        config["default_model"] = "new"
+        change = {
+            "model_name": "auto", "id": "auto-id",
+            "previous": previous,
+            "config": config,
+            "litellm_params": {
+                **previous,
+                "complexity_router_config": config,
+                "complexity_router_default_model": "new",
+            },
+            "model_info": {"max_input_tokens": 131072},
+            "previous_max_input_tokens": 500000,
+        }
+        return row, change
+
+    def test_rollback_drift_detects_each_unrestored_default_model(self):
+        # The rollback patch carries both default-model fields, so each one is
+        # compared on its own: either can stay at the new value.
+        row, change = self.default_change()
+        for field, label in (
+            ("nested", "auto:default_model"),
+            ("root", "auto:complexity_router_default_model"),
+        ):
+            with self.subTest(field=field):
+                after = {"auto": copy.deepcopy(row)}
+                params = after["auto"]["litellm_params"]
+                if field == "nested":
+                    params["complexity_router_config"]["default_model"] = "new"
+                else:
+                    params["complexity_router_default_model"] = "new"
+                self.assertEqual(apply._rollback_drift(after, [change]), [label])
+        self.assertEqual(apply._rollback_drift({"auto": row}, [change]), [])
+
+    def test_a_default_that_stays_changed_is_not_reported_as_rolled_back(self):
+        # Forward verification fails on the input cap, the rollback restores
+        # every checked field except one default: apply() must say the
+        # rollback could not be verified, never plain "rolled back".
+        class KeepsDefault(FakeClient):
+            def __init__(self, rows, keep):
+                super().__init__(rows)
+                self.keep = keep
+
+            def patch(self, path, body):
+                params = copy.deepcopy(body.get("litellm_params") or {})
+                if params.get("complexity_router_default_model") == "new":
+                    # Forward patch: everything lands except the input cap.
+                    body = {"litellm_params": params}
+                else:
+                    # Rollback patch: the old default does not come back.
+                    if self.keep == "nested":
+                        params["complexity_router_config"]["default_model"] = "new"
+                    else:
+                        params["complexity_router_default_model"] = "new"
+                    body = {**body, "litellm_params": params}
+                super().patch(path, body)
+
+        for keep, label in (
+            ("nested", "auto:default_model"),
+            ("root", "auto:complexity_router_default_model"),
+        ):
+            with self.subTest(keep=keep):
+                row, change = self.default_change()
+                client = KeepsDefault([row], keep)
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"verification failed \(auto:max_input_tokens\); "
+                    r"rollback could not be verified \(" + label + r"\)",
+                ):
+                    apply.apply(client, [change])
+
+    def test_a_fully_restored_default_is_still_reported_as_rolled_back(self):
+        class DropsCap(FakeClient):
+            def patch(self, path, body):
+                if "litellm_params" in body and (
+                    body["litellm_params"].get("complexity_router_default_model") == "new"
+                ):
+                    body = {"litellm_params": body["litellm_params"]}
+                super().patch(path, body)
+
+        row, change = self.default_change()
+        with self.assertRaisesRegex(RuntimeError, r"auto:max_input_tokens\); rolled back$"):
+            apply.apply(DropsCap([row]), [change])
+        self.assertEqual(row["litellm_params"]["complexity_router_default_model"], "old")
+        self.assertEqual(
+            row["litellm_params"]["complexity_router_config"]["default_model"], "old"
+        )
 
 
 class DecisionClassifierPlanTest(unittest.TestCase):
@@ -1383,3 +1637,7 @@ class TierFallbackTest(unittest.TestCase):
         integrity = apply.tier_integrity(rows)
         self.assertIn("smart-pool", integrity["routers"])
         self.assertTrue(integrity["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
