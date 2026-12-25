@@ -148,10 +148,6 @@ class Goal:
         self.risk = [
             None if missed else value for value, missed in zip(risk, risk_missing)
         ]
-        # Keep the candidate positions that are missing, not a collapsed set of
-        # booleans: set() keeps only True/False and loses which candidates
-        # had no reading.
-        self.risk_missing = {i for i, missed in enumerate(risk_missing) if missed}
         for required, missing in (
             (self.require_tools, tool_missing),
             (self.require_reasoning, reasoning_missing),

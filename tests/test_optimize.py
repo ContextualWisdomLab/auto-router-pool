@@ -335,6 +335,17 @@ class PoolTest(unittest.TestCase):
         picked = optimize.choose_pool({"primary": unmeasured})
         self.assertEqual(picked, {"primary": "new"})
 
+    def test_unmeasured_risk_reading_beats_measured_weak_without_a_pin(self):
+        # ``None`` (unmeasured, scores strong) must win a cost tie against a
+        # measured weak provider (risk 0.0) with no pin forcing either answer.
+        unmeasured_vs_weak = goal(
+            names=["new", "kimi"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[None, 0.0],
+        )
+        picked = optimize.choose_pool({"primary": unmeasured_vs_weak})
+        self.assertEqual(picked, {"primary": "new"})
+
     def test_the_exploration_slot_takes_an_unmeasured_candidate(self):
         # The measured model is cheaper and better scored, so it would win the
         # objective; the reserve constraint is what sends the runner-up to the
