@@ -56,6 +56,15 @@ OP_OUTPUT = {
     VIDEOS: VIDEO,
 }
 
+# Image operations a deployment may name beside chat. On such a deployment an
+# ``image`` request parameter can be the generation or edit input, so it is no
+# evidence that chat accepts an image.
+IMAGE_ENDPOINTS = frozenset({IMAGES, "/v1/images/edits", "/v1/images/variations"})
+# Image operation modes in the pinned engine's price map. ``image_edit`` is not
+# in ``MODE_ENDPOINTS`` on purpose: an edit model cannot serve the generation
+# operation, but its mode still names an image operation.
+IMAGE_MODES = frozenset({"image_generation", "image", "image_edit"})
+
 MODE_ENDPOINTS = {
     "chat": CHAT,
     "embedding": EMBEDDINGS,
@@ -187,6 +196,40 @@ def advertised_claim(info: dict) -> dict | None:
     return None
 
 
+def supports_vision(info: dict) -> bool:
+    """Whether deployment metadata declares image/vision input support.
+
+    ``supports_vision is True`` or ``image`` in ``input_modalities`` is direct
+    evidence. An ``image`` token in ``supported_parameters`` or
+    ``supported_openai_params`` is secondary evidence of chat image input only:
+    it counts when the flag is not explicitly ``False``, no input modality is
+    declared, the deployment serves chat, and it names no image generation or
+    edit endpoint or mode, where the same token can be that operation's input
+    rather than a vision input.
+    """
+    def tokens(key: str) -> set[str]:
+        """Normalised lower-cased items from one list-valued metadata field."""
+        values = info.get(key)
+        if not isinstance(values, (list, tuple, set)):
+            return set()
+        return {str(item).strip().lower() for item in values if item}
+
+    flag = info.get("supports_vision")
+    if flag is True or IMAGE in tokens("input_modalities"):
+        return True
+    operations = _endpoints(info)
+    if (
+        flag is False
+        or info.get("input_modalities")
+        or CHAT not in operations
+        or IMAGES in operations
+        or IMAGE_ENDPOINTS & tokens("supported_endpoints")
+        or str(info.get("mode") or "").strip().lower() in IMAGE_MODES
+    ):
+        return False
+    return IMAGE in tokens("supported_parameters") | tokens("supported_openai_params")
+
+
 def deployment(row: dict) -> dict:
     """Output and tool evidence for one registered deployment row.
 
@@ -227,14 +270,7 @@ def deployment(row: dict) -> dict:
     return {
         "deployment": identifier,
         "blocked": blocked,
-        "vision": bool(
-            info.get("supports_vision") is True
-            or "image" in {
-                str(item).strip().lower()
-                for item in (info.get("input_modalities") or [])
-                if item
-            }
-        ),
+        "vision": supports_vision(info),
         "operations": operations,
         "tools": tools,
         "reasoning": reasoning_status,

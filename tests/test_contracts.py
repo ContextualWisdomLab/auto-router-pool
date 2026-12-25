@@ -69,6 +69,117 @@ class OutputContractTest(unittest.TestCase):
         reasons = contracts.verdict(contracts.text(vision=True), inventory["plain"])
         self.assertEqual(reasons, ["vision_unsupported:chat-1"])
 
+    def test_vision_contract_accepts_explicit_image_parameter(self):
+        for key in ("supported_parameters", "supported_openai_params"):
+            with self.subTest(key=key):
+                inventory = contracts.inventory([row("vision", "chat-1", mode="chat", **{key: ["image"]})])
+                self.assertEqual(
+                    contracts.verdict(contracts.text(vision=True), inventory["vision"]), []
+                )
+
+    def test_image_parameter_counts_when_vision_and_modalities_are_unstated(self):
+        # Secondary evidence fills a blank: no flag and no declared input
+        # modality, so the explicit ``image`` parameter is what is known.
+        for stated in ({}, {"supports_vision": None}, {"input_modalities": []}):
+            with self.subTest(stated=stated):
+                inventory = contracts.inventory([
+                    row("vision", "chat-1", mode="chat", supported_openai_params=["image"], **stated),
+                ])
+                self.assertTrue(inventory["vision"]["deployments"][0]["vision"])
+
+    def test_explicit_no_vision_declaration_beats_image_parameter(self):
+        # Each guard alone must hold the declaration: an explicit ``False`` and
+        # a declared text-only input are stronger than a parameter token.
+        for stated in (
+            {"supports_vision": False, "input_modalities": ["text"]},
+            {"supports_vision": False},
+            {"input_modalities": ["text"]},
+        ):
+            with self.subTest(stated=stated):
+                inventory = contracts.inventory([
+                    row("plain", "chat-1", mode="chat", supported_openai_params=["image"], **stated),
+                ])
+                self.assertEqual(
+                    contracts.verdict(contracts.text(vision=True), inventory["plain"]),
+                    ["vision_unsupported:chat-1"],
+                )
+
+    def test_image_endpoint_parameter_is_not_vision_evidence(self):
+        # Beside an image generation or edit endpoint the ``image`` parameter
+        # can be that operation's input, so it says nothing about chat input.
+        for mode, stated in (
+            ("chat", {"supported_endpoints": [contracts.CHAT, contracts.IMAGES]}),
+            ("chat", {"supported_endpoints": [contracts.CHAT, "/v1/images/edits"]}),
+            ("image_generation", {}),
+        ):
+            with self.subTest(mode=mode, stated=stated):
+                inventory = contracts.inventory([
+                    row("mixed", "chat-1", mode=mode,
+                        supported_openai_params=["image"], **stated),
+                ])
+                self.assertFalse(inventory["mixed"]["deployments"][0]["vision"])
+
+    def test_image_parameter_needs_a_chat_operation_and_no_image_mode(self):
+        # ``image_edit`` is a real mode in the engine's price map but has no
+        # operation mapping. Its ``image`` parameter is the edit input, and a
+        # non-chat operation has no chat image input to prove either.
+        for mode, stated in (
+            ("image_edit", {}),
+            ("IMAGE_EDIT", {"supported_endpoints": [contracts.CHAT]}),
+            ("audio_transcription", {}),
+        ):
+            with self.subTest(mode=mode, stated=stated):
+                inventory = contracts.inventory([
+                    row("edit", "edit-1", mode=mode,
+                        supported_parameters=["image"], **stated),
+                ])
+                self.assertFalse(inventory["edit"]["deployments"][0]["vision"])
+                reasons = contracts.verdict(contracts.text(vision=True), inventory["edit"])
+                assert reasons is not None
+                self.assertIn("vision_unsupported:edit-1", reasons)
+
+    def test_vision_tier_excludes_explicit_no_vision_despite_image_parameter(self):
+        # The same row shape with the declaration removed is admitted, so the
+        # exclusion is the vision contract and not the floor or the ladder.
+        cases = {
+            "declared": {"supports_vision": False, "input_modalities": ["text"]},
+            "unstated": {},
+        }
+        for label, stated in cases.items():
+            with self.subTest(label=label):
+                inventory = contracts.inventory([
+                    row("m", "chat-1", mode="chat", supported_openai_params=["image"], **stated),
+                ])
+                gaps = []
+                built = tiers.derived_tiers(
+                    "auto",
+                    {tiers.T_VISION: [("m", "high")]},
+                    {"m": ladder(60.0)},
+                    {"primary": 50.0},
+                    {"in": 24.0, "out": 6.0},
+                    lambda tier, model: True,
+                    gaps=gaps,
+                    evidence=inventory,
+                )
+                if label == "declared":
+                    self.assertNotIn(tiers.T_VISION, built)
+                    self.assertEqual(
+                        gaps[0]["contract_rejected"][0]["reasons"],
+                        ["vision_unsupported:chat-1"],
+                    )
+                else:
+                    self.assertEqual(built[tiers.T_VISION], [("m", "high")])
+                    self.assertEqual(gaps, [])
+
+    def test_vision_contract_ignores_parameters_without_image(self):
+        inventory = contracts.inventory([
+            row("plain", "chat-1", supported_parameters=["tools", "temperature"]),
+        ])
+        self.assertEqual(
+            contracts.verdict(contracts.text(vision=True), inventory["plain"]),
+            ["vision_unsupported:chat-1"],
+        )
+
     def test_vision_contract_accepts_vision_deployment(self):
         inventory = contracts.inventory([
             row("vision", "chat-1", supports_vision=True),
