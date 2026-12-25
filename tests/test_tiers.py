@@ -682,8 +682,120 @@ class ClampEffortPropertyTest(unittest.TestCase):
 
 
 
-if __name__ == "__main__":
-    unittest.main()
+class SuccessorForTierTest(unittest.TestCase):
+    def test_successor_found_when_retired_and_replacement_share_a_tier(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium"), ("replacement-model", "medium")],
+            "T_CODE": [("other", "high")],
+        }
+        result = tiers.successor_for_tier(
+            tier_map, "retired-model", "replacement-model", retired=set(),
+        )
+        self.assertEqual(result, {"tier": "T_CHAT", "successor": "replacement-model"})
+
+    def test_no_successor_when_retired_not_in_tier(self):
+        tier_map = {
+            "T_CHAT": [("other-model", "medium")],
+        }
+        result = tiers.successor_for_tier(
+            tier_map, "retired-model", "replacement-model", retired=set(),
+        )
+        self.assertIsNone(result)
+
+    def test_no_successor_when_replacement_not_in_tier(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium"), ("other-model", "medium")],
+        }
+        result = tiers.successor_for_tier(
+            tier_map, "retired-model", "replacement-model", retired=set(),
+        )
+        self.assertIsNone(result)
+
+    def test_retired_or_replacement_retired_is_none(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium"), ("replacement-model", "medium")],
+        }
+        result = tiers.successor_for_tier(
+            tier_map, "retired-model", "replacement-model", retired={"retired-model"},
+        )
+        self.assertIsNone(result)
+
+    def test_empty_tier_map_is_none(self):
+        self.assertIsNone(tiers.successor_for_tier({}, "x", "y"))
+
+
+class ReplaceRetiredInTiersTest(unittest.TestCase):
+    def test_retired_member_replaced_by_floor_clearing_successor(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium"), ("other-model", "medium")],
+        }
+        replacements = {"retired-model": "replacement-model"}
+        ladders = {
+            "replacement-model": {
+                "medium": {"index": 60.0, "in": 1, "out": 1},
+            },
+        }
+        out = tiers.replace_retired_in_tiers(
+            tier_map, replacements, retired={"retired-model"},
+            floors={"T_CHAT": 50.0}, ladders=ladders,
+        )
+        self.assertEqual(out["T_CHAT"], [("replacement-model", "medium"), ("other-model", "medium")])
+
+    def test_retired_member_dropped_when_successor_below_floor(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium")],
+        }
+        replacements = {"retired-model": "replacement-model"}
+        ladders = {
+            "replacement-model": {
+                "medium": {"index": 40.0, "in": 1, "out": 1},
+            },
+        }
+        out = tiers.replace_retired_in_tiers(
+            tier_map, replacements, retired={"retired-model"},
+            floors={"T_CHAT": 50.0}, ladders=ladders,
+        )
+        self.assertEqual(out, {})
+
+    def test_retired_member_dropped_when_successor_retired(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium")],
+        }
+        replacements = {"retired-model": "also-retired"}
+        out = tiers.replace_retired_in_tiers(
+            tier_map, replacements, retired={"retired-model", "also-retired"},
+        )
+        self.assertEqual(out, {})
+
+    def test_retired_member_kept_when_no_floor_or_ladders(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium")],
+        }
+        replacements = {"retired-model": "replacement-model"}
+        out = tiers.replace_retired_in_tiers(
+            tier_map, replacements, retired={"retired-model"},
+        )
+        self.assertEqual(out["T_CHAT"], [("replacement-model", "medium")])
+
+    def test_duplicate_successor_deduplicated(self):
+        tier_map = {
+            "T_CHAT": [("retired-model", "medium"), ("replacement-model", "medium")],
+        }
+        replacements = {"retired-model": "replacement-model"}
+        out = tiers.replace_retired_in_tiers(
+            tier_map, replacements, retired={"retired-model"},
+        )
+        self.assertEqual(out["T_CHAT"], [("replacement-model", "medium")])
+
+    def test_empty_tier_map(self):
+        self.assertEqual(tiers.replace_retired_in_tiers({}, {}), {})
+
+    def test_no_replacements_returns_tier_map(self):
+        tier_map = {"T_CHAT": [("model-a", "medium")]}
+        self.assertEqual(
+            tiers.replace_retired_in_tiers(tier_map, {}, retired=set()),
+            tier_map,
+        )
 
 
 class CheapFirstTest(unittest.TestCase):
@@ -884,3 +996,7 @@ class ExplorationSlotTest(unittest.TestCase):
                 micro=("tiny",),
             )
         self.assertEqual(out[tiers.T_SIMPLE][0], ("tiny", "low"))
+
+
+if __name__ == "__main__":
+    unittest.main()
