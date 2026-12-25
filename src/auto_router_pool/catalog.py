@@ -548,6 +548,13 @@ def _within_removed_ttl(stamp, moment: datetime) -> bool:
     return (moment - when).total_seconds() < REMOVED_TTL_HOURS * 3600
 
 
+def _unparsed_endpoint(text: str) -> str:
+    """Identity for an api_base that cannot be reduced safely, without echoing it."""
+
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return "unparsed-sha256-" + digest[:16]
+
+
 def _public_endpoint(api_base) -> str:
     """``api_base`` reduced to scheme, host, port and a digest of its path.
 
@@ -566,10 +573,10 @@ def _public_endpoint(api_base) -> str:
         host = parts.hostname or ""
         port = parts.port
     except ValueError:
-        return ""
+        return _unparsed_endpoint(text)
     if not parts.scheme or not host:
-        # Not a URL we can reduce safely; never echo the raw value.
-        return ""
+        # Not a URL we can reduce safely; keep it distinct without echoing it.
+        return _unparsed_endpoint(text)
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:
         netloc = f"{netloc}:{port}"
@@ -578,6 +585,9 @@ def _public_endpoint(api_base) -> str:
     if path:
         digest = hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()
         endpoint = f"{endpoint}/path-sha256-{digest[:16]}"
+    if parts.query:
+        digest = hashlib.sha256(parts.query.encode("utf-8", "surrogatepass")).hexdigest()
+        endpoint = f"{endpoint}?query-sha256-{digest[:16]}"
     return endpoint
 
 

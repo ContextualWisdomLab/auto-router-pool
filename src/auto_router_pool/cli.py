@@ -1349,9 +1349,15 @@ def _run_locked(args, settings: Settings) -> int:
         )
         if args.apply and purge_report.get("removed"):
             # Re-read after deletions so the rest of this run plans against the
-            # registry as it now is. If /model/info fails transiently, keep the
-            # pre-purge snapshot minus confirmed deletions instead of replacing
-            # ``rows`` with ``[]`` (which would make discovery recreate everything).
+            # registry as it now is. A confirmed deletion stays excluded from the
+            # rest of this run whether /model/info re-reads or not: a replica
+            # can still list the deleted row right after its own readback, and
+            # that row must not be planned or routed again this tick.
+            deleted_ids = {
+                str(item.get("deployment"))
+                for item in purge_report.get("removed") or []
+                if item.get("deployment")
+            }
             fresh = litellm.get("/model/info")
             fresh_rows = fresh.get("data") if isinstance(fresh, dict) else None
             if (
@@ -1359,13 +1365,12 @@ def _run_locked(args, settings: Settings) -> int:
                 and fresh.get("error_status") is None
                 and isinstance(fresh_rows, list)
             ):
-                rows = [row for row in fresh_rows if isinstance(row, dict)]
+                rows = [
+                    row for row in fresh_rows
+                    if isinstance(row, dict)
+                    and str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
+                ]
             else:
-                deleted_ids = {
-                    str(item.get("deployment"))
-                    for item in purge_report.get("removed") or []
-                    if item.get("deployment")
-                }
                 rows = [
                     row for row in rows
                     if str((row.get("model_info") or {}).get("id") or "") not in deleted_ids

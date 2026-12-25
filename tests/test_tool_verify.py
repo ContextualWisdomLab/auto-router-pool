@@ -712,6 +712,20 @@ class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
         answer = client_mod.probe_tool_roundtrip(Reject(), "gpt")
         self.assertNotEqual(answer.get("cause"), "model_not_found")
 
+    def test_error_message_extracts_nested_detail_strings_not_their_repr(self):
+        from auto_router_pool import client as client_mod
+        # A parameter rejection nested in detail[].msg must not read as a
+        # withdrawal just because Python escapes the quotes on str().
+        body = {"detail": [{"msg": "invalid model: 'tool_choice' is not supported for \"gpt\""}]}
+        self.assertEqual(
+            client_mod.error_message(body),
+            "invalid model: 'tool_choice' is not supported for \"gpt\"",
+        )
+        self.assertFalse(client_mod._is_model_gone_body(body))
+        # A real withdrawal in a nested detail field still withdraws.
+        body2 = {"detail": [{"message": "model_not_found"}]}
+        self.assertTrue(client_mod._is_model_gone_body(body2))
+
     def test_stale_readback_sleeps_between_retries_and_reports_stale_error(self):
         rows = [{
             "model_name": "stale",
