@@ -653,15 +653,29 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
             name in scores and scores[name] >= value
             for name, value in (quality_floors or {}).items()
         )
-    rungs = [
-        rung for model in models
-        if model not in blocked and not (admit is not None and admit(model))
-        for rung in _rungs((ladders or {}).get(model) or {})
-        if all(name in _scores(rung) for name in dimensions)
-        and clears(rung)
-        and (rung.get("price_measured", True) or model in free)
-    ]
-    if not rungs:
+    measured: list[tuple[str, dict]] = []
+    blocked_reasons: dict[str, set[str]] = {}
+    for model in models:
+        if model in blocked:
+            continue
+        if admit is not None and admit(model):
+            continue
+        for rung in _rungs((ladders or {}).get(model) or {}):
+            if not all(name in _scores(rung) for name in dimensions):
+                continue
+            if not (rung.get("price_measured", True) or model in free):
+                continue
+            measured.append((model, rung))
+            if not clears(rung):
+                scores = _scores(rung)
+                failed = sorted({
+                    f"quality_floor:{name}"
+                    for name, value in (quality_floors or {}).items()
+                    if name not in scores or scores[name] < value
+                })
+                blocked_reasons.setdefault(model, set()).update(failed)
+    rungs = [rung for model, rung in measured if model not in blocked_reasons]
+    if not measured:
         if relaxations is not None:
             relaxations.append({
                 "program": "tier_membership", "router": router, "tier": tier,
@@ -673,6 +687,24 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
                     "constraint": "no_measurable_rung",
                     "short_by": max(0, _POLICY.tier_min_members - len(kept)),
                     "reasons": ["no_measurable_rung"],
+                }],
+            })
+        return kept
+    if not rungs:
+        if relaxations is not None:
+            relaxations.append({
+                "program": "tier_membership", "router": router, "tier": tier,
+                "role": "frontier", "status": "unrelaxable",
+                "want": _POLICY.tier_min_members,
+                "members": [model for model, _ in kept],
+                "relaxed": [],
+                "unrelaxable": [{
+                    "constraint": "quality_floor",
+                    "short_by": max(0, _POLICY.tier_min_members - len(kept)),
+                    "reasons": sorted({
+                        reason for reasons in blocked_reasons.values()
+                        for reason in reasons
+                    }) or ["quality_floor"],
                 }],
             })
         return kept

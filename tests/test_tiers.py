@@ -926,6 +926,31 @@ class FrontierRelaxationTest(unittest.TestCase):
         self.assertEqual(receipt["unrelaxable"][0]["reasons"], ["no_measurable_rung"])
         self.assertEqual(receipt["unrelaxable"][0]["short_by"], 2)
 
+    def test_relax_top_names_quality_floors_when_they_block_every_rung(self):
+        # Both candidates measure the frontier dimension but fail the operator
+        # floor, so the receipt names quality_floor:code, not a missing
+        # measurement.
+        ladders = {
+            "low1": {"max": {"index": 60.0, "in": 1, "out": 1,
+                             "dims": {"code": 1.0}}},
+            "low2": {"max": {"index": 55.0, "in": 1, "out": 1,
+                             "dims": {"code": 2.0}}},
+        }
+        relaxations = []
+        kept = tiers._relax_top(
+            ["low1", "low2"], ladders, None, None, (), ("code",), "auto",
+            tiers.FRONTIER, None, (), None, None, relaxations, [],
+            quality_floors={"code": 5.0},
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(len(relaxations), 1)
+        receipt = relaxations[0]
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertEqual(
+            receipt["unrelaxable"][0]["reasons"], ["quality_floor:code"],
+        )
+        self.assertEqual(receipt["unrelaxable"][0]["short_by"], 2)
+
     def test_relax_top_milp_failure_still_reports_unresolved_receipt(self):
         # When the MILP cannot run, the relaxed tier still surfaces an
         # unresolved receipt instead of disappearing from the report.
