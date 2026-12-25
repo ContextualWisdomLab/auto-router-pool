@@ -300,6 +300,49 @@ class PlanTest(unittest.TestCase):
         rows = [router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         self.assertEqual(apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small"), [])
 
+    def test_a_retired_live_default_is_replaced_without_other_changes(self):
+        tier_map = {tiers.T_SIMPLE: [("small", "low")]}
+        for key in ("default_model", "complexity_router_default_model"):
+            with self.subTest(key=key):
+                row = router("auto", 131072, tier_map)
+                if key == "default_model":
+                    row["litellm_params"]["complexity_router_config"][key] = "old"
+                else:
+                    row["litellm_params"][key] = "old"
+                rows = [row, model("small", 131072)]
+                # An admissible incumbent is kept: a default-only difference is
+                # not a change unless the live default is retired.
+                self.assertEqual(apply.plan(rows, {"auto": tier_map}, "small"), [])
+                changes = apply.plan(rows, {"auto": tier_map}, "small", retired={"old"})
+                self.assertEqual(len(changes), 1)
+                self.assertEqual(changes[0]["config"]["default_model"], "small")
+                self.assertEqual(
+                    changes[0]["litellm_params"]["complexity_router_default_model"], "small")
+        # The program's own choice is never "retired drift" against itself.
+        rows = [router("auto", 131072, tier_map, default="small"), model("small", 131072)]
+        self.assertEqual(apply.plan(rows, {"auto": tier_map}, "small", retired={"small"}), [])
+
+    def test_a_retired_default_is_not_retained_when_no_default_is_admissible(self):
+        """With no admissible default, only an admissible incumbent may stay live."""
+        tier_map = {tiers.T_SIMPLE: [("small", "low")]}
+        for key in ("default_model", "complexity_router_default_model"):
+            with self.subTest(key=key):
+                row = router("auto", 131072, tier_map)
+                if key == "default_model":
+                    row["litellm_params"]["complexity_router_config"][key] = "old"
+                else:
+                    row["litellm_params"]["complexity_router_config"]["default_model"] = "small"
+                    row["litellm_params"][key] = "old"
+                rows = [row, model("small", 131072), model("old", 131072, mode="chat")]
+                refused = {}
+                self.assertEqual(apply.plan(rows, {"auto": tier_map}, None, refused=refused), [])
+                self.assertEqual(refused, {})
+                changes = apply.plan(rows, {"auto": tier_map}, None, refused=refused,
+                                     retired={"old"})
+                self.assertEqual(changes, [])
+                self.assertEqual(refused["auto"]["reason"], "default_violates_hard_rows")
+                self.assertIn("retired:old", refused["auto"]["violations"])
+
     def test_context_compaction_model_is_unpinned(self):
         row = router("auto", 131072, {tiers.T_SIMPLE: [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["context_compaction"] = {

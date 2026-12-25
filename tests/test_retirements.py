@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
@@ -51,11 +52,75 @@ class NoticeParsingTest(unittest.TestCase):
             self.assertEqual(notice["source_url"], "https://provider.example/lifecycle")
             self.assertNotIn("retires_at", notice)
             self.assertEqual(retirements.retired_now(home, date(2026, 12, 14)), set())
-            retirements.absorb(home, [{"provider": "litellm", "notices": notices}])
+            retirements.absorb(home, [{"provider": "litellm", "notices": notices}],
+                               trusted_source=retirements.LITELLM_CATALOG_URL)
             lifecycle = retirements.report(home, date(2026, 12, 14))
             self.assertEqual(lifecycle["deprecated"][0]["deprecated_at"], "2027-02-01")
             self.assertEqual(lifecycle["deprecated"][0]["source_url"],
                              "https://provider.example/lifecycle")
+
+    def test_catalogue_source_requires_tls_default_port_and_provider(self):
+        item = {"notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([{**item, "provider": "openai", "api_base": "http://api.openai.com/v1"}]), [])
+        self.assertEqual(retirements.collect([{**item, "provider": "openai", "api_base": "https://api.openai.com:8443/v1"}]), [])
+        self.assertEqual(retirements.collect([{**item, "api_base": "https://evil.example/v1"}]), [])
+
+    def test_catalogue_source_accepts_scoped_azure_and_google_alias(self):
+        azure = {"provider": "azure", "api_base": "https://contoso.openai.azure.com/v1",
+                 "notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        google = {"provider": "google_ai_studio", "api_base": "https://generativelanguage.googleapis.com/v1",
+                  "notices": [{"model": "g", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([azure])[0]["source"], "azure")
+        self.assertEqual(retirements.collect([google])[0]["source"], "gemini")
+        lookalike = {**azure, "api_base": "https://contoso.openai.azure.com.example/v1"}
+        self.assertEqual(retirements.collect([lookalike]), [])
+
+    def test_litellm_requires_pinned_source_authority(self):
+        record = {"provider": "litellm", "api_base": "https://evil.example/v1",
+                  "notices": [{"model": "m", "retires_at": "2027-01-01"}]}
+        self.assertEqual(retirements.collect([record]), [])
+        self.assertEqual(retirements.collect([record], trusted_source=retirements.LITELLM_CATALOG_URL)[0]["source"], "litellm")
+
+    def test_litellm_catalogue_rejects_cross_authority_redirect_without_caching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            handler = retirements._PinnedRedirectHandler()
+            request = retirements.urllib.request.Request(retirements.LITELLM_CATALOG_URL)
+            with self.assertRaisesRegex(ValueError, "another authority"):
+                handler.redirect_request(
+                    request, mock.Mock(), 302, "Found", mock.Mock(),
+                    "https://attacker.example/catalog.json",
+                )
+            # Explicit :0 must never coerce to default :443, while explicit :443 matches omitted port.
+            self.assertTrue(
+                retirements._same_authority(
+                    "https://raw.githubusercontent.com/a.json",
+                    "https://raw.githubusercontent.com:443/b.json",
+                )
+            )
+            self.assertFalse(
+                retirements._same_authority(
+                    "https://raw.githubusercontent.com/a.json",
+                    "https://raw.githubusercontent.com:0/b.json",
+                )
+            )
+            with mock.patch.object(retirements.urllib.request, "build_opener") as build:
+                opener = build.return_value
+                opener.open.side_effect = ValueError("redirect rejected")
+                report = retirements.litellm_catalog_notices(home, now=100)
+            self.assertIn("error", report)
+            self.assertFalse((home / retirements.LITELLM_CATALOG_CACHE).exists())
+
+    def test_blank_provider_canonical_openai_notice_reaches_retirement_ledger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            discovered = [{
+                "api_base": "https://api.openai.com/v1",
+                "notices": [{"model": "gpt-retired", "retires_at": "2026-01-01"}],
+            }]
+            result = retirements.absorb(home, discovered, now="2025-12-01T00:00:00+00:00")
+            self.assertEqual(result["recorded"], 1)
+            self.assertIn("gpt-retired", retirements.retired_now(home, date(2026, 2, 1)))
 
     def test_litellm_catalogue_empty_response_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -291,9 +356,9 @@ class ReplacementSuggestionTest(unittest.TestCase):
 
 class RedirectTest(unittest.TestCase):
     @staticmethod
-    def row(name, identifier, mode="chat"):
+    def row(name, identifier, mode="chat", **info):
         return {"model_name": name, "litellm_params": {"model": f"openai/{name}"},
-                "model_info": {"id": identifier, "mode": mode}}
+                "model_info": {"id": identifier, "mode": mode, **info}}
 
     def expired(self, model, replacement=None, suggestion=None):
         record = {"model": model}
@@ -353,6 +418,49 @@ class RedirectTest(unittest.TestCase):
         )
         self.assertEqual(plan["aliases"], {"a": "c", "b": "c"})
 
+    def test_a_chain_never_aliases_onto_a_contract_the_source_did_not_serve(self):
+        # b's own successor was recorded against b, not a: a multi-hop target
+        # must still honour a's output, tools, context and reasoning contract,
+        # and a source with no remaining row cannot show compatibility at all.
+        tools = {"tool_calling": {"status": "supported", "verified": True}}
+        cases = {
+            "output": ([self.row("a", "1"), self.row("b", "2"),
+                        self.row("c", "3", mode="image_generation")]),
+            "tools": ([self.row("a", "1", **tools), self.row("b", "2", **tools),
+                       self.row("c", "3")]),
+            "context": ([self.row("a", "1", max_input_tokens=400000),
+                         self.row("b", "2", max_input_tokens=400000),
+                         self.row("c", "3", max_input_tokens=8192)]),
+            "reasoning": ([self.row("a", "1", supports_reasoning=True),
+                           self.row("b", "2", supports_reasoning=True),
+                           self.row("c", "3", supports_reasoning=False)]),
+            "advertised_tools": ([self.row("a", "1", supports_function_calling=True),
+                                  self.row("b", "2", supports_function_calling=True),
+                                  self.row("c", "3")]),
+            "no_source_evidence": ([self.row("b", "2"), self.row("c", "3")]),
+        }
+        report = {"expired": [self.expired("a", "b"), self.expired("b", "c")]}
+        for label, rows in cases.items():
+            with self.subTest(contract=label):
+                plan = retirements.redirect_plan(
+                    report, rows, {"a", "b"}, removed_ids={"1", "2"}, existing={},
+                )
+                self.assertNotIn("a", plan["aliases"])
+                self.assertIn({"from": "a", "action": "no_replacement"}, plan["actions"])
+
+    def test_a_chain_whose_target_honours_the_source_contract_is_kept(self):
+        tools = {"tool_calling": {"status": "supported", "verified": True}}
+        rows = [
+            self.row("a", "1", max_input_tokens=200000, supports_reasoning=True, **tools),
+            self.row("b", "2", max_input_tokens=200000, supports_reasoning=True, **tools),
+            self.row("c", "3", max_input_tokens=400000, supports_reasoning=True, **tools),
+        ]
+        report = {"expired": [self.expired("a", "b"), self.expired("b", "c")]}
+        plan = retirements.redirect_plan(
+            report, rows, {"a", "b"}, removed_ids={"1", "2"}, existing={},
+        )
+        self.assertEqual(plan["aliases"], {"a": "c", "b": "c"})
+
     def test_alias_expansion_does_not_count_as_a_surviving_group(self):
         rows = [self.row("gpt-4", "sol-1"), self.row("gpt-5.6-sol", "sol-1")]
         plan = retirements.redirect_plan(
@@ -390,12 +498,25 @@ class RedirectTest(unittest.TestCase):
     def test_a_saved_chain_is_followed_to_its_end(self):
         # Both hops were recorded before their deployments were deleted, so the
         # records are gone and only the saved decisions remain.
+        # b's own saved hop still resolves; a's second hop was chosen for b, and
+        # with a's rows gone nothing shows c serves a's contract (ADR 0010).
         rows = [self.row("c", "3")]
         plan = retirements.redirect_plan(
             {"expired": []}, rows, {"a", "b"}, removed_ids={"1", "2"},
             existing={}, saved={"a": "b", "b": "c"},
         )
-        self.assertEqual(plan["aliases"]["a"], "c")
+        self.assertEqual(plan["aliases"], {"b": "c"})
+        self.assertIn({"from": "a", "action": "no_replacement"}, plan["actions"])
+
+    def test_a_saved_chain_resolves_while_the_source_rows_show_compatibility(self):
+        # The tick that deletes a still reads its rows: the chain is judged
+        # against them, and a compatible end is aliased.
+        rows = [self.row("a", "1"), self.row("b", "2"), self.row("c", "3")]
+        plan = retirements.redirect_plan(
+            {"expired": []}, rows, {"a", "b"}, removed_ids={"1", "2"},
+            existing={}, saved={"a": "b", "b": "c"},
+        )
+        self.assertEqual(plan["aliases"], {"a": "c", "b": "c"})
 
     def test_a_saved_target_that_is_now_blocked_is_not_aliased(self):
         rows = [{"model_name": "gpt-6-luna",

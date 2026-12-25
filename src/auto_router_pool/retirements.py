@@ -33,10 +33,11 @@ import os
 import re
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import jsonstore
+from . import contracts, jsonstore
 
 LEDGER_FILE = "model-retirements.json"
 DECLARED_FILE = "auto-pool-retirements.json"
@@ -175,20 +176,97 @@ def notice_from_item(item: dict) -> dict:
     return notice
 
 
-def collect(discovered) -> list[dict]:
+def _catalogue_source(record: dict, *, trusted_source: str | None = None) -> str | None:
+    """Trust lifecycle evidence only from a call-site-approved catalogue origin."""
+    raw_provider = record.get("provider")
+    provider = (raw_provider.strip().lower().replace("-", "_")
+                if isinstance(raw_provider, str) else "")
+    # LiteLLM's metadata is authoritative only when this function's caller
+    # proves it came from the pinned official fetch, never from a record label.
+    if provider == "litellm":
+        return provider if trusted_source == LITELLM_CATALOG_URL else None
+    if provider == "google_ai_studio":
+        provider = "gemini"
+    base = record.get("api_base")
+    # Provider-confirmed discovery records may omit transport metadata.
+    if base is None:
+        return provider if provider in {"openai", "anthropic", "gemini", "azure", "azure_openai"} else None
+    if not isinstance(base, str) or not base.strip():
+        return None
+    try:
+        parsed = urllib.parse.urlparse(base)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except (ValueError, UnicodeError):
+        return None
+    if (parsed.scheme.lower() != "https" or port not in (None, 443)
+            or parsed.username is not None or parsed.password is not None):
+        return None
+    canonical = {
+        "openai": {"api.openai.com"},
+        "anthropic": {"api.anthropic.com"},
+        "gemini": {"generativelanguage.googleapis.com"},
+    }
+    if provider in {"azure", "azure_openai"}:
+        # Azure uses resource-scoped hosts; the suffix boundary prevents
+        # attacker-controlled ``openai.azure.com.example`` lookalikes.
+        if any(host.endswith("." + suffix) for suffix in
+               ("openai.azure.com", "services.ai.azure.com")):
+            return provider
+        return None
+    # A blank provider is acceptable only when the TLS origin independently
+    # identifies a canonical provider; arbitrary endpoints still fail closed.
+    if not provider:
+        for candidate, hosts in canonical.items():
+            if host in hosts:
+                return candidate
+        return None
+    return provider if host in canonical.get(provider, set()) else None
+
+
+def _same_authority(left: str, right: str) -> bool:
+    """Compare URL authorities while treating an omitted HTTPS port as 443."""
+    try:
+        a, b = urllib.parse.urlparse(left), urllib.parse.urlparse(right)
+        if a.scheme.lower() != b.scheme.lower() or a.username or a.password or b.username or b.password:
+            return False
+        a_port = a.port if a.port is not None else (443 if a.scheme.lower() == "https" else None)
+        b_port = b.port if b.port is not None else (443 if b.scheme.lower() == "https" else None)
+        return (
+            (a.hostname or "").lower().rstrip(".") == (b.hostname or "").lower().rstrip(".")
+            and a_port == b_port
+        )
+    except (ValueError, UnicodeError):
+        return False
+
+
+class _PinnedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that would make pinned catalogue data untrusted."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_authority(req.full_url, newurl):
+            raise ValueError("LiteLLM catalogue redirected to another authority")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def collect(discovered, *, trusted_source: str | None = None) -> list[dict]:
     """Notices from credential catalogue discovery records."""
     notices: list[dict] = []
     for record in discovered or []:
         if not isinstance(record, dict) or record.get("error"):
             continue
-        provider = str(record.get("provider") or "").strip().lower()
+        provider = _catalogue_source(record, trusted_source=trusted_source)
+        if provider is None:
+            continue
         for item in record.get("notices") or []:
             if not isinstance(item, dict):
                 continue
             model = str(item.get("model") or "").strip()
             if not model or len(model) > 256:
                 continue
-            notice = {"model": model, "source": provider or "credential"}
+            notice = {"model": model}
+            if provider:
+                notice["source"] = provider
             for key in ("retires_at", "deprecated_at", "stage", "replacement", "source_url"):
                 value = item.get(key)
                 if isinstance(value, str) and value.strip():
@@ -294,9 +372,10 @@ def merge(entries: dict, notices: list[dict], now: str) -> int:
     return added
 
 
-def absorb(home: Path, discovered, now: str | None = None) -> dict:
-    """Record the notices a catalogue discovery just published."""
-    notices = collect(discovered)
+def absorb(home: Path, discovered, now: str | None = None,
+           *, trusted_source: str | None = None) -> dict:
+    """Record notices from a discovery with explicitly bound provenance."""
+    notices = collect(discovered, trusted_source=trusted_source)
     if not notices:
         return {"recorded": 0, "added": 0, "tracked": len(load_ledger(home / LEDGER_FILE)["models"])}
     stamp = now or datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -613,6 +692,70 @@ def _successor(record: dict, saved: dict | None = None) -> str | None:
     return (saved or {}).get(str(record.get("model") or ""))
 
 
+def _window(info: dict) -> int | None:
+    """A deployment's stated input window, or ``None`` when it states none."""
+    value = info.get("max_input_tokens")
+    return value if type(value) is int and value > 0 else None
+
+
+def _chain_compatible(source: str, target: str, rows: list[dict],
+                      alias_names: set[str], removed: set[str]) -> bool:
+    """Whether ``target`` still serves the contract ``source`` served.
+
+    A successor recorded for an intermediate hop was judged against that hop,
+    not against ``source``. Compatibility is shown only from ``source``'s own
+    rows -- alias projections repeat another group's deployment -- so a source
+    with no row left cannot show it. The target's serving deployments must give
+    every operation and output family the source gave, tool calls and reasoning
+    when the source took them, and an input window at least as large.
+    """
+    served = [
+        contracts.deployment(row) for row in rows
+        if str(row.get("model_name") or "") == source and source not in alias_names
+    ]
+    if not served or any(
+        item.get("conflict")
+        for record in served for item in record["operations"].values()
+    ):
+        return False
+    operations = {
+        (operation, item["output"])
+        for record in served for operation, item in record["operations"].items()
+    }
+    if not operations:
+        return False
+    tools = any(
+        record["tools"] == contracts.SUPPORTED
+        or record["tool_evidence"] == contracts.ADVERTISED
+        for record in served
+    )
+    reasoning = any(record["reasoning"] == contracts.SUPPORTED for record in served)
+    target_rows = [
+        row for row in rows
+        if str(row.get("model_name") or "") == target
+        and (row.get("model_info") or {}).get("id") not in removed
+        and not (row.get("model_info") or {}).get("blocked")
+    ]
+    evidence = [contracts.deployment(row) for row in target_rows]
+    for operation, output in operations:
+        contract = (
+            contracts.text(tools=tools, operation=operation, reasoning=reasoning)
+            if output == contracts.TEXT else contracts.media(output, operation)
+        )
+        if not contracts.admitted(contract, {"deployments": evidence}):
+            return False
+    windows = [
+        _window(row.get("model_info") or {}) for row in rows
+        if str(row.get("model_name") or "") == source
+    ]
+    needed = max((window for window in windows if window), default=None)
+    if needed is not None and any(
+        (_window(row.get("model_info") or {}) or 0) < needed for row in target_rows
+    ):
+        return False
+    return True
+
+
 def redirect_plan(
     report: dict,
     rows: list[dict],
@@ -672,11 +815,19 @@ def redirect_plan(
         """Follow recorded successor links to a live non-retired group, rejecting cycles."""
         seen = {name}
         target = _successor(by_model.get(name) or {"model": name}, saved)
+        hops = 1
         while target:
             if target in seen:
                 return None
             seen.add(target)
             if target not in retired and target in alive:
+                # Past the first hop the successor was chosen for another
+                # model: without contract evidence for ``name`` it stays
+                # ``no_replacement`` rather than a guessed alias.
+                if hops > 1 and not _chain_compatible(
+                    name, target, rows, alias_names, removed,
+                ):
+                    return None
                 return target
             # A saved decision outlives the roster it came from: the group it
             # names can be blocked or gone by the time the alias write is
@@ -686,6 +837,7 @@ def redirect_plan(
             # hop's recorded successor may itself have been recorded before its
             # deployment was deleted.
             target = _successor(by_model.get(target) or {"model": target}, saved)
+            hops += 1
         return None
 
     aliases = {
@@ -870,7 +1022,8 @@ def litellm_catalog_notices(home: Path, *, refresh: bool = False, fetcher=None,
                     LITELLM_CATALOG_URL,
                     headers={"Accept": "application/json", "User-Agent": "auto-router-pool"},
                 )
-                with urllib.request.urlopen(request, timeout=45) as response:
+                opener = urllib.request.build_opener(_PinnedRedirectHandler)
+                with opener.open(request, timeout=45) as response:
                     raw = response.read(CATALOG_MAX_BYTES + 1)
                 if len(raw) > CATALOG_MAX_BYTES:
                     raise ValueError("LiteLLM catalogue exceeds 64 MiB")
@@ -921,7 +1074,7 @@ def sync(client, rows: list[dict], home: Path, apply: bool = False,
     absorbed = absorb(home, [{
         "provider": "litellm",
         "notices": catalogue["notices"],
-    }])
+    }], trusted_source=LITELLM_CATALOG_URL)
     result = report(home, today)
     result["litellm_catalog"] = {
         key: value for key, value in catalogue.items() if key != "notices"

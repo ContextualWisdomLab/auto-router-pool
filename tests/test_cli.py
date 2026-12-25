@@ -1494,6 +1494,148 @@ class RefreshTest(unittest.TestCase):
         self.assertIn({"other": ["keep"]}, self.fallbacks)
         self.assertTrue(output["tier_fallbacks"]["pruned"])
 
+    def test_watch_plans_a_full_refresh_when_a_managed_default_is_retired(self):
+        # A default outside the prefix, retired by the legacy list, must force
+        # a full re-plan on watch: skipping on fingerprint match would keep a
+        # model no request may reach serving as the router default.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        self.assertNotEqual(cfg.get("default_model"), "legacy-default")
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        # A watch run must not take the "no catalogue change" exit while a
+        # managed router's default is retired.
+        self.assertNotEqual(output.get("skipped"), "no catalogue change")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        # Once replaced, the drift is gone: the next watch tick skips again
+        # instead of re-planning on every tick.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_apply_rewrites_a_retired_default_without_other_changes(self):
+        # apply.plan had no params_changed for a default-only change, so a
+        # retired default stayed live on a normal --apply refresh too. The first
+        # apply publishes the tiers, so only the default differs afterwards.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get(
+                "complexity_router_default_model"), "legacy-default")
+
+    def test_a_retired_default_is_replaced_when_no_candidate_meets_the_default_contract(self):
+        # With no candidate meeting the default program, the slot was
+        # infeasible and plan() retained the live default even when it was
+        # retired; the watcher then re-planned on every tick. The slot's program
+        # is relaxed instead, and every dropped constraint is reported.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        solve = cli.pick_default
+
+        def floored_infeasible(*args, **kwargs):
+            if kwargs.get("floor") is not None:
+                return "", {"basis": "infeasible", "effort": None, "index": None}
+            return solve(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "pick_default", side_effect=floored_infeasible))
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        note = output["default_model"]
+        self.assertIn(note["model"], ("pool-primary", "pool-budget"))
+        # The budget index floor is the last quality constraint dropped, and
+        # its drop is reported on its own.
+        self.assertEqual(note["relaxed"], ["quality_floors", "index_floor"])
+        self.assertEqual(note["replaces"], ["legacy-default"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_config"]["default_model"],
+            note["model"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_default_model"], note["model"])
+        # The retirement drift is gone, so the next tick takes the fast path.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_router_defaults_follow_the_router_structure_not_its_label(self):
+        def router(name):
+            return {"model_name": name, "litellm_params": {
+                "complexity_router_config": {"tiers": {}},
+                "complexity_router_default_model": "old"}}
+
+        plain = {"model_name": "pool-primary", "litellm_params": {
+            "complexity_router_default_model": "not-a-router"}}
+        for label in ("auto", "smart-pool"):
+            with self.subTest(label=label):
+                self.assertEqual(cli.router_defaults([router(label), plain]), {"old"})
+
+    def test_the_rpm_replan_still_replaces_a_retired_default(self):
+        # A written RPM limit re-selects the LLM classifier and re-plans. That
+        # second plan() call had no retirement set, so a router whose only
+        # difference was its retired default planned no change and kept it.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        calls = []
+        real_plan = cli.plan
+
+        def recording_plan(*args, **kwargs):
+            calls.append(kwargs.get("retired"))
+            return real_plan(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "plan", side_effect=recording_plan))
+        self.enterContext(mock.patch.object(cli, "apply_limits", return_value={
+            "written": [{"id": "pool-budget", "fields": {"rpm": 1000}}],
+        }))
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(output["classifier"]["type"], "llm")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls, [{"legacy-default"}, {"legacy-default"}])
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get("default_model"),
+            "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get("complexity_router_default_model"),
+            "legacy-default")
+
     def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
         self.rows.append({
             "model_name": "free-decision",

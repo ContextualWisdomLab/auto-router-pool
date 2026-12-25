@@ -362,6 +362,21 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
     return sorted(names)
 
 
+def router_defaults(rows: list[dict]) -> set[str]:
+    """Default models of the managed routers: the path an unclassified request takes."""
+    names: set[str] = set()
+    for row in rows:
+        if not is_router(row):
+            continue
+        params = row.get("litellm_params") or {}
+        config = params.get("complexity_router_config") or {}
+        for value in (config.get("default_model"),
+                      params.get("complexity_router_default_model")):
+            if value:
+                names.add(str(value))
+    return names
+
+
 def role_reasoning_evidence(rows: list[dict]) -> dict[str, float | None]:
     """Map explicit reasoning capability metadata to 1/0/unknown."""
     inventory = contracts.inventory(rows)
@@ -1670,7 +1685,11 @@ def _run_locked(args, settings: Settings) -> int:
         oauth_exhausted_groups != previous_oauth_exhausted
         or oauth_exhausted_deployments != previous_oauth_deployments
     )
-    retirement_drift = bool(excluded_models & set(selected_models(rows)))
+    # A retired default is drift too: it sits outside the tiers and the
+    # fingerprint, so only the full plan replaces it.
+    retirement_drift = bool(
+        excluded_models & (set(selected_models(rows)) | router_defaults(rows))
+    )
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
@@ -2534,21 +2553,28 @@ def _run_locked(args, settings: Settings) -> int:
     # group the tier program did not place can still be the cheapest model that
     # proves a tool round-trip, and leaving a stale tool-unverified default in
     # place would be the degraded path the contract exists to prevent.
-    default_candidates: dict[str, dict] = {}
-    for row in rows:
-        name = row.get("model_name")
-        info = row.get("model_info") or {}
-        if not name or info.get("blocked") or name in default_candidates:
-            continue
-        if info.get("mode") not in (None, "chat"):
-            continue
-        if not contracts.admitted(default_contract, capability_evidence.get(name)):
-            continue
-        default_candidates[name] = candidates.get(name) or {}
+    # A retired group is fixed at x = 0 here as in the tiers: it can neither be
+    # chosen nor replace itself.
+    def default_population(contract: dict) -> dict[str, dict]:
+        population: dict[str, dict] = {}
+        for row in rows:
+            name = row.get("model_name")
+            info = row.get("model_info") or {}
+            if (not name or info.get("blocked") or name in population
+                    or name in excluded_models):
+                continue
+            if info.get("mode") not in (None, "chat"):
+                continue
+            if not contracts.admitted(contract, capability_evidence.get(name)):
+                continue
+            population[name] = candidates.get(name) or {}
+        return population
+
+    default_preference = [primary[0], premium[0], runner_up, budget[0]]
+    default_candidates = default_population(default_contract)
     if default_candidates:
         default, default_note = pick_default(
-            rows, default_candidates,
-            [primary[0], premium[0], runner_up, budget[0]],
+            rows, default_candidates, default_preference,
             floor=budget[2], unavailable=unavailable, quality_floors=quality_floors,
         )
         if not default:
@@ -2576,6 +2602,33 @@ def _run_locked(args, settings: Settings) -> int:
             "retained": "previous_default",
             "constraint": "text+tools",
         }
+    # Retaining the live default is the answer to an infeasible slot only while
+    # that default is itself admissible. A retired one is not (x = 0), so the
+    # slot's own program is relaxed in the role order -- the per-construct
+    # quality floors, then the budget tier's index floor, then the tool
+    # requirement -- and every dropped constraint is reported. Frozen quality
+    # evidence forbids dropping a floor, so that mode stays infeasible.
+    retired_defaults = sorted(router_defaults(rows) & excluded_models)
+    if not default and retired_defaults and frozen_quality is None:
+        relaxed: list[str] = []
+        for constraint, contract, index_floor in (
+            ("quality_floors", default_contract, budget[2]),
+            ("index_floor", default_contract, None),
+            ("require_tools", contracts.text(), None),
+        ):
+            relaxed.append(constraint)
+            population = default_population(contract)
+            name, note = (pick_default(rows, population, default_preference,
+                                       floor=index_floor, unavailable=unavailable)
+                          if population else ("", {}))
+            if name:
+                default = name
+                default_note = {**note, "relaxed": list(relaxed),
+                                "replaces": retired_defaults}
+                break
+        else:
+            default_note = {**default_note, "relaxed": relaxed,
+                            "retired_default": retired_defaults}
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the
     # fallback, not the default.
@@ -2690,6 +2743,7 @@ def _run_locked(args, settings: Settings) -> int:
         rows, router_map, default, classifier,
         extras=policies(router_map, unavailable=unavailable),
         refused=refused_routers, unavailable=unavailable,
+        retired=excluded_models,
     )
     effective_tiers = effective_router_map(rows, changes)
     clock.mark("plan")
@@ -3025,6 +3079,7 @@ def _run_locked(args, settings: Settings) -> int:
                     effective_rows, router_map, default, classifier,
                     extras=policies(router_map, unavailable=unavailable),
                     refused=refused_routers, unavailable=unavailable,
+                    retired=excluded_models,
                 )
                 effective_tiers = effective_router_map(effective_rows, changes)
                 output["changed"] = len(changes)
