@@ -177,7 +177,8 @@ MODEL_GONE_MARKERS = (
 _NON_MODEL_WORDS = (
     r"(?:parameters?|field|tool|tool_choice|tools|option|argument|property|feature|setting"
     r"|capability|endpoint|schema|format|mode|type|value|header|key|id|name|temperature"
-    r"|top_p|max_tokens|config|configuration|input|request|function|functions"
+    r"|top_p|max_tokens|max_completion_tokens|response_format"
+    r"|config|configuration|input|request|function|functions"
     r"|is|are|missing|required|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
 )
 # A non-model word ends where an identifier would not continue: ``functions``
@@ -960,7 +961,7 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
                 # as a verified tool denial -- that would wrongly strip the
                 # group from tool-bearing tiers. Treat it as unproven so the
                 # deployment stays measurable and is never a deletion target.
-                message = str(first.get("error_body") or "").lower()
+                message = error_message(first.get("error_body") or "")
                 if LITELLM_BLOCK_CONDITION in message:
                     unknown = {"status": "unknown", "verified": False,
                                "method": "tool_roundtrip",
