@@ -2347,7 +2347,14 @@ def cliproxy_recovery_sweep(
         )
         if not exact:
             reason = evidence.get("reason") if isinstance(evidence, dict) else "identity_unproven"
-            rollback = client.post("/model/block", {"model_id": deployment})
+            # A malformed successful response raises inside Client, so the
+            # rollback post itself can raise; catching it keeps the re-block
+            # attempt inside the boundary instead of escaping the sweep with
+            # the deployment still unblocked.
+            try:
+                rollback = client.post("/model/block", {"model_id": deployment})
+            except Exception as error:
+                rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
             if rollback.get("error_status") is not None:
                 actions.append({
                     "model": row.get("model_name"), "deployment": deployment,
@@ -2408,7 +2415,10 @@ def cliproxy_recovery_sweep(
         except Exception as error:
             failure = f"readback_error:{type(error).__name__}"
         if failure is not None:
-            rollback = client.post("/model/block", {"model_id": deployment})
+            try:
+                rollback = client.post("/model/block", {"model_id": deployment})
+            except Exception as error:
+                rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
             rollback_detail = (
                 "reblocked" if rollback.get("error_status") is None
                 else f"reblock_{rollback['error_status']}"

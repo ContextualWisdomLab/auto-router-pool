@@ -1603,6 +1603,37 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         self.assertEqual(reset_calls, [])
         self.assertEqual(actions, [])
 
+    def test_a_malformed_block_response_does_not_escape_the_rollback(self):
+        """A failed rollback must not leave the deployment unblocked.
+
+        Client parses successful responses with json.loads and does not catch
+        decoding errors, so a malformed block response would raise out of the
+        sweep -- after the unblock, before the block was restored.
+        """
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class GarbledBlock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/block":
+                    raise ValueError("Expecting value: line 1 column 1")
+                return {}
+
+        client = GarbledBlock()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1, direct_verify=lambda mid: {"ok": False, "reason": "bad_answer"},
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("reblock_error:ValueError", actions[0]["detail"])
+        # The block call itself was still attempted: the rollback path ran.
+        self.assertEqual(
+            [c[1] for c in client.calls if c[1] == "/model/block"],
+            ["/model/block"],
+        )
+
     def test_a_lost_unblock_response_reblocks_instead_of_releasing(self):
         """The provisional unblock sits inside the recovery boundary.
 

@@ -2003,9 +2003,7 @@ class IdentityFamilyNormalizationTest(unittest.TestCase):
     def test_a_borrowed_source_takes_the_witnessed_family_of_its_owner(self):
         """clone borrows tall-high's ladder; tall-high folds to tall on its
         witness, so clone -- the same measurement -- folds with it. The fold
-        is decided per score source and applied to every name sharing it, and
-        two witnesses claiming different targets for one source contradict
-        each other: that source then stays unfolded."""
+        is decided per score source and applied to every name sharing it."""
         families = assign._identity_families(
             ["base", "base-high", "clone", "tall", "tall-high"],
             sources={"clone": "tall-high"},
@@ -2014,6 +2012,23 @@ class IdentityFamilyNormalizationTest(unittest.TestCase):
         self.assertEqual(families["tall-high"], "tall")
         self.assertEqual(families["clone"], "tall")
         self.assertEqual(families["base-high"], "base")
+
+    def test_two_witnesses_claiming_different_targets_do_not_split_one_source(self):
+        """Two witnesses claiming different targets for one source contradict
+        each other: the contradicting claim is rejected and the shared source
+        never splits into two families."""
+        # base-high folds source "base-high" to base on its witness; x-high
+        # borrows the same ladder but claims tall. tall is not the stem's
+        # claimed source, so x-high's claim is rejected, and x-high -- the
+        # same measurement -- still follows the source's one fold.
+        families = assign._identity_families(
+            ["base", "base-high", "tall", "x-high"],
+            sources={"x-high": "base-high"},
+            witnesses={"base-high": "base", "x-high": "tall"},
+        )
+        self.assertEqual(families["base-high"], "base")
+        self.assertEqual(families["x-high"], "base")
+        self.assertEqual(families["tall"], "tall")
 
 
 class BorrowedEffortFamilyTest(unittest.TestCase):
