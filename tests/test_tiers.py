@@ -593,10 +593,14 @@ class BuildTest(unittest.TestCase):
                                ("lfm-3-1.7b", "max"),
                                ("llama-nim", "high")]}
         built, configs = tiers.build(tier_map)
-        self.assertEqual(built, {"SIMPLE": ["lfm-3-1.7b", "llama"]})
+        # Published under the registered public name exactly as LiteLLM knows
+        # it; stripping the suffix would publish a group nothing answers under.
+        self.assertEqual(
+            built, {"SIMPLE": ["lfm-3-1.7b-openrouter", "lfm-3-1.7b", "llama-nim"]}
+        )
         self.assertEqual(
             configs["SIMPLE"][0],
-            {"model_name": "lfm-3-1.7b",
+            {"model_name": "lfm-3-1.7b-openrouter",
              "litellm_params": {
                  "reasoning_effort": "max",
                  "allowed_openai_params": ["reasoning_effort"],
@@ -604,6 +608,12 @@ class BuildTest(unittest.TestCase):
         )
         self.assertEqual(
             configs["SIMPLE"][1]["litellm_params"], {
+                "reasoning_effort": "max",
+                "allowed_openai_params": ["reasoning_effort"],
+            }
+        )
+        self.assertEqual(
+            configs["SIMPLE"][2]["litellm_params"], {
                 "reasoning_effort": "high",
                 "allowed_openai_params": ["reasoning_effort"],
             }

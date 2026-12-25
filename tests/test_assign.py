@@ -756,6 +756,10 @@ class RolesTest(unittest.TestCase):
             "clone": ladder(max=60.0),
             "other-a": ladder(max=50.0),
             "other-b": ladder(max=40.0),
+            # A fourth independent family: with only three, choose_pool()
+            # would relax budget's distinctness and the assertion below would
+            # pass on the relaxation instead of the separation constraint.
+            "other-c": ladder(max=30.0),
         }
         sources = {"clone": "base-high"}
         witnesses = {"base-high": "base"}
@@ -771,6 +775,15 @@ class RolesTest(unittest.TestCase):
         premium = required_assignment(chosen["premium"])[0]
         primary = required_assignment(chosen["primary"])[0]
         self.assertNotEqual(premium, primary)
+        # Four independent families serve the four roles with no distinctness
+        # relaxation, so the check below proves the separation constraint
+        # itself, not a relaxation the thin roster forced.
+        self.assertEqual(
+            len({required_assignment(chosen[role])[0]
+                 for role in ("premium", "primary", "runner_up", "budget")
+                 if chosen[role]}),
+            4,
+        )
         # The borrowed pair never splits across two roles.
         held = {required_assignment(chosen[role])[0]
                 for role in ("premium", "primary", "runner_up", "budget")

@@ -191,7 +191,9 @@ class EffortEvidenceTest(unittest.TestCase):
             "safe", refused=refused, unavailable={"small"},
         )
         self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
+        # The tier keeps the registered public name 'small-openrouter' instead of
+        # stripping it to 'small', so serialization reaches the real group.
+        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
@@ -290,13 +292,16 @@ class SuffixDriftTest(unittest.TestCase):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b", "high")]})]
         self.assertEqual(apply.suffix_drift(rows), [])
 
-    def test_build_never_publishes_a_suffix(self):
-        # The router() helper goes through apply.build, so even a suffixed
-        # tier_map entry is written under the canonical name.
+    def test_build_publishes_the_registered_public_name(self):
+        # Tier publication preserves the deployment's registered public name so
+        # the tier reaches the deployment under the name it is registered with
+        # instead of a stripped stem nothing answers under.
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b-openrouter", "high")]})]
         config = rows[0]["litellm_params"]["complexity_router_config"]
-        self.assertEqual(config["tiers"][tiers.T_SIMPLE], ["lfm-3-1.7b"])
-        self.assertEqual(apply.suffix_drift(rows), [])
+        self.assertEqual(config["tiers"][tiers.T_SIMPLE], ["lfm-3-1.7b-openrouter"])
+        # A registry still naming a suffix in its tiers is drift that suffix_drift
+        # flags for rebuild (ADR 0008).
+        self.assertEqual(apply.suffix_drift(rows), ["auto"])
 
 
 class PlanTest(unittest.TestCase):

@@ -1089,6 +1089,27 @@ class SweepTest(unittest.TestCase):
         quarantine.sweep(client, rows, ["g"], lambda name: (False, "unavailable_429"))
         self.assertEqual(client.calls, [])
 
+    def test_last_context_floor_deployment_is_not_blocked(self):
+        # A holds the only deployment above the context floor (400k) but is
+        # unhealthy; B is healthy yet below the floor (32k < 128k). Blocking A
+        # would drop the group below the floor, so A is kept instead.
+        rows = [
+            row("g", "long", window=400000, marked=False),
+            row("g", "short", window=32000, marked=False),
+        ]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"],
+            probe=lambda name: (False, "unavailable_500"),
+            health=lambda dep: "unhealthy" if dep == "long" else "ok",
+        )
+        kept = [a for a in actions if a["action"] == "kept"]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["deployment"], "long")
+        self.assertFalse(rows[0]["model_info"]["blocked"])
+        self.assertFalse(rows[1]["model_info"]["blocked"])
+
+
 class LiveFailureSweepTest(unittest.TestCase):
     def test_blocks_managed_deployment_failing_on_live_surface_even_when_acompletion_passes(self):
         from datetime import datetime, timezone

@@ -323,11 +323,12 @@ def context_drift(rows: list[dict], names=()) -> list[str]:
 def suffix_drift(rows: list[dict], names=()) -> list[str]:
     """Routers still publishing a provider-routing suffix in their tiers.
 
-    ``build`` strips ``-openrouter``/``-nim`` on every write from now on, but a
-    registry written before that rule still names e.g. ``lfm-3-1.7b-openrouter``
-    in ``tiers``/``tier_model_configs``. That is drift, not a preference: the
-    live map must be rebuilt even when the catalogue fingerprint is unchanged,
-    so ``--watch`` cannot sleep through it (ADR 0008).
+    ``tiers.build`` publishes each tier member under its registered public
+    name from now on, but a registry written before that rule still names
+    e.g. ``lfm-3-1.7b-openrouter`` in ``tiers``/``tier_model_configs``.
+    That is drift, not a preference: the live map must be rebuilt even when
+    the catalogue fingerprint is unchanged, so ``--watch`` cannot sleep
+    through it (ADR 0008).
     """
     watched = set(names)
     drift = []
