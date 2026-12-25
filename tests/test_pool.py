@@ -88,14 +88,33 @@ class FingerprintTest(unittest.TestCase):
                      "litellm_params": {"model": "anthropic/base"},
                      "model_info": {}}]
         self.assertNotEqual(pool.fingerprint(rerouted, ["base-high"]), previous)
-        # Card metadata arriving later: identity evidence too.
+        # Card metadata arriving later, on the same upstream route: identity
+        # evidence too -- the comparison must differ from `rerouted` only by
+        # the card, or the assertion would pass on the upstream change alone.
         carded = [{"model_name": "base-high",
                    "litellm_params": {"model": "anthropic/base"},
                    "model_info": {"base_model": "anthropic/base"}}]
-        self.assertNotEqual(pool.fingerprint(carded, ["base-high"]), previous)
+        self.assertNotEqual(pool.fingerprint(carded, ["base-high"]),
+                            pool.fingerprint(rerouted, ["base-high"]))
         self.assertEqual(
             pool.fingerprint(carded, ["base-high"]),
             pool.fingerprint([dict(c) for c in carded], ["base-high"]),
+        )
+
+    def test_alias_map_change_invalidates_watch_fingerprint(self):
+        """An alias added for a name already excluded from discovery does not
+        change names or row identity, but variant_witnesses depends on it --
+        the watch fast path must re-plan instead of keeping the stale plan."""
+        rows = [{"model_name": "base-high",
+                 "litellm_params": {"model": "anthropic/base-high"},
+                 "model_info": {}}]
+        self.assertNotEqual(
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+            pool.fingerprint(rows, ["base-high"]),
+        )
+        self.assertEqual(
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
         )
 
 

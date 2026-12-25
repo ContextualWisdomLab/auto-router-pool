@@ -1703,7 +1703,7 @@ def _run_locked(args, settings: Settings) -> int:
     if not names:
         print(json.dumps({"error": "no models discovered"}))
         return 1
-    current_fp = fingerprint(rows, names)
+    current_fp = fingerprint(rows, names, aliases=group_aliases or ())
     quarantined: list[str] = []
 
     router_names = discover_router_names(rows)
@@ -1841,7 +1841,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # rows read before the block records a catalogue that no longer
                 # exists, and the tier keeps naming the blocked group.
                 rows = models(litellm)
-                current_fp = fingerprint(rows, names)
+                current_fp = fingerprint(rows, names, aliases=group_aliases or ())
                 cooled_ids, cooldown_evidence = cooldown_lookup(rows)
                 unavailable = unavailable_chat(litellm, solvers, in_use=in_use)
         if (
@@ -2053,7 +2053,7 @@ def _run_locked(args, settings: Settings) -> int:
         # makes that true: the rows in hand were read before the probes triaged
         # anything.
         rows = models(litellm)
-        current_fp = fingerprint(rows, names)
+        current_fp = fingerprint(rows, names, aliases=group_aliases or ())
 
     # Tool evidence is a coefficient of the membership program: a group reaches
     # a tool-bearing tier only when every live deployment proves a round-trip,
@@ -2082,7 +2082,7 @@ def _run_locked(args, settings: Settings) -> int:
             # The contract below reads these rows; a written record the rows do
             # not carry yet would keep the group excluded for one more tick.
             rows = models(litellm)
-            current_fp = fingerprint(rows, names)
+            current_fp = fingerprint(rows, names, aliases=group_aliases or ())
         elif not args.apply:
             # Preview is read-only, but its role solve must still see this run's
             # verified probe results. Overlay only supported/unsupported records

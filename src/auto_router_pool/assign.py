@@ -752,18 +752,18 @@ def variant_witnesses(rows: list[dict], aliases=()) -> dict[str, str]:
             # Evidence within one group must agree on exactly one base:
             # two deployments naming different bases cancel each other out.
             card_evidence = cards.get(name)
-            if card_evidence:
-                if (
-                    len(card_evidence) == 1
-                    and (
-                        other_source in card_evidence
-                        or other in card_evidence
-                    )
-                ):
-                    claimed.add(other)
+            if card_evidence and len(card_evidence) > 1:
+                # Conflicting card metadata cannot attest any relationship.
+                continue
+            if card_evidence and (
+                other_source in card_evidence or other in card_evidence
+            ):
+                claimed.add(other)
             elif routes.get(name) and routes.get(other) and (
                 routes[name] & routes[other]
             ):
+                # A single self-pointing card does not block an exact shared
+                # upstream route from proving the relationship.
                 claimed.add(other)
         if len(claimed) == 1:
             witnesses[name] = next(iter(claimed))

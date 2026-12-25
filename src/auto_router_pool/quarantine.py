@@ -2307,19 +2307,23 @@ def cliproxy_recovery_sweep(
             unblock = client.post("/model/unblock", {"model_id": deployment})
         except Exception as error:
             unblock = {"error_status": f"unblock_error:{type(error).__name__}"}
-        if unblock.get("error_status") is not None:
+        if not isinstance(unblock, dict) or unblock.get("error_status") is not None:
+            unblock_status = unblock.get("error_status") if isinstance(unblock, dict) \
+                else f"malformed_response:{type(unblock).__name__}"
             try:
                 rollback = client.post("/model/block", {"model_id": deployment})
             except Exception as error:
                 rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
+            rollback_status = rollback.get("error_status") if isinstance(rollback, dict) \
+                else f"malformed_response:{type(rollback).__name__}"
             rollback_detail = (
-                ";reblocked" if rollback.get("error_status") is None
-                else f";reblock_{rollback['error_status']}"
+                ";reblocked" if rollback_status is None
+                else f";reblock_{rollback_status}"
             )
             actions.append({
                 "model": row.get("model_name"), "deployment": deployment,
                 "action": "failed",
-                "detail": f"unblock_{unblock['error_status']}{rollback_detail}",
+                "detail": f"unblock_{unblock_status}{rollback_detail}",
             })
             continue
         # The block is already lifted: from here on every failure -- including an
@@ -2355,11 +2359,13 @@ def cliproxy_recovery_sweep(
                 rollback = client.post("/model/block", {"model_id": deployment})
             except Exception as error:
                 rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
-            if rollback.get("error_status") is not None:
+            if not isinstance(rollback, dict) or rollback.get("error_status") is not None:
+                rollback_status = rollback.get("error_status") if isinstance(rollback, dict) \
+                    else f"malformed_response:{type(rollback).__name__}"
                 actions.append({
                     "model": row.get("model_name"), "deployment": deployment,
                     "action": "failed",
-                    "detail": f"{reason};reblock_{rollback['error_status']}",
+                    "detail": f"{reason};reblock_{rollback_status}",
                 })
                 continue
             actions.append({
@@ -2419,6 +2425,8 @@ def cliproxy_recovery_sweep(
                 rollback = client.post("/model/block", {"model_id": deployment})
             except Exception as error:
                 rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
+            if not isinstance(rollback, dict):
+                rollback = {"error_status": f"malformed_response:{type(rollback).__name__}"}
             rollback_detail = (
                 "reblocked" if rollback.get("error_status") is None
                 else f"reblock_{rollback['error_status']}"

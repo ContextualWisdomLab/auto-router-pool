@@ -2157,6 +2157,19 @@ class VariantWitnessesTest(unittest.TestCase):
         ]
         self.assertEqual(assign.variant_witnesses(rows), {})
 
+    def test_a_self_pointing_card_still_allows_the_shared_route_to_witness(self):
+        # A card naming only the variant's own slug (base_model=base-high on
+        # base-high) proves nothing by itself, but it must not block the exact
+        # shared upstream route from witnessing the relationship.
+        rows = [
+            self.row("base", "anthropic/base"),
+            self.row("base-high", "anthropic/base", base_model="anthropic/base-high"),
+        ]
+        self.assertEqual(
+            assign.variant_witnesses(rows),
+            {"base-high": "base"},
+        )
+
     def test_alias_rows_witness_nothing(self):
         """A group alias is a redirect that repeats its target's deployment;
         mixing its evidence with the target's would aggregate two claims."""

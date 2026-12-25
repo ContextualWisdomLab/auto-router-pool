@@ -1634,6 +1634,121 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
             ["/model/block"],
         )
 
+    def test_null_unblock_response_keeps_the_blocked_deployment_out_of_the_pool(self):
+        """A provisional unblock whose body is JSON `null` is a failed unblock:
+        the sweep must re-block, not release, and no verification escapes."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class NullUnblock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    return None
+                return {}
+
+        client = NullUnblock()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertIn("reblocked", actions[0]["detail"])
+        # Pinned verification never ran after an unproven unblock.
+        self.assertEqual(verified, [])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_array_unblock_response_keeps_the_blocked_deployment_out_of_the_pool(self):
+        """A provisional unblock whose body is a JSON array is a failed unblock,
+        so the sweep re-blocks and keeps the deployment quarantined."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class ArrayUnblock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    return [{"error_status": "unreachable"}]
+                return {}
+
+        client = ArrayUnblock()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertEqual(verified, [])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_null_rollback_response_after_identity_mismatch_reports_but_continues(self):
+        """A rollback that returns null is treated as a failed re-block; the
+        sweep records it and carries on instead of raising out of the boundary."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class NullRollback(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/block":
+                    return None
+                return {}
+
+        client = NullRollback()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1, direct_verify=lambda mid: {"ok": False, "reason": "bad_answer"},
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("reblock_malformed_response", actions[0]["detail"])
+
+    def test_array_block_response_unblock_path_still_reblocks(self):
+        """A block response that is a JSON array is reblocked as a failed unblock,
+        keeping the deployment blocked after the provisional unblock."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class ArrayBlock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return [{"ok": False}]
+
+        client = ArrayBlock()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: (verified.append(mid), "ok")[1],
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
     def test_a_lost_unblock_response_reblocks_instead_of_releasing(self):
         """The provisional unblock sits inside the recovery boundary.
 
