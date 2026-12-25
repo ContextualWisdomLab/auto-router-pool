@@ -282,14 +282,40 @@ NOT_CHAT_PHRASES = (
 
 
 def error_message(body) -> str:
-    """The human-readable message of an error body, lower-cased."""
+    """The human-readable message of an error body, lower-cased.
+
+    Reads the text out of nested ``error.message``, ``detail[].message`` /
+    ``detail[].msg`` and top-level ``message`` / ``detail`` fields without
+    ever regex-searching the ``str()`` of a container: a quoted parameter
+    name inside a body (``'tool_choice'``) must not read as a withdrawn model
+    just because Python escapes its quotes.
+    """
     if not isinstance(body, dict):
         return str(body or "").lower()
     error = body.get("error")
     message = error.get("message") if isinstance(error, dict) else error
     if not message:
         message = body.get("message") or body.get("detail")
-    return str(message or "").lower()
+    extracted = _extract_message_strings(message)
+    return " ".join(dict.fromkeys(extracted)).lower() if extracted else str(message or "").lower()
+
+
+def _extract_message_strings(value) -> list[str]:
+    """Flatten nested ``message`` / ``msg`` strings out of a dict or list body."""
+    strings: list[str] = []
+    if isinstance(value, str):
+        strings.append(value)
+    elif isinstance(value, dict):
+        for key in ("message", "msg", "description"):
+            item = value.get(key)
+            if isinstance(item, str) and item not in strings:
+                strings.append(item)
+        for item in value.values():
+            strings.extend(_extract_message_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            strings.extend(_extract_message_strings(item))
+    return strings
 
 
 # Why an unreachable deployment could not answer, in terms the worklist can act

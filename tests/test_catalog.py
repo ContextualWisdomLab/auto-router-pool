@@ -1106,7 +1106,7 @@ class PurgeRemovedEndpointIdentityTest(unittest.TestCase):
         identity = catalog.route_identity(secret_row)
         self.assertRegex(
             identity,
-            r"^openai/gpt-4o\|base=https://a\.example:8443/path-sha256-[0-9a-f]{16}$",
+            r"^openai/gpt-4o\|base=https://a\.example:8443/path-sha256-[0-9a-f]{16}\?query-sha256-[0-9a-f]{16}$",
         )
         for secret in ("s3cr3t", "user", "t0k3n", "frag"):
             self.assertNotIn(secret, identity)
@@ -1138,13 +1138,24 @@ class PurgeRemovedEndpointIdentityTest(unittest.TestCase):
         self.assertEqual(identity("https://gateway.example/"),
                          "openai/m|base=https://gateway.example")
 
-    def test_an_unparseable_api_base_is_omitted_not_echoed(self):
+    def test_an_unparseable_api_base_is_hashed_not_echoed(self):
         row = {
             "model_name": "m",
             "litellm_params": {"model": "openai/m", "api_base": "not a url secret"},
             "model_info": {"id": "dep"},
         }
-        self.assertEqual(catalog.route_identity(row), "openai/m")
+        identity = catalog.route_identity(row)
+        self.assertTrue(identity.startswith("openai/m|base=unparsed-sha256-"))
+        self.assertNotIn("secret", identity)
+        # Two spellings of the same unparseable value still collapse to one route.
+        self.assertEqual(
+            identity,
+            catalog.route_identity({
+                "model_name": "m",
+                "litellm_params": {"model": "openai/m", "api_base": "not a url secret"},
+                "model_info": {"id": "dep"},
+            }),
+        )
 
 
 if __name__ == "__main__":

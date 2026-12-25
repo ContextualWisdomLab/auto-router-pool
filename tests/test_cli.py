@@ -1065,6 +1065,53 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(set(output["status"]), expected_healthy)
         self.assertNotIn("pool-gone", output["status"])
 
+    def test_a_confirmed_purge_stays_excluded_even_when_re_read_listed_it(self):
+        # SOUL item 3 / CodeRabbit: a replica can still list a deleted row right
+        # after its own readback, so a confirmed deletion must stay out of the
+        # rest of this tick whether /model/info re-reads or not.
+        from auto_router_pool import catalog
+
+        self.rows.append({
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "openrouter/vendor/pool-gone"},
+            "model_info": {"id": "dead-gone", "max_input_tokens": 400000,
+                           "mode": "chat"},
+        })
+        catalog.record_removed(self.home, ["pool-gone"], "tool_probe_404",
+                               routes={"pool-gone": ["openrouter/vendor/pool-gone"]})
+        orig_get = self.get
+        orig_post = self.post
+        seen_deleted = []
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                seen_deleted.append(body["id"])
+                self.rows[:] = [
+                    row for row in self.rows
+                    if (row.get("model_info") or {}).get("id") != body["id"]
+                ]
+                return {}
+            return orig_post(path, body, timeout=timeout)
+
+        # The re-read lists the deleted row again (replica delay): success path
+        # must still exclude it, and it must not be planned or routed.
+        def get(path, timeout=None):
+            if path == "/model/info":
+                return {"data": list(self.rows)}
+            return orig_get(path)
+
+        self.get = get
+        self.post = post
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(seen_deleted, ["dead-gone"])
+        self.assertEqual(
+            [item["deployment"] for item in output["purge_removed"]["removed"]],
+            ["dead-gone"],
+        )
+        self.assertNotIn("pool-gone", output["status"])
+        self.assertEqual(set(output["status"]), {"pool-primary", "pool-budget"})
+
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):
         # The sweep result used to be written into ``output`` before that dict
         # existed, which aborted the whole tick after the plan was built.
