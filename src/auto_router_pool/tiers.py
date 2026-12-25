@@ -639,14 +639,42 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
     admit = _admits(router, tier, evidence, None, unavailable)
     blocked = set(unavailable or ())
     free = set(free_models or ())
+    def clears(rung: dict) -> bool:
+        """Operator quality floors are rows of the program here too.
+
+        A rung below an operator floor cannot set the frontier floor or join
+        the widened tier any more than it could pass strict ``place``; letting
+        it set the floor lets ``floor_limit`` ban compliant strict members and
+        swap them out. Mirroring place's clears keeps the two candidate sets
+        identical.
+        """
+        scores = _scores(rung)
+        return all(
+            name in scores and scores[name] >= value
+            for name, value in (quality_floors or {}).items()
+        )
     rungs = [
         rung for model in models
         if model not in blocked and not (admit is not None and admit(model))
         for rung in _rungs((ladders or {}).get(model) or {})
         if all(name in _scores(rung) for name in dimensions)
+        and clears(rung)
         and (rung.get("price_measured", True) or model in free)
     ]
     if not rungs:
+        if relaxations is not None:
+            relaxations.append({
+                "program": "tier_membership", "router": router, "tier": tier,
+                "role": "frontier", "status": "unrelaxable",
+                "want": _POLICY.tier_min_members,
+                "members": [model for model, _ in kept],
+                "relaxed": [],
+                "unrelaxable": [{
+                    "constraint": "no_measurable_rung",
+                    "short_by": max(0, _POLICY.tier_min_members - len(kept)),
+                    "reasons": ["no_measurable_rung"],
+                }],
+            })
         return kept
     steps = bands_for(ladders, dimensions, band)
     floor = {
@@ -670,7 +698,9 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
         if len(widened) > len(kept) else kept
     )
     if relaxations is not None and (
-        relaxation["relaxations"] or relaxation["unrelaxable"]
+        relaxation["relaxations"]
+        or relaxation["unrelaxable"]
+        or relaxation["status"] == "unresolved"
     ):
         relaxations.append({
             "program": "tier_membership",
@@ -947,7 +977,7 @@ def _score_spread(ladders: dict, dimensions) -> dict[str, float]:
     return out
 
 
-def _cut_floor_below(floors: dict, role: str | None, floor,
+def _cut_floor_below(floors: dict | None, role: str | None, floor,
                      inclusive: bool = False) -> dict:
     """How far each floor coordinate may relax: down to the next lower anchor.
 
@@ -1224,7 +1254,9 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             if len(relaxation["members"]) > len(picked):
                 picked = _order_like_members(relaxation["members"], ladders, mix, free_models)
             if relaxations is not None and (
-                relaxation["relaxations"] or relaxation["unrelaxable"]
+                relaxation["relaxations"]
+                or relaxation["unrelaxable"]
+                or relaxation["status"] == "unresolved"
             ):
                 relaxations.append({
                     "program": "tier_membership", "router": name, "tier": tier,

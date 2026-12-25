@@ -4,20 +4,37 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from dataclasses import fields
 
 from . import optimize
 from .assign import cost, split_cost
+from .policy import CURRENT as POLICY
 
 ROUTING_POLICY_VERSION = 2
 
 
 def fingerprint(rows: list[dict], names: list[str]) -> str:
-    """Watch identity for the catalogue, blocked flags and routing policy."""
+    """Watch identity for the catalogue, blocked flags and routing policy.
+
+    Policy values are part of the identity: changing a structural threshold such
+    as ``tier_min_members`` alone must change the digest so watch replans
+    without waiting on a catalogue change. Structural values are normalized to
+    primitives first so a floating-point value round-trips exactly.
+    """
     blocked = sorted(
         (row["model_name"], bool((row.get("model_info") or {}).get("blocked")))
         for row in rows
     )
-    payload = json.dumps([ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked]).encode()
+    policy = []
+    for field in fields(POLICY):
+        value = getattr(POLICY, field.name)
+        if isinstance(value, tuple):
+            value = list(value)
+        policy.append([field.name, value])
+    payload = json.dumps(
+        [ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked, policy],
+        sort_keys=True,
+    ).encode()
     return hashlib.sha256(payload).hexdigest()
 
 
