@@ -147,8 +147,8 @@ from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
     T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
-    enforced_contract, policies, publishable, redundant, routers, survivor,
-    task_anchor_gaps as missing_task_anchor_dimensions,
+    enforced_contract, policies, publishable, redundant, replace_retired_in_tiers,
+    routers, survivor, task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
 
@@ -2051,7 +2051,15 @@ def _run_locked(args, settings: Settings) -> int:
     # role on price; it is compiled to x=0 before any solve.
     effective_cooled = set(cooled_ids) | set(oauth_exhausted_ids)
     units = live_units(rows, effective_cooled)
-    unavailable = unavailable_groups(rows, effective_cooled)
+    live_groups = {str(row.get("model_name")) for row in rows if row.get("model_name")}
+    # P9: exclude actively removed groups from unavailable only when no
+    # surviving registry deployment remains for that group.
+    removed_unavailable = set(removed_models) - live_groups
+    unavailable = (
+        unavailable_groups(rows, effective_cooled)
+        | set(retired_models)
+        | removed_unavailable
+    )
     clock.mark("effort")
 
     # Link the measured population before any role is solved. Routing eligibility
@@ -2467,6 +2475,36 @@ def _run_locked(args, settings: Settings) -> int:
         )
         for router, tier_map in router_map.items()
     }
+    # EOL 모델 배제 및 후계자 교체: 은퇴 모델이 라우팅 tiers에 있으면,
+    # 증거-자격 후계자(quality floor를 clearing하는 측정 모델)로 교체한다.
+    replacements = retirements.retirement_replacements(retirement_report)
+    if replacements and retired_models:
+        floor_by_role: dict[str, float] = {}
+        for role, chosen in (
+            ("budget", budget), ("primary", primary),
+            ("premium", premium),
+        ):
+            if chosen and len(chosen) > 2 and chosen[2] is not None:
+                floor_by_role[role] = chosen[2]
+        runner_up_tuple = assigned.get("runner_up")
+        if (
+            runner_up_tuple and len(runner_up_tuple) > 2
+            and runner_up_tuple[2] is not None
+        ):
+            floor_by_role["runner_up"] = runner_up_tuple[2]
+        router_map = {
+            router: replace_retired_in_tiers(
+                tier_map, replacements,
+                retired=retired_models,
+                floors={
+                    tier: floor_by_role[role]
+                    for tier, role in TIER_FLOORS.get(router, {}).items()
+                    if role in floor_by_role
+                },
+                ladders=candidates,
+            )
+            for router, tier_map in router_map.items()
+        }
     # ``auto`` is the chat router even though it carries the media tiers. A
     # measured plan that filled no text tier at all must not be written: the
     # patch would replace every chat tier with an image or video generator, and

@@ -163,6 +163,109 @@ class VerifyDeploymentsTest(unittest.TestCase):
         self.assertEqual(client.posts, [])
         self.assertFalse(rows[1]["model_info"]["blocked"])
 
+    def test_blocked_reason_is_filled_on_structural_rejection(self):
+        rows = [row("g", "good"), row("g", "bad")]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"},
+            self.health_from({
+                "good": ("ok", ""),
+                "bad": ("unhealthy", "GetModelRequest.name: unexpected model name format"),
+            }),
+            apply=True,
+        )
+        self.assertEqual(actions[0]["action"], "blocked")
+        self.assertTrue(rows[1]["model_info"]["blocked"])
+        self.assertTrue(rows[1]["model_info"][quarantine.STRUCTURE_MARKER])
+        reason = rows[1]["model_info"][quarantine.BLOCKED_REASON_FIELD]
+        self.assertIn("unexpected model name format", reason)
+
+    def test_blocked_reason_is_not_set_for_model_block_400(self):
+        rows = [row("g", "good"), row("g", "bad")]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"},
+            self.health_from({
+                "good": ("ok", ""),
+                "bad": ("unhealthy", "the model is blocked by the gateway"),
+            }),
+            apply=True,
+        )
+        self.assertEqual(actions, [])
+        self.assertFalse(rows[1]["model_info"]["blocked"])
+        self.assertNotIn(quarantine.BLOCKED_REASON_FIELD, rows[1]["model_info"])
+
+    def test_404_model_not_found_is_structural_with_blocked_reason(self):
+        rows = [row("g", "good"), row("g", "bad")]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"},
+            self.health_from({
+                "good": ("ok", ""),
+                "bad": ("unhealthy", '{"code":"model_not_found","message":"unknown model"}'),
+            }),
+            apply=True,
+        )
+        self.assertEqual(actions[0]["action"], "blocked")
+        self.assertTrue(rows[1]["model_info"][quarantine.STRUCTURE_MARKER])
+        self.assertIn("model_not_found", rows[1]["model_info"][quarantine.BLOCKED_REASON_FIELD])
+
+    def test_auth_unavailable_503_is_structural_with_blocked_reason(self):
+        rows = [row("g", "good"), row("g", "bad")]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"},
+            self.health_from({
+                "good": ("ok", ""),
+                "bad": ("unhealthy", "auth_unavailable: no auth available"),
+            }),
+            apply=True,
+        )
+        self.assertEqual(actions[0]["action"], "blocked")
+        self.assertTrue(rows[1]["model_info"][quarantine.STRUCTURE_MARKER])
+        self.assertIn("auth_unavailable", rows[1]["model_info"][quarantine.BLOCKED_REASON_FIELD])
+
+    def test_recovery_clears_blocked_reason(self):
+        rows = [row("g", "fixed")]
+        rows[0]["model_info"][quarantine.STRUCTURE_MARKER] = True
+        rows[0]["model_info"]["blocked"] = True
+        rows[0]["model_info"][quarantine.BLOCKED_REASON_FIELD] = "upstream_model_rejected: old"
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"}, self.health_from({"fixed": ("ok", "")}), apply=True,
+        )
+        self.assertEqual(actions[0]["action"], "cleared")
+        self.assertFalse(rows[0]["model_info"]["blocked"])
+        self.assertNotIn(quarantine.BLOCKED_REASON_FIELD, rows[0]["model_info"])
+
+    def test_503_is_structural_blocked_reason(self):
+        rows = [row("g", "good"), row("g", "bad")]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"},
+            self.health_from({
+                "good": ("ok", ""),
+                "bad": ("unhealthy", "devin upstream error (not_found): This model is no longer available for your account"),
+            }),
+            apply=True,
+        )
+        self.assertEqual(actions[0]["action"], "blocked")
+        self.assertIn("no longer available for your account", rows[1]["model_info"][quarantine.BLOCKED_REASON_FIELD])
+
+    def test_rate_limit_is_not_structural(self):
+        rows = [row("g", "good"), row("g", "bad")]
+        client = FakeClient()
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"},
+            self.health_from({
+                "good": ("ok", ""),
+                "bad": ("rate_limited", "cooling down"),
+            }),
+            apply=True,
+        )
+        self.assertEqual(actions, [])
+        self.assertFalse(rows[1]["model_info"]["blocked"])
+
 
 if __name__ == "__main__":
     unittest.main()
