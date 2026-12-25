@@ -280,6 +280,10 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
     for slug, entry in (cache or {}).items():
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue
+        # An AA redirect copies its target's variants at resolution time; the
+        # target's own entry is the current one.
+        if isinstance(cache.get(entry.get("resolved_to")), dict):
+            continue
         canonical = alias_slugs.get(slug) or slug
         population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
     for name, variants in (candidates or {}).items():
@@ -1783,10 +1787,16 @@ def _run_locked(args, settings: Settings) -> int:
             return 0
 
     cache = load_json(cache_path)
+    # A redirect a past tick resolved is one model under two names; without this
+    # a new process would count the registered and published entries twice.
+    aa.remember_resolutions(cache)
     # An entry written by an older parser cannot answer the questions the current
     # one asks. Refetch those once, here, so a blocked or unroutable model does
     # not carry a stale fact into the coverage audit just because it was never
     # probed this tick.
+    # A schema the cached numbers can already answer is upgraded without a fetch,
+    # and counted apart from the refetches.
+    upgraded_in_place = aa.upgrade_cache(cache)
     stale_refetched = aa.refresh_stale(cache, base=settings.aa_base)
     previous_scores = state.get("scores", {})
     # Keeping an admissible incumbent in its role stops a benchmark refresh that
@@ -1971,7 +1981,12 @@ def _run_locked(args, settings: Settings) -> int:
 
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
-        # pinning a fingerprint that would hide the broken model forever.
+        # pinning a fingerprint that would hide the broken model forever. The
+        # AA cache is still saved: it holds only pages that parsed, and the
+        # upgrade-refetch cursor in it must advance, or the same oldest pages
+        # are retried on every failing tick. The write is atomic: a save cut
+        # short must leave the previous cache, not an unreadable file.
+        jsonstore.write_atomic(cache_path, cache)
         print(
             json.dumps(
                 {"result": "aa_unparseable", "models": structural, "status": status},
@@ -1982,7 +1997,7 @@ def _run_locked(args, settings: Settings) -> int:
 
     hashes = score_hashes(cache)
     updates = changed_scores(hashes, previous_scores)
-    cache_path.write_text(json.dumps(cache))
+    jsonstore.write_atomic(cache_path, cache)
 
     # Effort cost is measured, not guessed: the gateway's own spend log records
     # the rung each routed request ran at and the output tokens it produced.
@@ -2843,9 +2858,11 @@ def _run_locked(args, settings: Settings) -> int:
         # registry name and the benchmark page differ" is visible instead of
         # looking like a model AA never scored.
         "aa_slugs": aa.resolved_slugs(),
-        # Cache entries an older parser wrote and this tick refetched, so a model
-        # that is not probed still contributes facts the current parser reads.
-        "aa_refresh": {"stale_refetched": stale_refetched},
+        # Cache entries an older parser wrote and this tick refetched or upgraded
+        # in place, so a model that is not probed still contributes facts the
+        # current parser reads.
+        "aa_refresh": {"stale_refetched": stale_refetched,
+                       "upgraded_in_place": upgraded_in_place},
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,

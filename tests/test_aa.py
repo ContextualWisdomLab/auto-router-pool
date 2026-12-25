@@ -204,6 +204,301 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
         self.assertNotIn("schema", cache["brand-2-sol"])
 
+    def test_task_fields_are_matched_regardless_of_published_case(self):
+        """AA renamed ``frontierCode20`` to ``frontiercode20``; the score is the same eval."""
+        row = dict(MODELS[0], frontiercode20=71.0, frontiercode=64.0,
+                   automationbenchPartialScore=0.5)
+        del row["automationBenchPartialScore"]
+        tasks = aa.parse_variants(page([row]), "brand-2-sol")["max"]["tasks"]
+        self.assertEqual(tasks["frontierCode20"], 71.0)
+        self.assertEqual(tasks["frontierCode"], 64.0)
+        self.assertEqual(tasks["automationBenchPartialScore"], 0.5)
+        self.assertNotIn("frontiercode20", tasks)
+        census = aa.numerical_population(page([row]))["population"]["brand-2-sol"]["max"]
+        self.assertEqual(census["tasks"]["frontierCode20"], 71.0)
+        # ``numeric`` keeps the publisher's spelling.
+        self.assertEqual(census["numeric"]["frontiercode20"], 71.0)
+
+    def test_exact_case_wins_over_another_spelling(self):
+        row = dict(MODELS[0], frontierCode20=80.0, frontiercode20=10.0)
+        tasks = aa.parse_variants(page([row]), "brand-2-sol")["max"]["tasks"]
+        self.assertEqual(tasks["frontierCode20"], 80.0)
+
+    def test_a_field_published_under_another_case_is_not_absent(self):
+        row = dict(MODELS[0], frontiercode20=71.0)
+        inventory = aa.parse_variants(page([row]), "brand-2-sol")["max"]["field_inventory"]
+        self.assertNotIn({"path": "frontierCode20", "status": "absent"}, inventory)
+        self.assertIn({"path": "mmmuPro", "status": "absent"}, inventory)
+
+    def test_a_canonical_task_field_is_inventoried_once_and_never_while_measured(self):
+        """A null under another spelling is absent; an exact null is not listed twice."""
+        def canonical(extra):
+            rung = aa.parse_variants(page([dict(MODELS[0], **extra)]), "brand-2-sol")["max"]
+            return (rung.get("tasks", {}).get("frontierCode20"),
+                    [i for i in rung["field_inventory"] if i["path"] == "frontierCode20"])
+
+        absent = {"path": "frontierCode20", "status": "absent"}
+        self.assertEqual(canonical({"frontiercode20": None}), (None, [absent]))
+        self.assertEqual(canonical({"frontierCode20": None}), (None, [absent]))
+        self.assertEqual(canonical({"frontierCode20": "n/a"}),
+                         (None, [{"path": "frontierCode20", "status": "unknown"}]))
+        self.assertEqual(canonical({"frontierCode20": None, "frontiercode20": 71.0}), (71.0, []))
+
+    def test_a_case_renamed_null_task_field_is_inventoried_once(self):
+        """``"frontiercode20": null`` with no exact key was listed under both spellings."""
+        for extra in ({"frontiercode20": None}, {"frontiercode20": "n/a"},
+                      {"frontiercode20": None, "frontierCode20": None}):
+            inventory = aa.parse_variants(page([dict(MODELS[0], **extra)]), "brand-2-sol")["max"]["field_inventory"]
+            paths = [i["path"] for i in inventory if i["path"].lower() == "frontiercode20"]
+            self.assertEqual(paths, ["frontierCode20"], extra)
+
+    def test_an_exact_case_leaf_wins_whatever_the_key_order(self):
+        """``frontiercode20=None`` before ``frontierCode20="n/a"`` recorded ``absent``."""
+        for extra in ({"frontiercode20": None, "frontierCode20": "n/a"},
+                      {"frontierCode20": "n/a", "frontiercode20": None}):
+            row = {**MODELS[0], **extra}
+            inventory = aa.parse_variants(page([row]), "brand-2-sol")["max"]["field_inventory"]
+            self.assertEqual(
+                [i for i in inventory if i["path"].lower() == "frontiercode20"],
+                [{"path": "frontierCode20", "status": "unknown"}], list(extra))
+
+    def test_census_inventory_never_calls_a_measured_task_absent(self):
+        row = dict(MODELS[0], frontierCode20=None, frontiercode20=71.0)
+        census = aa.numerical_population(page([row]))["population"]["brand-2-sol"]["max"]
+        self.assertEqual(census["tasks"]["frontierCode20"], 71.0)
+        self.assertEqual(
+            [i for i in census["field_inventory"] if i["path"].lower() == "frontiercode20"], [])
+
+    def test_a_task_measured_by_a_merged_row_is_not_left_absent(self):
+        """The indexed row has no code score; a task-only row of the same effort does."""
+        task_only = {"slug": "brand-2-sol", "effort": {"slug": "max"},
+                     "intelligenceIndex": None, "frontiercode20": 71.0}
+        for rows in ([MODELS[0], task_only], [task_only, MODELS[0]]):
+            with self.subTest(first=rows[0].get("intelligenceIndex")):
+                rung = aa.parse_variants(page(rows), "brand-2-sol")["max"]
+                self.assertEqual(rung["tasks"]["frontierCode20"], 71.0)
+                self.assertNotIn({"path": "frontierCode20", "status": "absent"},
+                                 rung["field_inventory"])
+
+    def test_upgrade_cache_counts_what_it_upgrades_without_a_fetch(self):
+        cache = {
+            "five": {"fetched": 1, "schema": 5, "variants": {"max": {"numeric": {"frontiercode": 3.0}}}},
+            "four": {"fetched": 1, "schema": 4, "variants": {"max": {"index": 1}}},
+            "current": {"fetched": 1, "schema": aa.CACHE_SCHEMA, "variants": {}},
+        }
+        self.assertEqual(aa.upgrade_cache(cache), 1)
+        self.assertEqual(aa.upgrade_cache(cache), 0)
+        self.assertEqual(cache["five"]["schema"], aa.CACHE_SCHEMA)
+        self.assertEqual(cache["four"]["schema"], 4)
+
+    def test_task_fields_do_not_collide_when_case_is_folded(self):
+        self.assertEqual(len({f.lower() for f in aa.TASK_FIELDS}), len(aa.TASK_FIELDS))
+
+    @staticmethod
+    def _schema_5(**variant):
+        return {"brand-2-sol": {"fetched": 10, "schema": 5, "variants": {"max": {
+            "index": 57.3, "in": 2, "out": 10,
+            "numeric": {"intelligenceIndex": 57.3, "frontiercode20": 71.0, "gpqa": 0.8},
+            "tasks": {"gpqa": 0.8},
+            "field_inventory": [{"path": "frontierCode20", "status": "absent"},
+                                {"path": "mmmuPro", "status": "absent"}],
+            "source": {"slug": "brand-2-sol", "task_fields": ["gpqa"]},
+            **variant,
+        }}}}
+
+    def test_a_previous_schema_entry_recovers_tasks_from_numeric_without_a_fetch(self):
+        """Schema-5 rows kept ``frontiercode20`` in ``numeric``; the rungs answer at once."""
+        cache = self._schema_5()
+
+        def fetch(url):
+            raise AssertionError("an upgraded entry answers inside its TTL")
+
+        self.assertEqual(aa.upgrade_cache(cache), 1)
+        entry = cache["brand-2-sol"]
+        self.assertEqual(entry["schema"], aa.CACHE_SCHEMA)
+        rung = entry["variants"]["max"]
+        self.assertEqual(rung["tasks"], {"gpqa": 0.8, "frontierCode20": 71.0})
+        self.assertEqual(rung["source"]["task_fields"], ["frontierCode20", "gpqa"])
+        self.assertEqual(rung["field_inventory"], [{"path": "mmmuPro", "status": "absent"}])
+        variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["tasks"]["frontierCode20"], 71.0)
+
+    def test_an_upgraded_entry_still_owes_one_refetch(self):
+        """Schema 5 dropped whole rows only a case-renamed task scored; ``numeric`` cannot show them."""
+        cache = self._schema_5()
+
+        def offline(url):
+            raise OSError("offline")
+
+        # A failed refetch keeps the upgraded rungs answering and is retried.
+        self.assertEqual(aa.refresh_stale(cache, fetch=offline), 0)
+        self.assertEqual(cache["brand-2-sol"]["variants"]["max"]["tasks"]["frontierCode20"], 71.0)
+        self.assertEqual(cache["brand-2-sol"]["upgraded_from"], 5)
+        task_only = {"slug": "brand-2-sol-low", "effort": {"slug": "low"},
+                     "intelligenceIndex": None, "frontiercode20": 40.0}
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page([MODELS[0], task_only])
+
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
+        self.assertEqual(len(fetched), 1)
+        self.assertNotIn("upgraded_from", cache["brand-2-sol"])
+        self.assertEqual(cache["brand-2-sol"]["variants"]["low"]["tasks"], {"frontierCode20": 40.0})
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertEqual(len(fetched), 1)
+
+    def test_the_upgrade_refetch_debt_is_paid_a_few_pages_per_tick(self):
+        """76 upgraded pages must not become 76 fetches in one tick."""
+        cache = {}
+        for number in range(aa.UPGRADE_REFETCH_PER_TICK * 2 + 1):
+            cache["brand-2-sol-%d" % number] = self._schema_5()["brand-2-sol"]
+            cache["brand-2-sol-%d" % number]["fetched"] = number
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return page([dict(MODELS[0], slug=url.rsplit("/", 1)[1])])
+
+        paid = aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(paid, len(fetched))
+        self.assertEqual(len(fetched), aa.UPGRADE_REFETCH_PER_TICK)
+        # Oldest first, and the rest are still answering from their upgraded rungs.
+        self.assertTrue(all(url.endswith("-%d" % n) for url, n in
+                            zip(fetched, range(aa.UPGRADE_REFETCH_PER_TICK))))
+        owing = [s for s, e in cache.items() if "upgraded_from" in e]
+        self.assertEqual(len(owing), aa.UPGRADE_REFETCH_PER_TICK + 1)
+        for _ in range(2):
+            aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual([s for s, e in cache.items() if "upgraded_from" in e], [])
+        self.assertEqual(len(fetched), aa.UPGRADE_REFETCH_PER_TICK * 2 + 1)
+
+    def test_a_failing_refetch_does_not_hold_the_whole_budget(self):
+        cache = {}
+        for number in range(aa.UPGRADE_REFETCH_PER_TICK + 2):
+            cache["brand-2-sol-%d" % number] = self._schema_5()["brand-2-sol"]
+            cache["brand-2-sol-%d" % number]["fetched"] = number
+        broken = {"brand-2-sol-%d" % n for n in range(aa.UPGRADE_REFETCH_PER_TICK)}
+
+        def fetch(url):
+            slug = url.rsplit("/", 1)[1]
+            if slug in broken:
+                raise OSError("offline")
+            return page([dict(MODELS[0], slug=slug)])
+
+        aa.refresh_stale(cache, fetch=fetch)
+        aa.refresh_stale(cache, fetch=fetch)
+        owing = {s for s, e in cache.items() if "upgraded_from" in e}
+        self.assertEqual(owing, broken)
+        self.assertEqual(cache["brand-2-sol-0"]["fetched"], 0)
+
+    def _resolve_to_creator_slug(self):
+        def fetch(url):
+            fetch.calls.append(url)
+            if url.endswith("/brand-2-sol"):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            return page([dict(MODELS[0], slug="creator-brand-2-sol")])
+
+        fetch.calls = []
+        original = (aa.resolve_slug, aa.model_index, dict(aa._resolved))
+        aa.resolve_slug = lambda slug, index: ("creator-brand-2-sol", None)
+        aa.model_index = lambda: {}
+
+        def restore():
+            aa.resolve_slug, aa.model_index = original[0], original[1]
+            aa._resolved.clear()
+            aa._resolved.update(original[2])
+
+        self.addCleanup(restore)
+        return fetch
+
+    def test_a_refetch_that_resolves_to_another_slug_pays_the_debt(self):
+        cache = self._schema_5()
+        fetch = self._resolve_to_creator_slug()
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
+        self.assertNotIn("upgraded_from", cache["brand-2-sol"])
+        fetch.calls.clear()
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertEqual(fetch.calls, [])
+
+    def test_an_entry_refused_an_upgrade_is_settled_by_a_resolved_refetch(self):
+        """An undecidable schema-5 entry kept 404ing and refetching both URLs every tick."""
+        cache = self._schema_5(numeric={"intelligenceIndex": 57.3,
+                                        "frontiercode20": 80.0, "frontierCode20": 10.0})
+        fetch = self._resolve_to_creator_slug()
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
+        self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
+        fetch.calls.clear()
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 0)
+        self.assertEqual(fetch.calls, [])
+
+    def test_a_cached_redirect_is_remembered_by_a_new_process(self):
+        """Both names stayed in the cache, but only ``_resolved`` knew they were one model."""
+        cache = self._schema_5()
+        aa.refresh_stale(cache, fetch=self._resolve_to_creator_slug())
+        self.assertEqual(cache["brand-2-sol"]["resolved_to"], "creator-brand-2-sol")
+        aa._resolved.clear()
+        aa.remember_resolutions(json.loads(json.dumps(cache)))
+        self.assertEqual(aa.resolved_slug("brand-2-sol"), "creator-brand-2-sol")
+
+    def test_a_redirect_reads_its_targets_current_variants(self):
+        """The redirect copy kept 57.3 after the published page was refetched at 61.0."""
+        cache = self._schema_5()
+        fetch = self._resolve_to_creator_slug()
+        aa.refresh_stale(cache, fetch=fetch)
+        aa.get_variants("creator-brand-2-sol", cache, force=True, fetch=lambda url: page(
+            [dict(MODELS[0], slug="creator-brand-2-sol", intelligenceIndex=61.0)]))
+        self.assertEqual(cache["brand-2-sol"]["variants"]["max"]["index"], 57.3)
+        fetch.calls.clear()
+        variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
+        self.assertEqual((variants["max"]["index"], error), (61.0, None))
+        self.assertEqual(fetch.calls, [])
+
+    def test_a_name_that_serves_its_own_page_drops_its_redirect(self):
+        cache = self._schema_5()
+        aa.refresh_stale(cache, fetch=self._resolve_to_creator_slug())
+        self.assertEqual(aa.resolved_slug("brand-2-sol"), "creator-brand-2-sol")
+        variants, error = aa.get_variants("brand-2-sol", cache, force=True,
+                                          fetch=lambda url: page([MODELS[0]]))
+        self.assertIsNone(error)
+        self.assertEqual(aa.resolved_slug("brand-2-sol"), "brand-2-sol")
+        self.assertNotIn("resolved_to", cache["brand-2-sol"])
+
+    def test_the_exact_spelling_wins_when_two_rows_of_one_effort_merge(self):
+        indexed = dict(MODELS[0], frontiercode20=10.0)
+        task_only = {"slug": "brand-2-sol", "effort": {"slug": "max"},
+                     "intelligenceIndex": None, "frontierCode20": 80.0}
+        for rows in ([indexed, task_only], [task_only, indexed]):
+            with self.subTest(first=rows[0].get("intelligenceIndex")):
+                rung = aa.parse_variants(page(rows), "brand-2-sol")["max"]
+                self.assertEqual(rung["tasks"]["frontierCode20"], 80.0)
+
+    def test_an_undecidable_schema_5_entry_is_refetched_not_upgraded(self):
+        """Two spellings, or a leaf beside a synthesised ``absent``, cannot be resolved from the cache."""
+        for variant in (
+            {"numeric": {"intelligenceIndex": 57.3, "frontiercode20": 80.0, "frontierCode20": 10.0}},
+            {"numeric": {"intelligenceIndex": 57.3},
+             "field_inventory": [{"path": "frontiercode20", "status": "unknown"},
+                                 {"path": "frontierCode20", "status": "absent"}]},
+        ):
+            with self.subTest(variant=variant):
+                cache = self._schema_5(**variant)
+                self.assertEqual(aa.upgrade_cache(cache), 0)
+                self.assertEqual(cache["brand-2-sol"]["schema"], 5)
+
+    def test_get_variants_migrates_a_previous_schema_entry_in_place(self):
+        cache = {"brand-2-sol": {"fetched": 10, "schema": 5, "variants": {"max": {
+            "index": 1, "numeric": {"frontiercode": 3.0}}}}}
+
+        def fetch(url):
+            raise AssertionError("no fetch")
+
+        variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["tasks"], {"frontierCode": 3.0})
+
     def test_ignores_sibling_models(self):
         variants = aa.parse_variants(page(MODELS), "brand-2-so")
         self.assertEqual(variants, {})
