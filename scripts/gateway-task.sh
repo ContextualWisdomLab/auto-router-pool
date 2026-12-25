@@ -15,6 +15,12 @@
 #   * a skip is logged and exits 0, because the gateway keeps serving the last
 #     applied configuration and a skipped tick must not look like a failure.
 #
+# The repository lock guards only the fast git sync (fetch + fast-forward).
+# Once the checkout is in sync the lock is released *before* the long python
+# task starts, so a 14-minute --watch tick no longer starves the maintenance,
+# repair-cooldowns and live-fallbacks crons that share this lock. fd 9 is
+# closed before the exec, so it never survives into the python process.
+#
 # Untracked files are ignored: they are not imported.
 set -uo pipefail
 
@@ -22,15 +28,37 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 cd "$root" || exit 1
 
 gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || gitdir="$root/.git"
+lockfile="$gitdir/auto-router-pool-repo.lock"
+PROC_LOCKS="${PROC_LOCKS:-/proc/locks}"
 
-# Hold the repository lock from the fetch until this process exits (fd 9
-# survives the exec below), so `scripts/git-pull.sh` can never fast-forward the
-# checkout out from under a task that is importing it. The pull tick waits a few
-# seconds for the lock; this side waits longer, then skips like every other
-# reason a tick cannot run.
-exec 9>"$gitdir/auto-router-pool-repo.lock" || exit 1
+# Report the process that holds the repository lock, so a skip names the real
+# culprit instead of blaming "the checkout is being pulled." /proc/locks line
+# fields for a flock WRITE entry are: $2=FLOCK $4=WRITE $5=PID
+# $6="hexmajor:hexminor:indecimal" (the last colon field is the decimal inode
+# that stat -c %i reports).
+lock_holder() {
+    local lockfile="$1" ino pid cmd
+    ino="$(stat -c '%i' "$lockfile" 2>/dev/null)" || { echo "unknown"; return; }
+    pid="$(awk -v ino="$ino" '
+        $2 == "FLOCK" && $4 == "WRITE" {
+            n = split($6, a, ":")
+            if (a[n] == ino) { print $5; exit }
+        }' "$PROC_LOCKS" 2>/dev/null)"
+    if [ -z "$pid" ]; then
+        echo "unknown"
+        return
+    fi
+    if cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" && [ -n "$cmd" ]; then
+        echo "$pid ($cmd)"
+    else
+        echo "$pid"
+    fi
+}
+
+# --- Phase 1: fast git sync under the repository lock -----------------------
+exec 9>"$lockfile" || exit 1
 if ! flock -w 120 9; then
-    echo "gateway-task: skipped (the checkout is being pulled)"
+    echo "gateway-task: skipped (repository lock held by $(lock_holder "$lockfile"))"
     exit 0
 fi
 
@@ -38,20 +66,28 @@ git fetch --quiet origin main 2>/dev/null
 
 branch="$(git branch --show-current 2>/dev/null || true)"
 if [ "$branch" != "main" ]; then
+    exec 9>&-
     echo "gateway-task: skipped (checked out: ${branch:-detached}, not main)"
     exit 0
 fi
 
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    exec 9>&-
     echo "gateway-task: skipped (tracked files modified)"
     exit 0
 fi
 
 if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
+    exec 9>&-
     echo "gateway-task: skipped (main is not a fast-forward of origin/main)"
     exit 0
 fi
 
+# The checkout is in sync. Release the repository lock before the long python
+# task so sibling cron jobs are not starved for the whole task run.
+exec 9>&-
+
+# --- Phase 2: the long task, lock-free --------------------------------------
 # The interpreter is whatever environment the install used: a virtualenv at the
 # repository root when there is one, otherwise the system interpreter with the
 # source tree on the path. Either way the code that runs is this checkout.
