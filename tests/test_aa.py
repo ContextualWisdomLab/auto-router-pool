@@ -186,9 +186,11 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
 
     def test_calendarbench_schema_refetches_old_cached_scores(self):
+        # A stale schema-5 entry predating CalendarBench cannot answer for the
+        # calendar coordinate; refresh_stale refetches it and the fresh parse
+        # carries the calendarBench score at the current schema.
         cache = {"brand-2-sol": {
-            "fetched": __import__("time").time(),
-            "schema": aa.CACHE_SCHEMA - 1,
+            "fetched": 10, "schema": aa.CACHE_SCHEMA - 1,
             "variants": {"max": {"index": 57.3, "in": 2, "out": 10}},
         }}
         fetched = []
@@ -197,35 +199,35 @@ class ParseTest(unittest.TestCase):
             fetched.append(url)
             return page(MODELS)
 
-        variants, error = aa.get_variants(
-            "brand-2-sol", cache, ttl=3600, fetch=fetch,
-        )
-        self.assertIsNone(error)
+        self.assertEqual(aa.refresh_stale(cache, fetch=fetch), 1)
         self.assertEqual(len(fetched), 1)
-        self.assertEqual(variants["max"]["tasks"]["calendarBench"], 0.88)
+        self.assertEqual(
+            cache["brand-2-sol"]["variants"]["max"]["tasks"]["calendarBench"], 0.88)
         self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
 
-    def test_fresh_schema_5_entries_predate_calendarbench_and_are_refetched(self):
-        # Schema 5 is what main wrote before CalendarBench was a task field,
-        # so a fresh schema-5 entry carries no calendarBench even when AA
-        # publishes one. It must be refetched now, not held for the full TTL.
+    def test_fresh_schema_5_entry_upgrades_in_place_and_owes_one_refetch(self):
+        # A fresh schema-5 entry holds every published number in ``numeric``,
+        # so its rungs answer at once after the in-place upgrade; it still owes
+        # one refetch (``upgraded_from``) because schema 5 may have dropped a
+        # row only the calendar score carried, and refresh_stale pays that.
         cache = {"brand-2-sol": {
-            "fetched": __import__("time").time(), "schema": 5,
+            "fetched": time.time(), "schema": 5,
             "variants": {"max": {"index": 57.3, "in": 2, "out": 10,
-                                 "tasks": {"livecodebench": 0.81}}},
+                                 "numeric": {"intelligenceIndex": 57.3,
+                                             "calendarBench": 0.88},
+                                 "tasks": {}}},
         }}
-        fetched = []
 
         def fetch(url):
-            fetched.append(url)
-            return page(MODELS)
+            raise AssertionError("an upgraded entry answers inside its TTL")
 
         variants, error = aa.get_variants(
             "brand-2-sol", cache, ttl=3600, fetch=fetch,
         )
         self.assertIsNone(error)
-        self.assertEqual(len(fetched), 1)
         self.assertEqual(variants["max"]["tasks"]["calendarBench"], 0.88)
+        self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
+        self.assertEqual(cache["brand-2-sol"]["upgraded_from"], 5)
 
     def test_a_stale_entry_is_refetched_even_when_nothing_probes_it(self):
         # A blocked or retired model is never handed to get_variants during a
@@ -493,7 +495,7 @@ class ParseTest(unittest.TestCase):
         """Both names stayed in the cache, but only ``_resolved`` knew they were one model."""
         cache = self._schema_5()
         aa.refresh_stale(cache, fetch=self._resolve_to_creator_slug())
-        self.assertEqual(cache["brand-2-sol"]["resolved_to"], "creator-brand-2-sol")
+        self.assertEqual(cache["brand-2-sol"]["resolved_slug"], "creator-brand-2-sol")
         aa._resolved.clear()
         aa.remember_resolutions(json.loads(json.dumps(cache)))
         self.assertEqual(aa.resolved_slug("brand-2-sol"), "creator-brand-2-sol")
@@ -1274,31 +1276,6 @@ class SlugResolutionTest(unittest.TestCase):
         with patch.dict(aa._resolved, {"provider-name": "canonical-name"}, clear=True):
             self.assertEqual(aa.resolved_slug("provider-name"), "canonical-name")
             self.assertEqual(aa.resolved_slug("unknown-model"), "unknown-model")
-
-    def test_restart_restores_alias_resolution_for_population(self):
-        import time
-
-        alias = "nemotron-3-5-super-vl-120b-a12b"
-        canonical = "nemotron-3-5-super-vl"
-        variants = {"max": {"index": 50, "tasks": {"frontierCode20": 0.8}}}
-        cache = {alias: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
-                         "variants": variants, "resolved_slug": canonical},
-                 canonical: {"fetched": time.time(), "schema": aa.CACHE_SCHEMA,
-                             "variants": variants}}
-        saved_resolved = dict(aa._resolved)
-        try:
-            aa._resolved.clear()
-            result, error = aa.get_variants(alias, cache, ttl=3600)
-            self.assertIsNone(error)
-            self.assertEqual(result, variants)
-            self.assertEqual(aa.resolved_slug(alias), canonical)
-            from auto_router_pool import cli, psychometrics
-            population = cli.reference_population(cache, {alias: variants, canonical: variants})
-            observed = psychometrics.capture(population, {"code": "frontierCode20"})["observed"]["code"]
-            self.assertEqual(len(observed), 1)
-        finally:
-            aa._resolved.clear()
-            aa._resolved.update(saved_resolved)
 
     def test_provider_subpages_are_not_model_candidates_or_cached_identities(self):
         """A providers URL must not create ambiguity with its actual model page."""

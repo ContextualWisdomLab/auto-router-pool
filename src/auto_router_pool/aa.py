@@ -577,6 +577,7 @@ def cache_complete(cache: dict) -> bool:
     entries = list((cache or {}).values())
     return bool(entries) and all(
         isinstance(entry, dict)
+        and "upgraded_from" not in entry
         and (
             entry.get("absent_schema", 0) >= CACHE_SCHEMA
             or (
@@ -605,6 +606,10 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     no fetch. A later ``get_variants`` that succeeds replaces the entry and
     drops the mark.
     """
+    # An upgraded entry answers at once but still owes its refetch: the rows an
+    # older parser dropped are not in the cache to upgrade. That debt is paid
+    # ``UPGRADE_REFETCH_PER_TICK`` pages at a time, oldest first.
+    upgrade_cache(cache)
     stale = [
         slug for slug, entry in (cache or {}).items()
         if isinstance(entry, dict)
@@ -612,10 +617,6 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
         and entry.get("schema", 1) < CACHE_SCHEMA
         and entry.get("absent_schema", 0) < CACHE_SCHEMA
     ]
-    # An upgraded entry answers at once but still owes its refetch: the rows an
-    # older parser dropped are not in the cache to upgrade. That debt is paid
-    # ``UPGRADE_REFETCH_PER_TICK`` pages at a time, oldest first.
-    upgrade_cache(cache)
     entries = [(slug, entry) for slug, entry in (cache or {}).items()
                if isinstance(entry, dict) and "variants" in entry]
     owing = sorted(
@@ -648,6 +649,7 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     return sum(
         1 for slug in stale
         if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA
+        and "upgraded_from" not in (cache.get(slug) or {})
     )
 
 
@@ -674,7 +676,7 @@ def get_variants(
     # published entry is the one later fetches keep current, so a fresh one is
     # read through. Once that goes stale the registered URL is tried again, so a
     # name that starts serving its own page is noticed.
-    target = entry.get("resolved_to") if isinstance(entry, dict) else None
+    target = entry.get("resolved_slug") if isinstance(entry, dict) else None
     followed = cache.get(target) if isinstance(target, str) else None
     if (
         not force
@@ -684,6 +686,9 @@ def get_variants(
         and time.time() - followed.get("fetched", 0) < ttl
     ):
         _resolved.setdefault(slug, target)
+        # A redirect's own variants are a copy frozen at resolution time; the
+        # target's later refetch replaces the target entry rather than mutating it,
+        # so this copy stays correct until the redirect itself is re-resolved.
         return followed["variants"], None
     if (
         not force
@@ -764,6 +769,9 @@ def get_variants(
                         # they were certified; the mark only settles the entry,
                         # and a rename the stale index invented is forgotten.
                         entry["absent_schema"] = CACHE_SCHEMA
+                        # The confirmed 404 was the refetch an upgraded entry
+                        # owed, so the debt mark no longer holds it back.
+                        entry.pop("upgraded_from", None)
                         if failed_rename:
                             _resolved.pop(slug, None)
                     elif published not in (slug, failed_rename):
@@ -792,11 +800,6 @@ def get_variants(
     # The name now serves its own page, so an earlier redirect no longer holds.
     _resolved.pop(slug, None)
     cache[slug] = refreshed
-    # A provider alias may have been fetched under its canonical AA slug. Keep
-    # the original key current too, so coverage sees the successful refresh.
-    for alias, canonical in list(_resolved.items()):
-        if canonical == slug and alias in cache:
-            cache[alias] = {**refreshed, "resolved_slug": slug}
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway
@@ -821,7 +824,7 @@ _resolved: dict[str, str] = {}
 def remember_resolutions(cache: dict) -> None:
     """Restore ``registered -> published`` from redirect entries a past tick cached."""
     for slug, entry in (cache or {}).items():
-        target = entry.get("resolved_to") if isinstance(entry, dict) else None
+        target = entry.get("resolved_slug") if isinstance(entry, dict) else None
         if isinstance(target, str) and target and target != slug:
             _resolved.setdefault(slug, target)
 
