@@ -111,10 +111,22 @@ class QuotaTuneTest(unittest.TestCase):
             self.values = dict(values)
             self.posts = []
             self.fail = fail
+            self.deployments = {}
 
         def get(self, path, timeout=None) -> dict:
-            if path.startswith("/spend/logs/v2"):
-                raise AssertionError("logs are injected")
+            if path == "/model/info":
+                return {
+                    "data": [
+                        {
+                            "model_info": {
+                                "id": name,
+                                "num_retries": info.get("num_retries", 2),
+                                "allowed_fails": info.get("allowed_fails", 5),
+                            }
+                        }
+                        for name, info in self.deployments.items()
+                    ]
+                }
             return {"current_values": dict(self.values)}
 
         def post(self, path, body, timeout=None):
@@ -124,25 +136,48 @@ class QuotaTuneTest(unittest.TestCase):
             self.values.update(body["router_settings"])
             return {"ok": True}
 
-    def test_quota_exhaustion_lowers_the_retry_budget(self):
-        # A 5-hour usage cap fails identically on every attempt until the
-        # provider resets, so the window's response is fewer retries and a
-        # fast cooldown, not more attempts.
-        client = self.Client({"num_retries": 2, "allowed_fails": 5})
-        entries = [entry(model_id="kimi-1", ok=False) for _ in range(40)]
-        entries[0]["metadata"] = {"error_information": {
-            "error_code": 429,
-            "error_message": "You have reached your 5-hour usage limit on this model",
-        }}
-        entries += [entry(model_id="healthy") for _ in range(40)]
+        def patch(self, path, body, timeout=None):
+            self.posts.append((path, body))
+            if self.fail:
+                return {"error_status": 500}
+            identifier = path.strip("/").split("/")[1]
+            info = self.deployments.setdefault(identifier, {})
+            info.update(body.get("model_info", {}))
+            return {"ok": True}
+
+    def test_quota_exhaustion_scopes_the_retry_budget_to_the_spent_deployment(self):
+        # One spent provider must not strip retries from every other
+        # deployment on the router. ``kimi-1`` carries the 5-hour quota; the
+        # healthy deployment keeps its measured retry budget, and the
+        # router-wide settings are untouched because nothing else failed.
+        client = self.Client({"num_retries": 0, "allowed_fails": 1})
+        client.deployments = {
+            "kimi-1": {"num_retries": 2, "allowed_fails": 5},
+            "healthy": {"num_retries": 2, "allowed_fails": 5},
+        }
+        entries = [
+            entry(model_id="healthy") for _ in range(40)
+        ] + [
+            failed(429, "quota will reset in 2h", model_id="kimi-1")
+            for _ in range(40)
+        ]
         with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
             report = tuning.tune(client, apply=True)
         self.assertTrue(report["applied"])
+        # Router-wide keys only carry measured latency settings; the retry
+        # budget is scoped to the spent deployment and never touches
+        # /config/update.
+        self.assertNotIn("num_retries", report["changes"])
+        self.assertNotIn("allowed_fails", report["changes"])
         self.assertEqual(
-            report["changes"].get("num_retries"), 0,
+            report["per_deployment"],
+            {"kimi-1": {"num_retries": 0, "allowed_fails": 1}},
         )
-        self.assertEqual(report["changes"].get("allowed_fails"), 1)
-        self.assertEqual(client.posts[0][0], "/config/update")
+        posts = [path for path, _ in client.posts]
+        self.assertIn("/model/kimi-1/update", posts)
+        patch_body = dict(next(body for path, body in client.posts
+                             if path == "/model/kimi-1/update"))
+        self.assertEqual(patch_body.get("model_info"), {"num_retries": 0, "allowed_fails": 1})
 
     def test_no_quota_signal_leaves_the_retry_budget_measured(self):
         client = self.Client({"num_retries": 0})

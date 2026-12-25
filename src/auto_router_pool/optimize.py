@@ -142,11 +142,16 @@ class Goal:
         reasoning, reasoning_missing = self._optional(self.reasoning)
         self.reasoning = reasoning
         risk, risk_missing = self._optional(self.risk)
-        self.risk = risk
-        # A missing risk reading scores strong (weak providers are only bought
-        # when they are the cheapest way to clear a role): missing is treated
-        # as 1.0 and never bans a candidate.
-        self.risk_missing = set(risk_missing)
+        # A missing risk reading is not a measured weak provider: keep it as
+        # None so choose_pool scores it strong (penalty 0.0) instead of
+        # padding it to 0.0, which would read as weak and lose every tie.
+        self.risk = [
+            None if missed else value for value, missed in zip(risk, risk_missing)
+        ]
+        # Keep the candidate positions that are missing, not a collapsed set of
+        # booleans: set() keeps only True/False and loses which candidates
+        # had no reading.
+        self.risk_missing = {i for i, missed in enumerate(risk_missing) if missed}
         for required, missing in (
             (self.require_tools, tool_missing),
             (self.require_reasoning, reasoning_missing),

@@ -326,13 +326,13 @@ class PoolTest(unittest.TestCase):
     def test_a_missing_risk_reading_scores_strong(self):
         # An unmeasured provider is never punished: absence of evidence is not
         # a weak provider, so the missing reading ties with the strong one and
-        # the incumbent-equivalent cost decides.
+        # cost decides without a pin forcing the answer.
         unmeasured = goal(
             names=["new", "sol"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
             dims={"intel": [58.0, 58.0]},
             risk=[None, 1.0],
         )
-        picked = optimize.choose_pool({"primary": unmeasured}, pins={"primary": "new"})
+        picked = optimize.choose_pool({"primary": unmeasured})
         self.assertEqual(picked, {"primary": "new"})
 
     def test_the_exploration_slot_takes_an_unmeasured_candidate(self):

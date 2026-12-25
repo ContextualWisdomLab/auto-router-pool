@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 GATEWAY = os.environ.get("GATEWAY_URL", "http://127.0.0.1:4000")
-ROUTERS = {"auto", "auto-classify", "auto-advisor", "auto-security"}
+ROUTERS = {"auto", "auto-strix", "auto-classify", "auto-advisor", "auto-security"}
 ENV_FILE = Path(os.environ.get("GATEWAY_ENV", Path.home() / ".config/agent-gateway/.env"))
 
 
