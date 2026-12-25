@@ -435,7 +435,10 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
             {"model_info": dict(deployment_changes)},
         ) or {}
         if result.get("error_status") is not None:
-            continue
+            report.update(applied=False, error="update_failed",
+                          status=result["error_status"],
+                          failed_deployment=identifier)
+            return report
         applied_per_deployment[identifier] = deployment_changes
     if applied_per_deployment:
         after = client.get("/model/info")
@@ -461,6 +464,10 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
             return report
     if changes:
         after_settings = client.get("/router/settings")
+        if after_settings.get("error_status") is not None:
+            report.update(applied=False, error="readback_failed",
+                          status=after_settings["error_status"])
+            return report
         values = after_settings.get("current_values") or after_settings
         actual = {key: values.get(key) for key in changes}
         if actual != changes:

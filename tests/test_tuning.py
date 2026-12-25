@@ -275,6 +275,98 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(report, {"error": "http_500"})
 
 
+class DeploymentPatchTest(unittest.TestCase):
+    def _make_client(self, failing_deployment=None):
+        class Client:
+            def __init__(self):
+                self.values = {"num_retries": 0}
+                self.posts = []
+                self.patches = []
+
+            def get(self, path, timeout=None):
+                if path.startswith("/spend/logs/v2"):
+                    raise AssertionError("logs are injected")
+                if path == "/model/info":
+                    return {"data": [
+                        {"model_info": {"id": "d1", "num_retries": 2}},
+                        {"model_info": {"id": "d2", "num_retries": 2}},
+                    ]}
+                if path == "/router/settings":
+                    return {"current_values": dict(self.values)}
+                return {}
+
+            def post(self, path, body, timeout=None):
+                self.posts.append((path, body))
+                self.values.update(body["router_settings"])
+                return {"ok": True}
+
+            def patch(self, path, body, timeout=None):
+                self.patches.append((path, body))
+                if failing_deployment and failing_deployment in path:
+                    return {"error_status": 500}
+                return {"ok": True}
+
+        return Client()
+
+    def test_failed_deployment_patch_is_not_reported_applied(self):
+        entries = [entry(model_id="d1") for _ in range(40)]
+        entries += [failed(429, "quota will reset at 17:00", model_id="d1")
+                    for _ in range(40)]
+        client = self._make_client(failing_deployment="/model/d1/update")
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=True)
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["error"], "update_failed")
+        self.assertEqual(report["status"], 500)
+        self.assertEqual(report["failed_deployment"], "d1")
+
+    def test_failed_readback_get_is_reported_not_applied(self):
+        class Client:
+            def __init__(self):
+                self.values = {"num_retries": 5}
+                self.settings_calls = 0
+                self.patches = []
+
+            def get(self, path, timeout=None):
+                if path.startswith("/spend/logs/v2"):
+                    raise AssertionError("logs are injected")
+                if path == "/model/info":
+                    # Matches deployment change exactly so the deployment
+                    # readback passes; settings readback is reached next.
+                    return {"data": [{"model_info": {"id": "d1",
+                                               "num_retries": 0,
+                                               "allowed_fails": 1}}]}
+                if path == "/router/settings":
+                    # The first call (proposal read) succeeds; the second call
+                    # (post-write readback) fails, which must be reported as
+                    # readback_failed instead of being compared as settings.
+                    self.settings_calls += 1
+                    if self.settings_calls == 1:
+                        return {"current_values": dict(self.values)}
+                    return {"error_status": 503}
+                return {}
+
+            def post(self, path, body, timeout=None):
+                self.values.update(body["router_settings"])
+                return {"ok": True}
+
+            def patch(self, path, body, timeout=None):
+                self.patches.append((path, body))
+                return {"ok": True}
+
+        entries = [entry(model_id="d1") for _ in range(40)]
+        entries += [failed(429, "quota will reset at 17:00", model_id="d1")
+                    for _ in range(40)]
+        client = Client()
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=True)
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["error"], "readback_failed")
+        self.assertEqual(report["status"], 503)
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
