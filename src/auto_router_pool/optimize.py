@@ -718,6 +718,8 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
     ordered = [rungs[i] for i in columns]
     upper: list[float] = []
     banned: dict[str, set] = {}
+    pinned = {(model, effort) for model, effort in fixed or ()}
+    pinned_banned: dict[str, list[str]] = {}
     for rung in ordered:
         reason = rung.banned
         if reason is None and any(d not in rung.scores for d in floor):
@@ -735,6 +737,8 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
         upper.append(0.0 if reason else 1.0)
         if reason:
             banned.setdefault(rung.model, set()).add(reason)
+            if (rung.model, rung.effort) in pinned:
+                pinned_banned.setdefault(rung.model, []).append(reason)
     admissible_models = sorted({
         rung.model for rung, bound in zip(ordered, upper) if bound
     })
@@ -743,19 +747,32 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
         if model not in admissible_models
     }
     target = min(max(int(want), 0), len(admissible_models))
+    unrelaxable: list[dict] = [] if target >= want else [{
+        "constraint": "min_members",
+        "short_by": int(want) - target,
+        "reasons": sorted({
+            reason for reasons in excluded.values() for reason in reasons
+        }) or ["no_candidate"],
+        "excluded": excluded,
+    }]
+    if pinned_banned:
+        # A fixed member that a floor_limit or hard quality ban pins at zero
+        # is reported explicitly: the strict program admitted it, the
+        # relaxation then removed it, and nothing replaced it. It is never
+        # silently dropped from the widened tier.
+        unrelaxable.append({
+            "constraint": "fixed_ban",
+            "short_by": 0,
+            "reasons": sorted({reason for reasons in pinned_banned.values()
+                               for reason in reasons}),
+            "excluded": pinned_banned,
+        })
     report = {
         "want": int(want),
         "target": target,
         "members": [],
         "relaxations": [],
-        "unrelaxable": [] if target >= want else [{
-            "constraint": "min_members",
-            "short_by": int(want) - target,
-            "reasons": sorted({
-                reason for reasons in excluded.values() for reason in reasons
-            }) or ["no_candidate"],
-            "excluded": excluded,
-        }],
+        "unrelaxable": unrelaxable,
         "status": "feasible",
     }
     if not target:

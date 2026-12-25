@@ -213,6 +213,22 @@ class RelaxMembershipPropertyTest(unittest.TestCase):
         self.assertEqual(report["members"], [("x", "high")])
         self.assertIn("floor_limit:a", report["unrelaxable"][0]["reasons"])
 
+    def test_fixed_member_banned_by_floor_limit_is_reported(self):
+        # y is the strict placement's fixed member, but its score sits below
+        # the anchor bound so the floor_limit row pins its column at zero and
+        # the tier is filled with x alone. The ban is named explicitly instead
+        # of swapping the fixed member out silently.
+        rungs = [Rung("x", "high", {"a": 9.0}), Rung("y", "high", {"a": 2.0})]
+        report = optimize.relax_membership(
+            rungs, {"a": 8.0}, want=1, limit={"a": 3.0},
+            fixed=[("y", "high")],
+        )
+        self.assertEqual(report["members"], [("x", "high")])
+        fixed_entry = next(
+            e for e in report["unrelaxable"] if e["constraint"] == "fixed_ban"
+        )
+        self.assertEqual(fixed_entry["excluded"], {"y": ["floor_limit:a"]})
+
     def test_without_a_solver_the_report_is_unresolved(self):
         from unittest import mock
 
