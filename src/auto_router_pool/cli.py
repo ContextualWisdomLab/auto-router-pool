@@ -1317,6 +1317,13 @@ def _run_locked(args, settings: Settings) -> int:
 
         rows, audit_applied = audit_apply(rows, audit_load(args.audit_receipt))
 
+    # Keep the audit-applied tool records keyed by deployment so a post-purge
+    # registry re-read cannot throw them away (the re-read knows nothing about
+    # the in-memory evidence the receipt wrote).
+    audited_rows = {
+        str((row.get("model_info") or {}).get("id")): row for row in rows
+    }
+
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
     try:
@@ -1365,17 +1372,27 @@ def _run_locked(args, settings: Settings) -> int:
                 and fresh.get("error_status") is None
                 and isinstance(fresh_rows, list)
             ):
-                rows = [
+                fresh = [
                     row for row in fresh_rows
                     if isinstance(row, dict)
                     and str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
+                ]
+                # Restore the tool records the audit receipt wrote into these
+                # rows; a fresh /model/info read knows nothing about them.
+                rows = [
+                    audited_rows.get(str((row.get("model_info") or {}).get("id")), row)
+                    for row in fresh
                 ]
             else:
                 rows = [
                     row for row in rows
                     if str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
                 ]
-            removed_models = _catalog.active_removed(_catalog.load_removed(settings.home))
+            try:
+                removed_models = _catalog.active_removed(
+                    _catalog.load_removed(settings.home))
+            except (OSError, ValueError):
+                removed_models = set()
 
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes

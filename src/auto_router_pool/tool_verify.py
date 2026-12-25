@@ -320,7 +320,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     # resolves upstream. Confirm once before deleting, and never remove on a
     # 429/5xx, an unreachable transport or a behavioural miss.
     by_binding = {item["deployment"]: item for item in todo}
-    would_remove = [
+    first_pass_missing = [
         {
             "group": answer["group"],
             "deployment": answer["deployment"],
@@ -330,9 +330,12 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     ]
     removed: list[dict] = []
     remove_errors: list[dict] = []
-    if apply and would_remove:
+    if apply and first_pass_missing:
+        # The second probe is the authoritative answer: a deployment that
+        # recovers is neither deleted nor reported as would-remove. Only
+        # second-probe-confirmed withdrawals enter the report.
         confirmed = []
-        for entry in would_remove:
+        for entry in first_pass_missing:
             item = by_binding.get(entry["deployment"])
             if item is None:
                 continue
@@ -348,7 +351,13 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 # The second answer is the current one: a transient path can
                 # recover, and the row must not be deleted on the first 404.
                 match.update(again)
-        for entry in confirmed:
+        would_remove = confirmed
+    else:
+        # Without apply there is no confirmation pass, so report the
+        # first-pass candidates exactly as measured.
+        would_remove = first_pass_missing
+    if apply and would_remove:
+        for entry in would_remove:
             response = client.post("/model/delete", {"id": entry["deployment"]})
             status = response.get("error_status") if isinstance(response, dict) else None
             if status not in (None, 404):
