@@ -676,7 +676,7 @@ def roles(ladders: dict, previous: dict | None = None,
           quality_floors: dict | None = None,
           effort_support: dict | None = None,
           unavailable=(),
-          required_constructs=None) -> dict[str, tuple | None]:
+          *, required_constructs: tuple[str, ...] | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -747,6 +747,12 @@ def roles(ladders: dict, previous: dict | None = None,
             ]
             for name, choices in rungs.items()
         }
+        # Resolution is read from the ladders, so an incomplete rung must leave
+        # them too: otherwise it sets the step that every contract floor uses.
+        ladders = {
+            name: {rung["effort"]: rung for rung in choices}
+            for name, choices in rungs.items()
+        }
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
         if contract_dimensions is not None:
@@ -780,7 +786,8 @@ def roles(ladders: dict, previous: dict | None = None,
     # quality population as well as the resolution calculation. Otherwise a
     # borrower's peak can raise a role floor that no selectable group can meet.
     population = selectable_peaks or peaks
-    dimensions = sorted({name for peak in population.values() for name in peak})
+    if dimensions is None:
+        dimensions = sorted({name for peak in population.values() for name in peak})
     steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of
