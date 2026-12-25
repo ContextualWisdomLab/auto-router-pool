@@ -191,9 +191,10 @@ class EffortEvidenceTest(unittest.TestCase):
             "safe", refused=refused, unavailable={"small"},
         )
         self.assertEqual(changes, [])
-        # The tier keeps the registered public name 'small-openrouter' instead of
-        # stripping it to 'small', so serialization reaches the real group.
-        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+        # Suffix is stripped before serialization, so the published name is the
+        # canonical group 'small' and the refusal reason reflects that the
+        # serialized text tier is unavailable, not a serialization mismatch.
+        self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
@@ -293,15 +294,16 @@ class SuffixDriftTest(unittest.TestCase):
         self.assertEqual(apply.suffix_drift(rows), [])
 
     def test_build_publishes_the_registered_public_name(self):
-        # Tier publication preserves the deployment's registered public name so
-        # the tier reaches the deployment under the name it is registered with
-        # instead of a stripped stem nothing answers under.
+        # Tier publication strips the routing suffix and writes the canonical
+        # group name, so a tier kept under a suffixed registered name is still
+        # reached under its canonical public name (ADR 0008).
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b-openrouter", "high")]})]
         config = rows[0]["litellm_params"]["complexity_router_config"]
-        self.assertEqual(config["tiers"][tiers.T_SIMPLE], ["lfm-3-1.7b-openrouter"])
-        # A registry still naming a suffix in its tiers is drift that suffix_drift
-        # flags for rebuild (ADR 0008).
-        self.assertEqual(apply.suffix_drift(rows), ["auto"])
+        self.assertEqual(config["tiers"][tiers.T_SIMPLE], ["lfm-3-1.7b"])
+        self.assertEqual(config["tier_model_configs"][tiers.T_SIMPLE][0]["model_name"],
+                         "lfm-3-1.7b")
+        # No drift: the published tier carries only canonical names.
+        self.assertEqual(apply.suffix_drift(rows), [])
 
 
 class PlanTest(unittest.TestCase):

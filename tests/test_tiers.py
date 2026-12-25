@@ -2,6 +2,7 @@ import unittest
 from unittest import mock
 
 from auto_router_pool import assign, tiers
+from auto_router_pool.catalog import strip_routing_suffix
 
 
 def setUpModule():
@@ -588,19 +589,40 @@ class BuildTest(unittest.TestCase):
             }},
         )
 
+    def test_build_dedupes_registered_spellings_by_canonical_name(self):
+        # A deployment registered under two spellings, e.g. ``foo`` and
+        # ``foo-openrouter``, must appear once in the tier under its canonical
+        # name (Graphify PRRT_kwDOV1FUMs7I8_-4).
+        tier_map = {"SIMPLE": [("foo", "high"), ("foo-openrouter", "low")]}
+        built, configs = tiers.build(tier_map)
+        self.assertEqual(built, {"SIMPLE": ["foo"]})
+        self.assertEqual([e["model_name"] for e in configs["SIMPLE"]], ["foo"])
+
+    def test_build_publishes_canonical_name_never_the_routing_suffix(self):
+        # A suffixed entry is serialized under its stripped name so
+        # apply.plan's serialization comparison succeeds
+        # (Graphify PRRT_kwDOV1FUMs7I8_-9, ADR 0008).
+        tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "high")]}
+        built, configs = tiers.build(tier_map)
+        self.assertEqual(built, {"SIMPLE": ["lfm-3-1.7b"]})
+        self.assertEqual(configs["SIMPLE"][0]["model_name"], "lfm-3-1.7b")
+        self.assertEqual(
+            [(strip_routing_suffix(m), e or None) for m, e in tier_map["SIMPLE"]],
+            [(i["model_name"], i["litellm_params"].get("reasoning_effort"))
+             for i in configs["SIMPLE"]],
+        )
+
     def test_build_strips_routing_suffix_from_existing_tier_entries(self):
         tier_map = {"SIMPLE": [("lfm-3-1.7b-openrouter", "max"),
                                ("lfm-3-1.7b", "max"),
                                ("llama-nim", "high")]}
         built, configs = tiers.build(tier_map)
-        # Published under the registered public name exactly as LiteLLM knows
-        # it; stripping the suffix would publish a group nothing answers under.
-        self.assertEqual(
-            built, {"SIMPLE": ["lfm-3-1.7b-openrouter", "lfm-3-1.7b", "llama-nim"]}
-        )
+        # Canonical names only: the suffix is never published and the canonical
+        # name already present in the tier is not duplicated (ADR 0008).
+        self.assertEqual(built, {"SIMPLE": ["lfm-3-1.7b", "llama"]})
         self.assertEqual(
             configs["SIMPLE"][0],
-            {"model_name": "lfm-3-1.7b-openrouter",
+            {"model_name": "lfm-3-1.7b",
              "litellm_params": {
                  "reasoning_effort": "max",
                  "allowed_openai_params": ["reasoning_effort"],
@@ -608,12 +630,6 @@ class BuildTest(unittest.TestCase):
         )
         self.assertEqual(
             configs["SIMPLE"][1]["litellm_params"], {
-                "reasoning_effort": "max",
-                "allowed_openai_params": ["reasoning_effort"],
-            }
-        )
-        self.assertEqual(
-            configs["SIMPLE"][2]["litellm_params"], {
                 "reasoning_effort": "high",
                 "allowed_openai_params": ["reasoning_effort"],
             }

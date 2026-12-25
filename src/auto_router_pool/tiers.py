@@ -1768,13 +1768,12 @@ def build(
         seen: set[str] = set()
         for model, effort in entries:
             public = strip_routing_suffix(model)
-            if not public or model in seen:
-                # Publish the model's registered public name exactly as
-                # LiteLLM knows it: stripping a routing suffix here would
-                # publish a group (``nim``) that no deployment answers under
-                # when the deployment is still registered as ``nim-openrouter``.
-                # De-duplicate by the exact registered name so the same
-                # deployment is not listed twice under two spellings.
+            if not public or public in seen:
+                # A routing suffix is never published: the tier is written
+                # under the canonical group name, so ``nim-openrouter``
+                # reaches LiteLLM as ``nim`` (ADR 0008). De-duplicate by
+                # the canonical name so one deployment is not listed twice
+                # under two registered spellings.
                 continue
             if model in supports:
                 allowed = supports[model]
@@ -1783,8 +1782,8 @@ def build(
             published_effort = clamp_effort(effort, allowed)
             if effort and allowed is not None and published_effort is None:
                 continue
-            seen.add(model)
-            published_names.append(model)
+            seen.add(public)
+            published_names.append(public)
             if published_effort:
                 entry_params: dict = {"reasoning_effort": published_effort}
                 if model not in native and public not in native:
@@ -1795,7 +1794,7 @@ def build(
             else:
                 entry_params = {}
             published_configs.append({
-                "model_name": model,
+                "model_name": public,
                 "litellm_params": entry_params,
             })
         tiers[name] = published_names
