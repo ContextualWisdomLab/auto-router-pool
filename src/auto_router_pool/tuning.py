@@ -76,6 +76,17 @@ PERMANENT_WORDS = (
     "not an llm",
     "does not serve chat",
 )
+# Provider-side quota exhaustion: a hard usage cap (for example a 5-hour
+# quota) or a revoked bucket. These words only appear in an upstream error
+# body, never on a LiteLLM key budget, so they flag a *provider* that is
+# temporarily spent -- the model still exists, it just cannot serve right now.
+QUOTA_WORDS = (
+    "usage limit",
+    "5-hour usage limit",
+    "quota will reset",
+    "you have reached your 5-hour usage limit",
+    "quota exceeded",
+)
 
 
 def _error_information(entry: dict) -> dict:
@@ -96,9 +107,10 @@ def retryable(entry: dict) -> bool:
     """Whether another attempt could plausibly succeed.
 
     Rate limits, timeouts and 5xx are the failures a retry budget addresses;
-    budget exhaustion, auth errors and shape errors are not. Unknown failures
-    are treated as retryable, because the risk of one extra attempt is cheaper
-    than silently assuming a transient outage is permanent.
+    budget exhaustion, auth errors, shape errors and provider quota exhaustion
+    are not. Unknown failures are treated as retryable, because the risk of one
+    extra attempt is cheaper than silently assuming a transient outage is
+    permanent.
     """
     information = _error_information(entry)
     raw = information.get("error_code")
@@ -109,7 +121,22 @@ def retryable(entry: dict) -> bool:
     if code in PERMANENT_CODES:
         return False
     message = str(information.get("error_message") or "").lower()
+    if any(word in message for word in QUOTA_WORDS):
+        return False
     return not any(word in message for word in PERMANENT_WORDS)
+
+
+def quota_exhausted(entry: dict) -> bool:
+    """Whether this row records a provider-side quota that ran out.
+
+    A hard usage cap (``You have reached your 5-hour usage limit``) or a reset
+    clock (``quota will reset``) is not flakiness: every attempt inside the
+    window fails identically until the provider resets, so the row is evidence
+    about which model to keep off the general pool, not about the retry budget.
+    """
+    information = _error_information(entry)
+    message = str(information.get("error_message") or "").lower()
+    return any(word in message for word in QUOTA_WORDS)
 
 
 def summarise(entries: list[dict]) -> dict:
@@ -128,11 +155,16 @@ def summarise(entries: list[dict]) -> dict:
                 retryable_failures += 1
         identifier = str(entry.get("model_id") or "")
         group = str(entry.get("model_group") or "")
+        exhausted = bad and quota_exhausted(entry)
         for bucket, key in ((deployments, identifier), (groups, group)):
             if not key:
                 continue
-            fact = bucket.setdefault(key, {"ok": 0, "bad": 0, "latencies": []})
+            fact = bucket.setdefault(
+                key, {"ok": 0, "bad": 0, "latencies": [], "quota_exhausted": 0}
+            )
             fact["bad" if bad else "ok"] += 1
+            if exhausted:
+                fact["quota_exhausted"] += 1
         duration = _duration_ms(entry)
         # A cache hit never reaches the deployment, so its near-zero duration is
         # not evidence about upstream latency.
@@ -181,6 +213,11 @@ def propose(summary: dict, current: dict) -> dict:
 
     ``current`` is the live router-settings map; a key with too little evidence
     is absent from ``settings`` so the caller leaves it untouched.
+
+    A deployment whose failures name a provider quota (``5-hour usage limit``,
+    ``quota will reset``) is reported in ``quota_exhausted`` as a
+    cooldown/block candidate for the caller's quarantine path; the settings
+    themselves are decided from the window's retryable failures only.
     """
     total = int(summary.get("total") or 0)
     evidence = {
@@ -192,6 +229,11 @@ def propose(summary: dict, current: dict) -> dict:
         "p95_ms": summary.get("p95_ms"),
         "p99_ms": summary.get("p99_ms"),
         "deployments": len(summary.get("deployments") or {}),
+        "quota_exhausted": {
+            identifier: fact.get("quota_exhausted") or 0
+            for identifier, fact in (summary.get("deployments") or {}).items()
+            if fact.get("quota_exhausted")
+        },
     }
     if total < MIN_SAMPLES:
         return {"settings": {}, "evidence": evidence,
@@ -327,6 +369,16 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         key: value for key, value in proposal["settings"].items()
         if current.get(key) != value
     }
+    # A provider quota that ran out (a 5-hour usage cap, ``quota will reset``)
+    # is not flakiness: retrying burns latency on a call that cannot succeed.
+    # Lower the retry budget so a spent provider is cooled down fast instead of
+    # retried until the window ends. The same readback verification the rest of
+    # tune() uses guards every write.
+    quota = proposal["evidence"].get("quota_exhausted") or {}
+    if quota:
+        for key, value in (("num_retries", 0), ("allowed_fails", 1)):
+            if current.get(key) != value:
+                changes[key] = value
     report = {
         "days": days,
         "excluded_blocked": len(blocked),

@@ -95,6 +95,12 @@ class Goal:
     # Explicit reasoning-capability bit from deployment metadata; None is unknown.
     reasoning: list = field(default_factory=list)
     require_reasoning: bool = False
+    # Provider-risk score per candidate rung: 0 means a weak provider (thin
+    # abuse monitoring or a hard usage cap such as a 5-hour quota) and 1 means
+    # a strong one. Minimising it as a final tie-break prefers strong providers
+    # everywhere and weak providers only where nothing else qualifies, which is
+    # how a weak model lands in the security tier instead of the general pool.
+    risk: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Pad every column to the candidate count.
@@ -135,6 +141,12 @@ class Goal:
         self.tools = tools
         reasoning, reasoning_missing = self._optional(self.reasoning)
         self.reasoning = reasoning
+        risk, risk_missing = self._optional(self.risk)
+        self.risk = risk
+        # A missing risk reading scores strong (weak providers are only bought
+        # when they are the cheapest way to clear a role): missing is treated
+        # as 1.0 and never bans a candidate.
+        self.risk_missing = set(risk_missing)
         for required, missing in (
             (self.require_tools, tool_missing),
             (self.require_reasoning, reasoning_missing),
@@ -449,6 +461,14 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         ],
         dtype=float,
     )
+    # Provider risk per candidate rung: 0 means a weak provider (thin abuse
+    # monitoring or a hard usage cap such as a 5-hour quota), 1 means strong.
+    # Missing reads strong (1.0) so an unmeasured provider is never punished.
+    risk = np.asarray([
+        0.0 if goals[role].risk[index] is None
+        else (1.0 - float(goals[role].risk[index]))
+        for role, index in pairs
+    ], dtype=float)
     upper = [0.0 if goals[role].banned[index] else 1.0 for role, index in pairs]
     integrality = np.ones(len(pairs), dtype=int)
 
@@ -538,10 +558,11 @@ def choose_pool(goals: dict, volumes: dict | None = None,
                 row[position] = 1.0
             constrain(row, 1.0, 1.0)
 
-    def solve(active_rows, active_lows, active_highs):
-        """Solve the active MILP constraints with the unchanged cost objective."""
+    def solve(active_rows, active_lows, active_highs,
+              objective: np.ndarray | None = None):
+        """Solve the active MILP constraints with the given objective."""
         result = milp(
-            c=cost,
+            c=objective if objective is not None else cost,
             constraints=LinearConstraint(
                 np.array(active_rows),
                 cast(Any, np.asarray(active_lows, dtype=float)),
@@ -566,6 +587,22 @@ def choose_pool(goals: dict, volumes: dict | None = None,
 
     dropped = set()
     result = solve(rows, lows, highs)
+    # The cheapest expected USD stays the pool's optimum even when the risk
+    # tie-break runs after it: the pins below cap *cost*, so they must read the
+    # cost optimum, not the tie-break's own objective value.
+    cost_optimum = float(result.fun) if result is not None else None
+    # Provider risk is the final tie-break, after the cheapest expected USD:
+    # once the minimum cost is fixed, the cheapest-risk assignment wins, so a
+    # weak provider (thin abuse monitoring or a hard usage cap such as a
+    # 5-hour quota) is chosen only when nothing strong clears the floor at the
+    # same price.
+    if result is not None and np.any(risk > 0):
+        best = float(result.fun)
+        rows2, lows2, highs2 = without(dropped)
+        rows2.append([float(value) for value in cost])
+        lows2.append(float("-inf"))
+        highs2.append(best + 1e-9)
+        result = solve(rows2, lows2, highs2, objective=risk)
     # A capacity floor is the rate the incumbent already served, and how much
     # that reading can be trusted is measured too: the turns behind it. When the
     # pool cannot meet every floor, the least-supported one is given up first and
@@ -601,7 +638,9 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     # as a pre-filter instead, incumbency shrinks a role's candidate list before
     # the program runs, which can leave two roles no choice but to share a model.
     if pins:
-        best = float(result.fun)
+        best = (
+            cost_optimum if cost_optimum is not None else float(result.fun)
+        )
         base = without(dropped)
         pinned_rows = [list(row) for row in base[0]]
         pinned_lows = list(base[1])
@@ -624,7 +663,12 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             for position in positions:
                 row[position] = 1.0
             trial = solve(
-                pinned_rows + [row], pinned_lows + [1.0], pinned_highs + [1.0]
+                pinned_rows + [row], pinned_lows + [1.0], pinned_highs + [1.0],
+                # A surviving incumbent is a tie-break, so it is honoured even
+                # against the provider-risk pass: the pin keeps its role when
+                # it belongs to a minimum-cost assignment, whatever the risk
+                # tie-break would otherwise have picked.
+                objective=risk,
             )
             if trial is None:
                 # This incumbent is not part of any assignment at this cost, so

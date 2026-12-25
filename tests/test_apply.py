@@ -613,10 +613,10 @@ class AutoFallbackTest(unittest.TestCase):
         })])
 
     def test_every_auto_router_edge_is_removed(self):
-        # ``auto-strix`` is the same kind of second router as ``auto``: leaving
+        # ``auto-security`` is the same kind of second router as ``auto``: leaving
         # it lets a failed tier retry outside the tier map.
         client = FallbackClient({"current_values": {"fallbacks": [
-            {"auto": ["old"]}, {"auto-strix": ["old"]},
+            {"auto": ["old"]}, {"auto-security": ["old"]},
             {"auto-classify": ["old"]}, {"other": ["keep"]},
         ]}})
         self.assertTrue(apply.clear_auto_fallback(client))
@@ -1115,10 +1115,10 @@ class TierFallbackClient:
 class AutoFallbackEdgesTest(unittest.TestCase):
     def test_reports_every_managed_router_source(self):
         client = TierFallbackClient([
-            {"auto": ["premium"]}, {"auto-strix": ["premium"]},
+            {"auto": ["premium"]}, {"auto-security": ["premium"]},
             {"leaf": ["other"]},
         ])
-        self.assertEqual(apply.auto_fallback_edges(client), ["auto", "auto-strix"])
+        self.assertEqual(apply.auto_fallback_edges(client), ["auto", "auto-security"])
 
     def test_a_clean_graph_and_an_unreadable_one_report_nothing(self):
         self.assertEqual(apply.auto_fallback_edges(TierFallbackClient([{"leaf": ["x"]}])), [])

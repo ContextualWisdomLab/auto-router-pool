@@ -361,7 +361,7 @@ has both `max_input_tokens` and `input_cost_per_token` after maintenance.
 
 ## A router name is an operator label, not a gateway built-in
 
-`auto`, `auto-classify`, `auto-strix` and `auto-advisor` are names this
+`auto`, `auto-classify`, `auto-security` and `auto-advisor` are names this
 software creates as LiteLLM model groups with operator configuration. None is
 a built-in gateway router; never cite the label itself as built-in behaviour.
 A config with custom `tier_definitions` carries its definitions, examples,
@@ -607,7 +607,7 @@ Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
 ## Never wipe `auto_router/*` deployments before DB awaits in LiteLLM `clear_cache()`
 
 LiteLLM v1.108.3's `model_management_endpoints.clear_cache()` deleted every
-`auto_router/*` deployment (`auto`, `auto-classify`, `auto-strix`,
+`auto_router/*` deployment (`auto`, `auto-classify`, `auto-security`,
 `auto-advisor`) and popped its strategy registries *before* awaiting PostgreSQL
 inside `proxy_config.add_deployment_locked()`. Because `add_deployment_locked`
 takes 1-3 seconds across DB fetches for 1,100+ models, every single

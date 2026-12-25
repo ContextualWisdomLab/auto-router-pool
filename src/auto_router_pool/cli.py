@@ -2076,6 +2076,15 @@ def _run_locked(args, settings: Settings) -> int:
     # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
+    # Provider risk is measured, not written down: a group whose spend-log
+    # failures name a hard usage cap (a 5-hour quota) is the weak provider the
+    # role program buys only inside a cost tie, and the membership program
+    # keeps off the general routers entirely. A group with no such failure has
+    # no reading and is never punished for it.
+    quota_failures = effort_calibration.get("quota_exhausted") or {}
+    provider_risk = {
+        name: 0.0 for name in quota_failures if quota_failures[name]
+    }
     # Verified tool support is a 0/1 row of the role program, not a pre-filter:
     # a cheaper model that failed (or never ran) the round-trip cannot take a
     # tool-required role. ``None`` marks an unmeasured group so it is banned
@@ -2107,6 +2116,7 @@ def _run_locked(args, settings: Settings) -> int:
             sources=base_models,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            provider_risk=provider_risk,
             unavailable=unavailable,
         )
     except RuntimeError as error:
@@ -2364,6 +2374,8 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            provider_risk=provider_risk,
+            risk_cap=0.0,
         )
         # A partial task-scale link can certify some dimensions but leave a
         # required construct unmeasured (for example an anchor inversion).
@@ -2409,6 +2421,8 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                provider_risk=provider_risk,
+                risk_cap=0.0,
             )
             tier_gaps.extend(fallback_gaps)
             for router_name, missing in task_relaxed.items():

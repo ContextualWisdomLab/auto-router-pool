@@ -72,6 +72,56 @@ class MultiplierTest(unittest.TestCase):
         self.assertEqual(calibrate.effort_of(row), "high")
 
 
+class QuotaRiskTest(unittest.TestCase):
+    """Provider risk measured from the spend log, not written down."""
+
+    def test_quota_exhaustion_is_reported_per_group(self):
+        class Fake:
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {
+                        "model": "kimi", "model_group": "kimi",
+                        "status": "failure",
+                        "metadata": {"error_information": {
+                            "error_code": 429,
+                            "error_message": "You have reached your 5-hour usage limit on this model",
+                        }},
+                    },
+                    {
+                        "model": "kimi", "model_group": "kimi",
+                        "status": "failure",
+                        "metadata": {"error_information": {
+                            "error_code": 429,
+                            "error_message": "rate limit exceeded",
+                        }},
+                    },
+                    {
+                        "model": "sol", "model_group": "sol",
+                        "status": "success",
+                    },
+                ]}
+
+        result = calibrate.calibrate(Fake(), min_samples=1)
+        self.assertEqual(result["quota_exhausted"], {"kimi": 1})
+
+    def test_no_quota_signal_maps_nothing(self):
+        class Fake:
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {
+                        "model": "sol", "model_group": "sol",
+                        "status": "failure",
+                        "metadata": {"error_information": {
+                            "error_code": 429,
+                            "error_message": "rate limit exceeded",
+                        }},
+                    },
+                ]}
+
+        result = calibrate.calibrate(Fake(), min_samples=1)
+        self.assertEqual(result["quota_exhausted"], {})
+
+
 class RecentTest(unittest.TestCase):
     def entry_at(self, moment):
         return {"model_group": "g", "status": "success",

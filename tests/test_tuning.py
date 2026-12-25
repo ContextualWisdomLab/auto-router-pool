@@ -103,6 +103,56 @@ class ProposeTest(unittest.TestCase):
         self.assertEqual(result["settings"]["timeout"], 1200)
 
 
+class QuotaTuneTest(unittest.TestCase):
+    """A provider quota that ran out turns into a settings change, with readback."""
+
+    class Client:
+        def __init__(self, values, fail=False):
+            self.values = dict(values)
+            self.posts = []
+            self.fail = fail
+
+        def get(self, path, timeout=None) -> dict:
+            if path.startswith("/spend/logs/v2"):
+                raise AssertionError("logs are injected")
+            return {"current_values": dict(self.values)}
+
+        def post(self, path, body, timeout=None):
+            self.posts.append((path, body))
+            if self.fail:
+                return {"error_status": 500}
+            self.values.update(body["router_settings"])
+            return {"ok": True}
+
+    def test_quota_exhaustion_lowers_the_retry_budget(self):
+        # A 5-hour usage cap fails identically on every attempt until the
+        # provider resets, so the window's response is fewer retries and a
+        # fast cooldown, not more attempts.
+        client = self.Client({"num_retries": 2, "allowed_fails": 5})
+        entries = [entry(model_id="kimi-1", ok=False) for _ in range(40)]
+        entries[0]["metadata"] = {"error_information": {
+            "error_code": 429,
+            "error_message": "You have reached your 5-hour usage limit on this model",
+        }}
+        entries += [entry(model_id="healthy") for _ in range(40)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=True)
+        self.assertTrue(report["applied"])
+        self.assertEqual(
+            report["changes"].get("num_retries"), 0,
+        )
+        self.assertEqual(report["changes"].get("allowed_fails"), 1)
+        self.assertEqual(client.posts[0][0], "/config/update")
+
+    def test_no_quota_signal_leaves_the_retry_budget_measured(self):
+        client = self.Client({"num_retries": 0})
+        entries = [entry() for _ in range(40)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=False)
+        self.assertNotIn("num_retries", report["changes"])
+        self.assertEqual(report["evidence"]["quota_exhausted"], {})
+
+
 class ApplyTest(unittest.TestCase):
     class Client:
         def __init__(self, values, fail=False):
@@ -204,6 +254,41 @@ def failed(code=None, message="", model_id="d1"):
 
 
 class FailureClassTest(unittest.TestCase):
+    def test_a_provider_quota_is_not_flakiness(self):
+        # ``You have reached your 5-hour usage limit`` is a hard usage cap:
+        # every attempt inside the window fails identically, so the row is
+        # never counted as a retryable failure.
+        rows = [entry() for _ in range(90)]
+        rows += [failed(429, "You have reached your 5-hour usage limit on this model")]
+        summary = tuning.summarise(rows)
+        self.assertEqual(summary["retryable_failures"], 0)
+        self.assertEqual(summary["permanent_failures"], 1)
+        self.assertEqual(summary["deployments"]["d1"]["quota_exhausted"], 1)
+        self.assertEqual(summary["groups"]["auto"]["quota_exhausted"], 1)
+
+    def test_a_quota_reset_wording_is_detected(self):
+        self.assertTrue(tuning.quota_exhausted(
+            failed(429, "quota will reset at 17:00")
+        ))
+        self.assertTrue(tuning.quota_exhausted(
+            failed(429, "5-hour usage limit")
+        ))
+        self.assertFalse(tuning.quota_exhausted(
+            failed(429, "rate limit exceeded, retry later")
+        ))
+
+    def test_quota_evidence_is_reported_per_deployment(self):
+        rows = [entry(model_id="healthy") for _ in range(40)]
+        rows += [entry(model_id="kimi-1", group="kimi")] * 20
+        rows += [
+            failed(429, "quota will reset in 2h", model_id="kimi-1")
+            for _ in range(20)
+        ]
+        summary = tuning.summarise(rows)
+        result = tuning.propose(summary, {})
+        self.assertEqual(result["evidence"]["quota_exhausted"], {"kimi-1": 20})
+        self.assertNotIn("healthy", result["evidence"]["quota_exhausted"])
+
     def test_a_spent_budget_does_not_buy_retries(self):
         entries = [entry() for _ in range(95)]
         entries += [failed(402, "Budget has been exceeded!") for _ in range(5)]

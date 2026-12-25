@@ -346,6 +346,22 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
         if rates_error and not error:
             error = rates_error
     result["groups"] = reliability(rates)
+    # A provider quota that ran out (a 5-hour usage cap, ``quota will reset``)
+    # is measured from the same rows: how many failures a group logged that
+    # name a hard usage cap. That count is the provider-risk evidence the role
+    # and membership programs weigh; a group with no such failure carries no
+    # reading at all, so it is never punished for absence of evidence.
+    from .tuning import quota_exhausted as _quota_exhausted
+    quota: dict[str, int] = {}
+    for entry in rates:
+        if str(entry.get("status") or "").lower() in ("success", "successful"):
+            continue
+        if not _quota_exhausted(entry):
+            continue
+        group = str(entry.get("model_group") or "")
+        if group:
+            quota[group] = quota.get(group, 0) + 1
+    result["quota_exhausted"] = quota
     # What a run of this traffic costs in tokens, measured from the same rows:
     # the pool prices candidates with it instead of a written-down mix.
     result["token_mix"] = log_mix(entries)
