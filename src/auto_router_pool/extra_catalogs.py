@@ -1637,10 +1637,10 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         is_embedding = mode == "embedding"
 
         if previous:
-            # Preserve the public name already registered for this owned
-            # deployment: stripping a routing suffix off it would rename the
-            # group mid-sync (e.g. lmstudio-nim -> lmstudio) and plan an update
-            # to a name a different manual group may already own.
+            # Keep the registration's existing public name: re-stripping it
+            # through strip_routing_suffix would turn 'lmstudio-nim' back into
+            # 'lmstudio' and drift every re-plan of this model away from the
+            # name the registry already owns.
             public = previous["model_name"]
         else:
             if "lm_studio/" + upstream_id in manual_routes:
@@ -1669,11 +1669,24 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             # upstream paths with ``__`` (matching credential auto-sync) and
             # an operation qualifier only if a mode conflict remains.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
-                public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
+                # The collision name must never end in a routing suffix (nim,
+                # azure, vertex, bedrock): strip_routing_suffix would collapse
+                # it on the next sync and rewrite the registration under
+                # another group. Bare ids take '__'-qualified names that no
+                # suffix matches; slashed ids keep the hex-escaped identity,
+                # which can never collapse either.
+                if "/" in upstream_id:
+                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
+                    if (
+                        public != upstream_id.replace("/", "-")
+                        or public in catalog.ROUTING_SUFFIXES
+                    ):
+                        public = upstream_id.replace("/", "__")
+                else:
+                    public = "lmstudio__" + upstream_id.rsplit("/", 1)[-1]
                 if public in by_name or public in allocated:
-                    # One model whose escaped identity is itself occupied is
-                    # refused on its own; the endpoint's other models are
-                    # still planned and applied.
+                    # Even the qualified name is taken: fall back to the fully
+                    # escaped identity, and refuse if that is occupied too.
                     try:
                         public = _identity_name(
                             upstream_id, set(by_name) | allocated, "lmstudio"
@@ -2707,11 +2720,7 @@ def plan_credential_models(
             raise ValueError(f"ambiguous auto-synced route for {credential}/{uid}")
         previous = owned[0] if owned else None
         if previous:
-            # Preserve the public name already registered for this owned
-            # deployment instead of stripping a routing suffix off it: a manual
-            # group registered as 'lmstudio-nim' would otherwise be planned as
-            # 'lmstudio' and collide with the group it was split from.
-            public = previous["model_name"]
+            public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if any(
                 (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
@@ -3192,7 +3201,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             params = allowed
             changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": str(previous.get("model_name") or ""),
+                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):

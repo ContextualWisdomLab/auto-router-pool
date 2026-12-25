@@ -751,8 +751,8 @@ def variant_witnesses(rows: list[dict], aliases=()) -> dict[str, str]:
                 continue
             # Evidence within one group must agree on exactly one base:
             # two deployments naming different bases cancel each other out.
-            card_evidence = cards.get(name)
-            if card_evidence and len(card_evidence) > 1:
+            card_evidence = cards.get(name) or set()
+            if len(card_evidence) > 1:
                 # Conflicting card metadata cannot attest any relationship.
                 continue
             if card_evidence and (

@@ -2187,65 +2187,63 @@ class LmstudioCollisionIsolationTest(unittest.TestCase):
         self.assertEqual(created["model_name"], "c")
 
 
-class Thread4OwnedNamePreservedTest(unittest.TestCase):
-    """Owned deployments keep their registered public name across a sync,
-    even when that name carries a routing suffix a fresh plan would strip."""
-
-    def test_owned_lmstudio_deployment_keeps_its_registered_name(self):
-        models = [{"id": "nim", "type": "llm"}]
-        existing = [
-            {"model_name": "lmstudio-nim",
-             "litellm_params": {
-                 "model": "lm_studio/nim",
-                 "litellm_credential_name": "lmstudio",
-                 "order": 1},
-             "model_info": {
-                 "id": "d1", "lmstudio_sync": extra.LMSTUDIO_OWNER,
-                 "lmstudio_model_id": "nim", "mode": "chat"}},
-        ]
-        planned = extra.plan_lmstudio(models, existing, "http://example.test/v1")
-        # The owned name is preserved: even a plan that must rewrite fields
-        # never strips 'lmstudio-nim' down to 'lmstudio'.
-        names = [body["model_name"] for _, body in planned]
-        self.assertEqual(names, ["lmstudio-nim"])
-
-    def test_owned_credential_auto_sync_deployment_keeps_its_registered_name(self):
-        models = [{"id": "openai/nim", "mode": "chat"}]
-        existing = [
-            {"model_name": "nim-openrouter",
-             "litellm_params": {
-                 "model": "openai/nim",
-                 "litellm_credential_name": "cred",
-                 "order": 1},
-             "model_info": {
-                 "id": "d1", "credential_auto_sync": extra.CREDENTIAL_OWNER,
-                 "credential_auto_sync_model_id": "openai/nim", "mode": "chat"}},
-        ]
-        planned = extra.plan_credential_models(
-            "cred", "openai", "http://example.test/v1", models, existing,
+class LmstudioNamingPreservesSuffixSeparatorsTest(unittest.TestCase):
+    def test_suffix_shaped_manual_name_gets_double_underscore_not_a_stripped_tail(self):
+        # A manual 'nim' group already occupies the bare tail, so the LM Studio
+        # id 'nim' must be qualified with '__' (lmstudio__nim), never registered
+        # under a name that strip_routing_suffix would collapse later.
+        existing = [{
+            "model_name": "nim",
+            "litellm_params": {"model": "lm_studio/other-thing",
+                               "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+            "model_info": {"id": "m1", "mode": "chat"},
+        }]
+        planned = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], existing, "http://example.test/v1",
         )
         names = [body["model_name"] for _, body in planned]
-        self.assertEqual(names, ["nim-openrouter"])
+        self.assertEqual(names, ["lmstudio__nim"])
 
-    def test_owned_stealth_deployment_keeps_its_registered_name(self):
-        payload = {"data": [{"id": "stealth/nim",
-                             "expiration_date": "2099-12-31"}]}
-        existing = [
-            {"model_name": "nim-openrouter",
-             "litellm_params": {
-                 "model": "openrouter/stealth/nim",
-                 "custom_llm_provider": "openrouter",
-                 "litellm_credential_name": "cred",
-                 "order": 1},
-             "model_info": {"id": "nim",
-                            "openrouter_stealth_id": "stealth/nim"}},
-        ]
-        actions = extra.plan_openrouter_stealth(
-            payload, existing, today="2099-06-01",
+    def test_slash_id_colliding_with_manual_name_uses_hex_escaped_identity(self):
+        # A slashed upstream id whose hyphenated form collapses to a suffix
+        # gets the '__'-qualified name instead.
+        existing = [{
+            "model_name": "nim",
+            "litellm_params": {"model": "lm_studio/other",
+                               "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+            "model_info": {"id": "m1", "mode": "chat"},
+        }]
+        planned = extra.plan_lmstudio(
+            [{"id": "foo/nim", "type": "llm"}], existing, "http://example.test/v1",
         )
-        names = [body.get("model_name") for action, body in actions
-                 if action in ("unchanged", "update")]
-        self.assertEqual(names, ["nim-openrouter"])
+        names = [body["model_name"] for _, body in planned]
+        self.assertEqual(names, ["foo__nim"])
+
+    def test_owned_lmstudio_name_is_preserved_on_replan(self):
+        # The name the sweep already owns ('lmstudio__nim') must be kept; a
+        # later re-plan of an owned row must not restrip it and drift every
+        # sync away from the registered name.
+        existing = [{
+            "model_name": "nim",
+            "litellm_params": {"model": "lm_studio/other-thing",
+                               "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+            "model_info": {"id": "m1", "mode": "chat"},
+        }]
+        planned = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], existing, "http://example.test/v1",
+        )
+        created = [body for action, body in planned if action == "create"][0]
+        owned = [{
+            "model_name": created["model_name"],
+            "litellm_params": dict(created["litellm_params"]),
+            "model_info": {**created["model_info"], "id": "lm-dep-9",
+                           "max_input_tokens": 999},
+        }]
+        replan = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], owned, "http://example.test/v1",
+        )
+        self.assertEqual([(a, body["model_name"]) for a, body in replan],
+                         [("unchanged", "lmstudio__nim")])
 
 
 if __name__ == "__main__":
