@@ -886,6 +886,64 @@ class FrontierRelaxationTest(unittest.TestCase):
         )
         self.assertEqual(kept, [])
 
+    def test_relax_top_quality_floors_block_a_member_below_floor_setting_the_floor(self):
+        # bad carries the highest code score but fails quality_floors code=5,
+        # so it must neither set the frontier floor nor join the widened tier;
+        # the floor comes from good alone, mirroring place's candidate set.
+        ladders = {
+            "bad": {"max": {"index": 70.0, "dims": {"code": 1.0}, "in": 1, "out": 1}},
+            "good": {"max": {"index": 55.0, "dims": {"code": 9.0}, "in": 1, "out": 1}},
+        }
+        relaxations = []
+        kept = tiers._relax_top(
+            ["bad", "good"], ladders, None, None, (), ("code",), "auto",
+            tiers.FRONTIER, None, (), None, None, relaxations, [],
+            quality_floors={"code": 5.0},
+        )
+        self.assertEqual(kept, [("good", "max")])
+        self.assertNotIn("bad", [model for model, _ in kept])
+        self.assertEqual(len(relaxations), 1)
+        self.assertEqual(relaxations[0]["members"], ["good"])
+        self.assertEqual(relaxations[0]["status"], "unrelaxable")
+        self.assertEqual(relaxations[0]["unrelaxable"][0]["short_by"], 1)
+
+    def test_relax_top_no_measurable_rung_records_unrelaxable_receipt(self):
+        # ghost carries no measurable rung on the tier's construct, so rungs is
+        # empty and the early return still reports why the tier stayed short.
+        ladders = {"ghost": {"max": {"index": 40.0, "in": 1, "out": 1}}}
+        relaxations = []
+        kept = tiers._relax_top(
+            ["ghost"], ladders, None, None, (), ("code",), "auto", tiers.FRONTIER,
+            None, (), None, None, relaxations, [],
+            quality_floors={"code": 5.0},
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(len(relaxations), 1)
+        receipt = relaxations[0]
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertEqual(receipt["members"], [])
+        self.assertEqual(receipt["unrelaxable"][0]["constraint"], "no_measurable_rung")
+        self.assertEqual(receipt["unrelaxable"][0]["reasons"], ["no_measurable_rung"])
+        self.assertEqual(receipt["unrelaxable"][0]["short_by"], 2)
+
+    def test_relax_top_milp_failure_still_reports_unresolved_receipt(self):
+        # When the MILP cannot run, the relaxed tier still surfaces an
+        # unresolved receipt instead of disappearing from the report.
+        ladders = {
+            "a": {"max": {"index": 60.0, "dims": {"intel": 60.0}, "in": 1, "out": 1}},
+            "b": {"max": {"index": 58.0, "dims": {"intel": 58.0}, "in": 1, "out": 1}},
+        }
+        relaxations = []
+        with mock.patch("auto_router_pool.optimize._solver", return_value=None):
+            kept = tiers._relax_top(
+                ["a", "b"], ladders, None, None, (), ("intel",), "auto",
+                tiers.FRONTIER, None, (), None, None, relaxations, [("a", "max")],
+            )
+        self.assertEqual(kept, [("a", "max")])
+        self.assertEqual(len(relaxations), 1)
+        self.assertEqual(relaxations[0]["status"], "unresolved")
+        self.assertEqual(relaxations[0]["members"], ["a"])
+
 
 class TemperatureContractTest(unittest.TestCase):
     def test_tier_model_configs_never_carry_sampling_parameters(self):
