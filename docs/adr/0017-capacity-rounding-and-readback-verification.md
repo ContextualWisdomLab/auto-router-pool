@@ -27,6 +27,12 @@ input or output cap drift and rolls back to the recorded values when available.
 An apply batch cannot introduce a new output cap on an uncapped router because
 PATCH cannot undo that change.
 
+The scheduled readback path also requires an unambiguous instant for each
+receipt: a missing or ambiguous `started_at` cannot prove a post-promotion run,
+so it is treated as fail-closed (`scheduled_start_ambiguous`). A scheduled
+receipt that began before `promoted_at` is not evidence that the promoted plan
+landed and is ignored entirely.
+
 ## Alternatives considered
 
 - Keep truncation: rejected because it underestimates proven capacity.
