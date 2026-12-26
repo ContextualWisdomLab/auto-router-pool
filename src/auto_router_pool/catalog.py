@@ -26,6 +26,7 @@ import urllib.request
 
 from . import capabilities
 from . import jsonstore
+from . import limits
 from . import retirements
 from . import stored_credentials
 
@@ -903,6 +904,18 @@ def _capability_rows(client, names, limit: int | None) -> dict:
     return by_name
 
 
+def _well_formed(row) -> bool:
+    """Whether a registry row's parameter fields are objects, as the probes need.
+
+    A row whose ``litellm_params`` or ``model_info`` is truthy but not a dict
+    cannot be read; it is skipped so it never aborts the probe for later rows.
+    """
+    return isinstance(row, dict) and all(
+        isinstance(row.get(field) or {}, dict)
+        for field in ("litellm_params", "model_info")
+    )
+
+
 def _chat_identifier(row: dict) -> str | None:
     """The deployment id to patch, when this row is a chat model worth probing.
 
@@ -1027,6 +1040,11 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     """
     results = []
     for name, row in _capability_rows(client, names, limit).items():
+        if not _well_formed(row) or limits.is_router(row):
+            # A complexity router marker (auto_router/...) is not a callable
+            # deployment, so probing it POSTs /v1/embeddings to a name
+            # LiteLLM answers 400 for. Never probe one.
+            continue
         identifier = _chat_identifier(row)
         if not identifier:
             continue
@@ -1064,6 +1082,10 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
     """
     pending = []
     for row in rows:
+        if not _well_formed(row) or limits.is_router(row):
+            # A complexity router marker is not a callable deployment; probing
+            # it POSTs /v1/embeddings to a name LiteLLM answers 400 for.
+            continue
         model_info = row.get("model_info") or {}
         if model_info.get("mode") != "chat" or model_info.get("blocked"):
             continue
