@@ -945,17 +945,22 @@ schedule is 30 minutes rather than the shortest interval the lock would tolerate
 a denser cron spends the same probe traffic to reach the same decision, and a
 slot barely longer than a tick leaves the next run queued on the lock.
 
-Run both through `scripts/gateway-task.sh`. It fetches `main`, fast-forwards only,
-and refuses to run unless HEAD is `main` with a clean tracked tree, so a tick can
-never execute a branch checkout or a file that is half-saved — that is exactly
-how an in-progress edit reached the gateway log once. A skipped tick logs the
-reason and exits 0: the gateway keeps the last applied configuration.
+Run both through `scripts/gateway-task.sh`, from a dedicated production
+checkout that nobody edits by hand (on s1, `~/auto-router-pool-production`).
+Never point cron at a development checkout: the wrapper fetches `main`,
+fast-forwards only, and refuses to run unless HEAD is `main` with a clean
+tracked tree, so a tick can never execute a branch checkout or a file that is
+half-saved — that is exactly how an in-progress edit reached the gateway log
+once. The same refusal, pointed at a development checkout, stopped every
+allocation tick for about 16 hours on 2026-12-26 when that checkout sat on a
+work branch. Lock contention logs and exits 0; a production checkout that is
+off `main`, dirty, or diverged exits 1, because that state needs a person.
 
 ```cron
-*/30 * * * * /path/to/auto-router-pool/scripts/gateway-task.sh --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+*/30 * * * * /path/to/auto-router-pool-production/scripts/gateway-task.sh --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 # Safety net: a full re-score and re-plan even when the catalogue is unchanged.
 # :10 starts after the :00 tick has released the lock and 20 minutes before :30.
-10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+10 4,12,20 * * * /path/to/auto-router-pool-production/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
 
 `--watch --apply` intentionally skips full spend-log scans (`measure_limits`) when
@@ -976,7 +981,7 @@ can never rewrite files under a task that is importing them:
 
 ```cron
 # :07 avoids the :12/:13/:42/:43 task ticks.
-7 * * * * /path/to/auto-router-pool/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
+7 * * * * /path/to/auto-router-pool-production/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
 ```
 
 An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
@@ -987,9 +992,10 @@ pulls immediately before it runs anything, so that is the pull the gateway
 depends on; this tick only keeps the checkout itself current.
 
 It is fast-forward only, runs only on `main` with a clean tracked tree, exits 0
-when there was nothing to do (`up to date`, another branch, modified files,
-lock held) and 1 when a fetch failed or `main` has diverged from `origin/main`,
-so the log names the tick that needs a person.
+when there was nothing to do (`up to date`, lock held) and 1 when the
+production checkout is on another branch or has modified tracked files, a
+fetch failed, or `main` has diverged from `origin/main`, so the log names the
+tick that needs a person.
 
 An ordinary pull needs no reinstall: the editable install is a `.pth` pointing at
 `src/`, so the pulled code is what the next `import` loads. A pull that touches

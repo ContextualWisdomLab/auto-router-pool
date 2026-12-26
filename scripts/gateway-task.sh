@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# Run one gateway task from the repository's main branch, never from a tree
-# that is mid-edit.
+# Run one gateway task from the dedicated production checkout, on main,
+# never from a tree that is mid-edit.
+#
+# Cron must point at that production checkout (on s1:
+# ~/auto-router-pool-production), never at a development checkout. When cron
+# ran from the development checkout, checking out a work branch there stopped
+# every allocation tick for about 16 hours (2026-12-26), because this wrapper
+# rightly refuses to run branch code. The development checkout's branch is
+# now irrelevant to cron, which is the point of the separation.
 #
 # The cron entries used to run `.venv/bin/auto-router-pool` directly from the
 # checkout, so a tick that fired while a branch was checked out or a file was
@@ -12,8 +19,12 @@
 #     result nobody reviewed;
 #   * it refuses to run unless HEAD is main and the tracked tree is clean, so a
 #     half-edited file cannot be executed;
-#   * a skip is logged and exits 0, because the gateway keeps serving the last
-#     applied configuration and a skipped tick must not look like a failure.
+#   * lock contention is logged and exits 0: a sibling tick is running and
+#     the next tick picks the work up;
+#   * a production checkout that is not on main, has tracked modifications,
+#     or has diverged from origin/main exits 1. Those states mean the
+#     production checkout itself is broken, and exiting 0 hid exactly that
+#     failure for about 16 hours while the gateway served a stale pool.
 #
 # The repository lock guards only the fast git sync (fetch + fast-forward).
 # Once the checkout is in sync the lock is released *before* the long python
@@ -67,20 +78,20 @@ git fetch --quiet origin main 2>/dev/null
 branch="$(git branch --show-current 2>/dev/null || true)"
 if [ "$branch" != "main" ]; then
     exec 9>&-
-    echo "gateway-task: skipped (checked out: ${branch:-detached}, not main)"
-    exit 0
+    echo "gateway-task: failed (checked out: ${branch:-detached}, not main; cron must run from the dedicated production checkout)"
+    exit 1
 fi
 
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     exec 9>&-
-    echo "gateway-task: skipped (tracked files modified)"
-    exit 0
+    echo "gateway-task: failed (tracked files modified in the production checkout)"
+    exit 1
 fi
 
 if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
     exec 9>&-
-    echo "gateway-task: skipped (main is not a fast-forward of origin/main)"
-    exit 0
+    echo "gateway-task: failed (main is not a fast-forward of origin/main)"
+    exit 1
 fi
 
 # The checkout is in sync. Release the repository lock before the long python

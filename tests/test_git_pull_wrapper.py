@@ -151,8 +151,8 @@ class GitPullWrapperTest(unittest.TestCase):
 
         result = self.pull()
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (tracked files modified)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (tracked files modified", result.stdout)
         self.assertEqual(self.installs(), [])
         self.assertEqual(self.head(self.work), before)
 
@@ -163,8 +163,8 @@ class GitPullWrapperTest(unittest.TestCase):
 
         result = self.pull()
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (checked out: feature, not main)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (checked out: feature, not main", result.stdout)
         self.assertEqual(self.installs(), [])
         self.assertEqual(self.head(self.work), before)
 

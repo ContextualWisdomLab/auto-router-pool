@@ -151,6 +151,26 @@ class GatewayTaskTest(unittest.TestCase):
         self.assertEqual(found.returncode, 0, found.stdout + found.stderr)
         self.assertEqual(found.stdout.strip(), str(holder_pid))
 
+    def test_wrong_branch_fails_without_running_the_task(self):
+        # A production checkout off main is a broken deployment, not a skip:
+        # exiting 0 hid a stopped allocation for about 16 hours (2026-12-26).
+        self.git("checkout", "-q", "-b", "feature", cwd=self.work)
+        self.set_stub("echo SHOULD_NOT_RUN")
+        result = self.start_wrapper()
+        out, err = result.communicate(timeout=30)
+        self.assertEqual(result.returncode, 1, out + err)
+        self.assertIn("failed (checked out: feature, not main", out)
+        self.assertNotIn("SHOULD_NOT_RUN", out)
+
+    def test_dirty_tracked_tree_fails_without_running_the_task(self):
+        (self.work / "README.md").write_text("local edit in progress\n")
+        self.set_stub("echo SHOULD_NOT_RUN")
+        result = self.start_wrapper()
+        out, err = result.communicate(timeout=30)
+        self.assertEqual(result.returncode, 1, out + err)
+        self.assertIn("failed (tracked files modified", out)
+        self.assertNotIn("SHOULD_NOT_RUN", out)
+
     def test_fd9_is_closed_before_exec(self):
         # (b) fd 9 must not survive into the exec'd python process.
         self.set_stub(
