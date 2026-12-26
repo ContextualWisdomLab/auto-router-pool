@@ -1379,6 +1379,57 @@ class SlugResolutionTest(unittest.TestCase):
             "nemotron-3-5-super-vl",
         )
 
+    def test_a_stale_rename_is_dropped_from_resolved_slugs_on_re_resolution(self):
+        # AA no longer publishes a page under the renamed name: a re-resolution
+        # must forget the alias instead of letting it linger in resolved_slugs.
+        alias = "nemotron-3-5-super-vl-120b-a12b"
+        canonical = "nemotron-3-5-super-vl"
+        sitemap = ("<urlset>"
+                   "<url><loc>https://artificialanalysis.ai/models/%s</loc></url>"
+                   "</urlset>" % canonical)
+
+        def page_fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return sitemap
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "missing", Message(),
+                                             io.BytesIO(b""))
+            return page([{"slug": canonical, "intelligenceIndex": 50,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+
+        original = aa.model_index
+        aa.model_index = lambda *args, **kwargs: self.INDEX
+        try:
+            variants, error = aa.get_variants(alias, {}, fetch=page_fetch)
+        finally:
+            aa.model_index = original
+        self.assertIsNone(error)
+        self.assertTrue(variants)
+        self.assertEqual(aa.resolved_slugs().get(alias), canonical)
+
+        # Re-resolution when the renamed page is gone: entry is stale so it is
+        # refetched, aliases the slug, then the rename page 404s and the alias
+        # must be dropped from resolved_slugs.
+        aa._resolved[alias] = canonical
+        stale_cache = {alias: {"fetched": 0, "schema": aa.CACHE_SCHEMA,
+                               "variants": {"max": {"index": 1}},
+                               "resolved_slug": canonical}}
+
+        def gone_fetch(url):
+            if url.endswith("/sitemap.xml"):
+                return sitemap
+            raise urllib.error.HTTPError(url, 404, "missing", Message(),
+                                           io.BytesIO(b""))
+
+        aa.model_index = lambda *args, **kwargs: self.INDEX
+        try:
+            variants, error = aa.get_variants(alias, stale_cache,
+                                              force=True, fetch=gone_fetch)
+        finally:
+            aa.model_index = original
+        self.assertEqual(error, "no_aa_entry")
+        self.assertNotIn(alias, aa.resolved_slugs())
+
 
 
 class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):

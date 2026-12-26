@@ -725,13 +725,18 @@ def get_variants(
             # rather than one of them being picked.
             def follow(target):
                 """Retry under the renamed page and alias this slug to it."""
-                _resolved[slug] = target
                 found, retry_error = get_variants(
                     target, cache, base=base, ttl=ttl, force=True, fetch=fetch,
                     current_index=current_index,
                 )
                 if retry_error is None and target in cache:
+                    _resolved[slug] = target
                     cache[slug] = {**cache[target], "resolved_slug": target}
+                else:
+                    # AA no longer publishes a page under the renamed name, so
+                    # the alias must not linger in resolved_slugs after this
+                    # re-resolution.
+                    _resolved.pop(slug, None)
                 return found, retry_error
 
             index = model_index()
