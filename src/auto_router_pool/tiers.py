@@ -674,7 +674,12 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
                     if name not in scores or scores[name] < value
                 })
                 blocked_reasons.setdefault(model, set()).update(failed)
-    rungs = [rung for model, rung in measured if model not in blocked_reasons]
+    # Quality floors are applied per rung, not per model: a model whose one
+    # effort fails the floor can still contribute its clearing effort to the
+    # widening floor. blocked_reasons records the safety rule that excluded each
+    # model's rungs for the unrelaxable receipt; it does not remove a passing
+    # rung from the floor calculation, mirroring place's per-rung filter.
+    rungs = [rung for _, rung in measured if clears(rung)]
     if not measured:
         if relaxations is not None:
             relaxations.append({
@@ -1517,15 +1522,31 @@ def fallback_slot(router: str, tier_map: dict, declared: str | None,
     that is not an explicit text contract, or has no member, is fixed at
     ``y[t] = 0`` -- the same compile-to-zero rule the output contract uses for a
     member (docs/capability-contracts.md, "How the coefficient is applied").
-    Among the eligible tiers the declared one is kept; otherwise the first
-    published, which is an equivalent feasible choice, not a ranking. No
-    eligible tier means the slot is infeasible and ``None`` is returned: never a
-    media or uncontracted tier.
+    The declared fallback's own contract may demand tools (the inherited T_CHAT
+    slot is ``tools=True`` via ``enforced_contract``), so before a tier is
+    selected -- declared or as its replacement -- its contract must carry that
+    tool row. T_SIMPLE, which has no tool requirement, is therefore never a
+    fallback target for a tool-bearing slot. Among the eligible tiers the
+    declared one is kept when it qualifies; otherwise the first published tier
+    that meets the tool contract, which is an equivalent feasible choice, not a
+    ranking. No eligible tier means the slot is infeasible and ``None`` is
+    returned: never a media or uncontracted tier.
     """
     eligible = text_tiers(tier_map, router, unavailable)
-    if declared in eligible:
+    required_tools = declared is not None and (
+        enforced_contract(router, declared) or {}
+    ).get("tools") == contracts.TOOLS_REQUIRED
+
+    def qualifies(tier: str) -> bool:
+        contract = enforced_contract(router, tier) or {}
+        return not required_tools or contract.get("tools") == contracts.TOOLS_REQUIRED
+
+    if declared is not None and declared in eligible and qualifies(declared):
         return declared
-    return next(iter(eligible), None)
+    for tier in eligible:
+        if qualifies(tier):
+            return tier
+    return None
 
 
 def contract(tier_map: dict, definitions: dict, examples: dict,
