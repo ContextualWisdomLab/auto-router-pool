@@ -53,13 +53,34 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _strip_comment(value: str) -> str:
+    """Remove an inline YAML comment from a value, keeping quoted `#` intact."""
+    in_quote = None
+    for index, char in enumerate(value):
+        if in_quote:
+            if char == in_quote:
+                in_quote = None
+        elif char in "\"'":
+            in_quote = char
+        elif char == "#":
+            return value[:index].rstrip()
+    return value
+
+
 def _walk(text: str):
     """Yield ``(line_index, indent, path, value)`` for each ``key: value`` line.
 
     A minimal reader for the block-style YAML Traefik's file provider uses; it
     keeps line numbers so a rewrite can preserve everything it did not touch.
+
+    A compact same-indent sequence (``- url:`` at the same indent as its
+    ``servers:`` key) is treated as children of that key: a key whose value is
+    still pending (empty, i.e. a block follows) is kept as the parent instead of
+    being popped as a completed sibling. A completed sibling (a scalar value)
+    at the same indent is popped, so an interleaved line such as ``weight: 1``
+    breaks contiguity of the server list.
     """
-    stack: list[tuple[int, str]] = []
+    stack: list[tuple[int, str, bool]] = []  # (key_indent, key, pending)
     for index, line in enumerate(text.splitlines()):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -69,11 +90,25 @@ def _walk(text: str):
             continue
         indent = len(match["indent"])
         key_indent = indent + (len(match["item"]) if match["item"] else 0)
-        while stack and stack[-1][0] >= (indent if match["item"] else key_indent):
+        is_item = bool(match["item"])
+        # A sequence item closes parents by its raw (dash) indent; a plain key
+        # closes by its key indent (position after the key name).
+        close_threshold = indent if is_item else key_indent
+        value = _unquote(match["value"])
+        pending = value == ""
+        # Close strictly deeper keys first.
+        while stack and stack[-1][0] > close_threshold:
             stack.pop()
-        path = tuple(key for _, key in stack) + (match["key"],)
-        yield index, key_indent, path, _unquote(match["value"])
-        stack.append((key_indent, match["key"]))
+        # Same level: pop completed siblings, but keep a pending sequence
+        # parent (compact same-indent sequence) as the parent of this item.
+        while stack and stack[-1][0] == close_threshold:
+            top = stack[-1]
+            if is_item and top[0] == close_threshold and top[2]:
+                break
+            stack.pop()
+        path = tuple(key for _, key, _ in stack) + (match["key"],)
+        yield index, key_indent, path, value
+        stack.append((key_indent, match["key"], pending))
 
 
 def _service_path(service: str) -> tuple[str, ...]:
@@ -81,9 +116,14 @@ def _service_path(service: str) -> tuple[str, ...]:
 
 
 def server_lines(text: str, service: str) -> list[tuple[int, str]]:
-    """``(line_index, url)`` of every server of ``service`` in the dynamic file."""
+    """``(line_index, url)`` of every server of ``service`` in the dynamic file.
+
+    Inline comments on server URLs are stripped before use, so
+    ``- url: "http://...:8687"  # old host`` is treated as ``http://...:8687``
+    for health checks and URL comparison.
+    """
     target = _service_path(service) + ("servers", "url")
-    return [(index, value) for index, _, path, value in _walk(text) if path == target]
+    return [(index, _strip_comment(value)) for index, _, path, value in _walk(text) if path == target]
 
 
 def servers(text: str, service: str) -> list[str]:
@@ -165,7 +205,9 @@ def fetch_health(url: str, path: str = "/health", timeout: float = 10.0) -> dict
 
 
 def _healthy(probe: dict) -> bool:
-    body = probe.get("body") or {}
+    body = probe.get("body")
+    if not isinstance(body, dict):
+        return False
     return probe.get("status") == 200 and body.get("status") == "healthy" and body.get("ready") is True
 
 
@@ -183,12 +225,12 @@ def check(text: str, service: str, entrypoint: str | None, fetch=None,
     instances = []
     for url in listed:
         probe = fetch(url, path or "/health")
-        body = probe.get("body") or {}
+        body = probe.get("body")
         healthy = _healthy(probe)
         instances.append({
             "url": url,
             "healthy": healthy,
-            "version": body.get("version"),
+            "version": body.get("version") if isinstance(body, dict) else None,
             "error": probe.get("error"),
         })
         if not healthy:
@@ -274,7 +316,7 @@ def run(args) -> int:
         entrypoint = entrypoint_url(static.read_text(), service)
 
     if args.headroom_servers is not None:
-        urls = [url.strip() for url in args.headroom_servers.split(",") if url.strip()]
+        urls = [_strip_comment(url.strip()) for url in args.headroom_servers.split(",") if url.strip()]
         try:
             plan = plan_servers(text, service, urls)
             updated = set_servers(text, service, urls)

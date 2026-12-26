@@ -1058,6 +1058,28 @@ def run(args) -> int:
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom needs neither the LiteLLM master key nor the solver: the
+        # balance lives in Traefik. Read-only check/preview stay non-blocking;
+        # --apply holds auto-pool-refresh.lock so two runs cannot rewrite the
+        # Traefik config at the same time.
+        from . import headroom
+
+        if args.headroom_servers is not None and args.apply:
+            # Match the refresh path: hold auto-pool-refresh.lock so two runs
+            # cannot rewrite the Traefik config at the same time, non-blocking
+            # so an apply in flight simply skips this tick instead of hanging.
+            lock_path = settings.home / "auto-pool-refresh.lock"
+            lock_path.touch()
+            with lock_path.open("r") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    print(json.dumps({"skipped": "locked", "job": "headroom_servers"}))
+                    return 0
+                return headroom.run(args)
+        return headroom.run(args)
+
     if args.live_fallbacks:
         # The fallback sanitizer ships in this package (``live.py``). Running it
         # through this flag leaves the host nothing to schedule but one script,
@@ -1074,12 +1096,6 @@ def run(args) -> int:
             argv += ["--seed-file", str(args.seed_file)]
         argv += ["--home", str(settings.home)]
         return live_main(argv)
-    if args.headroom_check or args.headroom_servers is not None:
-        # The Headroom balance lives in Traefik, not in LiteLLM's registry: it
-        # needs neither the master key nor the solver.
-        from . import headroom
-
-        return headroom.run(args)
     missing = required_env(settings)
     if missing:
         print(json.dumps({"error": "missing environment", "names": missing}))

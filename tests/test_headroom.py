@@ -90,6 +90,34 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(headroom.health_check_path(DYNAMIC, "litellm"), "/health/liveliness")
         self.assertEqual(headroom.servers(DYNAMIC, "missing"), [])
 
+    def test_reads_compact_same_indent_sequence(self):
+        """A `- url:` sequence at the same indent as the `servers:` key is read."""
+        compact = f"""http:
+  services:
+    headroom:
+      loadBalancer:
+        servers:
+        - url: "{LOCAL[0]}"
+        - url: "{LOCAL[1]}"
+        - url: "{REMOTE}"
+"""
+        self.assertEqual(headroom.servers(compact, "headroom"), [LOCAL[0], LOCAL[1], REMOTE])
+        self.assertEqual(headroom.server_lines(compact, "headroom")[0][0], 5)
+        self.assertEqual(headroom.server_lines(compact, "headroom")[-1][0], 7)
+
+    def test_strips_inline_comment_from_server_url(self):
+        """An inline comment on a server URL is stripped before health/URL use."""
+        commented = f"""http:
+  services:
+    headroom:
+      loadBalancer:
+        servers:
+          - url: "{LOCAL[0]}  # old loopback"
+          - url: "{REMOTE}"
+"""
+        self.assertEqual(headroom.servers(commented, "headroom"), LOCAL[:1] + [REMOTE])
+
+
     def test_entrypoint_comes_from_static_config(self):
         self.assertEqual(headroom.entrypoint_url(STATIC, "headroom"), "http://172.21.0.1:8787")
         self.assertEqual(headroom.entrypoint_url(':\n', "headroom"), None)
@@ -178,6 +206,22 @@ class CheckTest(unittest.TestCase):
     def test_unknown_entrypoint_is_reported(self):
         report = headroom.check(DYNAMIC, "headroom", None, fetch=fetcher({}))
         self.assertIn("entrypoint_unknown", report["problems"])
+
+    def test_non_object_health_body_is_unhealthy_not_a_crash(self):
+        """A health endpoint returning a string/array/null body is coerced to None."""
+        non_dict = {"status": 200, "body": "ok", "error": None}
+        report = headroom.check(DYNAMIC, "headroom", "http://172.21.0.1:8787",
+                                fetch=fetcher({REMOTE: non_dict}))
+        self.assertFalse(report["ok"])
+        self.assertIn(f"server_unhealthy:{REMOTE}", report["problems"])
+        self.assertFalse(headroom._healthy(non_dict))
+
+    def test_null_body_is_unhealthy(self):
+        report = headroom.check(DYNAMIC, "headroom", "http://172.21.0.1:8787",
+                                fetch=fetcher({REMOTE: {"status": 200, "body": None, "error": None}}))
+        self.assertFalse(report["ok"])
+        self.assertFalse(headroom._healthy({"status": 200, "body": None, "error": None}))
+
 
 
 class CliTest(unittest.TestCase):
