@@ -639,6 +639,19 @@ run from tier planning because the two write different things (router settings
 vs. router tiers), and keeping them apart means one failing never half-applies
 the other.
 
+### Client model catalogue
+
+`--sync-client-catalog --apply --home ~/.config/agent-gateway` refreshes the
+model choices Codex, Claude, Grok and opencode offer, from the gateway's own
+model list (`client_catalog.py`). Selected models and credentials are never
+changed, a model that disappears is kept for two observations before it is
+retired from the clients, and every write is backed up under
+`client-backups/` in the state directory first. Preview is the default, as
+with every other task. This used to be a loose script in the state directory
+run by its own systemd timer, outside version control; the timer now calls
+`scripts/gateway-task.sh` from the production checkout instead, so the code
+that rewrites client configurations is the reviewed code on `main`.
+
 A **decision model** is a different kind of endpoint, not a cheaper chat model: it
 takes a state plus a schema of typed questions and returns calibrated
 probabilities in one forward pass, so it can never fill a routing tier. Such a

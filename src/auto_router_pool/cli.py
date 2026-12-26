@@ -905,6 +905,10 @@ def parse_args(argv=None):
         help="guest declarations (default: <home>/auto-pool-guests.json)",
     )
     parser.add_argument(
+        "--sync-client-catalog", action="store_true",
+        help="refresh Codex, Claude, Grok and opencode model choices from the gateway and exit",
+    )
+    parser.add_argument(
         "--live-fallbacks", action="store_true",
         help="keep every fallback chain ending on a live model (own run, no tier write)",
     )
@@ -1031,6 +1035,19 @@ def run(args) -> int:
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
+    if args.sync_client_catalog:
+        # The client catalogue sync ships in this package
+        # (``client_catalog.py``). It used to be a loose script under
+        # ~/.config/agent-gateway run by its own systemd timer, outside
+        # version control; routing it through this flag means it runs from
+        # the production checkout like every other gateway task. ``--home``
+        # is the agent-gateway state directory, as for the other tasks.
+        from .client_catalog import main as client_catalog_main
+
+        argv = ["--apply"] if args.apply else []
+        if args.home:
+            argv += ["--home", str(args.home)]
+        return client_catalog_main(argv)
     if args.live_fallbacks:
         # The fallback sanitizer ships in this package (``live.py``). Running it
         # through this flag leaves the host nothing to schedule but one script,
