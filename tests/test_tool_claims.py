@@ -247,6 +247,7 @@ class ContractTest(unittest.TestCase):
             contracts.verdict(contracts.text(tools=True), inventory["gpt-4o"]),
             ["tools_unknown:dep-1"],
         )
+        self.assertEqual(contracts.verdict(contracts.text(), inventory["gpt-4o"]), [])
         evidence = inventory["gpt-4o"]["deployments"][0]
         self.assertEqual(evidence["tools"], contracts.UNKNOWN)
         self.assertEqual(evidence["tool_evidence"], contracts.ADVERTISED)
