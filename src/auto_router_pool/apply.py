@@ -10,9 +10,9 @@ from pathlib import Path
 
 from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
-from .pool import decision_classifier, row_kind
+from .pool import CHAT_MODES, decision_classifier, row_kind
 from . import contracts
-from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, build, publishable
+from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, T_IMAGE, T_VIDEO, build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -245,7 +245,7 @@ def context_cap(rows: list[dict], tiers: dict) -> int | None:
         name = row["model_name"]
         # An image, video or embedding deployment never receives the routed chat
         # request, so its window cannot bound what the router advertises.
-        if info.get("mode") not in (None, "chat", "completion"):
+        if info.get("mode") is not None and info.get("mode") not in CHAT_MODES:
             continue
         interactive.add(name)
         value = info.get("max_input_tokens")
@@ -275,7 +275,7 @@ def context_output_cap(rows: list[dict], tiers: dict) -> int | None:
         if info.get("blocked"):
             continue
         name = row["model_name"]
-        if info.get("mode") not in (None, "chat", "completion"):
+        if info.get("mode") is not None and info.get("mode") not in CHAT_MODES:
             continue
         interactive.add(name)
         value = info.get("max_output_tokens")
@@ -423,8 +423,27 @@ _HARD_ROWS = ("no_deployment_evidence", "output_mismatch")
 _TEXT_KINDS = ("chat", "responses")
 
 
+def _tier_family(tier: str) -> tuple[str, ...]:
+    """The output families a tier's members may answer."""
+    if tier == T_IMAGE:
+        return ("image",)
+    if tier == T_VIDEO:
+        return ("video",)
+    return _TEXT_KINDS
+
+
+def _active_kinds(rows: list[dict], name: str, catalog=None) -> set[str]:
+    """API families of every deployment the runtime may choose in a group."""
+    return {
+        row_kind(row, catalog)
+        for row in rows
+        if row.get("model_name") == name
+        and not (row.get("model_info") or {}).get("blocked")
+    }
+
+
 def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
-                         unavailable=()) -> list[str]:
+                         unavailable=(), catalog: dict | None = None) -> list[str]:
     """Hard rows the router's current default breaks (ADR 0002: retain an incumbent
     only if it still satisfies every constraint).
 
@@ -433,7 +452,8 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
     merely unverified; ``pool.row_kind`` reads the same registration and
     modality claims the planner uses, so a media model labelled ``chat`` is
     caught the same way. A group in cooldown or with no live deployment has
-    availability 0, which is the same hard row as a block.
+    availability 0, which is the same hard row as a block. ``catalog`` provides
+    upstream modality evidence for registrations that are stale.
     """
     if not name:
         return ["no_default"]
@@ -443,7 +463,7 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
     for row in rows:
         if row.get("model_name") != name or (row.get("model_info") or {}).get("blocked"):
             continue
-        kind = row_kind(row)
+        kind = row_kind(row, catalog)
         if kind not in _TEXT_KINDS:
             reasons.append(
                 "output_mismatch:%s:%s" % ((row.get("model_info") or {}).get("id") or name, kind)
@@ -453,7 +473,7 @@ def incumbent_violations(rows: list[dict], inventory: dict, name: str | None,
 
 def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
          extras: dict | None = None, refused: list | dict | None = None,
-         unavailable=()):
+         unavailable=(), catalog: dict | None = None):
     """Return the routers whose tiers, contract, context floor or classifier differ.
 
     ``extras`` carries the classifier contract (tier definitions, examples,
@@ -465,6 +485,13 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
     supports = effort_supports(rows)
     by_name = {row["model_name"]: row for row in rows}
     inventory = contracts.inventory(rows)
+    # LiteLLM picks a deployment inside a group after the router picks the
+    # name, so a group mixing chat and video deployments can hand a text turn
+    # to a video endpoint. Every tier member and the default is judged
+    # deployment by deployment (chat + responses is a text group; one live
+    # video sibling is not), and a mismatch refuses the whole plan before any
+    # patch -- a group-level label such as ``mixed`` would reject the valid
+    # text combination along with the real one.
     changes = []
     for name, tier_map in routers.items():
         row = by_name.get(name)
@@ -488,7 +515,9 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             current = (row["litellm_params"]["complexity_router_config"]).get(
                 "default_model"
             )
-            broken = incumbent_violations(rows, inventory, current, unavailable)
+            broken = incumbent_violations(
+                rows, inventory, current, unavailable, catalog=catalog
+            )
             if broken:
                 if refused is not None:
                     _refuse(refused, name, "default_violates_hard_rows",
@@ -544,6 +573,27 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             if refused is not None:
                 _refuse(refused, name, "no_serialized_text_tier")
             continue
+        for tier, entries in tiers.items():
+            family = _tier_family(tier)
+            for member in entries:
+                if member not in by_name:
+                    continue
+                member_kinds = _active_kinds(rows, member, catalog)
+                bad = sorted(k for k in member_kinds if k not in family)
+                if bad:
+                    raise ValueError(
+                        f"incompatible routing family: {name}/{tier}/{member}/{bad[0]}"
+                    )
+        if default and default in by_name:
+            # The same per-deployment question the retained-incumbent check
+            # asks: a group mixing chat and responses deployments is still a
+            # text group, while one live video sibling makes it incompatible.
+            bad = sorted(k for k in _active_kinds(rows, default, catalog)
+                         if k not in _TEXT_KINDS)
+            if bad:
+                raise ValueError(
+                    f"incompatible default routing family: {name}/{default}/{bad[0]}"
+                )
         config = copy.deepcopy(row["litellm_params"]["complexity_router_config"])
         # LiteLLM picks a capable tier model for context compaction when no
         # model is pinned. A pin survives tier changes and can keep pointing at
@@ -1056,6 +1106,7 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             and target not in exploration
             and source not in active_unavailable
             and target not in active_unavailable
+            and kinds.get(source, "chat") != "mixed"
             and kinds.get(target, "chat") == kinds.get(source, "chat")
             and (source not in tool_reach or tool_ready(target))
         )
@@ -1246,7 +1297,8 @@ def _router_tiers(row: dict) -> dict:
 ROUTING_WORKERS = 4
 
 
-def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
+def _route_one(client, row: dict, names_of: dict, routes, edges=None, families=None,
+               deployment_kinds=None) -> dict:
     """Send the routing probe to one router and classify where it landed."""
     name = row.get("model_name")
     tiers = _router_tiers(row)
@@ -1256,6 +1308,28 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         for entry in entries or []:
             membership.setdefault(entry, tier)
     default = config.get("default_model")
+    families = families or {}
+    deployment_kinds = deployment_kinds or {}
+
+    def compatible(member):
+        """A served group proves this ``/v1/chat/completions`` probe only when
+        it is a text group.
+
+        The tier's own output family is a plan-validation concern (handled by
+        ``plan``), not this probe's: a VIDEO tier's video member answers a
+        different operation and stays unproven here, exactly like the
+        non-member fallback check already rejects. ``families`` holds every
+        deployment family of the group, judged as ``plan`` judges it: a group
+        of chat and responses deployments is text, one live video sibling is
+        not, and an unlabelled group defaults to text.
+        """
+        return families.get(member, set()) <= set(_TEXT_KINDS)
+
+    def text_evidence(log_row):
+        """A spend row proves text dispatch only when the deployment that
+        served it answers text: a blocked video sibling's success is a video
+        request, whatever the group's live family is now."""
+        return deployment_kinds.get(log_row.get("model_id"), "chat") in _TEXT_KINDS
     sender = getattr(client, "post_with_headers", None)
     answer, headers = {}, {}
     for _ in range(2):
@@ -1275,8 +1349,9 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
                 row for row in (routes or [])
                 if row.get("model_group") == name
                 and str(row.get("status") or "").lower() in ("success", "successful")
+                and text_evidence(row)
                 and any(
-                    candidate in membership
+                    candidate in membership and compatible(candidate)
                     for candidate in names_of.get(row.get("model_id"), [])
                 )
             ),
@@ -1285,7 +1360,8 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         if evidence:
             candidates = names_of.get(evidence.get("model_id"), [])
             served = next(
-                (candidate for candidate in candidates if candidate in membership),
+                (candidate for candidate in candidates if candidate in membership
+                 and compatible(candidate)),
                 candidates[0],
             )
             return {
@@ -1315,12 +1391,16 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         "tiers": len(tiers),
         "members": len(membership),
     }
-    if served in membership:
+    if served and not compatible(served):
+        entry.update(ok=False, reason="incompatible_output")
+    elif served in membership and compatible(served):
         entry.update(ok=True, reason="tier", tier=membership[served])
     elif served and (via := next(
         (
             member for member in membership
             if served in _reachable(edges or {}, member)
+            and compatible(member)
+            and compatible(served)
         ),
         None,
     )):
@@ -1330,7 +1410,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
         # path is named.
         entry.update(ok=True, reason="member_fallback", via=via,
                      tier=membership[via])
-    elif default and served == default:
+    elif default and served == default and compatible(served):
         entry.update(ok=True, reason="default_model")
     elif served == name:
         # The answer names the router instead of a member: routing works, but
@@ -1344,7 +1424,7 @@ def _route_one(client, row: dict, names_of: dict, routes, edges=None) -> dict:
     return entry
 
 
-def routing_check(client, router_names=(), routes=None) -> dict:
+def routing_check(client, router_names=(), routes=None, catalog=None) -> dict:
     """Send one request to each configured router and see where it lands.
 
     Writing a tier map proves LiteLLM accepted it, not that traffic reaches it:
@@ -1389,6 +1469,23 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     edges = _fallback_edges(
         (settings.get("current_values") or {}) if isinstance(settings, dict) else {}
     )
+    # The same per-deployment families ``plan`` validates with: a blocked
+    # deployment counts only when its group has no live one.
+    families: dict[str, set[str]] = {}
+    blocked_families: dict[str, set[str]] = {}
+    deployment_kinds: dict[str, str] = {}
+    for item in rows:
+        group = item.get("model_name")
+        if not group:
+            continue
+        kind = row_kind(item, catalog)
+        identifier = (item.get("model_info") or {}).get("id")
+        if identifier:
+            deployment_kinds[identifier] = kind
+        target = blocked_families if (item.get("model_info") or {}).get("blocked") else families
+        target.setdefault(group, set()).add(kind)
+    for group, kinds in blocked_families.items():
+        families.setdefault(group, kinds)
     # One router per thread: each probe is a full request that may sit on its
     # own timeout, and four routers in sequence made a busy gateway's
     # verification the slowest phase of the run.
@@ -1397,10 +1494,15 @@ def routing_check(client, router_names=(), routes=None) -> dict:
             max_workers=min(ROUTING_WORKERS, len(watched_rows))
         ) as pool:
             results = list(pool.map(
-                lambda row: _route_one(client, row, names_of, routes, edges), watched_rows
+                lambda row: _route_one(client, row, names_of, routes, edges, families,
+                                       deployment_kinds),
+                watched_rows,
             ))
     else:
-        results = [_route_one(client, row, names_of, routes, edges) for row in watched_rows]
+        results = [
+            _route_one(client, row, names_of, routes, edges, families, deployment_kinds)
+            for row in watched_rows
+        ]
     return {
         "ok": bool(results) and all(item["ok"] for item in results),
         "routers": results,
