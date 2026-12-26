@@ -839,6 +839,85 @@ def add_exploration(router: str, tier_map: dict, models, constraints=None) -> di
     return tier_map
 
 
+def successor_for_tier(
+    tier_map: dict,
+    retired_model: str,
+    replacement: str,
+    retired: set[str] | None = None,
+) -> dict | None:
+    """Find a floor-clearing successor for a retired model's tier placement.
+
+    Returns ``{"tier": tier_name, "successor": replacement_model}`` when the
+    replacement is already a member of a tier that the retired model occupied,
+    or ``None`` when no such tier exists. Does not mutate the tier map.
+    """
+    retired = set(retired or ())
+    if retired_model in retired or replacement in retired:
+        return None
+    for tier, entries in (tier_map or {}).items():
+        members = {name for name, _ in entries if isinstance(name, str)}
+        if retired_model in members and replacement in members:
+            return {"tier": tier, "successor": replacement}
+    return None
+
+
+def replace_retired_in_tiers(
+    tier_map: dict,
+    replacements: dict[str, str],
+    retired: set[str] | None = None,
+    floors: dict[str, float] | None = None,
+    ladders: dict | None = None,
+) -> dict:
+    """Replace retired models in a tier map with floor-clearing successors.
+
+    ``replacements`` maps a retired model name to its successor. Each entry that
+    names a retired tier member is replaced only when the successor's measured
+    index clears the tier's role floor (if a floor is supplied). A successor
+    that is itself retired, or whose measured index is missing or below the
+    floor, is skipped and the retired member is dropped instead.
+
+    Returns a new tier map with duplicates removed (keeping first occurrence).
+    """
+    retired_set = set(retired or ())
+    floor_by_role = dict(floors or {})
+    out: dict[str, list[tuple]] = {}
+    for tier, entries in (tier_map or {}).items():
+        seen: set[str] = set()
+        kept: list[tuple] = []
+        floor = floor_by_role.get(tier)
+        for model, effort in entries:
+            if model in retired_set:
+                # P4: drop retired models with no entry in replacements.
+                if model not in replacements:
+                    continue
+                successor = replacements[model]
+                if successor in retired_set or successor in seen:
+                    continue
+                if floor is not None:
+                    # P5: when floor is supplied but ladders is None, still
+                    # require the successor to clear the floor -- without a
+                    # ladder we cannot verify it, so skip the replacement.
+                    if ladders is None:
+                        continue
+                    succ_index = None
+                    for variants in (ladders.get(successor) or {}).values():
+                        if isinstance(variants, dict) and variants.get("index") is not None:
+                            succ_index = variants["index"]
+                            break
+                    if succ_index is None or float(succ_index) < float(floor):
+                        continue
+                kept.append((successor, effort))
+                seen.add(successor)
+            else:
+                if model in seen:
+                    continue
+                kept.append((model, effort))
+                seen.add(model)
+        if kept:
+            out[tier] = kept
+    return out
+
+
 def _score_spread(ladders: dict, dimensions) -> dict[str, float]:
     """Finest positive adjacent gap across all measured roster values."""
     out: dict[str, float] = {}

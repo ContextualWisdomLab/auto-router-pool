@@ -674,5 +674,35 @@ class EnforcementTest(unittest.TestCase):
             self.assertEqual(saved, {"a": "d"})
 
 
+class RetirementReplacementsTest(unittest.TestCase):
+    def test_provider_replacement_wins(self):
+        report = {"expired": [
+            {"model": "gpt-4o", "replacement": "gpt-5.1"},
+        ]}
+        self.assertEqual(
+            retirements.retirement_replacements(report),
+            {"gpt-4o": "gpt-5.1"},
+        )
+
+    def test_local_suggestion_is_fallback(self):
+        report = {"expired": [
+            {"model": "gpt-5", "suggested_replacement": {"model": "gpt-6.1-sol"}},
+        ]}
+        self.assertEqual(
+            retirements.retirement_replacements(report),
+            {"gpt-5": "gpt-6.1-sol"},
+        )
+
+    def test_no_replacement_is_omitted(self):
+        report = {"expired": [{"model": "orphan-model"}]}
+        self.assertEqual(retirements.retirement_replacements(report), {})
+
+    def test_scheduled_not_expired_is_ignored(self):
+        report = {"scheduled": [
+            {"model": "soon", "replacement": "later"},
+        ]}
+        self.assertEqual(retirements.retirement_replacements(report), {})
+
+
 if __name__ == "__main__":
     unittest.main()

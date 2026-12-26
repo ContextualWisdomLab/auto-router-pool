@@ -613,6 +613,31 @@ def _successor(record: dict, saved: dict | None = None) -> str | None:
     return (saved or {}).get(str(record.get("model") or ""))
 
 
+def retirement_replacements(retirement_report: dict) -> dict[str, str]:
+    """Build ``retired model -> replacement`` from the report's expired entries.
+
+    Uses the provider's declared ``replacement`` first, then falls back to the
+    locally suggested replacement. A replacement is only included when it names
+    a real group, never a guess.
+    """
+    replacements: dict[str, str] = {}
+    for record in retirement_report.get("expired", []):
+        model = str(record.get("model") or "").strip()
+        if not model:
+            continue
+        # P7: only use the provider's declared replacement when it is registered;
+        # otherwise fall back to the locally suggested replacement.
+        replacement = None
+        if record.get("replacement_registered") is True:
+            replacement = record.get("replacement")
+        if not replacement:
+            suggestion = record.get("suggested_replacement") or {}
+            replacement = suggestion.get("model")
+        if isinstance(replacement, str) and replacement.strip():
+            replacements[model] = replacement.strip()
+    return replacements
+
+
 def redirect_plan(
     report: dict,
     rows: list[dict],

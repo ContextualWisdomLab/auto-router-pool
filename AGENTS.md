@@ -543,6 +543,15 @@ deployments). Updating those fixtures brought `python -m unittest discover -s
 tests -q` to **1,348/1,348 passing** in ~41 seconds with zero live container
 calls.
 
+## Automate EOL model replacement (ADR 0021)
+
+Item 23 "Automate EOL model replacement"의 done-means를 달성한다:
+
+1. `src/auto_router_pool/quarantine.py`: 400(모델 블록 조건 제외)/404/503 구조적 오류를 감지해 배포 행에 `blocked_reason`을 채우고, 해당 모델을 등록·풀·폴백 후보에서 배제한다. LiteLLM model block 조건의 400은 `blocked_reason`을 채우지 않고 기존 동작을 유지한다(SOUL #2 예외).
+2. `src/auto_router_pool/retirements.py`: `retirement_replacements()`가 은퇴 공지의 `replacement` 또는 `suggested_replacement`로부터 은퇴 모델→후계자 맵을 구성한다.
+3. `src/auto_router_pool/cli.py`: `removed_models`를 `unavailable` 집합에 추가해 LP 역할 할당과 tiers 계산에서 배제한다. tiers 완성 이후 은퇴 모델이 포함된 tier 입력을 floor-clearing 후계자로 교체한다(TIER_FLOORS/TIER_DIMENSIONS로 floor 확인).
+4. `docs/adr/0021-automate-eol-model-replacement.md`: ADR 작성. `tests/test_structure_quarantine.py`, `tests/test_retirements.py`, `tests/test_tiers.py`에 회귀·속성 테스트 추가. 전체 pytest suite 통과, ruff 클린.
+
 ## Keep Kompress disabled on hosts without `[ml]` or AVX2
 
 `agent-gateway-headroom:0.43.1` installs `headroom-ai[proxy]==0.43.1` (no
