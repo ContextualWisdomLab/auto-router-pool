@@ -279,6 +279,8 @@ class CliTest(unittest.TestCase):
         args = parse_args(["--audit-receipt", "receipt.json"])
         self.assertEqual(str(args.audit_receipt), "receipt.json")
         self.assertTrue(parse_args(["--audit"]).audit)
+
+
 class AuditVisionEvidenceTest(unittest.TestCase):
     def test_audit_evidence_preserves_vision_support_for_contract_checks(self):
         row = {
@@ -336,4 +338,3 @@ class AuditVisionEvidenceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -205,6 +205,21 @@ class ApplyTest(unittest.TestCase):
             self.patches.append((path, body))
             return {"ok": True}
 
+    def test_only_structural_routers_skip_stated_limit_raises(self):
+        configured = row("custom", "config-id", rpm=2)
+        configured["litellm_params"] = {"complexity_router_config": {"tiers": {}}}
+        routed = row("other", "route-id", rpm=2)
+        routed["litellm_params"] = {"model": "auto_router/other"}
+        leaf = row("auto", "leaf-id", rpm=2)
+        leaf["litellm_params"] = {"model": "openai/leaf"}
+        client = self.Client()
+        limits.apply_limits(
+            client, [configured, routed, leaf],
+            {name: {"rpm": 30, "turns": 100} for name in ("custom", "other", "auto")},
+            apply=True, measured_wins=True,
+        )
+        self.assertEqual([path for path, _ in client.patches], ["/model/leaf-id/update"])
+
     def test_a_preview_writes_nothing(self):
         client = self.Client()
         report = limits.apply_limits(

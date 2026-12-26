@@ -153,7 +153,7 @@ def _unittest_is_the_module(tree):
 
 def _test_classes(body):
     """Top-level ``TestCase`` subclasses, including subclasses of earlier ones."""
-    names = {"TestCase"}
+    names = {"TestCase", "IsolatedAsyncioTestCase"}
     lines = []
     for node in body:
         if not isinstance(node, ast.ClassDef):
@@ -228,6 +228,19 @@ class MainGuardIsLastTest(unittest.TestCase):
         ):
             with self.subTest(tail=tail):
                 self.assertEqual(skipped_by_direct_run(classes + tail), [5, 7, 9])
+
+    def test_unguarded_async_cases_and_their_subclasses_are_reported(self):
+        source = (
+            "import unittest\n"
+            "from unittest import IsolatedAsyncioTestCase\n"
+            "class A(unittest.IsolatedAsyncioTestCase): pass\n"
+            "class B(IsolatedAsyncioTestCase): pass\n"
+            "class C(A): pass\n"
+        )
+        self.assertEqual(skipped_by_direct_run(source), [3, 4, 5])
+        self.assertEqual(skipped_by_direct_run(
+            source + "if __name__ == '__main__': unittest.main()\n"
+        ), [])
 
     def test_another_spelling_or_a_rebound_unittest_is_reported(self):
         test = "class A(TestCase):\n    pass\n"

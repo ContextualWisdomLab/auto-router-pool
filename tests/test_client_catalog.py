@@ -195,10 +195,6 @@ class PlanSyncTest(unittest.TestCase):
         self.assertEqual(target.read_text(), "{}\n")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ReviewFindingsTest(unittest.TestCase):
     def test_grok_stale_context_window_is_cleared(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -220,3 +216,7 @@ class ReviewFindingsTest(unittest.TestCase):
                         if ".grok" in str(path))
             self.assertNotIn("context_window = 12345", grok)
             self.assertTrue(credentials, "auto block writes the host key")
+
+
+if __name__ == "__main__":
+    unittest.main()
