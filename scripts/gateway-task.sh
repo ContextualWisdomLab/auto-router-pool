@@ -94,6 +94,15 @@ if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
     exit 1
 fi
 
+# Fast-forward also succeeds when local main is merely ahead, which would run
+# unpushed, unreviewed commits. The production checkout runs origin/main
+# exactly, nothing else.
+if [ "$(git rev-parse HEAD 2>/dev/null)" != "$(git rev-parse origin/main 2>/dev/null)" ]; then
+    exec 9>&-
+    echo "gateway-task: failed (main has local commits that are not on origin/main)"
+    exit 1
+fi
+
 # The checkout is in sync. Release the repository lock before the long python
 # task so sibling cron jobs are not starved for the whole task run.
 exec 9>&-

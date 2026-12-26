@@ -66,6 +66,13 @@ if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
     exit 1
 fi
 
+# Fast-forward also succeeds when local main is merely ahead. A production
+# checkout with unpushed local commits is broken, not up to date.
+if [ "$(git rev-parse HEAD 2>/dev/null)" != "$(git rev-parse origin/main 2>/dev/null)" ]; then
+    echo "git-pull: failed (main has local commits that are not on origin/main)"
+    exit 1
+fi
+
 after="$(git rev-parse --short HEAD 2>/dev/null)"
 if [ "$before" = "$after" ]; then
     echo "git-pull: up to date ($after)"

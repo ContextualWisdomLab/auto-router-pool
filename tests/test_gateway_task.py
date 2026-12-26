@@ -171,6 +171,22 @@ class GatewayTaskTest(unittest.TestCase):
         self.assertIn("failed (tracked files modified", out)
         self.assertNotIn("SHOULD_NOT_RUN", out)
 
+    def test_unpushed_local_main_commit_fails_without_running_the_task(self):
+        # Fast-forward succeeds when local main is only ahead, so without an
+        # equality check the wrapper would run unreviewed local commits.
+        (self.work / "README.md").write_text("local commit\n")
+        self.git("add", "README.md", cwd=self.work)
+        self.git(
+            "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-qm", "local only", cwd=self.work,
+        )
+        self.set_stub("echo SHOULD_NOT_RUN")
+        result = self.start_wrapper()
+        out, err = result.communicate(timeout=30)
+        self.assertEqual(result.returncode, 1, out + err)
+        self.assertIn("failed (main has local commits", out)
+        self.assertNotIn("SHOULD_NOT_RUN", out)
+
     def test_fd9_is_closed_before_exec(self):
         # (b) fd 9 must not survive into the exec'd python process.
         self.set_stub(
