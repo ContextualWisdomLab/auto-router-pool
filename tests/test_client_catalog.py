@@ -138,8 +138,9 @@ class PlanSyncTest(unittest.TestCase):
         self.editor.write_text(FAKE_EDITOR)
 
     def plan(self, found, state):
-        return cc.plan_sync(self.home, self.base, found, "test-only-key",
-                            state, self.editor, ORIGIN, sys.executable)
+        desired, _ = cc.plan_sync(self.home, self.base, found, "test-only-key",
+                                  state, self.editor, ORIGIN, sys.executable)
+        return desired
 
     def test_sync_preserves_choices_and_credentials(self):
         found = models()
@@ -196,3 +197,26 @@ class PlanSyncTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFindingsTest(unittest.TestCase):
+    def test_grok_stale_context_window_is_cleared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            base = home / ".config/agent-gateway"
+            base.mkdir(parents=True)
+            (base / "client-codex-model-catalog.json").write_text(
+                cc.dump({"models": [dict(TEMPLATE)]}))
+            (home / ".grok").mkdir()
+            (home / ".grok/config.toml").write_text(
+                '[model."litellm/new"]\nmodel = "new"\nname = "new"\n'
+                'api_key = "keep"\ncontext_window = 12345\n')
+            editor = base / "edit-jsonc.py"
+            editor.write_text(FAKE_EDITOR)
+            desired, credentials = cc.plan_sync(
+                home, base, models(), "test-only-key", {}, editor,
+                ORIGIN, sys.executable)
+            grok = next(text for path, text in desired
+                        if ".grok" in str(path))
+            self.assertNotIn("context_window = 12345", grok)
+            self.assertTrue(credentials, "auto block writes the host key")

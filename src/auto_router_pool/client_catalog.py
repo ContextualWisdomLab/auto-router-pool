@@ -26,7 +26,10 @@ import re
 import shutil
 import subprocess
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10, which the package still supports
+    import tomli as tomllib  # type: ignore[import-not-found]
 import urllib.error
 import urllib.request
 
@@ -246,6 +249,8 @@ def plan_sync(home, base, models, key, state, editor, origin, node='node'):
                 fields = {'name': name}
                 if info['context']:
                     fields['context_window'] = info['context']
+                else:
+                    block = re.sub(r'(?m)^context_window\s*=.*\n?', '', block)
                 for field, value in fields.items():
                     line = field + ' = ' + json.dumps(value, ensure_ascii=False)
                     regex = r'(?m)^' + re.escape(field) + r'\s*=.*$'
@@ -287,7 +292,12 @@ def plan_sync(home, base, models, key, state, editor, origin, node='node'):
     next_state = {'codex_template': template, 'owned': sorted(current | retained), 'misses': {name: misses.get(name, 0) if name not in current else 0
                                                                for name in current | retained}}
     desired.append((base / 'client-catalog-sync-state.json', dump(next_state)))
-    return desired
+    credentials_written = any(
+        path.name == 'config.toml' and '.grok' in str(path)
+        and ('api_key = ' + json.dumps(key)) in text
+        and (not path.exists() or path.read_text() != text)
+        for path, text in desired)
+    return desired, credentials_written
 
 
 def apply_plan(home, base, desired, dry_run):
@@ -370,10 +380,10 @@ def main(argv=None) -> int:
         models = metadata_models(public, metadata, prices)
         state_path = base / 'client-catalog-sync-state.json'
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
-        plan = plan_sync(home, base, models, key, state, editor, origin, node)
+        plan, credentials_written = plan_sync(home, base, models, key, state, editor, origin, node)
         changed = apply_plan(home, base, plan, dry_run)
         print(dump({'dry_run': dry_run, 'model_count': len(models), 'changed_files': changed,
-                    'defaults_changed': False, 'credentials_changed': False}).strip())
+                    'defaults_changed': False, 'credentials_changed': credentials_written and not dry_run}).strip())
     return 0
 
 
