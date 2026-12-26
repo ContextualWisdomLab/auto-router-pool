@@ -15,6 +15,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from xml.etree import ElementTree as ET
 
 DEFAULT_BASE = "https://artificialanalysis.ai/models/"
 DECISION_BASE = "https://artificialanalysis.ai/decision-models/"
@@ -27,7 +28,8 @@ MARKERS = ('"initialModels":[', '"models":[')
 # old cache entry is refetched instead of being read as "the fact is absent".
 # 4: reject nonfinite aggregate and task measurements on the routing path.
 # 5: retain task-scored rows that omit aggregate intelligenceIndex.
-# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``).
+# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``)
+#    and include CalendarBench task measurements.
 #    A schema-5 entry already holds every published top-level number in
 #    ``numeric``, so its rungs are upgraded in place (``_upgrade``) and answer at
 #    once; it still owes one refetch, because schema 5 dropped a whole effort row
@@ -50,7 +52,7 @@ TASK_FIELDS = (
     "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
     "lcr", "omniscience", "frontierCode", "frontierCode20",
     "frontierphysics", "apexAgents", "analystAgent", "vials",
-    "mkaClimbWsr", "automationBenchPartialScore",
+    "mkaClimbWsr", "calendarBench", "automationBenchPartialScore",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
 
@@ -561,6 +563,33 @@ def fetch_page(url: str, timeout: float = 20) -> str:
         return response.read().decode("utf-8", "replace")
 
 
+def cache_complete(cache: dict) -> bool:
+    """Whether every cached population entry is settled under the current schema.
+
+    An entry is settled when it was parsed at the current schema, or when a
+    refetch at this schema confirmed AA no longer publishes the page (a 404 with
+    no single renamed page in a sitemap read during that refetch). A withdrawn
+    page can never reach the current schema, so without the second clause one
+    retired model would defer the base form forever. A transient failure (5xx,
+    429, network) or a sitemap that could not be read then sets no mark and
+    keeps blocking.
+    """
+    entries = list((cache or {}).values())
+    return bool(entries) and all(
+        isinstance(entry, dict)
+        and "upgraded_from" not in entry
+        and (
+            entry.get("absent_schema", 0) >= CACHE_SCHEMA
+            or (
+                entry.get("schema", 1) >= CACHE_SCHEMA
+                and isinstance(entry.get("variants"), dict)
+                and bool(entry.get("variants"))
+            )
+        )
+        for entry in entries
+    )
+
+
 def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
                   ttl: float = DEFAULT_TTL) -> int:
     """Refetch cached entries whose shape predates the current parser.
@@ -571,17 +600,25 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     published one all along. The schema bump is what says "this entry cannot
     answer", and this is where that is acted on. Only entries that cannot answer
     are fetched, so a cache at the current schema costs no traffic.
+
+    An entry whose absence was confirmed at this schema (``absent_schema``) is
+    settled too: AA's page is gone and a refetch can only 404 again, so it costs
+    no fetch. A later ``get_variants`` that succeeds replaces the entry and
+    drops the mark.
     """
     # An upgraded entry answers at once but still owes its refetch: the rows an
     # older parser dropped are not in the cache to upgrade. That debt is paid
     # ``UPGRADE_REFETCH_PER_TICK`` pages at a time, oldest first.
     upgrade_cache(cache)
+    stale = [
+        slug for slug, entry in (cache or {}).items()
+        if isinstance(entry, dict)
+        and "variants" in entry
+        and entry.get("schema", 1) < CACHE_SCHEMA
+        and entry.get("absent_schema", 0) < CACHE_SCHEMA
+    ]
     entries = [(slug, entry) for slug, entry in (cache or {}).items()
                if isinstance(entry, dict) and "variants" in entry]
-    stale = [slug for slug, entry in entries if entry.get("schema", 1) < CACHE_SCHEMA]
-    # Oldest first, but an entry whose refetch failed goes behind those not yet
-    # tried: ``fetched`` stays the time of the last good fetch, ``refetch_tried``
-    # is the cursor, so a few failing pages never hold the whole budget.
     owing = sorted(
         (item for item in entries
          if item[1].get("schema", 1) >= CACHE_SCHEMA and "upgraded_from" in item[1]),
@@ -591,11 +628,24 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     for slug in due:
         cache[slug]["refetch_tried"] = time.time()
     stale += due
+    # One sitemap read per refresh, and only when some page answers 404: it is
+    # the evidence that a 404 is a withdrawal, so it is read now, not recalled.
+    reads: list[set[str]] = []
+
+    def current_index() -> set[str]:
+        """Read the sitemap at most once for this refresh."""
+        if not reads:
+            reads.append(current_model_index(fetch, site_root(base)))
+        return reads[0]
+
     for slug in stale:
-        get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
-    # Count what a fetch actually moved to the current schema: a fetch that failed
-    # leaves the entry stale and is retried next tick, and reporting it as
-    # refetched would hide that. In-place upgrades are ``upgrade_cache``'s count.
+        get_variants(
+            slug, cache, base=base, ttl=ttl, force=True, fetch=fetch,
+            current_index=current_index,
+        )
+    # Count what actually moved to the current schema: a fetch that failed leaves
+    # the entry stale and is retried next tick, and reporting it as refetched
+    # would hide that. In-place upgrades are ``upgrade_cache``'s count.
     return sum(
         1 for slug in stale
         if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA
@@ -611,8 +661,14 @@ def get_variants(
     ttl: float = DEFAULT_TTL,
     force: bool = False,
     fetch=fetch_page,
+    current_index=None,
 ):
-    """Return ``(variants, error)``; cached numbers are reused inside ``ttl``."""
+    """Return ``(variants, error)``; cached numbers are reused inside ``ttl``.
+
+    ``current_index`` is a zero-argument callable returning a sitemap slug set
+    read now (empty when the read failed); it defaults to one read through
+    ``fetch``. Only that read can certify a 404 as a withdrawal.
+    """
     entry = cache.get(slug)
     if isinstance(entry, dict) and "variants" in entry:
         _upgrade(entry)
@@ -620,7 +676,7 @@ def get_variants(
     # published entry is the one later fetches keep current, so a fresh one is
     # read through. Once that goes stale the registered URL is tried again, so a
     # name that starts serving its own page is noticed.
-    target = entry.get("resolved_to") if isinstance(entry, dict) else None
+    target = entry.get("resolved_slug") if isinstance(entry, dict) else None
     followed = cache.get(target) if isinstance(target, str) else None
     if (
         not force
@@ -630,6 +686,9 @@ def get_variants(
         and time.time() - followed.get("fetched", 0) < ttl
     ):
         _resolved.setdefault(slug, target)
+        # A redirect's own variants are a copy frozen at resolution time; the
+        # target's later refetch replaces the target entry rather than mutating it,
+        # so this copy stays correct until the redirect itself is re-resolved.
         return followed["variants"], None
     if (
         not force
@@ -637,6 +696,9 @@ def get_variants(
         and entry.get("schema", 1) >= CACHE_SCHEMA
         and time.time() - entry["fetched"] < ttl
     ):
+        canonical = entry.get("resolved_slug")
+        if canonical and canonical != slug:
+            _resolved[slug] = str(canonical)
         return entry["variants"], None
 
     try:
@@ -654,27 +716,79 @@ def get_variants(
         # A 404 is the page saying "no such model", which is a skip, not a
         # layout break; 5xx and 429 stay structural so they are retried.
         if code == 404:
+            current = None
             # A provider identifier is not a slug: the gateway registers
             # ``nemotron-3.5-super-vl-120b-a12b`` while AA publishes one page per
             # comparison entry (``nemotron-3-5-super-vl``). One lookup against
             # AA's own URL space decides whether this is "unmeasured" or "we
             # guessed the URL wrong", and two matching pages stay ambiguous
             # rather than one of them being picked.
-            published, note = resolve_slug(slug, model_index())
-            if published and published != slug:
-                _resolved[slug] = published
-                result = get_variants(
-                    published, cache, base=base, ttl=ttl, force=True, fetch=fetch
+            def follow(target):
+                """Retry under the renamed page and alias this slug to it."""
+                found, retry_error = get_variants(
+                    target, cache, base=base, ttl=ttl, force=True, fetch=fetch,
+                    current_index=current_index,
                 )
-                # The page answered under its published name. The registered
-                # name's entry -- upgraded, refused an upgrade, or absent --
-                # becomes a redirect to it, so it stops owing a refetch and a
-                # later process still knows the two names are one model.
-                if result[1] is None and isinstance(cache.get(published), dict):
-                    cache[slug] = {**cache[published], "resolved_to": published}
-                return result
+                if retry_error is None and target in cache:
+                    _resolved[slug] = target
+                    cache[slug] = {**cache[target], "resolved_slug": target}
+                else:
+                    # AA no longer publishes a page under the renamed name, so
+                    # the alias must not linger in resolved_slugs after this
+                    # re-resolution.
+                    _resolved.pop(slug, None)
+                return found, retry_error
+
+            index = model_index()
+            published, note = resolve_slug(slug, index)
+            failed_rename = None
+            if published and published != slug:
+                variants, retry_error = follow(published)
+                if (retry_error is None or retry_error != "no_aa_entry"
+                        or not isinstance(entry, dict)):
+                    return variants, retry_error
+                # The cached index named a rename whose page is gone too. That
+                # index may be a day old, so the slug is judged again below
+                # against a sitemap read now, like any other 404.
+                failed_rename, published, note = published, None, None
+            if published is None and isinstance(entry, dict):
+                # Absence is certified only by a sitemap read now, from the
+                # host the pages came from. The cached index above is good
+                # enough to follow a rename, but it can be a day old or the
+                # fallback of a failed read, and a 404 against a stale index
+                # that omits a republished page would mark a live model
+                # withdrawn. An unreadable current index leaves the 404
+                # unconfirmed, exactly like a 5xx or a 429.
+                current = (
+                    current_index() if current_index is not None
+                    else current_model_index(fetch, site_root(base))
+                )
+                if current:
+                    published, note = resolve_slug(slug, current)
+                    if published is None:
+                        # The page is gone and AA's own current index carries
+                        # no single renamed page for it, either none or
+                        # several (``ambiguous`` is a confirmed fact about the
+                        # index, not a failed read): no page can bring this
+                        # entry to the current schema. The old numbers stay as
+                        # they were certified; the mark only settles the entry,
+                        # and a rename the stale index invented is forgotten.
+                        entry["absent_schema"] = CACHE_SCHEMA
+                        # The confirmed 404 was the refetch an upgraded entry
+                        # owed, so the debt mark no longer holds it back.
+                        entry.pop("upgraded_from", None)
+                        if failed_rename:
+                            _resolved.pop(slug, None)
+                    elif published not in (slug, failed_rename):
+                        return follow(published)
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
+            if current is not None and not current:
+                # The sitemap could not be read (or carried no model page), so
+                # this 404 was never confirmed as a withdrawal: report the
+                # transport failure and let the next tick retry, exactly like
+                # a 5xx, instead of the confirmed "no_aa_entry".
+                return (entry["variants"] if entry else {}), "fetch_error"
             return (entry["variants"] if entry else {}), "no_aa_entry"
         return (entry["variants"] if entry else {}), "fetch_error"
     except Exception:
@@ -685,11 +799,12 @@ def get_variants(
         # not scored it, or the page carries no entry for this name at all. Only
         # the first is a published-but-unscored model.
         return {}, ("aa_unscored" if listed else "no_aa_entry")
-    cache[slug] = {
+    refreshed = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
     }
     # The name now serves its own page, so an earlier redirect no longer holds.
     _resolved.pop(slug, None)
+    cache[slug] = refreshed
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway
@@ -714,7 +829,7 @@ _resolved: dict[str, str] = {}
 def remember_resolutions(cache: dict) -> None:
     """Restore ``registered -> published`` from redirect entries a past tick cached."""
     for slug, entry in (cache or {}).items():
-        target = entry.get("resolved_to") if isinstance(entry, dict) else None
+        target = entry.get("resolved_slug") if isinstance(entry, dict) else None
         if isinstance(target, str) and target and target != slug:
             _resolved.setdefault(slug, target)
 
@@ -754,16 +869,60 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     fetched = _index_cache.get("fetched")
     if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
         return cached
+    return current_model_index(fetch, base) or cached
+
+
+def site_root(base: str) -> str:
+    """The host root a ``/models/`` page base belongs to, where its sitemap is.
+
+    ``AA_BASE`` can point at a mirror, with or without a path prefix; a 404
+    from that host is judged against that host's sitemap, never the public one.
+    """
+    return "/".join(str(base).rstrip("/").split("/")[:3])
+
+
+def current_model_index(fetch=fetch_page,
+                        base: str = "https://artificialanalysis.ai") -> set[str]:
+    """AA's model slugs from a sitemap read made now; empty when it failed.
+
+    ``model_index`` may answer from a cached or fallback index, which is right
+    for following a rename but cannot prove that a page is gone. This one never
+    recalls: an empty result means "not verified this time". A successful read
+    also refreshes the cached index.
+    """
     try:
         xml = fetch(base + "/sitemap.xml")
     except Exception:
-        return cached
-    slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
+        return set()
+    if not isinstance(xml, str):
+        return set()
+    # A truncated or interleaved response lists models but is not the full
+    # sitemap; treating it as current could mark a live model withdrawn. Only
+    # a document that parses as XML counts as read, which also admits a
+    # trailing comment, and only a sitemap whose root is ``urlset`` counts.
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return set()
+    if root.tag.rsplit("}", 1)[-1] != "urlset":
+        return set()
+    # The document may prefix its tags with a namespace (``<sm:loc>``), which
+    # the literal-tag extraction would miss and leave the index empty. Only a
+    # page location counts: ``<image:loc>`` shares the local tag name but
+    # names a picture in the image extension's namespace, and a picture path
+    # carrying ``/models/`` must not enter the index, or a 404 lookup would
+    # follow it as if it were a renamed model page. Deriving the expected tag
+    # from the root's own name accepts a prefixed or bare ``loc`` and never
+    # the image extension's.
+    loc_tag = root.tag[:-len("urlset")] + "loc"
+    slugs = {elem.text.split("/models/", 1)[1] for url in root
+             for elem in url if elem.tag == loc_tag and elem.text
+             and "/models/" in elem.text}
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
     slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
         _index_cache.update(fetched=time.time(), slugs=slugs)
-    return slugs or cached
+    return slugs
 
 
 def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:

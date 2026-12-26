@@ -1,3 +1,4 @@
+import copy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -434,6 +435,69 @@ class LinkTest(unittest.TestCase):
             )
             self.assertEqual(status, "reused")
             self.assertEqual(psychometrics.digest(first), psychometrics.digest(again))
+
+    def test_a_legacy_base_form_migrates_when_a_dimension_is_added(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy_dimensions = {"code": "code"}
+            legacy = psychometrics.capture(self.LADDERS, legacy_dimensions)
+            legacy["version"] = psychometrics.LEGACY_BASE_FORM_VERSION
+            path.write_text(__import__("json").dumps(legacy))
+            current = {"code": "code", "calendar": "calendarBench"}
+            population = copy.deepcopy(self.LADDERS)
+            population["a"]["max"]["tasks"]["calendarBench"] = 0.4
+            migrated, status = psychometrics.load_base_form(path, population, current)
+            self.assertTrue(status.startswith("migrated"))
+            self.assertEqual(migrated["version"], psychometrics.BASE_FORM_VERSION)
+            self.assertEqual(migrated["fields"], current)
+            self.assertEqual(migrated["observed"]["code"], legacy["observed"]["code"])
+            self.assertEqual(migrated["observed"]["calendar"], {"a": 0.4})
+            on_disk = __import__("json").loads(path.read_text())
+            self.assertEqual(on_disk, migrated)
+
+    def test_compatible_legacy_mapping_defers_migration_until_population_is_complete(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy = psychometrics.capture(self.LADDERS, {"code": "code"})
+            legacy["version"] = psychometrics.LEGACY_BASE_FORM_VERSION
+            path.write_text(__import__("json").dumps(legacy))
+            current = {"code": "code", "calendar": "calendarBench"}
+            deferred, status = psychometrics.load_base_form(
+                path, self.LADDERS, current, complete=False
+            )
+            self.assertTrue(status.startswith("deferred"))
+            self.assertEqual(deferred, legacy)
+            self.assertEqual(__import__("json").loads(path.read_text()), legacy)
+
+    def test_legacy_mapping_with_changed_field_is_rejected(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy = psychometrics.capture(self.LADDERS, {"code": "code"})
+            legacy["version"] = psychometrics.LEGACY_BASE_FORM_VERSION
+            path.write_text(__import__("json").dumps(legacy))
+            rejected, status = psychometrics.load_base_form(
+                path, self.LADDERS, {"code": "different", "calendar": "calendarBench"},
+                complete=False,
+            )
+            self.assertEqual(rejected, {})
+            self.assertTrue(status.startswith("fields_mismatch"))
+
+    def test_unobserved_dimension_is_deferred_and_captured_later(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            dimensions = {"code": "code", "calendar": "calendarBench"}
+            code_only = copy.deepcopy(self.LADDERS)
+            for entry in code_only["a"].values():
+                entry["tasks"].pop("calendarBench", None)
+            first, status = psychometrics.load_base_form(path, code_only, dimensions)
+            self.assertEqual(status, "captured")
+            self.assertNotIn("calendar", first["observed"])
+            later = copy.deepcopy(code_only)
+            later["a"]["max"]["tasks"]["calendarBench"] = 0.4
+            second, status = psychometrics.load_base_form(path, later, dimensions)
+            self.assertTrue(status.startswith("updated"))
+            self.assertEqual(second["observed"]["code"], first["observed"]["code"])
+            self.assertEqual(second["observed"]["calendar"], {"a": 0.4})
 
 
 class MultidimensionalTest(unittest.TestCase):
