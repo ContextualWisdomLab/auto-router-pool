@@ -18,6 +18,7 @@ import json
 import math
 import os
 from pathlib import Path
+from types import MappingProxyType
 from typing import AbstractSet
 import subprocess
 import time
@@ -27,6 +28,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from . import jsonstore
+from .apply import VERIFY_DELAYS
 from .extra_catalogs import litellm_container, retired_names
 from .limits import is_router
 from .pool import MIN_INPUT_TOKENS, batch_models, card_declares_free, decision_models, input_window
@@ -577,8 +579,146 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
     return actions
 
 
+def _write_error(send, path, body) -> str | None:
+    try:
+        result = send(path, body)
+    except Exception:
+        return "unreachable"
+    if not isinstance(result, dict):
+        return "invalid_response"
+    status = result.get("error_status")
+    return str(status) if isinstance(status, int) else (
+        None if status is None else "unreachable"
+    )
+
+
+_ABSENT = MappingProxyType({})
+
+
+def _quarantine_readback(client, name, deployment, absent=None):
+    """Return the deployment's ``model_info``, ``None`` when unreadable.
+
+    ``absent`` is returned instead when the registry read succeeded and no row
+    carries ``deployment`` at all, which a failed read cannot prove.
+    """
+    try:
+        payload = client.get("/model/info")
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("error_status") is not None:
+        return None
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return None
+    matches = [
+        row["model_info"] for row in data
+        if isinstance(row, dict) and row.get("model_name") == name
+        and isinstance(row.get("model_info"), dict)
+        and row["model_info"].get("id") == deployment
+    ]
+    if len(matches) == 1 and isinstance(matches[0].get("blocked"), bool):
+        return matches[0]
+    if absent is not None and not any(
+        isinstance(row, dict) and isinstance(row.get("model_info"), dict)
+        and row["model_info"].get("id") == deployment
+        for row in data
+    ):
+        return absent
+    return None
+
+
+def _settled_readback(client, name, deployment, settled, delays, sleep, absent=None):
+    """Re-read until ``settled(observed)`` or the delays run out; return the last read.
+
+    A sibling replica may still serve the pre-write row for one reload cycle, so
+    one readback is not evidence against a write the gateway acknowledged.
+    """
+    observed = _quarantine_readback(client, name, deployment, absent)
+    for delay in delays:
+        if observed is not None and settled(observed):
+            break
+        sleep(delay)
+        observed = _quarantine_readback(client, name, deployment, absent)
+    return observed
+
+
+def _other_block_markers() -> tuple[str, ...]:
+    return (
+        BUDGET_MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER,
+        CLIPROXY_MANUAL_BLOCK, STRUCTURE_MARKER,
+    )
+
+
+def _other_block(info) -> bool:
+    return any(info.get(marker) for marker in _other_block_markers())
+
+
+def _observe_quarantine(info, observed):
+    info["blocked"] = bool(observed.get("blocked"))
+    for marker in (MARKER, *_other_block_markers()):
+        if marker in observed:
+            info[marker] = observed[marker]
+        else:
+            info.pop(marker, None)
+
+
+def _quarantine_receipt(name, deployment) -> dict:
+    receipt = {
+        "model": name, "deployment": deployment, "reason": "interrupted_quarantine",
+        "blocked": False, MARKER: False,
+    }
+    return {**receipt, "sha256": hashlib.sha256(json.dumps(
+        receipt, sort_keys=True,
+    ).encode()).hexdigest()}
+
+
+def _rollback_quarantine(client, name, info, observed, *, retry_marker) -> str:
+    """Compensate an incomplete write, or leave the intent for a later tick."""
+    deployment = info["id"]
+    if observed is None:
+        return "unresolved;readback_unavailable"
+    _observe_quarantine(info, observed)
+    if not info["blocked"]:
+        return "not_blocked"
+    if info.get(MARKER):
+        return "ownership_persisted"
+    if _other_block(observed):
+        return "unresolved;other_block_owner"
+    error = _write_error(client.post, "/model/unblock", {"model_id": deployment})
+    observed = _quarantine_readback(client, name, deployment)
+    if observed is not None:
+        _observe_quarantine(info, observed)
+        if not info["blocked"]:
+            return "block_rolled_back"
+        if info.get(MARKER):
+            return "ownership_persisted"
+        if retry_marker and not _other_block(observed):
+            marker_error = _write_error(
+                client.patch, f"/model/{deployment}/update", {"model_info": {MARKER: True}},
+            )
+            latest = _quarantine_readback(client, name, deployment)
+            if latest is not None:
+                _observe_quarantine(info, latest)
+                if not info["blocked"]:
+                    return "block_rolled_back"
+                if info.get(MARKER):
+                    return "ownership_persisted"
+            return f"unresolved;rollback_{error or 'unconfirmed'};marker_{marker_error or 'unconfirmed'}"
+    return f"unresolved;rollback_{error or 'unconfirmed'}"
+
+
+_RESOLVED_QUARANTINE = {
+    "deployment_absent": "cleared",
+    "not_blocked": "cleared",
+    "block_rolled_back": "unblocked",
+    "ownership_persisted": "retained",
+}
+
+
 def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health=None,
-          in_use: AbstractSet[str] | None = frozenset()) -> list[dict]:
+          in_use: AbstractSet[str] | None = frozenset(),
+          recovery_path: Path | None = None,
+          verify_delays: tuple[float, ...] | None = None, sleep=time.sleep) -> list[dict]:
     """Probe every named group and align its block flags with the answer.
 
     ``probe(name)`` returns ``(ok, reason)``. A failing group keeps its last live
@@ -590,8 +730,80 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
     ``IN_USE_WINDOW_MINUTES``: a probe cannot prove such a group dead, so it is
     never narrowed. ``None`` means the traffic log could not be read, which is
     treated the same way rather than evicting capacity that might be live.
+    The CLI records its intent before blocking so a later tick can undo an
+    unowned block even when both the marker write and compensation failed.
+
+    Readbacks after a write retry over ``verify_delays`` (``apply.VERIFY_DELAYS``
+    on a real gateway client) so a replica that has not reloaded can neither undo
+    a complete block nor clear a receipt with a stale ``blocked=False``.
     """
     actions: list[dict] = []
+    pending: dict = {}
+    delays = (
+        VERIFY_DELAYS
+        if verify_delays is None and isinstance(getattr(client, "base", None), str)
+        else tuple(verify_delays or ())
+    )
+
+    def readback(name, deployment, settled, absent=None):
+        return _settled_readback(client, name, deployment, settled, delays, sleep, absent)
+    if apply and recovery_path is not None:
+        try:
+            recovery_path.stat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return [{"action": "failed", "detail": "recovery_receipt_unreadable"}]
+        else:
+            stored = jsonstore.read(recovery_path)
+            if not isinstance(stored, dict) or any(
+                not isinstance(receipt, dict)
+                or not isinstance(receipt.get("model"), str)
+                or receipt != _quarantine_receipt(receipt["model"], deployment)
+                for deployment, receipt in stored.items()
+            ):
+                return [{"action": "failed", "detail": "recovery_receipt_invalid"}]
+            pending = stored
+
+    def save_pending(updated):
+        if recovery_path is not None and not jsonstore.write_atomic(recovery_path, updated):
+            return False
+        pending.clear()
+        pending.update(updated)
+        return True
+
+    def finish(deployment):
+        return deployment not in pending or save_pending({
+            key: receipt for key, receipt in pending.items() if key != deployment
+        })
+
+    for deployment, receipt in list(pending.items()):
+        name = receipt["model"]
+        # A block was sent, so "not blocked", "unowned" and "absent" are all
+        # distrusted until a reload window of re-reads agrees on them.
+        observed = readback(name, deployment, lambda seen: seen.get("blocked") and (
+            seen.get(MARKER) or _other_block(seen)
+        ), _ABSENT)
+        info = next((
+            row["model_info"] for row in rows if row.get("model_name") == name
+            and (row.get("model_info") or {}).get("id") == deployment
+        ), {"id": deployment})
+        if observed is _ABSENT:
+            # Deleted from the registry: there is no block left to undo.
+            resolution = "deployment_absent"
+        else:
+            resolution = _rollback_quarantine(client, name, info, observed, retry_marker=False)
+        action = "failed"
+        if resolution in _RESOLVED_QUARANTINE:
+            if finish(deployment):
+                action = _RESOLVED_QUARANTINE[resolution]
+            else:
+                resolution = "recovery_receipt_clear_failed"
+        actions.append({
+            "model": name, "deployment": deployment,
+            "action": action, "detail": resolution,
+        })
+
     for name in sorted(set(names)):
         group = [row for row in rows if row["model_name"] == name]
         if not group:
@@ -660,16 +872,28 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                 info = row.get("model_info") or {}
                 if not info.get(MARKER):
                     continue
-                still_blocked = any(info.get(marker) for marker in (
-                    BUDGET_MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK,
-                ))
+                still_blocked = _other_block(info)
                 if apply:
-                    if not still_blocked:
-                        client.post("/model/unblock", {"model_id": info["id"]})
-                    client.patch(
-                        f"/model/{info['id']}/update",
-                        {"model_info": {MARKER: False}},
+                    deployment = info["id"]
+                    record = {"model": name, "deployment": deployment, "action": "failed"}
+                    if info.get("blocked") and not still_blocked:
+                        error = _write_error(client.post, "/model/unblock", {"model_id": deployment})
+                        if error or recovery_path is not None:
+                            observed = _quarantine_readback(client, name, deployment)
+                            if observed is None or observed.get("blocked"):
+                                actions.append({**record, "detail": f"unblock_{error or 'unconfirmed'}"})
+                                continue
+                        info["blocked"] = False
+                    error = _write_error(
+                        client.patch, f"/model/{deployment}/update", {"model_info": {MARKER: False}},
                     )
+                    if error or recovery_path is not None:
+                        observed = _quarantine_readback(client, name, deployment)
+                        if observed is not None:
+                            _observe_quarantine(info, observed)
+                        if observed is None or info.get(MARKER) or info["blocked"] != still_blocked:
+                            actions.append({**record, "detail": f"metadata_{error or 'unconfirmed'}"})
+                            continue
                 info[MARKER] = False
                 info["blocked"] = still_blocked
                 actions.append({
@@ -682,6 +906,11 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             actions.append(
                 {"model": name, "action": "skipped", "reason": "context_below_floor"}
             )
+            continue
+
+        # An unresolved receipt on one of this group's rows means its live count
+        # is unknown; a receipt naming a row that left the group says nothing.
+        if any((row.get("model_info") or {}).get("id") in pending for row in group):
             continue
 
         if len(live) < 2:
@@ -698,14 +927,57 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         # failure cannot take a whole group out of routing.
         for row in live[1:]:
             info = row.get("model_info") or {}
+            if not info.get("id"):
+                # No deployment id means nothing addressable to block.
+                actions.append({"model": name, "action": "skipped", "reason": "no_deployment_id"})
+                continue
+            if _other_block(info):
+                # Another sweep or the operator owns this row, and it is still live.
+                actions.append({
+                    "model": name, "deployment": info["id"],
+                    "action": "skipped", "reason": "other_block_owner",
+                })
+                continue
             if apply:
-                client.post("/model/block", {"model_id": info["id"]})
-                client.patch(
-                    f"/model/{info['id']}/update",
-                    {"model_info": {MARKER: True}},
-                )
-            info[MARKER] = True
-            info["blocked"] = True
+                deployment = info["id"]
+                record = {"model": name, "deployment": deployment, "action": "failed"}
+                if deployment in pending:
+                    continue
+                if recovery_path is not None and not save_pending({
+                    **pending, deployment: _quarantine_receipt(name, deployment),
+                }):
+                    actions.append({**record, "detail": "recovery_receipt_write_failed"})
+                    continue
+                block_error = _write_error(client.post, "/model/block", {"model_id": deployment})
+                metadata_error = None
+                if not block_error:
+                    metadata_error = _write_error(
+                        client.patch, f"/model/{deployment}/update", {"model_info": {MARKER: True}},
+                    )
+                if block_error or metadata_error or recovery_path is not None:
+                    observed = readback(name, deployment, lambda seen: seen.get("blocked") and (
+                        metadata_error is not None or seen.get(MARKER)
+                    ))
+                    confirmed = observed is not None and observed.get("blocked") and observed.get(MARKER)
+                    if not (block_error or metadata_error or confirmed):
+                        # Both writes were acknowledged; an unsettled readback is
+                        # no reason to undo them. The receipt resolves it next tick.
+                        actions.append({**record, "detail": "metadata_unconfirmed;unresolved;readback_unconverged"})
+                        continue
+                    if block_error or metadata_error:
+                        problem = (f"block_{block_error}" if block_error else
+                                   f"metadata_{metadata_error}")
+                        resolution = _rollback_quarantine(client, name, info, observed, retry_marker=True)
+                        if resolution in _RESOLVED_QUARANTINE and not finish(deployment):
+                            resolution += ";recovery_receipt_clear_failed"
+                        actions.append({**record, "detail": f"{problem};{resolution}"})
+                        continue
+                    if not finish(deployment):
+                        _observe_quarantine(info, observed)
+                        actions.append({**record, "detail": "recovery_receipt_clear_failed"})
+                        continue
+                info[MARKER] = True
+                info["blocked"] = True
             actions.append(
                 {
                     "model": name,
