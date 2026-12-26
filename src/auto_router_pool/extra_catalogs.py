@@ -106,7 +106,9 @@ def atomic(path: Path, value) -> None:
     """Write JSON through a sibling temp file, so a reader never sees half."""
     fd, temporary = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as handle:
+        # ensure_ascii=False keeps ids readable, so the encoding is named:
+        # every reader decodes UTF-8, whatever the locale default is.
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.write("\n")
         os.replace(temporary, path)
@@ -121,19 +123,55 @@ def atomic(path: Path, value) -> None:
 
 
 def sync_cursor_cloud(client, home: Path) -> dict:
-    """Validate and snapshot the Cursor cloud-agent catalogue with added and removed IDs."""
+    """Validate and snapshot the Cursor cloud-agent catalogue with added and removed IDs.
+
+    Every shape of the catalogue payload is validated before anything is read
+    from or written to it: a non-dict payload, missing or non-list ``items``,
+    non-dict members, members without a string id, and duplicate ids all
+    produce a bounded sanitized error record instead of raising.
+    """
     payload = client.get(CURSOR_CLOUD_PATH)
-    if payload.get("error_status") is not None:
-        return {"error": f"http_{payload['error_status']}"}
+    if not isinstance(payload, dict):
+        return {"error": "invalid_cursor_cloud_catalog"}
+    status = payload.get("error_status")
+    if status is not None:
+        # The upstream text is untrusted: reflect only a fixed token.
+        return {"error": "http_" + str(status) if isinstance(status, int) and 100 <= status <= 599
+                else "http_error"}
     items = payload.get("items")
     if not isinstance(items, list) or not items:
-        raise ValueError("expected the real Cursor cloud catalog, not local models")
-    ids = [item["id"] for item in items]
+        return {"error": "invalid_cursor_cloud_catalog"}
+    ids = []
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not item["id"]
+        ):
+            return {"error": "invalid_cursor_cloud_catalog_entries"}
+        ids.append(item["id"])
     if len(ids) != len(set(ids)):
-        raise ValueError("duplicate Cursor cloud model ids")
+        return {"error": "duplicate_cursor_cloud_model_ids"}
     path = home / "cursor-cloud-model-catalog.json"
-    previous = json.loads(path.read_text()) if path.exists() else {}
-    old = {item.get("id") for item in previous.get("items") or []}
+    previous = {}
+    if path.exists():
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            # Unreadable is not empty: keep the baseline instead of reporting
+            # every id as added and overwriting it.
+            return {"error": "cursor_cloud_snapshot_unreadable"}
+        try:
+            # Undecodable bytes (UnicodeDecodeError is a ValueError) are corrupt
+            # content, the same as malformed JSON.
+            loaded = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            previous = loaded
+    raw_items = previous.get("items")
+    old = {item.get("id") for item in raw_items if isinstance(item, dict)} \
+        if isinstance(raw_items, list) else set()
     new = set(ids)
     atomic(path, {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -553,7 +591,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
     }
     if apply:
         state_path = home / "cursor-chat-model-sync-state.json"
-        state = json.loads(state_path.read_text()) if state_path.exists() else {
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {
             "owner": CURSOR_OWNER, "deployments": {},
         }
         if state.get("owner") != CURSOR_OWNER or not isinstance(state.get("deployments"), dict):
@@ -2755,7 +2793,7 @@ def sync_unused_credentials(
     targets = unused_credential_names(credentials, rows)
 
     state_path = home / "unused-credentials-sync-state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     failed_models: dict[str, dict] = dict(state.get("failed_models") or {})
     failed_creds: dict[str, dict] = dict(state.get("failed_credentials") or {})
 

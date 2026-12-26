@@ -1120,11 +1120,15 @@ no runtime state.
 
 ## Tests
 
+The property tests need `hypothesis`. With the editable install above, add the
+dev group first:
+
 ```bash
+.venv/bin/python -m pip install -e ".[dev]"   # adds pytest and hypothesis
 python3 -m pytest -q
 # or, if an unrelated installed plugin stalls collection:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q
-python3 -m unittest discover -s tests   # stdlib only
+python3 -m unittest discover -s tests   # stdlib only (property tests run when hypothesis is installed)
 ```
 
 The suite covers the page parser (including the layout-break and
