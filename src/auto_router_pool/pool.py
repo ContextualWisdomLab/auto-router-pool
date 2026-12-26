@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 
+from . import capabilities
 from . import optimize
 from .assign import cost, split_cost
 
@@ -116,6 +117,12 @@ def chat_capable(rows: list[dict], name: str, catalog: dict | None = None) -> bo
     """
     group = [row for row in rows if row["model_name"] == name]
     if not group:
+        return False
+    # LiteLLM routes the public group, not just its chat-capable siblings. A
+    # deployment with an explicit non-chat endpoint in the same group can still
+    # receive a tier request, so keep that group out of chat tiers altogether.
+    live = [row for row in group if not (row.get("model_info") or {}).get("blocked")]
+    if any(not capabilities.chat_admitted(row.get("model_info")) for row in live):
         return False
     for row in group:
         info = row.get("model_info") or {}

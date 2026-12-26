@@ -7,6 +7,7 @@ blocked or rate-limited model is a data point rather than a crash.
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -265,6 +266,24 @@ def not_a_chat_model(result: dict) -> bool:
     return any(phrase in text for phrase in NOT_CHAT_PHRASES)
 
 
+NOT_CHAT_ROUTE = re.compile(r"does not serve chat\.?\s+post\s+(/v1/[a-z0-9_/-]+)")
+NON_CHAT_ROUTES = {"/v1/audio/transcriptions"}
+
+
+def not_chat_route(result: dict) -> str | None:
+    """The endpoint the provider names when it refuses chat for this model.
+
+    The answer ``This model does not serve chat. POST /v1/audio/transcriptions``
+    is the upstream's own statement of the route, so the registry can record that
+    route rather than a guess. Only a 400/404/422 that carries the phrase counts.
+    """
+    if not not_a_chat_model(result):
+        return None
+    match = NOT_CHAT_ROUTE.search(error_message(result.get("error_body")))
+    route = match.group(1) if match else None
+    return route if route in NON_CHAT_ROUTES else None
+
+
 def deployment_health_detail(
     client: HealthReader, model_id: str, timeout: float = 25
 ) -> tuple[str, str]:
@@ -514,6 +533,39 @@ def usage_free(usage: dict | None) -> bool | None:
     # the gateway had nothing to bill. This gateway is not passthrough, so a
     # completed call with no cost is a free call.
     return True
+
+
+def probe_chat_refusal(client: ProbeWriter, model: str) -> tuple[bool, str, str | None, str | None]:
+    """Probe ``/v1/chat/completions`` and return ``(ok, reason, non_chat_route, served_id)``.
+
+    Uses ``post_with_headers`` when available so multi-deployment groups can
+    attribute a non-chat refusal to the exact serving deployment ID.
+    """
+    body = {
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+        "cache": dict(NO_CACHE),
+    }
+    headers: dict = {}
+    if hasattr(client, "post_with_headers"):
+        result, raw_headers = client.post_with_headers(
+            "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
+        )
+        if isinstance(raw_headers, dict):
+            headers = {str(k).lower(): v for k, v in raw_headers.items()}
+    else:
+        result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
+    served_id = headers.get("x-litellm-model-id") or None
+    status = result.get("error_status") if isinstance(result, dict) else None
+    if status is not None:
+        if not_a_chat_model(result):
+            return False, "not_chat", not_chat_route(result), served_id
+        return False, f"unavailable_{status}", None, served_id
+    served = result.get("model") if isinstance(result, dict) else None
+    if served and served != model:
+        return False, f"fallback_{served}", None, served_id
+    return True, "ok", None, served_id
 
 
 def probe_with_usage(client: ProbeWriter, model: str):
