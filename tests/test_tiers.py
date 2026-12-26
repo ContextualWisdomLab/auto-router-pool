@@ -951,6 +951,29 @@ class FrontierRelaxationTest(unittest.TestCase):
         )
         self.assertEqual(receipt["unrelaxable"][0]["short_by"], 2)
 
+    def test_relax_top_applies_quality_floors_per_rung_not_per_model(self):
+        # A model with one passing effort and one failing effort still
+        # contributes the clearing effort to the widening floor; a failing rung
+        # must not remove its sibling rung.
+        ladders = {
+            "mixed": {
+                "max": {"index": 70.0, "dims": {"code": 1.0}, "in": 1, "out": 1},
+                "high": {"index": 55.0, "dims": {"code": 9.0}, "in": 1, "out": 1},
+            },
+            "good": {"max": {"index": 55.0, "dims": {"code": 9.0}, "in": 1, "out": 1}},
+        }
+        relaxations = []
+        kept = tiers._relax_top(
+            ["mixed", "good"], ladders, None, None, (), ("code",), "auto",
+            tiers.FRONTIER, None, (), None, None, relaxations, [],
+            quality_floors={"code": 5.0},
+        )
+        # The failing max rung is excluded from the floor but the clearing high
+        # rung remains, so mixed contributes its clearing effort and both models
+        # join the widened tier (old model-wide filtering kept only good).
+        by_model = dict(kept)
+        self.assertEqual(by_model, {"mixed": "high", "good": "max"})
+
     def test_relax_top_milp_failure_still_reports_unresolved_receipt(self):
         # When the MILP cannot run, the relaxed tier still surfaces an
         # unresolved receipt instead of disappearing from the report.

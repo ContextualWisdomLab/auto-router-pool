@@ -69,6 +69,43 @@ class CatchAllSlotTest(unittest.TestCase):
         plan = {tiers.T_CODE: [("c", "low")], tiers.T_CHAT: [("s", "low")]}
         self.assertEqual(contract_for(plan)["fallback_tier"], tiers.T_CHAT)
 
+    def test_fallback_tools_are_verified_before_selecting_a_replacement(self):
+        # T_CHAT inherits tools=True via enforced_contract, so a fallback slot
+        # that needs tools must be a tier whose contract carries the tool row.
+        # T_SIMPLE has no tool requirement and must not be picked for it.
+        plan = {tiers.T_SIMPLE: [("simple", "low")], tiers.T_CHAT: [("chat", "low")]}
+        self.assertEqual(
+            tiers.fallback_slot("auto", plan, tiers.T_CHAT),
+            tiers.T_CHAT,
+        )
+        # Declared tool tier unavailable: T_SIMPLE carries no tool row, so it is
+        # not selected as the replacement and the slot is infeasible.
+        self.assertIsNone(
+            tiers.fallback_slot("auto", plan, tiers.T_CHAT, unavailable={"chat"})
+        )
+        # Only T_SIMPLE is eligible and it carries no tool row: no tool-qualified
+        # target exists at all.
+        only_simple = {tiers.T_SIMPLE: [("simple", "low")]}
+        self.assertIsNone(
+            tiers.fallback_slot("auto", only_simple, tiers.T_CHAT)
+        )
+
+    def test_fallback_tools_only_a_text_contract_target_qualifies(self):
+        # A media tier and a text tier both exist; the declared fallback needs
+        # tools. The media tier is not a text contract target and is skipped.
+        mixed = {tiers.T_VIDEO: [("v", None)], tiers.T_CHAT: [("chat", "low")]}
+        self.assertEqual(
+            tiers.fallback_slot("auto", mixed, tiers.T_CHAT),
+            tiers.T_CHAT,
+        )
+        # Declared media tier is not a text contract target, so it is skipped in
+        # favour of the first eligible text tier that carries the tool row.
+        plan = {tiers.T_VIDEO: [("v", None)], tiers.T_CHAT: [("c", "low")]}
+        self.assertEqual(
+            tiers.fallback_slot("auto", plan, tiers.T_VIDEO),
+            tiers.T_CHAT,
+        )
+
     def test_symptom_reasoning_effort_never_reaches_a_media_member(self):
         # UnsupportedParamsError: gpt-image-... doesn't support reasoning.effort.
         _, configs = apply.build(
