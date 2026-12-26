@@ -202,19 +202,82 @@ def cliproxy_cooling_groups(
     now_ts = time.time() if now is None else float(now)
     cooling_ids: set[str] = set()
     cooling_upstreams: set[str] = set()
+    def _index_ids(home_dir: Path) -> set[str]:
+        index_path = home_dir / "cliproxy-rate-limit-episode-index.json"
+        if not index_path.exists():
+            return set()
+        try:
+            index_payload = json.loads(index_path.read_text())
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(index_payload, dict):
+            return set()
+        raw = index_payload.get("deployments")
+        if not isinstance(raw, list):
+            return set()
+        return {item for item in raw if isinstance(item, str) and item}
+
     seen_paths: set[Path] = set()
     for home in homes:
         if home is None:
             continue
-        path = Path(home) / "cliproxy-rate-limit-state.json"
-        if path in seen_paths or not path.exists():
+        home_dir = Path(home)
+        v2_path = home_dir / "cliproxy-rate-limit-episodes-v2.json"
+        v1_path = home_dir / "cliproxy-rate-limit-state.json"
+        path = v2_path if v2_path.exists() else (v1_path if v1_path.exists() else None)
+        if path is None:
+            # A failed first v2 write can leave only the ID inventory behind.
+            cooling_ids.update(_index_ids(home_dir))
+            continue
+        if path in seen_paths:
             continue
         seen_paths.add(path)
         try:
             payload = json.loads(path.read_text())
         except (OSError, ValueError):
+            # A readable v1 can still describe past episodes when v2 is torn;
+            # otherwise preserve the v2 ID inventory so terminal selection fails
+            # closed rather than dropping active cooldown holds.
+            if path == v2_path:
+                cooling_ids.update(_index_ids(home_dir))
+            if path == v2_path and v1_path.exists() and v1_path not in seen_paths:
+                path = v1_path
+                seen_paths.add(path)
+                try:
+                    payload = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    continue
+            else:
+                continue
+        if not isinstance(payload, dict):
+            if path == v2_path:
+                cooling_ids.update(_index_ids(home_dir))
             continue
-        entries = payload.get("models") if isinstance(payload, dict) else None
+        entries = payload.get("deployments")
+        if isinstance(entries, dict):
+            # v2: any persisted rate-limit episode keeps that deployment in the
+            # cooling set until a probe verifies recovery and clears it;
+            # next_probe_at is only a retry schedule, never proof of recovery.
+            for identifier, entry in entries.items():
+                if not isinstance(entry, dict):
+                    continue
+                state = entry.get("state")
+                availability_held = entry.get("availability_held") is True
+                if availability_held or state in {
+                    "cooling", "not_recovering",
+                    "budget_exhausted", "upstream_error", "unmeasured",
+                }:
+                    if isinstance(identifier, str) and identifier:
+                        cooling_ids.add(identifier)
+                        cooling_upstreams.add(str(entry.get("upstream") or ""))
+            continue
+        if path == v2_path:
+            # A v2 document without a deployments map is as unreadable as a
+            # torn one; a valid empty map above never consults the inventory.
+            cooling_ids.update(_index_ids(home_dir))
+            continue
+        # v1 compatibility while a deployment may still be running old code.
+        entries = payload.get("models")
         if not isinstance(entries, dict):
             continue
         for upstream, entry in entries.items():
