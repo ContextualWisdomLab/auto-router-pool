@@ -194,6 +194,100 @@ class ScheduledReceiptTest(unittest.TestCase):
         self.assertEqual(result["receipt"]["started_at"], "2026-12-06T10:01:00Z")
 
 
+    def test_first_scheduled_run_uses_instant_not_timestamp_text(self):
+        result = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T10:01:00.100Z"),
+                self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+            ],
+            plan(),
+        )
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["reason"], "exit_status")
+
+    def test_aware_offset_is_ordered_by_same_utc_instant(self):
+        result = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+                self.receipt(started_at="2026-12-06T19:00:30+09:00"),
+            ],
+            plan(),
+        )
+        self.assertTrue(result["verified"])
+
+    def test_equal_earliest_receipts_that_conflict_fail_closed(self):
+        # 10:01Z and 19:01+09:00 are the same UTC instant.
+        receipts = [
+            self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+            self.receipt(started_at="2026-12-06T19:01:00+09:00"),
+        ]
+        result = promotion.scheduled_receipt(receipts, plan())
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["reason"], "equal_earliest_conflict")
+
+    def test_equal_earliest_conflict_is_order_independent(self):
+        # Swapping the two receipts must not change the outcome: the same
+        # earliest scheduled-run candidate cannot verify both true and false.
+        first = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+                self.receipt(started_at="2026-12-06T19:01:00+09:00"),
+            ],
+            plan(),
+        )
+        second = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T19:01:00+09:00"),
+                self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+            ],
+            plan(),
+        )
+        self.assertEqual(first["verified"], second["verified"])
+        self.assertEqual(first["reason"], second["reason"])
+        self.assertFalse(first["verified"])
+        self.assertEqual(first["reason"], "equal_earliest_conflict")
+
+    def test_equal_earliest_receipts_that_agree_verify(self):
+        # Both receipts at the same earliest instant read the plan cleanly.
+        result = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T10:01:00Z"),
+                self.receipt(started_at="2026-12-06T19:01:00+09:00"),
+            ],
+            plan(),
+        )
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["reason"], "ok")
+
+    def test_equal_earliest_receipts_that_both_fail_report_the_failure(self):
+        # Both receipts at the same earliest instant fail; the shared failure
+        # reason is reported rather than an order-dependent pick.
+        result = promotion.scheduled_receipt(
+            [
+                self.receipt(started_at="2026-12-06T10:01:00Z", exit_status=1),
+                self.receipt(started_at="2026-12-06T19:01:00+09:00", exit_status=1),
+            ],
+            plan(),
+        )
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["reason"], "exit_status")
+
+    def test_undated_scheduled_row_cannot_be_hidden_by_later_success(self):
+        for bad in (None, "invalid", "2026-12-06T10:01:00"):
+            with self.subTest(started_at=bad):
+                result = promotion.scheduled_receipt(
+                    [self.receipt(started_at=bad), self.receipt()], plan()
+                )
+                self.assertFalse(result["verified"])
+                self.assertEqual(result["reason"], "scheduled_start_invalid")
+
+    def test_promotion_time_requires_a_timezone(self):
+        with self.assertRaisesRegex(promotion.PromotionError, "promotion_start_invalid"):
+            promotion.scheduled_receipt(
+                [self.receipt()], plan(promoted_at="2026-12-06T10:00:00")
+            )
+
+
 class CohortTest(unittest.TestCase):
     def metrics(self, **overrides):
         value = {

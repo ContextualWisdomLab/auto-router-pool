@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 class PromotionError(ValueError):
@@ -68,7 +68,7 @@ def validate_plan(plan: dict) -> dict:
 
 
 def _git(repo, *args) -> subprocess.CompletedProcess:
-    """Run Git in the selected repository and capture output without raising on a nonzero exit."""
+    """Auto-generated docstring."""
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True, text=True, check=False,
@@ -145,9 +145,15 @@ def promote(client, plan: dict, read, write, restore) -> dict:
     }
 
 
-def _utc(value: str) -> datetime:
-    """Parse an ISO timestamp, accepting a trailing Z as the UTC offset."""
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _utc(value: str | None) -> datetime:
+    """Parse an unambiguous instant and normalize it to UTC."""
+    if not isinstance(value, str):
+        raise ValueError("timestamp_missing")
+    parsed = datetime.fromisoformat(value.removesuffix("Z") + "+00:00"
+                                    if value.endswith("Z") else value)
+    if parsed.utcoffset() is None:
+        raise ValueError("timestamp_missing_timezone")
+    return parsed.astimezone(timezone.utc)
 
 
 def scheduled_receipt(receipts, plan: dict) -> dict:
@@ -157,18 +163,37 @@ def scheduled_receipt(receipts, plan: dict) -> dict:
     are not this receipt. The next scheduled run is the one that proves the
     default branch was actually loaded, so the caller does not force-run the
     scheduler to manufacture evidence.
+
+    Receipts are ordered by their started instant (UTC). When several scheduled
+    runs share the earliest instant at or after the promotion they cannot be
+    distinguished by time alone: if they disagree about whether the run read the
+    reviewed plan cleanly, verification is fail-closed (verified=False) instead
+    of letting the result depend on input order.
     """
     validate_plan(plan)
-    promoted = _utc(plan["promoted_at"])
-    ordered = sorted(
-        (item for item in receipts or () if item.get("trigger") == "schedule"),
-        key=lambda item: item.get("started_at") or "",
-    )
-    for item in ordered:
-        if not item.get("started_at"):
+    try:
+        promoted = _utc(plan["promoted_at"])
+    except (ValueError, OverflowError):
+        raise PromotionError("promotion_start_invalid") from None
+    ordered = []
+    for item in receipts or ():
+        if item.get("trigger") != "schedule":
             continue
-        if _utc(item["started_at"]) < promoted:
-            continue
+        try:
+            started = _utc(item.get("started_at"))
+        except (ValueError, OverflowError):
+            return {"verified": False, "reason": "scheduled_start_invalid",
+                    "receipt": None}
+        if started >= promoted:
+            ordered.append((started, item))
+    if not ordered:
+        return {"verified": False, "reason": "no_scheduled_run", "receipt": None}
+    ordered.sort(key=lambda pair: pair[0])
+    earliest = ordered[0][0]
+    earliest_group = [item for started, item in ordered if started == earliest]
+
+    results = []
+    for item in earliest_group:
         problems = []
         if item.get("exit_status") != 0:
             problems.append("exit_status")
@@ -178,12 +203,18 @@ def scheduled_receipt(receipts, plan: dict) -> dict:
             problems.append("applied_digest")
         if item.get("readback_digest") != plan["config_digest"]:
             problems.append("readback_digest")
+        results.append((not problems,
+                        "ok" if not problems else "+".join(problems), item))
+    # Receipts at the same earliest instant are indistinguishable by time. If
+    # they disagree, fail closed so the result cannot depend on input order.
+    if len({verified for verified, _, _ in results}) > 1:
         return {
-            "verified": not problems,
-            "reason": "ok" if not problems else "+".join(problems),
-            "receipt": item,
+            "verified": False,
+            "reason": "equal_earliest_conflict",
+            "receipt": earliest_group[0],
         }
-    return {"verified": False, "reason": "no_scheduled_run", "receipt": None}
+    verified, reason, item = results[0]
+    return {"verified": verified, "reason": reason, "receipt": item}
 
 
 def cohort_decision(metrics: dict, stop: dict) -> dict:
