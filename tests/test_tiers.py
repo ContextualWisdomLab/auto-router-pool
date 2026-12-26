@@ -469,19 +469,48 @@ class RoutersTest(unittest.TestCase):
         self.assertIn("hero", code)
         self.assertNotIn("weak", code)
 
-    def test_an_unfillable_tier_is_withheld_and_says_why(self):
-        # Nothing on this roster reaches the primary/premium floors, so those
-        # tiers are withheld and the floor that nothing met is reported. There is
-        # no template to stand in for a measured membership.
+    def test_a_short_tier_widens_by_the_smallest_reported_relaxation(self):
+        # Nothing reaches the primary floor (60), but the budget anchor (30)
+        # sits below it, so the code tier relaxes its floor just far enough to
+        # hold a fallback list (to 40, the second-best model) and reports the
+        # amount instead of being withheld.
         ladders = {
             "p": ladder(max=40.0), "m": ladder(max=45.0),
             "b": ladder(max=30.0), "r": ladder(max=35.0),
         }
-        gaps = []
+        gaps, relaxations = [], []
         routers = tiers.routers(
             "p", "m", "b", "r", (), ladders=ladders, band=3.0,
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
-            gaps=gaps,
+            gaps=gaps, relaxations=relaxations,
+        )
+        code = [model for model, _ in routers["auto"][tiers.T_CODE]]
+        self.assertEqual(sorted(code), ["m", "p"])
+        receipt = next(
+            item for item in relaxations
+            if item["router"] == "auto" and item["tier"] == tiers.T_CODE
+        )
+        self.assertEqual(receipt["role"], "primary")
+        self.assertEqual(receipt["want"], 2)
+        floor = [entry for entry in receipt["relaxed"]
+                 if entry["constraint"] == "floor:intel"]
+        # One rung per model means no measured resolution, so no slack: the
+        # amount is the floor (60) minus the weaker admitted model (40).
+        self.assertAlmostEqual(floor[0]["amount"], 20.0)
+        self.assertFalse([gap for gap in gaps if gap["tier"] == tiers.T_CODE])
+
+    def test_an_unfillable_bottom_tier_is_withheld_and_says_why(self):
+        # The only anchor is the floor itself: there is no measured tier below
+        # to relax towards, so the tier is withheld and the floor reported.
+        ladders = {
+            "p": ladder(max=40.0), "m": ladder(max=45.0),
+            "b": ladder(max=30.0), "r": ladder(max=35.0),
+        }
+        gaps, relaxations = [], []
+        routers = tiers.routers(
+            "p", "m", "b", "r", (), ladders=ladders, band=3.0,
+            floors={"budget": 60.0, "primary": 60.0, "premium": 65.0},
+            gaps=gaps, relaxations=relaxations,
         )
         self.assertNotIn(tiers.T_CODE, routers["auto"])
         reported = [gap for gap in gaps if gap["tier"] == tiers.T_CODE]
@@ -491,6 +520,12 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(reported[0]["router"], "auto")
         self.assertEqual(reported[0]["candidates"], len(ladders))
         self.assertEqual(reported[0]["kept"], [])
+        receipt = next(
+            item for item in relaxations
+            if item["router"] == "auto" and item["tier"] == tiers.T_CODE
+        )
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertIn("floor_limit:intel", receipt["unrelaxable"][0]["reasons"])
 
     def test_a_filled_tier_reports_no_gap(self):
         ladders = {
@@ -680,6 +715,283 @@ class ClampEffortPropertyTest(unittest.TestCase):
             r = clamp_effort(eff, allowed)
             self.assertIn(r, allowed)
 
+
+
+class FrontierRelaxationTest(unittest.TestCase):
+    def setUp(self):
+        from auto_router_pool import assign
+
+        previous = assign.TOKEN_MIX
+        assign.set_token_mix({"in": 1.0, "out": 1.0})
+        self.addCleanup(assign.set_token_mix, previous)
+
+    def test_frontier_never_relaxes_below_the_premium_anchor(self):
+        # Premium and primary share the frontier's own level, so the tier
+        # beneath the frontier sits at its floor: the budget model may not be
+        # pulled up into the frontier even though a weaker anchor exists.
+        ladders = {"top": ladder(max=60.0), "low": ladder(max=30.0)}
+        relaxations = []
+        routers = tiers.routers(
+            "top", "top", "low", "top", (), ladders=ladders,
+            floors={"budget": 30.0, "primary": 60.0, "premium": 60.0},
+            relaxations=relaxations,
+        )
+        self.assertEqual(routers["auto"][tiers.FRONTIER], [("top", "max")])
+        # The shortfall is still reported, with the rule that stopped it.
+        receipt = next(item for item in relaxations if item["tier"] == tiers.FRONTIER)
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertEqual(receipt["members"], ["top"])
+        self.assertEqual(receipt["relaxed"], [])
+        self.assertEqual(receipt["unrelaxable"][0]["short_by"], 1)
+        self.assertIn("floor_limit:intel", receipt["unrelaxable"][0]["reasons"])
+
+    def test_frontier_widens_down_to_the_premium_anchor(self):
+        ladders = {
+            "top": ladder(max=60.0), "next": ladder(max=55.0),
+            "low": ladder(max=30.0),
+        }
+        relaxations = []
+        routers = tiers.routers(
+            "top", "next", "low", "next", (), ladders=ladders,
+            floors={"budget": 30.0, "primary": 50.0, "premium": 52.0},
+            relaxations=relaxations,
+        )
+        frontier = [model for model, _ in routers["auto"][tiers.FRONTIER]]
+        self.assertEqual(sorted(frontier), ["next", "top"])
+        receipt = next(item for item in relaxations if item["tier"] == tiers.FRONTIER)
+        self.assertEqual(receipt["role"], "frontier")
+        self.assertEqual(receipt["relaxed"][0]["constraint"], "floor:intel")
+        self.assertAlmostEqual(receipt["relaxed"][0]["amount"], 5.0)
+
+    def test_frontier_widening_respects_operator_quality_floors(self):
+        ladders = {
+            "top": {"max": {"index": 60.0, "in": 1.0, "out": 1.0,
+                            "dims": {"intel": 60.0, "safety": 9.0}}},
+            "next": {"max": {"index": 55.0, "in": 1.0, "out": 1.0,
+                             "dims": {"intel": 55.0, "safety": 1.0}}},
+            "low": ladder(max=30.0),
+        }
+        relaxations = []
+        kept = tiers._relax_top(
+            ["top"], ladders, None, None, (), None, "auto", tiers.FRONTIER,
+            None, (), None, None, relaxations, [("top", "max")],
+            floors={"premium": 52.0, "budget": 30.0},
+            quality_floors={"safety": 5.0},
+        )
+        self.assertEqual(kept, [("top", "max")])
+        self.assertIn("quality_floor:safety", relaxations[0]["unrelaxable"][0]["reasons"])
+
+    def test_frontier_floor_ignores_a_contract_rejected_role_model(self):
+        # The rejected premium (90) must not set the frontier floor: the floor
+        # comes from the admitted primary (80), so a 65 model can join down to
+        # the 60 budget anchor.
+        ladders = {
+            "rejected": ladder(max=90.0), "primary": ladder(max=80.0),
+            "mid": ladder(max=65.0),
+        }
+        evidence = {"rejected": None}
+        relaxations = []
+        with mock.patch.object(
+            tiers, "_admits",
+            return_value=lambda model: ["contract"] if model == "rejected" else [],
+        ):
+            kept = tiers._relax_top(
+                ["rejected", "primary"], ladders, None, None, (), None, "auto",
+                tiers.FRONTIER, evidence, (), None, None, relaxations,
+                [("primary", "max")], floors={"budget": 60.0},
+            )
+        self.assertEqual(sorted(model for model, _ in kept), ["mid", "primary"])
+        self.assertAlmostEqual(relaxations[0]["relaxed"][0]["amount"], 15.0)
+
+    def test_derived_relaxation_does_not_stack_slack_past_the_anchor(self):
+        # floor 90, measured slack 5, anchor below 80: the strict program
+        # already reaches 85, so the relaxation may add only 5 more -- a 77
+        # model stays out even though 90 - 5 - 77 = 8 < 10.
+        self.assertEqual(tiers._relaxable({"intel": 10.0}, 5.0), {"intel": 5.0})
+        self.assertEqual(tiers._relaxable({"code": 3.0}, {"code": 5.0}), {"code": 0.0})
+        self.assertEqual(tiers._relaxable({"code": 3.0}, {}), {"code": 3.0})
+        # The capped limit is what the widened membership program receives, so
+        # the 77-point model is excluded from the relaxed tier, not merely
+        # counted in the arithmetic: 85 - 77 = 8 exceeds the 5 left.
+        ladders = {
+            "anchor": ladder(max=80.0),
+            "weak": ladder(max=77.0),
+        }
+        report = assign.relax_members(
+            ladders, 90.0, {"in": 24.0, "out": 6.0},
+            slack=5.0, scale={"intel": 10.0},
+            limit=tiers._relaxable({"intel": 10.0}, 5.0), want=2,
+        )
+        self.assertNotIn("weak", [model for model, _ in report["members"]])
+        self.assertIn("floor_limit:intel", report["unrelaxable"][0]["reasons"])
+
+    @staticmethod
+    def _frontier_rung(code, reasoning=60.0, price=1.0):
+        """One rung measured on the frontier's constructs plus ``code``."""
+        return {"max": {"index": reasoning, "in": price, "out": price, "dims": {
+            "reasoning": reasoning, "science": reasoning, "agentic": reasoning,
+            "code": code,
+        }}}
+
+    def test_strict_frontier_drops_a_member_below_an_operator_floor(self):
+        # All three sit in the frontier band, so the strict placement is long
+        # enough and the relaxation never runs: the operator floor has to be a
+        # row of the strict program itself, not only of the widening.
+        ladders = {
+            "top": self._frontier_rung(code=9.0, price=1.0),
+            "mid": self._frontier_rung(code=9.0, price=2.0),
+            "bad": self._frontier_rung(code=1.0, price=3.0),
+        }
+        kept = tiers._frontier(
+            "top", "mid", "bad", ladders, None, quality_floors={"code": 5.0},
+        )
+        self.assertEqual(sorted(model for model, _ in kept), ["mid", "top"])
+
+    def test_a_model_below_an_operator_floor_does_not_set_the_frontier_target(self):
+        # "bad" is the strongest on the frontier's constructs but fails the
+        # operator floor. It must not set the band the others are measured
+        # against: with it out, the two compliant models are the frontier.
+        ladders = {
+            "bad": self._frontier_rung(code=1.0, reasoning=70.0),
+            "good1": self._frontier_rung(code=9.0, price=1.0),
+            "good2": self._frontier_rung(code=9.0, price=2.0),
+            "near": self._frontier_rung(code=9.0, reasoning=69.0),
+        }
+        kept = tiers._frontier(
+            "bad", "good1", "good2", ladders, None, quality_floors={"code": 5.0},
+        )
+        self.assertEqual(sorted(model for model, _ in kept), ["good1", "good2"])
+
+    def test_relaxed_order_prices_an_indexless_member_by_its_measured_cost(self):
+        # A task-vector tier admits a rung with no aggregate index. The relaxed
+        # order must use that rung's own measured price like the strict order
+        # does, not read it as infinitely expensive and push it behind a dearer
+        # indexed member.
+        ladders = {
+            "cheap": {"max": {"index": None, "in": 1.0, "out": 1.0,
+                              "dims": {"code": 70.0}}},
+            "dear": {"max": {"index": 90.0, "in": 20.0, "out": 20.0,
+                             "dims": {"code": 80.0}}},
+        }
+        ordered = tiers._order_like_members(
+            [("dear", "max"), ("cheap", "max")], ladders, {"in": 1.0, "out": 1.0},
+        )
+        self.assertEqual(ordered, [("cheap", "max"), ("dear", "max")])
+
+    def test_frontier_without_a_rated_role_model_is_left_alone(self):
+        ladders = {"top": ladder(max=60.0), "other": ladder(max=59.0)}
+        kept = tiers._relax_top(
+            ["missing"], ladders, None, None, (), None, "auto", tiers.FRONTIER,
+            None, (), None, None, [], [],
+        )
+        self.assertEqual(kept, [])
+
+    def test_relax_top_quality_floors_block_a_member_below_floor_setting_the_floor(self):
+        # bad carries the highest code score but fails quality_floors code=5,
+        # so it must neither set the frontier floor nor join the widened tier;
+        # the floor comes from good alone, mirroring place's candidate set.
+        ladders = {
+            "bad": {"max": {"index": 70.0, "dims": {"code": 1.0}, "in": 1, "out": 1}},
+            "good": {"max": {"index": 55.0, "dims": {"code": 9.0}, "in": 1, "out": 1}},
+        }
+        relaxations = []
+        kept = tiers._relax_top(
+            ["bad", "good"], ladders, None, None, (), ("code",), "auto",
+            tiers.FRONTIER, None, (), None, None, relaxations, [],
+            quality_floors={"code": 5.0},
+        )
+        self.assertEqual(kept, [("good", "max")])
+        self.assertNotIn("bad", [model for model, _ in kept])
+        self.assertEqual(len(relaxations), 1)
+        self.assertEqual(relaxations[0]["members"], ["good"])
+        self.assertEqual(relaxations[0]["status"], "unrelaxable")
+        self.assertEqual(relaxations[0]["unrelaxable"][0]["short_by"], 1)
+
+    def test_relax_top_no_measurable_rung_records_unrelaxable_receipt(self):
+        # ghost carries no measurable rung on the tier's construct, so rungs is
+        # empty and the early return still reports why the tier stayed short.
+        ladders = {"ghost": {"max": {"index": 40.0, "in": 1, "out": 1}}}
+        relaxations = []
+        kept = tiers._relax_top(
+            ["ghost"], ladders, None, None, (), ("code",), "auto", tiers.FRONTIER,
+            None, (), None, None, relaxations, [],
+            quality_floors={"code": 5.0},
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(len(relaxations), 1)
+        receipt = relaxations[0]
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertEqual(receipt["members"], [])
+        self.assertEqual(receipt["unrelaxable"][0]["constraint"], "no_measurable_rung")
+        self.assertEqual(receipt["unrelaxable"][0]["reasons"], ["no_measurable_rung"])
+        self.assertEqual(receipt["unrelaxable"][0]["short_by"], 2)
+
+    def test_relax_top_names_quality_floors_when_they_block_every_rung(self):
+        # Both candidates measure the frontier dimension but fail the operator
+        # floor, so the receipt names quality_floor:code, not a missing
+        # measurement.
+        ladders = {
+            "low1": {"max": {"index": 60.0, "in": 1, "out": 1,
+                             "dims": {"code": 1.0}}},
+            "low2": {"max": {"index": 55.0, "in": 1, "out": 1,
+                             "dims": {"code": 2.0}}},
+        }
+        relaxations = []
+        kept = tiers._relax_top(
+            ["low1", "low2"], ladders, None, None, (), ("code",), "auto",
+            tiers.FRONTIER, None, (), None, None, relaxations, [],
+            quality_floors={"code": 5.0},
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(len(relaxations), 1)
+        receipt = relaxations[0]
+        self.assertEqual(receipt["status"], "unrelaxable")
+        self.assertEqual(
+            receipt["unrelaxable"][0]["reasons"], ["quality_floor:code"],
+        )
+        self.assertEqual(receipt["unrelaxable"][0]["short_by"], 2)
+
+    def test_relax_top_milp_failure_still_reports_unresolved_receipt(self):
+        # When the MILP cannot run, the relaxed tier still surfaces an
+        # unresolved receipt instead of disappearing from the report.
+        ladders = {
+            "a": {"max": {"index": 60.0, "dims": {"intel": 60.0}, "in": 1, "out": 1}},
+            "b": {"max": {"index": 58.0, "dims": {"intel": 58.0}, "in": 1, "out": 1}},
+        }
+        relaxations = []
+        with mock.patch("auto_router_pool.optimize._solver", return_value=None):
+            kept = tiers._relax_top(
+                ["a", "b"], ladders, None, None, (), ("intel",), "auto",
+                tiers.FRONTIER, None, (), None, None, relaxations, [("a", "max")],
+            )
+        self.assertEqual(kept, [("a", "max")])
+        self.assertEqual(len(relaxations), 1)
+        self.assertEqual(relaxations[0]["status"], "unresolved")
+        self.assertEqual(relaxations[0]["members"], ["a"])
+
+
+class TemperatureContractTest(unittest.TestCase):
+    def test_tier_model_configs_never_carry_sampling_parameters(self):
+        """Temperature is a deployment's own parameter, never a tier setting.
+
+        A deployment inherits ``temperature`` only from a sibling deployment
+        (``extra_catalogs.INHERIT_PARAM_FIELDS``) and declares support through
+        ``supported_openai_params``; the tier config carries the solved effort
+        and nothing else, so a router never forces a sampling value.
+        """
+        from auto_router_pool import extra_catalogs
+
+        self.assertIn("temperature", extra_catalogs.INHERIT_PARAM_FIELDS)
+        _, configs = tiers.build(
+            {"t": [("a", "high"), ("b", None), ("c", "low")]},
+            {"a": {"high"}, "c": {"low"}},
+            native_reasoning_models={"c"},
+        )
+        keys = {
+            key for entries in configs.values() for entry in entries
+            for key in entry["litellm_params"]
+        }
+        self.assertLessEqual(keys, {"reasoning_effort", "allowed_openai_params"})
 
 
 if __name__ == "__main__":
