@@ -593,7 +593,7 @@ def _capacity_need(figures) -> dict:
     figure the log never measured adds no row, because an unmeasured demand is
     not a demand of zero.
     """
-    if not isinstance(figures, dict):
+    if not _capacity_measured(figures):
         return {}
     return {
         name: float(figures[name])
@@ -759,8 +759,8 @@ def variant_witnesses(rows: list[dict], aliases=()) -> dict[str, str]:
                 other_source in card_evidence or other in card_evidence
             ):
                 claimed.add(other)
-            elif routes.get(name) and routes.get(other) and (
-                routes[name] & routes[other]
+            elif (not card_evidence or card_evidence == {source}) and (
+                routes.get(name, set()) & routes.get(other, set())
             ):
                 # A single self-pointing card does not block an exact shared
                 # upstream route from proving the relationship.
@@ -1005,13 +1005,17 @@ def roles(ladders: dict, previous: dict | None = None,
                 )
             ]
             role_ranked = _distinct_sources(capable, sources, families=families)
-            anchor = (
-                role_ranked[min(rank, len(role_ranked) - 1)]
-                if role_ranked else ranked[rank]
-            )
         else:
-            anchor = ranked[rank]
-        anchor_vector = _scores(_anchor_rung(rungs[anchor], peaks[anchor]))
+            role_ranked = ranked
+        anchor_vector = {}
+        if role_ranked:
+            anchor = role_ranked[min(rank, len(role_ranked) - 1)]
+            anchor_vector = _scores(_anchor_rung(rungs[anchor], peaks[anchor]))
+        elif gaps is not None:
+            # Keep the capability constraints in the LP for explicit relaxation.
+            gaps.append({"program": "roles", "relaxed": f"anchor_unavailable:{role}",
+                         "reason": "no verified anchor for " + "+".join(sorted(required)),
+                         "roles": sorted(anchors)})
         floors = {
             name: value - steps.get(name, 0.0)
             for name, value in anchor_vector.items()
@@ -1043,9 +1047,7 @@ def roles(ladders: dict, previous: dict | None = None,
         # An incumbent's rate is a demand only when enough turns support it; a
         # three-turn reading is a sample, not what the role needs.
         incumbent = (capacities or {}).get(held.get(role) or "")
-        need = {} if exploring or not _capacity_measured(incumbent) else (
-            _capacity_need(incumbent)
-        )
+        need = {} if exploring else _capacity_need(incumbent)
         barred: set[str] = set()
         # A role whose predecessor served measured traffic needs a model whose
         # capacity was measured. A newly registered model has no rate yet, so it
@@ -1235,7 +1237,7 @@ def roles(ladders: dict, previous: dict | None = None,
         # the exploration goal had to leave unconstrained -- otherwise the retry
         # would quietly give up a guarantee it was never asked to give up.
         hold = (capacities or {}).get(held.get("budget") or "") or {}
-        programs["budget"].need = _capacity_need(hold)
+        programs["budget"].need = goal_specs["budget"]["need"] = _capacity_need(hold)
         picked, attempt_notes = attempt(None)
         if picked is not None:
             relaxed.extend(attempt_notes)

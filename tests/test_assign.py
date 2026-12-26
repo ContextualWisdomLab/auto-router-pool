@@ -746,6 +746,53 @@ class RolesTest(unittest.TestCase):
         # own measurement. Without the fix the anchor falls to other-a (50).
         self.assertGreater(goals["premium"].floors["intel"], 55.0)
 
+    def test_no_verified_anchor_keeps_the_capability_row_without_a_borrowed_floor(self):
+        for capability in ("tools", "reasoning"):
+            with self.subTest(capability=capability):
+                gaps = []
+                first = []
+                choose = assign.optimize.choose_pool
+
+                def capture(programs, *args, **kwargs):
+                    first.append(programs["premium"])
+                    return choose(programs, *args, **kwargs)
+
+                with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+                    plans = assign.roles(
+                        {"barred": ladder(max=90.0), "unknown": ladder(max=50.0)},
+                        gaps=gaps, **{capability: {"barred": 0},
+                                      "require_" + capability: {"premium": True}},
+                    )
+                self.assertEqual(first[0].floors, {})
+                self.assertTrue(getattr(first[0], "require_" + capability))
+                self.assertEqual(set(first[0].names), {"barred", "unknown"})
+                self.assertIsNotNone(plans["premium"])
+                relaxed = [gap.get("relaxed") for gap in gaps]
+                self.assertIn("anchor_unavailable:premium", relaxed)
+                self.assertIn("require_" + capability + ":premium", relaxed)
+
+    def test_budget_retry_uses_only_measured_incumbent_demand(self):
+        for turns in (assign.MIN_TURNS - 1, assign.MIN_TURNS):
+            with self.subTest(turns=turns):
+                attempts = []
+                choose = assign.optimize.choose_pool
+
+                def capture(programs, volumes, reserve, **kwargs):
+                    attempts.append((reserve, programs["budget"].need.copy()))
+                    return choose(programs, volumes, reserve, **kwargs)
+
+                with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+                    assign.roles(
+                        {"fresh": ladder(max=50.0), "live": ladder(max=60.0)},
+                        capacities={"past": {"turns": turns, "rpm": 12},
+                                    "live": {"turns": 50, "rpm": 15}},
+                        previous={"budget": "past"}, unavailable={"fresh"},
+                    )
+                self.assertEqual(attempts, [
+                    (("budget", {"fresh"}), {}),
+                    (None, {"rpm": 12} if turns >= assign.MIN_TURNS else {}),
+                ])
+
     def test_a_borrower_shares_the_witnessed_family_of_its_source(self):
         """clone borrows base-high's ladder, and base-high folds to base on
         its witness; the shared family map must keep clone and base-high from
@@ -2167,6 +2214,13 @@ class VariantWitnessesTest(unittest.TestCase):
             self.row("base", "openai/base"),
             self.row("base-high", "openai/base-high", base_model="openai/base-high"),
             self.row("base-high", "openai/base", base_model="openai/base"),
+        ]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
+    def test_a_card_naming_another_base_vetoes_a_shared_route(self):
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base", base_model="openai/different"),
         ]
         self.assertEqual(assign.variant_witnesses(rows), {})
 
