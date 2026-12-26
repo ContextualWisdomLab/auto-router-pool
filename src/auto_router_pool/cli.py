@@ -1716,7 +1716,15 @@ def _run_locked(args, settings: Settings) -> int:
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
     # must remove it even when no model changed.
-    auto_fallbacks = auto_fallback_edges(litellm, routers=router_names) if args.apply else []
+    try:
+        auto_fallbacks = auto_fallback_edges(litellm, routers=router_names) if args.apply else []
+    except (ValueError, RuntimeError) as error:
+        pending_path.touch()
+        print(json.dumps({
+            "result": "fallbacks_failed" if args.watch else "rejected",
+            "error": str(error),
+        }))
+        return 1
     frozen_quality = None
     quality_floors = {}
     quality_report: dict = {"configured": False, "reason": "offline_evaluation_not_configured"}

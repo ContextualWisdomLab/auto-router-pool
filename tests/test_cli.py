@@ -1034,7 +1034,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(report["cleared"][0]["reason"], "recovery_sweep_unblocked")
         # The verified recovery reaches the plan: the frontier tier keeps the
         # recovered model instead of falling to its sibling.
-        self.assertEqual(output["frontier"]["efforts"], {"pool-primary": "max"})
+        self.assertEqual(output["frontier"]["efforts"], {"auto": {"pool-primary": "max"}})
 
     def test_preview_keeps_the_measured_not_recovering_list(self):
         """A healthy preview's exclusion lists are its own measurements."""
@@ -1059,7 +1059,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(report["not_recovering_count"], 1)
         # The measured verdict excludes the group from this preview's plan: the
         # frontier tier falls to the sibling instead of naming the held model.
-        self.assertEqual(output["frontier"]["efforts"], {"pool-budget": "max"})
+        self.assertEqual(output["frontier"]["efforts"], {"auto": {"pool-budget": "max"}})
 
     def test_an_unreadable_episode_file_stops_an_applied_tick(self):
         """Without --quarantine the snapshot read is the only gate before planning."""
@@ -1579,7 +1579,8 @@ class RefreshTest(unittest.TestCase):
                 self.fallback_error_at = path
                 code, output = self.refresh("--apply", *flags)
                 self.assertEqual((code, output["result"]), (1, "rejected"))
-                self.assertEqual(self.patch_count, 1)
+                # An unreadable graph now stops the tick before the router PATCH.
+                self.assertEqual(self.patch_count, 0 if path == "/router/settings" else 1)
                 self.assertEqual(self.fallbacks[0], {"auto": ["old"]})
                 self.assertEqual(self.state_path.read_text(), original_state)
         self.assertEqual(self.refresh("--watch")[1]["result"], "unchanged")

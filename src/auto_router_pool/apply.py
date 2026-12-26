@@ -36,34 +36,22 @@ def _refuse(refused, router: str, reason: str, **fields) -> None:
         refused.append(entry)
 
 
-def _canonical_entries(entries: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
-    """Dedupe tier entries by canonical name, mirroring ``tiers.build``.
+def _canonical_entries(entries: list[tuple[str, str | None]]) -> list[tuple[str, str | None]] | None:
+    """Mirror build's first spelling, rejecting distinct explicit solved efforts.
 
-    ``tiers.build`` publishes each tier member under its canonical
-    ``strip_routing_suffix`` name and keeps only the first occurrence, so a
-    deployment registered as both ``foo`` and ``foo-openrouter`` appears once.
-    The serialization comparison in ``plan`` must fold the same way, or a tier
-    that lists both a canonical name and its alias looks "changed" and the
-    router update is refused (ADR 0008).
-
-    When the same canonical name appears with two different solved efforts, the
-    collapse is a genuine serialization conflict: one published entry cannot
-    carry two efforts, so the comparison reports a change and the router is
-    refused instead of silently dropping a rung.
+    An absent effort is not a second solved rung. Keep the first entry's
+    serialized value, but check all explicit efforts, even after a bare entry.
     """
-    seen: set[str] = set()
-    result: list[tuple[str, str | None]] = []
+    published: dict[str, str | None] = {}
+    solved: dict[str, str] = {}
     for model, effort in entries:
         public = strip_routing_suffix(model)
-        if not public or public in seen:
+        if not public:
             continue
-        seen.add(public)
-        # Publish under the canonical name with the first declared effort,
-        # exactly what tiers.build serializes (an empty effort serializes as
-        # None), so plan() never reports a spurious serialization change for a
-        # tier listing both spellings.
-        result.append((public, effort or None))
-    return result
+        if effort and solved.setdefault(public, effort) != effort:
+            return None
+        published.setdefault(public, effort or None)
+    return list(published.items())
 
 
 def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
@@ -1194,58 +1182,38 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             "missing": missing, "lingering": lingering}
 
 
-def _managed_router_names(client, routers=None) -> tuple[set[str], bool]:
-    """Router group names from an explicit set or structural registry rows.
-
-    The second element says whether the registry read itself failed: an empty
-    result must mean "the registry names no router", never "the registry could
-    not be asked", or clearing a stale complexity-router edge would be silently
-    skipped.
-    """
-    from .limits import is_router
-
+def _router_fallbacks(client, routers) -> tuple[list[dict], set[str]]:
+    """Read the same verified graph for the watch check and the cleanup."""
+    result = client.get("/router/settings")
+    status = result.get("error_status") if isinstance(result, dict) else None
+    settings = result.get("current_values") if isinstance(result, dict) else None
+    if status is not None or not isinstance(settings, dict):
+        raise RuntimeError(
+            f"router settings unavailable ({status or 'invalid response'}); fallbacks unchanged"
+        )
+    edges = settings.get("fallbacks")
+    if edges is None:
+        edges = []
+    if not isinstance(edges, list) or any(
+        not isinstance(entry, dict) or len(entry) != 1 for entry in edges
+    ):
+        raise RuntimeError("router settings unavailable (invalid fallbacks); fallbacks unchanged")
     if routers is not None:
-        return {str(name) for name in routers if name}, True
+        return edges, {str(name) for name in routers if name}
     info = client.get("/model/info")
-    if isinstance(info, dict) and info.get("error_status") is None:
-        rows = info.get("data")
-        if isinstance(rows, list):
-            return ({
-                str(row.get("model_name") or "")
-                for row in rows
-                if isinstance(row, dict) and is_router(row) and row.get("model_name")
-            }, True)
-    return set(), False
-
-
-def _is_managed_router_source(source: str, router_names: set[str]) -> bool:
-    """Whether a fallback source belongs to a complexity router."""
-    return source in router_names
+    rows = info.get("data") if isinstance(info, dict) else None
+    if (not isinstance(rows, list) or info.get("error_status") is not None
+            or any(not isinstance(row, dict) for row in rows)):
+        raise RuntimeError(
+            "model info unavailable; cannot identify managed routers, fallbacks unchanged"
+        )
+    return edges, discover_router_names(rows)
 
 
 def auto_fallback_edges(client, routers=None) -> list[str]:
-    """Complexity-router sources the registry still carries as fallbacks.
-
-    Such an edge retries a failed request outside the tier the complexity
-    router chose, so it has to disappear even on a tick that changes no model.
-    An unreadable registry is not proof of a clean graph, so it reports nothing
-    and the next readable tick decides; the write path re-checks anyway.
-    """
-    result = client.get("/router/settings")
-    if result.get("error_status") is not None:
-        return []
-    router_names, readable = _managed_router_names(client, routers)
-    if not readable:
-        # An unreadable registry is not proof of a clean graph; the next
-        # readable tick decides (the write path re-checks anyway).
-        return []
-    settings = result.get("current_values") or {}
-    return sorted(
-        source
-        for entry in settings.get("fallbacks") or []
-        for source in [next(iter(entry))]
-        if _is_managed_router_source(source, router_names)
-    )
+    """Report router sources, raising if the graph cannot be verified."""
+    edges, names = _router_fallbacks(client, routers)
+    return sorted(names.intersection(next(iter(entry)) for entry in edges))
 
 
 def clear_auto_fallback(client, routers=None) -> bool:
@@ -1259,36 +1227,10 @@ def clear_auto_fallback(client, routers=None) -> bool:
     and a static chain also goes stale as roles move. Leaf groups keep their
     edges. Returns whether one was removed.
     """
-    result = client.get("/router/settings")
-    if result.get("error_status") is not None:
-        # A failed read must not look like an empty fallback list: the following
-        # /config/update would replace every existing edge with only ``auto``.
-        raise RuntimeError(
-            f"router settings unavailable ({result['error_status']}); fallbacks unchanged"
-        )
-    router_names, readable = _managed_router_names(client, routers)
-    if not readable:
-        # An unreadable registry is the same hazard as an unreadable settings
-        # read: the sweep cannot prove the graph clean, so it refuses loudly
-        # instead of quietly leaving every complexity-router edge in place.
-        raise RuntimeError(
-            "model info unavailable; cannot identify managed routers, "
-            "fallbacks unchanged"
-        )
-    settings = result.get("current_values", {})
-    edges: dict[str, list[str]] = {}
-    for entry in settings.get("fallbacks") or []:
-        source, targets = next(iter(entry.items()))
-        edges[source] = list(targets)
-    routed = [
-        source for source in edges
-        if _is_managed_router_source(source, router_names)
-    ]
-    if not routed:
+    edges, names = _router_fallbacks(client, routers)
+    fallbacks = [entry for entry in edges if next(iter(entry)) not in names]
+    if len(fallbacks) == len(edges):
         return False
-    for source in routed:
-        del edges[source]
-    fallbacks = [{src: targets} for src, targets in sorted(edges.items()) if targets]
     result = client.post("/config/update", {"router_settings": {"fallbacks": fallbacks}})
     if result.get("error_status") is not None:
         raise RuntimeError(f"fallback update failed ({result['error_status']})")

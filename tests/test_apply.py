@@ -164,22 +164,24 @@ class EffortEvidenceTest(unittest.TestCase):
         self.assertEqual(changes, [])
         self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
 
-    def test_canonical_name_collision_applies_first_effort(self):
-        """Two spellings of one canonical group serialize as a single member
-        carrying the first declared effort, so the router applies without a
-        spurious serialization refusal."""
+    def test_canonical_name_collision_cannot_drop_a_distinct_solved_rung(self):
         rows = [
             router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
             model("safe", 400000), model("small", 400000),
         ]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [
-                ("small-openrouter", "low"), ("small", "high"),
-            ]}}, "safe", refused=refused,
-        )
-        self.assertEqual(len(changes), 1)
-        self.assertEqual(refused, [])
+        for entries in (
+            [("small-openrouter", "low"), ("small", "high")],
+            [("small", "high"), ("small-openrouter", "low")],
+            [("small", None), ("small-nim", "high"), ("small-openrouter", "low")],
+        ):
+            with self.subTest(entries=entries):
+                refused = []
+                changes = apply.plan(
+                    rows, {"auto": {tiers.T_CODE: entries}}, "safe", refused=refused,
+                )
+                self.assertEqual(changes, [])
+                self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+                self.assertEqual(refused[0]["tiers"], [tiers.T_CODE])
 
     def test_publication_checks_availability_after_canonical_serialization(self):
         """A routing suffix must not hide that the serialized group is unavailable."""
@@ -204,7 +206,7 @@ class EffortEvidenceTest(unittest.TestCase):
         # and the router update is applied (Graphify PRRT_kwDOV1FUMs7I8_-4).
         rows = [
             router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
-            model("safe", 400000), model("small", 400000),
+            model("safe", 400000), model("nim", 400000),
         ]
         refused = []
         changes = apply.plan(
@@ -214,24 +216,11 @@ class EffortEvidenceTest(unittest.TestCase):
         )
         self.assertEqual(len(changes), 1)
         self.assertEqual(refused, [])
-
-    def test_canonical_name_and_alias_different_rungs_applies_first_effort(self):
-        # Same canonical group under two spellings publishes once under its
-        # canonical name with the first declared effort, so plan() must not
-        # report a spurious serialization change and refuse the router
-        # (Graphify PRRT_kwDOV1FUMs7I8_-2).
-        rows = [
-            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
-            model("safe", 400000), model("small", 400000),
-        ]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [
-                ("nim-openrouter", "low"), ("nim", "high"),
-            ]}}, "safe", refused=refused,
-        )
-        self.assertEqual(len(changes), 1)
-        self.assertEqual(refused, [])
+        config = changes[0]["config"]
+        self.assertEqual(config["tiers"][tiers.T_CODE], ["nim"])
+        [member] = config["tier_model_configs"][tiers.T_CODE]
+        self.assertEqual(member["model_name"], "nim")
+        self.assertEqual(member["litellm_params"]["reasoning_effort"], "high")
 
     def test_canonical_name_then_alias_with_effort_applies_without_refusal(self):
         # A tier entry with no effort followed by the same canonical group
@@ -239,7 +228,7 @@ class EffortEvidenceTest(unittest.TestCase):
         # trigger a spurious refusal (Graphify PRRT_kwDOV1FUMs7I8_-2).
         rows = [
             router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
-            model("safe", 400000), model("small", 400000),
+            model("safe", 400000), model("nim", 400000),
         ]
         refused = []
         changes = apply.plan(
@@ -694,8 +683,9 @@ class AutoFallbackTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "model info unavailable"):
             apply.clear_auto_fallback(client)
         self.assertEqual(client.posts, [])
-        # The report pass stays silent rather than claiming a clean graph.
-        self.assertEqual(apply.auto_fallback_edges(client), [])
+        with self.assertRaisesRegex(RuntimeError, "model info unavailable"):
+            apply.auto_fallback_edges(client)
+
     def test_removes_only_the_auto_edge(self):
         client = FallbackClient({"current_values": {"fallbacks": [
             {"auto": ["old"]}, {"other": ["keep"]}
@@ -1218,20 +1208,22 @@ class AutoFallbackEdgesTest(unittest.TestCase):
             {"auto": ["premium"]}, {"auto-strix": ["premium"]},
             {"leaf": ["other"]},
         ])
-        self.assertEqual(apply.auto_fallback_edges(client), [])
+        self.assertEqual(apply.auto_fallback_edges(client, routers=[]), [])
         self.assertEqual(
             apply.auto_fallback_edges(client, routers=["auto", "auto-strix"]),
             ["auto", "auto-strix"],
         )
 
-    def test_a_clean_graph_and_an_unreadable_one_report_nothing(self):
-        self.assertEqual(apply.auto_fallback_edges(TierFallbackClient([{"leaf": ["x"]}])), [])
-
-        class Broken:
-            def get(self, path):
-                return {"error_status": 500}
-
-        self.assertEqual(apply.auto_fallback_edges(Broken()), [])
+    def test_only_a_readable_clean_graph_reports_no_edges(self):
+        clean = FallbackClient({"current_values": {"fallbacks": [{"leaf": ["x"]}]}})
+        self.assertEqual(apply.auto_fallback_edges(clean), [])
+        for response in ({"error_status": 500}, {}, None, {"current_values": []}):
+            with self.subTest(response=response):
+                client = FallbackClient(response)
+                for operation in (apply.auto_fallback_edges, apply.clear_auto_fallback):
+                    with self.assertRaisesRegex(RuntimeError, "router settings unavailable"):
+                        operation(client)
+                self.assertEqual(client.posts, [])
 
 
 class TierFallbackTest(unittest.TestCase):
