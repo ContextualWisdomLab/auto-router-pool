@@ -167,6 +167,55 @@ class EffortEvidenceTest(unittest.TestCase):
         self.assertEqual(changes, [])
         self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
 
+    def test_canonical_name_and_alias_same_rung_applies_the_router(self):
+        # A tier listing both ``nim`` and its alias ``nim-openrouter`` resolves
+        # to one canonical member, so the serializer no longer reports a change
+        # and the router update is applied (Graphify PRRT_kwDOV1FUMs7I8_-4).
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim", "high"), ("nim-openrouter", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
+
+    def test_canonical_name_and_alias_different_rungs_refuse(self):
+        # Same canonical group with two distinct solved rungs cannot serialize
+        # into one member, so the router is still refused.
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim-openrouter", "low"), ("nim", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+
+    def test_no_effort_then_same_model_with_effort_applies(self):
+        # ``nim`` with no effort followed by ``nim`` with an effort collapses to
+        # one canonical member at that effort (Graphify P2 apply.py:60 thread).
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim-openrouter", None), ("nim", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
+
     def test_publication_checks_availability_after_canonical_serialization(self):
         """A routing suffix must not hide that the serialized group is unavailable."""
         rows = [
