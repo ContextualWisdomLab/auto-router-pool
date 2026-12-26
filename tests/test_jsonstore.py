@@ -27,6 +27,27 @@ class WriteTest(unittest.TestCase):
             self.assertTrue(jsonstore.write_atomic(path, {"a": 2}))
             self.assertEqual(jsonstore.read(path), {"a": 2})
 
+    def test_overlapping_writers_each_publish_a_complete_document(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest.mock import patch
+
+        ready = Barrier(2)
+        replace = jsonstore.os.replace
+
+        def replace_together(source, target):
+            ready.wait(timeout=5)
+            replace(source, target)
+
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "state.json"
+            documents = [{"writer": 1}, {"writer": 2}]
+            with patch.object(jsonstore.os, "replace", replace_together), ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(jsonstore.write_atomic, [path, path], documents))
+            self.assertEqual(results, [True, True])
+            self.assertIn(jsonstore.read(path), documents)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_no_temporary_file_is_left_behind(self):
         with tempfile.TemporaryDirectory() as home:
             path = Path(home) / "state.json"

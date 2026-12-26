@@ -11,13 +11,36 @@ from .assign import cost, split_cost
 ROUTING_POLICY_VERSION = 2
 
 
-def fingerprint(rows: list[dict], names: list[str]) -> str:
-    """Watch identity for the catalogue, blocked flags and routing policy."""
+def fingerprint(rows: list[dict], names: list[str], aliases=()) -> str:
+    """Watch identity for the catalogue, blocked flags and routing policy.
+
+    The identity evidence a role fold rests on -- each group's upstream route
+    and model-card base metadata -- is part of the fingerprint too: a group
+    whose upstream or card changed can join or leave a family, and the watch
+    fast path must re-plan on that change instead of keeping the stale role
+    plan until the next full refresh. The resolved alias map is hashed as
+    well: an alias added for a name that filtering already excludes changes
+    variant_witnesses without touching names or blocked flags, and the watch
+    tick must re-plan rather than keep the stale role plan.
+    """
     blocked = sorted(
         (row["model_name"], bool((row.get("model_info") or {}).get("blocked")))
         for row in rows
     )
-    payload = json.dumps([ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked]).encode()
+    identity = sorted(
+        (
+            str(row.get("model_name") or ""),
+            str((row.get("litellm_params") or {}).get("model") or ""),
+            str((row.get("model_info") or {}).get("base_model") or ""),
+            str((row.get("model_info") or {}).get("aa_base_model") or ""),
+            str((row.get("model_info") or {}).get("benchmark_base") or ""),
+        )
+        for row in rows
+    )
+    payload = json.dumps([
+        ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked,
+        identity, sorted(set(aliases or ())),
+    ]).encode()
     return hashlib.sha256(payload).hexdigest()
 
 

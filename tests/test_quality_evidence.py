@@ -154,3 +154,7 @@ class QualityEvidenceTest(unittest.TestCase):
             path.write_text("{")
             with self.assertRaisesRegex(quality.QualityEvidenceError, "unreadable"):
                 quality.load(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

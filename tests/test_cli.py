@@ -96,11 +96,11 @@ class ExcludedModelsTest(unittest.TestCase):
 
 
 class CatalogueTest(unittest.TestCase):
-    ROWS = [
-        info_row("brand-2-sol"), info_row("brand-2-astra"),
-        info_row("auto"), info_row("auto-strix"), info_row("__advisor_fable"),
-        info_row("vendor/brand-2-sol"),
-    ]
+    ROWS = [info_row("brand-2-sol"), info_row("brand-2-astra")] + [
+        {"model_name": name, "model_info": {},
+         "litellm_params": {"complexity_router_config": {"tiers": {}}}}
+        for name in ("auto", "auto-strix")
+    ] + [info_row("__advisor_fable"), info_row("vendor/brand-2-sol")]
 
     def test_rows_are_a_catalogue_without_a_proxy(self):
         self.assertEqual(
@@ -108,8 +108,11 @@ class CatalogueTest(unittest.TestCase):
         )
 
     def test_routers_and_internal_groups_are_excluded(self):
-        found = cli.catalogue([info_row("auto"), info_row("auto-classify"),
-                               info_row("__advisor_fable"), info_row("model-a")])
+        found = cli.catalogue([
+            {"model_name": name, "litellm_params": {
+                "model": "auto_router/complexity_router"}, "model_info": {}}
+            for name in ("auto", "auto-classify")
+        ] + [info_row("__advisor_fable"), info_row("model-a")])
         self.assertEqual(found, ["model-a"])
 
     def test_router_rows_are_not_candidates(self):
@@ -331,6 +334,17 @@ class SelectedModelsTest(unittest.TestCase):
             info_row("plain-model"),
         ]
         self.assertEqual(cli.selected_models(rows), ["budget", "premium", "primary"])
+
+    def test_operator_router_label_is_not_filtered_as_a_model(self):
+        rows = [{
+            "model_name": "my-controller", "model_info": {},
+            "litellm_params": {"complexity_router_config": {
+                "tiers": {"SIMPLE": ["budget"], "COMPLEX": ["primary"]}}},
+        }, info_row("plain-model")]
+        self.assertEqual(cli.selected_models(rows), ["budget", "primary"])
+        # All registry-derived names, not a hardcoded tuple, are excluded from
+        # model availability, so a custom label does not get probed as a model.
+        self.assertNotIn("my-controller", cli.catalogue(rows))
 
     def test_aliases_are_not_probe_targets(self):
         rows = [
@@ -1020,7 +1034,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(report["cleared"][0]["reason"], "recovery_sweep_unblocked")
         # The verified recovery reaches the plan: the frontier tier keeps the
         # recovered model instead of falling to its sibling.
-        self.assertEqual(output["frontier"]["efforts"], {"pool-primary": "max"})
+        self.assertEqual(output["frontier"]["efforts"], {"auto": {"pool-primary": "max"}})
 
     def test_preview_keeps_the_measured_not_recovering_list(self):
         """A healthy preview's exclusion lists are its own measurements."""
@@ -1045,7 +1059,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(report["not_recovering_count"], 1)
         # The measured verdict excludes the group from this preview's plan: the
         # frontier tier falls to the sibling instead of naming the held model.
-        self.assertEqual(output["frontier"]["efforts"], {"pool-budget": "max"})
+        self.assertEqual(output["frontier"]["efforts"], {"auto": {"pool-budget": "max"}})
 
     def test_an_unreadable_episode_file_stops_an_applied_tick(self):
         """Without --quarantine the snapshot read is the only gate before planning."""
@@ -1565,7 +1579,8 @@ class RefreshTest(unittest.TestCase):
                 self.fallback_error_at = path
                 code, output = self.refresh("--apply", *flags)
                 self.assertEqual((code, output["result"]), (1, "rejected"))
-                self.assertEqual(self.patch_count, 1)
+                # An unreadable graph now stops the tick before the router PATCH.
+                self.assertEqual(self.patch_count, 0 if path == "/router/settings" else 1)
                 self.assertEqual(self.fallbacks[0], {"auto": ["old"]})
                 self.assertEqual(self.state_path.read_text(), original_state)
         self.assertEqual(self.refresh("--watch")[1]["result"], "unchanged")
@@ -1919,6 +1934,39 @@ class RefreshTest(unittest.TestCase):
             for gap in output["tier_gaps"]
         ))
         self.assertEqual(output["tier_plan"]["task_scale"]["auto"], 0)
+
+
+
+class ProxyDiscoverRouterFilterTest(unittest.TestCase):
+    def test_discover_excludes_managed_routers(self):
+        from unittest import mock
+        fake = mock.Mock()
+        fake.get.return_value = {
+            "data": [
+                {"id": "auto"},
+                {"id": "auto-classify"},
+                {"id": "my-custom-router"},
+                {"id": "claude-opus-5-5"},
+            ]
+        }
+        self.assertEqual(
+            cli.discover(fake),
+            ["claude-opus-5-5", "my-custom-router"],
+        )
+        self.assertEqual(
+            cli.discover(fake, router_names={"auto", "auto-classify", "my-custom-router"}),
+            ["claude-opus-5-5"],
+        )
+
+
+
+
+class FilteredStaticRoutersTest(unittest.TestCase):
+    def test_static_router_names_are_filtered_even_without_exclude_set(self):
+        result = cli.filtered(["auto", "auto-strix", "gpt-5"])
+        self.assertEqual(result, ["gpt-5"])
+
+
 
 
 class LiveFallbackDispatchTest(unittest.TestCase):

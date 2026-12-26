@@ -1016,6 +1016,41 @@ class SweepTest(unittest.TestCase):
         self.assertTrue(rows[1]["model_info"]["blocked"])
         self.assertTrue(rows[1]["model_info"][quarantine.MARKER])
 
+    def test_a_failed_group_probe_blocks_only_the_deployment_that_fails_alone(self):
+        # The live claude-haiku-5-5 case: the group probe fell back, and the
+        # positional rule blocked a sibling whose own health answered ok.
+        rows = [row("g", "first-bad"), row("g", "healthy"), row("g", "dead")]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda name: (False, "fallback_other"), apply=True,
+            health=lambda mid: "ok" if mid == "healthy" else "unhealthy",
+        )
+        self.assertEqual(
+            [(a["deployment"], a["action"]) for a in actions],
+            [("first-bad", "blocked"), ("dead", "blocked")],
+        )
+        self.assertFalse(rows[1]["model_info"]["blocked"])
+
+    def test_a_failed_group_probe_with_every_deployment_healthy_blocks_nothing(self):
+        rows = [row("g", "a"), row("g", "b")]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"], lambda name: (False, "fallback_other"), apply=True,
+            health=lambda mid: "ok",
+        )
+        self.assertEqual(actions, [{"model": "g", "action": "kept",
+                                    "reason": "fallback_other;deployments_healthy"}])
+        self.assertEqual(client.calls, [])
+
+    def test_a_group_whose_every_deployment_fails_still_keeps_one(self):
+        rows = [row("g", "a"), row("g", "b")]
+        actions = quarantine.sweep(
+            FakeClient(), rows, ["g"], lambda name: (False, "unavailable_500"),
+            apply=True, health=lambda mid: "unhealthy",
+        )
+        self.assertEqual([a["deployment"] for a in actions], ["b"])
+        self.assertFalse(rows[0]["model_info"]["blocked"])
+
     def test_a_group_registered_in_the_wrong_mode_is_not_narrowed(self):
         # The provider rejected the chat shape, so no deployment is proven dead;
         # narrowing would take a live model out of routing for a catalogue bug.
@@ -1053,6 +1088,27 @@ class SweepTest(unittest.TestCase):
         client = FakeClient()
         quarantine.sweep(client, rows, ["g"], lambda name: (False, "unavailable_429"))
         self.assertEqual(client.calls, [])
+
+    def test_last_context_floor_deployment_is_not_blocked(self):
+        # A holds the only deployment above the context floor (400k) but is
+        # unhealthy; B is healthy yet below the floor (32k < 128k). Blocking A
+        # would drop the group below the floor, so A is kept instead.
+        rows = [
+            row("g", "long", window=400000, marked=False),
+            row("g", "short", window=32000, marked=False),
+        ]
+        client = FakeClient()
+        actions = quarantine.sweep(
+            client, rows, ["g"],
+            probe=lambda name: (False, "unavailable_500"),
+            health=lambda dep: "unhealthy" if dep == "long" else "ok",
+        )
+        kept = [a for a in actions if a["action"] == "kept"]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["deployment"], "long")
+        self.assertFalse(rows[0]["model_info"]["blocked"])
+        self.assertFalse(rows[1]["model_info"]["blocked"])
+
 
 class LiveFailureSweepTest(unittest.TestCase):
     def test_blocks_managed_deployment_failing_on_live_surface_even_when_acompletion_passes(self):
@@ -1537,6 +1593,21 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertEqual(probed, [])
 
+    def test_retired_alias_markers_cannot_veto_the_live_target(self):
+        owned = self._cp_row("canonical", "cp-id", "openai/upstream",
+                             extra_info={quarantine.MARKER: True})
+        for marker in (quarantine.CLIPROXY_MANUAL_BLOCK, quarantine.LIVE_FAILURE_MARKER,
+                       "foreign_blocked"):
+            with self.subTest(marker=marker):
+                retired = self._cp_row("retired", "cp-id", "openai/upstream",
+                                       extra_info={marker: True})
+                actions = quarantine.cliproxy_recovery_sweep(
+                    FakeClient(), [retired, owned], lambda mid: "ok", retired={"retired"},
+                    direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+                )
+                self.assertEqual([(a["model"], a["action"]) for a in actions],
+                                 [("canonical", "would_probe")])
+
     def test_cooldown_is_never_reset_or_reprobed_globally(self):
         rows = [self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2",
                              extra_info={quarantine.MARKER: True})]
@@ -1567,6 +1638,216 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         )
         self.assertEqual(reset_calls, [])
         self.assertEqual(actions, [])
+
+    def test_a_malformed_block_response_does_not_escape_the_rollback(self):
+        """A failed rollback must not leave the deployment unblocked.
+
+        Client parses successful responses with json.loads and does not catch
+        decoding errors, so a malformed block response would raise out of the
+        sweep -- after the unblock, before the block was restored.
+        """
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class GarbledBlock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/block":
+                    raise ValueError("Expecting value: line 1 column 1")
+                return {}
+
+        client = GarbledBlock()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1, direct_verify=lambda mid: {"ok": False, "reason": "bad_answer"},
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("reblock_error:ValueError", actions[0]["detail"])
+        # The block call itself was still attempted: the rollback path ran.
+        self.assertEqual(
+            [c[1] for c in client.calls if c[1] == "/model/block"],
+            ["/model/block"],
+        )
+
+    def test_null_unblock_response_keeps_the_blocked_deployment_out_of_the_pool(self):
+        """A provisional unblock whose body is JSON `null` is a failed unblock:
+        the sweep must re-block, not release, and no verification escapes."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class NullUnblock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    return None
+                return {}
+
+        client = NullUnblock()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertIn("reblocked", actions[0]["detail"])
+        # Pinned verification never ran after an unproven unblock.
+        self.assertEqual(verified, [])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_array_unblock_response_keeps_the_blocked_deployment_out_of_the_pool(self):
+        """A provisional unblock whose body is a JSON array is a failed unblock,
+        so the sweep re-blocks and keeps the deployment quarantined."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class ArrayUnblock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    return [{"error_status": "unreachable"}]
+                return {}
+
+        client = ArrayUnblock()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertEqual(verified, [])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_null_rollback_response_after_identity_mismatch_reports_but_continues(self):
+        """A rollback that returns null is treated as a failed re-block; the
+        sweep records it and carries on instead of raising out of the boundary."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class NullRollback(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/block":
+                    return None
+                return {}
+
+        client = NullRollback()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1, direct_verify=lambda mid: {"ok": False, "reason": "bad_answer"},
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("reblock_malformed_response", actions[0]["detail"])
+
+    def test_array_block_response_unblock_path_still_reblocks(self):
+        """A block response that is a JSON array is reblocked as a failed unblock,
+        keeping the deployment blocked after the provisional unblock."""
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class ArrayBlock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return [{"ok": False}]
+
+        client = ArrayBlock()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: (verified.append(mid), "ok")[1],
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_a_lost_unblock_response_reblocks_instead_of_releasing(self):
+        """The provisional unblock sits inside the recovery boundary.
+
+        If the unblock reached the server but the response was lost, the sweep
+        must not move on: the marker stays, the block is restored, and no
+        unverified route escapes the next sweep's blocked-only filter.
+        """
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+        probed = []
+
+        class LostResponse(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    return {"error_status": "unreachable"}
+                return {}
+
+        client = LostResponse()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: (probed.append(mid), "ok")[1],
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_unreachable", actions[0]["detail"])
+        self.assertIn("reblocked", actions[0]["detail"])
+        # Health probes run before writes; pinned verification must not run
+        # after a failed unblock.
+        self.assertEqual(probed, ["cp-1"])
+        self.assertEqual(verified, [])
+        self.assertEqual(
+            [c[1] for c in client.calls],
+            ["/model/unblock", "/model/block"],
+        )
+
+    def test_a_raised_unblock_transport_error_is_boundary_failure_too(self):
+        rows = [self._cp_row("claude-fable-5-2", "cp-1", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+
+        class Raising(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/model/unblock":
+                    raise TimeoutError("response lost")
+                return {}
+
+        client = Raising()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows, lambda mid: "ok",
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            workers=1,
+            direct_verify=lambda mid: (verified.append(mid),
+                                       {"ok": True, "deployment_id": mid})[1],
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_error:TimeoutError", actions[0]["detail"])
+        self.assertEqual(verified, [])
+        self.assertEqual([c[1] for c in client.calls][1:], ["/model/block"])
 
 
 class RecentTrafficTest(unittest.TestCase):
@@ -2486,3 +2767,117 @@ class CodexInconclusiveQuotaTest(unittest.TestCase):
                 quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=()),
                 set(),
             )
+
+
+class CliproxyRecoveryDefaultsTest(unittest.TestCase):
+    def _row(self, dep):
+        return {"model_name": "g", "litellm_params": {
+                    "model": "openai/gpt",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": dep, "mode": "chat", "blocked": True,
+                               quarantine.MARKER: True}}
+
+    def test_paused_answers_are_retried_over_the_documented_default_delays(self):
+        # A caller that omits pause_delays still gets the module's documented
+        # reload-retry schedule, not a single probe.
+        attempts = []
+        pauses = []
+        class UnpausingClient:
+            def __init__(self):
+                self.calls = []
+            def post(self, path, body, timeout=None):
+                self.calls.append((path, body["model_id"]))
+                return {}
+            def patch(self, path, body):
+                return {}
+            def get(self, path):
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: False,
+                }}]}
+        client = UnpausingClient()
+        def verify(dep):
+            attempts.append(dep)
+            if len(attempts) <= 2:
+                return {"ok": False, "reason": "deployment_paused"}
+            return {"ok": True, "deployment_id": dep}
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, [self._row("cp-1")], lambda mid: "ok",
+            retired=set(), apply=True, workers=1, direct_verify=verify,
+            sleep=pauses.append,
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(pauses, list(quarantine.CLIPROXY_PAUSE_DELAYS[:2]))
+
+    def test_paused_retry_budget_outlasts_one_replica_reload_cycle(self):
+        # LiteLLM replicas reload configuration every ~30s; a retry schedule
+        # that expires inside one cycle would re-block a healthy unblock.
+        self.assertGreater(sum(quarantine.CLIPROXY_PAUSE_DELAYS), 30.0)
+
+    def test_a_stale_marker_readback_is_retried_before_reblocking(self):
+        # The first readback after the marker PATCH can land on a replica that
+        # has not reloaded yet; the sweep must retry across the convergence
+        # budget and only re-block after it expires.
+        rows = [self._row("cp-1")]
+        pauses = []
+
+        class ConvergingClient:
+            def __init__(self):
+                self.reads = 0
+
+            def post(self, path, body, timeout=None):
+                return {}
+
+            def patch(self, path, body):
+                return {}
+
+            def get(self, path):
+                self.reads += 1
+                if self.reads == 1:
+                    # A replica that has not reloaded the marker patch yet.
+                    return {"data": [{"model_info": {
+                        "id": "cp-1", "blocked": False,
+                        quarantine.MARKER: True,
+                    }}]}
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: False,
+                }}]}
+
+        actions = quarantine.cliproxy_recovery_sweep(
+            ConvergingClient(), rows, lambda mid: "ok",
+            retired=set(), apply=True, workers=1,
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+            sleep=pauses.append,
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")
+        self.assertEqual(pauses, [quarantine.VERIFY_DELAYS[0]])
+
+    def test_a_marker_readback_that_never_converges_still_reblocks(self):
+        rows = [self._row("cp-1")]
+        pauses = []
+
+        class StaleClient:
+            def post(self, path, body, timeout=None):
+                return {}
+
+            def patch(self, path, body):
+                return {}
+
+            def get(self, path):
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: True,
+                }}]}
+
+        actions = quarantine.cliproxy_recovery_sweep(
+            StaleClient(), rows, lambda mid: "ok",
+            retired=set(), apply=True, workers=1,
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+            sleep=pauses.append,
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("deployment_readback_mismatch", actions[0]["detail"])
+        self.assertEqual(pauses, list(quarantine.VERIFY_DELAYS))
+
+
+if __name__ == "__main__":
+    unittest.main()

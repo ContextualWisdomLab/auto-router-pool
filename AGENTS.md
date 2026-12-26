@@ -741,6 +741,36 @@ deployments unblock in the same tick; `reset_cliproxy_cooldowns` also injects
 `XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user restart`
 works under cron/headless shells.
 
+## Workstream A: recover capacity without alias or label artifacts
+
+- A CLIProxy deployment cannot prove a direct pinned request while LiteLLM
+  marks it blocked: the gateway answers `currently paused` before calling the
+  upstream. A recovery sweep must health-check first, provisionally unblock,
+  retry only the replica-reload `paused` response, require the exact serving-ID
+  and a nonempty answer, then clear ownership markers after readback. Any other
+  failure re-blocks it. Alias rows can repeat a target's deployment ID, so a
+  retired redirect name must not protect the target by ID.
+- A group-level probe does not identify which deployment failed. If the group
+  answer fails, ask every live deployment separately and block only the
+  deployments that fail; if they all answer, preserve them. Keep one when all
+  fail, so a transient group answer never empties a route.
+- `classification_prompt`, `tier_definitions`, `classification_examples`,
+  `fallback_tier`, `tiers`, and `tier_model_configs` describe one compiled map.
+  Build prompt sentences from the published tier list and reject any mismatch
+  before the first gateway PATCH.
+- Generated public model names never gain a numeric collision counter. On a
+  collision, preserve the full upstream identity in an escaped qualifier; if
+  that identity is itself occupied, refuse the ambiguous create. Keep provider
+  suffixes out of public identity and keep already-owned public names stable.
+- A router label is an operator choice, not a gateway built-in. Detect router
+  rows from their complexity-router configuration or `auto_router/` route, and
+  derive watched/excluded router names from those rows. Do not infer managed
+  routers from an `auto*` prefix when registry evidence is available.
+- An effort-suffixed group (`-high`, `-low`, `-medium`, `-xhigh`, `-max`,
+  `-minimal`) is the same role family as its measured base group only when that
+  base group exists in the same roster. Apply that identity in both the ranked
+  source de-duplication and the role LP; a standalone model whose name ends in
+  one of those tokens remains distinct.
 ## Watch unblocked CLIProxyAPI deployments and Claude OAuth quotas too
 
 Checking only `blocked=True` rows misses stale CLIProxyAPI cooldowns as soon as

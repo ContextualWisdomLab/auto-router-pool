@@ -190,10 +190,10 @@ class RouterRowTest(unittest.TestCase):
         # throttle routing for a reason no provider stated.
         self.assertEqual(limits.unknown([self.router()]), {})
 
-    def test_a_known_router_name_is_skipped_even_without_config(self):
+    def test_a_name_without_router_config_is_not_a_router(self):
         row = {"model_name": "auto", "litellm_params": {},
                "model_info": {"id": "router-id"}}
-        self.assertEqual(limits.unknown([row]), {})
+        self.assertEqual(limits.unknown([row]), {"auto": [row]})
 
 
 class ApplyTest(unittest.TestCase):
@@ -204,6 +204,21 @@ class ApplyTest(unittest.TestCase):
         def patch(self, path, body):
             self.patches.append((path, body))
             return {"ok": True}
+
+    def test_only_structural_routers_skip_stated_limit_raises(self):
+        configured = row("custom", "config-id", rpm=2)
+        configured["litellm_params"] = {"complexity_router_config": {"tiers": {}}}
+        routed = row("other", "route-id", rpm=2)
+        routed["litellm_params"] = {"model": "auto_router/other"}
+        leaf = row("auto", "leaf-id", rpm=2)
+        leaf["litellm_params"] = {"model": "openai/leaf"}
+        client = self.Client()
+        limits.apply_limits(
+            client, [configured, routed, leaf],
+            {name: {"rpm": 30, "turns": 100} for name in ("custom", "other", "auto")},
+            apply=True, measured_wins=True,
+        )
+        self.assertEqual([path for path, _ in client.patches], ["/model/leaf-id/update"])
 
     def test_a_preview_writes_nothing(self):
         client = self.Client()

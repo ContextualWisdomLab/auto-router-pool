@@ -1474,6 +1474,35 @@ def lmstudio_public_name(upstream_id: str, colliding_tails: set[str]) -> str:
     return tail
 
 
+def _identity_name(upstream_id: str, occupied: set[str], namespace: str) -> str:
+    """Escape the full upstream id when a public tail is already occupied.
+
+    Only ASCII lowercase and digits are kept verbatim: an uppercase letter is
+    escaped too, so the generated name survives a later lowercase
+    normalization (``case_normalize_pass``) without two distinct upstream ids
+    merging into one group.
+    """
+    encoded = "".join(
+        char if char in "abcdefghijklmnopqrstuvwxyz0123456789" else f"_{ord(char):x}_"
+        for char in upstream_id
+    )
+    candidate = f"{namespace}-{encoded}"
+    if candidate in occupied or catalog.strip_routing_suffix(candidate) != candidate:
+        raise ValueError(f"{namespace} public identity collision for {upstream_id}")
+    return candidate
+
+
+def lmstudio_identity_name(upstream_id: str, occupied: set[str]) -> str:
+    """A collision-free name from the upstream id, not a numeric counter.
+
+    Escaping each non-alphanumeric character preserves the entire model id and
+    cannot collide with another upstream path whose slashless spelling happens
+    to match. The prefix names the local transport, not a model provider; it
+    is present only when the plain and slashless names are already occupied.
+    """
+    return _identity_name(upstream_id, occupied, "lmstudio")
+
+
 def lmstudio_mode(model: dict) -> str | None:
     """The serving mode LM Studio advertises, when it can be trusted.
 
@@ -1608,7 +1637,11 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
         is_embedding = mode == "embedding"
 
         if previous:
-            public = catalog.strip_routing_suffix(previous["model_name"])
+            # Keep the registration's existing public name: re-stripping it
+            # through strip_routing_suffix would turn 'lmstudio-nim' back into
+            # 'lmstudio' and drift every re-plan of this model away from the
+            # name the registry already owns.
+            public = previous["model_name"]
         else:
             if "lm_studio/" + upstream_id in manual_routes:
                 continue
@@ -1632,15 +1665,25 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             collision = collision or bool(manual)
             public = preferred
             # The plain tail may deliberately join another provider's group.
-            # Never append a numeric counter (-2/-3): disambiguate colliding
-            # upstream paths with ``__`` (matching credential auto-sync) and
-            # an operation qualifier only if a mode conflict remains.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
-                public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
-                if public in by_name or public in allocated:
-                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "__"))
-                if public in by_name or public in allocated:
-                    public = f"{public}-{mode.replace('_', '-')}"
+                if "/" in upstream_id:
+                    public = upstream_id.replace("/", "-")
+                    if catalog.strip_routing_suffix(public) != public:
+                        public = upstream_id.replace("/", "__")
+                else:
+                    public = "lmstudio__" + upstream_id
+                # A qualifier can still end in a provider suffix (org__foo-nim).
+                # Escape the full identity rather than publish a different group.
+                if (public in by_name or public in allocated
+                        or catalog.strip_routing_suffix(public) != public):
+                    try:
+                        public = _identity_name(
+                            upstream_id, set(by_name) | allocated, "lmstudio"
+                        )
+                    except ValueError as error:
+                        planned.append(("error", {"model_name": preferred,
+                                                  "detail": str(error)}))
+                        continue
             allocated.add(public)
         same = by_name.get(public, [])
 
@@ -1791,13 +1834,27 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         "models": [body["model_name"] for _, body in planned],
         "deleted": [body for action, body in planned if action == "delete"],
     }
+    # A plan-stage name collision refuses one model before anything is written,
+    # so the caller must see it whether or not this run applies; the apply loop
+    # below adds only failures that happened while writing.
+    failures: list[dict] = [
+        # The isolated refusal of one ambiguous model, planned above.
+        {
+            "action": "create", "model": (body or {}).get("model_name"),
+            "detail": str((body or {}).get("detail") or "identity_collision"),
+        }
+        for action, body in planned
+        if action == "error"
+    ]
     atomic(home / "lmstudio-sync-preview.json", [{"action": action, **body} for action, body in planned])
     if apply:
         created = updated = deleted = 0
         # One refused route must not keep the endpoint's other models out of the
         # registry: collect the failures and carry on with the independent ones.
-        failures: list[dict] = []
         for action, body in planned:
+            if action == "error":
+                # Already recorded above, before anything was written.
+                continue
             if action == "delete":
                 result = client.post("/model/delete", {"id": body["deployment"]})
                 status = result.get("error_status")
@@ -1830,8 +1887,8 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         report["created"] = created
         report["updated"] = updated
         report["deleted_count"] = deleted
-        if failures:
-            report["failed"] = failures
+    if failures:
+        report["failed"] = failures
     atomic(home / "lmstudio-sync-report.json", report)
     return report
 
@@ -3083,10 +3140,18 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         if previous is None:
             tail = str(mid).rsplit("/", 1)[-1]
             public = catalog.strip_routing_suffix(tail)
-            base, number = public, 2
-            while public in taken:
-                public = f"{base}-{number}"
-                number += 1
+            if public in taken:
+                # The existing group owns its public spelling. A new stealth
+                # deployment uses the full upstream id, not a counter or a
+                # provider suffix that would make the same model appear scored.
+                # One ambiguous model is refused, not the whole catalogue: the
+                # other models' plans and the withdrawals still apply.
+                try:
+                    public = _identity_name(mid, taken, "stealth")
+                except ValueError as error:
+                    actions.append(("error", {"model_name": tail,
+                                              "detail": str(error)}))
+                    continue
             taken.add(public)
             create_params = {
                 "model": f"openrouter/{mid}",
@@ -3125,7 +3190,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             params = allowed
             changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
+                        {"model_name": str(previous.get("model_name") or ""),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):
@@ -3196,6 +3261,19 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         "created": 0, "updated": 0, "removed": 0,
         "errors": [],
     }
+    # A plan-stage identity collision refuses one model before anything is
+    # written, so the caller must see the refusal and its cause whether or not
+    # this run applies; the apply loop below adds only failures that happened
+    # while writing.
+    for action, body in actions:
+        if action == "error":
+            # One model whose public identity cannot be built must not abort
+            # the rest of the plan: the refusal is recorded and the other
+            # creates, updates and withdrawals still run.
+            report["errors"].append({
+                "action": "create", "model": (body or {}).get("model_name"),
+                "error": str((body or {}).get("detail") or "identity_collision"),
+            })
     if not apply:
         report["preview"] = [
             {"action": action,
@@ -3207,7 +3285,9 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         atomic(home / "openrouter-stealth-report.json", report)
         return report
     for action, body in actions:
-        if action == "unchanged":
+        if action == "unchanged" or action == "error":
+            # Plan errors are already recorded above, before anything was
+            # written.
             continue
         if body is None:
             raise ValueError("catalogue action has no deployment payload")

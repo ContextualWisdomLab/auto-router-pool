@@ -1,4 +1,5 @@
 """Synthetic tests for identified observed-data FIML evidence."""
+import unittest
 from unittest import TestCase
 
 from auto_router_pool.sem import SEMError, fit_fiml
@@ -18,6 +19,18 @@ def rows():
         {"a": None, "b": 6.2, "c": 6.4},
         {"a": 7.0, "b": 7.2, "c": 7.4},
         {"a": 8.0, "b": 8.2, "c": 8.4},
+    ]
+
+
+def noisy_rows() -> list[dict[str, float | None]]:
+    """Independent residuals keep the training split identifiable after holdout."""
+    import numpy as np
+
+    rng = np.random.default_rng(103)
+    return [
+        {name: float(loading * value + rng.normal(scale=0.6))
+         for name, loading in MODEL["quality"].items()}
+        for value in rng.normal(size=40)
     ]
 
 
@@ -124,14 +137,14 @@ class FIMLTest(TestCase):
 
     def test_asserted_validation_flags_cannot_certify_routing(self):
         result = fit_fiml(
-            rows(), MODEL, heldout_fraction=0.25,
+            noisy_rows(), MODEL, heldout_fraction=0.25,
             mnar_sensitivity={"quality": 0.0},
             routing_gate={"max_heldout_rmse": 100.0,
                           "mnar_eligibility_stable": True,
                           "measurement_invariance_validated": True},
         )
         self.assertFalse(result.routing_admissible)
-        self.assertIn("validation_not_certified", result.routing_reasons)
+        self.assertEqual(result.routing_reasons, ("validation_not_certified",))
 
     def test_all_missing_indicator_is_rejected_by_overlap_gate(self):
         with self.assertRaisesRegex(SEMError, "insufficient_indicator_observations"):
@@ -301,10 +314,7 @@ class FIMLTest(TestCase):
         """No residual is invented for an all-missing holdout; a low floor is insufficient."""
         import numpy as np
 
-        rng = np.random.default_rng(103)
-        latent = rng.normal(size=40)
-        sample: list[dict[str, float | None]] = [{name: float(loading * value + rng.normal(scale=0.6))
-                   for name, loading in MODEL["quality"].items()} for value in latent]
+        sample = noisy_rows()
         sample.append({"a": None, "b": None, "c": None})
         seed = next(seed for seed in range(1000) if np.random.default_rng(seed).permutation(41)[0] == 40)
         heldout = fit_fiml(sample, MODEL, seed=seed, heldout_fraction=1 / 41)
@@ -321,3 +331,7 @@ class FIMLTest(TestCase):
     def test_invalid_heldout_fraction_is_rejected(self):
         with self.assertRaisesRegex(SEMError, "heldout"):
             fit_fiml(rows(), MODEL, heldout_fraction=0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

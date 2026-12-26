@@ -46,6 +46,9 @@ PROBE_TIMEOUT = 30
 # and hides a dead one, so every probe opts out of caching explicitly.
 NO_CACHE = {"no-cache": True, "no-store": True}
 
+# LiteLLM's refusal for a request routed to a blocked deployment.
+PAUSED_PHRASE = "currently paused"
+
 
 class Client:
     """Authenticated JSON gateway transport with structured HTTP and reachability failures."""
@@ -681,6 +684,13 @@ def verify_deployment(client, model_id: str) -> dict:
         timeout=PROBE_TIMEOUT,
     )
     if not isinstance(payload, dict) or payload.get("error_status") is not None:
+        # LiteLLM refuses every request routed to a blocked deployment with
+        # "... is currently paused and cannot accept requests" before the
+        # upstream is called, so that answer says nothing about the upstream.
+        if isinstance(payload, dict) and PAUSED_PHRASE in error_message(
+            payload.get("error_body")
+        ).lower():
+            return {"ok": False, "reason": "deployment_paused"}
         return {"ok": False, "reason": "direct_request_failed"}
     seen = {str(key).lower(): value for key, value in headers.items()} if isinstance(headers, dict) else {}
     if seen.get("x-litellm-model-id") != model_id:

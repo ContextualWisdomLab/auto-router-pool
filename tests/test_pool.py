@@ -76,6 +76,47 @@ class FingerprintTest(unittest.TestCase):
             pool.fingerprint(self.rows(False), ["model-primary", "model-premium"]),
         )
 
+    def test_identity_evidence_change_invalidates_watch_fingerprint(self):
+        """A role fold rests on upstream routes and card metadata; a change to
+        either must re-plan the roles on the next watch tick."""
+        rows = [{"model_name": "base-high",
+                 "litellm_params": {"model": "anthropic/base-high"},
+                 "model_info": {}}]
+        previous = pool.fingerprint(rows, ["base-high"])
+        # Same upstream route under a different spelling: identity evidence.
+        rerouted = [{"model_name": "base-high",
+                     "litellm_params": {"model": "anthropic/base"},
+                     "model_info": {}}]
+        self.assertNotEqual(pool.fingerprint(rerouted, ["base-high"]), previous)
+        # Card metadata arriving later, on the same upstream route: identity
+        # evidence too -- the comparison must differ from `rerouted` only by
+        # the card, or the assertion would pass on the upstream change alone.
+        carded = [{"model_name": "base-high",
+                   "litellm_params": {"model": "anthropic/base"},
+                   "model_info": {"base_model": "anthropic/base"}}]
+        self.assertNotEqual(pool.fingerprint(carded, ["base-high"]),
+                            pool.fingerprint(rerouted, ["base-high"]))
+        self.assertEqual(
+            pool.fingerprint(carded, ["base-high"]),
+            pool.fingerprint([dict(c) for c in carded], ["base-high"]),
+        )
+
+    def test_alias_map_change_invalidates_watch_fingerprint(self):
+        """An alias added for a name already excluded from discovery does not
+        change names or row identity, but variant_witnesses depends on it --
+        the watch fast path must re-plan instead of keeping the stale plan."""
+        rows = [{"model_name": "base-high",
+                 "litellm_params": {"model": "anthropic/base-high"},
+                 "model_info": {}}]
+        self.assertNotEqual(
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+            pool.fingerprint(rows, ["base-high"]),
+        )
+        self.assertEqual(
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+        )
+
 
 class ScoreHashTest(unittest.TestCase):
     def test_fetch_timestamp_does_not_count_as_a_score_change(self):
@@ -351,10 +392,6 @@ class PickMicroTest(unittest.TestCase):
 
     def test_models_without_a_priced_rung_are_skipped(self):
         self.assertEqual(pool.pick_micro({"ghost": {}, "empty": {"low": {}}}), [])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class DefaultModelTest(unittest.TestCase):
@@ -1081,3 +1118,7 @@ class DecisionPriorityTest(unittest.TestCase):
             pool.decision_candidates([zero_priced], min_rpm=120.0),
             [],
         )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -53,6 +53,18 @@ class FrozenClient(FakeClient):
         self.patches.append(body)
 
 
+class CustomRouterLabelTest(unittest.TestCase):
+    def test_fallback_override_replaces_a_custom_router_not_its_old_tiers(self):
+        custom = router("my-controller", 400000,
+                        {"SIMPLE": [("stale", "low")]}, "stale")
+        rows = [custom, model("stale", 400000), model("fresh", 400000)]
+        edges = apply.tier_fallback_targets(
+            rows, tiers_override={"my-controller": {
+                "SIMPLE": [("fresh", "low")],
+            }},
+        )
+        self.assertFalse(any(source == "stale" for source, _ in edges))
+
 class ReadbackTest(unittest.TestCase):
     def test_absent_output_cap_fails_closed_before_patch(self):
         client = FakeClient([model("auto", 400000, tiers={"SIMPLE": ["small"]})])
@@ -153,19 +165,23 @@ class EffortEvidenceTest(unittest.TestCase):
         self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
 
     def test_canonical_name_collision_cannot_drop_a_distinct_solved_rung(self):
-        """Two different measured rungs cannot collapse into one serialized member."""
         rows = [
             router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
             model("safe", 400000), model("small", 400000),
         ]
-        refused = []
-        changes = apply.plan(
-            rows, {"auto": {tiers.T_CODE: [
-                ("small-openrouter", "low"), ("small", "high"),
-            ]}}, "safe", refused=refused,
-        )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+        for entries in (
+            [("small-openrouter", "low"), ("small", "high")],
+            [("small", "high"), ("small-openrouter", "low")],
+            [("small", None), ("small-nim", "high"), ("small-openrouter", "low")],
+        ):
+            with self.subTest(entries=entries):
+                refused = []
+                changes = apply.plan(
+                    rows, {"auto": {tiers.T_CODE: entries}}, "safe", refused=refused,
+                )
+                self.assertEqual(changes, [])
+                self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+                self.assertEqual(refused[0]["tiers"], [tiers.T_CODE])
 
     def test_publication_checks_availability_after_canonical_serialization(self):
         """A routing suffix must not hide that the serialized group is unavailable."""
@@ -179,7 +195,49 @@ class EffortEvidenceTest(unittest.TestCase):
             "safe", refused=refused, unavailable={"small"},
         )
         self.assertEqual(changes, [])
+        # Suffix is stripped before serialization, so the published name is the
+        # canonical group 'small' and the refusal reason reflects that the
+        # serialized text tier is unavailable, not a serialization mismatch.
         self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
+
+    def test_canonical_name_and_alias_same_rung_applies_the_router(self):
+        # A tier listing both ``nim`` and its alias ``nim-openrouter`` resolves
+        # to one canonical member, so the serializer no longer reports a change
+        # and the router update is applied (Graphify PRRT_kwDOV1FUMs7I8_-4).
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("nim", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim", "high"), ("nim-openrouter", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
+        config = changes[0]["config"]
+        self.assertEqual(config["tiers"][tiers.T_CODE], ["nim"])
+        [member] = config["tier_model_configs"][tiers.T_CODE]
+        self.assertEqual(member["model_name"], "nim")
+        self.assertEqual(member["litellm_params"]["reasoning_effort"], "high")
+
+    def test_canonical_name_then_alias_with_effort_applies_without_refusal(self):
+        # A tier entry with no effort followed by the same canonical group
+        # with an effort must serialize identically to tiers.build and not
+        # trigger a spurious refusal (Graphify PRRT_kwDOV1FUMs7I8_-2).
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("nim", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim", None), ("nim-openrouter", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
@@ -278,12 +336,16 @@ class SuffixDriftTest(unittest.TestCase):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b", "high")]})]
         self.assertEqual(apply.suffix_drift(rows), [])
 
-    def test_build_never_publishes_a_suffix(self):
-        # The router() helper goes through apply.build, so even a suffixed
-        # tier_map entry is written under the canonical name.
+    def test_build_publishes_the_registered_public_name(self):
+        # Tier publication strips the routing suffix and writes the canonical
+        # group name, so a tier kept under a suffixed registered name is still
+        # reached under its canonical public name (ADR 0008).
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("lfm-3-1.7b-openrouter", "high")]})]
         config = rows[0]["litellm_params"]["complexity_router_config"]
         self.assertEqual(config["tiers"][tiers.T_SIMPLE], ["lfm-3-1.7b"])
+        self.assertEqual(config["tier_model_configs"][tiers.T_SIMPLE][0]["model_name"],
+                         "lfm-3-1.7b")
+        # No drift: the published tier carries only canonical names.
         self.assertEqual(apply.suffix_drift(rows), [])
 
 
@@ -595,6 +657,10 @@ class FallbackClient:
         self.posts = []
 
     def get(self, path):
+        # /model/info names no complexity router in these fixtures; the read
+        # succeeds, so an empty managed set is proven, not assumed.
+        if path == "/model/info":
+            return {"data": []}
         return self.result
 
     def post(self, path, body):
@@ -603,14 +669,29 @@ class FallbackClient:
 
 
 class AutoFallbackTest(unittest.TestCase):
+    def test_an_unreadable_registry_refuses_to_call_the_graph_clean(self):
+        # /model/info failing is not evidence that no complexity-router edge
+        # exists: clearing must be skipped loudly, not silently.
+        client = FallbackClient({"current_values": {"fallbacks": [{"my-router": ["old"]}]}})
+
+        def broken(path):
+            if path == "/model/info":
+                return {"error_status": 503}
+            return client.result
+
+        client.get = broken  # type: ignore[method-assign]
+        with self.assertRaisesRegex(RuntimeError, "model info unavailable"):
+            apply.clear_auto_fallback(client)
+        self.assertEqual(client.posts, [])
+        with self.assertRaisesRegex(RuntimeError, "model info unavailable"):
+            apply.auto_fallback_edges(client)
+
     def test_removes_only_the_auto_edge(self):
         client = FallbackClient({"current_values": {"fallbacks": [
             {"auto": ["old"]}, {"other": ["keep"]}
         ]}})
-        self.assertTrue(apply.clear_auto_fallback(client))
-        self.assertEqual(client.posts, [("/config/update", {
-            "router_settings": {"fallbacks": [{"other": ["keep"]}]}
-        })])
+        self.assertFalse(apply.clear_auto_fallback(client))
+        self.assertEqual(client.posts, [])
 
     def test_every_auto_router_edge_is_removed(self):
         # ``auto-strix`` is the same kind of second router as ``auto``: leaving
@@ -619,9 +700,8 @@ class AutoFallbackTest(unittest.TestCase):
             {"auto": ["old"]}, {"auto-strix": ["old"]},
             {"auto-classify": ["old"]}, {"other": ["keep"]},
         ]}})
-        self.assertTrue(apply.clear_auto_fallback(client))
-        self.assertEqual(client.posts[0][1]["router_settings"]["fallbacks"],
-                         [{"other": ["keep"]}])
+        self.assertFalse(apply.clear_auto_fallback(client))
+        self.assertEqual(client.posts, [])
 
     def test_an_absent_auto_edge_is_not_rewritten(self):
         client = FallbackClient({"current_values": {"fallbacks": [
@@ -737,10 +817,6 @@ class MediaCapTest(unittest.TestCase):
             {"model_name": "painter", "model_info": {"id": "p", "mode": "image_generation"}},
         ]
         self.assertEqual(apply.context_cap(rows, {"T": ["chatty", "painter"]}), 400000)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class DecisionClassifierPlanTest(unittest.TestCase):
@@ -890,10 +966,10 @@ class RoutingClient:
         return payload, payload.pop("_headers", {})
 
 
-def live_router(tiers, default=None):
+def live_router(tiers, default=None, name="auto"):
     return {
-        "model_name": "auto",
-        "model_info": {"id": "auto", "blocked": False},
+        "model_name": name,
+        "model_info": {"id": name, "blocked": False},
         "litellm_params": {"complexity_router_config": {
             "tiers": tiers,
             "default_model": default,
@@ -1097,6 +1173,20 @@ class TierIntegrityTest(unittest.TestCase):
         self.assertEqual(violation[0]["tier"], "default")
         self.assertTrue(violation[0]["reasons"][0].startswith("tools_unknown"))
 
+    def test_a_tier_map_is_examined_even_when_discovery_names_no_router(self):
+        # An operator label discovery missed still carries a tier map: the
+        # static check must inspect it structurally, never pass by silence.
+        rows = [
+            live_router({"SIMPLE": ["budget", "ghost"]}, name="my-controller"),
+            {"model_name": "budget", "model_info": {"id": "b", "blocked": False},
+             "litellm_params": {}},
+        ]
+        result = apply.tier_integrity(rows)
+        self.assertFalse(result["ok"])
+        self.assertIn(
+            "my-controller: unregistered tier members ['ghost']", result["issues"]
+        )
+
 
 class TierFallbackClient:
     def __init__(self, fallbacks):
@@ -1118,16 +1208,22 @@ class AutoFallbackEdgesTest(unittest.TestCase):
             {"auto": ["premium"]}, {"auto-strix": ["premium"]},
             {"leaf": ["other"]},
         ])
-        self.assertEqual(apply.auto_fallback_edges(client), ["auto", "auto-strix"])
+        self.assertEqual(apply.auto_fallback_edges(client, routers=[]), [])
+        self.assertEqual(
+            apply.auto_fallback_edges(client, routers=["auto", "auto-strix"]),
+            ["auto", "auto-strix"],
+        )
 
-    def test_a_clean_graph_and_an_unreadable_one_report_nothing(self):
-        self.assertEqual(apply.auto_fallback_edges(TierFallbackClient([{"leaf": ["x"]}])), [])
-
-        class Broken:
-            def get(self, path):
-                return {"error_status": 500}
-
-        self.assertEqual(apply.auto_fallback_edges(Broken()), [])
+    def test_only_a_readable_clean_graph_reports_no_edges(self):
+        clean = FallbackClient({"current_values": {"fallbacks": [{"leaf": ["x"]}]}})
+        self.assertEqual(apply.auto_fallback_edges(clean), [])
+        for response in ({"error_status": 500}, {}, None, {"current_values": []}):
+            with self.subTest(response=response):
+                client = FallbackClient(response)
+                for operation in (apply.auto_fallback_edges, apply.clear_auto_fallback):
+                    with self.assertRaisesRegex(RuntimeError, "router settings unavailable"):
+                        operation(client)
+                self.assertEqual(client.posts, [])
 
 
 class TierFallbackTest(unittest.TestCase):
@@ -1383,3 +1479,7 @@ class TierFallbackTest(unittest.TestCase):
         integrity = apply.tier_integrity(rows)
         self.assertIn("smart-pool", integrity["routers"])
         self.assertTrue(integrity["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

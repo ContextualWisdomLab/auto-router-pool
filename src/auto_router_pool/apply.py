@@ -12,7 +12,9 @@ from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
 from .pool import decision_classifier, row_kind
 from . import contracts
-from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, build, publishable
+from .tiers import (
+    MIN_TIER_DEFINITIONS, build, contract_errors, policies, publishable,
+)
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -32,6 +34,24 @@ def _refuse(refused, router: str, reason: str, **fields) -> None:
         refused[router] = {k: v for k, v in entry.items() if k != "router"}
     else:
         refused.append(entry)
+
+
+def _canonical_entries(entries: list[tuple[str, str | None]]) -> list[tuple[str, str | None]] | None:
+    """Mirror build's first spelling, rejecting distinct explicit solved efforts.
+
+    An absent effort is not a second solved rung. Keep the first entry's
+    serialized value, but check all explicit efforts, even after a bare entry.
+    """
+    published: dict[str, str | None] = {}
+    solved: dict[str, str] = {}
+    for model, effort in entries:
+        public = strip_routing_suffix(model)
+        if not public:
+            continue
+        if effort and solved.setdefault(public, effort) != effort:
+            return None
+        published.setdefault(public, effort or None)
+    return list(published.items())
 
 
 def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
@@ -321,7 +341,7 @@ def context_drift(rows: list[dict], names=()) -> list[str]:
 def suffix_drift(rows: list[dict], names=()) -> list[str]:
     """Routers still publishing a provider-routing suffix in their tiers.
 
-    ``build`` strips ``-openrouter``/``-nim`` on every write from now on, but a
+    ``tiers.build`` strips ``-openrouter``/``-nim`` on every write, but a
     registry written before that rule still names e.g. ``lfm-3-1.7b-openrouter``
     in ``tiers``/``tier_model_configs``. That is drift, not a preference: the
     live map must be rebuilt even when the catalogue fingerprint is unchanged,
@@ -529,7 +549,7 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
         tiers, configs = build(tier_map, native_reasoning_models=native_reasoning)
         changed_rungs = [
             tier for tier, entries in tier_map.items()
-            if [(strip_routing_suffix(model), effort or None) for model, effort in entries]
+            if _canonical_entries(entries)
             != [
                 (item["model_name"], item["litellm_params"].get("reasoning_effort"))
                 for item in configs.get(tier, [])
@@ -551,6 +571,11 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
         if isinstance(config.get("context_compaction"), dict):
             config["context_compaction"].pop("model", None)
         contract = (extras or {}).get(name) or {}
+        if contract.get("tier_definitions"):
+            contract = {**contract, **policies(
+                {name: tiers}, unavailable,
+                declared={name: contract.get("fallback_tier")},
+            )[name]}
         if contract.get("tier_definitions"):
             # The engine refuses custom tiers together with its severity-order
             # contract: affinity ordering and the default-model fallback both
@@ -662,6 +687,11 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     # LiteLLM rejects opensource_classifier_config whenever
                     # classifier_type is not oss_classifier.
                     config.pop("opensource_classifier_config", None)
+            inconsistent = contract_errors(config)
+            if inconsistent:
+                if refused is not None:
+                    _refuse(refused, name, "contract_inconsistent", errors=inconsistent)
+                continue
             change["config"] = config
             change["litellm_params"] = {
                 **row["litellm_params"],
@@ -817,6 +847,15 @@ def apply(
                 "cannot apply max_output_tokens without a supported rollback removal"
             )
     applied: list[dict] = []
+    # Pre-validate every contract before the first PATCH: an invalid change
+    # later in the list must not leave earlier ones applied and unverified.
+    for change in changes:
+        inconsistent = contract_errors(change["config"]) if "config" in change else []
+        if inconsistent:
+            raise RuntimeError(
+                f"contract inconsistent for {change['model_name']}: "
+                f"{', '.join(inconsistent)}"
+            )
     for change in changes:
         result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
         if isinstance(result, dict) and result.get("error_status") is not None:
@@ -1143,50 +1182,38 @@ def ensure_tier_fallbacks(client, rows: list[dict], apply: bool = False,
             "missing": missing, "lingering": lingering}
 
 
-def _managed_router_names(client, routers=None) -> set[str]:
-    """Router group names from an explicit set, ``/model/info``, or ``auto*``."""
-    from .limits import is_router
-
+def _router_fallbacks(client, routers) -> tuple[list[dict], set[str]]:
+    """Read the same verified graph for the watch check and the cleanup."""
+    result = client.get("/router/settings")
+    status = result.get("error_status") if isinstance(result, dict) else None
+    settings = result.get("current_values") if isinstance(result, dict) else None
+    if status is not None or not isinstance(settings, dict):
+        raise RuntimeError(
+            f"router settings unavailable ({status or 'invalid response'}); fallbacks unchanged"
+        )
+    edges = settings.get("fallbacks")
+    if edges is None:
+        edges = []
+    if not isinstance(edges, list) or any(
+        not isinstance(entry, dict) or len(entry) != 1 for entry in edges
+    ):
+        raise RuntimeError("router settings unavailable (invalid fallbacks); fallbacks unchanged")
     if routers is not None:
-        return {str(name) for name in routers if name}
+        return edges, {str(name) for name in routers if name}
     info = client.get("/model/info")
-    if isinstance(info, dict) and info.get("error_status") is None:
-        rows = info.get("data")
-        if isinstance(rows, list):
-            return {
-                str(row.get("model_name") or "")
-                for row in rows
-                if isinstance(row, dict) and is_router(row) and row.get("model_name")
-            }
-    return set()
-
-
-def _is_managed_router_source(source: str, router_names: set[str]) -> bool:
-    """Whether a fallback source belongs to a complexity router."""
-    if router_names:
-        return source in router_names
-    return source == "auto" or source.startswith("auto-")
+    rows = info.get("data") if isinstance(info, dict) else None
+    if (not isinstance(rows, list) or info.get("error_status") is not None
+            or any(not isinstance(row, dict) for row in rows)):
+        raise RuntimeError(
+            "model info unavailable; cannot identify managed routers, fallbacks unchanged"
+        )
+    return edges, discover_router_names(rows)
 
 
 def auto_fallback_edges(client, routers=None) -> list[str]:
-    """Complexity-router sources the registry still carries as fallbacks.
-
-    Such an edge retries a failed request outside the tier the complexity
-    router chose, so it has to disappear even on a tick that changes no model.
-    An unreadable registry is not proof of a clean graph, so it reports nothing
-    and the next readable tick decides; the write path re-checks anyway.
-    """
-    result = client.get("/router/settings")
-    if result.get("error_status") is not None:
-        return []
-    router_names = _managed_router_names(client, routers)
-    settings = result.get("current_values") or {}
-    return sorted(
-        source
-        for entry in settings.get("fallbacks") or []
-        for source in [next(iter(entry))]
-        if _is_managed_router_source(source, router_names)
-    )
+    """Report router sources, raising if the graph cannot be verified."""
+    edges, names = _router_fallbacks(client, routers)
+    return sorted(names.intersection(next(iter(entry)) for entry in edges))
 
 
 def clear_auto_fallback(client, routers=None) -> bool:
@@ -1200,28 +1227,10 @@ def clear_auto_fallback(client, routers=None) -> bool:
     and a static chain also goes stale as roles move. Leaf groups keep their
     edges. Returns whether one was removed.
     """
-    result = client.get("/router/settings")
-    if result.get("error_status") is not None:
-        # A failed read must not look like an empty fallback list: the following
-        # /config/update would replace every existing edge with only ``auto``.
-        raise RuntimeError(
-            f"router settings unavailable ({result['error_status']}); fallbacks unchanged"
-        )
-    router_names = _managed_router_names(client, routers)
-    settings = result.get("current_values", {})
-    edges: dict[str, list[str]] = {}
-    for entry in settings.get("fallbacks") or []:
-        source, targets = next(iter(entry.items()))
-        edges[source] = list(targets)
-    routed = [
-        source for source in edges
-        if _is_managed_router_source(source, router_names)
-    ]
-    if not routed:
+    edges, names = _router_fallbacks(client, routers)
+    fallbacks = [entry for entry in edges if next(iter(entry)) not in names]
+    if len(fallbacks) == len(edges):
         return False
-    for source in routed:
-        del edges[source]
-    fallbacks = [{src: targets} for src, targets in sorted(edges.items()) if targets]
     result = client.post("/config/update", {"router_settings": {"fallbacks": fallbacks}})
     if result.get("error_status") is not None:
         raise RuntimeError(f"fallback update failed ({result['error_status']})")
@@ -1368,7 +1377,7 @@ def routing_check(client, router_names=(), routes=None) -> dict:
     if status is not None:
         return {"ok": False, "error": f"model_info_{status}", "routers": []}
     rows = info.get("data") or []
-    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
+    watched = set(router_names) or discover_router_names(rows)
     # A model_group_alias lists the same deployment ids under a second name, so
     # one id can legitimately answer to several group names.
     names_of: dict[str, list[str]] = {}
@@ -1415,11 +1424,18 @@ def tier_integrity(rows: list[dict], router_names=()) -> dict:
     """
     from . import contracts
     from .tiers import (
-        ROUTER_OPERATION, ROUTERS, enforced_contract, reachable, serves_text,
+        ROUTER_OPERATION, enforced_contract, reachable, serves_text,
         tier_contract,
     )
 
-    watched = set(router_names) or discover_router_names(rows) or set(ROUTERS)
+    watched = set(router_names) or discover_router_names(rows)
+    if not watched:
+        # No discovery source named a router. Every row carrying a tier map is
+        # still a complexity router by structure, so an operator label that
+        # discovery missed is examined here instead of silently skipped.
+        watched = {
+            str(row.get("model_name") or "") for row in rows if _router_tiers(row)
+        }
     inventory = contracts.inventory(rows)
     live: set[str] = set()
     registered: set[str] = set()

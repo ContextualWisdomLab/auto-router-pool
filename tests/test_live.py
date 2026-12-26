@@ -8,9 +8,12 @@ from auto_router_pool import live
 
 def row(name, blocked=False, window=500000, mode=None):
     info = {"blocked": blocked, "max_input_tokens": window}
+    params = {}
     if mode:
         info["mode"] = mode
-    return {"model_name": name, "model_info": info}
+    if name in {"auto", "auto-classify"}:
+        params["complexity_router_config"] = {"tiers": {}}
+    return {"model_name": name, "model_info": info, "litellm_params": params}
 
 
 def router(solvers, tier="SIMPLE"):

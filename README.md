@@ -512,10 +512,12 @@ cannot answer a text request at all.
 | `최고난도 추론·심층 연구·복잡한 장기 작업` | no known path, long verification, competing hypotheses |
 | `이미지·화면 해석·화면 조작` | image or screen *input*, text answer |
 
-The image-output and video-output tiers are not in this list: `auto` is reached
-through chat completions or responses, and a request that arrives there can only
-be answered with text (see `docs/capability-contracts.md`). Their generators are
-reported in `specialized`.
+The image-output and video-output tiers are not in this list: the configured
+task router is reached through chat completions or responses, and a request
+that arrives there can only be answered with text (see
+`docs/capability-contracts.md`). Their generators are reported in
+`specialized`. The router's label is operator-chosen; `auto` is only the
+shipped example name, not a gateway built-in.
 
 Precedence is fixed so nearly every request lands in exactly one tier: media
 input with a text answer, then code/tools, then text shape,
