@@ -1,5 +1,8 @@
 import copy
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from auto_router_pool import apply, tiers
 
@@ -514,7 +517,322 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(classifier["model"], "budget")
 
 
+class RecoveryClient:
+    def __init__(self, rows, fail_forward=None, fail_rollback=None, raise_rollback=False):
+        self.rows = rows
+        self.calls = []
+        self.fail_forward = fail_forward
+        self.fail_rollback = fail_rollback
+        self.raise_rollback = raise_rollback
+
+    def patch(self, path, body):
+        ident = path.split("/")[2]
+        value = (body.get("model_info") or {}).get("max_input_tokens")
+        rollback = value in (500000, 600000)
+        self.calls.append((ident, rollback))
+        if not rollback and ident == self.fail_forward:
+            return {"error_status": "rejected"}
+        if rollback and ident == self.fail_rollback:
+            if self.raise_rollback:
+                raise TimeoutError("rollback timeout")
+            return {"error_status": "unreachable"}
+        for row in self.rows:
+            if row["model_info"]["id"] == ident:
+                row["model_info"].update(body.get("model_info") or {})
+        return {}
+
+    def get(self, path):
+        return {"data": self.rows}
+
+
+def recovery_change(name, ident, previous, target):
+    return {
+        "model_name": name, "id": ident,
+        "previous_model_info": {"id": ident, "max_input_tokens": previous},
+        "previous_max_input_tokens": previous,
+        "model_info": {"max_input_tokens": target},
+    }
+
+
 class ApplyTest(unittest.TestCase):
+    def test_later_forward_failure_compensates_in_reverse_order(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        client = RecoveryClient(rows, fail_forward="two-id")
+        with self.assertRaisesRegex(RuntimeError, "forward patch failed"):
+            apply.apply(client, changes)
+        self.assertEqual(client.calls, [("one-id", False), ("two-id", False), ("one-id", True)])
+        self.assertEqual([r["model_info"]["max_input_tokens"] for r in rows], [500000, 600000])
+
+    def test_rollback_rejection_writes_immutable_receipt(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        client = RecoveryClient(rows, fail_forward="two-id", fail_rollback="one-id")
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            with self.assertRaisesRegex(RuntimeError, "rollback_incomplete"):
+                apply.apply(client, changes, receipt)
+            original = receipt.read_text()
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(original)["changes"], changes)
+            with self.assertRaisesRegex(RuntimeError, "recovery_incomplete"):
+                apply.apply(client, changes, receipt)
+            self.assertEqual(receipt.read_text(), original)
+
+    def test_existing_receipt_is_not_overwritten(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        client = RecoveryClient(rows, fail_forward="two-id", fail_rollback="one-id")
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            receipt.write_text('{"schema": 1, "changes": []}')
+            with self.assertRaises(FileExistsError):
+                apply.apply(client, changes, receipt)
+            self.assertEqual(client.calls, [])
+            self.assertEqual(receipt.read_text(), '{"schema": 1, "changes": []}')
+
+    def test_rollback_exception_is_incomplete(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        client = RecoveryClient(rows, fail_forward="two-id", fail_rollback="one-id", raise_rollback=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "rollback_incomplete"):
+                apply.apply(client, changes, Path(tmp) / "recovery.json")
+
+    def test_recovery_invocation_retries_each_target_and_removes_receipt(self):
+        rows = [model("one", 131072), model("two", 262144)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            receipt.write_text(json.dumps({"schema": 1, "changes": changes}))
+            client = RecoveryClient(rows)
+            apply.apply(client, [], receipt)
+            self.assertFalse(receipt.exists())
+            self.assertEqual(client.calls, [("two-id", True), ("one-id", True)])
+            self.assertEqual([r["model_info"]["max_input_tokens"] for r in rows], [500000, 600000])
+
+    def test_crash_after_first_patch_leaves_complete_intent_for_restart(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            test = self
+
+            class CrashingClient(RecoveryClient):
+                def patch(self, path, body):
+                    test.assertEqual(json.loads(receipt.read_text())["changes"], changes)
+                    super().patch(path, body)
+                    raise KeyboardInterrupt("process stopped after patch")
+
+                def get(self, path):
+                    test.fail("crash must happen before verification")
+
+            client = CrashingClient(rows)
+            with self.assertRaises(KeyboardInterrupt):
+                apply.apply(client, changes, receipt)
+            original = receipt.read_bytes()
+            self.assertEqual(client.calls, [("one-id", False)])
+            self.assertEqual([r["model_info"]["max_input_tokens"] for r in rows], [131072, 600000])
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+
+            # Partial recovery must retain the same plan, including restored targets.
+            client = RecoveryClient(rows, fail_rollback="one-id")
+            with self.assertRaisesRegex(RuntimeError, "recovery_incomplete"):
+                apply.apply(client, [], receipt)
+            self.assertEqual(client.calls, [("one-id", True)])
+            self.assertEqual(receipt.read_bytes(), original)
+
+            client = RecoveryClient(rows)
+            apply.apply(client, [], receipt)
+            self.assertEqual(client.calls, [("one-id", True)])
+            self.assertEqual([r["model_info"]["max_input_tokens"] for r in rows], [500000, 600000])
+            self.assertFalse(receipt.exists())
+
+    def test_success_keeps_intent_through_readback_then_removes_it(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            test = self
+
+            class IntentCheckingClient(RecoveryClient):
+                def patch(self, path, body):
+                    test.assertEqual(json.loads(receipt.read_text())["changes"], changes)
+                    return super().patch(path, body)
+
+                def get(self, path):
+                    test.assertTrue(receipt.exists())
+                    return super().get(path)
+
+            client = IntentCheckingClient(rows)
+            apply.apply(client, changes, receipt)
+            self.assertEqual(client.calls, [("one-id", False), ("two-id", False)])
+            self.assertEqual([r["model_info"]["max_input_tokens"] for r in rows], [131072, 262144])
+            self.assertFalse(receipt.exists())
+
+    def test_verified_rollback_clears_intent_after_forward_failure(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            client = RecoveryClient(rows, fail_forward="two-id")
+            with self.assertRaisesRegex(RuntimeError, "forward patch failed"):
+                apply.apply(client, changes, receipt)
+            self.assertEqual([r["model_info"]["max_input_tokens"] for r in rows], [500000, 600000])
+            self.assertEqual(client.calls, [("one-id", False), ("two-id", False),
+                                           ("one-id", True)])
+            self.assertFalse(receipt.exists())
+
+    def test_patch_exception_after_write_is_compensated_before_clearing_intent(self):
+        rows = [model("one", 500000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072)]
+
+        class TimeoutAfterWriteClient(RecoveryClient):
+            def patch(self, path, body):
+                result = super().patch(path, body)
+                if body["model_info"]["max_input_tokens"] == 131072:
+                    raise TimeoutError("response lost after write")
+                return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            client = TimeoutAfterWriteClient(rows)
+            with self.assertRaisesRegex(RuntimeError, "forward patch failed"):
+                apply.apply(client, changes, receipt)
+            self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
+            self.assertEqual(client.calls, [("one-id", False), ("one-id", True)])
+            self.assertFalse(receipt.exists())
+
+    def test_unverified_compensation_retains_intent(self):
+        rows = [model("one", 500000), model("two", 600000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144)]
+
+        class UnverifiedRollbackClient(RecoveryClient):
+            def patch(self, path, body):
+                if body["model_info"]["max_input_tokens"] == 500000:
+                    return {}
+                return super().patch(path, body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            client = UnverifiedRollbackClient(rows, fail_forward="two-id")
+            with self.assertRaisesRegex(RuntimeError, "rollback_incomplete"):
+                apply.apply(client, changes, receipt)
+            self.assertEqual(json.loads(receipt.read_text())["changes"], changes)
+            original = receipt.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, "recovery_incomplete"):
+                apply.apply(client, [], receipt)
+            self.assertEqual(receipt.read_bytes(), original)
+
+    def test_recovery_refuses_external_state_without_overwriting_it(self):
+        changes = [recovery_change("one", "one-id", 500000, 131072)]
+        rows = [model("one", 999999)]
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            apply._receipt_write(receipt, changes)
+            original = receipt.read_bytes()
+            client = RecoveryClient(rows)
+            with self.assertRaisesRegex(RuntimeError, "recovery_incomplete"):
+                apply.apply(client, [], receipt)
+            self.assertEqual(client.calls, [])
+            self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 999999)
+            self.assertEqual(receipt.read_bytes(), original)
+
+    def test_forward_failure_preserves_external_edit_on_unreached_target(self):
+        rows = [model("one", 500000), model("two", 600000), model("three", 700000)]
+        changes = [recovery_change("one", "one-id", 500000, 131072),
+                   recovery_change("two", "two-id", 600000, 262144),
+                   recovery_change("three", "three-id", 700000, 32768)]
+
+        class ConcurrentEditClient(RecoveryClient):
+            def patch(self, path, body):
+                if path == "/model/two-id/update":
+                    rows[2]["model_info"]["max_input_tokens"] = 999999
+                return super().patch(path, body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            client = ConcurrentEditClient(rows, fail_forward="two-id")
+            with self.assertRaisesRegex(RuntimeError, "rollback_incomplete"):
+                apply.apply(client, changes, receipt)
+            self.assertEqual(client.calls, [("one-id", False), ("two-id", False)])
+            self.assertEqual(rows[2]["model_info"]["max_input_tokens"], 999999)
+            self.assertEqual(json.loads(receipt.read_text())["changes"], changes)
+
+    def test_recovery_skips_already_restored_deployment(self):
+        changes = [recovery_change("one", "one-id", 500000, 131072)]
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            apply._receipt_write(receipt, changes)
+            client = RecoveryClient([model("one", 500000)])
+            apply.apply(client, [], receipt)
+            self.assertEqual(client.calls, [])
+            self.assertFalse(receipt.exists())
+
+    def test_rollback_verifies_exact_deployment_not_same_name_sibling(self):
+        rows = [model("one", 500000), model("one", 131072, id="other-id")]
+        change = recovery_change("one", "other-id", 500000, 131072)
+
+        class IgnoredRollbackClient(RecoveryClient):
+            def patch(self, path, body):
+                return {}
+
+        self.assertFalse(apply._rollback(IgnoredRollbackClient(rows), [change]))
+
+    def test_recovery_restores_absent_limits_and_verifies_null_clear(self):
+        for key in ("max_input_tokens", "max_output_tokens"):
+            for ignores_null in (False, True):
+                with self.subTest(key=key, ignores_null=ignores_null), tempfile.TemporaryDirectory() as tmp:
+                    change = {"model_name": "one", "id": "one-id",
+                              "previous_model_info": {"id": "one-id"},
+                              "model_info": {key: 131072}}
+                    rows = [{"model_name": "one", "model_info": {"id": "one-id", key: 131072}}]
+                    receipt = Path(tmp) / "recovery.json"
+                    apply._receipt_write(receipt, [change])
+                    original = receipt.read_bytes()
+                    test = self
+
+                    class NullClearClient(RecoveryClient):
+                        def patch(self, path, body):
+                            test.assertEqual(body, {"model_info": {key: None}})
+                            self.calls.append(path)
+                            if not ignores_null:
+                                rows[0]["model_info"].pop(key)
+                            return {}
+
+                    client = NullClearClient(rows)
+                    if ignores_null:
+                        with self.assertRaisesRegex(RuntimeError, "recovery_incomplete"):
+                            apply.apply(client, [], receipt)
+                        self.assertEqual(receipt.read_bytes(), original)
+                    else:
+                        apply.apply(client, [], receipt)
+                        self.assertNotIn(key, rows[0]["model_info"])
+                        self.assertFalse(receipt.exists())
+
+    def test_legacy_receipt_uses_previous_input_limit(self):
+        change = recovery_change("one", "one-id", 500000, 131072)
+        change.pop("previous_model_info")
+        self.assertEqual(apply._patch_body(change, rollback=True),
+                         {"model_info": {"max_input_tokens": 500000}})
+
+    def test_empty_changes_do_not_create_intent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            client = RecoveryClient([])
+            apply.apply(client, [], receipt)
+            self.assertEqual(client.calls, [])
+            self.assertFalse(receipt.exists())
+
     def test_apply_patches_cap_and_verifies(self):
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
         client = FakeClient(rows)
@@ -587,6 +905,20 @@ class ApplyTest(unittest.TestCase):
             apply.apply(client, changes)
         # First router was rolled back to 500000; second failed before applying.
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
+
+    def test_rollback_error_is_not_reported_as_restored(self):
+        class RollbackRejectingClient(FrozenClient):
+            def patch(self, path, body):
+                self.patches.append(body)
+                if body == {"model_info": {"max_input_tokens": 500000}}:
+                    return {"error_status": "unreachable"}
+                return None
+
+        rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}), model("small", 131072)]
+        client = RollbackRejectingClient(rows)
+        changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        with self.assertRaisesRegex(RuntimeError, "rollback_incomplete"):
+            apply.apply(client, changes)
 
 
 class FallbackClient:

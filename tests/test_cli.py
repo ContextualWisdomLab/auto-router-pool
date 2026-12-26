@@ -1553,6 +1553,56 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, report["result"]), (1, "routing_failed"))
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
+    def test_apply_recovers_receipt_even_with_an_empty_plan(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        receipt_path.write_text(json.dumps({"schema": 1, "changes": [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }]}))
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        with mock.patch.object(cli, "plan", return_value=[]), \
+                mock.patch.object(cli, "routing_check", return_value={"ok": True}):
+            code, _ = self.refresh()
+            self.assertEqual(code, 0)
+            self.assertEqual(self.patch_count, 0)
+            self.assertEqual(receipt_path.read_bytes(), original_receipt)
+            self.assertTrue(pending_path.exists())
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["changed"]), (0, 0))
+        self.assertEqual(self.patch_count, 1)
+        self.assertEqual(self.router["model_info"]["max_input_tokens"], 400000)
+        self.assertFalse(receipt_path.exists())
+        self.assertFalse(pending_path.exists())
+
+    def test_failed_receipt_recovery_preserves_pending_marker_and_aborts(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        receipt_path.write_text(json.dumps({"schema": 1, "changes": [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }]}))
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        cli.save_state(self.state_path, "old-fingerprint", {})
+        original_state = self.state_path.read_bytes()
+        with mock.patch.object(self, "patch", return_value={"error_status": 503}) as patch, \
+                mock.patch.object(cli, "plan", return_value=[]) as plan:
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertIn("recovery_incomplete", report["error"])
+        patch.assert_called_once()
+        plan.assert_not_called()
+        self.assertEqual(receipt_path.read_bytes(), original_receipt)
+        self.assertTrue(pending_path.exists())
+        self.assertEqual(self.state_path.read_bytes(), original_state)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         for name in ("other", "keep"):
             self.rows.append({"model_name": name, "model_info": {

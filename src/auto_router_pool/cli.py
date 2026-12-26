@@ -1094,6 +1094,16 @@ def run(args) -> int:
 def _run_locked(args, settings: Settings) -> int:
     """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
+    pending_path = settings.home / "auto-pool-fallback-pending"
+    recovery_receipt = settings.home / "auto-pool-apply-recovery.json"
+    if args.apply and recovery_receipt.exists():
+        # Recover before planning or any other writes, including empty-plan ticks.
+        try:
+            pending_path.touch()
+            apply_changes(litellm, [], recovery_receipt=recovery_receipt)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(json.dumps({"result": "rejected", "error": str(error)}))
+            return 1
     clock = _Clock()
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
@@ -3141,7 +3151,7 @@ def _run_locked(args, settings: Settings) -> int:
             # Model writes may persist without the fallback update. Mark the
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
-            apply_changes(litellm, changes)
+            apply_changes(litellm, changes, recovery_receipt=recovery_receipt)
             clock.mark("apply")
             # The tier map just changed, so the router's own rpm/tpm must be
             # recomputed over the members now published, not the old map the

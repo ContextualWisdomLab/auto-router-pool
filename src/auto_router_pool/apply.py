@@ -4,6 +4,8 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import json
+import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -617,6 +619,7 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                 "max_output_tokens"
             ),
             "previous_max_tokens": (row.get("model_info") or {}).get("max_tokens"),
+            "previous_model_info": copy.deepcopy(row.get("model_info") or {}),
         }
         if classifier:
             change["classifier"] = classifier
@@ -732,12 +735,19 @@ def _patch_body(change: dict, *, rollback: bool = False) -> dict:
         body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
     if "model_info" in change:
         if rollback:
-            info = {"max_input_tokens": change.get("previous_max_input_tokens")}
-            if change.get("previous_max_output_tokens") is not None:
-                info["max_output_tokens"] = change["previous_max_output_tokens"]
-            if change.get("previous_max_tokens") is not None:
-                info["max_tokens"] = change["previous_max_tokens"]
-            body["model_info"] = info
+            previous = change.get("previous_model_info")
+            if previous is None:
+                previous = {}
+                for key, value in (
+                    ("max_input_tokens", change.get("previous_max_input_tokens")),
+                    ("max_output_tokens", change.get("previous_max_output_tokens")),
+                    ("max_tokens", change.get("previous_max_tokens")),
+                ):
+                    if value is not None:
+                        previous[key] = value
+            body["model_info"] = {
+                key: previous.get(key) for key in change["model_info"]
+            }
         else:
             body["model_info"] = change["model_info"]
     return body
@@ -793,20 +803,129 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
     return drift
 
 
-def apply(
-    client,
-    changes: list[dict],
-    *,
-    verify_delays: tuple[float, ...] | None = None,
-    sleep=time.sleep,
-):
-    """Patch every changed router, then re-read and verify; roll back on drift.
+def _receipt_write(path, changes: list[dict]) -> None:
+    """Create, but never replace, the recovery receipt."""
+    receipt = {"schema": 1, "changes": copy.deepcopy(changes)}
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.",
+                                         delete=False) as stream:
+            staged = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(staged, target)
+        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
-    LiteLLM's model update endpoint merges ``model_info`` and ignores omitted
-    fields; it has no supported field-removal operation. Refuse a new output cap
-    when none existed before, because a failed multi-change apply could not
-    restore the absent field truthfully.
+
+def _receipt_load(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8") as stream:
+        value = json.load(stream)
+    return value.get("changes") or []
+
+
+def _same_state(change: dict, row: dict) -> bool:
+    """Verify every field this change can restore, per target."""
+    if not row:
+        return False
+    if "model_info" in change:
+        expected = change.get("previous_model_info")
+        if expected is None:
+            expected = {"max_input_tokens": change.get("previous_max_input_tokens")}
+        expected = {**dict.fromkeys(change["model_info"]), **expected}
+        actual = row.get("model_info") or {}
+        if any(actual.get(key) != value for key, value in expected.items()):
+            return False
+    if "config" in change:
+        actual = (row.get("litellm_params") or {}).get("complexity_router_config", {})
+        expected = (change.get("previous") or {}).get("complexity_router_config", {})
+        if actual != expected:
+            return False
+    return True
+
+
+def _patch_ok(result) -> bool:
+    """Treat transport and gateway error payloads as failed writes."""
+    return not (isinstance(result, dict) and result.get("error_status") is not None)
+
+
+def _rollback(client, changes: list[dict], *, recovery: bool = False) -> bool:
+    """Compensate deployments by id; recovery refuses unrelated current states."""
+    complete = True
+    for change in reversed(changes):
+        if recovery:
+            try:
+                rows = client.get("/model/info").get("data", [])
+                got = next((row for row in rows
+                            if (row.get("model_info") or {}).get("id") == change["id"]), {})
+                if _same_state(change, got):
+                    continue
+                intended = _patch_body(change)
+                if not got or any(
+                    (got.get(section) or {}).get(key) != value
+                    for section, fields in intended.items()
+                    for key, value in fields.items()
+                ):
+                    return False
+            except Exception:
+                return False
+        rollback_ok = True
+        try:
+            rollback_ok = _patch_ok(client.patch(
+                f"/model/{change['id']}/update", _patch_body(change, rollback=True)
+            ))
+        except Exception:
+            rollback_ok = False
+        if not rollback_ok:
+            complete = False
+        try:
+            rows = client.get("/model/info").get("data", [])
+            got = next((row for row in rows
+                        if (row.get("model_info") or {}).get("id") == change["id"]), {})
+            if not rollback_ok or not _same_state(change, got):
+                complete = False
+        except Exception:
+            complete = False
+    return complete
+
+
+def apply(client, changes: list[dict], recovery_receipt=None,
+          *, verify_delays: tuple[float, ...] | None = None,
+          sleep=time.sleep):
+    """Persist rollback intent before patching; clear only after verified completion.
+
+    Every failure path compensates applied changes in reverse order, verifies
+    each deployment back to its exact previous state, and raises
+    ``rollback_incomplete`` when compensation is not provably restored — never
+    ``rolled back``. Rollback intent is persisted as a create-only receipt so
+    the next tick can replay it.
     """
+    receipt = Path(recovery_receipt) if recovery_receipt is not None else None
+    if receipt is not None:
+        pending = _receipt_load(receipt)
+        if pending:
+            if not _rollback(client, pending, recovery=True):
+                raise RuntimeError("recovery_incomplete")
+            receipt.unlink(missing_ok=True)
+    if not changes:
+        return
+    if receipt is not None:
+        _receipt_write(receipt, changes)
+
+    applied = []
+    compensation = changes if receipt is not None else applied
     for change in changes:
         if (
             "model_info" in change
@@ -816,15 +935,22 @@ def apply(
             raise RuntimeError(
                 "cannot apply max_output_tokens without a supported rollback removal"
             )
-    applied: list[dict] = []
-    for change in changes:
-        result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
-        if isinstance(result, dict) and result.get("error_status") is not None:
-            for old in applied:
-                client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
+        try:
+            result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
+        except Exception as error:
+            if not _rollback(client, compensation, recovery=receipt is not None):
+                raise RuntimeError("forward patch failed; rollback_incomplete") from error
+            if receipt is not None:
+                receipt.unlink(missing_ok=True)
+            raise RuntimeError(f"forward patch failed: {error}") from error
+        if not _patch_ok(result):
+            status = result.get("error_status")
+            if not _rollback(client, compensation, recovery=receipt is not None):
+                raise RuntimeError("forward patch failed; rollback_incomplete")
+            if receipt is not None:
+                receipt.unlink(missing_ok=True)
             raise RuntimeError(
-                f"patch failed for {change['model_name']}: "
-                f"error_{result['error_status']}; rolled back"
+                f"forward patch failed: patch failed for {change['model_name']}: error_{status}"
             )
         applied.append(change)
 
@@ -840,13 +966,19 @@ def apply(
         after = {row["model_name"]: row for row in rows if isinstance(row, dict)}
         drift = _verify_drift(after, changes)
         if not drift:
-            return
+            break
         if attempt < len(delays):
             sleep(delays[attempt])
-
-    for old in changes:
-        client.patch(f"/model/{old['id']}/update", _patch_body(old, rollback=True))
-    raise RuntimeError(f"verification failed ({', '.join(drift)}); rolled back")
+    if drift:
+        if not _rollback(client, compensation, recovery=receipt is not None):
+            raise RuntimeError(
+                f"verification failed ({', '.join(drift)}); rollback_incomplete"
+            )
+        if receipt is not None:
+            receipt.unlink(missing_ok=True)
+        raise RuntimeError(f"verification failed ({', '.join(drift)}); rolled back")
+    if receipt is not None:
+        receipt.unlink(missing_ok=True)
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:
