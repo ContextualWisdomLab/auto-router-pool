@@ -18,6 +18,7 @@ from .apply import VERIFY_DELAYS
 from .cli import Settings
 from .client import Client, deployment_health, models
 from .limits import is_router
+from .operator_bans import MARKER
 from .pool import MIN_INPUT_TOKENS, row_kind
 
 MAX_TERMINAL_PROBES = 12
@@ -331,6 +332,7 @@ def choose_terminal(
     kind: str = "chat",
     catalog: dict | None = None,
     cooling: AbstractSet[str] = frozenset(),
+    banned: AbstractSet[str] = frozenset(),
 ) -> tuple[str | None, dict]:
     """Pick the last-resort model of one family, with the facts behind it."""
     facts = group_facts(rows)
@@ -345,6 +347,7 @@ def choose_terminal(
             kinds.get(name, "chat") == kind
             and usable(name, facts, kind)
             and name not in solvers
+            and name not in banned
             and name not in routers
             and not name.startswith("__")
         )
@@ -465,8 +468,10 @@ def sanitize(
     incumbent: str | None = None,
     *,
     cooling: AbstractSet[str] = frozenset(),
+    banned: AbstractSet[str] = frozenset(),
 ) -> dict:
-    """Return fallbacks with dead targets removed, one family per chain."""
+    """Return fallbacks with dead or operator-banned targets removed, one family per chain."""
+    banned = frozenset(banned or ())
     facts = group_facts(rows)
     kinds = group_kinds(rows, prices)
     aliases = alias_names(settings)
@@ -509,7 +514,7 @@ def sanitize(
     deprioritized = set(cooling or ())
     terminal, fact = choose_terminal(
         rows, prices, tier_members(rows) | aliases, incumbent,
-        catalog=prices, cooling=deprioritized,
+        catalog=prices, cooling=deprioritized, banned=banned,
     )
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
@@ -534,19 +539,19 @@ def sanitize(
     for kind in sorted(families - {"chat"}):
         chosen, _ = choose_terminal(
             rows, prices, handoff_sources | aliases, kind=kind,
-            catalog=prices, cooling=deprioritized,
+            catalog=prices, cooling=deprioritized, banned=banned,
         )
         if not chosen:
             chosen, _ = choose_terminal(
                 rows, prices, aliases, kind=kind,
-                catalog=prices, cooling=deprioritized,
+                catalog=prices, cooling=deprioritized, banned=banned,
             )
         if chosen:
             terminals[kind] = chosen
 
     wanted_chains = required(
         terminals, rows, prices, frozenset(edges),
-        catalog=prices, exclude=frozenset(aliases), cooling=deprioritized,
+        catalog=prices, exclude=frozenset(aliases) | banned, cooling=deprioritized,
     )
     # Every deployed chat group must have a way out when its own deployments
     # cool down, even if no router tier names it today. A group that exists in
@@ -559,6 +564,7 @@ def sanitize(
         if fact["total"] > 0
         and kinds.get(name, "chat") == "chat"
         and name not in aliases
+        and name not in banned
         and name not in routers
         and not name.startswith("__")
     }
@@ -595,6 +601,7 @@ def sanitize(
                 and name != terminal
                 and name not in existing_sources
                 and name not in missing_sources
+                and name not in banned
                 and name not in routers
                 and not name.startswith("__")
             ),
@@ -608,8 +615,8 @@ def sanitize(
         # another family do not linger.
         filtered = [
             target for target in wanted
-            if usable(target, facts, kind) and kinds.get(target, "chat") == kind
-            and target != source
+            if (usable(target, facts, kind) and target not in banned
+                and kinds.get(target, "chat") == kind and target != source)
         ]
         if not filtered and source not in terminals.values():
             filtered = [terminals[kind]] if kind in terminals else []
@@ -645,9 +652,9 @@ def sanitize(
             continue
         healthy = [
             target for target in targets
-            if usable(target, facts, kind) and target != source
-            and kinds.get(target, "chat") == kind
-            and target not in aliases
+            if (usable(target, facts, kind) and target not in banned
+                and target != source and kinds.get(target, "chat") == kind
+                and target not in aliases)
         ]
         if targets and not healthy:
             new = [fallback] if fallback else []
@@ -699,7 +706,12 @@ def seed_unblock(
         row = id_to_row.get(deployment_id)
         if not row or row["model_name"] != model_name:
             continue
-        if not (row.get("model_info") or {}).get("blocked"):
+        info = row.get("model_info") or {}
+        if not info.get("blocked"):
+            continue
+        # A stored operator marker is durable; omission from the current ban
+        # list is not an explicit unban request.
+        if info.get(MARKER):
             continue
         if any(not (r.get("model_info") or {}).get("blocked")
                for r in rows if r["model_name"] == model_name):
@@ -757,6 +769,7 @@ def _probe_live_terminal(
     *,
     health=deployment_health,
     max_probes: int = MAX_TERMINAL_PROBES,
+    banned: AbstractSet[str] = frozenset(),
 ) -> tuple[dict, list[str]]:
     """Verify the selected chat terminal answers ``ok``; skip unhealthy candidates.
 
@@ -766,7 +779,7 @@ def _probe_live_terminal(
     initial non-cooling plan if every probed candidate fails.
     """
     unhealthy: list[str] = []
-    initial = sanitize(rows, current_values, prices, cooling=cooling)
+    initial = sanitize(rows, current_values, prices, cooling=cooling, banned=banned)
     result = initial
     by_name: dict[str, list[str]] = {}
     for row in rows:
@@ -788,7 +801,7 @@ def _probe_live_terminal(
         unhealthy.append(candidate)
         result = sanitize(
             rows, current_values, prices,
-            cooling=set(cooling) | set(unhealthy),
+            cooling=set(cooling) | set(unhealthy), banned=banned,
         )
     return initial, unhealthy
 
@@ -853,7 +866,7 @@ def main(argv=None) -> int:
     )
     cooling = cooling_groups(rows, cooling_ids) | cliproxy_cooling_groups(rows, state_homes)
     result, unhealthy_skipped = _probe_live_terminal(
-        client, rows, current_values, prices, cooling
+        client, rows, current_values, prices, cooling, banned=frozenset(banned)
     )
     report = {
         "terminal": result["terminal"],

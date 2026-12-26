@@ -74,6 +74,63 @@ def test_readback_requires_every_expected_deployment_and_marker():
         operator_bans.enforce(Partial(rows), rows, {"alpha"}, apply=True)
 
 
+class Registry(Client):
+    """A gateway whose readback is a fresh copy of what the writes persisted."""
+    def __init__(self, rows, persist=True):
+        super().__init__(rows)
+        self.persist = persist
+
+    def _info(self, ident):
+        return next(r["model_info"] for r in self.rows if r["model_info"]["id"] == ident)
+
+    def post(self, path, body):
+        if self.persist and path == "/model/block":
+            self._info(body["model_id"])["blocked"] = True
+        return super().post(path, body)
+
+    def patch(self, path, body):
+        if self.persist:
+            self._info(path.split("/")[2]).update(body["model_info"])
+        return super().patch(path, body)
+
+    def get(self, path):
+        return {"data": json.loads(json.dumps(self.rows))}
+
+
+def registered_late(blocked):
+    # ``b`` is registered (by a catalogue sync) after the snapshot that held
+    # only ``a``, under another public name but the banned upstream id.
+    initial = [row("alpha", "a")]
+    persisted = [row("alpha", "a"), row("other", "b", blocked=blocked)]
+    for item in (*initial, *persisted):
+        item["model_info"]["lmstudio_model_id"] = "org/upstream"
+    return initial, persisted
+
+
+def test_a_sibling_registered_after_the_snapshot_is_banned_too():
+    for blocked, writes in ((False, ["/model/block", "/model/b/update"]),
+                            (True, ["/model/b/update"])):
+        initial, persisted = registered_late(blocked)
+        client = Registry(persisted)
+        returned = operator_bans.enforce(client, initial, {"upstream"}, apply=True)
+        late = next(r for r in returned if r["model_info"]["id"] == "b")
+        assert late["model_info"]["blocked"] and late["model_info"][operator_bans.MARKER]
+        assert [p for p, _ in client.calls][2:] == writes
+        assert len(returned) == 2
+
+
+def test_a_late_sibling_that_stays_unheld_fails_the_readback():
+    for blocked in (False, True):
+        initial, persisted = registered_late(blocked)
+        try:
+            operator_bans.enforce(Registry(persisted, persist=False), initial,
+                                  {"upstream"}, apply=True)
+        except ValueError as error:
+            assert "readback" in str(error)
+        else:
+            raise AssertionError("an unheld sibling must fail the readback")
+
+
 def test_readback_requires_manual_marker():
     rows = [row("alpha", "a")]
     class MissingMarker(Client):
@@ -81,3 +138,28 @@ def test_readback_requires_manual_marker():
             return {"data": [row("alpha", "a", blocked=True)]}
     with ExpectedError():
         operator_bans.enforce(MissingMarker(rows), rows, {"alpha"}, apply=True)
+
+
+def test_an_upstream_ban_blocks_the_registered_synced_route():
+    # The catalogue planners refuse a banned upstream id, so the route they
+    # registered before the ban must be blocked too -- and kept, not deleted.
+    for field in operator_bans.UPSTREAM_FIELDS:
+        for banned in ("org/upstream", "upstream"):
+            target, neighbour = row("public", "a"), row("other", "b")
+            target["model_info"][field] = "org/upstream"
+            neighbour["model_info"][field] = "org/upstream-extra"
+            rows = [target, neighbour]
+            client = Client(rows)
+            returned = operator_bans.enforce(client, rows, {banned}, apply=True)
+            assert len(returned) == 2
+            assert target["model_info"]["blocked"]
+            assert target["model_info"][operator_bans.MARKER]
+            assert neighbour["model_info"]["blocked"] is False
+            assert [path for path, _ in client.calls] == ["/model/block", "/model/a/update"]
+
+
+def test_only_the_credential_sync_matches_a_tagged_upstream_by_its_base():
+    rows = [row("one", "a"), row("two", "b")]
+    rows[0]["model_info"]["credential_auto_sync_model_id"] = "org/model:free"
+    rows[1]["model_info"]["lmstudio_model_id"] = "org/model:free"
+    assert operator_bans.matching(rows, {"model"}) == rows[:1]
