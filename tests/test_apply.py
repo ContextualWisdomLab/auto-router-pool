@@ -196,6 +196,39 @@ class EffortEvidenceTest(unittest.TestCase):
         # serialized text tier is unavailable, not a serialization mismatch.
         self.assertEqual(refused[0]["reason"], "no_serialized_text_tier")
 
+    def test_canonical_name_and_alias_same_rung_applies_the_router(self):
+        # A tier listing both ``nim`` and its alias ``nim-openrouter`` resolves
+        # to one canonical member, so the serializer no longer reports a change
+        # and the router update is applied (Graphify PRRT_kwDOV1FUMs7I8_-4).
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim", "high"), ("nim-openrouter", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
+
+    def test_canonical_name_and_alias_different_rungs_refuse(self):
+        # Same canonical group with two distinct solved rungs cannot serialize
+        # into one member, so the router is still refused.
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim-openrouter", "low"), ("nim", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+
 
 class MediaOnlyPlanTest(unittest.TestCase):
     """``auto`` is a chat router; a media tier never makes a map publishable."""

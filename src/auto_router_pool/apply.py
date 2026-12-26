@@ -36,6 +36,36 @@ def _refuse(refused, router: str, reason: str, **fields) -> None:
         refused.append(entry)
 
 
+def _canonical_entries(entries: list[tuple[str, str | None]]) -> list[tuple[str, str | None]]:
+    """Dedupe tier entries by canonical name, mirroring ``tiers.build``.
+
+    ``tiers.build`` publishes each tier member under its canonical
+    ``strip_routing_suffix`` name and keeps only the first occurrence, so a
+    deployment registered as both ``foo`` and ``foo-openrouter`` appears once.
+    The serialization comparison in ``plan`` must fold the same way, or a tier
+    that lists both a canonical name and its alias looks "changed" and the
+    router update is refused (ADR 0008).
+
+    When the same canonical name appears with two different solved efforts, the
+    collapse is a genuine serialization conflict: one published entry cannot
+    carry two efforts, so the comparison reports a change and the router is
+    refused instead of silently dropping a rung.
+    """
+    seen: dict[str, str | None] = {}
+    for model, effort in entries:
+        public = strip_routing_suffix(model)
+        if not public:
+            continue
+        previous = seen.get(public)
+        if previous is None:
+            seen[public] = effort
+        elif previous != effort:
+            # Same canonical group, two different solved rungs: cannot serialize
+            # both into one entry, so force a change that plan() will refuse.
+            return [(public, None)]
+    return [(name, effort or None) for name, effort in seen.items()]
+
+
 def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
     """Effort rungs each model group declares across its deployments.
 
@@ -531,7 +561,7 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
         tiers, configs = build(tier_map, native_reasoning_models=native_reasoning)
         changed_rungs = [
             tier for tier, entries in tier_map.items()
-            if [(strip_routing_suffix(model), effort or None) for model, effort in entries]
+            if _canonical_entries(entries)
             != [
                 (item["model_name"], item["litellm_params"].get("reasoning_effort"))
                 for item in configs.get(tier, [])
