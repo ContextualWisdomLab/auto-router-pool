@@ -773,3 +773,27 @@ storm.
 - Do not run `gh run watch` or `gh pr checks --watch` concurrently across agents, shells, or repositories. If a long-running watcher is necessary, serialize it: only one active watcher for the shared GitHub account.
 - Prefer spaced one-shot `gh pr checks` calls, or `gh run list` followed by `gh run view <id>` for one run's detail. `gh run view` reports a single workflow run, not the PR's whole check matrix: a single run's success must never be reported as the PR passing all checks. Coordinate polling ownership, avoid tight retry loops, and never report an in-progress check as passed.
 - Concurrent watcher traffic can trigger GitHub HTTP 403/secondary rate limits. Stop duplicate watchers, respect `Retry-After` or rate-limit reset and back off before retrying; distinguish rate limiting from authorization failure. Do not log out, rotate credentials, or re-authenticate merely because a poll returned 403.
+
+## Workstream D: Headroom balance across hosts (ADR 0019)
+
+- Headroom is the `headroom-ai` compression proxy behind the LiteLLM
+  `headroom-compression` guardrail. It is reached through the Traefik `headroom`
+  entrypoint, and the Traefik file's `headroom` service is the only inventory of
+  instances. Add or remove a host by editing that list through
+  `--headroom-servers`, not by hand and not in code.
+- `--headroom-servers ... --apply` refuses an added server that does not answer
+  `/health` as healthy and ready. It backs the file up beside itself, rewrites
+  only the server lines, and reads the list back. A removed server is never
+  checked.
+- `--headroom-check` reports health of each instance and of the entrypoint, the
+  split measured from the Traefik access log, and a `server_without_traffic`
+  problem when a listed instance gets no requests while a sibling has at least
+  20. Judge balance from this report, not from the server list.
+- `/v1/retrieve` is loopback-only in Headroom 0.43.1 and no proxy token is set, so
+  CCR retrieval does not reach any instance through Traefik. Do not report a
+  retrieval failure as a balancer fault until that is fixed.
+- The `retry` middleware is for transport failures only. It is safe here because
+  `/v1/compress` is a pure function of its body.
+- Never put a host address or a secret in the repository or in the compose
+  definition for this service. The remote container's environment holds
+  `HEADROOM_*` settings only, with no API key.
