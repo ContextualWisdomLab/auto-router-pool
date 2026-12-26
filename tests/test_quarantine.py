@@ -1593,6 +1593,21 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertEqual(probed, [])
 
+    def test_retired_alias_markers_cannot_veto_the_live_target(self):
+        owned = self._cp_row("canonical", "cp-id", "openai/upstream",
+                             extra_info={quarantine.MARKER: True})
+        for marker in (quarantine.CLIPROXY_MANUAL_BLOCK, quarantine.LIVE_FAILURE_MARKER,
+                       "foreign_blocked"):
+            with self.subTest(marker=marker):
+                retired = self._cp_row("retired", "cp-id", "openai/upstream",
+                                       extra_info={marker: True})
+                actions = quarantine.cliproxy_recovery_sweep(
+                    FakeClient(), [retired, owned], lambda mid: "ok", retired={"retired"},
+                    direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+                )
+                self.assertEqual([(a["model"], a["action"]) for a in actions],
+                                 [("canonical", "would_probe")])
+
     def test_cooldown_is_never_reset_or_reprobed_globally(self):
         rows = [self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2",
                              extra_info={quarantine.MARKER: True})]

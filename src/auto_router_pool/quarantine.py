@@ -2237,7 +2237,9 @@ def cliproxy_recovery_sweep(
             continue
         # A retired name is a redirect: ``/model/info`` repeats the target's
         # deployment under every alias source, so a retired name never vetoes
-        # the deployment by id. Only the retired row itself is skipped below.
+        # the deployment by id, even when its projection has stale markers.
+        if row.get("model_name") in retired_set:
+            continue
         if info.get(LIVE_FAILURE_MARKER) or info.get(CLIPROXY_MANUAL_BLOCK) or any(
             key.endswith("_blocked") and value
             and key not in {MARKER, TRIAGE_MARKER, BUDGET_MARKER}
