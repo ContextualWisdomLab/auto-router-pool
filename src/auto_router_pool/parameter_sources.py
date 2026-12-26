@@ -86,7 +86,19 @@ def parse_reasoning(payload, *, source: str, fetched_at: str,
 
 
 def parse(payload, *, source: str, fetched_at: str, confidence: str = "explicit") -> dict:
-    """Validate and flatten explicit supported-parameter records."""
+    """Validate an explicit parameter catalogue; never infer from ``tool_call``."""
+    # models.dev's provider -> models -> card shape has tool_call, not the
+    # supported_parameters contract.  Treat it as an unsupported source rather
+    # than silently converting a boolean into a parameter list.
+    if isinstance(payload, dict) and any(
+        isinstance(v, dict) and isinstance(v.get("models"), dict)
+        for v in payload.values()
+    ) and not any("supported_parameters" in (card or {})
+                  for provider in payload.values() if isinstance(provider, dict)
+                  if isinstance(provider.get("models"), dict)
+                  for card in provider["models"].values()
+                  if isinstance(card, dict)):
+        raise ValueError("unsupported_source_shape: models.dev tool_call is not supported_parameters")
     if isinstance(payload, dict) and isinstance(payload.get("data"), list):
         records = payload["data"]
     else:
@@ -157,6 +169,28 @@ def load(home, name: str = CACHE_NAME) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _source(url: str | None) -> str:
+    return str(url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL)
+
+
+def cache_stamp(cache: dict, source: str) -> float | None:
+    """When a cache was fetched, or ``None`` when it is not evidence for ``source``.
+
+    A cache is evidence only for the catalogue it was read from, with a
+    readable stamp and a model mapping. ``refresh`` and ``enrich`` share this
+    one verdict so a cache refresh rejects is never applied by enrich.
+    """
+    if not isinstance(cache.get("models"), dict) or cache.get("source") != source:
+        return None
+    stamp = cache.get("fetched_at")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def refresh(home, *, url: str | None = None, ttl: int | None = None,
             force: bool = False, fetcher=None, now: float | None = None,
             name: str = CACHE_NAME, parser=parse) -> dict:
@@ -165,17 +199,13 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
     old = load(home, name)
     stamp = time.time() if now is None else now
     ttl = DEFAULT_TTL_SECONDS if ttl is None else ttl
-    age = None
-    try:
-        if old.get("source") == (url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL):
-            age = stamp - datetime.datetime.fromisoformat(
-                str(old["fetched_at"]).replace("Z", "+00:00")
-            ).timestamp()
-    except (KeyError, TypeError, ValueError):
-        pass
-    if name != REASONING_CACHE_NAME and not force and age is not None and 0 <= age < ttl and isinstance(old.get("models"), dict):
+    source = _source(url)
+    # An invalid cache is neither fresh nor a stale fallback.
+    fetched = cache_stamp(old, source)
+    cache_valid = fetched is not None
+    age = stamp - fetched if cache_valid else None
+    if name != REASONING_CACHE_NAME and not force and age is not None and 0 <= age < ttl:
         return {"cached": True, "fetched_at": old["fetched_at"], "models": len(old["models"])}
-    source = str(url or os.environ.get("SUPPORTED_PARAMETERS_URL") or DEFAULT_URL)
     try:
         if fetcher:
             payload = fetcher(source)
@@ -189,6 +219,12 @@ def refresh(home, *, url: str | None = None, ttl: int | None = None,
         fetched_at = _stamp(stamp)
         models = parser(payload, source=source, fetched_at=fetched_at)
     except Exception as error:
+        # A network outage must not erase usable evidence.  Keep the old cache
+        # explicitly marked stale; malformed caches remain fail-closed.
+        if cache_valid:
+            return {"cached": True, "stale": True, "source": old.get("source"),
+                    "fetched_at": old["fetched_at"], "models": len(old["models"]),
+                    "error": str(error)[:200]}
         return {"cached": False, "error": str(error)[:200], "models": 0}
     stored = {"source": source, "fetched_at": fetched_at, "match_confidence": "explicit", "models": models}
     jsonstore.write_atomic(path, stored)
@@ -204,11 +240,12 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
         name=REASONING_CACHE_NAME, parser=parse_reasoning,
     )
     cache = load(home)
-    raw_models = cache.get("models")
-    models = raw_models if isinstance(raw_models, dict) else {}
+    models = cache["models"] if cache_stamp(cache, _source(url)) is not None else {}
     reasoning_cache = load(home, REASONING_CACHE_NAME)
-    raw_reasoning = reasoning_cache.get("models")
-    reasoning_models = raw_reasoning if isinstance(raw_reasoning, dict) else {}
+    reasoning_models = (
+        reasoning_cache["models"]
+        if cache_stamp(reasoning_cache, MODELS_DEV_URL) is not None else {}
+    )
     changes, unmatched, reasoning_unmatched, ambiguous, written = [], 0, 0, 0, {}
     coverage = {
         "registry_rows": len(rows),
@@ -297,6 +334,7 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                 allowed = catalog.reasoning_effort_allowed(
                     params, {**info, **patch}
                 )
+                failed = False
                 if identifier and apply:
                     request = {"model_info": patch}
                     if allowed is not params:
@@ -307,15 +345,18 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                         f"/model/{urllib.parse.quote(str(identifier), safe='')}/update",
                         request,
                     )
-                    if result.get("error_status") is not None:
+                    failed = not isinstance(result, dict) or result.get("error_status") is not None
+                    if failed:
+                        # The parameter backfill below is independent and still runs.
                         changes.append({"model": row.get("model_name"), "action": "failed_reasoning"})
-                        continue
-                    written.setdefault(str(identifier), set()).update(patch)
-                changes.append({"model": row.get("model_name"), "deployment": identifier,
-                                "action": "reasoning_updated" if apply else "would_update_reasoning",
-                                **patch,
-                                **({"allowed_openai_params": allowed["allowed_openai_params"]}
-                                   if allowed is not params else {})})
+                    else:
+                        written.setdefault(str(identifier), set()).update(patch)
+                if not failed:
+                    changes.append({"model": row.get("model_name"), "deployment": identifier,
+                                    "action": "reasoning_updated" if apply else "would_update_reasoning",
+                                    **patch,
+                                    **({"allowed_openai_params": allowed["allowed_openai_params"]}
+                                       if allowed is not params else {})})
         elif not reasoning_unique:
             reasoning_unmatched += 1
         if provider != "openrouter":
@@ -344,7 +385,7 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
             continue
         if apply:
             result = client.patch(f"/model/{urllib.parse.quote(str(identifier), safe='')}/update", {"model_info": patch})
-            if result.get("error_status") is not None:
+            if not isinstance(result, dict) or result.get("error_status") is not None:
                 changes.append({"model": row.get("model_name"), "action": "failed"})
                 continue
             written.setdefault(str(identifier), set()).update(patch)
