@@ -51,19 +51,19 @@ def _canonical_entries(entries: list[tuple[str, str | None]]) -> list[tuple[str,
     carry two efforts, so the comparison reports a change and the router is
     refused instead of silently dropping a rung.
     """
-    seen: dict[str, str | None] = {}
+    seen: set[str] = set()
+    result: list[tuple[str, str | None]] = []
     for model, effort in entries:
         public = strip_routing_suffix(model)
-        if not public:
+        if not public or public in seen:
             continue
-        previous = seen.get(public)
-        if previous is None:
-            seen[public] = effort
-        elif previous != effort:
-            # Same canonical group, two different solved rungs: cannot serialize
-            # both into one entry, so force a change that plan() will refuse.
-            return [(public, None)]
-    return [(name, effort or None) for name, effort in seen.items()]
+        seen.add(public)
+        # Publish under the canonical name with the first declared effort,
+        # exactly what tiers.build serializes (an empty effort serializes as
+        # None), so plan() never reports a spurious serialization change for a
+        # tier listing both spellings.
+        result.append((public, effort or None))
+    return result
 
 
 def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:

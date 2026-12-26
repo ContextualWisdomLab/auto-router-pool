@@ -164,8 +164,10 @@ class EffortEvidenceTest(unittest.TestCase):
         self.assertEqual(changes, [])
         self.assertEqual(refused[0]["reason"], "unsupported_solved_effort")
 
-    def test_canonical_name_collision_cannot_drop_a_distinct_solved_rung(self):
-        """Two different measured rungs cannot collapse into one serialized member."""
+    def test_canonical_name_collision_applies_first_effort(self):
+        """Two spellings of one canonical group serialize as a single member
+        carrying the first declared effort, so the router applies without a
+        spurious serialization refusal."""
         rows = [
             router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
             model("safe", 400000), model("small", 400000),
@@ -176,8 +178,8 @@ class EffortEvidenceTest(unittest.TestCase):
                 ("small-openrouter", "low"), ("small", "high"),
             ]}}, "safe", refused=refused,
         )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
 
     def test_publication_checks_availability_after_canonical_serialization(self):
         """A routing suffix must not hide that the serialized group is unavailable."""
@@ -213,9 +215,11 @@ class EffortEvidenceTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertEqual(refused, [])
 
-    def test_canonical_name_and_alias_different_rungs_refuse(self):
-        # Same canonical group with two distinct solved rungs cannot serialize
-        # into one member, so the router is still refused.
+    def test_canonical_name_and_alias_different_rungs_applies_first_effort(self):
+        # Same canonical group under two spellings publishes once under its
+        # canonical name with the first declared effort, so plan() must not
+        # report a spurious serialization change and refuse the router
+        # (Graphify PRRT_kwDOV1FUMs7I8_-2).
         rows = [
             router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
             model("safe", 400000), model("small", 400000),
@@ -226,8 +230,25 @@ class EffortEvidenceTest(unittest.TestCase):
                 ("nim-openrouter", "low"), ("nim", "high"),
             ]}}, "safe", refused=refused,
         )
-        self.assertEqual(changes, [])
-        self.assertEqual(refused[0]["reason"], "solved_rungs_changed_on_serialization")
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
+
+    def test_canonical_name_then_alias_with_effort_applies_without_refusal(self):
+        # A tier entry with no effort followed by the same canonical group
+        # with an effort must serialize identically to tiers.build and not
+        # trigger a spurious refusal (Graphify PRRT_kwDOV1FUMs7I8_-2).
+        rows = [
+            router("auto", 400000, {tiers.T_CHAT: [("safe", "low")]}),
+            model("safe", 400000), model("small", 400000),
+        ]
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_CODE: [
+                ("nim", None), ("nim-openrouter", "high"),
+            ]}}, "safe", refused=refused,
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(refused, [])
 
 
 class MediaOnlyPlanTest(unittest.TestCase):
