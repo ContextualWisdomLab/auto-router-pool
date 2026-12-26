@@ -200,6 +200,64 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(ledger["a"]["reason"], "tool_probe_404")
         self.assertTrue(report["coverage"]["complete"])
 
+    def test_a_confirmed_404_records_the_withdrawn_route(self):
+        rows = [row("a", "dep-a", route="openrouter/vendor/a")]
+        with TemporaryDirectory() as home:
+            tool_verify.verify(
+                FakeClient(), rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(ledger["a"]["routes"], ["openrouter/vendor/a"])
+
+    def test_a_model_gone_400_is_a_withdrawal(self):
+        # SOUL item 2: a 400 that rejects the model id itself is the same
+        # withdrawal a 404 states, confirmed and recorded the same way.
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_400",
+                    "cause": "model_not_found",
+                }}),
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(len(report["removed"]), 1)
+        client.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
+        self.assertEqual(ledger["a"]["reason"], "tool_probe_404")
+
+    def test_a_litellm_block_condition_400_is_never_removed(self):
+        # SOUL item 2 exception: LiteLLM's own "no healthy deployments" 400 is
+        # router state, not a withdrawn model.
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "litellm_block_condition",
+                    "cause": "no_healthy_deployment",
+                }}),
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(report["would_remove"], [])
+        self.assertEqual(report["removed"], [])
+        client.post.assert_not_called()
+        self.assertEqual(ledger, {})
+
+    def test_a_plain_400_tool_denial_is_not_a_withdrawal(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient([row("a", "dep-a", **verified("unsupported"))])
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {"status": "unsupported", "reason": "http_400"}}),
+            )
+        self.assertEqual(report["would_remove"], [])
+        client.post.assert_not_called()
+
     def test_a_404_that_recovers_on_confirmation_is_not_deleted(self):
         calls = {"n": 0}
 
@@ -437,6 +495,292 @@ class PreviewOverlaySharedDeploymentIdTest(unittest.TestCase):
         self.assertEqual(evidence["alias-group"], 1.0)
 
 
+class PR185ReviewFixesTest(unittest.TestCase):
+    def test_field_does_not_exist_400_is_not_classified_as_model_gone(self):
+        from auto_router_pool import client as client_mod
+
+        class FakeClient:
+            def post(self, path, body, timeout=None):
+                return {
+                    "error_status": 400,
+                    "error_body": {
+                        "error": {
+                            "message": (
+                                "The field 'tool_choice' does not exist "
+                                "for this model; tools are not supported"
+                            )
+                        },
+                    },
+                }
+
+            def post_with_headers(self, path, body, timeout=None):
+                return self.post(path, body, timeout), {}
+
+        answer = client_mod.probe_tool_roundtrip(FakeClient(), "field-reject")
+        self.assertNotEqual(answer.get("cause"), "model_not_found")
+        self.assertEqual(answer["status"], "unsupported")
+
+    def test_record_removed_waits_for_confirmed_readback(self):
+        import tempfile
+        from unittest import mock
+        from auto_router_pool import catalog, tool_verify
+
+        row = {
+            "model_name": "still-live",
+            "litellm_params": {"model": "openrouter/vendor/still-live"},
+            "model_info": {"id": "dep-live", "mode": "chat"},
+        }
+        client = mock.Mock()
+        client.post.return_value = {}
+        # Readback shows dep-live is still registered -> must NOT record in removal ledger.
+        client.get.return_value = {"data": [row]}
+        with tempfile.TemporaryDirectory() as home:
+            result = tool_verify.verify(
+                client,
+                [row],
+                Path(home),
+                apply=True,
+                workers=1,
+                probe=lambda _c, _m: {
+                    "status": "unknown",
+                    "verified": False,
+                    "reason": "http_404",
+                    "cause": "model_not_found",
+                    "served": "dep-live",
+                    "fallbacks": "0",
+                },
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(result["removed"], [])
+        self.assertNotIn("still-live", ledger)
+
+    def test_parameter_does_not_exist_with_leading_model_word_is_not_withdrawal(self):
+        from auto_router_pool import client as client_mod
+
+        class FakeClient:
+            def post_with_headers(self, _path, _body, timeout=None):
+                return (
+                    {
+                        "error_status": 400,
+                        "error_body": (
+                            "For this model the field 'tool_choice' does not exist; "
+                            "tools are not supported"
+                        ),
+                    },
+                    {},
+                )
+
+        answer = client_mod.probe_tool_roundtrip(FakeClient(), "field-reject-2")
+        self.assertNotEqual(answer.get("cause"), "model_not_found")
+        self.assertEqual(answer["status"], "unsupported")
+        self.assertFalse(client_mod._is_model_gone_message("invalid model parameter: tool_choice is not supported"))
+        self.assertFalse(client_mod._is_model_gone_message("model 'tool_choice' does not exist"))
+        self.assertFalse(client_mod._is_model_gone_message("model 'temperature' does not exist"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model: gpt-4-gone"))
+        self.assertTrue(client_mod._is_model_gone_message("the model 'gpt-4-gone' does not exist"))
+
+    def test_http_422_model_not_found_is_treated_as_withdrawal(self):
+        from auto_router_pool import tool_verify
+
+        self.assertTrue(tool_verify._missing({
+            "status": "unknown",
+            "reason": "http_422",
+            "cause": "model_not_found",
+        }))
+        self.assertFalse(tool_verify._missing({
+            "status": "unknown",
+            "reason": "http_422",
+            "cause": "client_parameter_incompatible",
+        }))
+
+    def test_readback_failure_retries_and_preserves_withdrawal_in_ledger(self):
+        import tempfile
+        from unittest import mock
+        from auto_router_pool import catalog, tool_verify
+
+        row = {
+            "model_name": "gone-readback-fail",
+            "litellm_params": {"model": "openrouter/vendor/gone-readback-fail"},
+            "model_info": {"id": "dep-gone-rb", "mode": "chat"},
+        }
+        # Case 1: transient readback error recovers on second attempt.
+        client_recover = mock.Mock()
+        client_recover.post.return_value = {}
+        client_recover.get.side_effect = [{"error_status": 502}, {"data": []}]
+        with tempfile.TemporaryDirectory() as home:
+            result = tool_verify.verify(
+                client_recover, [row], Path(home), apply=True, workers=1,
+                probe=lambda _c, _m: {
+                    "status": "unknown", "verified": False,
+                    "reason": "http_404", "cause": "model_not_found",
+                    "served": "dep-gone-rb", "fallbacks": "0",
+                },
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual([e["deployment"] for e in result["removed"]], ["dep-gone-rb"])
+        self.assertIn("gone-readback-fail", ledger)
+
+        # Case 2: persistent readback error still records route in ledger.
+        client_fail = mock.Mock()
+        client_fail.post.return_value = {}
+        client_fail.get.return_value = {"error_status": 503}
+        with tempfile.TemporaryDirectory() as home:
+            result = tool_verify.verify(
+                client_fail, [row], Path(home), apply=True, workers=1,
+                probe=lambda _c, _m: {
+                    "status": "unknown", "verified": False,
+                    "reason": "http_422", "cause": "model_not_found",
+                    "served": "dep-gone-rb", "fallbacks": "0",
+                },
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["unresolved"], [])
+        self.assertEqual(result["remove_errors"][0]["error"], "remove_readback_failed")
+        self.assertIn("gone-readback-fail", ledger)
+        self.assertIn(
+            "openrouter/vendor/gone-readback-fail",
+            ledger["gone-readback-fail"].get("routes", []),
+        )
+
+
+
+
+class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
+    def test_connector_and_colon_param_errors_are_not_model_gone(self):
+        from auto_router_pool import client as client_mod
+        self.assertFalse(client_mod._is_model_gone_message("invalid model for function calling"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model: tool_choice is not supported"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model: 'tool_choice' is not supported"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model: gpt-99"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model."))
+
+    def test_model_ids_that_start_with_a_parameter_word_are_still_model_gone(self):
+        from auto_router_pool import client as client_mod
+        self.assertTrue(client_mod._is_model_gone_message('model "functions/custom" does not exist'))
+        self.assertTrue(client_mod._is_model_gone_message("model tool.v2 does not exist"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model functions/custom"))
+        self.assertTrue(client_mod._is_model_gone_message("invalid model: tools-pro-1"))
+        # The bare words stay parameters, including before a sentence period.
+        self.assertFalse(client_mod._is_model_gone_message("model function does not exist"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model: tool_choice."))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model for function calling"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model name is missing"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model name is required"))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model name is not supported"))
+
+    def test_a_model_id_format_complaint_is_not_model_gone(self):
+        from auto_router_pool import client as client_mod
+        for message in (
+            "invalid model id is missing",
+            "invalid model id is required",
+            "invalid model id format",
+            "invalid model id: tool_choice is not supported",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(client_mod._is_model_gone_message(message))
+        for message in (
+            "invalid model id",
+            "invalid model id: gpt-x",
+            "invalid model id 'gpt-x'",
+            "invalid model id gpt-x",
+            "model id does not exist",
+            "model id gpt-x does not exist",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(client_mod._is_model_gone_message(message))
+
+    def test_non_scalar_error_codes_are_classified_without_raising(self):
+        from auto_router_pool import client as client_mod
+
+        for value in ({"kind": "x"}, ["x"]):
+            for error_body in (
+                {"code": value, "type": value, "message": "bad request"},
+                {"error": {"code": value, "type": value, "message": "bad request"}},
+            ):
+                class Reject:
+                    def post(self, path, body, timeout=None):
+                        return {"error_status": 400, "error_body": error_body}
+
+                with self.subTest(error_body=error_body):
+                    answer = client_mod.probe_tool_roundtrip(Reject(), "gpt")
+                    self.assertEqual(answer["status"], "unsupported")
+        # A usable string beside the malformed value still decides.
+        self.assertTrue(client_mod._is_model_gone_body(
+            {"error": {"type": {"kind": "x"}, "code": "model_not_found"}}
+        ))
+
+    def test_quoted_parameter_rejection_body_is_not_model_gone(self):
+        from auto_router_pool import client as client_mod
+        body = {"error": {"message": "invalid model: 'tool_choice' is not supported for \"gpt\""}}
+        # str(dict) escapes the quote; the decision must read the message itself.
+        self.assertFalse(client_mod._is_model_gone_body(body))
+        self.assertTrue(client_mod._is_model_gone_body(
+            {"error": {"message": "bad request", "code": "model_not_found"}}
+        ))
+        self.assertTrue(client_mod._is_model_gone_body(
+            {"error": {"message": "unknown provider for model grok-3"}}
+        ))
+
+    def test_quoted_parameter_rejection_never_reaches_the_removal_path(self):
+        from auto_router_pool import client as client_mod
+
+        class Reject:
+            def post(self, path, body, timeout=None):
+                return {"error_status": 400, "error_body": {"error": {
+                    "message": "invalid model: 'tool_choice' is not supported for \"gpt\"",
+                }}}
+
+        answer = client_mod.probe_tool_roundtrip(Reject(), "gpt")
+        self.assertNotEqual(answer.get("cause"), "model_not_found")
+
+    def test_error_message_extracts_nested_detail_strings_not_their_repr(self):
+        from auto_router_pool import client as client_mod
+        # A parameter rejection nested in detail[].msg must not read as a
+        # withdrawal just because Python escapes the quotes on str().
+        body = {"detail": [{"msg": "invalid model: 'tool_choice' is not supported for \"gpt\""}]}
+        self.assertEqual(
+            client_mod.error_message(body),
+            "invalid model: 'tool_choice' is not supported for \"gpt\"",
+        )
+        self.assertFalse(client_mod._is_model_gone_body(body))
+        # A real withdrawal in a nested detail field still withdraws.
+        body2 = {"detail": [{"message": "model_not_found"}]}
+        self.assertTrue(client_mod._is_model_gone_body(body2))
+
+    def test_stale_readback_sleeps_between_retries_and_reports_stale_error(self):
+        rows = [{
+            "model_name": "stale",
+            "litellm_params": {"model": "openrouter/vendor/stale"},
+            "model_info": {"id": "dep-stale", "mode": "chat"},
+        }]
+        slept = []
+
+        class StaleClient:
+            def post(self, path, body):
+                return {}
+            def get(self, path):
+                if path == "/model/info":
+                    return {"data": rows}
+                return {}
+
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                StaleClient(), rows, Path(home), workers=1, apply=True,
+                probe=lambda _c, _m: {"status": "unknown", "verified": False, "reason": "http_404", "cause": "model_not_found", "served": "dep-stale", "fallbacks": "0"},
+                verify_delays=(0.1, 0.2),
+                sleep=slept.append,
+            )
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(slept, [0.1, 0.2])
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(ledger, {})
+        self.assertTrue(
+            any(err.get("error") == "remove_readback_stale" and "dep-stale" in err.get("deployments", [])
+                for err in report["remove_errors"])
+        )
+
+
 class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
         rows = [
@@ -488,6 +832,7 @@ class PreviewEvidenceTest(unittest.TestCase):
         self.assertEqual(evidence["unsupported"], 0.0)
         self.assertIsNone(evidence["unknown"])
         self.assertIsNone(evidence["advertised"])
+
 
 if __name__ == "__main__":
     unittest.main()
