@@ -1,7 +1,47 @@
+import copy
 import json
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from auto_router_pool import quarantine
+
+try:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    _HAS_HYPOTHESIS = True
+except ImportError:  # pragma: no cover - the property test is skipped without it
+    given = settings = st = None
+    _HAS_HYPOTHESIS = False
+
+
+class GatewayClient:
+    """A fake gateway that merges a PATCH the way LiteLLM does: None is dropped.
+
+    It keeps its own copy of the registry, so what the sweep believes in memory
+    and what the gateway stored can be compared.
+    """
+
+    def __init__(self, rows):
+        self.rows = copy.deepcopy(rows)
+        self.calls = []
+
+    def post(self, path, body, timeout=None):
+        self.calls.append(("POST", path, body))
+        for row in self.rows:
+            info = row["model_info"]
+            if info.get("id") == body.get("model_id"):
+                info["blocked"] = path == "/model/block"
+        return {}
+
+    def patch(self, path, body):
+        self.calls.append(("PATCH", path, body))
+        deployment = path.split("/")[2]
+        for row in self.rows:
+            if row["model_info"].get("id") == deployment:
+                row["model_info"].update(
+                    {k: v for k, v in body["model_info"].items() if v is not None}
+                )
+        return {}
 
 
 class FakeClient:
@@ -663,27 +703,283 @@ class BlockedRecoverySweepTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertTrue(all(r["model_info"]["blocked"] for r in (manual, budget, banned)))
 
-    def test_a_wrongly_blocked_live_failure_deployment_recovers_on_healthy_probe(self):
-        stale = row("a", "1", blocked=True)
-        stale["model_info"].update({
+    # A live-failure block records a real-traffic failure. A 1-token probe
+    # answering ``ok`` is the very condition that block exists to outlast (the
+    # request that passes the probe is the one that fails mid-stream), so the
+    # probe may lift it only once ``LIVE_FAILURE_RETRY_HOURS`` has elapsed, the
+    # same rule ``live_failure_sweep`` applies. Live evidence 2026-12-22:
+    # inkling-2-small was blocked 17:43, 18:44 and 19:17 and re-admitted by the
+    # next ``blocked_recovery_sweep`` each time.
+    NOW = datetime(2026, 12, 22, 19, 17, tzinfo=timezone.utc)
+
+    def live_failure_row(self, blocked_at, mid="1"):
+        blocked = row("a", mid, blocked=True)
+        blocked["model_info"].update({
             quarantine.LIVE_FAILURE_MARKER: True,
-            quarantine.LIVE_FAILURE_AT: "2026-12-16T10:42:26Z",
-            quarantine.LIVE_FAILURE_REASON: "anthropic_messages:12/12",
+            quarantine.LIVE_FAILURE_AT: blocked_at,
+            quarantine.LIVE_FAILURE_REASON: "anthropic_messages:13/13",
         })
+        return blocked
+
+    def test_a_live_failure_block_survives_a_healthy_probe_inside_the_window(self):
+        blocked_at = (self.NOW - timedelta(minutes=34)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        blocked = self.live_failure_row(blocked_at)
+        client = FakeClient()
+        probed = []
+
+        def healthy(mid):
+            probed.append(mid)
+            return "ok"
+
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], healthy, apply=True, now=self.NOW
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(probed, [])
+        self.assertEqual(client.calls, [])
+        self.assertTrue(blocked["model_info"]["blocked"])
+        self.assertTrue(blocked["model_info"][quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual(blocked["model_info"][quarantine.LIVE_FAILURE_AT], blocked_at)
+
+    def test_the_window_closes_at_the_same_instant_live_failure_sweep_lifts_it(self):
+        retry = timedelta(hours=quarantine.LIVE_FAILURE_RETRY_HOURS)
+        just_inside = (self.NOW - retry + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exactly_elapsed = (self.NOW - retry).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inside = self.live_failure_row(just_inside, "inside")
+        elapsed = self.live_failure_row(exactly_elapsed, "elapsed")
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [inside, elapsed], lambda _: "ok", apply=True, now=self.NOW
+        )
+        self.assertEqual([a["deployment"] for a in actions], ["elapsed"])
+        self.assertTrue(inside["model_info"]["blocked"])
+        lifted = quarantine.live_failure_sweep(
+            FakeClient(), [self.live_failure_row(exactly_elapsed, "again")], [], [],
+            apply=True, now=self.NOW,
+        )
+        self.assertEqual([a["deployment"] for a in lifted], ["again"])
+
+    def test_a_wrongly_blocked_live_failure_deployment_recovers_after_the_window(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
         client = FakeClient()
         actions = quarantine.blocked_recovery_sweep(
-            client, [stale], lambda _: "ok", apply=True
+            client, [stale], lambda _: "ok", apply=True, now=self.NOW
         )
         self.assertEqual([item["action"] for item in actions], ["unblocked"])
         self.assertFalse(stale["model_info"]["blocked"])
         self.assertFalse(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
-        self.assertIsNone(stale["model_info"][quarantine.LIVE_FAILURE_AT])
+        self.assertEqual(stale["model_info"][quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stale["model_info"][quarantine.LIVE_FAILURE_REASON], "")
         posts = [call for call in client.calls if call[0] == "POST"]
         patches = [call for call in client.calls if call[0] == "PATCH"]
         self.assertEqual([call[1] for call in posts], ["/model/unblock"])
         self.assertEqual(
-            patches[0][2]["model_info"][quarantine.LIVE_FAILURE_MARKER], False
+            patches[0][2]["model_info"], quarantine.LIVE_FAILURE_CLEARED
         )
+
+    def test_a_live_failure_block_without_a_readable_time_recovers_on_a_healthy_probe(self):
+        # live_failure_sweep cannot lift a block whose time it cannot read, so the
+        # probe is the only way out; nothing proves the block is inside the window.
+        for blocked_at in (None, "", "not-a-time"):
+            blocked = self.live_failure_row(blocked_at)
+            actions = quarantine.blocked_recovery_sweep(
+                FakeClient(), [blocked], lambda _: "ok", apply=True, now=self.NOW
+            )
+            self.assertEqual([a["action"] for a in actions], ["unblocked"], blocked_at)
+
+    def test_only_a_blocked_deployment_with_an_id_is_a_recovery_candidate(self):
+        live = row("a", "live")
+        no_id = row("a", "x", blocked=True)
+        del no_id["model_info"]["id"]
+        probed = []
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [live, no_id], lambda mid: probed.append(mid) or "ok",
+            apply=True, now=self.NOW,
+        )
+        self.assertEqual((actions, probed), ([], []))
+
+    def test_live_failure_sweep_cannot_lift_a_block_it_cannot_date(self):
+        # This is why recovery must own the undated case.
+        for blocked_at in (None, "not-a-time"):
+            undated = self.live_failure_row(blocked_at)
+            self.assertEqual(
+                quarantine.live_failure_sweep(
+                    FakeClient(), [undated], [], [], apply=True, now=self.NOW
+                ),
+                [],
+            )
+            self.assertTrue(undated["model_info"]["blocked"])
+        no_id = self.live_failure_row("2026-12-16T10:42:26Z")
+        del no_id["model_info"]["id"]
+        self.assertEqual(
+            quarantine.live_failure_sweep(
+                FakeClient(), [no_id], [], [], apply=True, now=self.NOW
+            ),
+            [],
+        )
+
+    def test_an_unhealthy_probe_never_lifts_a_live_failure_block(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [stale], lambda _: "rate_limited", apply=True, now=self.NOW
+        )
+        self.assertEqual(actions, [])
+        self.assertTrue(stale["model_info"]["blocked"])
+        self.assertTrue(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
+
+    def test_a_naive_clock_is_read_as_utc(self):
+        blocked_at = (self.NOW - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        blocked = self.live_failure_row(blocked_at)
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [blocked], lambda _: "ok", apply=True,
+            now=self.NOW.replace(tzinfo=None),
+        )
+        self.assertEqual(actions, [])
+
+    def test_the_default_clock_keeps_a_block_made_just_now(self):
+        blocked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        blocked = self.live_failure_row(blocked_at)
+        self.assertEqual(
+            quarantine.blocked_recovery_sweep(
+                FakeClient(), [blocked], lambda _: "ok", apply=True
+            ),
+            [],
+        )
+
+    def test_recovery_leaves_no_live_failure_reason_or_time_in_the_registry(self):
+        # LiteLLM merges a PATCH with ``exclude_none=True``: a None is dropped, so
+        # clearing a field with None left it in the registry (50 rows, 26 of them
+        # unblocked, on 2026-12-22). The cleared value must be one it keeps.
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+        gateway = GatewayClient([stale])
+        quarantine.blocked_recovery_sweep(
+            gateway, [stale], lambda _: "ok", apply=True, now=self.NOW
+        )
+        stored = gateway.rows[0]["model_info"]
+        self.assertFalse(stored["blocked"])
+        self.assertFalse(stored[quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_REASON], "")
+        for call in gateway.calls:
+            if call[0] == "PATCH":
+                self.assertNotIn(None, call[2]["model_info"].values())
+
+    def test_recovery_also_clears_fields_an_earlier_none_write_left_behind(self):
+        leftover = row("a", "1", blocked=True)
+        leftover["model_info"].update({
+            quarantine.LIVE_FAILURE_MARKER: False,
+            quarantine.LIVE_FAILURE_AT: "2026-12-16T10:42:26Z",
+            quarantine.LIVE_FAILURE_REASON: "anthropic_messages:12/12",
+        })
+        gateway = GatewayClient([leftover])
+        actions = quarantine.blocked_recovery_sweep(
+            gateway, [leftover], lambda _: "ok", apply=True, now=self.NOW
+        )
+        self.assertEqual([a["action"] for a in actions], ["unblocked"])
+        stored = gateway.rows[0]["model_info"]
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_REASON], "")
+
+    def test_a_preview_reports_the_recovery_and_writes_nothing(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=False, now=self.NOW
+        )
+        self.assertEqual([a["action"] for a in actions], ["unblocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_a_refused_unblock_is_reported_and_keeps_the_live_failure_fields(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+
+        class Refusing(FakeClient):
+            def post(self, path, body, timeout=None):
+                super().post(path, body, timeout)
+                return {"error_status": 500}
+
+        client = Refusing()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True, now=self.NOW
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertEqual(actions[0]["detail"], "unblock_500")
+        self.assertTrue(stale["model_info"]["blocked"])
+        self.assertTrue(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual([call[0] for call in client.calls], ["POST"])
+
+    def test_a_credit_only_recovery_sends_no_live_failure_fields(self):
+        plain = row("a", "1", blocked=True)
+        plain["model_info"][quarantine.STALE_CREDIT_MARKER] = True
+        client = FakeClient()
+        quarantine.blocked_recovery_sweep(client, [plain], lambda _: "ok", apply=True)
+        patches = [call for call in client.calls if call[0] == "PATCH"]
+        self.assertEqual(patches[0][2], {"model_info": {quarantine.STALE_CREDIT_MARKER: False}})
+
+    def test_the_cooldown_sweep_clears_with_values_the_gateway_keeps(self):
+        elapsed = self.live_failure_row("2026-12-16T10:42:26Z")
+        gateway = GatewayClient([elapsed])
+        quarantine.live_failure_sweep(
+            gateway, [elapsed], [], [], apply=True, now=self.NOW
+        )
+        stored = gateway.rows[0]["model_info"]
+        self.assertFalse(stored["blocked"])
+        self.assertFalse(stored[quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_REASON], "")
+        self.assertEqual(elapsed["model_info"][quarantine.LIVE_FAILURE_AT], "")
+
+    def test_a_cleared_time_is_read_as_unknown_and_blocks_nothing_by_itself(self):
+        self.assertIsNone(quarantine._parse_iso(quarantine.LIVE_FAILURE_CLEARED[
+            quarantine.LIVE_FAILURE_AT
+        ]))
+
+    def test_readers_treat_a_cleared_live_failure_row_as_not_owned(self):
+        # pool.single_unit_groups gates on the marker, so a row cleared with
+        # False / "" reads the same as one that never carried it.
+        from auto_router_pool import pool
+
+        cleared = row("g", "cleared", blocked=True)
+        cleared["model_info"].update(quarantine.LIVE_FAILURE_CLEARED)
+        owned = row("g", "owned", blocked=True)
+        owned["model_info"][quarantine.LIVE_FAILURE_MARKER] = True
+        found = pool.single_unit_groups([row("g", "live"), cleared, owned])
+        self.assertEqual(found[0]["blocked"], 2)
+        self.assertEqual(found[0]["blocked_without_marker"], 1)
+
+
+@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis is not installed")
+class LiveFailureWindowPropertyTest(unittest.TestCase):
+    BASE = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    if _HAS_HYPOTHESIS:
+        @settings(max_examples=300, deadline=None)
+        @given(
+            block_offset=st.integers(0, 40 * 86400),
+            now_offset=st.integers(0, 40 * 86400),
+            probe=st.sampled_from(["ok", "unhealthy", "rate_limited", "unknown", "timeout"]),
+            retry_hours=st.integers(1, 72),
+        )
+        def test_a_probe_lifts_a_live_failure_block_only_after_the_window(
+            self, block_offset, now_offset, probe, retry_hours
+        ):
+            blocked_at = self.BASE + timedelta(seconds=block_offset)
+            now = self.BASE + timedelta(seconds=now_offset)
+            blocked = row("a", "1", blocked=True)
+            blocked["model_info"].update({
+                quarantine.LIVE_FAILURE_MARKER: True,
+                quarantine.LIVE_FAILURE_AT: blocked_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                quarantine.LIVE_FAILURE_REASON: "anthropic_messages:13/13",
+            })
+            actions = quarantine.blocked_recovery_sweep(
+                FakeClient(), [blocked], lambda _: probe, apply=True,
+                now=now, retry_hours=retry_hours,
+            )
+            elapsed = now - blocked_at >= timedelta(hours=retry_hours)
+            lifted = probe == "ok" and elapsed
+            self.assertEqual(bool(actions), lifted)
+            self.assertEqual(blocked["model_info"]["blocked"], not lifted)
+            # Never earlier than the sweep that owns the block would lift it.
+            if actions:
+                self.assertGreaterEqual(now - blocked_at, timedelta(hours=retry_hours))
 
 
 class SweepTest(unittest.TestCase):
