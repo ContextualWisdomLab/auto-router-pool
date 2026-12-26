@@ -572,7 +572,7 @@ def load_base_form(path, population, dimensions: dict,
             if not observed.get(name)
         ]
         additions = capture_missing(missing) if complete and missing else {}
-        if additions:
+        if additions and set(additions) == set(missing):
             updated = dict(stored)
             updated["version"] = BASE_FORM_VERSION
             updated["observed"] = {**observed, **additions}
@@ -595,9 +595,7 @@ def load_base_form(path, population, dimensions: dict,
             name in requested_fields and requested_fields[name] == field
             for name, field in stored_fields.items()
         )
-        if compatible and not complete:
-            return stored, "deferred: the population is still the routing shortlist, not the measured in-scope population"
-        if compatible and complete:
+        if compatible:
             additions = capture_missing(added)
             if set(additions) != set(added):
                 return stored, "deferred: added dimensions are not fully observed"

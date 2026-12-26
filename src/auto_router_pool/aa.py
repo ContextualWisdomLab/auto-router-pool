@@ -725,13 +725,22 @@ def get_variants(
             # rather than one of them being picked.
             def follow(target):
                 """Retry under the renamed page and alias this slug to it."""
-                _resolved[slug] = target
                 found, retry_error = get_variants(
                     target, cache, base=base, ttl=ttl, force=True, fetch=fetch,
                     current_index=current_index,
                 )
                 if retry_error is None and target in cache:
+                    _resolved[slug] = target
                     cache[slug] = {**cache[target], "resolved_slug": target}
+                else:
+                    # AA no longer publishes a page under the renamed name, so
+                    # the alias must not linger in resolved_slugs after this
+                    # re-resolution. A transient retry failure (fetch_error,
+                    # aa_ambiguous) does not prove the canonical page is gone,
+                    # so the known mapping is kept; only a confirmed absence
+                    # (no_aa_entry) drops it.
+                    if retry_error == "no_aa_entry":
+                        _resolved.pop(slug, None)
                 return found, retry_error
 
             index = model_index()
@@ -746,7 +755,7 @@ def get_variants(
                 # index may be a day old, so the slug is judged again below
                 # against a sitemap read now, like any other 404.
                 failed_rename, published, note = published, None, None
-            if published is None and isinstance(entry, dict):
+            if published is None:
                 # Absence is certified only by a sitemap read now, from the
                 # host the pages came from. The cached index above is good
                 # enough to follow a rename, but it can be a day old or the
@@ -761,20 +770,20 @@ def get_variants(
                 if current:
                     published, note = resolve_slug(slug, current)
                     if published is None:
-                        # The page is gone and AA's own current index carries
-                        # no single renamed page for it, either none or
-                        # several (``ambiguous`` is a confirmed fact about the
-                        # index, not a failed read): no page can bring this
-                        # entry to the current schema. The old numbers stay as
-                        # they were certified; the mark only settles the entry,
-                        # and a rename the stale index invented is forgotten.
-                        entry["absent_schema"] = CACHE_SCHEMA
-                        # The confirmed 404 was the refetch an upgraded entry
-                        # owed, so the debt mark no longer holds it back.
-                        entry.pop("upgraded_from", None)
-                        if failed_rename:
-                            _resolved.pop(slug, None)
-                    elif published not in (slug, failed_rename):
+                        if isinstance(entry, dict):
+                            # no page can bring this entry to the current
+                            # schema. The old numbers stay as they were
+                            # certified; the mark only settles the entry, and a
+                            # rename the stale index invented is forgotten.
+                            entry["absent_schema"] = CACHE_SCHEMA
+                            # The confirmed 404 was the refetch an upgraded
+                            # entry owed, so the debt mark no longer holds it
+                            # back.
+                            entry.pop("upgraded_from", None)
+                            if failed_rename:
+                                _resolved.pop(slug, None)
+                    elif published is not None and published not in (
+                            slug, failed_rename):
                         return follow(published)
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
