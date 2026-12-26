@@ -1453,6 +1453,16 @@ class OpenRouterStealthTest(unittest.TestCase):
             "model_info": {"id": identifier, "openrouter_stealth_id": mid, **info},
         }
 
+    def test_stealth_metadata_update_reports_the_registered_name(self):
+        existing = self.owned("stealth/tinsel-alpha", "dep-1")
+        existing["model_name"] = "tinsel-alpha-openrouter"
+        [(action, body)] = extra.plan_openrouter_stealth(
+            self.PAYLOAD, [existing], today="2026-12-08",
+        )
+        self.assertEqual(action, "update")
+        self.assertEqual(body["model_name"], existing["model_name"])
+        self.assertEqual(body["model_info"]["id"], "dep-1")
+
     def test_stealth_collision_uses_upstream_identity_not_a_counter(self):
         import re
 
@@ -2218,6 +2228,40 @@ class LmstudioNamingPreservesSuffixSeparatorsTest(unittest.TestCase):
         )
         names = [body["model_name"] for _, body in planned]
         self.assertEqual(names, ["foo__nim"])
+
+    def test_collision_name_survives_tier_serialization(self):
+        from auto_router_pool import tiers
+
+        for upstream in ("org/foo-nim", "foo-nim", "org/foo-BEDROCK-azure"):
+            with self.subTest(upstream=upstream):
+                existing = [{
+                    "model_name": "foo",
+                    "litellm_params": {"model": "lm_studio/other",
+                                       "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL},
+                    "model_info": {"id": "m1", "mode": "chat"},
+                }]
+                [(action, body)] = extra.plan_lmstudio(
+                    [{"id": upstream, "type": "llm"}], existing, "http://example.test/v1",
+                )
+                self.assertEqual(action, "create")
+                public = body["model_name"]
+                self.assertNotEqual(public, "foo")
+                published, _ = tiers.build({"SIMPLE": [(public, None)]})
+                self.assertEqual(published["SIMPLE"], [public])
+                self.assertEqual(body["litellm_params"]["model"], "lm_studio/" + upstream)
+
+    def test_an_occupied_provider_qualifier_does_not_fall_back_to_a_routing_suffix(self):
+        existing = [
+            {"model_name": name, "model_info": {"id": name},
+             "litellm_params": {"model": "lm_studio/other",
+                                "litellm_credential_name": extra.LMSTUDIO_CREDENTIAL}}
+            for name in ("nim", "lmstudio__nim")
+        ]
+        [(action, body)] = extra.plan_lmstudio(
+            [{"id": "nim", "type": "llm"}], existing, "http://example.test/v1",
+        )
+        self.assertEqual(action, "error")
+        self.assertIn("identity collision", body["detail"])
 
     def test_owned_lmstudio_name_is_preserved_on_replan(self):
         # The name the sweep already owns ('lmstudio__nim') must be kept; a

@@ -1487,7 +1487,7 @@ def _identity_name(upstream_id: str, occupied: set[str], namespace: str) -> str:
         for char in upstream_id
     )
     candidate = f"{namespace}-{encoded}"
-    if candidate in occupied:
+    if candidate in occupied or catalog.strip_routing_suffix(candidate) != candidate:
         raise ValueError(f"{namespace} public identity collision for {upstream_id}")
     return candidate
 
@@ -1665,28 +1665,17 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             collision = collision or bool(manual)
             public = preferred
             # The plain tail may deliberately join another provider's group.
-            # Never append a numeric counter (-2/-3): disambiguate colliding
-            # upstream paths with ``__`` (matching credential auto-sync) and
-            # an operation qualifier only if a mode conflict remains.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
-                # The collision name must never end in a routing suffix (nim,
-                # azure, vertex, bedrock): strip_routing_suffix would collapse
-                # it on the next sync and rewrite the registration under
-                # another group. Bare ids take '__'-qualified names that no
-                # suffix matches; slashed ids keep the hex-escaped identity,
-                # which can never collapse either.
                 if "/" in upstream_id:
-                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
-                    if (
-                        public != upstream_id.replace("/", "-")
-                        or public in catalog.ROUTING_SUFFIXES
-                    ):
+                    public = upstream_id.replace("/", "-")
+                    if catalog.strip_routing_suffix(public) != public:
                         public = upstream_id.replace("/", "__")
                 else:
-                    public = "lmstudio__" + upstream_id.rsplit("/", 1)[-1]
-                if public in by_name or public in allocated:
-                    # Even the qualified name is taken: fall back to the fully
-                    # escaped identity, and refuse if that is occupied too.
+                    public = "lmstudio__" + upstream_id
+                # A qualifier can still end in a provider suffix (org__foo-nim).
+                # Escape the full identity rather than publish a different group.
+                if (public in by_name or public in allocated
+                        or catalog.strip_routing_suffix(public) != public):
                     try:
                         public = _identity_name(
                             upstream_id, set(by_name) | allocated, "lmstudio"
@@ -3201,7 +3190,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             params = allowed
             changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
+                        {"model_name": str(previous.get("model_name") or ""),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):
