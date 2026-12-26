@@ -739,6 +739,53 @@ class MediaCapTest(unittest.TestCase):
         self.assertEqual(apply.context_cap(rows, {"T": ["chatty", "painter"]}), 400000)
 
 
+class InfeasibleSlotRefusalTest(unittest.TestCase):
+    """An unsolved classifier is refused, never published as an empty name."""
+
+    def test_empty_llm_classifier_is_refused_for_every_router(self):
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 400000)]
+        refused = {}
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}, "auto2": {tiers.T_SIMPLE: [("small", "low")]}},
+            "small", {"type": "llm", "model": None}, refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(
+            refused, {"auto": {"reason": "classifier_infeasible"},
+                      "auto2": {"reason": "classifier_infeasible"}})
+
+    def test_empty_string_llm_classifier_is_refused(self):
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 400000)]
+        refused = {}
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+            {"type": "llm", "model": ""}, refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused["auto"]["reason"], "classifier_infeasible")
+
+    def test_decision_classifier_without_model_still_refuses(self):
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 400000)]
+        refused = {}
+        changes = apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+            {"type": apply.DECISION_CLASSIFIER, "model": ""}, refused=refused,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused["auto"]["reason"], "classifier_infeasible")
+
+    def test_refusal_without_a_collector_still_writes_nothing(self):
+        rows = [router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]}),
+                model("small", 400000)]
+        self.assertEqual(apply.plan(
+            rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small",
+            {"type": "llm", "model": None},
+        ), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

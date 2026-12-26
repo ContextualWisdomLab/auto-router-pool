@@ -3109,6 +3109,14 @@ def _run_locked(args, settings: Settings) -> int:
                     extras=policies(router_map, unavailable=unavailable),
                     refused=refused_routers, unavailable=unavailable,
                 )
+                if refused_routers:
+                    # The limits are written but the routers are not: keep the
+                    # live routers and leave both markers for the next tick.
+                    replan_path.touch()
+                    print(json.dumps({
+                        **output, "changed": 0, "result": "routing_plan_infeasible",
+                    }, ensure_ascii=False))
+                    return 1
                 effective_tiers = effective_router_map(effective_rows, changes)
                 output["changed"] = len(changes)
                 if changes:
