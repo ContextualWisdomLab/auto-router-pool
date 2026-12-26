@@ -1477,7 +1477,13 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh("--apply", "--watch")
         self.assertEqual((code, output["result"], output["changed"]), (0, "applied", 0))
         self.assertEqual(self.patch_count, 1)
-        self.assertEqual(self.fallbacks, [{"other": ["keep"]}])
+        # The light tiers widen to both pool models (the price cap gives way
+        # before the quality floor), so the managed tier handoff joins them;
+        # the ``auto`` router itself still carries no group-level fallback.
+        self.assertEqual(
+            self.fallbacks, [{"other": ["keep"]}, {"pool-budget": ["pool-primary"]}],
+        )
+        self.assertFalse(any("auto" in edge for edge in self.fallbacks))
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
 
     def test_watch_reconciles_stale_tier_handoffs_without_router_changes(self):
@@ -1920,7 +1926,8 @@ class OAuthStateTest(unittest.TestCase):
 
 class OAuthQuotaStateSeparationTest(unittest.TestCase):
     def test_oauth_quota_observation_persists_independently_of_state_fingerprint(self):
-        import json, tempfile
+        import json
+        import tempfile
         from unittest import mock
         with tempfile.TemporaryDirectory() as home:
             home_path = Path(home)
@@ -1984,6 +1991,69 @@ class OAuthQuotaStateSeparationTest(unittest.TestCase):
         )
         self.assertEqual(empty_result, set())
         self.assertTrue(empty_status.get("observed"))
+
+
+class CapacityReportTest(unittest.TestCase):
+    """Usable RPM/TPM before and after a plan, over the same registry rows."""
+
+    ROWS = [
+        {"model_name": "a", "model_info": {"id": "a1", "rpm": 10, "tpm": 100},
+         "litellm_params": {"model": "openai/a", "litellm_credential_name": "k"}},
+        {"model_name": "b", "model_info": {"id": "b1", "blocked": True, "rpm": 50},
+         "litellm_params": {"model": "openai/b", "litellm_credential_name": "k"}},
+        {"model_name": "c", "model_info": {"id": "c1"},
+         "litellm_params": {"model": "openai/c", "litellm_credential_name": "k", "rpm": 7}},
+        {"model_name": "d", "model_info": {"id": "d1"},
+         "litellm_params": {"model": "openai/d", "litellm_credential_name": "k"}},
+    ]
+
+    def test_router_members_reads_every_entry_shape(self):
+        found = cli.router_members({
+            "auto": {"x": [("a", "high"), "c", {"model_name": "d"}, ("", None)]},
+            "empty": {},
+        })
+        self.assertEqual(found, {"auto": {"a", "c", "d"}, "empty": set()})
+
+    def test_group_capacity_is_per_group(self):
+        self.assertEqual(
+            cli.group_capacity(self.ROWS, ["a", "b", "c"]),
+            {"a": (10.0, 100.0), "b": (0.0, 0.0), "c": (7.0, 0.0)},
+        )
+
+    def test_cooled_deployments_add_no_capacity(self):
+        rows = cli.unavailable_rows(self.ROWS, {"a1"})
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertNotIn("blocked", self.ROWS[0]["model_info"])
+        self.assertEqual(cli.group_capacity(rows, ["a"]), {"a": (0.0, 0.0)})
+        self.assertEqual(cli.unavailable_rows(self.ROWS, ()), self.ROWS)
+
+    def test_a_policy_named_only_in_the_env_file_stops_the_run(self):
+        with TemporaryDirectory() as home:
+            env = Path(home) / "env"
+            env.write_text("AUTO_POOL_POLICY=/late.json\n", encoding="utf-8")
+            args = cli.parse_args(["--env-file", str(env), "--home", home])
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False), redirect_stdout(out):
+                os.environ.pop("AUTO_POOL_POLICY", None)
+                with mock.patch.object(cli.policy_module, "SOURCE", None):
+                    code = cli.run(args)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["error"], "policy_unloaded")
+
+    def test_before_and_after_name_blocked_and_unmeasured(self):
+        report = cli.capacity_report(
+            self.ROWS,
+            {"auto": {"t": [("b", "high"), ("d", "high")]}},
+            {"auto": {"t": [("a", "high"), ("c", "high")]}, "new": {"t": [("d", None)]}},
+        )
+        self.assertEqual(report["auto"]["before"]["rpm"], 0)
+        self.assertEqual(report["auto"]["before"]["blocked"], ["b1"])
+        self.assertEqual(report["auto"]["before"]["unmeasured"], ["d1"])
+        self.assertEqual(
+            (report["auto"]["after"]["rpm"], report["auto"]["after"]["tpm"]), (17, 100),
+        )
+        self.assertEqual(report["new"]["before"]["rpm"], 0)
+        self.assertEqual(report["new"]["after"]["unmeasured"], ["d1"])
 
 
 if __name__ == "__main__":

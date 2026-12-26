@@ -18,14 +18,18 @@ import math
 from datetime import datetime, timezone
 from typing import Any, cast
 
-WINDOW_SECONDS = 60
-# A single busy minute can be a burst on a quiet group; three minutes of traffic
-# is the smallest sample that says the rate is repeatable.
-MIN_MINUTES = 3
+from .policy import CURRENT as _POLICY
+
+# The evidence gates are configuration with documented defaults
+# (``policy.Policy``), validated when the policy is loaded.
+WINDOW_SECONDS = _POLICY.capacity_bucket_seconds
+# A single busy minute can be a burst on a quiet group; several minutes of
+# traffic is the smallest sample that says the rate is repeatable.
+MIN_MINUTES = _POLICY.capacity_min_minutes
 SUCCESS = ("success", "successful")
 # A rate is only written when the sample can carry it: below this many turns the
 # reading is evidence of use, not of capacity.
-MIN_TURNS = 20
+MIN_TURNS = _POLICY.capacity_min_turns
 
 
 def _epoch(entry: dict) -> float | None:
@@ -79,7 +83,7 @@ def _windows() -> tuple[int, ...]:
     longer windows are what a provider actually enforces when it counts a minute
     of tokens, so the same rows are read at every length and every alignment.
     """
-    return (60, 120, 300)
+    return _POLICY.capacity_windows_seconds
 
 
 def _session(entry: dict) -> str:
@@ -376,6 +380,88 @@ def router_names(rows) -> set[str]:
         str(row["model_name"])
         for row in (rows or ())
         if isinstance(row, dict) and is_router(row) and row.get("model_name")
+    }
+
+
+def _allowance_key(row: dict) -> tuple[str, str]:
+    """Which provider allowance a deployment draws on.
+
+    Two deployments that send the same upstream model through the same
+    credential (or, without a named credential, the same endpoint) share one
+    key-level rate limit, so their stated rates are the same allowance written
+    twice, not two allowances. Different credentials or different upstream
+    models are separate allowances.
+    """
+    params = row.get("litellm_params") or {}
+    credential = str(
+        params.get("litellm_credential_name") or params.get("api_base") or ""
+    )
+    return credential, str(params.get("model") or row.get("model_name") or "")
+
+
+def usable_capacity(rows, groups, headroom: float | None = None) -> dict:
+    """Total RPM and TPM a router can plan on over the groups it dispatches to.
+
+    The program is a maximisation over independent allowances::
+
+        maximise   sum over allowances a of  cap[a, f]
+        s.t.       cap[a, f] <= max stated-or-measured f over a's live deployments
+                   cap[a, f] = 0 for an allowance with no live, rated deployment
+
+    Its optimum is closed form because the allowances are independent: each
+    contributes its largest proven rate once. A blocked deployment is cooling
+    down or quarantined (the 429-aware state the quarantine and tuning passes
+    keep), so it contributes nothing. A deployment with no stated or measured
+    rate is *unmeasured*, not unlimited: it is listed in ``unmeasured`` and adds
+    zero, so the figure never exceeds what some provider has proven or stated.
+    A rate is read from ``model_info`` and from ``litellm_params``: LiteLLM
+    enforces either as the deployment's ceiling, so when both state one the
+    smaller is the one that binds. Blocked and unmeasured deployments are
+    listed by id, so the report names them.
+    ``headroom`` (``policy.capacity_headroom``) scales the total and rounds
+    down, because a planning figure above a proven rate is a self-inflicted 429.
+    """
+    headroom = _POLICY.capacity_headroom if headroom is None else float(headroom)
+    wanted = set(groups or ())
+    best: dict[tuple[str, str], dict[str, float]] = {}
+    unmeasured: list[str] = []
+    blocked: list[str] = []
+    for row in rows or ():
+        if not isinstance(row, dict) or is_router(row):
+            continue
+        if row.get("model_name") not in wanted:
+            continue
+        info = row.get("model_info") or {}
+        params = row.get("litellm_params") or {}
+        identity = str(info.get("id") or row.get("model_name"))
+        if info.get("blocked") or params.get("blocked"):
+            blocked.append(identity)
+            continue
+        key = _allowance_key(row)
+        rated = False
+        for field in ("rpm", "tpm"):
+            stated = [
+                float(value) for value in (info.get(field), params.get(field))
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > 0
+            ]
+            if not stated:
+                continue
+            rated = True
+            slot = best.setdefault(key, {"rpm": 0.0, "tpm": 0.0})
+            slot[field] = max(slot[field], min(stated))
+        if not rated:
+            unmeasured.append(identity)
+    total = {
+        field: sum(slot[field] for slot in best.values()) for field in ("rpm", "tpm")
+    }
+    return {
+        "rpm": int(math.floor(total["rpm"] * headroom)),
+        "tpm": int(math.floor(total["tpm"] * headroom)),
+        "allowances": len(best),
+        "blocked": sorted(blocked),
+        "unmeasured": sorted(unmeasured),
+        "headroom": headroom,
     }
 
 

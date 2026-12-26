@@ -699,6 +699,54 @@ answers at once. It is marked `upgraded_from` and owes one refetch for the rows
 the old parser dropped, paid `aa.UPGRADE_REFETCH_PER_TICK` pages per tick,
 oldest first: a schema bump that refetches every page in one tick is an AA fetch
 storm.
+
+## Workstream B: a short tier widens by a reported relaxation, bounded below
+
+A tier shorter than `policy.tier_min_members` is no longer withheld outright.
+`assign.relax_members` restates the tier as one elastic MILP
+(`optimize.relax_membership`) and gives way in a fixed, reported order: the
+score cell's ceiling first, then the tier's price-per-index cap (cost policy),
+then the quality floor. Every relaxation lands in the plan's
+`tier_relaxations` with its amount; a shortfall nothing can close is
+`unrelaxable` and names the safety rule that caused it.
+
+- **Safety rows are never relaxed.** Contract rejection, `availability_zero`,
+  unsupported effort, a missing measurement and an operator `quality_floors`
+  value are banned columns. A member the strict program admitted is `fixed`
+  and keeps its rung.
+- **A floor relaxes only down to the next measured anchor below it.**
+  `tiers._cut_floor_below` gives a bound of zero when no anchor is below (the
+  budget tier is the pool's bottom). An unbounded slack admitted a 40-point
+  model into a 90-point tier in the first draft. The frontier counts an anchor
+  *equal* to its floor as the tier beneath (`inclusive=True`): on a two-model
+  roster the premium anchor equals the frontier floor, and the strict-below
+  rule let the budget model fall through into the frontier.
+- **The strict cell is unchanged.** The draft also moved every tier's ceiling
+  to the next stronger anchor, which widened tiers that were not short and
+  reported nothing. The ceiling stays `floor + _score_spread`; only a short
+  tier widens, and only through the relaxation report.
+- **Thresholds live in `policy.py`.** `$AUTO_POOL_POLICY` names a JSON file;
+  unknown keys and invalid values raise `PolicyError` with the field name.
+  `tests/test_policy.py` parses `assign`, `tiers` and `optimize` and fails on a
+  numeric threshold literal (module constant, `band=`-style keyword or default,
+  or comparison). Binary rounding (`> 0.5`) and the MILP status code are the
+  only allowed literals.
+- **A deployment's rate may sit on `litellm_params`.** LiteLLM enforces
+  `rpm`/`tpm` from either `model_info` or `litellm_params`. Reading only
+  `model_info` reported 0 RPM for the live tier members, whose only RPM
+  (nemotron, 20 and 40) is on `litellm_params`. `limits.usable_capacity` reads
+  both, counts one shared allowance (same credential or endpoint plus the same
+  upstream model) once, and names blocked and unmeasured deployments by id.
+  The plan reports the figure per router `before` (live map) and `after`
+  (planned map).
+- **A widened tier gets the normal managed handoff.** With two members,
+  `ensure_tier_fallbacks` adds its leaf-group handoff between them; the `auto`
+  router itself still carries no group-level fallback.
+- **Temperature is never a tier setting.** A deployment inherits it from a
+  sibling only through `extra_catalogs.INHERIT_PARAM_FIELDS` and declares
+  support through `supported_openai_params`. `tiers.build` emits only
+  `reasoning_effort` and `allowed_openai_params`, and a test pins that.
+
 ## GitHub CLI check polling
 
 - Do not run `gh run watch` or `gh pr checks --watch` concurrently across agents, shells, or repositories. If a long-running watcher is necessary, serialize it: only one active watcher for the shared GitHub account.

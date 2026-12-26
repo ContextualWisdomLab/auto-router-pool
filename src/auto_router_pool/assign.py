@@ -1062,6 +1062,7 @@ def roles(ladders: dict, previous: dict | None = None,
         if isinstance(held.get(role), str) and held.get(role) not in excluded
     }
     def attempt(use_reserve):
+        """Solve the pool once, returning the choice and its relaxation notes."""
         notes: list[str] = []
         chosen = optimize.choose_pool(
             programs, volumes, use_reserve, detail=True, relaxed=notes, pins=pins,
@@ -1093,6 +1094,7 @@ def roles(ladders: dict, previous: dict | None = None,
         })
 
     def rebuild(role: str, **changes) -> None:
+        """Rewrite one role's program with ``changes``, keeping its bans in step."""
         spec = dict(goal_specs[role])
         spec.update(changes)
         # Reconstructing the Goal keeps its derived bans consistent with the
@@ -1108,6 +1110,7 @@ def roles(ladders: dict, previous: dict | None = None,
     pending_relaxations: list[str] = []
 
     def retry_with(note: str) -> None:
+        """Re-solve after naming a relaxation; record it only once it worked."""
         nonlocal picked
         pending_relaxations.append(note)
         picked, notes = attempt(None)
@@ -1424,6 +1427,124 @@ def members(ladders: dict, floor, mix=None, allow=None,
     return [(name, rung["effort"]) for name, rung in drawn]
 
 
+def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
+                  slack: float | dict = 0.0, ceiling=None, admit=None,
+                  unavailable=(), effort_support=None, want: int = 1,
+                  capacity=None, scale=None, fixed=(), limit=None,
+                  hard=None, free_models=()) -> dict:
+    """``members`` widened by the smallest reported relaxation, when it is short.
+
+    The columns and their bans are exactly those of ``members``: a model the
+    tier's contract rejects, a group with no live deployment, an effort the
+    provider does not support, a rung missing a required measurement and a
+    non-free rung with no measured price are fixed at zero and never relaxed
+    (they are safety rows). Index-less rungs are columns exactly when
+    ``members`` would admit them (a task-vector floor), and a free model keeps
+    the strict pass's exemption from the price cap. The relaxable rows,
+    in the order they are given up, are the score cell's ceiling, then the
+    tier's price-per-index cap (dropped as a whole, because it is cost policy),
+    then the quality floor (``optimize.relax_membership``). ``fixed`` members
+    keep the rung the unrelaxed program gave them. ``limit`` bounds each
+    floor's slack (the caller derives it from the next-lower anchor) and
+    ``hard`` names operator-declared quality floors, which are never relaxed:
+    a rung below one is a banned column. Every relaxation is in ``relaxations``
+    with its amount; a shortfall no relaxation can close is in ``unrelaxable``
+    with the safety rule that caused it.
+    """
+    asked = _vector(floor, fill=float("-inf"))
+    room = _vector(slack)
+    top = None if ceiling is None else _vector(ceiling)
+    unavailable = set(unavailable or ())
+    capacity = capacity or {}
+    free_set = set(free_models or ())
+    indexless_ok = "intel" not in asked
+
+    def columns(with_caps: bool) -> list:
+        """Every rung as a relaxation column, banned by the safety rows."""
+        out = []
+        for name, variants in sorted((ladders or {}).items()):
+            if allow and not allow(name):
+                continue
+            model_ban = None
+            if name in unavailable:
+                model_ban = "availability_zero"
+            elif admit is not None and admit(name):
+                model_ban = "contract"
+            supported = (effort_support or {}).get(name)
+            free = name in free_set
+            for rung in _rungs(variants or {}, allow_indexless=indexless_ok):
+                ban = model_ban
+                index = rung.get("index") or 0
+                if ban is None and supported is not None and rung["effort"] not in supported:
+                    ban = "unsupported_effort"
+                if ban is None and not rung.get("price_measured", True) and not free:
+                    ban = "missing_measure"
+                if ban is None:
+                    measured = _scores(rung)
+                    for dimension, value in sorted((hard or {}).items()):
+                        if dimension not in measured or measured[dimension] < value:
+                            ban = f"quality_floor:{dimension}"
+                            break
+                if ban is None and caps and not (free and index > 0) and (
+                    index <= 0 or (with_caps and not _within_caps(rung, caps))
+                ):
+                    ban = "price_cap"
+                out.append(optimize.Rung(
+                    model=name, effort=rung["effort"], scores=_scores(rung),
+                    cost=run_cost(rung, mix),
+                    capacity=tuple(capacity.get(name) or (0.0, 0.0)),
+                    banned=ban,
+                ))
+        return out
+
+    floors = {name: value for name, value in asked.items() if math.isfinite(value)}
+    report = optimize.relax_membership(
+        columns(True), floors, room, top, want=want, scale=scale, fixed=fixed,
+        limit=limit,
+    )
+    if caps and (report["unrelaxable"] or _floor_relaxed(report)):
+        # The price cap is cost policy, the floor is the quality the tier
+        # exists to buy: the cap gives way before the floor does. The uncapped
+        # program wins when it closes more of the shortfall or needs less
+        # floor slack to do it.
+        uncapped = optimize.relax_membership(
+            columns(False), floors, room, top, want=want, scale=scale, fixed=fixed,
+            limit=limit,
+        )
+
+        def rank(item):
+            """Shortfall first, then normalised floor slack."""
+            short = sum(entry.get("short_by", 0) for entry in item["unrelaxable"])
+            slack_used = sum(
+                (entry["amount"] or 0.0) / ((scale or {}).get(
+                    entry["constraint"].split(":", 1)[1]) or 1.0)
+                for entry in item["relaxations"]
+                if entry["constraint"].startswith("floor:")
+            )
+            return (short, slack_used)
+
+        if rank(uncapped) < rank(report):
+            uncapped["relaxations"].insert(0, {
+                "constraint": "price_cap",
+                "amount": None,
+                "reason": (
+                    "the tier's price-per-index cap admits too few models; it is "
+                    "cost policy and gives way before the quality floor"
+                ),
+            })
+            if uncapped["status"] == "feasible":
+                uncapped["status"] = "relaxed"
+            report = uncapped
+    return report
+
+
+def _floor_relaxed(report: dict) -> bool:
+    """Whether a relaxation report gave way on a quality floor."""
+    return any(
+        entry["constraint"].startswith("floor:") for entry in report["relaxations"]
+    )
+
+
 def _within_caps(rung: dict, caps) -> bool:
     """Both price-per-index ceilings, kept separate."""
     input_ratio, output_ratio = efficiency(rung)
@@ -1432,7 +1553,7 @@ def _within_caps(rung: dict, caps) -> bool:
 
 def place(models, ladders: dict, band=None, mix=None,
           free_models=(), dimensions=None, admit=None, excluded=None,
-          effort_support=None) -> dict:
+          effort_support=None, quality_floors=None) -> dict:
     """Frontier placement as a vector program with the roster's own floor.
 
     The tier's floor is the best measured coordinate minus one measured
@@ -1459,7 +1580,22 @@ def place(models, ladders: dict, band=None, mix=None,
     deployment is not allowed to set the target the compatible members are then
     measured against, and every rejected model is returned in ``excluded`` with
     the dimension that rejected it.
+
+    ``quality_floors`` are the operator's declared floors. Like the contract
+    they are rows of this program, not a filter on its answer: a rung that
+    lacks a measured coordinate or scores below one is a banned column, so it
+    neither sets the frontier target nor joins the placement, and its model is
+    reported in ``skipped``. Without them the placement is unchanged.
     """
+    hard = dict(quality_floors or {})
+
+    def clears(rung: dict) -> bool:
+        """Whether the rung meets every operator floor on a measured score."""
+        scores = _scores(rung)
+        return all(
+            name in scores and scores[name] >= value for name, value in hard.items()
+        )
+
     blocked = []
     if admit is not None:
         allowed = []
@@ -1504,6 +1640,7 @@ def place(models, ladders: dict, band=None, mix=None,
         rung for model in rated for rung in rungs[model]
         if all(name in _scores(rung) for name in dimensions)
         and (rung.get("price_measured", True) or model in free_set)
+        and clears(rung)
     ]
     if not candidates:
         return {**empty, "skipped": list(rated)}
@@ -1512,8 +1649,14 @@ def place(models, ladders: dict, band=None, mix=None,
         - steps.get(name, 0.0)
         for name in dimensions
     }
+    # The membership program takes the operator floors as extra coordinates at
+    # zero slack, the same rows ``derived_tiers`` gives a floored tier.
+    required = {
+        **floor,
+        **{name: max(floor.get(name, value), value) for name, value in hard.items()},
+    }
     placements = dict(members(
-        {model: ladders[model] for model in rated}, floor, mix,
+        {model: ladders[model] for model in rated}, required, mix,
         free_models=free_models,
         effort_support=effort_support,
         allow_indexless=False,

@@ -76,6 +76,17 @@ class FingerprintTest(unittest.TestCase):
             pool.fingerprint(self.rows(False), ["model-primary", "model-premium"]),
         )
 
+    def test_policy_change_changes_watch_fingerprint(self):
+        from auto_router_pool.policy import Policy
+
+        rows, names = self.rows(False), ["model-primary"]
+        previous = pool.fingerprint(rows, names)
+        with mock.patch.object(pool, "POLICY", Policy(tier_min_members=3)):
+            current = pool.fingerprint(rows, names)
+        self.assertNotEqual(current, previous)
+        # Reverting the patch restores the original digest.
+        self.assertEqual(previous, pool.fingerprint(rows, names))
+
 
 class ScoreHashTest(unittest.TestCase):
     def test_fetch_timestamp_does_not_count_as_a_score_change(self):
