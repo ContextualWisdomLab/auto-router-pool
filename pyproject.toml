@@ -10,9 +10,6 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["scipy>=1.11"]
 
-[project.optional-dependencies]
-dev = ["hypothesis>=6.168.5"]
-
 [project.scripts]
 auto-router-pool = "auto_router_pool.cli:main"
 auto-router-pool-chains = "auto_router_pool.live:main"

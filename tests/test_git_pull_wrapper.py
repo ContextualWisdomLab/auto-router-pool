@@ -151,8 +151,24 @@ class GitPullWrapperTest(unittest.TestCase):
 
         result = self.pull()
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (tracked files modified)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (tracked files modified", result.stdout)
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.head(self.work), before)
+
+    def test_an_unpushed_local_main_commit_is_a_failure(self):
+        (self.work / "README.md").write_text("local commit\n")
+        self.git("add", "README.md", cwd=self.work)
+        self.git(
+            "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-qm", "local only", cwd=self.work,
+        )
+        before = self.head(self.work)
+
+        result = self.pull()
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (main has local commits", result.stdout)
         self.assertEqual(self.installs(), [])
         self.assertEqual(self.head(self.work), before)
 
@@ -163,8 +179,8 @@ class GitPullWrapperTest(unittest.TestCase):
 
         result = self.pull()
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (checked out: feature, not main)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (checked out: feature, not main", result.stdout)
         self.assertEqual(self.installs(), [])
         self.assertEqual(self.head(self.work), before)
 

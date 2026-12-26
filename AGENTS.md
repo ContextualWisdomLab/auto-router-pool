@@ -375,11 +375,15 @@ decision is structural.
 
 ## Live refresh needs the patched checkout and verification of /model/info
 
-Edits in a workspace copy do not affect `~/auto-router-pool` or its cron job.
-`scripts/gateway-task.sh` also skips a checkout with tracked modifications, so
-an uncommitted fix is never picked up by cron. Apply the change to the live
-checkout, run maintenance and refresh with the live `.venv`, and read the live
-`auto` row from `/model/info` to prove it changed. A full refresh takes many
+Cron runs from the dedicated production checkout
+`~/auto-router-pool-production`, never from the development checkout
+`~/auto-router-pool`. Edits in a workspace copy or in the development
+checkout do not affect cron, and the development checkout may sit on any
+branch. `scripts/gateway-task.sh` refuses a production checkout with tracked
+modifications, so an uncommitted fix is never picked up by cron. Merge the
+change, let the production checkout fast-forward to it, run maintenance and
+refresh there with its `.venv`, and read the live `auto` row from
+`/model/info` to prove it changed. A full refresh takes many
 minutes and maintenance can exceed a short command timeout; run long steps in
 background, check exit status, and never treat an interrupted partial write as
 a completed apply.
@@ -421,10 +425,13 @@ focused tests. Graph output under `/tmp` is evidence only; do not commit it.
 ## Ship and keep the cron checkout clean
 
 A fix is unfinished until it is committed, pushed, opened as a reviewed PR and
-merged. `scripts/gateway-task.sh` skips a checkout with uncommitted tracked
-changes, so a dirty live checkout silently stops the scheduled refresh from
-using the fix; commit and merge the change, then verify the live row after the
-next applied refresh or maintenance run.
+merged. Cron runs only from the dedicated production checkout
+`~/auto-router-pool-production`, which nobody edits by hand and which stays
+on `main`; `scripts/gateway-task.sh` fails loudly if that checkout is off
+`main` or dirty. Never point cron back at the development checkout: on
+2026-12-26 a work-branch checkout there stopped every allocation tick for
+about 16 hours. Commit and merge the change, then verify the live row after
+the next applied refresh or maintenance run from the production checkout.
 
 ## Headroom load is balanced across hosts through Traefik
 
@@ -746,8 +753,9 @@ both Codex (`chatgpt.com/backend-api/wham/usage`) and Claude
 (`api.anthropic.com/api/oauth/usage`). When `heal_stuck_cliproxy_cooldowns`
 resets CLIProxyAPI, `--maintenance --apply` touches `auto-pool-replan-pending`
 and `--watch` bypasses its fingerprint skip so recovered models re-enter the
-pool automatically on the very next tick. Keep `~/auto-router-pool` checked out
-on `main` so cron (`scripts/gateway-task.sh`) never silently skips ticks.
+pool automatically on the very next tick. Cron runs from the dedicated
+production checkout `~/auto-router-pool-production` on `main`, so the
+development checkout's branch can never stop a tick.
 
 ## A published field name is matched by case, not spelling (ADR 0020 addendum)
 
