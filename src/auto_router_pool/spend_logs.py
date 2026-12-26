@@ -33,13 +33,21 @@ columns = (
     'completion_tokens, "startTime" AS start_time, model, model_id, '
     'model_group, metadata, status, litellm_call_id'
 )
-# ``reliability`` counts every request in the window, so it reads no
-# metadata column either: failed rows never carry one.
-if mode in ("limits", "traffic", "reliability"):
+if mode in ("limits", "traffic"):
     columns = (
         'request_id, call_type, spend, total_tokens, prompt_tokens, '
         'completion_tokens, "startTime" AS start_time, model, model_id, '
         'model_group, NULL::jsonb AS metadata, status, litellm_call_id'
+    )
+elif mode == "reliability":
+    # Quota-exhaustion evidence is read from failed rows' metadata
+    # (error_information.error_message), so keep the metadata column instead of
+    # NULLing it: NULL metadata makes ``quota_exhausted`` always False and the
+    # whole provider-risk dimension unreachable on the DB path.
+    columns = (
+        'request_id, call_type, spend, total_tokens, prompt_tokens, '
+        'completion_tokens, "startTime" AS start_time, model, model_id, '
+        'model_group, metadata, status, litellm_call_id'
     )
 sql = (
     'SELECT ' + columns + ' '

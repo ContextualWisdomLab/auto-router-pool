@@ -300,6 +300,52 @@ class PoolTest(unittest.TestCase):
         )
         self.assertEqual(picked, {"primary": "live"})
 
+    def test_provider_risk_breaks_a_cost_tie_toward_the_strong_provider(self):
+        # Two models cost the same and score the same. The weak provider (risk
+        # 0, e.g. a 5-hour usage cap) is chosen only when nothing strong clears
+        # the floor at the same price: the tie-break buys the strong one.
+        tied = goal(
+            names=["kimi", "sol"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[0.0, 1.0],
+        )
+        picked = optimize.choose_pool({"primary": tied})
+        self.assertEqual(picked, {"primary": "sol"})
+
+    def test_provider_risk_never_beats_a_cheaper_model(self):
+        # Risk is a tie-break, never a gate: the weak provider stays the answer
+        # when it is the cheapest way to clear the role.
+        priced = goal(
+            names=["kimi", "sol"], in_usd=[1.0, 4.0], out_usd=[1.0, 4.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[0.0, 1.0],
+        )
+        picked = optimize.choose_pool({"primary": priced})
+        self.assertEqual(picked, {"primary": "kimi"})
+
+    def test_a_missing_risk_reading_scores_strong(self):
+        # An unmeasured provider is never punished: absence of evidence is not
+        # a weak provider, so the missing reading ties with the strong one and
+        # cost decides without a pin forcing the answer.
+        unmeasured = goal(
+            names=["new", "sol"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[None, 1.0],
+        )
+        picked = optimize.choose_pool({"primary": unmeasured})
+        self.assertEqual(picked, {"primary": "new"})
+
+    def test_unmeasured_risk_reading_beats_measured_weak_without_a_pin(self):
+        # ``None`` (unmeasured, scores strong) must win a cost tie against a
+        # measured weak provider (risk 0.0) with no pin forcing either answer.
+        unmeasured_vs_weak = goal(
+            names=["new", "kimi"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[None, 0.0],
+        )
+        picked = optimize.choose_pool({"primary": unmeasured_vs_weak})
+        self.assertEqual(picked, {"primary": "new"})
+
     def test_the_exploration_slot_takes_an_unmeasured_candidate(self):
         # The measured model is cheaper and better scored, so it would win the
         # objective; the reserve constraint is what sends the runner-up to the

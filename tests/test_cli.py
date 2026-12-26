@@ -98,7 +98,7 @@ class ExcludedModelsTest(unittest.TestCase):
 class CatalogueTest(unittest.TestCase):
     ROWS = [
         info_row("brand-2-sol"), info_row("brand-2-astra"),
-        info_row("auto"), info_row("auto-strix"), info_row("__advisor_fable"),
+        info_row("auto"), info_row("auto-security"), info_row("__advisor_fable"),
         info_row("vendor/brand-2-sol"),
     ]
 
@@ -325,7 +325,7 @@ class SelectedModelsTest(unittest.TestCase):
             {"model_name": "auto", "model_info": {},
              "litellm_params": {"complexity_router_config": {
                  "tiers": {"SIMPLE": ["budget"], "COMPLEX": ["primary", "premium"]}}}},
-            {"model_name": "auto-strix", "model_info": {},
+            {"model_name": "auto-security", "model_info": {},
              "litellm_params": {"complexity_router_config": {
                  "tiers": {"MEDIUM": ["primary"]}}}},
             info_row("plain-model"),
@@ -1487,11 +1487,11 @@ class RefreshTest(unittest.TestCase):
             code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
         self.assertTrue(any(
-            gap.get("router") == "auto-strix"
+            gap.get("router") == "auto-security"
             and gap.get("relaxed") == "task_scale_incomplete"
             for gap in output["tier_gaps"]
         ))
-        self.assertNotIn("auto-strix", output["refused_routers"])
+        self.assertNotIn("auto-security", output["refused_routers"])
         self.assertGreater(self.patch_count, 0)
 
     def test_tier_fallbacks_are_reconciled_after_the_router_plan_is_applied(self):
@@ -1811,7 +1811,7 @@ class RefreshTest(unittest.TestCase):
                 tiers_mod.T_OPS: [("pool-primary", "high")],
             },
             "auto-classify": {"MEDIUM": [("pool-budget", "high")]},
-            "auto-strix": {"MEDIUM": [("pool-primary", "medium")]},
+            "auto-security": {"MEDIUM": [("pool-primary", "medium")]},
             "auto-advisor": {"MEDIUM": [("pool-budget", "high")]},
         }
         seen_min_tiers = []

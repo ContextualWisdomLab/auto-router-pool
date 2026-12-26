@@ -103,6 +103,91 @@ class ProposeTest(unittest.TestCase):
         self.assertEqual(result["settings"]["timeout"], 1200)
 
 
+class QuotaTuneTest(unittest.TestCase):
+    """A provider quota that ran out turns into a settings change, with readback."""
+
+    class Client:
+        def __init__(self, values, fail=False):
+            self.values = dict(values)
+            self.posts = []
+            self.fail = fail
+            self.deployments = {}
+
+        def get(self, path, timeout=None) -> dict:
+            if path == "/model/info":
+                return {
+                    "data": [
+                        {
+                            "model_info": {
+                                "id": name,
+                                "num_retries": info.get("num_retries", 2),
+                                "allowed_fails": info.get("allowed_fails", 5),
+                            }
+                        }
+                        for name, info in self.deployments.items()
+                    ]
+                }
+            return {"current_values": dict(self.values)}
+
+        def post(self, path, body, timeout=None):
+            self.posts.append((path, body))
+            if self.fail:
+                return {"error_status": 500}
+            self.values.update(body["router_settings"])
+            return {"ok": True}
+
+        def patch(self, path, body, timeout=None):
+            self.posts.append((path, body))
+            if self.fail:
+                return {"error_status": 500}
+            identifier = path.strip("/").split("/")[1]
+            info = self.deployments.setdefault(identifier, {})
+            info.update(body.get("model_info", {}))
+            return {"ok": True}
+
+    def test_quota_exhaustion_scopes_the_retry_budget_to_the_spent_deployment(self):
+        # One spent provider must not strip retries from every other
+        # deployment on the router. ``kimi-1`` carries the 5-hour quota; the
+        # healthy deployment keeps its measured retry budget, and the
+        # router-wide settings are untouched because nothing else failed.
+        client = self.Client({"num_retries": 0, "allowed_fails": 1})
+        client.deployments = {
+            "kimi-1": {"num_retries": 2, "allowed_fails": 5},
+            "healthy": {"num_retries": 2, "allowed_fails": 5},
+        }
+        entries = [
+            entry(model_id="healthy") for _ in range(40)
+        ] + [
+            failed(429, "quota will reset in 2h", model_id="kimi-1")
+            for _ in range(40)
+        ]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=True)
+        self.assertTrue(report["applied"])
+        # Router-wide keys only carry measured latency settings; the retry
+        # budget is scoped to the spent deployment and never touches
+        # /config/update.
+        self.assertNotIn("num_retries", report["changes"])
+        self.assertNotIn("allowed_fails", report["changes"])
+        self.assertEqual(
+            report["per_deployment"],
+            {"kimi-1": {"num_retries": 0, "allowed_fails": 1}},
+        )
+        posts = [path for path, _ in client.posts]
+        self.assertIn("/model/kimi-1/update", posts)
+        patch_body = dict(next(body for path, body in client.posts
+                             if path == "/model/kimi-1/update"))
+        self.assertEqual(patch_body.get("model_info"), {"num_retries": 0, "allowed_fails": 1})
+
+    def test_no_quota_signal_leaves_the_retry_budget_measured(self):
+        client = self.Client({"num_retries": 0})
+        entries = [entry() for _ in range(40)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=False)
+        self.assertNotIn("num_retries", report["changes"])
+        self.assertEqual(report["evidence"]["quota_exhausted"], {})
+
+
 class ApplyTest(unittest.TestCase):
     class Client:
         def __init__(self, values, fail=False):
@@ -190,6 +275,98 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(report, {"error": "http_500"})
 
 
+class DeploymentPatchTest(unittest.TestCase):
+    def _make_client(self, failing_deployment=None):
+        class Client:
+            def __init__(self):
+                self.values = {"num_retries": 0}
+                self.posts = []
+                self.patches = []
+
+            def get(self, path, timeout=None):
+                if path.startswith("/spend/logs/v2"):
+                    raise AssertionError("logs are injected")
+                if path == "/model/info":
+                    return {"data": [
+                        {"model_info": {"id": "d1", "num_retries": 2}},
+                        {"model_info": {"id": "d2", "num_retries": 2}},
+                    ]}
+                if path == "/router/settings":
+                    return {"current_values": dict(self.values)}
+                return {}
+
+            def post(self, path, body, timeout=None):
+                self.posts.append((path, body))
+                self.values.update(body["router_settings"])
+                return {"ok": True}
+
+            def patch(self, path, body, timeout=None):
+                self.patches.append((path, body))
+                if failing_deployment and failing_deployment in path:
+                    return {"error_status": 500}
+                return {"ok": True}
+
+        return Client()
+
+    def test_failed_deployment_patch_is_not_reported_applied(self):
+        entries = [entry(model_id="d1") for _ in range(40)]
+        entries += [failed(429, "quota will reset at 17:00", model_id="d1")
+                    for _ in range(40)]
+        client = self._make_client(failing_deployment="/model/d1/update")
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=True)
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["error"], "update_failed")
+        self.assertEqual(report["status"], 500)
+        self.assertEqual(report["failed_deployment"], "d1")
+
+    def test_failed_readback_get_is_reported_not_applied(self):
+        class Client:
+            def __init__(self):
+                self.values = {"num_retries": 5}
+                self.settings_calls = 0
+                self.patches = []
+
+            def get(self, path, timeout=None):
+                if path.startswith("/spend/logs/v2"):
+                    raise AssertionError("logs are injected")
+                if path == "/model/info":
+                    # Matches deployment change exactly so the deployment
+                    # readback passes; settings readback is reached next.
+                    return {"data": [{"model_info": {"id": "d1",
+                                               "num_retries": 0,
+                                               "allowed_fails": 1}}]}
+                if path == "/router/settings":
+                    # The first call (proposal read) succeeds; the second call
+                    # (post-write readback) fails, which must be reported as
+                    # readback_failed instead of being compared as settings.
+                    self.settings_calls += 1
+                    if self.settings_calls == 1:
+                        return {"current_values": dict(self.values)}
+                    return {"error_status": 503}
+                return {}
+
+            def post(self, path, body, timeout=None):
+                self.values.update(body["router_settings"])
+                return {"ok": True}
+
+            def patch(self, path, body, timeout=None):
+                self.patches.append((path, body))
+                return {"ok": True}
+
+        entries = [entry(model_id="d1") for _ in range(40)]
+        entries += [failed(429, "quota will reset at 17:00", model_id="d1")
+                    for _ in range(40)]
+        client = Client()
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=True)
+        self.assertFalse(report["applied"])
+        self.assertEqual(report["error"], "readback_failed")
+        self.assertEqual(report["status"], 503)
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -204,6 +381,41 @@ def failed(code=None, message="", model_id="d1"):
 
 
 class FailureClassTest(unittest.TestCase):
+    def test_a_provider_quota_is_not_flakiness(self):
+        # ``You have reached your 5-hour usage limit`` is a hard usage cap:
+        # every attempt inside the window fails identically, so the row is
+        # never counted as a retryable failure.
+        rows = [entry() for _ in range(90)]
+        rows += [failed(429, "You have reached your 5-hour usage limit on this model")]
+        summary = tuning.summarise(rows)
+        self.assertEqual(summary["retryable_failures"], 0)
+        self.assertEqual(summary["permanent_failures"], 1)
+        self.assertEqual(summary["deployments"]["d1"]["quota_exhausted"], 1)
+        self.assertEqual(summary["groups"]["auto"]["quota_exhausted"], 1)
+
+    def test_a_quota_reset_wording_is_detected(self):
+        self.assertTrue(tuning.quota_exhausted(
+            failed(429, "quota will reset at 17:00")
+        ))
+        self.assertTrue(tuning.quota_exhausted(
+            failed(429, "5-hour usage limit")
+        ))
+        self.assertFalse(tuning.quota_exhausted(
+            failed(429, "rate limit exceeded, retry later")
+        ))
+
+    def test_quota_evidence_is_reported_per_deployment(self):
+        rows = [entry(model_id="healthy") for _ in range(40)]
+        rows += [entry(model_id="kimi-1", group="kimi")] * 20
+        rows += [
+            failed(429, "quota will reset in 2h", model_id="kimi-1")
+            for _ in range(20)
+        ]
+        summary = tuning.summarise(rows)
+        result = tuning.propose(summary, {})
+        self.assertEqual(result["evidence"]["quota_exhausted"], {"kimi-1": 20})
+        self.assertNotIn("healthy", result["evidence"]["quota_exhausted"])
+
     def test_a_spent_budget_does_not_buy_retries(self):
         entries = [entry() for _ in range(95)]
         entries += [failed(402, "Budget has been exceeded!") for _ in range(5)]

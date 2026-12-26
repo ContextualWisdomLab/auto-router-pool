@@ -153,7 +153,7 @@ class RedundancyTest(unittest.TestCase):
     def test_zero_quality_floor_is_preserved_against_negative_supplement(self):
         """A present zero remains a measurement when combining independent floors."""
         result = tiers.derived_tiers(
-            "auto-strix", {"SIMPLE": [("good", "max")]},
+            "auto-security", {"SIMPLE": [("good", "max")]},
             {"good": {"max": {"index": 1.0, "in": 1.0, "out": 1.0,
                                 "dims": {"code": 0.0}}},
              "low": {"max": {"index": 1.0, "in": 0.1, "out": 0.1,
@@ -250,7 +250,7 @@ class RoutersTest(unittest.TestCase):
         # and the frontier tier is withheld without a measurement to place.
         self.assertEqual(len(self.routers["auto"]), 5)
         self.assertEqual(len(self.routers["auto-classify"]), 4)
-        self.assertEqual(len(self.routers["auto-strix"]), 4)
+        self.assertEqual(len(self.routers["auto-security"]), 4)
         self.assertEqual(len(self.routers["auto-advisor"]), 4)
 
     def test_no_router_exceeds_the_engine_cap(self):
@@ -327,7 +327,7 @@ class RoutersTest(unittest.TestCase):
         # Focus templates keep their severity taxonomy and must not carry custom
         # definitions or a private prompt.
         built = tiers.policies(self.routers)
-        for name in ("auto-strix", "auto-advisor"):
+        for name in ("auto-security", "auto-advisor"):
             self.assertNotIn("tier_definitions", built[name])
             self.assertNotIn("classification_prompt", built[name])
 
@@ -336,7 +336,7 @@ class RoutersTest(unittest.TestCase):
         # which contract it receives.
         maps = {
             "my-primary": self.routers["auto"],
-            "my-focus": self.routers["auto-strix"],
+            "my-focus": self.routers["auto-security"],
         }
         built = tiers.policies(maps)
         self.assertIn("tier_definitions", built["my-primary"])
@@ -370,11 +370,11 @@ class RoutersTest(unittest.TestCase):
         )
 
     def test_focus_routers_use_the_shipped_tiers(self):
-        for name in ("auto-classify", "auto-strix", "auto-advisor"):
+        for name in ("auto-classify", "auto-security", "auto-advisor"):
             self.assertEqual(tuple(self.routers[name]), tiers.SHIPPED, name)
 
     def test_security_keeps_a_code_literate_light_tier(self):
-        simple = self.routers["auto-strix"]["SIMPLE"]
+        simple = self.routers["auto-security"]["SIMPLE"]
         self.assertEqual(simple[0], ("budget", "medium"))
         self.assertIn(("primary", "low"), simple)
 
@@ -512,8 +512,61 @@ class RoutersTest(unittest.TestCase):
         routers = tiers.routers("primary", "premium", "budget", "runner-up", ())
         self.assertNotIn(tiers.FRONTIER, routers["auto"])
         self.assertEqual(
-            routers["auto-strix"]["REASONING"][0], ("premium", "xhigh")
+            routers["auto-security"]["REASONING"][0], ("premium", "xhigh")
         )
+
+    def test_provider_risk_keeps_a_weak_provider_off_the_general_routers(self):
+        # Two rosters measure identically and cost the same. The weak provider
+        # (a 5-hour usage cap) takes the row x[m] <= 0 on every general router,
+        # so one exhausted quota cannot darken every tier of ``auto`` at once;
+        # the security router's LP weighs the same model in its objective
+        # instead of banning it, so it stays routable exactly there.
+        ladders = {
+            name: {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}
+            for name in ("kimi", "sol")
+        }
+        risk = {"kimi": 0.0, "sol": 1.0}
+        routers = tiers.routers(
+            "kimi", "kimi", "kimi", "kimi", (),
+            ladders=ladders,
+            floors={"budget": 40.0, "primary": 40.0, "premium": 40.0},
+            band=3.0,
+            provider_risk=risk, risk_cap=0.0,
+        )
+        for router in ("auto", "auto-classify", "auto-advisor"):
+            published = {
+                model
+                for entries in routers[router].values()
+                for model, _ in entries
+            }
+            self.assertEqual(published, {"sol"}, router)
+        self.assertNotEqual(routers["auto-security"], {})
+        security_members = {
+            model
+            for entries in routers["auto-security"].values()
+            for model, _ in entries
+        }
+        self.assertIn("kimi", security_members)
+
+    def test_provider_risk_with_no_weak_model_changes_nothing(self):
+        ladders = {
+            name: {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}
+            for name in ("kimi", "sol")
+        }
+        base = tiers.routers(
+            "kimi", "kimi", "kimi", "kimi", (),
+            ladders=ladders,
+            floors={"budget": 40.0, "primary": 40.0, "premium": 40.0},
+            band=3.0,
+        )
+        with_risk = tiers.routers(
+            "kimi", "kimi", "kimi", "kimi", (),
+            ladders=ladders,
+            floors={"budget": 40.0, "primary": 40.0, "premium": 40.0},
+            band=3.0,
+            provider_risk={"kimi": 1.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual(base, with_risk)
 
 
 class MediaTierTest(unittest.TestCase):

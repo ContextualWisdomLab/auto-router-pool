@@ -552,11 +552,11 @@ class ClassifierPickTest(unittest.TestCase):
     def test_classifier_demand_rpm_sums_router_groups_from_measured_limits(self):
         measured = {
             "auto": {"rpm": 367, "turns": 6979},
-            "auto-strix": {"rpm": 12, "turns": 100},
+            "auto-security": {"rpm": 12, "turns": 100},
             "gpt-6-luna": {"rpm": 200, "turns": 500},
         }
         self.assertEqual(
-            pool.classifier_demand_rpm(measured, {"auto", "auto-strix", "auto-advisor"}),
+            pool.classifier_demand_rpm(measured, {"auto", "auto-security", "auto-advisor"}),
             379.0,
         )
 
@@ -589,28 +589,28 @@ class ClassifierPickTest(unittest.TestCase):
     def test_classifier_target_routers_excludes_unmanaged_and_refused(self):
         from auto_router_pool import cli, tiers
         text_tier = next(iter(tiers.TIER_CONTRACTS["auto"]))
-        strix_tier = next(iter(tiers.TIER_CONTRACTS["auto-strix"]))
+        security_tier = next(iter(tiers.TIER_CONTRACTS["auto-security"]))
         advisor_tier = next(iter(tiers.TIER_CONTRACTS["auto-advisor"]))
         rows = [
             {"model_name": "auto", "litellm_params": {"complexity_router_config": {}}},
-            {"model_name": "auto-strix", "litellm_params": {"complexity_router_config": {}}},
+            {"model_name": "auto-security", "litellm_params": {"complexity_router_config": {}}},
             {"model_name": "smart-pool", "litellm_params": {"complexity_router_config": {}}},
         ]
         router_map = {
             "auto": {text_tier: [("m1", "low")]},
-            "auto-strix": {strix_tier: [("m1", "low")]},
+            "auto-security": {security_tier: [("m1", "low")]},
             "auto-advisor": {advisor_tier: [("m1", "low")]},
         }
         targets = cli.classifier_target_routers(
             rows,
             router_map,
-            task_anchor_gaps={"auto-strix": [strix_tier]},
-            task_ladders={"auto-strix": {}},
+            task_anchor_gaps={"auto-security": [security_tier]},
+            task_ladders={"auto-security": {}},
         )
         self.assertEqual(targets, ["auto"])
         measured = {
             "auto": {"rpm": 367, "turns": 1000},
-            "auto-strix": {"rpm": 90, "turns": 300},
+            "auto-security": {"rpm": 90, "turns": 300},
             "smart-pool": {"rpm": 4000, "turns": 9000},
         }
         self.assertEqual(pool.classifier_demand_rpm(measured, targets), 367.0)

@@ -72,6 +72,56 @@ class MultiplierTest(unittest.TestCase):
         self.assertEqual(calibrate.effort_of(row), "high")
 
 
+class QuotaRiskTest(unittest.TestCase):
+    """Provider risk measured from the spend log, not written down."""
+
+    def test_quota_exhaustion_is_reported_per_group(self):
+        class Fake:
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {
+                        "model": "kimi", "model_group": "kimi",
+                        "status": "failure",
+                        "metadata": {"error_information": {
+                            "error_code": 429,
+                            "error_message": "You have reached your 5-hour usage limit on this model",
+                        }},
+                    },
+                    {
+                        "model": "kimi", "model_group": "kimi",
+                        "status": "failure",
+                        "metadata": {"error_information": {
+                            "error_code": 429,
+                            "error_message": "rate limit exceeded",
+                        }},
+                    },
+                    {
+                        "model": "sol", "model_group": "sol",
+                        "status": "success",
+                    },
+                ]}
+
+        result = calibrate.calibrate(Fake(), min_samples=1)
+        self.assertEqual(result["quota_exhausted"], {"kimi": 1})
+
+    def test_no_quota_signal_maps_nothing(self):
+        class Fake:
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {
+                        "model": "sol", "model_group": "sol",
+                        "status": "failure",
+                        "metadata": {"error_information": {
+                            "error_code": 429,
+                            "error_message": "rate limit exceeded",
+                        }},
+                    },
+                ]}
+
+        result = calibrate.calibrate(Fake(), min_samples=1)
+        self.assertEqual(result["quota_exhausted"], {})
+
+
 class RecentTest(unittest.TestCase):
     def entry_at(self, moment):
         return {"model_group": "g", "status": "success",
@@ -184,3 +234,66 @@ class DbReliabilityTest(unittest.TestCase):
         self.assertIn("reliability", calls)
         self.assertEqual(result["groups"]["auto"]["samples"], 2)
         self.assertAlmostEqual(result["groups"]["auto"]["rate"], 0.5)
+
+class DbQuotaRiskTest(unittest.TestCase):
+    """Quota-exhaustion evidence must come from failed rows' metadata.
+
+    The DB path's reliability slice now reads the metadata column instead of
+    NULLing it, so ``quota_exhausted`` can read a failure's
+    ``error_information.error_message`` on the production path.
+    """
+
+    def test_metadata_carrying_reliability_slice_detects_quota(self):
+        from auto_router_pool import spend_logs
+
+        success = {
+            "model": "up-a", "model_group": "auto", "status": "success",
+            "completion_tokens": 10,
+        }
+        failure = {
+            "model": "up-a", "model_group": "auto", "status": "failure",
+            "metadata": {"error_information": {
+                "error_code": 429,
+                "error_message": "quota will reset at 17:00",
+            }},
+        }
+        calls = []
+
+        def fake_fetch(*args, **kwargs):
+            calls.append(kwargs.get("mode"))
+            if kwargs.get("mode") == "reliability":
+                return [success, failure]
+            return [success]
+
+        with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
+            result = calibrate.calibrate(
+                None, days=7, models=["up-a"], db="reliability"
+            )
+        self.assertEqual(result["quota_exhausted"], {"auto": 1})
+
+    def test_null_metadata_does_not_detect_quota(self):
+        from auto_router_pool import spend_logs
+
+        success = {
+            "model": "up-a", "model_group": "auto", "status": "success",
+            "completion_tokens": 10,
+        }
+        failure = {
+            "model": "up-a", "model_group": "auto", "status": "failure",
+            "metadata": None,
+        }
+        calls = []
+
+        def fake_fetch(*args, **kwargs):
+            calls.append(kwargs.get("mode"))
+            if kwargs.get("mode") == "reliability":
+                return [success, failure]
+            return [success]
+
+        with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
+            result = calibrate.calibrate(
+                None, days=7, models=["up-a"], db="reliability"
+            )
+        self.assertEqual(result["quota_exhausted"], {})
+
+

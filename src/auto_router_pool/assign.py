@@ -675,6 +675,7 @@ def roles(ladders: dict, previous: dict | None = None,
           sources: dict | None = None,
           quality_floors: dict | None = None,
           effort_support: dict | None = None,
+          provider_risk: dict | None = None,
           unavailable=(),
           required_constructs=None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
@@ -712,6 +713,13 @@ def roles(ladders: dict, previous: dict | None = None,
     it never falls back to an aggregate score or a hand-picked model. Callers
     without a contract retain the legacy all-measured-dimensions behavior and
     continue to reject index-less rungs.
+
+    ``provider_risk`` maps a model to its provider-risk score: 0 means a weak
+    provider (thin abuse monitoring or a hard usage cap such as a 5-hour
+    quota), 1 means a strong one. It is a tie-break of the same program, not a
+    gate: minimised after expected USD, so a weak model is chosen only when it
+    is the cheapest way to clear a role, and it never removes a model that no
+    stronger alternative can replace.
 
     Infeasibility is settled in a fixed, reported order by ``choose_pool``:
     dominance pairs first, then the capacity floors, then distinctness. A role
@@ -1022,6 +1030,11 @@ def roles(ladders: dict, previous: dict | None = None,
                 for name, _ in candidates
             ],
             "require_tools": bool((require_tools or {}).get(role)),
+            "risk": [
+                None if (provider_risk or {}).get(name) is None
+                else float((provider_risk or {})[name])
+                for name, _ in candidates
+            ],
             "reasoning": [
                 None if (reasoning or {}).get(name) is None
                 else float((reasoning or {})[name])
@@ -1197,7 +1210,8 @@ def roles(ladders: dict, previous: dict | None = None,
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
-            effort_support=None, allow_indexless: bool | None = None) -> list[tuple]:
+            effort_support=None, allow_indexless: bool | None = None,
+            risk=None, risk_cap: float = 0.0) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -1273,6 +1287,22 @@ def members(ladders: dict, floor, mix=None, allow=None,
                         "admitted": False,
                         "reason": "contract",
                         "reasons": list(reasons),
+                    })
+                continue
+        # A weak provider (thin abuse monitoring or a hard usage cap such as a
+        # 5-hour quota) is kept out of this tier so it cannot crowd the general
+        # pool and die on its own fallback; it still competes everywhere else,
+        # including the security tier whose LP chose it deliberately.
+        if risk is not None and risk_cap is not None:
+            model_risk = risk.get(name)
+            if model_risk is not None and model_risk <= risk_cap:
+                if excluded is not None:
+                    excluded.append({"model": name, "reasons": ["provider_risk_cap"]})
+                if report is not None:
+                    report.append({
+                        "model": name,
+                        "admitted": False,
+                        "reason": "provider_risk_cap",
                     })
                 continue
         eligible = []
@@ -1432,7 +1462,7 @@ def _within_caps(rung: dict, caps) -> bool:
 
 def place(models, ladders: dict, band=None, mix=None,
           free_models=(), dimensions=None, admit=None, excluded=None,
-          effort_support=None) -> dict:
+          effort_support=None, risk=None, risk_cap: float = 0.0) -> dict:
     """Frontier placement as a vector program with the roster's own floor.
 
     The tier's floor is the best measured coordinate minus one measured
@@ -1459,6 +1489,11 @@ def place(models, ladders: dict, band=None, mix=None,
     deployment is not allowed to set the target the compatible members are then
     measured against, and every rejected model is returned in ``excluded`` with
     the dimension that rejected it.
+
+    ``risk``/``risk_cap`` keep a weak provider (thin abuse monitoring or a hard
+    usage cap such as a 5-hour quota) out of the frontier cell: the frontier
+    tier backs every hard request, so a model that dies on its own quota there
+    would leave the tier a single point of failure.
     """
     blocked = []
     if admit is not None:
@@ -1517,6 +1552,7 @@ def place(models, ladders: dict, band=None, mix=None,
         free_models=free_models,
         effort_support=effort_support,
         allow_indexless=False,
+        risk=risk, risk_cap=risk_cap,
     ))
     chosen = {
         model: next(rung for rung in rungs[model] if rung["effort"] == effort)
@@ -1562,6 +1598,8 @@ def grow(
     free_models=(),
     admit=None,
     caps=None,
+    risk=None,
+    risk_cap: float = 0.0,
     router=None,
     constraints=None,
     unavailable=(),
@@ -1691,6 +1729,7 @@ def grow(
             caps=cap,
             effort_support=effort_support,
             unavailable=unavailable,
+            risk=risk, risk_cap=risk_cap,
             admit=(
                 (lambda model, t=tier: per_tier_admit(t, model))
                 if per_tier_admit else None

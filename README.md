@@ -527,7 +527,7 @@ classifier prompt are published in the same patch as the tiers, because the
 engine rejects a tier map that does not cover every definition.
 
 Only one router may carry operator-defined tiers or an operator-written
-classifier prompt, and that budget belongs to `auto`. `auto-strix` (security:
+classifier prompt, and that budget belongs to `auto`. `auto-security` (security:
 static analysis, exploit reproduction, threat modelling, incident response) and
 `auto-advisor` (model behaviour monitoring: drift, regression triage, root cause,
 guardrail review) therefore keep the shipped `SIMPLE`/`MEDIUM`/`COMPLEX`/`REASONING`

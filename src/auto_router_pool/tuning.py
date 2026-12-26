@@ -76,6 +76,20 @@ PERMANENT_WORDS = (
     "not an llm",
     "does not serve chat",
 )
+# Provider-side quota exhaustion: a hard usage cap (for example a 5-hour
+# quota) or a revoked bucket. These words only appear in an upstream error
+# body, never on a LiteLLM key budget, so they flag a *provider* that is
+# temporarily spent -- the model still exists, it just cannot serve right now.
+# The 5-hour and reset wording is required: a bare "usage limit" is how
+# LiteLLM words a spent key budget ("Budget has been exceeded! usage limit
+# reached"), which is permanent for every deployment sharing the credential,
+# so it must not be mistaken for a provider quota that retries could clear.
+QUOTA_WORDS = (
+    "5-hour usage limit",
+    "quota will reset",
+    "you have reached your 5-hour usage limit",
+    "quota exceeded",
+)
 
 
 def _error_information(entry: dict) -> dict:
@@ -96,9 +110,10 @@ def retryable(entry: dict) -> bool:
     """Whether another attempt could plausibly succeed.
 
     Rate limits, timeouts and 5xx are the failures a retry budget addresses;
-    budget exhaustion, auth errors and shape errors are not. Unknown failures
-    are treated as retryable, because the risk of one extra attempt is cheaper
-    than silently assuming a transient outage is permanent.
+    budget exhaustion, auth errors, shape errors and provider quota exhaustion
+    are not. Unknown failures are treated as retryable, because the risk of one
+    extra attempt is cheaper than silently assuming a transient outage is
+    permanent.
     """
     information = _error_information(entry)
     raw = information.get("error_code")
@@ -109,7 +124,22 @@ def retryable(entry: dict) -> bool:
     if code in PERMANENT_CODES:
         return False
     message = str(information.get("error_message") or "").lower()
+    if any(word in message for word in QUOTA_WORDS):
+        return False
     return not any(word in message for word in PERMANENT_WORDS)
+
+
+def quota_exhausted(entry: dict) -> bool:
+    """Whether this row records a provider-side quota that ran out.
+
+    A hard usage cap (``You have reached your 5-hour usage limit``) or a reset
+    clock (``quota will reset``) is not flakiness: every attempt inside the
+    window fails identically until the provider resets, so the row is evidence
+    about which model to keep off the general pool, not about the retry budget.
+    """
+    information = _error_information(entry)
+    message = str(information.get("error_message") or "").lower()
+    return any(word in message for word in QUOTA_WORDS)
 
 
 def summarise(entries: list[dict]) -> dict:
@@ -128,11 +158,16 @@ def summarise(entries: list[dict]) -> dict:
                 retryable_failures += 1
         identifier = str(entry.get("model_id") or "")
         group = str(entry.get("model_group") or "")
+        exhausted = bad and quota_exhausted(entry)
         for bucket, key in ((deployments, identifier), (groups, group)):
             if not key:
                 continue
-            fact = bucket.setdefault(key, {"ok": 0, "bad": 0, "latencies": []})
+            fact = bucket.setdefault(
+                key, {"ok": 0, "bad": 0, "latencies": [], "quota_exhausted": 0}
+            )
             fact["bad" if bad else "ok"] += 1
+            if exhausted:
+                fact["quota_exhausted"] += 1
         duration = _duration_ms(entry)
         # A cache hit never reaches the deployment, so its near-zero duration is
         # not evidence about upstream latency.
@@ -181,6 +216,11 @@ def propose(summary: dict, current: dict) -> dict:
 
     ``current`` is the live router-settings map; a key with too little evidence
     is absent from ``settings`` so the caller leaves it untouched.
+
+    A deployment whose failures name a provider quota (``5-hour usage limit``,
+    ``quota will reset``) is reported in ``quota_exhausted`` as a
+    cooldown/block candidate for the caller's quarantine path; the settings
+    themselves are decided from the window's retryable failures only.
     """
     total = int(summary.get("total") or 0)
     evidence = {
@@ -192,6 +232,11 @@ def propose(summary: dict, current: dict) -> dict:
         "p95_ms": summary.get("p95_ms"),
         "p99_ms": summary.get("p99_ms"),
         "deployments": len(summary.get("deployments") or {}),
+        "quota_exhausted": {
+            identifier: fact.get("quota_exhausted") or 0
+            for identifier, fact in (summary.get("deployments") or {}).items()
+            if fact.get("quota_exhausted")
+        },
     }
     if total < MIN_SAMPLES:
         return {"settings": {}, "evidence": evidence,
@@ -308,6 +353,18 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         # whose every call fails; a wrong write is worse than no write.
         return {"error": "model_info_unavailable", "status": blocked_error}
     dead = _dead_deployments(entries)
+    # Quota evidence is tallied from the full window before dead deployments
+    # are removed: a fully spent provider never logs a success, so filtering it
+    # out would silence the quota reading this feature is meant to catch.
+    quota_evidence: dict[str, int] = {}
+    for entry in entries:
+        if str(entry.get("status") or "").lower() in ("success", "successful"):
+            continue
+        if not quota_exhausted(entry):
+            continue
+        identifier = str(entry.get("model_id") or "")
+        if identifier:
+            quota_evidence[identifier] = quota_evidence.get(identifier, 0) + 1
     excluded = blocked | dead
     if excluded:
         entries = [
@@ -327,6 +384,30 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         key: value for key, value in proposal["settings"].items()
         if current.get(key) != value
     }
+    # A provider quota that ran out (a 5-hour usage cap, ``quota will reset``)
+    # is not flakiness: retrying burns latency on a call that cannot succeed.
+    # The retry budget is scoped to the exhausted deployment instead of being
+    # written router-wide, so one spent provider does not strip retries from
+    # every other deployment on the router. Evidence comes from the full
+    # window (tallied before dead deployments are removed), because a fully
+    # spent provider never logs a success.
+    per_deployment: dict[str, dict] = {}
+    if quota_evidence:
+        info = client.get("/model/info")
+        rows = info.get("data") if isinstance(info, dict) else None
+        current_by_id = {
+            str((row.get("model_info") or {}).get("id")): row.get("model_info") or {}
+            for row in rows or []
+            if isinstance(row, dict)
+        }
+        for identifier in quota_evidence:
+            info_row = current_by_id.get(identifier) or {}
+            deployment_changes = {}
+            for key, value in (("num_retries", 0), ("allowed_fails", 1)):
+                if info_row.get(key) != value:
+                    deployment_changes[key] = value
+            if deployment_changes:
+                per_deployment[identifier] = deployment_changes
     report = {
         "days": days,
         "excluded_blocked": len(blocked),
@@ -337,8 +418,9 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         "current": {key: current.get(key) for key in TUNED_KEYS},
         "proposed": proposal["settings"],
         "changes": changes,
+        "per_deployment": per_deployment,
     }
-    if not apply or not changes or proposal["skipped"]:
+    if not apply or not (changes or per_deployment) or proposal["skipped"]:
         report["applied"] = False
         return report
     written = client.post("/config/update", {"router_settings": changes})
@@ -346,14 +428,51 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         report.update(applied=False, error="update_failed",
                       status=written["error_status"])
         return report
-    after = client.get("/router/settings")
-    if after.get("error_status") is not None:
-        report.update(applied=False, error="readback_failed")
-        return report
-    values = after.get("current_values") or after
-    actual = {key: values.get(key) for key in changes}
-    if actual != changes:
-        report.update(applied=False, error="readback_mismatch", readback=actual)
-        return report
+    applied_per_deployment = {}
+    for identifier, deployment_changes in per_deployment.items():
+        result = client.patch(
+            f"/model/{identifier}/update",
+            {"model_info": dict(deployment_changes)},
+        ) or {}
+        if result.get("error_status") is not None:
+            report.update(applied=False, error="update_failed",
+                          status=result["error_status"],
+                          failed_deployment=identifier)
+            return report
+        applied_per_deployment[identifier] = deployment_changes
+    if applied_per_deployment:
+        after = client.get("/model/info")
+        rows = after.get("data") if isinstance(after, dict) else None
+        current_by_id = {
+            str((row.get("model_info") or {}).get("id")): row.get("model_info") or {}
+            for row in rows or []
+            if isinstance(row, dict)
+        }
+        verified = {}
+        missing = []
+        for identifier, deployment_changes in applied_per_deployment.items():
+            info_row = current_by_id.get(identifier) or {}
+            if all(info_row.get(key) == value
+                   for key, value in deployment_changes.items()):
+                verified[identifier] = deployment_changes
+            else:
+                missing.append(identifier)
+        applied_per_deployment = verified
+        if missing:
+            report.update(applied=False, error="readback_mismatch",
+                          readback={"missing": missing})
+            return report
+    if changes:
+        after_settings = client.get("/router/settings")
+        if after_settings.get("error_status") is not None:
+            report.update(applied=False, error="readback_failed",
+                          status=after_settings["error_status"])
+            return report
+        values = after_settings.get("current_values") or after_settings
+        actual = {key: values.get(key) for key in changes}
+        if actual != changes:
+            report.update(applied=False, error="readback_mismatch",
+                          readback=actual)
+            return report
     report["applied"] = True
     return report
