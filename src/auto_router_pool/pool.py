@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
-from .assign import cost
+from . import optimize
+from .assign import cost, split_cost
 
 ROUTING_POLICY_VERSION = 2
 
@@ -31,7 +33,7 @@ def score_hashes(cache: dict) -> dict[str, str]:
 
 
 def changed_scores(hashes: dict[str, str], previous: dict[str, str]) -> list[str]:
-    """Auto-generated docstring."""
+    """List benchmark slugs whose current digest differs from the previously saved digest."""
     return sorted(
         slug for slug, digest in hashes.items() if previous.get(slug) != digest
     )
@@ -168,6 +170,35 @@ def score(variants: dict, effort: str):
     return entry["index"], entry["index"] / blended, entry
 
 
+def card_declares_free(row: dict) -> bool:
+    """The model card explicitly declares a free tier (never by name suffix).
+
+    Follows ADR 0003: judge free-tier status only from explicit ``model_info``
+    markers (``is_free``, ``"free"`` tag) or explicitly zero input and output
+    token prices on the card, never from a ``:free`` name suffix.
+    """
+    info = row.get("model_info") or {}
+    if info.get("is_free") is True:
+        return True
+    tags = {str(tag).lower() for tag in (info.get("tags") or [])}
+    if "free" in tags:
+        return True
+    params = row.get("litellm_params") or {}
+    for source in (info, params):
+        pin = source.get("input_cost_per_token")
+        pout = source.get("output_cost_per_token")
+        if (
+            isinstance(pin, (int, float))
+            and not isinstance(pin, bool)
+            and isinstance(pout, (int, float))
+            and not isinstance(pout, bool)
+            and pin == 0
+            and pout == 0
+        ):
+            return True
+    return False
+
+
 def declares_free(row: dict) -> bool:
     """The deployment says it is free, in words rather than in numbers.
 
@@ -262,7 +293,7 @@ def is_decision(row: dict) -> bool:
 
 
 def _input_price(source: dict) -> float | None:
-    """Auto-generated docstring."""
+    """Read a numeric input token price without treating missing data as free."""
     value = source.get("input_cost_per_token")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -270,7 +301,7 @@ def _input_price(source: dict) -> float | None:
 
 
 def _total_price(source: dict) -> float | None:
-    """Auto-generated docstring."""
+    """Sum available numeric input and output token prices, or None when neither exists."""
     values = [
         source.get("input_cost_per_token"),
         source.get("output_cost_per_token"),
@@ -531,7 +562,7 @@ def media_plan(rows: list[dict], catalog: dict | None = None,
         # members, which is what ``price_only`` reports.
         admissible = [
             name for name in names
-            if not measured or measured.get(name, float("-inf")) >= floor
+            if floor is None or measured.get(name, float("-inf")) >= floor
         ]
         native = {name: media_cost(families[name], kind) for name in admissible}
         # The comparison happens in one unit: the one most of the family's
@@ -843,7 +874,9 @@ def classifier_candidates(rows: list[dict], catalog: dict | None = None,
 
 
 def decision_candidates(rows: list[dict], catalog: dict | None = None,
-                        scores: dict | None = None) -> list[str]:
+                        scores: dict | None = None, *,
+                        cooled_ids=(), min_rpm: float | None = None,
+                        unhealthy_groups=()) -> list[str]:
     """Every decision-capable group with an unblocked deployment, in preference order.
 
     The router asks one question -- which tier -- and a decision endpoint answers
@@ -861,14 +894,35 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
     for row in rows:
         groups.setdefault(row["model_name"], []).append(row)
     only = set(decision_models(rows))
-    capable = [
-        name for name, group in groups.items()
-        if any(supports_decisions(row, catalog) for row in group)
-        and any(not (row.get("model_info") or {}).get("blocked") for row in group)
-    ]
+    unhealthy = set(unhealthy_groups or ())
+    cooled = set(cooled_ids or ())
+    demand = float(min_rpm) if isinstance(min_rpm, (int, float)) and not isinstance(min_rpm, bool) and min_rpm > 0 else 0.0
+    capable = []
+    for name, group in groups.items():
+        if name in unhealthy:
+            continue
+        if not any(supports_decisions(row, catalog) for row in group):
+            continue
+        live = [
+            row for row in group
+            if not (row.get("model_info") or {}).get("blocked")
+            and (row.get("model_info") or {}).get("id") not in cooled
+        ]
+        if not live:
+            continue
+        if demand > 0.0:
+            capacity = group_rpm_capacity(rows, name, cooled_ids=cooled)
+            if capacity is not None and capacity < demand:
+                continue
+            # Free-tier-only decision endpoints often enforce low hourly quotas
+            # (~50/hr) without declaring an RPM ceiling; do not assign them to
+            # an active router unless an explicit RPM capacity proves headroom.
+            if capacity is None and all(card_declares_free(row) for row in live):
+                continue
+        capable.append(name)
 
     def rank(name: str):
-        """Auto-generated docstring."""
+        """Order decision candidates by exclusivity, measured value, price evidence and stable name."""
         group = groups[name]
         exclusive = name not in only
         measured = decision_index(name, scores)
@@ -894,9 +948,14 @@ def decision_candidates(rows: list[dict], catalog: dict | None = None,
 
 
 def decision_classifier(rows: list[dict], catalog: dict | None = None,
-                        scores: dict | None = None) -> str | None:
+                        scores: dict | None = None, *,
+                        cooled_ids=(), min_rpm: float | None = None,
+                        unhealthy_groups=()) -> str | None:
     """The first decision model this gateway could use as its classifier."""
-    candidates = decision_candidates(rows, catalog, scores)
+    candidates = decision_candidates(
+        rows, catalog, scores,
+        cooled_ids=cooled_ids, min_rpm=min_rpm, unhealthy_groups=unhealthy_groups,
+    )
     return candidates[0] if candidates else None
 
 
@@ -1025,8 +1084,73 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
     return units
 
 
+def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
+                           floor=None, preferred=(), vision=()):
+    """Solve serving selection with cost-first, explicit MILP tie objectives.
+
+    The programme minimises measured run cost, then applies ordered secondary
+    objectives supplied by the caller. The solver pins each optimum exactly;
+    no price epsilon or score-as-price substitution is used.
+    """
+    records = []
+    unavailable_names = set(unavailable or ())
+    requested = dict(quality_floors or {})
+    if floor is not None:
+        current = requested.get("index")
+        requested["index"] = max(float(floor), float(current)) if current is not None else float(floor)
+    for name, variants in (candidates or {}).items():
+        rung, effort, basis = serving_rung(rows, name, variants)
+        if rung is None:
+            continue
+        values = {}
+        missing = False
+        rung_dims = rung.get("dims") or {}
+        for dimension in requested:
+            value = rung.get("index") if dimension == "index" else rung_dims.get(dimension)
+            if not isinstance(value, (int, float)) or isinstance(value, bool) \
+                    or not math.isfinite(float(value)):
+                missing = True
+            else:
+                values[dimension] = float(value)
+        records.append((name, rung, effort, basis, values, missing))
+    if not records:
+        return None
+    names = [item[0] for item in records]
+    rungs = [(item[1], item[2], item[3]) for item in records]
+    costs = [split_cost(item[1]) for item in records]
+    banned = [item[5] or item[0] in unavailable_names for item in records]
+    dims = {
+        dimension: [item[4].get(dimension, 0.0) for item in records]
+        for dimension in requested
+    }
+    floors = dict(requested)
+    primary = optimize.Goal(
+        names=names,
+        in_usd=[value[0] for value in costs],
+        out_usd=[value[1] for value in costs],
+        reason_usd=[value[2] for value in costs],
+        dims=dims, floors=floors, banned=banned,
+    )
+    chosen = optimize.choose(primary)
+    if chosen is None:
+        return None
+    objectives = []
+    index_values = [item[1].get("index") or 0.0 for item in records]
+    objectives.append([-value for value in index_values])
+    if vision:
+        vision_values = [1.0 if name in set(vision) else 0.0 for name in names]
+        objectives.append([-value for value in vision_values])
+    if preferred:
+        order = {name: position for position, name in enumerate(preferred)}
+        objectives.append([float(order.get(name, len(order))) for name in names])
+    chosen = optimize.choose(primary, objectives=objectives)
+    if chosen is None:
+        return None
+    return names[chosen], rungs[chosen]
+
+
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
-                 floor: float | None = None, unavailable=()) -> tuple:
+                 floor: float | None = None, unavailable=(), quality_floors=None) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
@@ -1041,69 +1165,149 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     classifier cannot place into the most expensive call in the pool; the
     default must be good enough, not the frontier. Ties break towards the higher
     index, then towards the caller's preference order. When nothing reaches the
-    floor, the floor is relaxed rather than failing the router. A model in
+    floor, the programme is infeasible rather than silently relaxing it. A model in
     cooldown or with no live deployment is fixed at x = 0 and is never chosen;
     if no candidate remains, the slot is infeasible.
     """
-    skip = set(unavailable or ())
-    order = {name: position for position, name in enumerate(preferred)}
-    ranked = []
-    for name, variants in (candidates or {}).items():
-        if not name or name in skip:
-            continue
-        rung, effort, basis = serving_rung(rows, name, variants)
-        if rung is None:
-            continue
-        index = rung.get("index") or 0
-        if floor is not None and index < floor:
-            continue
-        ranked.append((
-            cost(rung), -index, order.get(name, len(order)),
-            name, basis, effort, index,
-        ))
-    if not ranked and floor is not None:
-        return pick_default(rows, candidates, preferred, None, unavailable=skip)
-    if not ranked:
-        for name in list(preferred or []) + list((candidates or {}) or []):
-            if name and name not in skip and name in (candidates or {}):
-                return name, {"basis": "unmeasured", "effort": None, "index": None}
-        return "", {"basis": "unavailable", "effort": None, "index": None}
-    best = min(ranked)
-    return best[3], {
-        "basis": best[4],
-        "effort": best[5],
-        "index": round(best[6], 1),
-    }
+    solved = _solve_serving_quality(
+        rows, candidates, unavailable, quality_floors, floor=floor,
+        preferred=preferred,
+    )
+    if solved is None:
+        return "", {"basis": "infeasible", "effort": None, "index": None}
+    name, (rung, effort, basis) = solved
+    return name, {"basis": basis, "effort": effort,
+                  "index": round(rung.get("index"), 1)}
 
 
-def pick_classifier(rows: list[dict], candidates: dict[str, dict],
-                    floor: float | None = None) -> str | None:
-    """Cheapest model that can still read the classifier rubric.
+def group_rpm_capacity(rows: list[dict], name: str, cooled_ids=()) -> float | None:
+    """Total bounded RPM across live deployments of ``name``, or ``None`` if unbounded.
 
-    Classification runs on every request, so the same programme as the default
-    applies with one extra constraint: the model must reach ``floor``. Vision is
-    a tie-break, not a requirement -- an image request the cheap model cannot
-    read still routes through the tier fallback. Returns ``None`` when nothing
-    reaches the floor, so the caller can fall back to its strongest candidate.
+    A deployment that is blocked or cooling down contributes no live capacity.
+    If any live deployment leaves ``rpm`` unset in both ``model_info`` and
+    ``litellm_params``, the group has no declared RPM ceiling and ``None`` is
+    returned so demand filtering does not exclude it. Returns ``0.0`` when no
+    live deployment exists.
+    """
+    cooled = set(cooled_ids or ())
+    total = 0.0
+    live = 0
+    for row in rows or ():
+        if row.get("model_name") != name:
+            continue
+        info = row.get("model_info") or {}
+        if info.get("blocked") or info.get("id") in cooled:
+            continue
+        live += 1
+        params = row.get("litellm_params") or {}
+        rpm = info.get("rpm")
+        if rpm is None:
+            rpm = params.get("rpm")
+        if not isinstance(rpm, (int, float)) or isinstance(rpm, bool) or rpm <= 0:
+            return None
+        total += float(rpm)
+    return total if live else 0.0
+
+
+def classifier_demand_rpm(measured_limits: dict | None, router_names) -> float:
+    """Total observed peak RPM across managed routers from ``measured_limits``.
+
+    LiteLLM invokes the LLM classifier on every router request with
+    ``disable_fallbacks=True`` and ``num_retries=0``, so the classifier group
+    must sustain the combined peak RPM of the routers it serves. Reading the
+    already-measured router groups from ``measured_limits`` reuses the exact
+    60/120/300 s sliding-window ceiling with no extra database query.
+    """
+    total = 0.0
+    for name in set(router_names or ()):
+        entry = (measured_limits or {}).get(name) or {}
+        rpm = entry.get("rpm")
+        if isinstance(rpm, (int, float)) and not isinstance(rpm, bool) and rpm > 0:
+            total += float(rpm)
+    return total
+
+
+def select_classifier(rows: list[dict], candidates: dict[str, dict],
+                      floor: float | None = None, unavailable=(), quality_floors=None,
+                      min_rpm: float | None = None,
+                      cooled_ids=()) -> tuple[str | None, dict]:
+    """Select the cheapest viable classifier and report capacity-constraint status.
+
+    Classification runs on every request with ``disable_fallbacks=True``, so a
+    model group whose bounded live RPM falls below ``min_rpm`` trips
+    ``RouterRateLimitError`` and opens the classifier circuit breaker. When
+    ``min_rpm`` is positive and registry rows are present, candidates whose
+    bounded live RPM is below ``min_rpm`` are excluded first; if no candidate
+    meets the demand floor, the solver deliberately relaxes only the RPM
+    constraint and reports ``capacity_relaxed=True`` along with ``required_rpm``
+    and the relaxed constraint name so callers can distinguish a demand-safe
+    choice from a relaxed fallback. Vision is a tie-break, not a requirement.
     """
     vision = {
         row["model_name"] for row in rows or []
         if (row.get("model_info") or {}).get("supports_vision")
     }
-    options = []
-    for name, variants in (candidates or {}).items():
-        rung, _, _ = serving_rung(rows, name, variants)
-        if rung is None:
-            continue
-        index = rung.get("index") or 0
-        if floor is not None and index < floor:
-            continue
-        options.append((
-            cost(rung), 0 if name in vision else 1, -index, name
-        ))
-    if not options:
-        return None
-    return min(options)[3]
+    demand = float(min_rpm) if (min_rpm is not None and min_rpm > 0) else 0.0
+    if demand > 0 and rows:
+        capacity_banned = set(unavailable or ())
+        for name in candidates or ():
+            cap = group_rpm_capacity(rows, name, cooled_ids=cooled_ids)
+            if cap is not None and cap < demand:
+                capacity_banned.add(name)
+        solved = _solve_serving_quality(
+            rows, candidates, capacity_banned, quality_floors, floor=floor, vision=vision,
+        )
+        if solved is not None:
+            model = solved[0]
+            cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+            return model, {
+                "required_rpm": round(demand, 2),
+                "capacity_rpm": None if cap is None else round(cap, 2),
+                "capacity_status": "unbounded" if cap is None else "satisfied",
+                "capacity_relaxed": False,
+            }
+        relaxed = _solve_serving_quality(
+            rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+        )
+        model = None if relaxed is None else relaxed[0]
+        cap = (
+            None
+            if model is None
+            else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+        )
+        return model, {
+            "required_rpm": round(demand, 2),
+            "capacity_rpm": None if cap is None else round(cap, 2),
+            "capacity_status": "infeasible" if model is None else "relaxed",
+            "capacity_relaxed": True,
+            "relaxed_constraint": "min_rpm",
+        }
+    solved = _solve_serving_quality(
+        rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+    )
+    model = None if solved is None else solved[0]
+    cap = (
+        None
+        if (model is None or not rows)
+        else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+    )
+    return model, {
+        "required_rpm": round(demand, 2),
+        "capacity_rpm": None if cap is None else round(cap, 2),
+        "capacity_status": "infeasible" if model is None else "unconstrained",
+        "capacity_relaxed": False,
+    }
+
+
+def pick_classifier(rows: list[dict], candidates: dict[str, dict],
+                    floor: float | None = None, unavailable=(), quality_floors=None,
+                    min_rpm: float | None = None, cooled_ids=()) -> str | None:
+    """Cheapest model that can still read the classifier rubric and sustain demand."""
+    model, _ = select_classifier(
+        rows, candidates, floor=floor, unavailable=unavailable,
+        quality_floors=quality_floors, min_rpm=min_rpm, cooled_ids=cooled_ids,
+    )
+    return model
 
 
 def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: str = "low"):

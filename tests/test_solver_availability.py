@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import assign, cli, optimize
+from auto_router_pool import assign, cli
 
 
 def setUpModule():
@@ -43,12 +43,16 @@ class RoleLibraryTest(unittest.TestCase):
             "primary": ladder(max=80.0),
             "reliable": {"max": {"index": 50.0, "in": 1.03, "out": 1.03}},
         }
+        gaps = []
         with mock.patch("auto_router_pool.assign.optimize.choose_pool",
                         return_value=None):
             with self.assertRaisesRegex(
                 RuntimeError, "role_assignment_no_solution"
             ):
-                assign.roles(roster)
+                assign.roles(roster, gaps=gaps)
+        diagnostics = gaps[-1]["quality_diagnostics"]
+        self.assertEqual(set(diagnostics), {"premium", "primary", "runner_up", "budget"})
+        self.assertTrue(all(receipt["status"] == "feasible" for receipt in diagnostics.values()))
 
 
 class SolverAvailabilityTest(unittest.TestCase):

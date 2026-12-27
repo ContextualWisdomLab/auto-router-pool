@@ -119,13 +119,27 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload, wav)
 
-    def test_a_transport_failure_is_a_result(self):
+    def test_a_transport_failure_is_a_sanitized_result(self):
         def broken(method, path, body):
-            raise TimeoutError("no answer")
+            raise TimeoutError("private gateway address")
 
         results = endpoints.report(broken, "auto", ("chat",))
         self.assertFalse(results["chat"]["ok"])
-        self.assertIn("TimeoutError", results["chat"]["reason"])
+        self.assertEqual(results["chat"]["reason"], "transport_error")
+        self.assertNotIn("TimeoutError", results["chat"]["reason"])
+        self.assertNotIn("private gateway address", results["chat"]["reason"])
+
+    def test_default_http_sanitizes_transport_failure(self):
+        with mock.patch.object(
+            endpoints.urllib.request, "urlopen",
+            side_effect=ConnectionError("private gateway address"),
+        ):
+            status, payload = endpoints.default_http("http://gateway.test", "k")(
+                "POST", "/v1/chat/completions", {"model": "m"},
+            )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(payload, {"error": {"message": "transport_error"}})
 
     def test_report_asks_every_family(self):
         seen = []
@@ -146,8 +160,11 @@ class VerdictTest(unittest.TestCase):
     def test_the_probe_payload_is_minimal_and_named(self):
         method, path, body = endpoints.request("m", "tts")
         self.assertEqual(path, "/v1/audio/speech")
+        assert isinstance(body, dict)
         self.assertEqual(body["model"], "m")
-        raw, content_type = endpoints.request("m", "stt")[2]
+        audio = endpoints.request("m", "stt")[2]
+        assert isinstance(audio, tuple)
+        raw, content_type = audio
         self.assertIn("multipart/form-data", content_type)
         self.assertIn(b"RIFF", raw)
 

@@ -1,7 +1,47 @@
-from pathlib import Path
+import copy
+import json
 import unittest
+from datetime import datetime, timedelta, timezone
 
-from auto_router_pool import quarantine
+from auto_router_pool import quarantine, rate_limit
+
+try:
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+    _HAS_HYPOTHESIS = True
+except ImportError:  # pragma: no cover - the property test is skipped without it
+    given = settings = st = None
+    _HAS_HYPOTHESIS = False
+
+
+class GatewayClient:
+    """A fake gateway that merges a PATCH the way LiteLLM does: None is dropped.
+
+    It keeps its own copy of the registry, so what the sweep believes in memory
+    and what the gateway stored can be compared.
+    """
+
+    def __init__(self, rows):
+        self.rows = copy.deepcopy(rows)
+        self.calls = []
+
+    def post(self, path, body, timeout=None):
+        self.calls.append(("POST", path, body))
+        for row in self.rows:
+            info = row["model_info"]
+            if info.get("id") == body.get("model_id"):
+                info["blocked"] = path == "/model/block"
+        return {}
+
+    def patch(self, path, body):
+        self.calls.append(("PATCH", path, body))
+        deployment = path.split("/")[2]
+        for row in self.rows:
+            if row["model_info"].get("id") == deployment:
+                row["model_info"].update(
+                    {k: v for k, v in body["model_info"].items() if v is not None}
+                )
+        return {}
 
 
 class FakeClient:
@@ -15,6 +55,10 @@ class FakeClient:
     def patch(self, path, body):
         self.calls.append(("PATCH", path, body))
         return {}
+
+    def get(self, path):
+        self.calls.append(("GET", path, {}))
+        return {"data": []}
 
 
 def row(name, mid, blocked=False, marked=False, window=400000):
@@ -130,6 +174,812 @@ class BudgetSweepTest(unittest.TestCase):
         actions = quarantine.budget_sweep(client, rows, lambda mid: "budget_exceeded")
         self.assertEqual(actions[0]["action"], "blocked")
         self.assertEqual(client.calls, [])
+
+    def test_mixed_credential_splits_zero_cost_and_paid_buckets(self):
+        free_row = budget_row("model-alpha", "free-1", credential="OpenRouter")
+        free_row["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        paid_row = budget_row("model-beta", "paid-1", credential="OpenRouter", order=2)
+        paid_row["model_info"].update({"input_cost_per_token": 2e-7, "output_cost_per_token": 6e-7})
+        client = FakeClient()
+
+        def health(mid):
+            return "credits_exhausted" if mid == "paid-1" else "ok"
+
+        actions = quarantine.budget_sweep(client, [free_row, paid_row], health, apply=True)
+        self.assertEqual(actions, [{
+            "model": "model-beta", "deployment": "paid-1",
+            "action": "blocked", "reason": "credits_exhausted",
+        }])
+        self.assertFalse(free_row["model_info"]["blocked"])
+        self.assertTrue(paid_row["model_info"]["blocked"])
+        self.assertTrue(paid_row["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_unhealthy_bad_canary_falls_through_to_next_group_in_bucket(self):
+        bad_ocr = budget_row("mistral-ocr-3", "ocr-1", credential="Mistral")
+        bad_ocr["model_info"]["max_input_tokens"] = None
+        chat_a = budget_row("codestral-latest", "chat-1", credential="Mistral")
+        chat_a["model_info"]["max_input_tokens"] = 256000
+        chat_b = budget_row("ministral-8b-latest", "chat-2", credential="Mistral")
+        chat_b["model_info"]["max_input_tokens"] = 256000
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            # Even if first chat canary returns unhealthy, second proves exhaustion.
+            if mid == "chat-1":
+                return "unhealthy"
+            if mid == "chat-2":
+                return "credits_exhausted"
+            return "unhealthy"
+
+        actions = quarantine.budget_sweep(
+            client, [bad_ocr, chat_a, chat_b], health, apply=True
+        )
+        # Valid-window chat models are probed ahead of the unconfigured OCR row.
+        self.assertEqual(probed, ["chat-1", "chat-2"])
+        self.assertEqual(len(actions), 3)
+        self.assertTrue(all(a["action"] == "blocked" and a["reason"] == "credits_exhausted" for a in actions))
+        self.assertTrue(all(r["model_info"]["blocked"] for r in (bad_ocr, chat_a, chat_b)))
+
+
+    def test_free_bucket_credit_exhausted_deployment_does_not_block_healthy_siblings(self):
+        mispriced = budget_row("gemma-4-26b-a4b-it", "el-1", credential="experientiallabs-shared")
+        mispriced["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        healthy_chat = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared")
+        healthy_chat["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        healthy_decision = budget_row(
+            "gpt-6-luna-decisions:free", "el-3", credential="experientiallabs-shared", mode="decisions"
+        )
+        healthy_decision["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        client = FakeClient()
+
+        def health(mid):
+            return "credits_exhausted" if mid == "el-1" else "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [mispriced, healthy_chat, healthy_decision], health, apply=True
+        )
+        self.assertEqual(actions, [{
+            "model": "gemma-4-26b-a4b-it", "deployment": "el-1",
+            "action": "blocked", "reason": "credits_exhausted",
+        }])
+        self.assertTrue(mispriced["model_info"]["blocked"])
+        self.assertTrue(mispriced["model_info"][quarantine.BUDGET_MARKER])
+        self.assertFalse(healthy_chat["model_info"]["blocked"])
+        self.assertFalse(healthy_chat["model_info"].get(quarantine.BUDGET_MARKER, False))
+        self.assertFalse(healthy_decision["model_info"]["blocked"])
+        self.assertFalse(healthy_decision["model_info"].get(quarantine.BUDGET_MARKER, False))
+
+    def test_free_bucket_recovery_unblocks_only_healthy_siblings(self):
+        credit_fail = budget_row(
+            "gemma-4-26b-a4b-it", "el-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        healthy_chat = budget_row(
+            "gemma-4-31b-it", "el-2", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        healthy_decision = budget_row(
+            "gpt-6-luna-decisions:free", "el-3", credential="experientiallabs-shared",
+            blocked=True, marked=True, mode="decisions",
+        )
+        permission_fail = budget_row(
+            "ergo-1.0:free", "el-4", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (credit_fail, healthy_chat, healthy_decision, permission_fail):
+            item["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        client = FakeClient()
+        responses = {
+            "el-1": "credits_exhausted",
+            "el-2": "ok",
+            "el-3": "ok",
+            "el-4": "unhealthy",
+        }
+        actions = quarantine.budget_sweep(
+            client, [credit_fail, healthy_chat, healthy_decision, permission_fail],
+            lambda mid: responses[mid], apply=True,
+        )
+        self.assertEqual(
+            [(a["model"], a["action"], a["reason"]) for a in actions],
+            [
+                ("gemma-4-31b-it", "unblocked", "budget_recovered"),
+                ("gpt-6-luna-decisions:free", "unblocked", "budget_recovered"),
+            ],
+        )
+        self.assertTrue(credit_fail["model_info"]["blocked"])
+        self.assertTrue(credit_fail["model_info"][quarantine.BUDGET_MARKER])
+        self.assertFalse(healthy_chat["model_info"]["blocked"])
+        self.assertFalse(healthy_chat["model_info"][quarantine.BUDGET_MARKER])
+        self.assertFalse(healthy_decision["model_info"]["blocked"])
+        self.assertFalse(healthy_decision["model_info"][quarantine.BUDGET_MARKER])
+        self.assertTrue(permission_fail["model_info"]["blocked"])
+        self.assertTrue(permission_fail["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_free_bucket_deduplicates_probes_for_shared_deployment_id(self):
+        primary = budget_row("gpt-6-luna-decisions", "el-dec", credential="experientiallabs-shared", mode="decisions")
+        alias = budget_row("gpt-6-luna-decisions:free", "el-dec", credential="experientiallabs-shared", mode="decisions")
+        for item in (primary, alias):
+            item["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+        probed = []
+        client = FakeClient()
+
+        def health(mid):
+            probed.append(mid)
+            return "credits_exhausted"
+
+        actions = quarantine.budget_sweep(client, [primary, alias], health, apply=True)
+        self.assertEqual(probed, ["el-dec"])
+        self.assertEqual(len(actions), 1)
+        self.assertTrue(primary["model_info"]["blocked"])
+        self.assertTrue(alias["model_info"]["blocked"])
+        self.assertTrue(alias["model_info"][quarantine.BUDGET_MARKER])
+        self.assertEqual([call[1] for call in client.calls if call[0] == "POST"], ["/model/block"])
+
+    def test_free_bucket_recovery_preserves_other_block_markers(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            quarantine.TRIAGE_MARKER: True,
+        })
+        client = FakeClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "cleared", "reason": "budget_recovered",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertFalse(marked["model_info"][quarantine.BUDGET_MARKER])
+        self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+
+
+    def test_free_bucket_recovery_preserves_structure_block_marker(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            quarantine.STRUCTURE_MARKER: True,
+        })
+        client = FakeClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "cleared", "reason": "budget_recovered",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertFalse(marked["model_info"][quarantine.BUDGET_MARKER])
+        self.assertTrue(marked["model_info"][quarantine.STRUCTURE_MARKER])
+        self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+
+    def test_unblock_failure_preserves_budget_marker_for_retry(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+
+        class FailingUnblockClient(FakeClient):
+            def post(self, path, body):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 502}
+
+        client = FailingUnblockClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "failed", "detail": "unblock_502",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertTrue(marked["model_info"][quarantine.BUDGET_MARKER])
+        self.assertEqual([call[0] for call in client.calls], ["POST"])
+
+    def test_patch_failure_reports_failed_and_does_not_suppress_retry(self):
+        primary = budget_row("gemma-4-26b-a4b-it", "el-1", credential="experientiallabs-shared")
+        alias = budget_row("gemma-4-26b-a4b-it-alias", "el-1", credential="experientiallabs-shared")
+        for item in (primary, alias):
+            item["model_info"].update({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0})
+
+        class FlakyPatchClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.patch_calls = 0
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                self.patch_calls += 1
+                if self.patch_calls == 1:
+                    return {"error_status": 500}
+                return {}
+
+        client = FlakyPatchClient()
+        actions = quarantine.budget_sweep(client, [primary, alias], lambda mid: "credits_exhausted", apply=True)
+        self.assertEqual(actions[0], {
+            "model": "gemma-4-26b-a4b-it", "deployment": "el-1",
+            "action": "failed", "detail": "metadata_500",
+        })
+        self.assertTrue(primary["model_info"]["blocked"])
+        self.assertFalse(primary["model_info"].get(quarantine.BUDGET_MARKER, False))
+        self.assertEqual(actions[1], {
+            "model": "gemma-4-26b-a4b-it-alias", "deployment": "el-1",
+            "action": "blocked", "reason": "credits_exhausted",
+        })
+        self.assertTrue(alias["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_recovery_patch_failure_keeps_budget_marker_for_retry(self):
+        marked = budget_row("gemma-4-31b-it", "el-2", credential="experientiallabs-shared", blocked=True, marked=True)
+        marked["model_info"].update({
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            quarantine.TRIAGE_MARKER: True,
+        })
+
+        class FailingPatchClient(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                return {"error_status": 503}
+
+        client = FailingPatchClient()
+        actions = quarantine.budget_sweep(client, [marked], lambda mid: "ok", apply=True)
+        self.assertEqual(actions, [{
+            "model": "gemma-4-31b-it", "deployment": "el-2",
+            "action": "failed", "detail": "metadata_503",
+        }])
+        self.assertTrue(marked["model_info"]["blocked"])
+        self.assertTrue(marked["model_info"][quarantine.BUDGET_MARKER])
+
+
+    def test_mixed_paid_bucket_does_not_bulk_unblock_when_blocked_canary_still_exhausted(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        exhausted_a = budget_row(
+            "claude-opus-5-5", "el-paid-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        exhausted_b = budget_row(
+            "gpt-6-luna-decisions", "el-paid-2", credential="experientiallabs-shared",
+            blocked=True, marked=True, mode="decisions",
+        )
+        for item in (exempt_ok, exhausted_a, exhausted_b):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "ok" if mid == "el-ok" else "credits_exhausted"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, exhausted_a, exhausted_b], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-paid-1", "el-paid-2"])
+        self.assertEqual(actions, [])
+        self.assertFalse(exempt_ok["model_info"]["blocked"])
+        self.assertTrue(exhausted_a["model_info"]["blocked"])
+        self.assertTrue(exhausted_a["model_info"][quarantine.BUDGET_MARKER])
+        self.assertTrue(exhausted_b["model_info"]["blocked"])
+        self.assertTrue(exhausted_b["model_info"][quarantine.BUDGET_MARKER])
+        self.assertEqual(client.calls, [])
+
+    def test_mixed_paid_bucket_recovers_when_blocked_canary_returns_ok(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        recovered = budget_row(
+            "claude-opus-5-5", "el-paid-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (exempt_ok, recovered):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, recovered], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-paid-1"])
+        self.assertEqual(actions, [{
+            "model": "claude-opus-5-5", "deployment": "el-paid-1",
+            "action": "unblocked", "reason": "budget_recovered",
+        }])
+        self.assertFalse(recovered["model_info"]["blocked"])
+        self.assertFalse(recovered["model_info"][quarantine.BUDGET_MARKER])
+
+    def test_mixed_paid_bucket_does_not_unblock_when_first_blocked_canary_is_ok_and_second_exhausted(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        marked_exempt = budget_row(
+            "a-credit-exempt", "el-paid-ok", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        marked_exhausted = budget_row(
+            "b-exhausted", "el-paid-402", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (exempt_ok, marked_exempt, marked_exhausted):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "credits_exhausted" if mid == "el-paid-402" else "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, marked_exempt, marked_exhausted], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-paid-ok", "el-paid-402"])
+        self.assertEqual(actions, [])
+        self.assertTrue(marked_exempt["model_info"]["blocked"])
+        self.assertTrue(marked_exhausted["model_info"]["blocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_mixed_paid_bucket_probes_same_name_blocked_siblings_when_groups_scarce(self):
+        exempt_ok = budget_row(
+            "deepseek-flash-latest", "el-ok", credential="experientiallabs-shared",
+            blocked=False, marked=False,
+        )
+        sibling_ok = budget_row(
+            "gpt-6-luna", "el-luna-1", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        sibling_exhausted = budget_row(
+            "gpt-6-luna", "el-luna-2", credential="experientiallabs-shared",
+            blocked=True, marked=True,
+        )
+        for item in (exempt_ok, sibling_ok, sibling_exhausted):
+            item["model_info"].update({"input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6})
+        client = FakeClient()
+        probed = []
+
+        def health(mid):
+            probed.append(mid)
+            return "credits_exhausted" if mid == "el-luna-2" else "ok"
+
+        actions = quarantine.budget_sweep(
+            client, [exempt_ok, sibling_ok, sibling_exhausted], health, apply=True
+        )
+        self.assertEqual(probed, ["el-ok", "el-luna-1", "el-luna-2"])
+        self.assertEqual(actions, [])
+        self.assertTrue(sibling_ok["model_info"]["blocked"])
+        self.assertTrue(sibling_exhausted["model_info"]["blocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_unhealthy_decision_groups_flags_rate_limited_decision_classifier(self):
+        dec = {
+            "model_name": "gpt-6-luna-decisions",
+            "litellm_params": {"model": "openai/gpt-6-luna-decisions:free"},
+            "model_info": {"id": "el-dec-free", "mode": "decisions", "blocked": False},
+        }
+        chat = row("glm-5.3-flash", "chat-1")
+        report = {
+            "available": True,
+            "rows": [
+                {
+                    "model_id": "el-dec-free",
+                    "model": "openai/gpt-6-luna-decisions:free",
+                    "call_type": "adecisions",
+                    "requests": 20, "ok": 2, "permanent": 0,
+                    "rate_limited": 18, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+                {
+                    "model_id": "chat-1",
+                    "model": "openai/glm-5.3-flash",
+                    "call_type": "acompletion",
+                    "requests": 20, "ok": 2, "permanent": 0,
+                    "rate_limited": 18, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+            ],
+        }
+        self.assertEqual(
+            quarantine.unhealthy_decision_groups([dec, chat], report),
+            {"gpt-6-luna-decisions"},
+        )
+        dec_stats = quarantine.decision_failure_stats_from_report([dec, chat], report)
+        self.assertEqual(len(dec_stats), 1)
+        self.assertEqual(dec_stats[0]["model_id"], "el-dec-free")
+        self.assertEqual(dec_stats[0]["bad"], 18)
+
+
+    def test_unhealthy_decision_groups_flags_free_decision_on_single_rate_limit(self):
+        dec = {
+            "model_name": "gpt-6-luna-decisions",
+            "litellm_params": {"model": "openai/gpt-6-luna-decisions:free"},
+            "model_info": {"id": "el-dec-free", "mode": "decisions", "blocked": False, "is_free": True},
+        }
+        report = {
+            "available": True,
+            "rows": [{
+                "model_id": "el-dec-free",
+                "model": "openai/gpt-6-luna-decisions:free",
+                "call_type": "adecisions",
+                "requests": 54, "ok": 53, "permanent": 0,
+                "rate_limited": 1, "upstream_error": 0, "timeout": 0, "unknown": 0,
+            }],
+        }
+        self.assertEqual(
+            quarantine.unhealthy_decision_groups([dec], report),
+            {"gpt-6-luna-decisions"},
+        )
+        self.assertIn("adecisions", quarantine.SPEND_FAILURE_QUERY)
+        self.assertIn("asystemone", quarantine.SPEND_FAILURE_QUERY)
+        self.assertIn("free_limit", quarantine.SPEND_FAILURE_QUERY)
+
+    def test_unhealthy_decision_groups_does_not_use_free_suffix_without_card_declaration(self):
+        suffix_only = {
+            "model_name": "gpt-6-luna-decisions:free",
+            "litellm_params": {"model": "openai/gpt-6-luna-decisions:free"},
+            "model_info": {"id": "el-dec-suffix", "mode": "decisions", "blocked": False},
+        }
+        zero_priced = {
+            "model_name": "zero-priced-decisions",
+            "litellm_params": {"model": "openai/zero-priced-decisions"},
+            "model_info": {
+                "id": "el-dec-zero",
+                "mode": "decisions",
+                "blocked": False,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            },
+        }
+        report = {
+            "available": True,
+            "rows": [
+                {
+                    "model_id": "el-dec-suffix",
+                    "model": "openai/gpt-6-luna-decisions:free",
+                    "call_type": "adecisions",
+                    "requests": 54, "ok": 53, "permanent": 0,
+                    "rate_limited": 1, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+                {
+                    "model_id": "el-dec-zero",
+                    "model": "openai/zero-priced-decisions",
+                    "call_type": "adecisions",
+                    "requests": 54, "ok": 53, "permanent": 0,
+                    "rate_limited": 1, "upstream_error": 0, "timeout": 0, "unknown": 0,
+                },
+            ],
+        }
+        self.assertEqual(
+            quarantine.unhealthy_decision_groups([suffix_only, zero_priced], report),
+            {"zero-priced-decisions"},
+        )
+
+
+class BlockedRecoverySweepTest(unittest.TestCase):
+    def test_a_healthy_stale_credit_block_is_unblocked_and_marker_cleared(self):
+        stale = row("a", "1", blocked=True)
+        stale["model_info"]["experientiallabs_credit_blocked"] = True
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True
+        )
+        self.assertEqual([item["action"] for item in actions], ["unblocked"])
+        self.assertFalse(stale["model_info"]["blocked"])
+        self.assertFalse(stale["model_info"]["experientiallabs_credit_blocked"])
+        self.assertEqual([call[1] for call in client.calls if call[0] == "POST"],
+                         ["/model/unblock"])
+        self.assertEqual(client.calls[-1][0], "PATCH")
+
+    def test_a_healthy_plain_block_is_unblocked_but_failed_probe_is_kept(self):
+        blocked = row("a", "1", blocked=True)
+        blocked["model_info"]["experientiallabs_credit_blocked"] = False
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], lambda _: "unhealthy", apply=True
+        )
+        self.assertEqual(actions, [])
+        self.assertTrue(blocked["model_info"]["blocked"])
+        self.assertNotIn("POST", [call[0] for call in client.calls])
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], lambda _: "ok", apply=True
+        )
+        self.assertEqual(actions[0]["action"], "unblocked")
+        self.assertFalse(blocked["model_info"]["blocked"])
+        self.assertEqual(client.calls[-1][1], "/model/unblock")
+
+    def test_operator_bans_and_other_sweeps_are_not_overridden(self):
+        manual = row("a", "1", blocked=True)
+        manual["model_info"]["auto_pool_manual_block"] = True
+        budget = budget_row("b", "2", blocked=True, marked=True)
+        banned = row("c", "3", blocked=True)
+        calls = []
+        def healthy(mid):
+            calls.append(mid)
+            return "ok"
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [manual, budget, banned], healthy, apply=True,
+            operator_bans={"c"},
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(calls, [])
+        self.assertTrue(all(r["model_info"]["blocked"] for r in (manual, budget, banned)))
+
+    # A live-failure block records a real-traffic failure. A 1-token probe
+    # answering ``ok`` is the very condition that block exists to outlast (the
+    # request that passes the probe is the one that fails mid-stream), so the
+    # probe may lift it only once ``LIVE_FAILURE_RETRY_HOURS`` has elapsed, the
+    # same rule ``live_failure_sweep`` applies. Live evidence 2026-12-22:
+    # inkling-2-small was blocked 17:43, 18:44 and 19:17 and re-admitted by the
+    # next ``blocked_recovery_sweep`` each time.
+    NOW = datetime(2026, 12, 22, 19, 17, tzinfo=timezone.utc)
+
+    def live_failure_row(self, blocked_at, mid="1"):
+        blocked = row("a", mid, blocked=True)
+        blocked["model_info"].update({
+            quarantine.LIVE_FAILURE_MARKER: True,
+            quarantine.LIVE_FAILURE_AT: blocked_at,
+            quarantine.LIVE_FAILURE_REASON: "anthropic_messages:13/13",
+        })
+        return blocked
+
+    def test_a_live_failure_block_survives_a_healthy_probe_inside_the_window(self):
+        blocked_at = (self.NOW - timedelta(minutes=34)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        blocked = self.live_failure_row(blocked_at)
+        client = FakeClient()
+        probed = []
+
+        def healthy(mid):
+            probed.append(mid)
+            return "ok"
+
+        actions = quarantine.blocked_recovery_sweep(
+            client, [blocked], healthy, apply=True, now=self.NOW
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(probed, [])
+        self.assertEqual(client.calls, [])
+        self.assertTrue(blocked["model_info"]["blocked"])
+        self.assertTrue(blocked["model_info"][quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual(blocked["model_info"][quarantine.LIVE_FAILURE_AT], blocked_at)
+
+    def test_the_window_closes_at_the_same_instant_live_failure_sweep_lifts_it(self):
+        retry = timedelta(hours=quarantine.LIVE_FAILURE_RETRY_HOURS)
+        just_inside = (self.NOW - retry + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        exactly_elapsed = (self.NOW - retry).strftime("%Y-%m-%dT%H:%M:%SZ")
+        inside = self.live_failure_row(just_inside, "inside")
+        elapsed = self.live_failure_row(exactly_elapsed, "elapsed")
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [inside, elapsed], lambda _: "ok", apply=True, now=self.NOW
+        )
+        self.assertEqual([a["deployment"] for a in actions], ["elapsed"])
+        self.assertTrue(inside["model_info"]["blocked"])
+        lifted = quarantine.live_failure_sweep(
+            FakeClient(), [self.live_failure_row(exactly_elapsed, "again")], [], [],
+            apply=True, now=self.NOW,
+        )
+        self.assertEqual([a["deployment"] for a in lifted], ["again"])
+
+    def test_a_wrongly_blocked_live_failure_deployment_recovers_after_the_window(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True, now=self.NOW
+        )
+        self.assertEqual([item["action"] for item in actions], ["unblocked"])
+        self.assertFalse(stale["model_info"]["blocked"])
+        self.assertFalse(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual(stale["model_info"][quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stale["model_info"][quarantine.LIVE_FAILURE_REASON], "")
+        posts = [call for call in client.calls if call[0] == "POST"]
+        patches = [call for call in client.calls if call[0] == "PATCH"]
+        self.assertEqual([call[1] for call in posts], ["/model/unblock"])
+        self.assertEqual(
+            patches[0][2]["model_info"], quarantine.LIVE_FAILURE_CLEARED
+        )
+
+    def test_a_live_failure_block_without_a_readable_time_recovers_on_a_healthy_probe(self):
+        # live_failure_sweep cannot lift a block whose time it cannot read, so the
+        # probe is the only way out; nothing proves the block is inside the window.
+        for blocked_at in (None, "", "not-a-time"):
+            blocked = self.live_failure_row(blocked_at)
+            actions = quarantine.blocked_recovery_sweep(
+                FakeClient(), [blocked], lambda _: "ok", apply=True, now=self.NOW
+            )
+            self.assertEqual([a["action"] for a in actions], ["unblocked"], blocked_at)
+
+    def test_only_a_blocked_deployment_with_an_id_is_a_recovery_candidate(self):
+        live = row("a", "live")
+        no_id = row("a", "x", blocked=True)
+        del no_id["model_info"]["id"]
+        probed = []
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [live, no_id], lambda mid: probed.append(mid) or "ok",
+            apply=True, now=self.NOW,
+        )
+        self.assertEqual((actions, probed), ([], []))
+
+    def test_live_failure_sweep_cannot_lift_a_block_it_cannot_date(self):
+        # This is why recovery must own the undated case.
+        for blocked_at in (None, "not-a-time"):
+            undated = self.live_failure_row(blocked_at)
+            self.assertEqual(
+                quarantine.live_failure_sweep(
+                    FakeClient(), [undated], [], [], apply=True, now=self.NOW
+                ),
+                [],
+            )
+            self.assertTrue(undated["model_info"]["blocked"])
+        no_id = self.live_failure_row("2026-12-16T10:42:26Z")
+        del no_id["model_info"]["id"]
+        self.assertEqual(
+            quarantine.live_failure_sweep(
+                FakeClient(), [no_id], [], [], apply=True, now=self.NOW
+            ),
+            [],
+        )
+
+    def test_an_unhealthy_probe_never_lifts_a_live_failure_block(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [stale], lambda _: "rate_limited", apply=True, now=self.NOW
+        )
+        self.assertEqual(actions, [])
+        self.assertTrue(stale["model_info"]["blocked"])
+        self.assertTrue(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
+
+    def test_a_naive_clock_is_read_as_utc(self):
+        blocked_at = (self.NOW - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        blocked = self.live_failure_row(blocked_at)
+        actions = quarantine.blocked_recovery_sweep(
+            FakeClient(), [blocked], lambda _: "ok", apply=True,
+            now=self.NOW.replace(tzinfo=None),
+        )
+        self.assertEqual(actions, [])
+
+    def test_the_default_clock_keeps_a_block_made_just_now(self):
+        blocked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        blocked = self.live_failure_row(blocked_at)
+        self.assertEqual(
+            quarantine.blocked_recovery_sweep(
+                FakeClient(), [blocked], lambda _: "ok", apply=True
+            ),
+            [],
+        )
+
+    def test_recovery_leaves_no_live_failure_reason_or_time_in_the_registry(self):
+        # LiteLLM merges a PATCH with ``exclude_none=True``: a None is dropped, so
+        # clearing a field with None left it in the registry (50 rows, 26 of them
+        # unblocked, on 2026-12-22). The cleared value must be one it keeps.
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+        gateway = GatewayClient([stale])
+        quarantine.blocked_recovery_sweep(
+            gateway, [stale], lambda _: "ok", apply=True, now=self.NOW
+        )
+        stored = gateway.rows[0]["model_info"]
+        self.assertFalse(stored["blocked"])
+        self.assertFalse(stored[quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_REASON], "")
+        for call in gateway.calls:
+            if call[0] == "PATCH":
+                self.assertNotIn(None, call[2]["model_info"].values())
+
+    def test_recovery_also_clears_fields_an_earlier_none_write_left_behind(self):
+        leftover = row("a", "1", blocked=True)
+        leftover["model_info"].update({
+            quarantine.LIVE_FAILURE_MARKER: False,
+            quarantine.LIVE_FAILURE_AT: "2026-12-16T10:42:26Z",
+            quarantine.LIVE_FAILURE_REASON: "anthropic_messages:12/12",
+        })
+        gateway = GatewayClient([leftover])
+        actions = quarantine.blocked_recovery_sweep(
+            gateway, [leftover], lambda _: "ok", apply=True, now=self.NOW
+        )
+        self.assertEqual([a["action"] for a in actions], ["unblocked"])
+        stored = gateway.rows[0]["model_info"]
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_REASON], "")
+
+    def test_a_preview_reports_the_recovery_and_writes_nothing(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+        client = FakeClient()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=False, now=self.NOW
+        )
+        self.assertEqual([a["action"] for a in actions], ["unblocked"])
+        self.assertEqual(client.calls, [])
+
+    def test_a_refused_unblock_is_reported_and_keeps_the_live_failure_fields(self):
+        stale = self.live_failure_row("2026-12-16T10:42:26Z")
+
+        class Refusing(FakeClient):
+            def post(self, path, body, timeout=None):
+                super().post(path, body, timeout)
+                return {"error_status": 500}
+
+        client = Refusing()
+        actions = quarantine.blocked_recovery_sweep(
+            client, [stale], lambda _: "ok", apply=True, now=self.NOW
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertEqual(actions[0]["detail"], "unblock_500")
+        self.assertTrue(stale["model_info"]["blocked"])
+        self.assertTrue(stale["model_info"][quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual([call[0] for call in client.calls], ["POST"])
+
+    def test_a_credit_only_recovery_sends_no_live_failure_fields(self):
+        plain = row("a", "1", blocked=True)
+        plain["model_info"][quarantine.STALE_CREDIT_MARKER] = True
+        client = FakeClient()
+        quarantine.blocked_recovery_sweep(client, [plain], lambda _: "ok", apply=True)
+        patches = [call for call in client.calls if call[0] == "PATCH"]
+        self.assertEqual(patches[0][2], {"model_info": {quarantine.STALE_CREDIT_MARKER: False}})
+
+    def test_the_cooldown_sweep_clears_with_values_the_gateway_keeps(self):
+        elapsed = self.live_failure_row("2026-12-16T10:42:26Z")
+        gateway = GatewayClient([elapsed])
+        quarantine.live_failure_sweep(
+            gateway, [elapsed], [], [], apply=True, now=self.NOW
+        )
+        stored = gateway.rows[0]["model_info"]
+        self.assertFalse(stored["blocked"])
+        self.assertFalse(stored[quarantine.LIVE_FAILURE_MARKER])
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_AT], "")
+        self.assertEqual(stored[quarantine.LIVE_FAILURE_REASON], "")
+        self.assertEqual(elapsed["model_info"][quarantine.LIVE_FAILURE_AT], "")
+
+    def test_a_cleared_time_is_read_as_unknown_and_blocks_nothing_by_itself(self):
+        self.assertIsNone(quarantine._parse_iso(quarantine.LIVE_FAILURE_CLEARED[
+            quarantine.LIVE_FAILURE_AT
+        ]))
+
+    def test_readers_treat_a_cleared_live_failure_row_as_not_owned(self):
+        # pool.single_unit_groups gates on the marker, so a row cleared with
+        # False / "" reads the same as one that never carried it.
+        from auto_router_pool import pool
+
+        cleared = row("g", "cleared", blocked=True)
+        cleared["model_info"].update(quarantine.LIVE_FAILURE_CLEARED)
+        owned = row("g", "owned", blocked=True)
+        owned["model_info"][quarantine.LIVE_FAILURE_MARKER] = True
+        found = pool.single_unit_groups([row("g", "live"), cleared, owned])
+        self.assertEqual(found[0]["blocked"], 2)
+        self.assertEqual(found[0]["blocked_without_marker"], 1)
+
+
+@unittest.skipUnless(_HAS_HYPOTHESIS, "hypothesis is not installed")
+class LiveFailureWindowPropertyTest(unittest.TestCase):
+    BASE = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    if _HAS_HYPOTHESIS:
+        @settings(max_examples=300, deadline=None)
+        @given(
+            block_offset=st.integers(0, 40 * 86400),
+            now_offset=st.integers(0, 40 * 86400),
+            probe=st.sampled_from(["ok", "unhealthy", "rate_limited", "unknown", "timeout"]),
+            retry_hours=st.integers(1, 72),
+        )
+        def test_a_probe_lifts_a_live_failure_block_only_after_the_window(
+            self, block_offset, now_offset, probe, retry_hours
+        ):
+            blocked_at = self.BASE + timedelta(seconds=block_offset)
+            now = self.BASE + timedelta(seconds=now_offset)
+            blocked = row("a", "1", blocked=True)
+            blocked["model_info"].update({
+                quarantine.LIVE_FAILURE_MARKER: True,
+                quarantine.LIVE_FAILURE_AT: blocked_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                quarantine.LIVE_FAILURE_REASON: "anthropic_messages:13/13",
+            })
+            actions = quarantine.blocked_recovery_sweep(
+                FakeClient(), [blocked], lambda _: probe, apply=True,
+                now=now, retry_hours=retry_hours,
+            )
+            elapsed = now - blocked_at >= timedelta(hours=retry_hours)
+            lifted = probe == "ok" and elapsed
+            self.assertEqual(bool(actions), lifted)
+            self.assertEqual(blocked["model_info"]["blocked"], not lifted)
+            # Never earlier than the sweep that owns the block would lift it.
+            if actions:
+                self.assertGreaterEqual(now - blocked_at, timedelta(hours=retry_hours))
 
 
 class SweepTest(unittest.TestCase):
@@ -427,16 +1277,117 @@ class LiveFailureSweepTest(unittest.TestCase):
         self.assertEqual(quarantine.spend_failure_stats(runner=lambda *a, **k: Fail()), [])
 
     def test_spend_failure_window_reads_start_time_as_utc(self):
-        """A naive UTC column must not be compared in the session's zone.
-
-        ``LiteLLM_SpendLogs.startTime`` is naive UTC while the gateway session
-        runs in local time; a plain comparison shifts the window by the offset,
-        so a 30 minute window matches nothing and a deployment returning 500 on
-        every call is never quarantined.
-        """
+        """The naive UTC start-time column is compared in UTC."""
         self.assertIn('"startTime" AT TIME ZONE $$UTC$$', quarantine.SPEND_FAILURE_QUERY)
         self.assertNotIn('"startTime" >= CURRENT_TIMESTAMP', quarantine.SPEND_FAILURE_QUERY)
 
+    def test_spend_failure_query_ignores_fallback_and_context_window_errors(self):
+        query = quarantine.SPEND_FAILURE_QUERY
+        self.assertIn("NOT ILIKE '%%unknown provider%%'", query)
+        self.assertIn("NOT ILIKE '%%Context Window exceeded%%'", query)
+        self.assertIn("NOT ILIKE '%%No models have context window%%'", query)
+
+    def test_spend_failure_query_returns_fixed_categories_without_raw_errors(self):
+        query = quarantine.SPEND_FAILURE_QUERY
+        for category in (
+            "permanent", "unsupported_effort", "rate_limited",
+            "upstream_error", "timeout", "unknown",
+        ):
+            self.assertIn(f"AS {category}", query)
+        self.assertNotIn("SELECT error_message", query)
+        self.assertIn("default_transaction_read_only=on", query)
+        self.assertIn("AS requests", query)
+        self.assertIn("NOT ILIKE '%%context_length_exceeded%%'", query)
+        self.assertIn("NOT ILIKE '%%maximum context length%%'", query)
+
+    def test_spend_failure_report_separates_empty_window_from_unavailable(self):
+        class Complete:
+            returncode = 0
+            stdout = "[]"
+
+        class Broken:
+            returncode = 1
+            stdout = ""
+
+        self.assertEqual(
+            quarantine.spend_failure_report(runner=lambda *a, **k: Complete()),
+            {"available": True, "rows": []},
+        )
+        self.assertEqual(
+            quarantine.spend_failure_report(runner=lambda *a, **k: Broken()),
+            {"available": False, "rows": []},
+        )
+
+    def test_failure_stats_from_report_drops_unsupported_and_transient_failures(self):
+        report = {
+            "available": True,
+            "rows": [{
+                "model_id": "dep-effort", "model": "provider/model",
+                "call_type": "acompletion", "requests": 27,
+                "ok": 0, "permanent": 0, "unsupported_effort": 10,
+                "rate_limited": 8, "upstream_error": 4,
+                "timeout": 3, "unknown": 2,
+            }, {
+                "model_id": "dep-permanent", "model": "provider/other",
+                "call_type": "anthropic_messages", "requests": 10,
+                "ok": 1, "permanent": 3, "unsupported_effort": 2,
+                "rate_limited": 1, "upstream_error": 2,
+                "timeout": 1, "unknown": 0,
+            }],
+        }
+
+        self.assertEqual(quarantine.failure_stats_from_report(report), [{
+            "model_id": "dep-permanent", "model": "provider/other",
+            "call_type": "anthropic_messages", "requests": 10,
+            "ok": 1, "bad": 3,
+        }])
+        self.assertEqual(
+            quarantine.failure_stats_from_report({"available": False, "rows": []}), []
+        )
+
+    def test_permanent_sql_count_is_not_reduced_by_unsupported_effort_again(self):
+        """A distinct effort-shape failure cannot cancel a permanent HTTP failure."""
+        class Complete:
+            returncode = 0
+            stdout = json.dumps([{
+                "model_id": "dep", "model": "provider/model", "call_type": "acompletion",
+                "requests": 9, "ok": 0, "permanent": 8, "unsupported_effort": 1,
+                "rate_limited": 0, "upstream_error": 0, "timeout": 0, "unknown": 0,
+            }])
+
+        stats = quarantine.spend_failure_stats(runner=lambda *args, **kwargs: Complete())
+        self.assertEqual(stats, [{
+            "model_id": "dep", "model": "provider/model", "call_type": "acompletion",
+            "requests": 9, "ok": 0, "bad": 8,
+        }])
+        # These are disjoint SQL predicates: the adapter must not reinterpret
+        # permanent as a pre-exclusion total when building legacy sweep input.
+        self.assertIn("AND NOT (COALESCE", quarantine.SPEND_FAILURE_QUERY)
+        permanent_predicate = quarantine.SPEND_FAILURE_QUERY.split("AS permanent", 1)[0]
+        self.assertIn("UnsupportedParamsError", permanent_predicate)
+        self.assertIn("reasoning_effort", permanent_predicate)
+
+    def test_spend_failure_report_discards_malformed_rows_and_bounds_categories(self):
+        class Complete:
+            returncode = 0
+            stdout = json.dumps([
+                {
+                    "model_id": "d1", "model": "provider/model", "call_type": "acompletion",
+                    "requests": 12, "ok": 2, "permanent": 3,
+                    "unsupported_effort": 5, "effort_attempts": 5,
+                    "rate_limited": 1, "upstream_error": 1,
+                    "timeout": 0, "unknown": 0,
+                    "error_message": "secret must not escape",
+                },
+                {"model_id": None, "model": "bad", "call_type": "acompletion"},
+                "not-a-row",
+            ])
+
+        result = quarantine.spend_failure_report(runner=lambda *a, **k: Complete())
+        self.assertTrue(result["available"])
+        self.assertEqual(len(result["rows"]), 1)
+        self.assertEqual(result["rows"][0]["unsupported_effort"], 5)
+        self.assertNotIn("error_message", result["rows"][0])
 
 class CliproxyRecoverySweepTest(unittest.TestCase):
     def _cp_row(self, name, dep_id, upstream, *, blocked=True, extra_info=None):
@@ -453,6 +1404,23 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
             "model_info": info,
         }
 
+    def test_recovery_health_probes_use_bounded_parallelism_before_writes(self):
+        """Independent deployment probes must not hold the controller lock one timeout at a time."""
+        from threading import Barrier
+
+        rows = [self._cp_row("first", "cp-1", "openai/first", extra_info={quarantine.MARKER: True}),
+                self._cp_row("second", "cp-2", "openai/second", extra_info={quarantine.MARKER: True})]
+        barrier = Barrier(2)
+        def health(identifier):
+            barrier.wait(timeout=3)
+            return "unhealthy"
+        client = FakeClient()
+        actions = quarantine.cliproxy_recovery_sweep(client, rows, health, workers=2, apply=True)
+        self.assertEqual([row["deployment"] for row in actions], ["cp-1", "cp-2"])
+        self.assertTrue(all(row["reason"] == "health_unhealthy" for row in actions))
+        self.assertEqual(client.calls, [])
+        self.assertTrue(all(row["model_info"]["blocked"] for row in rows))
+
     def test_unblocks_recovered_cliproxy_deployments_and_deduplicates_probes(self):
         rows = [
             self._cp_row("claude-sonnet-5-5", "cp-1", "anthropic/claude-sonnet-5-5",
@@ -466,24 +1434,31 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
             probed.append(mid)
             return "ok" if mid == "cp-1" else "rate_limited"
 
-        client = FakeClient()
+        class RecoveryClient(FakeClient):
+            def get(self, path):
+                return {"data": [{"model_info": {
+                    "id": "cp-1", "blocked": False, quarantine.MARKER: False,
+                }}]}
+
+        client = RecoveryClient()
+
+        def direct(mid):
+            return {"ok": mid == "cp-1", "deployment_id": mid}
         actions = quarantine.cliproxy_recovery_sweep(
             client, rows, fake_health,
             catalog_ids={"claude-sonnet-5-5", "gpt-6-astra"},
-            retired=set(),
-            apply=True,
-            workers=1,
+            retired=set(), apply=True, workers=1, direct_verify=direct,
         )
-        # cp-1 and cp-2 share anthropic/claude-sonnet-5-5 -> probed once, both unblocked.
-        self.assertEqual(probed, ["cp-1", "cp-3"])
-        self.assertEqual([a["deployment"] for a in actions], ["cp-1", "cp-2"])
-        self.assertTrue(all(a["action"] == "unblocked" for a in actions))
+        # Every deployment ID is probed independently; no shared group result.
+        self.assertEqual(probed, ["cp-1"])
+        self.assertEqual([a["deployment"] for a in actions], ["cp-1"])
+        self.assertEqual(actions[0]["action"], "unblocked")
         self.assertFalse(rows[0]["model_info"]["blocked"])
         self.assertFalse(rows[0]["model_info"][quarantine.MARKER])
-        self.assertFalse(rows[1]["model_info"]["blocked"])
+        self.assertTrue(rows[1]["model_info"]["blocked"])
         self.assertTrue(rows[2]["model_info"]["blocked"])
         unblocks = [c[2]["model_id"] for c in client.calls if c[1] == "/model/unblock"]
-        self.assertEqual(unblocks, ["cp-1", "cp-2"])
+        self.assertEqual(unblocks, ["cp-1"])
 
     def test_respects_safety_exclusions_and_catalog_membership(self):
         rows = [
@@ -514,130 +1489,69 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertEqual(client.calls, [])
 
-    def test_only_permanent_failures_back_off_and_oauth_change_resets_backoff(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            oauth = home / "oauth"
-            oauth.mkdir()
-            (oauth / "devin.json").write_text("{}")
+    def test_health_is_pinned_per_deployment_and_no_state_backoff_is_written(self):
+        rows = [
+            self._cp_row("gpt-6-astra", "cp-rl", "openai/gpt-6-astra",
+                         extra_info={quarantine.MARKER: True}),
+            self._cp_row("deepseek-v4-pro", "cp-nf", "deepseek/devin/deepseek-v4-pro",
+                         extra_info={quarantine.MARKER: True}),
+        ]
+        probed = []
+        def health(mid):
+            probed.append(mid)
+            return "rate_limited"
+        actions = quarantine.cliproxy_recovery_sweep(
+            FakeClient(), rows, health,
+            catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro"},
+            retired=set(), apply=True,
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(probed, ["cp-nf", "cp-rl"])
+        self.assertTrue(all(item["action"] == "kept" for item in actions))
 
-            rows = [
-                self._cp_row("gpt-6-astra", "cp-rl", "openai/gpt-6-astra"),
-                self._cp_row("deepseek-v4-pro", "cp-nf", "deepseek/devin/deepseek-v4-pro"),
-                self._cp_row("temporary", "cp-500", "openai/temporary"),
-            ]
-            probed_1 = []
-            def h1(mid):
-                probed_1.append(mid)
-                return {
-                    "cp-rl": ("rate_limited", ""),
-                    "cp-nf": ("unhealthy", "model_not_found"),
-                    "cp-500": ("unhealthy", "503 service unavailable"),
-                }[mid]
+    def test_alias_projection_is_probed_once_and_foreign_blocks_veto_recovery(self):
+        """Repeated registry IDs do not repeat writes or bypass manual evidence."""
+        from copy import deepcopy
 
-            client = FakeClient()
-            quarantine.cliproxy_recovery_sweep(
-                client, rows, h1, home=home,
-                catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro", "temporary"},
-                retired=set(), apply=True, workers=1, now=1000.0,
-            )
-            self.assertEqual(sorted(probed_1), ["cp-500", "cp-nf", "cp-rl"])
+        owned = self._cp_row("canonical", "cp-id", "openai/upstream",
+                             extra_info={quarantine.MARKER: True})
+        alias = deepcopy(owned)
+        alias["model_name"] = "redirect"
+        probed = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            FakeClient(), [owned, alias],
+            lambda mid: (probed.append(mid), "ok")[1],
+            catalog_ids={"upstream"},
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(probed, ["cp-id"])
+        self.assertEqual(len(actions), 1)
+        alias["model_info"][quarantine.CLIPROXY_MANUAL_BLOCK] = True
+        probed.clear()
+        actions = quarantine.cliproxy_recovery_sweep(
+            FakeClient(), [owned, alias],
+            lambda mid: (probed.append(mid), "ok")[1],
+            catalog_ids={"upstream"},
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(actions, [])
+        self.assertEqual(probed, [])
 
-            # Second run 15 min later (no oauth change): cp-nf is backed off, cp-rl IS retried!
-            probed_2 = []
-            def h2(mid):
-                probed_2.append(mid)
-                return "ok"
-            actions_2 = quarantine.cliproxy_recovery_sweep(
-                client, rows, h2, home=home,
-                catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro", "temporary"},
-                retired=set(), apply=True, workers=1, now=1900.0,
-            )
-            self.assertEqual(probed_2, ["cp-rl", "cp-500"])
-            self.assertEqual([a["deployment"] for a in actions_2], ["cp-rl", "cp-500"])
-
-            # Adding a new credential file in oauth/ immediately clears backoff for cp-nf!
-            (oauth / "devin-new.json").write_text('{"new": true}')
-            probed_3 = []
-            actions_3 = quarantine.cliproxy_recovery_sweep(
-                client, rows, lambda mid: (probed_3.append(mid), "ok")[1], home=home,
-                catalog_ids={"gpt-6-astra", "devin/deepseek-v4-pro", "temporary"},
-                retired=set(), apply=True, workers=1, now=2000.0,
-            )
-            self.assertEqual(probed_3, ["cp-nf"])
-            self.assertEqual([a["deployment"] for a in actions_3], ["cp-nf"])
-            self.assertFalse(rows[1]["model_info"]["blocked"])
-
-    def test_clears_stale_cliproxy_cooldown_and_reprobes_to_unblock(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            rows = [
-                self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2"),
-                self._cp_row("gpt-6-astra", "cp-codex", "openai/gpt-6-astra"),
-            ]
-            reset_calls = []
-
-            def fake_reset():
-                reset_calls.append(True)
-                return "service_restart"
-
-            def fake_health(mid):
-                if not reset_calls:
-                    return ("rate_limited", "all credentials for model are cooling down")
-                if mid == "cp-claude":
-                    return ("ok", "")
-                return ("rate_limited", "usage_limit_reached: the usage limit has been reached")
-
-            client = FakeClient()
-            actions = quarantine.cliproxy_recovery_sweep(
-                client, rows, fake_health,
-                home=home,
-                catalog_ids={"claude-fable-5-2", "gpt-6-astra"},
-                retired=set(),
-                apply=True,
-                workers=1,
-                now=1000.0,
-                reset_cooldowns=fake_reset,
-                reset_min_interval=600.0,
-            )
-            self.assertEqual(len(reset_calls), 1)
-            self.assertEqual(len(actions), 1)
-            self.assertEqual(actions[0]["deployment"], "cp-claude")
-            self.assertEqual(actions[0]["reason"], "cliproxy_recovered_after_service_restart")
-            self.assertFalse(rows[0]["model_info"]["blocked"])
-            self.assertTrue(rows[1]["model_info"]["blocked"])
-
-            # Within reset_min_interval (2 min later) without oauth change: no second reset
-            quarantine.cliproxy_recovery_sweep(
-                client, rows,
-                lambda _mid: ("rate_limited", "all credentials are cooling down"),
-                home=home,
-                catalog_ids={"claude-fable-5-2", "gpt-6-astra"},
-                retired=set(),
-                apply=True,
-                workers=1,
-                now=1120.0,
-                reset_cooldowns=fake_reset,
-                reset_min_interval=600.0,
-            )
-            self.assertEqual(len(reset_calls), 1)
-
-            # After reset_min_interval (15 min later): resets and re-probes again!
-            quarantine.cliproxy_recovery_sweep(
-                client, rows,
-                lambda _mid: ("rate_limited", "all credentials are cooling down"),
-                home=home,
-                catalog_ids={"claude-fable-5-2", "gpt-6-astra"},
-                retired=set(),
-                apply=True,
-                workers=1,
-                now=1900.0,
-                reset_cooldowns=fake_reset,
-                reset_min_interval=600.0,
-            )
-            self.assertEqual(len(reset_calls), 2)
+    def test_cooldown_is_never_reset_or_reprobed_globally(self):
+        rows = [self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2",
+                             extra_info={quarantine.MARKER: True})]
+        reset_calls = []
+        client = FakeClient()
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, rows,
+            lambda _mid: ("rate_limited", "all credentials for model are cooling down"),
+            catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
+            reset_cooldowns=lambda: reset_calls.append(True),
+            direct_verify=lambda mid: {"ok": True, "deployment_id": mid},
+        )
+        self.assertEqual(reset_calls, [])
+        self.assertEqual(actions[0]["reason"], "health_rate_limited")
+        self.assertEqual(client.calls, [])
 
     def test_preview_never_resets_cliproxy_cooldowns(self):
         rows = [self._cp_row("claude-fable-5-2", "cp-claude", "anthropic/claude-fable-5-2")]
@@ -684,6 +1598,22 @@ class RecentTrafficTest(unittest.TestCase):
         self.assertIn("end_date=2026-12-02", client.paths[0])
         self.assertIn("start_date=2026-11-30", client.paths[0])
 
+    def test_failed_attempts_are_not_live_traffic(self):
+        from datetime import datetime, timezone
+
+        client = self.SpendClient({"data": [
+            {"model_group": "depleted", "status": "failure",
+             "startTime": "2026-12-01T11:59:00+00:00"},
+            {"model_group": "depleted", "status": "failure",
+             "startTime": "2026-12-01T11:58:00+00:00"},
+            {"model_group": "healthy", "status": "success",
+             "startTime": "2026-12-01T11:58:00+00:00"},
+        ]})
+        traffic = quarantine.recent_traffic(
+            client, now=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual([item["model_group"] for item in traffic], ["healthy"])
+
     def test_an_unreadable_log_is_unknown_not_empty(self):
         class Broken:
             def get(self, path):
@@ -722,3 +1652,837 @@ class RecentTrafficTest(unittest.TestCase):
             client, rows, ["g"], lambda name: (True, "ok"), apply=True, in_use={"g"},
         )
         self.assertEqual(actions[0]["action"], "unblocked")
+
+
+class CliproxyQuotaRecoveryTest(unittest.TestCase):
+    """Direct Codex quota evidence and safe proxy cooldown reset."""
+
+    def test_probe_codex_oauth_quota_skips_disabled_expired_and_redacts_tokens(self):
+        import io
+        import tempfile
+        import urllib.error
+        from pathlib import Path
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_headers = []
+
+        def opener(req, timeout=10.0):
+            seen_headers.append(dict(req.header_items()))
+            return _FakeResp(json.dumps({
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": 1, "reset_at": 1798323526},
+                },
+                "model_usage": {"gpt-6-astra": {"available": True}},
+            }).encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            oauth = home / "oauth"
+            oauth.mkdir()
+            secret = "eyJ-super-secret-token"
+            (oauth / "codex-active.json").write_text(json.dumps({
+                "type": "codex", "disabled": False, "access_token": secret,
+                "account_id": "acc-1", "expired": "2030-01-01T00:00:00+00:00",
+            }))
+            (oauth / "codex-disabled.json").write_text(json.dumps({
+                "type": "codex", "disabled": True, "access_token": "tok2",
+                "expired": "2030-01-01T00:00:00+00:00",
+            }))
+            (oauth / "codex-expired.json").write_text(json.dumps({
+                "type": "codex", "disabled": False, "access_token": "tok3",
+                "expired": "2020-01-01T00:00:00+00:00",
+            }))
+            (oauth / "claude-other.json").write_text(json.dumps({
+                "type": "claude", "disabled": False, "access_token": "tok4",
+            }))
+            result = quarantine.probe_codex_oauth_quota(
+                home, opener=opener, now=1797000000.0,
+            )
+            self.assertEqual(result["checked"], 1)
+            self.assertEqual(result["accounts"][0]["file"], "codex-active.json")
+            self.assertTrue(result["accounts"][0]["allowed"])
+            self.assertFalse(result["accounts"][0]["limit_reached"])
+            self.assertNotIn(secret, json.dumps(result))
+            self.assertEqual(len(seen_headers), 1)
+            self.assertEqual(seen_headers[0].get("Chatgpt-account-id"), "acc-1")
+            # Ensure io is used if HTTPError closes cleanly.
+            def failing_opener(req, timeout=10.0):
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"")
+                )
+            failed = quarantine.probe_codex_oauth_quota(
+                home, opener=failing_opener, now=1797000000.0,
+            )
+            self.assertEqual(failed["checked"], 0)
+
+    def test_heal_stuck_cliproxy_cooldowns_previews_resets_and_throttles(self):
+        import tempfile
+        from pathlib import Path
+
+        stuck_report = {
+            "stuck_count": 1,
+            "stuck": [{"upstream": "gpt-6.3-astra", "reason": "upstream_quota_already_reset"}],
+        }
+        calls = []
+
+        def fake_reset(base, *, management_key=""):
+            calls.append((base, management_key))
+            return "service_restart"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            state_file = home / rate_limit.STATE_FILE
+            state_file.write_text(json.dumps({
+                "version": 2, "deployments": {"cp-astra": {
+                    "deployment": "cp-astra", "started_at": 900.0,
+                    "state": "not_recovering", "upstream": "gpt-6.3-astra",
+                }},
+            }))
+
+            preview = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=False, now=1000.0,
+                reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(preview["action"], "would_reset")
+            self.assertEqual(calls, [])
+
+            healed = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1000.0,
+                min_interval=600.0, reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(healed["action"], "reset")
+            self.assertEqual(healed["method"], "service_restart")
+            self.assertEqual(len(calls), 1)
+            saved = json.loads(state_file.read_text())
+            self.assertEqual(saved["last_reset_at"], 1000.0)
+            self.assertIn("cp-astra", saved["deployments"])
+
+            # A v2 episode save preserves the reset throttle timestamp.
+            self.assertTrue(rate_limit.save_state(state_file, {}, 1100.0))
+            self.assertEqual(json.loads(state_file.read_text())["last_reset_at"], 1000.0)
+
+            throttled = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1200.0,
+                min_interval=600.0, reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(throttled["action"], "throttled")
+            self.assertEqual(len(calls), 1)
+
+            again = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1700.0,
+                min_interval=600.0, reset_cooldowns=fake_reset,
+            )
+            self.assertEqual(again["action"], "reset")
+            self.assertEqual(len(calls), 2)
+
+    def test_heal_refuses_a_restart_whose_throttle_cannot_be_recorded(self):
+        """Without a written ``last_reset_at`` every later tick would restart again."""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        stuck_report = {"stuck_count": 1, "stuck": [{"upstream": "u", "reason": "overdue"}]}
+        calls = []
+
+        def fake_reset(base, *, management_key=""):
+            calls.append(base)
+            return "service_restart"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(quarantine.jsonstore, "write_atomic", return_value=False):
+            (Path(tmp) / rate_limit.STATE_FILE).write_text('{"version": 2, "deployments": {}}')
+            for now in (1000.0, 1001.0):
+                healed = quarantine.heal_stuck_cliproxy_cooldowns(
+                    stuck_report, home=Path(tmp), apply=True, now=now,
+                    min_interval=600.0, reset_cooldowns=fake_reset,
+                )
+                self.assertEqual(healed["action"], "failed")
+                self.assertEqual(healed["reason"], "throttle_record_write_failed")
+        self.assertEqual(calls, [])
+
+    def test_heal_refuses_without_home_and_rolls_back_throttle_on_failed_reset(self):
+        import tempfile
+        from pathlib import Path
+
+        stuck_report = {"stuck_count": 1, "stuck": [{"upstream": "u", "reason": "overdue"}]}
+        calls = []
+
+        # Without home, apply=True must refuse so it cannot loop unthrottled.
+        no_home = quarantine.heal_stuck_cliproxy_cooldowns(
+            stuck_report, home=None, apply=True, now=1000.0,
+            reset_cooldowns=lambda base, *, management_key="": (calls.append(base) or "service_restart"),
+        )
+        self.assertEqual(no_home["action"], "failed")
+        self.assertEqual(no_home["reason"], "throttle_record_write_failed")
+        self.assertEqual(calls, [])
+
+        # When reset fails (returns None), last_reset_at is rolled back so next tick retries.
+        outcomes = [None, "service_restart"]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / rate_limit.STATE_FILE).write_text('{"version": 2, "deployments": {}}')
+            first = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1000.0,
+                min_interval=600.0,
+                reset_cooldowns=lambda _b, *, management_key="": outcomes.pop(0),
+            )
+            self.assertEqual(first["action"], "failed")
+            self.assertEqual(first["reason"], "reset_unavailable")
+            saved = json.loads((home / rate_limit.STATE_FILE).read_text())
+            self.assertNotIn("last_reset_at", saved)
+
+            second = quarantine.heal_stuck_cliproxy_cooldowns(
+                stuck_report, home=home, apply=True, now=1010.0,
+                min_interval=600.0,
+                reset_cooldowns=lambda _b, *, management_key="": outcomes.pop(0),
+            )
+            self.assertEqual(second["action"], "reset")
+
+        # When reset fails and rollback write also fails, report throttle_restore_failed.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / rate_limit.STATE_FILE).write_text('{"version": 2, "deployments": {}}')
+            writes = [True, False]
+            with mock.patch.object(
+                quarantine.jsonstore, "write_atomic", side_effect=lambda *_a, **_kw: writes.pop(0)
+            ):
+                failed_restore = quarantine.heal_stuck_cliproxy_cooldowns(
+                    stuck_report, home=home, apply=True, now=2000.0,
+                    min_interval=600.0,
+                    reset_cooldowns=lambda _b, *, management_key="": None,
+                )
+            self.assertEqual(failed_restore["action"], "failed")
+            self.assertEqual(failed_restore["reason"], "throttle_restore_failed")
+
+    def test_heal_never_creates_a_throttle_only_file_over_unsaved_episodes(self):
+        import tempfile
+        from pathlib import Path
+
+        stuck = [{"upstream": "u", "reason": "overdue"}]
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            v2 = home / rate_limit.STATE_FILE
+            v2.with_name(rate_limit.LEGACY_STATE_FILE).write_text(json.dumps({"models": {
+                "u": {"deployments": ["d1"], "first_seen": 1.0, "last_seen": 2.0}}}))
+
+            def heal(saved):
+                return quarantine.heal_stuck_cliproxy_cooldowns(
+                    {"stuck": stuck, "state_saved": saved}, home=home, apply=True, now=1000.0,
+                    reset_cooldowns=lambda _b, *, management_key="": calls.append(1))
+
+            # A failed save, and a report that never saved, both leave v1 readable.
+            for saved in (False, None):
+                self.assertEqual(heal(saved)["reason"], "episode_state_unsaved")
+                self.assertFalse(v2.exists())
+                self.assertEqual(rate_limit.load_state(v2)["d1"]["started_at"], 1.0)
+            # An older v2 document is not touched after a failed save either.
+            v2.write_text('{"version": 2, "deployments": {}}')
+            self.assertEqual(heal(False)["reason"], "episode_state_unsaved")
+            self.assertNotIn("last_reset_at", json.loads(v2.read_text()))
+        self.assertEqual(calls, [])
+
+    def test_reset_cliproxy_cooldowns_sets_xdg_runtime_dir_for_systemd_user(self):
+        import os
+        import types
+        from unittest import mock
+
+        captured = {}
+
+        def fake_runner(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env") or {}
+            return types.SimpleNamespace(returncode=0)
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            method = quarantine.reset_cliproxy_cooldowns(
+                "http://host.docker.internal:8317",
+                runner=fake_runner,
+                ready_check=lambda: True,
+            )
+        self.assertEqual(method, "service_restart")
+        self.assertEqual(captured["cmd"], ["systemctl", "--user", "restart", quarantine.CLIPROXY_SERVICE])
+        self.assertTrue(captured["env"].get("XDG_RUNTIME_DIR", "").startswith("/run/user/"))
+
+    def test_probe_claude_oauth_quota_parses_windows_and_redacts_tokens(self):
+        import tempfile
+        from pathlib import Path
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def opener(_req, timeout=10.0):
+            return _FakeResp(json.dumps({
+                "five_hour": {"utilization": 12.5, "resets_at": "2026-12-20T14:10:00+00:00"},
+                "seven_day": {"utilization": 34.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+            }).encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            oauth = home / "oauth"
+            oauth.mkdir()
+            secret = "sk-ant-oat01-super-secret"
+            (oauth / "claude-active.json").write_text(json.dumps({
+                "type": "claude", "disabled": False, "access_token": secret,
+                "expired": "2030-01-01T00:00:00+00:00",
+            }))
+            result = quarantine.probe_claude_oauth_quota(
+                home, opener=opener, now=1797775200.0,
+            )
+            self.assertEqual(result["checked"], 1)
+            self.assertTrue(result["accounts"][0]["allowed"])
+            self.assertFalse(result["accounts"][0]["limit_reached"])
+            self.assertNotIn(secret, json.dumps(result))
+
+    def test_oauth_exhausted_deployment_ids_marks_depleted_native_providers(self):
+        from datetime import datetime, timezone
+
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+            {
+                "model_name": "gpt-6-astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6-astra",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-codex", "blocked": False},
+            },
+            {
+                "model_name": "gpt-6-astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6-astra",
+                    "litellm_credential_name": "direct-openai",
+                },
+                "model_info": {"id": "dep-direct", "blocked": False},
+            },
+            {
+                "model_name": "openrouter-model",
+                "litellm_params": {
+                    "model": "openai/vendor/openrouter-model",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-or", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic", "gpt-6-astra": "openai"}
+        quotas = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-a.json",
+                    "allowed": False,
+                    "limit_reached": True,
+                    "windows": {
+                        "five_hour": {
+                            "utilization": 100.0,
+                            "resets_at": "2026-12-21T05:10:00+00:00",
+                        }
+                    },
+                }],
+            },
+            "codex": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "codex-a.json",
+                    "plan_type": "pro",
+                    "allowed": False,
+                    "limit_reached": True,
+                }],
+            },
+        }
+        before_reset = datetime(2026, 12, 21, 4, 30, tzinfo=timezone.utc)
+        after_reset = datetime(2026, 12, 21, 5, 15, tzinfo=timezone.utc)
+
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, owners, now_dt=before_reset
+            ),
+            {"dep-claude", "dep-codex"},
+        )
+        # Once Claude's 5h window resets, Claude clears while Codex stays exhausted.
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, owners, now_dt=after_reset
+            ),
+            {"dep-codex"},
+        )
+
+    def test_oauth_exhausted_deployment_ids_never_invents_exhaustion_on_empty_probe(self):
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic"}
+        empty = {"claude": {"checked": 0, "accounts": []}, "codex": {"checked": 0, "accounts": []}}
+        self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, empty, owners), set())
+        self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, {}, owners), set())
+        self.assertEqual(quarantine.oauth_exhausted_deployment_ids(rows, empty, {}), set())
+
+    def test_oauth_exhausted_respects_claude_model_scoped_weekly_windows(self):
+        from datetime import datetime, timezone
+
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-opus", "blocked": False},
+            },
+            {
+                "model_name": "claude-sonnet-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-sonnet-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-sonnet", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic", "claude-sonnet-5-5": "anthropic"}
+        quotas = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-a.json",
+                    "allowed": False,
+                    "limit_reached": True,
+                    "windows": {
+                        "five_hour": {"utilization": 15.0, "resets_at": "2026-12-21T08:00:00+00:00"},
+                        "seven_day": {"utilization": 60.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                        "seven_day_sonnet": {"utilization": 100.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                    },
+                }],
+            },
+            "codex": {"checked": 0, "accounts": []},
+        }
+        now_dt = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(rows, quotas, owners, now_dt=now_dt),
+            {"dep-sonnet"},
+        )
+
+    def test_oauth_exhausted_retains_previous_ids_on_transient_probe_failure(self):
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-opus-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-claude", "blocked": False},
+            },
+            {
+                "model_name": "claude-sonnet-5-5",
+                "litellm_params": {
+                    "model": "openai/claude-sonnet-5-5",
+                    "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL,
+                },
+                "model_info": {"id": "dep-other", "blocked": False},
+            },
+        ]
+        owners = {"claude-opus-5-5": "anthropic", "claude-sonnet-5-5": "anthropic"}
+        empty_quotas = {"claude": {"checked": 0, "accounts": []}, "codex": {"checked": 0, "accounts": []}}
+        # When probe checked 0 accounts, preserve previously confirmed exhausted id without inventing new ones.
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, empty_quotas, owners, previous_ids={"dep-claude"}
+            ),
+            {"dep-claude"},
+        )
+        # When owners lookup failed/empty, still retain live previous_ids.
+        self.assertEqual(
+            quarantine.oauth_exhausted_deployment_ids(
+                rows, empty_quotas, {}, previous_ids={"dep-claude", "dep-removed"}
+            ),
+            {"dep-claude"},
+        )
+
+    def test_claude_upstream_available_honors_account_block_with_sub_cap_windows(self):
+        from datetime import datetime, timezone
+
+        now_dt = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+        # Account marked allowed=False / limit_reached=True even though no window hit 100%:
+        # must be treated as unavailable rather than open.
+        blocked_sub_cap = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-blocked.json",
+                    "allowed": False,
+                    "limit_reached": True,
+                    "windows": {
+                        "five_hour": {"utilization": 20.0, "resets_at": "2026-12-21T08:00:00+00:00"},
+                        "seven_day": {"utilization": 30.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                    },
+                }],
+            },
+        }
+        self.assertIsNone(
+            quarantine._claude_upstream_available(
+                "claude-opus-5-5", "anthropic", blocked_sub_cap, now_dt=now_dt, model_scoped=True
+            )
+        )
+        # Account explicitly disallowed (allowed=False, limit_reached=False) even with a Sonnet window at 100%:
+        # Opus must also be treated as unavailable.
+        explicitly_disallowed = {
+            "claude": {
+                "checked": 1,
+                "accounts": [{
+                    "file": "claude-suspended.json",
+                    "allowed": False,
+                    "limit_reached": False,
+                    "windows": {
+                        "five_hour": {"utilization": 10.0, "resets_at": "2026-12-21T08:00:00+00:00"},
+                        "seven_day_sonnet": {"utilization": 100.0, "resets_at": "2026-12-24T13:00:00+00:00"},
+                    },
+                }],
+            },
+        }
+        self.assertIsNone(
+            quarantine._claude_upstream_available(
+                "claude-opus-5-5", "anthropic", explicitly_disallowed, now_dt=now_dt, model_scoped=True
+            )
+        )
+
+
+class CodexInconclusiveQuotaTest(unittest.TestCase):
+    def test_empty_rate_limit_dict_is_inconclusive_not_exhausted(self):
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir()
+            (oauth_dir / "codex-a.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok",
+                "account_id": "acct-1",
+                "plan_type": "plus",
+            }))
+
+            class FakeResp(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            result = quarantine.probe_codex_oauth_quota(
+                Path(home),
+                opener=lambda req, timeout=10.0: FakeResp(b'{"rate_limit": {}}'),
+            )
+            self.assertEqual(result["checked"], 0)
+            self.assertEqual(result["accounts"], [])
+
+        rows = [{
+            "model_name": "gpt-5",
+            "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+            "model_info": {"id": "dep-gpt5"},
+        }]
+        # Even if a caller passes checked=1 with missing quota fields, do not mark newly exhausted.
+        exhausted = quarantine.oauth_exhausted_deployment_ids(
+            rows,
+            {"codex": {"checked": 1, "accounts": [{"file": "codex-a.json", "plan_type": "plus"}]}, "claude": {"checked": 0, "accounts": []}},
+            {"gpt-5": "openai"},
+            previous_ids=(),
+        )
+        self.assertEqual(exhausted, set())
+        # Previous confirmed exhaustion is preserved when inconclusive.
+        retained = quarantine.oauth_exhausted_deployment_ids(
+            rows,
+            {"codex": {"checked": 1, "accounts": [{"file": "codex-a.json", "plan_type": "plus"}]}, "claude": {"checked": 0, "accounts": []}},
+            {"gpt-5": "openai"},
+            previous_ids=("dep-gpt5",),
+        )
+        self.assertEqual(retained, {"dep-gpt5"})
+
+    def test_inconclusive_paid_account_blocks_free_account_from_clearing_paid_exhaustion(self):
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir()
+            (oauth_dir / "01-paid.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-paid",
+                "account_id": "acct-paid",
+                "plan_type": "plus",
+            }))
+            (oauth_dir / "02-free.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-free",
+                "account_id": "acct-free",
+                "plan_type": "free",
+            }))
+
+            class FakeResp(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            def fake_opener(req, timeout=10.0):
+                auth = req.get_header("Authorization") or ""
+                if "tok-paid" in auth:
+                    return FakeResp(b'{"rate_limit": {}}')
+                return FakeResp(b'{"plan_type": "free", "rate_limit": {"allowed": true, "limit_reached": false}}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=fake_opener)
+            self.assertEqual(codex["checked"], 1)
+            self.assertTrue(codex["paid_present"])
+            quotas = {"codex": codex, "claude": {"checked": 0, "accounts": []}}
+            self.assertIsNone(
+                quarantine._codex_upstream_available("gpt-5", "openai", quotas)
+            )
+            rows = [{
+                "model_name": "gpt-5",
+                "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gpt5"},
+            }]
+            # Retained previous exhaustion must NOT be cleared by the free account.
+            retained = quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, {"gpt-5": "openai"}, previous_ids=("dep-gpt5",),
+            )
+            self.assertEqual(retained, {"dep-gpt5"})
+            # And without previous exhaustion, inconclusive paid probe must NOT mark newly exhausted.
+            fresh = quarantine.oauth_exhausted_deployment_ids(
+                rows, quotas, {"gpt-5": "openai"}, previous_ids=(),
+            )
+            self.assertEqual(fresh, set())
+
+    def test_probe_codex_oauth_quota_respects_live_downgrade_to_free_and_null_rate_limit_paid(self):
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        # Case 1: auth file says stale "pro", live API says downgraded "free".
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-downgraded.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-down",
+                "account_id": "acct-down",
+                "plan_type": "pro",
+            }))
+
+            def opener_free(req, timeout=10.0):
+                return FakeResp(b'{"plan_type": "free", "rate_limit": {"allowed": true, "limit_reached": false}}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=opener_free)
+            self.assertEqual(codex["checked"], 1)
+            self.assertFalse(codex["paid_present"])
+
+        # Case 2: auth file omits plan_type, live API returns paid plan_type with rate_limit: null.
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-paid-null.json").write_text(json.dumps({
+                "type": "codex",
+                "access_token": "tok-paid-null",
+                "account_id": "acct-paid-null",
+            }))
+
+            def opener_paid_null(req, timeout=10.0):
+                return FakeResp(b'{"plan_type": "plus", "rate_limit": null}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=opener_paid_null)
+            self.assertEqual(codex["checked"], 0)
+            self.assertTrue(codex["paid_present"])
+            self.assertEqual(codex["unverified"], 1)
+            self.assertEqual(codex["unverified_paid"], 1)
+
+    def test_oauth_exhausted_retains_previous_id_when_model_owner_missing(self):
+        rows = [
+            {
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-claude"},
+            },
+            {
+                "model_name": "gemini-3-pro",
+                "litellm_params": {"model": "openai/gemini-3-pro", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gemini"},
+            },
+        ]
+        quotas = {
+            "codex": {"checked": 1, "paid_present": True, "accounts": [{"plan_type": "plus", "allowed": True, "limit_reached": False}]},
+            "claude": {"checked": 0, "accounts": []},
+        }
+        # Partial /models response has gpt-5 and gemini-3-pro (non-OAuth), but omits claude-opus-5-5.
+        owners = {"gpt-5": "openai", "gemini-3-pro": "google"}
+        res = quarantine.oauth_exhausted_deployment_ids(
+            rows, quotas, owners, previous_ids=("dep-claude", "dep-gemini"),
+        )
+        self.assertIn("dep-claude", res)
+        self.assertNotIn("dep-gemini", res)
+
+    def test_partial_account_probe_failure_does_not_mark_new_exhaustion_for_codex_or_claude(self):
+        import io
+        import json
+        import tempfile
+        import urllib.error
+        from pathlib import Path
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        # Codex: paid account A exhausted, paid account B HTTP 500 -> do NOT invent new exhaustion, DO retain previous.
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-paid-a.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-a", "account_id": "a", "plan_type": "plus",
+            }))
+            (oauth_dir / "02-paid-b.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-b", "account_id": "b", "plan_type": "plus",
+            }))
+
+            def codex_opener(req, timeout=10.0):
+                if "tok-a" in (req.get_header("Authorization") or ""):
+                    return FakeResp(b'{"plan_type": "plus", "rate_limit": {"allowed": false, "limit_reached": true}}')
+                raise urllib.error.HTTPError(req.full_url, 500, "err", {}, io.BytesIO(b""))
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=codex_opener)
+            self.assertEqual(codex["checked"], 1)
+            self.assertEqual(codex["unverified_paid"], 1)
+            quotas = {"codex": codex, "claude": {"checked": 0, "accounts": []}}
+            rows = [{
+                "model_name": "gpt-5",
+                "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gpt5"},
+            }]
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=()),
+                set(),
+            )
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=("dep-gpt5",)),
+                {"dep-gpt5"},
+            )
+
+        # Claude: account A 100% future reset, account B HTTP 500 -> do NOT invent new exhaustion, DO retain previous.
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            (oauth_dir / "01-cl-a.json").write_text(json.dumps({
+                "type": "claude", "access_token": "tok-cl-a",
+            }))
+            (oauth_dir / "02-cl-b.json").write_text(json.dumps({
+                "type": "claude", "access_token": "tok-cl-b",
+            }))
+
+            def claude_opener(req, timeout=10.0):
+                if "tok-cl-a" in (req.get_header("Authorization") or ""):
+                    return FakeResp(b'{"five_hour": {"utilization": 100.0, "resets_at": "2099-01-01T00:00:00Z"}}')
+                raise urllib.error.HTTPError(req.full_url, 503, "err", {}, io.BytesIO(b""))
+
+            claude = quarantine.probe_claude_oauth_quota(Path(home), opener=claude_opener)
+            self.assertEqual(claude["checked"], 1)
+            self.assertEqual(claude["unverified"], 1)
+            quotas = {"codex": {"checked": 0, "accounts": []}, "claude": claude}
+            rows = [{
+                "model_name": "claude-opus-5-5",
+                "litellm_params": {"model": "openai/claude-opus-5-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-claude"},
+            }]
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"claude-opus-5-5": "anthropic"}, previous_ids=()),
+                set(),
+            )
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"claude-opus-5-5": "anthropic"}, previous_ids=("dep-claude",)),
+                {"dep-claude"},
+            )
+
+    def test_free_codex_account_cannot_clear_exhaustion_when_unknown_plan_account_unverified(self):
+        import io
+        import json
+        import tempfile
+        import urllib.error
+        from pathlib import Path
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        with tempfile.TemporaryDirectory() as home:
+            oauth_dir = Path(home) / "oauth"
+            oauth_dir.mkdir(parents=True, exist_ok=True)
+            # Account A omits plan_type in auth file and fails its probe (could be paid).
+            (oauth_dir / "01-unknown.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-unknown", "account_id": "acct-u",
+            }))
+            # Account B is an open free account.
+            (oauth_dir / "02-free.json").write_text(json.dumps({
+                "type": "codex", "access_token": "tok-free", "account_id": "acct-f", "plan_type": "free",
+            }))
+
+            def opener(req, timeout=10.0):
+                if "tok-unknown" in (req.get_header("Authorization") or ""):
+                    raise urllib.error.HTTPError(req.full_url, 500, "err", {}, io.BytesIO(b""))
+                return FakeResp(b'{"plan_type": "free", "rate_limit": {"allowed": true, "limit_reached": false}}')
+
+            codex = quarantine.probe_codex_oauth_quota(Path(home), opener=opener)
+            self.assertEqual(codex["checked"], 1)
+            self.assertFalse(codex["paid_present"])
+            self.assertEqual(codex["unverified_paid"], 1)
+            quotas = {"codex": codex, "claude": {"checked": 0, "accounts": []}}
+            self.assertIsNone(quarantine._codex_upstream_available("gpt-5", "openai", quotas))
+            rows = [{
+                "model_name": "gpt-5",
+                "litellm_params": {"model": "openai/gpt-5", "litellm_credential_name": quarantine.CLIPROXY_CREDENTIAL},
+                "model_info": {"id": "dep-gpt5"},
+            }]
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=("dep-gpt5",)),
+                {"dep-gpt5"},
+            )
+            self.assertEqual(
+                quarantine.oauth_exhausted_deployment_ids(rows, quotas, {"gpt-5": "openai"}, previous_ids=()),
+                set(),
+            )

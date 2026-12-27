@@ -17,7 +17,7 @@ def row(name, identifier, route="openai/gpt", mode="chat", **info):
     }
 
 
-def verified(status):
+def verified(status) -> dict:
     return {"tool_calling": {"status": status, "verified": True}}
 
 
@@ -311,6 +311,72 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(report["missing_tool_info"], 0)
         self.assertEqual(report["worklist"], 1)
 
+    def test_a_contradicted_denial_is_re_probed_before_it_bars_the_group(self):
+        # One deployment's verified denial removes the whole group from every
+        # tool role, even when a sibling deployment of the same group proved a
+        # round-trip. The denial is re-measured before it is allowed to do
+        # that; a denial the whole group agrees on is left alone, because
+        # nothing contradicts it.
+        denied: dict = {
+            "tool_calling": {
+                "status": "unsupported", "verified": True, "method": "forced",
+                "reason": "http_400",
+            }
+        }
+        proven: dict = {
+            "tool_calling": {
+                "status": "supported", "verified": True, "method": "forced",
+                "reason": "ok",
+            }
+        }
+        rows = [
+            row("split", "dep-old", **denied),
+            row("split", "dep-new", **proven),
+            row("uniform", "dep-only", **denied),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({
+                    "dep-old": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        probed = [patch["deployment"] for patch in report["patches"]]
+        self.assertEqual(probed, ["dep-old"])
+        self.assertNotIn("dep-only", probed)
+
+    def test_a_blocked_proven_sibling_still_contradicts_a_live_denial(self):
+        # Live claude-opus-5-5 and claude-fable-5-2 each had a stale http_400
+        # denial on their unblocked deployment while a temporarily blocked
+        # sibling already proved a tool round-trip.
+        denied: dict = {
+            "tool_calling": {
+                "status": "unsupported", "verified": True, "method": "tool_roundtrip",
+                "reason": "http_400",
+            }
+        }
+        proven: dict = {
+            "tool_calling": {
+                "status": "supported", "verified": True, "method": "tool_roundtrip",
+                "reason": "ok",
+            }
+        }
+        rows = [
+            row("opus", "dep-live", **denied),
+            row("opus", "dep-blocked", blocked=True, **proven),
+            row("uniform", "dep-only", **denied),
+        ]
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                FakeClient(), rows, Path(home), workers=1,
+                probe=respond({
+                    "dep-live": {"status": "supported", "reason": "ok"},
+                }),
+            )
+        probed = [patch["deployment"] for patch in report["patches"]]
+        self.assertEqual(probed, ["dep-live"])
+        self.assertNotIn("dep-only", probed)
+
     def test_a_negative_claim_is_not_re_probed_for_admission(self):
         rows = [row("a", "dep-a", supports_function_calling=False)]
         with TemporaryDirectory() as home:
@@ -347,6 +413,81 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.tool_probe_limit, 5)
         self.assertEqual(args.tool_probe_workers, 2)
 
+
+class PreviewOverlaySharedDeploymentIdTest(unittest.TestCase):
+    def test_preview_overlay_updates_both_original_and_alias_rows_sharing_id(self):
+        original = {
+            "model_name": "primary-group",
+            "model_info": {"id": "dep-shared"},
+        }
+        alias = {
+            "model_name": "alias-group",
+            "model_info": {"id": "dep-shared"},
+        }
+        report = {
+            "patches": [{
+                "deployment": "dep-shared",
+                "status": "supported",
+                "model_info": {"tool_calling": {"status": "supported", "verified": True}},
+            }]
+        }
+        cli.apply_preview_tool_evidence([original, alias], report)
+        evidence = cli.role_tool_evidence([original, alias])
+        self.assertEqual(evidence["primary-group"], 1.0)
+        self.assertEqual(evidence["alias-group"], 1.0)
+
+
+class PreviewEvidenceTest(unittest.TestCase):
+    def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
+        rows = [
+            row("supported", "dep-supported"),
+            row("unsupported", "dep-unsupported"),
+            row("unknown", "dep-unknown"),
+        ]
+        client = FakeClient()
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=False, workers=1,
+                probe=respond({
+                    "dep-supported": {"status": "supported", "reason": "ok"},
+                    "dep-unsupported": {"status": "unsupported", "reason": "http_400"},
+                    "dep-unknown": {"status": "unknown", "reason": "timeout"},
+                }),
+            )
+            cli.apply_preview_tool_evidence(rows, report)
+
+        self.assertEqual(cli.role_tool_evidence(rows), {
+            "supported": 1.0,
+            "unsupported": 0.0,
+            "unknown": None,
+        })
+        self.assertEqual(report["written"], 0)
+        client.patch.assert_not_called()
+        client.post.assert_not_called()
+
+    def test_preview_overlay_maps_verified_results_without_gateway_write(self):
+        rows = [
+            row("supported", "dep-supported"),
+            row("unsupported", "dep-unsupported"),
+            row("unknown", "dep-unknown"),
+            row("advertised", "dep-advertised", supports_function_calling=True),
+        ]
+        report = {
+            "patches": [
+                {"deployment": "dep-supported", "status": "supported",
+                 "model_info": {"tool_calling": {"status": "supported", "verified": True}}},
+                {"deployment": "dep-unsupported", "status": "unsupported",
+                 "model_info": {"tool_calling": {"status": "unsupported", "verified": True}}},
+                {"deployment": "dep-unknown", "status": "unknown",
+                 "model_info": {"tool_calling": {"status": "unknown", "verified": False}}},
+            ],
+        }
+        cli.apply_preview_tool_evidence(rows, report)
+        evidence = cli.role_tool_evidence(rows)
+        self.assertEqual(evidence["supported"], 1.0)
+        self.assertEqual(evidence["unsupported"], 0.0)
+        self.assertIsNone(evidence["unknown"])
+        self.assertIsNone(evidence["advertised"])
 
 if __name__ == "__main__":
     unittest.main()

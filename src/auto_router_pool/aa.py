@@ -8,7 +8,9 @@ as an empty result, otherwise a newly registered model would be dropped silently
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 import time
 import urllib.error
@@ -23,8 +25,18 @@ NEGATIVE_TTL = 24 * 3600
 MARKERS = ('"initialModels":[', '"models":[')
 # Bumped when the parsed shape gains a fact a cached entry may be missing, so an
 # old cache entry is refetched instead of being read as "the fact is absent".
-# 2: ``open_weights`` / ``license``.
-CACHE_SCHEMA = 2
+# 4: reject nonfinite aggregate and task measurements on the routing path.
+# 5: retain task-scored rows that omit aggregate intelligenceIndex.
+# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``).
+#    A schema-5 entry already holds every published top-level number in
+#    ``numeric``, so its rungs are upgraded in place (``_upgrade``) and answer at
+#    once; it still owes one refetch, because schema 5 dropped a whole effort row
+#    that carried only a case-renamed task score, which ``numeric`` cannot show.
+CACHE_SCHEMA = 6
+# An upgraded entry owes one refetch for the rows schema 5 dropped. The debt is
+# paid a few pages per tick, oldest first, so an upgrade never becomes the AA
+# fetch storm that refetching the whole cache would be.
+UPGRADE_REFETCH_PER_TICK = 4
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -38,9 +50,140 @@ TASK_FIELDS = (
     "healthbench", "healthbenchProfessional", "itBenchSre", "multiTurn",
     "lcr", "omniscience", "frontierCode", "frontierCode20",
     "frontierphysics", "apexAgents", "analystAgent", "vials",
-    "mkaClimbWsr",
+    "mkaClimbWsr", "automationBenchPartialScore",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
+
+
+def _task_key(row: dict, field: str) -> str | None:
+    """The row key that carries ``field``: exact spelling first, then any case.
+
+    AA renames a field's case without changing the eval (``frontierCode20`` ->
+    ``frontiercode20``), and an exact lookup turned that into "not measured".
+    """
+    if _finite(row.get(field)):
+        return field
+    folded = field.lower()
+    for key, value in row.items():
+        if isinstance(key, str) and key.lower() == folded and _finite(value):
+            return key
+    return field if field in row else None
+
+
+def _task_scores(row: dict) -> dict:
+    """Finite TASK_FIELDS scores stored under their canonical names."""
+    tasks = {}
+    for field in TASK_FIELDS:
+        key = _task_key(row, field)
+        if key is not None and _finite(row.get(key)):
+            tasks[field] = row[key]
+    return tasks
+
+
+_CANONICAL_TASKS = {field.lower(): field for field in TASK_FIELDS}
+
+
+def _canonical_path(path: object) -> object:
+    """A top-level task field's canonical name in any published case."""
+    return _CANONICAL_TASKS.get(path.lower(), path) if isinstance(path, str) else path
+
+
+def _canonical_inventory(items: list, tasks: dict) -> list[dict]:
+    """Inventory items with task paths folded onto their canonical names.
+
+    A task leaf is recorded once: the exact-case leaf wins over another spelling
+    whatever the key order, and a canonical name ``tasks`` measured is dropped.
+    """
+    kept: dict = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        path = _canonical_path(item.get("path"))
+        if path in tasks or (path in kept and item.get("path") != path):
+            continue
+        kept[path] = {**item, "path": path}
+    return list(kept.values())
+
+
+def _task_inventory(row: dict, tasks: dict) -> list[dict]:
+    """``_field_inventory`` reconciled with the canonical task scores.
+
+    A task field's null or nonnumeric leaf is recorded once, under its canonical
+    name, whatever case AA published it in. A canonical name that some spelling
+    measured is not inventoried, and one with no leaf at all is absent.
+    """
+    items = _canonical_inventory(_field_inventory(row), tasks)
+    recorded = {item["path"] for item in items}
+    return items + [
+        {"path": field, "status": "absent"}
+        for field in TASK_FIELDS if field not in recorded and field not in tasks
+    ]
+
+
+def _undecidable(variant: dict, tasks: dict) -> bool:
+    """Whether a schema-5 rung cannot say what a fresh parse would record.
+
+    Two finite spellings of one task field leave the winning row unknown, and a
+    leaf stored under another spelling sits beside an ``absent`` schema 5 may
+    have synthesised, so its status cannot be recovered either.
+    """
+    spellings: dict = {}
+    for key, value in (variant.get("numeric") or {}).items():
+        path = _canonical_path(key)
+        if path in TASK_FIELDS and _finite(value):
+            spellings.setdefault(path, set()).add(key)
+    if any(len(keys) > 1 for keys in spellings.values()):
+        return True
+    return any(
+        isinstance(item, dict) and _canonical_path(item.get("path")) in TASK_FIELDS
+        and item.get("path") != _canonical_path(item.get("path"))
+        and _canonical_path(item.get("path")) not in tasks
+        for item in variant.get("field_inventory") or ()
+    )
+
+
+def _upgrade(entry: dict) -> bool:
+    """Bring a schema-5 cache entry to the current schema without a fetch.
+
+    Schema 5 dropped a case-renamed task score from ``tasks`` but kept it in
+    ``numeric`` (every finite top-level field, as published), so the tasks are
+    recomputed from ``numeric``. A rung whose spellings make that ambiguous
+    leaves the entry at schema 5. An upgraded entry is marked ``upgraded_from``:
+    schema 5 dropped whole rows that only a case-renamed task scored, so
+    ``refresh_stale`` still refetches it once. Older schemas lack facts
+    ``numeric`` cannot supply and are left for ``refresh_stale`` to refetch.
+    """
+    if entry.get("schema", 1) != 5:
+        return False
+    variants = [v for v in (entry.get("variants") or {}).values() if isinstance(v, dict)]
+    recovered = [
+        {**_task_scores(v.get("numeric") or {}), **(v.get("tasks") or {})} for v in variants
+    ]
+    if any(_undecidable(v, tasks) for v, tasks in zip(variants, recovered)):
+        return False
+    for variant, tasks in zip(variants, recovered):
+        if tasks:
+            variant["tasks"] = tasks
+            if isinstance(variant.get("source"), dict):
+                variant["source"]["task_fields"] = sorted(tasks)
+        if isinstance(variant.get("field_inventory"), list):
+            variant["field_inventory"] = _canonical_inventory(variant["field_inventory"], tasks)
+    # A fixed 5 -> 6 step: a later bump still refetches what this cannot supply.
+    entry["schema"] = 6
+    entry["upgraded_from"] = 5
+    return True
+
+
+def upgrade_cache(cache: dict) -> int:
+    """Upgrade every cache entry that ``_upgrade`` can answer; count them.
+
+    The count is reported apart from ``refresh_stale``'s, which counts fetches:
+    an entry upgraded here cost no AA traffic.
+    """
+    return sum(
+        1 for entry in (cache or {}).values()
+        if isinstance(entry, dict) and "variants" in entry and _upgrade(entry)
+    )
 
 
 class LayoutError(ValueError):
@@ -52,12 +195,51 @@ def parse_variants(html: str, slug: str) -> dict[str, dict]:
     return parse_page(html, slug)[0]
 
 
-def parse_page(html: str, slug: str) -> tuple[dict[str, dict], int]:
-    """``(variants, listed)`` -- ``listed`` counts entries for this model.
+def _finite(value: object) -> bool:
+    """Return whether ``value`` is a finite numeric scalar, excluding booleans."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
-    ``listed`` is non-zero when the page carries the model but no scored rung
-    yet, which is a published-but-unscored model rather than a missing one.
-    """
+
+def _numeric_fields(value: object, path: str = "") -> list[dict]:
+    """Collect finite numeric leaves with their source paths, without coercion."""
+    if isinstance(value, dict):
+        rows: list[dict] = []
+        for key, child in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            rows.extend(_numeric_fields(child, child_path))
+        return rows
+    if isinstance(value, list):
+        rows = []
+        for index, child in enumerate(value):
+            rows.extend(_numeric_fields(child, f"{path}[{index}]"))
+        return rows
+    if _finite(value):
+        return [{"path": path, "value": value}]
+    return []
+
+
+def _field_inventory(value: object, path: str = "") -> list[dict]:
+    """Record null and nonnumeric leaves separately from measured numbers."""
+    if isinstance(value, dict):
+        rows: list[dict] = []
+        for key, child in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            rows.extend(_field_inventory(child, child_path))
+        return rows
+    if isinstance(value, list):
+        rows = []
+        for index, child in enumerate(value):
+            rows.extend(_field_inventory(child, f"{path}[{index}]"))
+        return rows
+    if value is None:
+        return [{"path": path, "status": "absent"}]
+    if not _finite(value):
+        return [{"path": path, "status": "unknown"}]
+    return []
+
+
+def _model_rows(html: str) -> list[dict]:
+    """Decode the published comparison population without score eligibility filters."""
     text = html.replace("\\", "")
     for marker in MARKERS:
         pos = text.find(marker)
@@ -68,7 +250,67 @@ def parse_page(html: str, slug: str) -> tuple[dict[str, dict], int]:
 
     start = pos + text[pos:].index(":[") + 1  # land on '['
     models, _ = json.JSONDecoder().raw_decode(text[start:])
+    if not isinstance(models, list) or any(not isinstance(row, dict) for row in models):
+        raise LayoutError("missing_array")
+    return models
 
+
+def numerical_population(html: str, *, source_url: str | None = None,
+                         fetched_at: float | None = None) -> dict:
+    """Inventory every published numerical row, including unindexed models.
+
+    This is a source-snapshot census, not proof that the publisher's entire
+    catalogue appeared on one page. Every row retains its numerical observations
+    in ``measurements`` even without a model/rung identity. Only explicit
+    identities enter ``population``. No effort, eligibility or units are inferred.
+    """
+    rows = _model_rows(html)
+    population: dict[str, dict] = {}
+    measurements = []
+    unresolved = []
+    digest = hashlib.sha256(html.encode()).hexdigest()
+    for position, row in enumerate(rows):
+        slug = row.get("slug")
+        effort_info = row.get("effort")
+        effort = effort_info.get("slug") if isinstance(effort_info, dict) else None
+        source_id = row.get("id")
+        source_id = source_id if isinstance(source_id, str) and source_id.strip() else None
+        tasks = _task_scores(row)
+        entry = {
+            "source_id": source_id,
+            "numeric": {key: value for key, value in row.items() if _finite(value)},
+            "numeric_fields": _numeric_fields(row),
+            "tasks": tasks,
+            # Raw spellings stay in ``numeric``; a task leaf is reported under
+            # the canonical name ``tasks`` uses, so one record never calls a
+            # field both measured and absent.
+            "field_inventory": _canonical_inventory(_field_inventory(row), tasks),
+            "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
+                       "payload_sha256": digest},
+        }
+        measurements.append({**entry, "row": position, "slug": slug, "effort": effort})
+        if not isinstance(slug, str) or not slug.strip() or not isinstance(effort, str) or not effort.strip():
+            unresolved.append({"row": position, "source_id": source_id,
+                               "reason": "measurement_identity_incomplete"})
+            continue
+        if effort in population.get(slug, {}):
+            raise LayoutError("duplicate_measurement_identity")
+        population.setdefault(slug, {})[effort] = entry
+    return {"population": population, "measurements": measurements, "unresolved": unresolved,
+            "rows_total": len(rows),
+            "rows_identified": sum(len(variants) for variants in population.values()),
+            "scope": "published_comparison_snapshot", "catalogue_complete": False,
+            "payload_sha256": digest}
+
+
+def parse_page(html: str, slug: str, *, source_url: str | None = None,
+               fetched_at: float | None = None) -> tuple[dict[str, dict], int]:
+    """Return scored routing variants and the count of listed unscored rows.
+
+    Use ``numerical_population`` for evidence collection without the aggregate
+    index requirement; this adapter retains the existing routing contract.
+    """
+    models = _model_rows(html)
     variants: dict[str, dict] = {}
     listed = 0
     for model in models:
@@ -86,20 +328,104 @@ def parse_page(html: str, slug: str) -> tuple[dict[str, dict], int]:
         else:
             continue
         index = model.get("intelligenceIndex")
-        if index is None:
+        has_index = _finite(index)
+        effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
+        tasks = _task_scores(model)
+        if not has_index and not tasks:
             listed += 1
             continue
-        effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
-        tasks = {
-            field: model[field]
-            for field in TASK_FIELDS
-            if isinstance(model.get(field), (int, float))
-            and not isinstance(model.get(field), bool)
+        def _merge_by_path(base_items: list[dict], override_items: list[dict]) -> list[dict]:
+            merged: dict[str, dict] = {}
+            for item in base_items:
+                path = item.get("path")
+                if isinstance(path, str):
+                    merged[path] = item
+            for item in override_items:
+                path = item.get("path")
+                if isinstance(path, str):
+                    merged[path] = item
+            return list(merged.values())
+
+        row_numeric = {
+            field: value for field, value in model.items()
+            if _finite(value)
         }
+        row_numeric_fields = _numeric_fields(model)
+        row_field_inventory = _task_inventory(model, tasks)
+        existing = variants.get(effort)
+        if not has_index and existing is not None and _finite(existing.get("index")):
+            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
+            # Recomputed from the merged numbers so the exact spelling wins
+            # whichever row published it, as it does inside one row.
+            merged_tasks = _task_scores(merged_numeric)
+            if merged_tasks:
+                existing["tasks"] = merged_tasks
+                existing["source"]["task_fields"] = sorted(merged_tasks)
+            existing["numeric"] = merged_numeric
+            merged_numeric_fields = _merge_by_path(
+                row_numeric_fields, existing.get("numeric_fields") or []
+            )
+            measured_paths = {item["path"] for item in merged_numeric_fields}
+            existing["numeric_fields"] = merged_numeric_fields
+            # A canonical task the merged rows measured is not absent, whichever
+            # spelling measured it.
+            existing["field_inventory"] = [
+                item for item in _merge_by_path(
+                    row_field_inventory, existing.get("field_inventory") or []
+                )
+                if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in merged_tasks
+            ]
+            if existing.get("in") is None and model.get("price1mInputTokens") is not None:
+                existing["in"] = model["price1mInputTokens"]
+            if existing.get("out") is None and model.get("price1mOutputTokens") is not None:
+                existing["out"] = model["price1mOutputTokens"]
+            if "open_weights" not in existing and isinstance(model.get("isOpenWeights"), bool):
+                existing["open_weights"] = model["isOpenWeights"]
+            licence = model.get("licenseName")
+            if "license" not in existing and isinstance(licence, str) and licence.strip():
+                existing["license"] = licence.strip()
+            continue
+        numeric = row_numeric
+        numeric_fields = row_numeric_fields
+        field_inventory = row_field_inventory
+        prior_in = None
+        prior_out = None
+        prior_meta: dict[str, object] = {}
+        if existing is not None and not _finite(existing.get("index")):
+            numeric = {**(existing.get("numeric") or {}), **numeric}
+            tasks = _task_scores(numeric)
+            numeric_fields = _merge_by_path(
+                existing.get("numeric_fields") or [], numeric_fields
+            )
+            measured_paths = {item["path"] for item in numeric_fields}
+            field_inventory = [
+                item for item in _merge_by_path(
+                    existing.get("field_inventory") or [], field_inventory
+                )
+                if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in tasks
+            ]
+            prior_in = existing.get("in")
+            prior_out = existing.get("out")
+            for key in ("license", "open_weights"):
+                if key in existing:
+                    prior_meta[key] = existing[key]
         variants[effort] = {
-            "index": index,
-            "in": model.get("price1mInputTokens"),
-            "out": model.get("price1mOutputTokens"),
+            **prior_meta,
+            "index": index if has_index else None,
+            "in": model.get("price1mInputTokens") if model.get("price1mInputTokens") is not None else prior_in,
+            "out": model.get("price1mOutputTokens") if model.get("price1mOutputTokens") is not None else prior_out,
+            "numeric": numeric,
+            "numeric_fields": numeric_fields,
+            "field_inventory": field_inventory,
+            "source": {
+                "slug": name,
+                "url": source_url,
+                "fetched_at": fetched_at,
+                "payload_sha256": hashlib.sha256(html.encode()).hexdigest(),
+                "task_fields": sorted(tasks),
+            },
         }
         if tasks:
             variants[effort]["tasks"] = tasks
@@ -144,7 +470,7 @@ def decision_slug(name: str, aliases: dict | None = None) -> str:
 
 
 def _number(pattern, text: str) -> float | None:
-    """Auto-generated docstring."""
+    """Parse one finite decimal from an AA prose pattern."""
     match = pattern.search(text)
     if not match:
         return None
@@ -210,7 +536,9 @@ def get_decision_scores(
             errors[name] = str(error)
             continue
         except urllib.error.HTTPError as error:
-            if error.code == 404:
+            code = error.code
+            error.close()
+            if code == 404:
                 cache[slug] = {
                     "fetched": now, "score": None, "error": "no_aa_entry",
                 }
@@ -227,7 +555,7 @@ def get_decision_scores(
 
 
 def fetch_page(url: str, timeout: float = 20) -> str:
-    """Auto-generated docstring."""
+    """Fetch one AA page with a bounded timeout."""
     req = urllib.request.Request(url, headers={"User-Agent": "auto-router-pool/1"})
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.read().decode("utf-8", "replace")
@@ -244,20 +572,34 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     answer", and this is where that is acted on. Only entries that cannot answer
     are fetched, so a cache at the current schema costs no traffic.
     """
-    stale = [
-        slug for slug, entry in (cache or {}).items()
-        if isinstance(entry, dict)
-        and "variants" in entry
-        and entry.get("schema", 1) < CACHE_SCHEMA
-    ]
+    # An upgraded entry answers at once but still owes its refetch: the rows an
+    # older parser dropped are not in the cache to upgrade. That debt is paid
+    # ``UPGRADE_REFETCH_PER_TICK`` pages at a time, oldest first.
+    upgrade_cache(cache)
+    entries = [(slug, entry) for slug, entry in (cache or {}).items()
+               if isinstance(entry, dict) and "variants" in entry]
+    stale = [slug for slug, entry in entries if entry.get("schema", 1) < CACHE_SCHEMA]
+    # Oldest first, but an entry whose refetch failed goes behind those not yet
+    # tried: ``fetched`` stays the time of the last good fetch, ``refetch_tried``
+    # is the cursor, so a few failing pages never hold the whole budget.
+    owing = sorted(
+        (item for item in entries
+         if item[1].get("schema", 1) >= CACHE_SCHEMA and "upgraded_from" in item[1]),
+        key=lambda item: (item[1].get("refetch_tried") or 0, item[1].get("fetched") or 0),
+    )
+    due = [slug for slug, _ in owing[:UPGRADE_REFETCH_PER_TICK]]
+    for slug in due:
+        cache[slug]["refetch_tried"] = time.time()
+    stale += due
     for slug in stale:
         get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
-    # Count what actually moved to the current schema: a fetch that failed leaves
-    # the entry stale and is retried next tick, and reporting it as refetched
-    # would hide that.
+    # Count what a fetch actually moved to the current schema: a fetch that failed
+    # leaves the entry stale and is retried next tick, and reporting it as
+    # refetched would hide that. In-place upgrades are ``upgrade_cache``'s count.
     return sum(
         1 for slug in stale
         if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA
+        and "upgraded_from" not in (cache.get(slug) or {})
     )
 
 
@@ -272,6 +614,23 @@ def get_variants(
 ):
     """Return ``(variants, error)``; cached numbers are reused inside ``ttl``."""
     entry = cache.get(slug)
+    if isinstance(entry, dict) and "variants" in entry:
+        _upgrade(entry)
+    # A redirect's own variants are a copy from when it was resolved; the
+    # published entry is the one later fetches keep current, so a fresh one is
+    # read through. Once that goes stale the registered URL is tried again, so a
+    # name that starts serving its own page is noticed.
+    target = entry.get("resolved_to") if isinstance(entry, dict) else None
+    followed = cache.get(target) if isinstance(target, str) else None
+    if (
+        not force
+        and isinstance(followed, dict)
+        and "variants" in followed
+        and followed.get("schema", 1) >= CACHE_SCHEMA
+        and time.time() - followed.get("fetched", 0) < ttl
+    ):
+        _resolved.setdefault(slug, target)
+        return followed["variants"], None
     if (
         not force
         and entry
@@ -281,13 +640,20 @@ def get_variants(
         return entry["variants"], None
 
     try:
-        variants, listed = parse_page(fetch(base + slug), slug)
+        source_url = base + slug
+        fetched_at = time.time()
+        page = fetch(source_url)
+        variants, listed = parse_page(
+            page, slug, source_url=source_url, fetched_at=fetched_at
+        )
     except LayoutError:
         return (entry["variants"] if entry else {}), "missing_array"
     except urllib.error.HTTPError as error:
+        code = error.code
+        error.close()
         # A 404 is the page saying "no such model", which is a skip, not a
         # layout break; 5xx and 429 stay structural so they are retried.
-        if error.code == 404:
+        if code == 404:
             # A provider identifier is not a slug: the gateway registers
             # ``nemotron-3.5-super-vl-120b-a12b`` while AA publishes one page per
             # comparison entry (``nemotron-3-5-super-vl``). One lookup against
@@ -297,9 +663,16 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                return get_variants(
+                result = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
+                # The page answered under its published name. The registered
+                # name's entry -- upgraded, refused an upgrade, or absent --
+                # becomes a redirect to it, so it stops owing a refetch and a
+                # later process still knows the two names are one model.
+                if result[1] is None and isinstance(cache.get(published), dict):
+                    cache[slug] = {**cache[published], "resolved_to": published}
+                return result
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
@@ -315,6 +688,8 @@ def get_variants(
     cache[slug] = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
     }
+    # The name now serves its own page, so an earlier redirect no longer holds.
+    _resolved.pop(slug, None)
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway
@@ -323,10 +698,25 @@ def get_variants(
 # the two to be equal made a registered model look unmeasured.
 INDEX_TTL = 24 * 3600
 _index_cache: dict[str, object] = {"fetched": 0.0, "slugs": set()}
+
+
+def _cached_slugs() -> set[str]:
+    """Return the cached AA slug set with an explicit structural type."""
+    slugs = _index_cache.get("slugs")
+    return slugs if isinstance(slugs, set) and all(isinstance(x, str) for x in slugs) else set()
+
 # ``registered -> published`` for the slugs this process had to look up, so the
 # tick can report "the page is under another name" instead of leaving the reader
 # to conclude AA never scored the model.
 _resolved: dict[str, str] = {}
+
+
+def remember_resolutions(cache: dict) -> None:
+    """Restore ``registered -> published`` from redirect entries a past tick cached."""
+    for slug, entry in (cache or {}).items():
+        target = entry.get("resolved_to") if isinstance(entry, dict) else None
+        if isinstance(target, str) and target and target != slug:
+            _resolved.setdefault(slug, target)
 
 
 def resolved_slugs() -> dict[str, str]:
@@ -344,10 +734,11 @@ def _is_model_page(slug: str) -> bool:
 
     The sitemap lists ``/models/nvidia`` alongside ``/models/nvidia-...``, and the
     prefix rule below would read a registered ``nvidia-nemotron-nano-3-30b`` as an
-    extension of the creator overview. A model page is always ``creator-model``,
-    so a dash-less slug is a creator index and never carries a score.
+    extension of the creator overview. The existing creator-disambiguation rule
+    requires a hyphenated slug. Nested provider/benchmark URLs are not model
+    identity pages and cannot enter resolution or its cached index.
     """
-    return "-" in slug
+    return "-" in slug and "/" not in slug
 
 
 def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
@@ -359,18 +750,20 @@ def model_index(fetch=fetch_page, ttl: float = INDEX_TTL,
     rather than an empty one, because "no slugs" would turn every model into
     ``no_aa_entry``.
     """
-    if time.time() - float(_index_cache["fetched"] or 0) < ttl and _index_cache["slugs"]:
-        return _index_cache["slugs"]
+    cached = {slug for slug in _cached_slugs() if _is_model_page(slug)}
+    fetched = _index_cache.get("fetched")
+    if isinstance(fetched, (int, float)) and time.time() - float(fetched) < ttl and cached:
+        return cached
     try:
         xml = fetch(base + "/sitemap.xml")
     except Exception:
-        return _index_cache["slugs"] or set()
+        return cached
     slugs = set(re.findall(r"<loc>[^<]*/models/([^<]+)</loc>", xml))
     slugs = {slug.strip("/") for slug in slugs if slug.strip("/")}
     slugs = {slug for slug in slugs if _is_model_page(slug)}
     if slugs:
         _index_cache.update(fetched=time.time(), slugs=slugs)
-    return slugs
+    return slugs or cached
 
 
 def resolve_slug(name: str, index: set[str]) -> tuple[str | None, str | None]:

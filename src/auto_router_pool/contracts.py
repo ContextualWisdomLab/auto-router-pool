@@ -21,8 +21,8 @@ tool support. The verified record is ``model_info.tool_calling``::
 An advertised claim without that record is weaker evidence, not verified proof:
 when the deployment is unverified and its model card affirmatively advertises
 function calling -- or a public model directory records a positive claim in
-``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- a tool-required
-tier may admit it and the receipt names it as ``advertised``. A verified
+``model_info.tool_calling_advertised`` (:mod:`tool_claims`) -- the claim is
+retained for audit receipts but cannot satisfy a tool-required tier. A verified
 ``unsupported`` result always wins, and a deployment with neither a verified
 record nor an affirmative claim stays ``unknown`` and is excluded.
 
@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from .capabilities import CHAT, EMBEDDINGS, IMAGES, VIDEOS
 
-CONTRACT_VERSION = 1
+CONTRACT_VERSION = 3
 
 TEXT = "text"
 IMAGE = "image"
@@ -80,14 +80,17 @@ ADVERTISED = "advertised"
 
 
 def text(tools: bool = False, operation: str = CHAT,
-         version: int = CONTRACT_VERSION) -> dict:
-    """A text-output contract; ``tools`` makes tool calling a hard row."""
+         version: int = CONTRACT_VERSION, reasoning: bool = False,
+         vision: bool = False) -> dict:
+    """A text-output contract with optional capability requirements."""
     return {
         "version": version,
         "operation": operation,
         "output": TEXT,
         "forbidden": (IMAGE, VIDEO, EMBEDDING),
         "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
+        "vision": vision,
+        "reasoning": reasoning,
     }
 
 
@@ -111,6 +114,7 @@ def compatible_contract(contract: dict | None) -> bool:
         and contract.get("operation") in OP_OUTPUT
         and contract.get("output") in OP_OUTPUT.values()
         and contract.get("tools") in (TOOLS_REQUIRED, TOOLS_NOT_REQUIRED)
+        and isinstance(contract.get("reasoning", False), bool)
     )
 
 
@@ -140,7 +144,7 @@ def _endpoints(info: dict) -> list[str]:
 
 
 def _modalities(info: dict) -> set[str]:
-    """Auto-generated docstring."""
+    """Collect normalized output modalities from either supported registry field."""
     values = []
     for key in ("output_modalities", "supported_output_modalities"):
         stated = info.get(key)
@@ -183,6 +187,18 @@ def advertised_claim(info: dict) -> dict | None:
     return None
 
 
+def supports_vision(info: dict) -> bool:
+    """Whether deployment metadata declares image/vision input support."""
+    return bool(
+        info.get("supports_vision") is True
+        or "image" in {
+            str(item).strip().lower()
+            for item in (info.get("input_modalities") or [])
+            if item
+        }
+    )
+
+
 def deployment(row: dict) -> dict:
     """Output and tool evidence for one registered deployment row.
 
@@ -208,13 +224,26 @@ def deployment(row: dict) -> dict:
                 conflict = True
         operations[operation] = {"output": family, "conflict": conflict}
     tools = tool_status(info)
+    reasoning = info.get("supports_reasoning")
+    if type(reasoning) is bool:
+        reasoning_status = SUPPORTED if reasoning else UNSUPPORTED
+        reasoning_source = info.get("supports_reasoning_source")
+    elif info.get("reasoning_effort_levels"):
+        reasoning_status = SUPPORTED
+        reasoning_source = info.get("reasoning_effort_levels_source")
+    else:
+        reasoning_status = UNKNOWN
+        reasoning_source = None
     advertised = info.get("supports_function_calling")
     claim = advertised_claim(info)
     return {
         "deployment": identifier,
         "blocked": blocked,
+        "vision": supports_vision(info),
         "operations": operations,
         "tools": tools,
+        "reasoning": reasoning_status,
+        "reasoning_source": reasoning_source,
         "advertised_tools": advertised,
         # The directory claim, when one exists, so the tier receipt and the
         # audit can say which weaker evidence admitted the member.
@@ -296,17 +325,38 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "output_mismatch:%s:%s" % (identifier, declared.get("output"))
             )
+        if contract.get("vision") and not item.get("vision"):
+            reasons.append(f"vision_unsupported:{identifier}")
+        if contract.get("reasoning") is True and item.get("reasoning") != SUPPORTED:
+            reasons.append(
+                "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier)
+            )
         if (
             contract["tools"] == TOOLS_REQUIRED
             and item.get("tools") != SUPPORTED
-            and item.get("tool_evidence") != ADVERTISED
         ):
-            # Verified > advertised > unknown. A model card or a public model
-            # directory that says the model supports function calling resolves
-            # an unverified deployment; a verified ``unsupported`` result (or
-            # no affirmative claim) does not.
+            # Tool-required contracts accept only a verified round-trip. A
+            # model-card claim is retained as evidence, but cannot satisfy the
+            # operational routing contract without a successful probe.
             reasons.append(f"tools_{item.get('tools') or UNKNOWN}:{identifier}")
     return reasons
+
+
+def group_reasoning_evidence(entry: dict | None) -> float | None:
+    """Group reasoning capability, only when every live deployment has it."""
+    deployments = (
+        entry if isinstance(entry, list)
+        else (entry or {}).get("deployments") or []
+    )
+    live = [item for item in deployments if not item.get("blocked")]
+    if not live:
+        return None
+    states = [item.get("reasoning") for item in live]
+    if all(state == SUPPORTED for state in states):
+        return 1.0
+    if all(state == UNSUPPORTED for state in states):
+        return 0.0
+    return None
 
 
 def group_tool_evidence(entry: dict | None) -> str:

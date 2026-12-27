@@ -1,4 +1,7 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from auto_router_pool import live
 
@@ -57,9 +60,16 @@ class ChooseTerminalTest(unittest.TestCase):
         self.assertEqual(live.choose_terminal(rows, PRICES, {"gpt-6-luna"}), (None, {}))
 
     def test_internal_and_router_groups_are_excluded(self):
+        custom_router = {
+            "model_name": "smart-pool",
+            "model_info": {"blocked": False, "max_input_tokens": 500000},
+            "litellm_params": {"complexity_router_config": {"tiers": {"SIMPLE": ["gpt-6-luna"]}}},
+        }
         rows = [row("__advisor_fable"), row("__advisor_fable"),
-                row("auto-classify"), row("auto-classify")]
+                row("auto-classify"), row("auto-classify"),
+                custom_router]
         self.assertEqual(live.choose_terminal(rows, PRICES, set()), (None, {}))
+        self.assertEqual(live.tier_members(rows), {"gpt-6-luna"})
 
     def test_incumbent_is_kept_while_it_qualifies(self):
         rows = [row("gemini-3.8-flash"), row("gemini-3.8-flash"),
@@ -343,6 +353,174 @@ class CrossFamilyTest(unittest.TestCase):
         facts = live.group_facts(rows)
         self.assertFalse(live.usable("img-a", facts))
         self.assertTrue(live.usable("img-a", facts, "image"))
+
+    def test_verify_readback_retries_stale_replica_until_converged(self):
+        class LaggingClient:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, path):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"current_values": {"fallbacks": [{"a": ["dead"]}]}}
+                return {"current_values": {"fallbacks": [{"a": ["live-term"]}]}}
+
+        sleeps = []
+        client = LaggingClient()
+        actual, err = live._verify_readback(
+            client,
+            {"a": True, "dead": False, "live-term": True},
+            {"chat": "live-term"},
+            verify_delays=(0.25, 0.5),
+            sleep=sleeps.append,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(actual, {"a": ["live-term"]})
+        self.assertEqual(sleeps, [0.25])
+
+    def test_cooling_incumbent_is_replaced_by_non_cooling_terminal(self):
+        rows = [
+            {"model_name": "gpt-6-luna", "model_info": {"id": "g1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gemini-3.8-flash", "model_info": {"id": "m1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gemini-3.8-flash", "model_info": {"id": "m2", "blocked": False, "max_input_tokens": 500000}},
+        ]
+        # Partial cooldown on gemini-3.8-flash (m1 cooling, m2 live) does NOT mark it cooling.
+        cooling = live.cooling_groups(rows, {"g1", "m1"})
+        self.assertEqual(cooling, {"gpt-6-luna"})
+        chosen, _ = live.choose_terminal(
+            rows, PRICES, set(), current="gpt-6-luna", cooling=cooling
+        )
+        self.assertEqual(chosen, "gemini-3.8-flash")
+
+    def test_cliproxy_cooling_groups_reads_active_release_state(self):
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-5.6-luna",
+            "litellm_params": {"model": "openai/gpt-5.6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-state.json").write_text(json.dumps({
+                "models": {
+                    "gpt-5.6-luna": {
+                        "deployments": ["d1"],
+                        "expected_release": 2000.0,
+                        "stuck": False,
+                    }
+                }
+            }))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-5.6-luna"})
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), set())
+
+    def test_cliproxy_cooling_groups_falls_back_to_v1_when_v2_is_torn(self):
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-6-luna",
+            "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json{")
+            (home / "cliproxy-rate-limit-state.json").write_text(json.dumps({
+                "models": {"gpt-6-luna": {"deployments": ["d1"], "expected_release": 2000.0,
+                                          "stuck": False}},
+            }))
+            # The readable v1 copy keeps the home's cooldown basis alive.
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), set())
+            # Both torn: no basis is invented.
+            (home / "cliproxy-rate-limit-state.json").write_text("also-broken[")
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), set())
+
+    def test_cliproxy_cooling_groups_uses_the_index_without_a_usable_v2(self):
+        rows = [{"model_name": "g", "model_info": {"id": "d1"},
+                 "litellm_params": {"model": "openai/u"}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episode-index.json").write_text(
+                json.dumps({"version": 2, "deployments": ["d1"]}))
+            # The first v2 write failed: only the inventory exists.
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), {"g"})
+            v2 = home / "cliproxy-rate-limit-episodes-v2.json"
+            v2.write_text(json.dumps({"version": 2, "deployments": []}))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), {"g"})
+            # A valid empty map is authoritative over a stale inventory.
+            v2.write_text(json.dumps({"version": 2, "deployments": {}}))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), set())
+
+    def test_cliproxy_cooling_groups_reads_per_deployment_v2_episodes(self):
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-6-luna",
+            "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text(json.dumps({
+                "version": 2,
+                "deployments": {
+                    "d1": {"deployment": "d1", "model": "gpt-6-luna", "upstream": "gpt-6-luna",
+                           "state": "not_recovering", "availability_held": True, "started_at": 1000.0},
+                },
+            }))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text(json.dumps({
+                "version": 2,
+                "deployments": {
+                    "d1": {"deployment": "d1", "model": "gpt-6-luna", "upstream": "gpt-6-luna",
+                           "state": "cooling", "availability_held": False,
+                           "started_at": 1000.0, "announced_reset_at": 2000.0,
+                           "next_probe_at": 2100.0},
+                },
+            }))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            # next_probe_at is only a re-probe schedule, not proof of recovery;
+            # a persisted cooling episode stays cooling until cleared.
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), {"gpt-6-luna"})
+
+    def test_cliproxy_cooling_groups_fails_closed_via_index_when_v2_unreadable_or_nondict(self):
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-6-luna",
+            "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episode-index.json").write_text(
+                json.dumps({"version": 2, "deployments": ["d1"]})
+            )
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text("broken{json")
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text("[]")
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+
+    def test_probe_live_terminal_skips_unhealthy_candidates(self):
+        rows = [
+            router(["claude-sonnet-5-5"]),
+            {"model_name": "claude-sonnet-5-5", "model_info": {"id": "s1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gpt-6-luna", "model_info": {"id": "g1", "blocked": False, "max_input_tokens": 500000}},
+            {"model_name": "gemini-3.8-flash", "model_info": {"id": "m1", "blocked": False, "max_input_tokens": 500000}},
+        ]
+        probed = []
+
+        def fake_health(client, mid, timeout=15):
+            probed.append(mid)
+            return "ok" if mid == "m1" else "unhealthy"
+
+        result, skipped = live._probe_live_terminal(
+            None, rows, {"fallbacks": []}, PRICES, frozenset(), health=fake_health
+        )
+        self.assertEqual(probed, ["g1", "m1"])
+        self.assertEqual(skipped, ["gpt-6-luna"])
+        self.assertEqual(result["terminal"], "gemini-3.8-flash")
 
 
 if __name__ == "__main__":

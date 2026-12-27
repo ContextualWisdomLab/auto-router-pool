@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 from auto_router_pool import assign, calibrate
 
@@ -146,3 +147,40 @@ class ApplyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DbReliabilityTest(unittest.TestCase):
+    """A failure row without routing metadata must still lower the rate.
+
+    The calibration slice keeps only rows carrying
+    ``routing_decision.tier_litellm_params.reasoning_effort``; failed requests
+    never carry it. Computing ``result["groups"]`` from that slice read a
+    100% success rate out of a week that logged one failure per success, so
+    the DB path reads reliability from a separate unfiltered slice.
+    """
+
+    def test_a_failure_without_metadata_lowers_the_rate(self):
+        from auto_router_pool import spend_logs
+
+        success = {
+            "model": "up-a", "model_group": "auto", "status": "success",
+            "completion_tokens": 10,
+            "metadata": {"routing_decision": {
+                "tier_litellm_params": {"reasoning_effort": "medium"}}},
+        }
+        failure = {"model": "up-a", "model_group": "auto", "status": "failure"}
+        calls = []
+
+        def fake_fetch(*args, **kwargs):
+            calls.append(kwargs.get("mode"))
+            if kwargs.get("mode") == "reliability":
+                return [success, failure]
+            return [success]
+
+        with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
+            result = calibrate.calibrate(
+                None, days=7, models=["up-a"], db="reliability"
+            )
+        self.assertIn("reliability", calls)
+        self.assertEqual(result["groups"]["auto"]["samples"], 2)
+        self.assertAlmostEqual(result["groups"]["auto"]["rate"], 0.5)

@@ -176,8 +176,24 @@ class GitPullWrapperTest(unittest.TestCase):
 
         result = self.pull()
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (tracked files modified)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (tracked files modified", result.stdout)
+        self.assertEqual(self.installs(), [])
+        self.assertEqual(self.head(self.work), before)
+
+    def test_an_unpushed_local_main_commit_is_a_failure(self):
+        (self.work / "README.md").write_text("local commit\n")
+        self.git("add", "README.md", cwd=self.work)
+        self.git(
+            "-c", "user.name=t", "-c", "user.email=t@t",
+            "commit", "-qm", "local only", cwd=self.work,
+        )
+        before = self.head(self.work)
+
+        result = self.pull()
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (main has local commits", result.stdout)
         self.assertEqual(self.installs(), [])
         self.assertEqual(self.head(self.work), before)
 
@@ -188,8 +204,8 @@ class GitPullWrapperTest(unittest.TestCase):
 
         result = self.pull()
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (checked out: feature, not main)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (checked out: feature, not main", result.stdout)
         self.assertEqual(self.installs(), [])
         self.assertEqual(self.head(self.work), before)
 
@@ -282,7 +298,7 @@ class GitPullWrapperTest(unittest.TestCase):
         self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
 
     def test_default_gateway_runs_the_cli_when_origin_is_unreachable(self):
-        """Without the opt-in flag a failed fetch is ignored, as on main."""
+        """Without the opt-in flag a failed fetch does not block the CLI."""
         started = self.base / "cli-started"
         launcher = self.work / ".venv/bin/python"
         launcher.write_text('#!/bin/sh\n: > "$STARTED"\nexit "${GATEWAY_RC:-0}"\n')
@@ -297,8 +313,8 @@ class GitPullWrapperTest(unittest.TestCase):
         self.assertNotIn("failed", result.stdout + result.stderr)
         self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
 
-    def test_default_gateway_skips_match_main(self):
-        """Branch, dirty and diverged skips exit 0 without running the CLI."""
+    def test_default_gateway_rejects_checkout_failures_before_running_cli(self):
+        """Main's production checks fail closed on branch, dirty and diverged trees."""
         started = self.base / "cli-started"
         launcher = self.work / ".venv/bin/python"
         launcher.write_text('#!/bin/sh\n: > "$STARTED"\nexit 23\n')
@@ -309,14 +325,17 @@ class GitPullWrapperTest(unittest.TestCase):
 
         self.git("checkout", "-q", "-b", "feature", cwd=self.work)
         result = self.pull(script="gateway-task.sh")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (checked out: feature, not main)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (checked out: feature, not main", result.stdout)
+        self.assertFalse(started.exists())
+        self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
         self.git("checkout", "-q", "main", cwd=self.work)
 
         readme.write_text(original + "local edit\n")
         result = self.pull(script="gateway-task.sh")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (tracked files modified)", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (tracked files modified", result.stdout)
+        self.assertFalse(started.exists())
         readme.write_text(original)
 
         self.git("add", "README.md", cwd=self.work)
@@ -325,9 +344,8 @@ class GitPullWrapperTest(unittest.TestCase):
                  "commit", "-qam", "local only", cwd=self.work)
         self.publish("README.md", "upstream commit\n")
         result = self.pull(script="gateway-task.sh")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("skipped (main is not a fast-forward of origin/main)", result.stdout)
-
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("failed (main is not a fast-forward of origin/main)", result.stdout)
         self.assertFalse(started.exists())
         self.assertEqual(list((self.work / ".git").glob("auto-router-pool-*.receipt")), [])
 

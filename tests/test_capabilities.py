@@ -30,6 +30,17 @@ class EndpointTest(unittest.TestCase):
     def test_nothing_stated_returns_no_key(self):
         self.assertEqual(capabilities.from_catalogues({"model": {}}), {})
 
+    def test_provider_keyed_models_dev_reasoning_flag_is_explicit(self):
+        found = capabilities.from_catalogues({
+            "model": {"reasoning": True, "reasoning_options": [{"type": "effort", "values": ["low", "high"]}]}
+        })
+        self.assertIs(found["supports_reasoning"], True)
+        self.assertNotIn("supported_openai_params", found)
+
+    def test_explicit_negative_reasoning_flag_is_preserved(self):
+        found = capabilities.from_catalogues({"model": {"reasoning": False}})
+        self.assertIs(found["supports_reasoning"], False)
+
 
 class EffortTest(unittest.TestCase):
     def test_a_stated_ladder_is_normalised_to_the_router_order(self):

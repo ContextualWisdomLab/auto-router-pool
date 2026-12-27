@@ -50,6 +50,18 @@ same program. Keep measured and unavailable candidates in the decision receipt.
 
 ## Define the task categories before optimizing
 
+Role assignment callers may provide an explicit ``required_constructs`` contract.
+When they do, a rung is eligible only if it has a finite measurement for every
+named construct; the same construct set is used for anchor ranking, derived
+floors and resolution. The aggregate ``index`` is not required: the objective
+uses measured prices, quality constraints use the required raw coordinates,
+and the chosen rung reports its aggregate index as unmeasured (`None`). An
+empty contract or the aggregate ``intel`` coordinate is invalid, and no complete
+finite vector is an explicit infeasibility rather than a fallback to an
+aggregate score. Callers without a contract retain the all-measured-dimensions
+behavior until their workload taxonomy supplies the required set; their legacy
+rung extraction continues to require an aggregate index.
+
 Inventory the work that arrives at the router. Store a versioned task-to-
 construct mapping with criteria, examples and ambiguous cases. Categories must
 cover the in-scope workload and have reproducible, non-overlapping assignment

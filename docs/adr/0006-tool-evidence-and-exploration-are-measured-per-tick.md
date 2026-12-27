@@ -66,17 +66,18 @@ tool_verify.verify(
 - A 429/5xx or behavioural miss stays `unknown`: it is reported with its cause,
   never written as a verdict, and never removes a deployment.
 
-### 2. An exploration slot requires the same availability evidence as membership
+### 2. Exploration discovery requires the same availability evidence as membership
 
 `cli.exploration_groups` selects `name not in candidates`, `name in reachable`,
 `name in stealth or name in free`, and `chat_capable`. `reachable` is the set of
 groups that answered this run's chat probe, the same evidence the measured
 candidates use. A withdrawn stealth listing or a free route whose key is
-exhausted no longer takes a slot.
+exhausted no longer appears in the discovery receipt.
 
-The bound (`EXPLORATION_PER_TIER`) and the last-place ordering are unchanged:
-the slot still never displaces a measured, score-equal member, and the score
-band is still never widened to make a tier look bigger.
+Following ADR 0011, the bounded exploration receipt does not publish its
+candidates into a production tier. Tier order is not a safe traffic-share
+control because members are selected randomly. The score band is not widened,
+and only candidates with measured quality evidence can be tier members.
 
 ## Consequences
 
@@ -85,15 +86,13 @@ band is still never widened to make a tier look bigger.
   `http_429 / credits_exhausted` for both: the exclusion is now a capacity fact
   with a cause, not an unmeasured one. 20 of 22 deployments were already
   verified.
-- The exploration slot now selects `flint-latest` and
-  `lfm-3-1.7b-openrouter`; eight free/stealth groups that previously qualified
-  are excluded because their upstream did not answer (`403`, `429`, `401`,
-  `400`, or only a foreign fallback). They stay registered and are re-probed
-  each tick, so recovery puts them back in the slot without a code change.
-- Tier membership still grows only by measurement: 1 measured member plus up to
-  2 exploration members per text tier on the current roster, because only 5
-  groups answer and carry a measured ladder. Widening the score band or filling
-  the slot with an unreachable model would buy a bigger list and a worse router.
+- The bounded discovery receipt records reachable free/stealth groups separately
+  from production membership. The recorded candidates remain registered and are
+  re-probed each tick, so recovery makes them eligible for a later measured
+  evaluation without admitting them to a tier automatically.
+- Tier membership grows only when measured candidates satisfy the tier's full
+  construct floor and operational contracts. Missing task coordinates withhold
+  that tier; they do not widen the score band or add exploration traffic.
 - A group whose live deployment cannot serve (exhausted credits) remains
   excluded from tool tiers until it answers. That is the contract working as
   designed; the report names the deployment and the cause.

@@ -86,19 +86,53 @@ class RoutingSuffixPassTest(unittest.TestCase):
         self.assertEqual(changes[0]["action"], "would_update")
         self.assertEqual(client.calls, [])
 
-    def test_collision_with_existing_bare_group_is_reported_not_merged(self):
+    def test_same_mode_suffixed_group_normalizes_into_existing_bare_group(self):
         rows = [
-            row("lfm-3-1.7b", "a", model="openai/lfm-3-1.7b"),
-            row("lfm-3-1.7b-openrouter", "b",
-                model="openrouter/lfm-3-1.7b-openrouter"),
+            row("particle-1", "a", model="openai/particle-1"),
+            row("particle-1-openrouter", "b",
+                model="openrouter/particle-ai/particle-1:free"),
         ]
         client = FakeClient()
         changes = maintenance.routing_suffix_pass(client, rows, apply=True)
         self.assertEqual(changes, [{
-            "model": "lfm-3-1.7b-openrouter", "deployment": "b",
+            "model": "particle-1-openrouter", "deployment": "b",
+            "action": "updated", "from": "particle-1-openrouter",
+            "to": "particle-1", "merged": True,
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/b/update", {"model_name": "particle-1"}),
+        ])
+        self.assertEqual(rows[1]["model_name"], "particle-1")
+
+    def test_mode_conflict_with_existing_bare_group_is_skipped(self):
+        chat_row = row("lfm-3-1.7b", "a", model="openai/lfm-3-1.7b")
+        chat_row["model_info"]["mode"] = "chat"
+        embed_row = row("lfm-3-1.7b-vertex", "b", model="vertex_ai/lfm-3-1.7b")
+        embed_row["model_info"]["mode"] = "embedding"
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(
+            client, [chat_row, embed_row], apply=True
+        )
+        self.assertEqual(changes, [{
+            "model": "lfm-3-1.7b-vertex", "deployment": "b",
             "action": "skipped_collision", "to": "lfm-3-1.7b",
+            "reason": "mode_conflict",
         }])
         self.assertEqual(client.calls, [])
+
+    def test_additional_provider_suffixes_are_normalized(self):
+        rows = [row("gemini-4-neon-experiential", "a",
+                    model="openai/gemini-4-neon")]
+        client = FakeClient()
+        changes = maintenance.routing_suffix_pass(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "gemini-4-neon-experiential", "deployment": "a",
+            "action": "updated", "from": "gemini-4-neon-experiential",
+            "to": "gemini-4-neon",
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/a/update", {"model_name": "gemini-4-neon"}),
+        ])
 
 
 class PooledTest(unittest.TestCase):
@@ -533,3 +567,454 @@ class CooldownCapTest(unittest.TestCase):
             report["capped"][0].get("skipped"), "cooldown_changed_during_cap"
         )
         self.assertNotIn("capped_to", report["capped"][0])
+
+class SupportedParametersTest(unittest.TestCase):
+    def test_exact_match_precedes_normalized_suffix_and_provider_values(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, fetcher=lambda _: {"models": [
+                {"id": "openai/gpt-6", "supported_parameters": ["tools"]},
+                {"id": "alias-model", "aliases": ["provider/model-openrouter"], "supported_parameters": ["temperature"]},
+            ]}, now=100)
+            rows = [row("gpt-6-openrouter", "a", model="openrouter/openai/gpt-6-openrouter")]
+            client = FakeClient()
+            result = parameter_sources.enrich(client, rows, home, now=100)
+            self.assertEqual(result["updated"], 1)
+            self.assertEqual(result["changes"][0]["supported_parameters"], ["tools"])
+            rows[0]["model_info"]["supported_parameters"] = ["provider-value"]
+            self.assertEqual(parameter_sources.enrich(client, rows, home, now=100)["updated"], 0)
+
+    def test_openrouter_api_payload_and_provider_scope(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            payload = {"data": [{"id": "openai/gpt-6", "canonical_slug": "openai/gpt-6-2026",
+                                  "supported_parameters": ["tools", "temperature"]}]}
+            result = parameter_sources.refresh(
+                home, url=parameter_sources.DEFAULT_URL,
+                fetcher=lambda _: payload, now=100,
+            )
+            self.assertEqual(result["models"], 2)
+            rows = [
+                row("gpt-6", "openrouter-1", model="openrouter/openai/gpt-6"),
+                row("gpt-6", "direct-1", model="openai/gpt-6"),
+            ]
+            report = parameter_sources.enrich(
+                FakeClient(), rows, home, now=100,
+                url=parameter_sources.DEFAULT_URL,
+            )
+            self.assertEqual(report["updated"], 1)
+            self.assertEqual(report["changes"][0]["supported_parameters"],
+                             ["tools", "temperature"])
+
+    def test_models_dev_colliding_provider_claims_remain_provider_scoped(self):
+        from auto_router_pool import parameter_sources
+        payload = {
+            "openai": {"models": {"gpt-6": {"reasoning": True}}},
+            "another-provider": {"models": {"gpt-6": {"reasoning": False}}},
+        }
+        records = parameter_sources.parse_reasoning(
+            payload, source=parameter_sources.MODELS_DEV_URL, fetched_at="now"
+        )
+        self.assertTrue(records["openai::gpt-6"]["reasoning"])
+        self.assertFalse(records["another-provider::gpt-6"]["reasoning"])
+        self.assertNotIn("gpt-6", records)
+
+    def test_models_dev_provider_map_only_yields_reasoning_evidence(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            payload = {"openai": {"models": {
+                "gpt-6": {"reasoning": True,
+                          "reasoning_options": [{"type": "effort", "values": ["low", "high"]}]}
+            }}}
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL,
+                fetcher=lambda _: payload, now=100,
+                name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            models = parameter_sources.load(home, parameter_sources.REASONING_CACHE_NAME)["models"]
+            self.assertIs(models["gpt-6"]["reasoning"], True)
+            self.assertNotIn("supported_parameters", models["gpt-6"])
+
+    def test_provider_scope_prevents_a_cross_provider_reasoning_claim(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            payload = {"openai": {"models": {
+                "gpt-6": {"reasoning": True},
+            }}}
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, fetcher=lambda _: payload,
+                now=100, name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            rows = [row("gpt-6", "deployment-1", model="anthropic/gpt-6")]
+            report = parameter_sources.enrich(
+                FakeClient(), rows, home, now=100,
+                url=parameter_sources.DEFAULT_URL,
+            )
+            self.assertEqual(report["coverage"]["reasoning_matched"], 0)
+            self.assertEqual(report["reasoning_unmatched"], 1)
+            self.assertEqual(report["changes"], [])
+
+    def test_apply_accumulates_field_sets_and_verifies_readback(self):
+        from auto_router_pool import parameter_sources
+
+        class UpdatingClient(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.info = [{"model_info": {"id": "route-id"}}]
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                self.info[0].setdefault("model_info", {}).update(body["model_info"])
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(
+                home, url=parameter_sources.DEFAULT_URL, now=100,
+                fetcher=lambda _: {"data": [{"id": "openai/gpt-6",
+                    "supported_parameters": ["tools"]}]},
+            )
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, now=100,
+                name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+                fetcher=lambda _: {"openai": {"models": {"gpt-6": {
+                    "reasoning": True,
+                }}}},
+            )
+            client = UpdatingClient()
+            source_payloads = {
+                parameter_sources.DEFAULT_URL: {"data": [{"id": "openai/gpt-6",
+                    "supported_parameters": ["tools"]}]},
+                parameter_sources.MODELS_DEV_URL: {"openai": {"models": {"gpt-6": {
+                    "reasoning": True,
+                }}}},
+            }
+            report = parameter_sources.enrich(
+                client, [row("gpt-6", "route-id", model="openrouter/openai/gpt-6")],
+                home, apply=True, now=100,
+                fetcher=lambda source: source_payloads[source],
+            )
+            self.assertEqual(report["readback"], {"route-id": True})
+            model_info = client.info[0]["model_info"]
+            self.assertEqual(model_info["supports_reasoning"], True)
+            self.assertEqual(model_info["supported_parameters"], ["tools"])
+
+    def test_a_failed_fetch_serves_only_a_readable_cache_from_the_same_source(self):
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "x", "supported_parameters": ["tools"]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            same = parameter_sources.refresh(home, url="https://a.test/models",
+                                             fetcher=offline, now=10**9)
+            self.assertTrue(same["stale"])
+            self.assertEqual(same["models"], 1)
+            other = parameter_sources.refresh(home, url="https://b.test/models",
+                                              fetcher=offline, now=100)
+            self.assertFalse(other["cached"])
+            self.assertEqual(other["models"], 0)
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.refresh(home, url="https://a.test/models",
+                                                   fetcher=offline, now=100)
+            self.assertFalse(unreadable["cached"])
+
+    def test_enrich_applies_only_a_cache_that_refresh_would_accept(self):
+        # refresh() and enrich() must agree on cache validity: a cache from
+        # another source, or one with an unreadable stamp, is not evidence.
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "openai/gpt-6", "supported_parameters": ["tools"]}]}
+        reasoning = {"openai": {"models": {"gpt-6": {"reasoning": True}}}}
+        rows = [row("gpt-6", "route-id", model="openai/gpt-6")]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            other = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                             url="https://b.test/models",
+                                             fetcher=offline, now=100)
+            self.assertEqual(other["changes"], [])
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                                  url="https://a.test/models",
+                                                  fetcher=offline, now=100)
+            self.assertEqual(unreadable["changes"], [])
+
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, fetcher=lambda _: reasoning,
+                now=100, name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            path = home / parameter_sources.REASONING_CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            stale_reasoning = parameter_sources.enrich(
+                FakeClient(), rows, home, apply=True, url="https://a.test/models",
+                fetcher=offline, now=100,
+            )
+            self.assertEqual(stale_reasoning["changes"], [])
+
+    def test_a_non_object_provider_models_value_is_an_unsupported_shape(self):
+        from auto_router_pool import parameter_sources
+        payload = {"a": {"models": ["x"]},
+                   "b": {"models": {"m": {"tool_call": True}}}}
+        with self.assertRaisesRegex(ValueError, "unsupported_source_shape"):
+            parameter_sources.parse(payload, source="s", fetched_at="now")
+
+    def test_a_failed_reasoning_patch_still_backfills_parameters(self):
+        from auto_router_pool import parameter_sources
+
+        class RefusingReasoning(FakeClient):
+            def __init__(self):
+                super().__init__(info=[{"model_info": {"id": "route-id"}}])
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                if "supports_reasoning" in body["model_info"]:
+                    return {"error_status": 500}
+                self.info[0]["model_info"].update(body["model_info"])
+                return {}
+
+        payloads = {
+            parameter_sources.DEFAULT_URL: {"data": [{"id": "openai/gpt-6",
+                "supported_parameters": ["tools"]}]},
+            parameter_sources.MODELS_DEV_URL: {"openai": {"models": {"gpt-6": {
+                "reasoning": True}}}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            client = RefusingReasoning()
+            report = parameter_sources.enrich(
+                client, [row("gpt-6", "route-id", model="openrouter/openai/gpt-6")],
+                Path(directory), apply=True, now=100,
+                fetcher=lambda source: payloads[source],
+            )
+        actions = [change["action"] for change in report["changes"]]
+        self.assertEqual(actions, ["failed_reasoning", "updated"])
+        self.assertEqual(client.info[0]["model_info"]["supported_parameters"], ["tools"])
+        self.assertEqual(report["readback"], {"route-id": True})
+
+    def test_malformed_source_fails_closed_and_expiry_refetches(self):
+        from auto_router_pool import parameter_sources
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            bad = parameter_sources.refresh(home, fetcher=lambda _: {"bad": []}, now=100)
+            self.assertIn("error", bad)
+            calls = []
+
+            def fetch(_):
+                calls.append(1)
+                return {"models": [{"id": "x", "supported_parameters": []}]}
+
+            parameter_sources.refresh(home, fetcher=fetch, now=100)
+            parameter_sources.refresh(home, fetcher=fetch, now=100 + parameter_sources.DEFAULT_TTL_SECONDS + 1)
+            self.assertEqual(len(calls), 2)
+
+
+class NonTokenCostSyncTest(unittest.TestCase):
+    """OCR/page and video rates are valid cost measurements, not missing prices."""
+
+    def test_price_sync_backfills_ocr_page_cost(self):
+        from auto_router_pool import maintenance
+        row = {
+            "model_name": "mistral-ocr-2512",
+            "litellm_params": {"model": "openai/mistral-ocr-2512"},
+            "model_info": {"id": "ocr1", "mode": "ocr"},
+        }
+        prices = {
+            "mistral/mistral-ocr-2512": {
+                "litellm_provider": "mistral",
+                "mode": "ocr",
+                "ocr_cost_per_page": 0.002,
+            }
+        }
+        changes = maintenance.price_sync_pass(object(), [row], prices, apply=False)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["costs"], {"ocr_cost_per_page": 0.002})
+
+
+class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
+    def test_mixed_case_group_is_lowercased_and_collision_merges(self):
+        rows = [
+            row("DeepSeek-V4", "upper", model="openai/DeepSeek-V4"),
+            row("deepseek-v4", "lower", model="openai/deepseek-v4"),
+            row("auto", "router", model="auto_router/complexity_router",
+                complexity_router_config={"tiers": {"T": ["deepseek-v4"]}}),
+        ]
+        client = FakeClient()
+        changes = maintenance.case_normalize_pass(
+            client, rows, apply=True, aliases=("alias-route",)
+        )
+        self.assertEqual(changes, [{
+            "model": "DeepSeek-V4", "deployment": "upper",
+            "action": "updated", "from": "DeepSeek-V4",
+            "to": "deepseek-v4", "merged": True,
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/upper/update", {"model_name": "deepseek-v4"}),
+        ])
+
+    def test_context_and_price_sync_normalize_model_spelling_and_use_siblings(self):
+        prices = {"gpt-6.2-astra": {
+            "litellm_provider": "openai", "mode": "chat",
+            "max_input_tokens": 400000,
+            "input_cost_per_token": 8e-6, "output_cost_per_token": 32e-6,
+        }}
+        rows = [
+            row("gpt-6-2-astra", "dash", model="openai/devin/gpt-6-2-astra"),
+            row("gpt-6.3-astra", "sibling", model="openai/gpt-6.3-astra"),
+            row("gpt-6-3-astra", "new", model="openai/devin/gpt-6-3-astra"),
+        ]
+        rows[1]["model_info"].update({
+            "max_input_tokens": 922000,
+            "input_cost_per_token": 8e-6,
+            "output_cost_per_token": 32e-6,
+        })
+        context = maintenance.context_sync_pass(FakeClient(), rows, prices)
+        by_id = {change["deployment"]: change for change in context}
+        self.assertEqual(by_id["dash"]["max_input_tokens"], 400000)
+        self.assertEqual(by_id["new"]["max_input_tokens"], 922000)
+        priced = maintenance.price_sync_pass(FakeClient(), rows, prices)
+        self.assertEqual({change["deployment"] for change in priced}, {"dash", "new"})
+
+    def test_owned_numeric_suffix_group_is_moved_to_plain_group(self):
+        rows = [
+            row("gpt-6-astra", "base", model="openai/gpt-6-astra"),
+            row("gpt-6-astra-2", "dup", model="openai/devin/gpt-6-astra"),
+            row("grok-4", "older", model="openai/grok-4"),
+            row("grok-4-6", "real", model="openai/devin/grok-4-6"),
+        ]
+        rows[1]["model_info"].update({
+            "cliproxy_route_sync": "cliproxy-route-sync-v1",
+            "cliproxy_upstream_model": "devin/gpt-6-astra",
+            "mode": "chat",
+        })
+        rows[3]["model_info"].update({
+            "cliproxy_route_sync": "cliproxy-route-sync-v1",
+            "cliproxy_upstream_model": "devin/grok-4-6",
+            "mode": "chat",
+        })
+        client = FakeClient()
+        changes = maintenance.rename_numeric_suffix_groups(client, rows, apply=True)
+        self.assertEqual(changes, [{
+            "model": "gpt-6-astra-2", "deployment": "dup",
+            "action": "updated", "from": "gpt-6-astra-2", "to": "gpt-6-astra",
+        }])
+        self.assertEqual(client.calls, [
+            ("PATCH", "/model/dup/update", {"model_name": "gpt-6-astra"}),
+        ])
+
+    def test_router_metadata_neutralizes_claims_and_maximizes_limits(self):
+        rows = [
+            row("member", "m1", model="openai/member"),
+            row("auto", "r1", model="auto_router/complexity_router",
+                complexity_router_config={
+                    "tiers": {"T": ["member", "missing"]},
+                    "default_model": "member",
+                }),
+        ]
+        rows[0]["model_info"].update({"rpm": 90, "tpm": 9000})
+        rows[1]["model_info"].update({
+            "rpm": 2, "tpm": 20, "max_output_tokens": 64000,
+            "max_tokens": 128000, "supports_function_calling": True,
+            "tool_calling_advertised": {"status": "supported"},
+            "supports_function_calling_source": {"model": "other"},
+        })
+
+        class Client(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                rows[1]["model_info"].update(body["model_info"])
+                return {}
+
+        client = Client()
+        changes = maintenance.router_metadata_pass(client, rows, apply=True)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["model"], "auto")
+        self.assertEqual(
+            set(changes[0]["fields"]),
+            {"rpm", "tpm", "max_tokens", "supports_function_calling",
+             "tool_calling_advertised", "supports_function_calling_source"},
+        )
+        sent = client.calls[0][2]["model_info"]
+        self.assertEqual(sent["rpm"], 90)
+        self.assertEqual(sent["tpm"], 9000)
+        self.assertEqual(sent["max_tokens"], 64000)
+        self.assertFalse(sent["supports_function_calling"])
+        self.assertEqual(sent["tool_calling_advertised"]["status"], "unknown")
+        self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
+
+    def test_router_metadata_never_caps_uncapped_router_or_lowers_legacy_ceiling(self):
+        uncapped_router = row(
+            "auto", "r1", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        capped_member = row("capped", "m1", model="openai/capped")
+        capped_member["model_info"].update({"rpm": 90, "tpm": 9000})
+        uncapped_member = row("uncapped", "m2", model="openai/uncapped")
+
+        client = FakeClient()
+        self.assertEqual(
+            maintenance.router_metadata_pass(client, [capped_member, uncapped_member, uncapped_router], apply=True),
+            [],
+        )
+        self.assertEqual(client.calls, [])
+
+        # A legacy-capped router is raised by measured throughput of uncapped members
+        # and is never lowered when a member carries a smaller stated ceiling.
+        legacy_router = row(
+            "auto", "r2", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        legacy_router["model_info"].update({"rpm": 200, "tpm": 20000})
+
+        class PatchClient(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                legacy_router["model_info"].update(body["model_info"])
+                return {}
+
+        pclient = PatchClient()
+        # Member cap (90/9000) is lower than legacy router (200/20000): must not lower.
+        self.assertEqual(
+            maintenance.router_metadata_pass(pclient, [capped_member, uncapped_member, legacy_router], apply=True),
+            [],
+        )
+        # A thin sample (turns < MIN_TURNS) must not raise the legacy router ceiling.
+        self.assertEqual(
+            maintenance.router_metadata_pass(
+                pclient,
+                [capped_member, uncapped_member, legacy_router],
+                apply=True,
+                limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 3}},
+            ),
+            [],
+        )
+        # Observed throughput with >= MIN_TURNS on uncapped member (500/80000) raises legacy router monotonically.
+        changes = maintenance.router_metadata_pass(
+            pclient,
+            [capped_member, uncapped_member, legacy_router],
+            apply=True,
+            limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 100}},
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(legacy_router["model_info"]["rpm"], 500)
+        self.assertEqual(legacy_router["model_info"]["tpm"], 80000)
