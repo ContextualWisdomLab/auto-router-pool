@@ -187,13 +187,19 @@ _NON_MODEL_WORDS = (
 # punctuation (``tool_choice.``, ``parameter:``) still ends the word, while
 # ``tool.v2`` or ``tools:free`` continues an id.
 _WORD_END = r"(?![a-z0-9_/@-]|[.:][a-z0-9_])"
+_MODEL_ID_TOKEN = (
+    r"(?!\b" + _NON_MODEL_WORDS + _WORD_END
+    + r")[a-z0-9][a-z0-9_./:@-]{0,120}[0-9./:@-][a-z0-9_./:@-]{0,120}"
+)
 _INVALID_MODEL_RE = re.compile(
-    r"\binvalid model(?:\s+(?:id|name))?"
-    r"(?:\s*[:;.,!?](?!\s*['\"`]?\b" + _NON_MODEL_WORDS + _WORD_END + r")"
-    r"|\s*$|\s+(?:['\"`](?!" + _NON_MODEL_WORDS + _WORD_END
+    r"\binvalid model(?:\s+(?:id|name)(?![a-z0-9_/@-]))?"
+    r"(?:\s*[:;.,!?]\s*(?:"
+    r"['\"`]" + _MODEL_ID_TOKEN + r"['\"`]"
+    r"|" + _MODEL_ID_TOKEN + r")"
+    r"|\s+id\s*$"
+    r"|\s+['\"`](?!" + _NON_MODEL_WORDS + _WORD_END
     + r")[^'\"`\s]{1,120}['\"`]"
-    r"|(?!\b" + _NON_MODEL_WORDS + _WORD_END
-    + r")[a-z0-9][a-z0-9_./:@-]{1,120}))"
+    r"|\s+" + _MODEL_ID_TOKEN + r")"
 )
 _MODEL_DOES_NOT_EXIST_RE = re.compile(
     r"\bmodel(?:\s+id)?\s+"
@@ -292,13 +298,13 @@ def error_message(body) -> str:
     just because Python escapes its quotes.
     """
     if not isinstance(body, dict):
-        return str(body or "").lower()
+        return " ".join(dict.fromkeys(_extract_message_strings(body))).lower()
     error = body.get("error")
     message = error.get("message") if isinstance(error, dict) else error
     if not message:
         message = body.get("message") or body.get("detail")
     extracted = _extract_message_strings(message)
-    return " ".join(dict.fromkeys(extracted)).lower() if extracted else str(message or "").lower()
+    return " ".join(dict.fromkeys(extracted)).lower()
 
 
 def _extract_message_strings(value) -> list[str]:
@@ -308,11 +314,7 @@ def _extract_message_strings(value) -> list[str]:
         strings.append(value)
     elif isinstance(value, dict):
         for key in ("message", "msg", "description"):
-            item = value.get(key)
-            if isinstance(item, str) and item not in strings:
-                strings.append(item)
-        for item in value.values():
-            strings.extend(_extract_message_strings(item))
+            strings.extend(_extract_message_strings(value.get(key)))
     elif isinstance(value, list):
         for item in value:
             strings.extend(_extract_message_strings(item))

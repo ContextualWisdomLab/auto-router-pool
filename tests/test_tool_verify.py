@@ -613,7 +613,9 @@ class PR185ReviewFixesTest(unittest.TestCase):
             )
             ledger = catalog.load_removed(Path(home))
         self.assertEqual(result["removed"], [])
-        self.assertEqual(result["unresolved"], [])
+        self.assertEqual(
+            [entry["deployment"] for entry in result["unresolved"]], ["dep-gone-rb"]
+        )
         self.assertEqual(result["remove_errors"][0]["error"], "remove_readback_failed")
         self.assertIn("gone-readback-fail", ledger)
         self.assertIn(
@@ -631,7 +633,7 @@ class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
         self.assertFalse(client_mod._is_model_gone_message("invalid model: tool_choice is not supported"))
         self.assertFalse(client_mod._is_model_gone_message("invalid model: 'tool_choice' is not supported"))
         self.assertTrue(client_mod._is_model_gone_message("invalid model: gpt-99"))
-        self.assertTrue(client_mod._is_model_gone_message("invalid model."))
+        self.assertFalse(client_mod._is_model_gone_message("invalid model."))
 
     def test_model_ids_that_start_with_a_parameter_word_are_still_model_gone(self):
         from auto_router_pool import client as client_mod
@@ -649,6 +651,7 @@ class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
 
     def test_a_model_id_format_complaint_is_not_model_gone(self):
         from auto_router_pool import client as client_mod
+        self.assertTrue(client_mod._is_model_gone_message("invalid model id"))
         for message in (
             "invalid model id is missing",
             "invalid model id is required",
@@ -725,6 +728,18 @@ class ModelGoneEdgeCasesAndStaleReadbackTest(unittest.TestCase):
         # A real withdrawal in a nested detail field still withdraws.
         body2 = {"detail": [{"message": "model_not_found"}]}
         self.assertTrue(client_mod._is_model_gone_body(body2))
+
+    def test_nested_non_message_detail_fields_are_not_scanned_for_withdrawal(self):
+        from auto_router_pool import client as client_mod
+
+        cases = (
+            {"detail": [{"msg": "Unsupported parameter", "input": "model_not_found"}]},
+            {"error": {"message": "Bad request", "param": "model_not_found"}},
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                self.assertNotIn("model_not_found", client_mod.error_message(body))
+                self.assertFalse(client_mod._is_model_gone_body(body))
 
     def test_stale_readback_sleeps_between_retries_and_reports_stale_error(self):
         rows = [{

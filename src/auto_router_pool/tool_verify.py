@@ -26,9 +26,10 @@ Reference (checked 2026-12-08): ``client.probe_tool_roundtrip`` and
 from __future__ import annotations
 
 import concurrent.futures
-import time
 import datetime
 from pathlib import Path
+import time
+import urllib.error
 import urllib.parse
 
 from . import audit
@@ -295,7 +296,12 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     stale = sum(1 for item in items if item["stale"])
     todo = missing
     if isinstance(limit, int) and limit >= 0:
-        todo = todo[:limit]
+        # A confirmed withdrawal needs two round-trips, so applied removal
+        # reserves up to half the caller's budget for the confirmation pass.
+        initial_limit = (
+            (limit + 1) // 2 if apply and remove_missing else limit
+        )
+        todo = todo[:initial_limit]
 
     answers: list[dict] = []
     if todo:
@@ -330,11 +336,11 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     ]
     removed: list[dict] = []
     remove_errors: list[dict] = []
+    confirmed: list[dict] = []
     if apply and first_pass_missing:
         # The second probe is the authoritative answer: a deployment that
         # recovers is neither deleted nor reported as would-remove. Only
         # second-probe-confirmed withdrawals enter the report.
-        confirmed = []
         for entry in first_pass_missing:
             item = by_binding.get(entry["deployment"])
             if item is None:
@@ -358,8 +364,23 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         would_remove = first_pass_missing
     if apply and would_remove:
         for entry in would_remove:
-            response = client.post("/model/delete", {"id": entry["deployment"]})
-            status = response.get("error_status") if isinstance(response, dict) else None
+            try:
+                response = client.post("/model/delete", {"id": entry["deployment"]})
+            except (OSError, ValueError, TypeError, urllib.error.URLError) as error:
+                remove_errors.append({
+                    "group": entry["group"],
+                    "deployment": entry["deployment"],
+                    "error": f"delete_error_{type(error).__name__}",
+                })
+                continue
+            if not isinstance(response, dict):
+                remove_errors.append({
+                    "group": entry["group"],
+                    "deployment": entry["deployment"],
+                    "error": "delete_invalid_response",
+                })
+                continue
+            status = response.get("error_status")
             if status not in (None, 404):
                 remove_errors.append({
                     "group": entry["group"],
@@ -395,8 +416,13 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             )
             after = None
             live = None
+            readback_error = None
             for attempt in range(len(delays) + 1):
-                candidate = client.get("/model/info")
+                try:
+                    candidate = client.get("/model/info")
+                except (OSError, ValueError, TypeError, urllib.error.URLError) as error:
+                    readback_error = type(error).__name__
+                    candidate = None
                 if (
                     isinstance(candidate, dict)
                     and candidate.get("error_status") is None
@@ -428,24 +454,18 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                         "deployments": [entry["deployment"] for entry in still_live],
                     })
             else:
-                # Two pinned probes already confirmed the route is withdrawn
-                # upstream and /model/delete accepted the request. Record the
-                # withdrawn route in the ledger so a transient readback outage
-                # does not permanently lose the withdrawal record, while still
-                # reporting the unconfirmed readback as an error.
+                # The repeated probe still proves the route was withdrawn. Keep
+                # that evidence in the ledger to prevent immediate rediscovery,
+                # while the deployment remains unresolved until readback succeeds.
                 _record_routes(attempted)
                 removed = []
                 remove_errors.append({
                     "error": "remove_readback_failed",
                     "deployments": [entry["deployment"] for entry in attempted],
+                    **({"detail": readback_error} if readback_error else {}),
                 })
 
-    gone = {entry["deployment"] for entry in removed} | {
-        dep
-        for err in remove_errors
-        if err.get("error") == "remove_readback_failed"
-        for dep in err.get("deployments") or ()
-    }
+    gone = {entry["deployment"] for entry in removed}
     errors: list[dict] = []
     patches = _patches(answers, checked_at)
     if apply and patches:

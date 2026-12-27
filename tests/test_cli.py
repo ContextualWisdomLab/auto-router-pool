@@ -1112,6 +1112,113 @@ class RefreshTest(unittest.TestCase):
         self.assertNotIn("pool-gone", output["status"])
         self.assertEqual(set(output["status"]), {"pool-primary", "pool-budget"})
 
+    def test_purge_reread_retains_fresh_registry_fields_and_audit_only(self):
+        from auto_router_pool import audit, catalog
+
+        gone = {
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "example/pool-gone"},
+            "model_info": {"id": "dead-gone", "mode": "chat"},
+        }
+        self.rows.append(gone)
+        catalog.record_removed(
+            self.home, ["pool-gone"], "tool_probe_404",
+            routes={"pool-gone": ["example/pool-gone"]},
+        )
+        receipt = self.home / "audit.json"
+        receipt.write_text(json.dumps({"cells": [{
+            "deployment": audit.fingerprint("pool-budget"),
+            "dimension": "tools", "status": "unsupported",
+        }]}))
+        original_post = self.post
+        original_get = self.get
+        reads_after_delete = []
+        original_blocked = bool((self.rows[1].get("model_info") or {}).get("blocked"))
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                self.rows[:] = [r for r in self.rows if r is not gone]
+                return {}
+            return original_post(path, body, timeout=timeout)
+
+        def get(path, timeout=None):
+            if path == "/model/info" and gone not in self.rows:
+                reads_after_delete.append(1)
+                rows = [
+                    {**r, "model_info": dict(r.get("model_info") or {})}
+                    for r in self.rows
+                ]
+                for r in rows:
+                    if r.get("model_name") == "pool-budget":
+                        r["model_info"]["blocked"] = not original_blocked
+                return {"data": rows}
+            return original_get(path)
+
+        self.post, self.get = post, get
+        with (
+            mock.patch.object(cli, "case_normalize_pass", return_value=[]),
+            mock.patch.object(cli, "router_metadata_pass", return_value=[]),
+            mock.patch.object(cli, "price_sync_pass", return_value=[]),
+            mock.patch.object(cli, "sync_catalog", return_value={"actions": []}) as sync,
+        ):
+            self.refresh("--apply", "--audit-receipt", str(receipt))
+        self.assertGreaterEqual(len(reads_after_delete), 2)
+        self.assertNotIn(
+            "dead-gone", [
+                (row.get("model_info") or {}).get("id")
+                for row in sync.call_args.args[1]
+            ]
+        )
+        fresh = next(
+            r for r in sync.call_args.args[1] if r["model_name"] == "pool-budget"
+        )
+        self.assertTrue(fresh["model_info"]["blocked"])
+        self.assertEqual(fresh["model_info"]["tool_calling"]["status"], "unsupported")
+        self.assertEqual(fresh["model_info"]["tool_calling"]["method"], "deployment_audit")
+
+    def test_confirmed_purge_remains_excluded_after_later_registry_reload(self):
+        from auto_router_pool import catalog
+
+        gone = {
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "example/pool-gone"},
+            "model_info": {"id": "dead-gone", "mode": "chat"},
+        }
+        self.rows.append(gone)
+        catalog.record_removed(
+            self.home, ["pool-gone"], "tool_probe_404",
+            routes={"pool-gone": ["example/pool-gone"]},
+        )
+        original_post = self.post
+        original_get = self.get
+        reads_after_delete = []
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                self.rows[:] = [r for r in self.rows if r is not gone]
+                return {}
+            return original_post(path, body, timeout=timeout)
+
+        def get(path, timeout=None):
+            if path == "/model/info":
+                reads_after_delete.append(1)
+                rows = list(self.rows)
+                if len(reads_after_delete) >= 4:
+                    rows.append(gone)
+                return {"data": rows}
+            return original_get(path)
+
+        self.post, self.get = post, get
+        with (
+            mock.patch.object(cli, "case_normalize_pass", return_value=[{"action": "updated"}]),
+            mock.patch.object(cli, "sync_catalog", return_value={"actions": []}) as sync,
+        ):
+            self.refresh("--apply")
+        self.assertGreaterEqual(len(reads_after_delete), 3)
+        self.assertNotIn("dead-gone", [
+            (r.get("model_info") or {}).get("id") for r in sync.call_args.args[1]
+        ])
+
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):
         # The sweep result used to be written into ``output`` before that dict
         # existed, which aborted the whole tick after the plan was built.

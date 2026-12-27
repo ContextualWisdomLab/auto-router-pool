@@ -1141,9 +1141,18 @@ def remove_deployment(client, row: dict, reason: str) -> dict:
     identifier = (row.get("model_info") or {}).get("id")
     name = row.get("model_name")
     if not identifier:
-        return {"model": name, "action": "removed", "detail": "no_id"}
-    result = client.post("/model/delete", {"id": identifier})
-    status = result.get("error_status") if isinstance(result, dict) else None
+        return {"model": name, "action": "remove_failed", "detail": "no_id"}
+    try:
+        result = client.post("/model/delete", {"id": identifier})
+    except (OSError, ValueError, TypeError) as error:
+        return {
+            "model": name,
+            "action": "remove_failed",
+            "detail": f"error_{type(error).__name__}",
+        }
+    if not isinstance(result, dict):
+        return {"model": name, "action": "remove_failed", "detail": "invalid_response"}
+    status = result.get("error_status")
     record = {
         "model": name,
         "action": "removed" if status in (None, 404) else "remove_failed",

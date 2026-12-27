@@ -1308,6 +1308,7 @@ def _run_locked(args, settings: Settings) -> int:
         return 0 if receipt["totals"]["accounted"] else 1
 
     audit_applied = 0
+    audit_tool_records: dict[str, dict] = {}
     if args.audit_receipt:
         # A receipt is only evidence for the deployments it measured; applying
         # it writes verified tool records into these rows, which is what the
@@ -1315,14 +1316,17 @@ def _run_locked(args, settings: Settings) -> int:
         from .audit import apply as audit_apply
         from .audit import load as audit_load
 
-        rows, audit_applied = audit_apply(rows, audit_load(args.audit_receipt))
-
-    # Keep the audit-applied tool records keyed by deployment so a post-purge
-    # registry re-read cannot throw them away (the re-read knows nothing about
-    # the in-memory evidence the receipt wrote).
-    audited_rows = {
-        str((row.get("model_info") or {}).get("id")): row for row in rows
-    }
+        receipt = audit_load(args.audit_receipt)
+        rows, audit_applied = audit_apply(rows, receipt)
+        audit_tool_records = {
+            str(identifier): info["tool_calling"]
+            for row in rows
+            if (identifier := (row.get("model_info") or {}).get("id"))
+            and isinstance((info := row.get("model_info")), dict)
+            and isinstance(info.get("tool_calling"), dict)
+            and info["tool_calling"].get("verified") is True
+            and info["tool_calling"].get("method") == "deployment_audit"
+        }
 
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
@@ -1350,6 +1354,24 @@ def _run_locked(args, settings: Settings) -> int:
     # being routed even though the upstream already withdrew it. Delete those
     # rows before discovery and planning so they can never be selected again.
     purge_report = None
+    confirmed_purge_ids: set[str] = set()
+
+    def live_rows() -> list[dict]:
+        rows = models(litellm)
+        rows = [
+            row for row in rows
+            if str((row.get("model_info") or {}).get("id") or "")
+            not in confirmed_purge_ids
+        ] if confirmed_purge_ids else rows
+        for row in rows:
+            identifier = str((row.get("model_info") or {}).get("id") or "")
+            tool_record = audit_tool_records.get(identifier)
+            if tool_record:
+                info = dict(row.get("model_info") or {})
+                info["tool_calling"] = dict(tool_record)
+                row["model_info"] = info
+        return rows
+
     if removed_models:
         purge_report = _catalog.purge_removed(
             litellm, rows, settings.home, apply=args.apply,
@@ -1365,6 +1387,7 @@ def _run_locked(args, settings: Settings) -> int:
                 for item in purge_report.get("removed") or []
                 if item.get("deployment")
             }
+            confirmed_purge_ids.update(deleted_ids)
             fresh = litellm.get("/model/info")
             fresh_rows = fresh.get("data") if isinstance(fresh, dict) else None
             if (
@@ -1377,12 +1400,16 @@ def _run_locked(args, settings: Settings) -> int:
                     if isinstance(row, dict)
                     and str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
                 ]
-                # Restore the tool records the audit receipt wrote into these
-                # rows; a fresh /model/info read knows nothing about them.
-                rows = [
-                    audited_rows.get(str((row.get("model_info") or {}).get("id")), row)
-                    for row in fresh
-                ]
+                # Overlay only receipt-proven tool records on fresh registry
+                # rows; the snapshot must not replace concurrently changed data.
+                for row in fresh:
+                    identifier = str((row.get("model_info") or {}).get("id") or "")
+                    tool_record = audit_tool_records.get(identifier)
+                    if tool_record:
+                        info = dict(row.get("model_info") or {})
+                        info["tool_calling"] = dict(tool_record)
+                        row["model_info"] = info
+                rows = fresh
             else:
                 rows = [
                     row for row in rows
@@ -1430,10 +1457,10 @@ def _run_locked(args, settings: Settings) -> int:
             litellm, rows, apply=args.apply, aliases=alias_names,
         )
         if args.apply and any(change.get("action") == "updated" for change in case_changes):
-            rows = models(litellm)
+            rows = live_rows()
         router_changes = router_metadata_pass(litellm, rows, apply=args.apply)
         if args.apply and any(change.get("action") == "updated" for change in router_changes):
-            rows = models(litellm)
+            rows = live_rows()
         catalog_rows = [
             row for row in rows
             if row.get("model_name") not in alias_names
@@ -1443,7 +1470,7 @@ def _run_locked(args, settings: Settings) -> int:
             banned=banned_models
         )
         if args.apply and catalog_sync.get("actions"):
-            rows = models(litellm)  # the new groups are routable from here on
+            rows = live_rows()  # the new groups are routable from here on
 
     # Guests are models the operator can use that no catalogue sync carries: a
     # free upstream router, a decision endpoint, a preview alias. They are
@@ -1456,7 +1483,7 @@ def _run_locked(args, settings: Settings) -> int:
         guests = [guest for guest in guests if guest.get("model_name") not in banned_models]
         if args.apply:
             guest_results = ensure_guests(litellm, guests, rows)
-            rows = models(litellm)  # the new groups are routable from here on
+            rows = live_rows()  # the new groups are routable from here on
         else:
             guest_results = [
                 {
@@ -2804,8 +2831,8 @@ def _run_locked(args, settings: Settings) -> int:
                 key: tool_evidence[key]
                 for key in (
                     "probed", "probe_supported", "probe_unsupported",
-                    "probe_unknown", "written", "removed", "unresolved",
-                    "coverage",
+                    "probe_unknown", "written", "removed", "remove_errors",
+                    "unresolved", "coverage",
                 )
             } if tool_evidence is not None else None
         ),
