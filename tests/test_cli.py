@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import cli, client, maintenance, psychometrics
+from auto_router_pool import assign, cli, client, maintenance, psychometrics
 
 
 class FakeClient:
@@ -1428,7 +1428,35 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(output["result"], "routing_plan_infeasible")
         self.assertEqual(self.patch_count, 0)
+        self.assertIn("router:auto-advisor:no_text_tier", output["constraints"])
         self.assertEqual(self.state_path.read_bytes(), before)
+
+    def test_an_unsolvable_role_program_names_its_constraints(self):
+        """The log carried a bare solver code, so no one could say what failed."""
+        gap = {"program": "roles", "relaxed": "infeasible",
+               "barred": {"budget": {"candidates": 4, "admissible": 0, "unavailable": 4}},
+               "attempted": ["quality_floors:budget"]}
+
+        def fail(*args, gaps=None, **kwargs):
+            gaps.append(gap)
+            raise assign.RoleAssignmentFailed("role_assignment_no_solution:budget")
+
+        with mock.patch.object(cli, "roles", side_effect=fail):
+            code, output = self.refresh()
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertEqual(output["constraints"], [
+            "solver:role_assignment_no_solution:budget",
+            "role:budget:no_admissible_candidate(0/4 admissible;unavailable=4)",
+            "relaxation_failed:quality_floors:budget",
+        ])
+
+    def test_infeasible_constraints_helper_is_total_over_odd_input(self):
+        self.assertEqual(cli.infeasible_constraints(), [])
+        self.assertEqual(
+            cli.infeasible_constraints({"auto": {"reason": "default_violates_hard_rows",
+                                                 "violations": ["no_deployment_evidence"]}}),
+            ["router:auto:default_violates_hard_rows:no_deployment_evidence"],
+        )
 
     def test_refused_plan_cannot_be_verified_as_successful_live_routing(self):
         """A healthy incumbent is not evidence that the proposed program solved."""

@@ -818,6 +818,9 @@ def roles(ladders: dict, previous: dict | None = None,
     goals = {}
     goal_specs: dict[str, dict] = {}
     base_bans: dict[str, list[bool]] = {}
+    # Why each role's candidates are barred, so an infeasible program names the
+    # constraint that emptied it instead of the generic "admission".
+    ban_reasons: dict[str, dict[str, int]] = {}
     for role, rank in anchors.items():
         # A roster too thin for a rank still needs every role filled: the role
         # falls to the weakest measured model and distinctness -- the relaxable
@@ -975,6 +978,21 @@ def roles(ladders: dict, previous: dict | None = None,
                 and rung["effort"] not in levels)
             for name, rung in candidates
         ]
+        reasons: dict[str, int] = {}
+        for name, rung in candidates:
+            for label, hit in (
+                ("excluded", name in excluded),
+                ("unproven_capacity", name in unproven),
+                ("unavailable", name in unavailable),
+                ("effort_unsupported",
+                 (levels := (effort_support or {}).get(name)) is not None
+                 and rung["effort"] not in levels),
+            ):
+                if hit:
+                    reasons[label] = reasons.get(label, 0) + 1
+        reasons["candidates"] = len(candidates)
+        reasons["admissible"] = sum(1 for flag in base_banned if not flag)
+        ban_reasons[role] = reasons
         spec = {
             "names": [name for name, _ in candidates],
             "in_usd": [
@@ -1174,6 +1192,10 @@ def roles(ladders: dict, previous: dict | None = None,
                 "program": "roles",
                 "relaxed": "infeasible",
                 "roles": sorted(goals),
+                # Every relaxation that was tried before giving up, in order;
+                # a failed solve used to drop them with the notes.
+                "attempted": list(pending_relaxations),
+                "barred": ban_reasons,
                 "quality_diagnostics": {
                     role: optimize.quality_conflict(goal)
                     for role, goal in programs.items()

@@ -657,6 +657,19 @@ class RolesTest(unittest.TestCase):
         self.assertIsNotNone(chosen["runner_up"])
         self.assertIsNotNone(chosen["budget"])
 
+    def test_an_empty_roster_names_who_barred_each_role(self):
+        """Live: every scored model was unavailable and the record said only
+        ``admission_or_capability`` for all four roles."""
+        gaps: list[dict] = []
+        with self.assertRaises(assign.RoleAssignmentFailed):
+            assign.roles(self.ladders, unavailable=set(self.ladders), gaps=gaps)
+        final = [gap for gap in gaps if gap.get("relaxed") == "infeasible"][0]
+        for role in ("premium", "primary", "runner_up", "budget"):
+            barred = final["barred"][role]
+            self.assertEqual(barred["admissible"], 0)
+            self.assertGreater(barred["unavailable"], 0)
+        self.assertIn("quality_floors:premium", final["attempted"])
+
     def test_provider_effort_support_is_a_role_program_constraint(self):
         """The role solver keeps unsupported measured rungs but cannot choose them."""
         support = {name: {"max"} for name in self.ladders}

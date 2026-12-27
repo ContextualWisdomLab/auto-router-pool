@@ -1084,8 +1084,8 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
     return units
 
 
-def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
-                           floor=None, preferred=(), vision=()):
+def _solve_strict(rows, candidates, unavailable, quality_floors,
+                  floor=None, preferred=(), vision=()):
     """Solve serving selection with cost-first, explicit MILP tie objectives.
 
     The programme minimises measured run cost, then applies ordered secondary
@@ -1149,8 +1149,78 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
     return names[chosen], rungs[chosen]
 
 
+def _attainable_index(rows, candidates, unavailable, quality_floors):
+    """Highest measured index an admissible candidate offers, or ``None``.
+
+    Admissible means: not unavailable, has a measured serving rung, and reports
+    every dimension floor in ``quality_floors`` at or above its level. This is
+    the largest ``index >= f`` the program can satisfy, so it is the smallest
+    relaxation of the index floor that restores feasibility.
+    """
+    barred = set(unavailable or ())
+    best = None
+    for name, variants in (candidates or {}).items():
+        if name in barred:
+            continue
+        rung, _, _ = serving_rung(rows, name, variants)
+        if rung is None:
+            continue
+        index = rung.get("index")
+        if not isinstance(index, (int, float)) or isinstance(index, bool) \
+                or not math.isfinite(float(index)):
+            continue
+        dims = rung.get("dims") or {}
+        if any(
+            not isinstance(dims.get(key), (int, float)) or isinstance(dims.get(key), bool)
+            or float(dims[key]) < float(level)
+            for key, level in quality_floors.items() if key != "index"
+        ):
+            continue
+        best = float(index) if best is None else max(best, float(index))
+    return best
+
+
+def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
+                           floor=None, preferred=(), vision=(), relaxed=None):
+    """Solve serving selection; with ``relaxed`` a list, relax floors in order.
+
+    Without ``relaxed`` the quality floors are hard rows and an unreachable
+    floor is infeasible. With it, an infeasible program is relaxed in a fixed,
+    reported order, never by hand-picking a model:
+
+    ``index_floor`` -- lower the roster-derived index floor to the highest
+    index an admissible candidate (one that still meets every operator
+    dimension floor) has. The dimension floors are the operator's own
+    evidence and are never relaxed here.
+
+    Unavailable candidates stay barred in every step, so a roster with no live
+    candidate is still infeasible and the caller reports it.
+    """
+    floors = dict(quality_floors or {})
+    solved = _solve_strict(rows, candidates, unavailable, floors,
+                           floor=floor, preferred=preferred, vision=vision)
+    if solved is not None or relaxed is None:
+        return solved
+    requested = floors.get("index")
+    if floor is not None:
+        requested = float(floor) if requested is None else max(float(floor), float(requested))
+    requested_floors = requested
+    dims_only = {k: v for k, v in floors.items() if k != "index"}
+    attainable = _attainable_index(rows, candidates, unavailable, dims_only)
+    if attainable is not None and requested_floors is not None and attainable < requested_floors:
+        solved = _solve_strict(rows, candidates, unavailable, dims_only,
+                               floor=attainable, preferred=preferred, vision=vision)
+        if solved is not None:
+            relaxed.append({"constraint": "index_floor",
+                            "requested": round(requested_floors, 4),
+                            "applied": round(attainable, 4)})
+            return solved
+    return None
+
+
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
-                 floor: float | None = None, unavailable=(), quality_floors=None) -> tuple:
+                 floor: float | None = None, unavailable=(), quality_floors=None,
+                 relax: bool = False) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
@@ -1168,16 +1238,25 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     floor, the programme is infeasible rather than silently relaxing it. A model in
     cooldown or with no live deployment is fixed at x = 0 and is never chosen;
     if no candidate remains, the slot is infeasible.
+
+    ``relax=True`` lets an unreachable floor be relaxed in the order
+    ``_solve_serving_quality`` documents; the note then carries ``relaxed``
+    naming every constraint that was given up. A default that is left unsolved
+    leaves every router unpublished, which is worse than a reported relaxation.
     """
+    relaxed: list | None = [] if relax else None
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor,
-        preferred=preferred,
+        preferred=preferred, relaxed=relaxed,
     )
     if solved is None:
         return "", {"basis": "infeasible", "effort": None, "index": None}
     name, (rung, effort, basis) = solved
-    return name, {"basis": basis, "effort": effort,
-                  "index": round(rung.get("index"), 1)}
+    note = {"basis": basis, "effort": effort,
+            "index": round(rung.get("index"), 1)}
+    if relaxed:
+        note["relaxed"] = relaxed
+    return name, note
 
 
 def group_rpm_capacity(rows: list[dict], name: str, cooled_ids=()) -> float | None:
@@ -1230,7 +1309,7 @@ def classifier_demand_rpm(measured_limits: dict | None, router_names) -> float:
 def select_classifier(rows: list[dict], candidates: dict[str, dict],
                       floor: float | None = None, unavailable=(), quality_floors=None,
                       min_rpm: float | None = None,
-                      cooled_ids=()) -> tuple[str | None, dict]:
+                      cooled_ids=(), relax: bool = False) -> tuple[str | None, dict]:
     """Select the cheapest viable classifier and report capacity-constraint status.
 
     Classification runs on every request with ``disable_fallbacks=True``, so a
@@ -1266,8 +1345,10 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                 "capacity_status": "unbounded" if cap is None else "satisfied",
                 "capacity_relaxed": False,
             }
+        floor_relaxed: list | None = [] if relax else None
         relaxed = _solve_serving_quality(
             rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+            relaxed=floor_relaxed,
         )
         model = None if relaxed is None else relaxed[0]
         cap = (
@@ -1281,9 +1362,12 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             "capacity_status": "infeasible" if model is None else "relaxed",
             "capacity_relaxed": True,
             "relaxed_constraint": "min_rpm",
+            **({"relaxed": floor_relaxed} if floor_relaxed else {}),
         }
+    floor_relaxed = [] if relax else None
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+        relaxed=floor_relaxed,
     )
     model = None if solved is None else solved[0]
     cap = (
@@ -1296,16 +1380,19 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         "capacity_rpm": None if cap is None else round(cap, 2),
         "capacity_status": "infeasible" if model is None else "unconstrained",
         "capacity_relaxed": False,
+        **({"relaxed": floor_relaxed} if floor_relaxed else {}),
     }
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],
                     floor: float | None = None, unavailable=(), quality_floors=None,
-                    min_rpm: float | None = None, cooled_ids=()) -> str | None:
+                    min_rpm: float | None = None, cooled_ids=(),
+                    relax: bool = False) -> str | None:
     """Cheapest model that can still read the classifier rubric and sustain demand."""
     model, _ = select_classifier(
         rows, candidates, floor=floor, unavailable=unavailable,
         quality_floors=quality_floors, min_rpm=min_rpm, cooled_ids=cooled_ids,
+        relax=relax,
     )
     return model
 

@@ -415,11 +415,54 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
         self.assertEqual(picked, "solid")
 
-    def test_an_unreachable_floor_is_infeasible(self):
+    def test_an_unreachable_floor_is_infeasible_when_not_relaxed(self):
         tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
         picked, note = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
         self.assertEqual(picked, "")
         self.assertEqual(note["basis"], "infeasible")
+
+    def test_an_unreachable_floor_is_relaxed_and_named_when_asked(self):
+        """The default serves at its lowest rung, which can sit under a floor
+        taken from another model's top rung (live: floor 34.15, best 8.9)."""
+        tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
+        better = {"low": {"index": 20.0, "in": 5.0, "out": 5.0}}
+        picked, note = pool.pick_default(
+            [], {"tiny": tiny, "better": better}, [], floor=30.0, relax=True,
+        )
+        # Smallest relaxation: the floor drops to the best attainable index,
+        # then cost decides among what reaches it.
+        self.assertEqual(picked, "better")
+        self.assertEqual(note["relaxed"], [
+            {"constraint": "index_floor", "requested": 30.0, "applied": 20.0}
+        ])
+
+    def test_relaxation_never_admits_an_unavailable_or_unmeasured_model(self):
+        tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
+        picked, note = pool.pick_default(
+            [], {"tiny": tiny, "gone": {"low": {"index": 50.0, "in": 1, "out": 1}},
+                 "blank": {}},
+            [], floor=30.0, unavailable={"gone"}, relax=True,
+        )
+        self.assertEqual(picked, "tiny")
+        picked, note = pool.pick_default(
+            [], {"gone": {"low": {"index": 50.0, "in": 1, "out": 1}}}, [],
+            floor=30.0, unavailable={"gone"}, relax=True,
+        )
+        self.assertEqual((picked, note["basis"]), ("", "infeasible"))
+
+    def test_relaxation_keeps_the_operator_dimension_floors(self):
+        weak = {"low": {"index": 10.0, "dims": {"suitability": 0.2}, "in": 0.1, "out": 0.1}}
+        picked, note = pool.pick_default(
+            [], {"weak": weak}, [], floor=30.0,
+            quality_floors={"suitability": 0.8}, relax=True,
+        )
+        self.assertEqual((picked, note["basis"]), ("", "infeasible"))
+
+    def test_a_feasible_floor_reports_no_relaxation(self):
+        solid = {"low": {"index": 35.0, "in": 1.0, "out": 1.0}}
+        picked, note = pool.pick_default([], {"solid": solid}, [], floor=30.0, relax=True)
+        self.assertEqual(picked, "solid")
+        self.assertNotIn("relaxed", note)
 
     def test_separate_quality_floors_keep_a_cheaper_qualifying_model(self):
         cheap = {"low": {"index": 40.0, "dims": {"suitability": 0.8,
@@ -478,6 +521,22 @@ class ClassifierPickTest(unittest.TestCase):
     def test_nothing_above_the_floor_returns_none(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
         self.assertIsNone(pool.pick_classifier([], {"low": low}, 30.0))
+
+    def test_nothing_above_the_floor_is_relaxed_and_named_when_asked(self):
+        low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
+        model, note = pool.select_classifier([], {"low": low}, 30.0, relax=True)
+        self.assertEqual(model, "low")
+        self.assertEqual(note["relaxed"][0]["constraint"], "index_floor")
+        self.assertEqual(note["capacity_status"], "unconstrained")
+
+    def test_relaxed_floor_and_relaxed_rpm_are_both_reported(self):
+        low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
+        rows = [{"model_name": "low", "model_info": {"id": "d", "rpm": 1}}]
+        model, note = pool.select_classifier(rows, {"low": low}, 30.0,
+                                             min_rpm=50.0, relax=True)
+        self.assertEqual(model, "low")
+        self.assertEqual(note["relaxed_constraint"], "min_rpm")
+        self.assertEqual(note["relaxed"][0]["constraint"], "index_floor")
 
     def test_unavailable_candidate_cannot_be_the_classifier(self):
         cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
