@@ -336,7 +336,21 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 # The second answer is the current one: a transient path can
                 # recover, and the row must not be deleted on the first 404.
                 match.update(again)
-        for entry in confirmed:
+        ledgered = []
+        if confirmed:
+            try:
+                catalog.record_removed(
+                    Path(home), [entry["group"] for entry in confirmed],
+                    "tool_probe_404",
+                )
+                ledgered = confirmed
+            except OSError:
+                remove_errors.extend({
+                    "group": entry["group"],
+                    "deployment": entry["deployment"],
+                    "error": "removal_ledger_unconfirmed",
+                } for entry in confirmed)
+        for entry in ledgered:
             response = client.post("/model/delete", {"id": entry["deployment"]})
             status = response.get("error_status") if isinstance(response, dict) else None
             if status not in (None, 404):
@@ -348,13 +362,6 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 continue
             removed.append(entry)
         if removed:
-            try:
-                catalog.record_removed(
-                    Path(home), [entry["group"] for entry in removed],
-                    "tool_probe_404",
-                )
-            except OSError:
-                remove_errors.append({"error": "removal_ledger_unconfirmed"})
             after = client.get("/model/info")
             if isinstance(after, dict) and after.get("error_status") is None:
                 live = {

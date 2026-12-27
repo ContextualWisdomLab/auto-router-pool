@@ -200,7 +200,7 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(ledger["a"]["reason"], "tool_probe_404")
         self.assertTrue(report["coverage"]["complete"])
 
-    def test_unconfirmed_removal_ledger_is_reported_without_hiding_deletion(self):
+    def test_unconfirmed_removal_ledger_prevents_delete_and_names_deployment(self):
         rows = [row("a", "dep-a")]
         client = FakeClient()
         with TemporaryDirectory() as home, \
@@ -212,9 +212,12 @@ class VerifyTest(unittest.TestCase):
                     "cause": "model_not_found",
                 }}),
             )
-        self.assertEqual(len(report["removed"]), 1)
-        self.assertEqual(report["remove_errors"], [{"error": "removal_ledger_unconfirmed"}])
-        client.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(report["remove_errors"], [{
+            "group": "a", "deployment": "dep-a",
+            "error": "removal_ledger_unconfirmed",
+        }])
+        client.post.assert_not_called()
 
     def test_a_404_that_recovers_on_confirmation_is_not_deleted(self):
         calls = {"n": 0}
