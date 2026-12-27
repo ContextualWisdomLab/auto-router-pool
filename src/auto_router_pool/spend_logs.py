@@ -28,6 +28,36 @@ models = json.loads(sys.argv[2])
 limit = int(sys.argv[3])
 mode = sys.argv[4] if len(sys.argv) > 4 else "all"
 u = urlsplit(os.environ["DATABASE_URL"])
+if mode == "quota":
+    # Quota evidence is a count per deployment, aggregated in the database: no
+    # row limit can truncate it and no metadata payload leaves PostgreSQL.
+    words = json.loads(sys.argv[5]) if len(sys.argv) > 5 else []
+    sql = (
+        'SELECT model_group, model_id, COUNT(*) '
+        'FROM "LiteLLM_SpendLogs" '
+        'WHERE "startTime" AT TIME ZONE $$UTC$$ >= CURRENT_TIMESTAMP - make_interval(days => %s) '
+        "AND status = 'failure' "
+        "AND LOWER(COALESCE(metadata->'error_information'->>'error_message', '')) LIKE ANY(%s) "
+    )
+    params = [days, ["%" + str(word).lower() + "%" for word in words]]
+    if models:
+        sql += 'AND model = ANY(%s) '
+        params.append(models)
+    sql += 'GROUP BY model_group, model_id'
+    with psycopg.connect(
+        urlunsplit((u.scheme, u.netloc, u.path, "", "")),
+        connect_timeout=5,
+        prepare_threshold=None,
+        autocommit=True,
+        options="-c statement_timeout=60000 -c default_transaction_read_only=on",
+    ) as conn:
+        rows = conn.execute(sql, params).fetchall() if words else []
+    print(json.dumps([
+        {"model_group": group, "model_id": identifier, "status": "failure",
+         "quota_count": int(count or 0)}
+        for group, identifier, count in rows
+    ]))
+    sys.exit(0)
 columns = (
     'request_id, call_type, spend, total_tokens, prompt_tokens, '
     'completion_tokens, "startTime" AS start_time, model, model_id, '
@@ -52,8 +82,6 @@ if mode == "calibrate":
     sql += (
         "AND COALESCE(metadata #>> '{routing_decision,tier_litellm_params,reasoning_effort}', '') <> '' "
     )
-elif mode == "quota":
-    sql += "AND status = 'failure' "
 if models:
     sql += 'AND model = ANY(%s) '
     params.append(models)
@@ -90,20 +118,23 @@ print(json.dumps(out))
 
 
 def fetch(days: int = 7, models=None, limit: int = 20000, mode: str = "all",
-          runner=subprocess.run) -> list[dict] | None:
+          runner=subprocess.run, words=()) -> list[dict] | None:
     """Return spend-log rows from PostgreSQL, or ``None`` if the read failed.
 
     ``models`` is an optional list of upstream model ids.  The rows use the
     same field names as the ``/spend/logs/v2`` payload so calibration, limits
     and traffic guards consume one shape. ``mode`` avoids metadata for limits,
-    traffic and reliability, restricts calibration to rows with effort readings,
-    and restricts quota evidence to failures.
+    traffic and reliability, and restricts calibration to rows with effort
+    readings. ``quota`` returns ``{model_group, model_id, quota_count}`` per
+    deployment, counted in SQL over every failure whose message contains one of
+    ``words``, so the count is never truncated by ``limit``.
     """
     request_models = sorted({str(model) for model in models or () if model})
     try:
         completed = runner(
             ["docker", "exec", "-i", litellm_container(), "python", "-",
-             str(int(days)), json.dumps(request_models), str(int(limit)), str(mode)],
+             str(int(days)), json.dumps(request_models), str(int(limit)), str(mode),
+             json.dumps([str(word) for word in words or ()])],
             input=DB_SPEND_SCRIPT,
             text=True,
             capture_output=True,

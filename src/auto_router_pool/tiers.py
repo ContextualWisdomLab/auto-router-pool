@@ -50,6 +50,7 @@ from .assign import (
     members,
     place,
     resolution as assign_resolution,
+    risk_capped,
 )
 from .catalog import strip_routing_suffix
 
@@ -584,7 +585,12 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
         risk=provider_risk, risk_cap=risk_cap,
     )
     kept = [(model, effort) for model, effort, _ in placed["entries"]]
-    if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
+    if excluded is not None:
+        excluded.extend({"router": router, "tier": tier, **item}
+                        for item in placed["excluded"]
+                        if "provider_risk_cap" in item["reasons"])
+    if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]
+                             or placed["excluded"]):
         gap = {
             "router": router,
             "tier": tier,
@@ -1129,7 +1135,13 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     # complex or reasoning tiers by the unmeasured-candidate report.
     light = T_SIMPLE if T_SIMPLE in out else "SIMPLE"
     if micro and light in out:
-        chosen = [model for model in micro if model not in dict(out[light])]
+        # The provider-risk cap applies to a micro insertion exactly as it does
+        # to the program's own members; the security router is exempt.
+        chosen = [
+            model for model in micro
+            if model not in dict(out[light])
+            and not risk_capped(model, tier_risk, risk_cap)
+        ]
         out[light] = [(model, "low") for model in chosen] + out[light]
     return out
 

@@ -389,6 +389,37 @@ class FailureClassTest(unittest.TestCase):
         self.assertEqual(summary["deployments"]["d1"]["quota_exhausted"], 1)
         self.assertEqual(summary["groups"]["auto"]["quota_exhausted"], 1)
 
+    def test_a_per_minute_quota_message_is_still_retryable(self):
+        # A bare "quota exceeded" is a short rate window, not a 5-hour cap: it
+        # must keep buying retries and must not mark a provider as spent.
+        row = failed(429, "per-minute quota exceeded; retry in 1 second")
+        self.assertTrue(tuning.retryable(row))
+        self.assertFalse(tuning.quota_exhausted(row))
+
+    def test_report_keeps_quota_counts_of_excluded_deployments(self):
+        # A fully spent deployment never succeeds, so it is excluded as dead
+        # before ``summarise``; the report must still show the evidence that
+        # drives its per-deployment change.
+        entries = [entry(model_id="d2") for _ in range(40)]
+        entries += [failed(429, "quota will reset at 17:00", model_id="d1")
+                    for _ in range(40)]
+
+        class Client:
+            def get(self, path, timeout=None):
+                if path == "/model/info":
+                    return {"data": [
+                        {"model_info": {"id": "d1", "num_retries": 2}},
+                        {"model_info": {"id": "d2", "num_retries": 2}},
+                    ]}
+                if path == "/router/settings":
+                    return {"current_values": {}}
+                return {}
+
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(Client())
+        self.assertEqual(report["evidence"]["quota_exhausted"], {"d1": 40})
+        self.assertIn("d1", report["per_deployment"])
+
     def test_a_quota_reset_wording_is_detected(self):
         self.assertTrue(tuning.quota_exhausted(
             failed(429, "quota will reset at 17:00")

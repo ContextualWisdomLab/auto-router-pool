@@ -548,6 +548,28 @@ class RoutersTest(unittest.TestCase):
         }
         self.assertIn("kimi", security_members)
 
+    def test_micro_reinsertion_respects_the_provider_risk_cap(self):
+        # ``--micro`` puts a model back into the light tier after the program
+        # ran; the cap that kept it out of the program must keep it out here,
+        # while the security router (no tier risk) still accepts it.
+        ladders = {
+            name: {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}
+            for name in ("kimi", "sol")
+        }
+        routers = tiers.routers(
+            "sol", "sol", "sol", "sol", ("kimi",),
+            ladders=ladders,
+            floors={"budget": 40.0, "primary": 40.0, "premium": 40.0},
+            band=3.0,
+            provider_risk={"kimi": 0.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        for router in ("auto", "auto-classify", "auto-advisor"):
+            published = {
+                model for entries in routers[router].values()
+                for model, _ in entries
+            }
+            self.assertNotIn("kimi", published, router)
+
     def test_provider_risk_with_no_weak_model_changes_nothing(self):
         ladders = {
             name: {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}

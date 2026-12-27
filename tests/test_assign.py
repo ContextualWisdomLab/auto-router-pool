@@ -1639,6 +1639,33 @@ class ProviderRiskTest(unittest.TestCase):
             self.assertIn(value[3]["effort"], ladders[value[0]])
         self.assertIn("distinctness:runner_up", [gap.get("relaxed") for gap in gaps])
 
+    def test_a_risk_capped_model_does_not_set_the_frontier_floor(self):
+        # The capped model scores 90, far above ``strong``. Letting it set the
+        # floor (87) would empty a tier ``strong`` alone fills at floor 57.
+        ladders = {"weak": ladder(max=90.0), "strong": ladder(max=60.0)}
+        excluded = []
+        placed = assign.place(
+            ["weak", "strong"], ladders, band=3.0, excluded=excluded,
+            risk={"weak": 0.0, "strong": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual(placed["entries"], [("strong", "max", 60.0)])
+        self.assertEqual(placed["target"], 60.0)
+        self.assertIn({"model": "weak", "reasons": ["provider_risk_cap"]}, excluded)
+        self.assertIn({"model": "weak", "reasons": ["provider_risk_cap"]},
+                      placed["excluded"])
+        uncapped = assign.place(["weak", "strong"], ladders, band=3.0)
+        self.assertEqual(uncapped["entries"], [("weak", "max", 90.0)])
+
+    def test_grow_drops_an_existing_risk_capped_member(self):
+        # A member already in the tier (for example a micro reinsertion) is held
+        # to the same cap as a candidate added by growth, even at the limit.
+        ladders = {"weak": ladder(max=60.0), "strong": ladder(max=60.0)}
+        grown = assign.grow(
+            {"light": [("weak", "max")]}, ladders, limit=1, band=3.0,
+            risk={"weak": 0.0}, risk_cap=0.0,
+        )
+        self.assertNotIn("weak", [model for model, _ in grown["light"]])
+
     def test_roles_keeps_weak_provider_when_strong_provider_is_unavailable(self):
         ladders = {
             "kimi": {"max": {"index": 60.0, "in": 1, "out": 1}},

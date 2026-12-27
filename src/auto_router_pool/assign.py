@@ -1207,6 +1207,18 @@ def roles(ladders: dict, previous: dict | None = None,
     return plans
 
 
+def risk_capped(name, risk, risk_cap) -> bool:
+    """Whether a measured provider risk keeps ``name`` out of a general tier.
+
+    A missing reading is never capped: absence of evidence is not a weak
+    provider.
+    """
+    if risk is None or risk_cap is None:
+        return False
+    reading = risk.get(name)
+    return reading is not None and reading <= risk_cap
+
+
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
@@ -1293,18 +1305,16 @@ def members(ladders: dict, floor, mix=None, allow=None,
         # 5-hour quota) is kept out of this tier so it cannot crowd the general
         # pool and die on its own fallback; it still competes everywhere else,
         # including the security tier whose LP chose it deliberately.
-        if risk is not None and risk_cap is not None:
-            model_risk = risk.get(name)
-            if model_risk is not None and model_risk <= risk_cap:
-                if excluded is not None:
-                    excluded.append({"model": name, "reasons": ["provider_risk_cap"]})
-                if report is not None:
-                    report.append({
-                        "model": name,
-                        "admitted": False,
-                        "reason": "provider_risk_cap",
-                    })
-                continue
+        if risk_capped(name, risk, risk_cap):
+            if excluded is not None:
+                excluded.append({"model": name, "reasons": ["provider_risk_cap"]})
+            if report is not None:
+                report.append({
+                    "model": name,
+                    "admitted": False,
+                    "reason": "provider_risk_cap",
+                })
+            continue
         eligible = []
         supported = (effort_support or {}).get(name)
         unsupported = False
@@ -1496,17 +1506,21 @@ def place(models, ladders: dict, band=None, mix=None,
     would leave the tier a single point of failure.
     """
     blocked = []
-    if admit is not None:
-        allowed = []
-        for model in models:
-            reasons = admit(model)
-            if reasons:
-                blocked.append({"model": model, "reasons": list(reasons)})
-                if excluded is not None:
-                    excluded.append({"model": model, "reasons": list(reasons)})
-            else:
-                allowed.append(model)
-        models = allowed
+    risk_skipped = []
+    allowed = []
+    for model in models:
+        reasons = list(admit(model) or ()) if admit is not None else []
+        if risk_capped(model, risk, risk_cap):
+            reasons.append("provider_risk_cap")
+            risk_skipped.append(model)
+        if reasons:
+            rejection = {"model": model, "reasons": reasons}
+            blocked.append(rejection)
+            if excluded is not None:
+                excluded.append(rejection)
+        else:
+            allowed.append(model)
+    models = allowed
     rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
     rated = [model for model in models if rungs[model]]
     unrated = [model for model in models if not rungs[model]]
@@ -1528,7 +1542,7 @@ def place(models, ladders: dict, band=None, mix=None,
         "band": reported,
         "entries": [],
         "spread": 0.0,
-        "skipped": [],
+        "skipped": risk_skipped,
         "unrated": unrated,
         "excluded": blocked,
     }
@@ -1539,9 +1553,12 @@ def place(models, ladders: dict, band=None, mix=None,
         rung for model in rated for rung in rungs[model]
         if all(name in _scores(rung) for name in dimensions)
         and (rung.get("price_measured", True) or model in free_set)
+        # A model the tier will refuse on provider risk must not set the
+        # frontier floor, or it empties a tier it was never allowed to join.
+        and not risk_capped(model, risk, risk_cap)
     ]
     if not candidates:
-        return {**empty, "skipped": list(rated)}
+        return {**empty, "skipped": risk_skipped + list(rated)}
     floor = {
         name: max(_scores(rung)[name] for rung in candidates)
         - steps.get(name, 0.0)
@@ -1581,7 +1598,7 @@ def place(models, ladders: dict, band=None, mix=None,
         "band": reported,
         "entries": entries,
         "spread": spread,
-        "skipped": [model for model in rated if model not in chosen],
+        "skipped": risk_skipped + [model for model in rated if model not in chosen],
         "unrated": unrated,
         "excluded": blocked,
     }
@@ -1634,6 +1651,10 @@ def grow(
     per_tier_admit = admit
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
+        kept = [
+            (model, effort) for model, effort in kept
+            if not risk_capped(model, risk, risk_cap)
+        ]
         if per_tier_admit is not None or unavailable or effort_support:
             kept = [
                 (model, effort) for model, effort in kept

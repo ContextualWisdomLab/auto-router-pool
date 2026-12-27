@@ -88,7 +88,6 @@ QUOTA_WORDS = (
     "5-hour usage limit",
     "quota will reset",
     "you have reached your 5-hour usage limit",
-    "quota exceeded",
 )
 
 
@@ -380,6 +379,11 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
     if not isinstance(current, dict):
         return {"error": "router_settings_unreadable"}
     proposal = propose(summary, current)
+    # ``summarise`` ran after blocked and dead deployments were removed, so its
+    # quota counts omit exactly the fully spent providers. Report the counts
+    # tallied from the whole window, the same evidence that drives the
+    # per-deployment changes below.
+    proposal["evidence"]["quota_exhausted"] = dict(quota_evidence)
     changes = {
         key: value for key, value in proposal["settings"].items()
         if current.get(key) != value

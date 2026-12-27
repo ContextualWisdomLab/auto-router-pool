@@ -236,66 +236,171 @@ class DbReliabilityTest(unittest.TestCase):
 
 
 class DbQuotaRiskTest(unittest.TestCase):
-    """Quota evidence is read separately from the metadata-free reliability slice."""
+    """Quota evidence is a separate, database-aggregated reading."""
 
-    def test_quota_slice_detects_failure_metadata(self):
+    def run_calibration(self, quota_rows):
         from auto_router_pool import spend_logs
 
         success = {
             "model": "up-a", "model_group": "auto", "status": "success",
             "completion_tokens": 10,
         }
-        failure = {
-            "model": "up-a", "model_group": "auto", "status": "failure",
+        calls = []
+
+        def fake_fetch(*args, **kwargs):
+            calls.append(kwargs.get("mode"))
+            if kwargs.get("mode") == "quota":
+                return quota_rows
+            return [success]
+
+        with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
+            result = calibrate.calibrate(None, days=7, models=["up-a"], db=True)
+        self.assertEqual(calls, ["calibrate", "reliability", "quota"])
+        return result
+
+    def test_quota_counts_are_read_from_the_aggregated_slice(self):
+        result = self.run_calibration([{
+            "model_group": "auto", "model_id": "dep-1", "model": "up-a",
+            "status": "failure", "quota_count": 3,
+        }])
+        self.assertEqual(result["quota_exhausted"], {"auto": 3})
+        self.assertEqual(result["quota_exhausted_deployments"], {"dep-1": 3})
+
+    def test_no_quota_rows_maps_nothing(self):
+        result = self.run_calibration([])
+        self.assertEqual(result["quota_exhausted"], {})
+        self.assertEqual(result["quota_exhausted_deployments"], {})
+
+
+class HttpQuotaCoverageTest(unittest.TestCase):
+    def test_every_failure_page_is_read_not_the_spread_sample(self):
+        # Six full failure pages; a quota failure sits only on the last one.
+        # The multipliers sample spread pages, but quota evidence must read the
+        # whole failure listing the route serves.
+        quota_failure = {
+            "model": "up-a", "model_group": "kimi", "model_id": "dep-1",
+            "status": "failure",
             "metadata": {"error_information": {
-                "error_code": 429,
-                "error_message": "quota will reset at 17:00",
+                "error_code": 429, "error_message": "quota will reset at 17:00",
             }},
         }
-        calls = []
+        other = {"model": "up-a", "model_group": "kimi", "model_id": "dep-1",
+                 "status": "failure"}
+        seen = []
 
-        def fake_fetch(*args, **kwargs):
-            calls.append(kwargs.get("mode"))
-            if kwargs.get("mode") == "quota":
-                return [failure]
-            return [success]
+        class Fake:
+            def get(self, path, timeout=None):
+                page = int(path.split("page=")[1].split("&")[0])
+                failures = "status_filter=failure" in path
+                if failures:
+                    seen.append(page)
+                    data = [other] * calibrate.PAGE_SIZE
+                    if page == 6:
+                        data = [quota_failure]
+                    return {"data": data, "total_pages": 6}
+                return {"data": [{"model": "up-a", "status": "success"}],
+                        "total_pages": 1}
 
-        with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
-            result = calibrate.calibrate(
-                None, days=7, models=["up-a"], db=True
-            )
-        self.assertEqual(calls, ["calibrate", "reliability", "quota"])
-        self.assertEqual(result["quota_exhausted"], {"auto": 1})
+        result = calibrate.calibrate(Fake(), min_samples=1, models=["up-a"])
+        self.assertEqual(seen, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(result["quota_exhausted"], {"kimi": 1})
 
-    def test_null_metadata_does_not_detect_quota(self):
-        from auto_router_pool import spend_logs
 
-        success = {
-            "model": "up-a", "model_group": "auto", "status": "success",
-            "completion_tokens": 10,
+    def test_http_page_limit_is_reported_as_incomplete(self):
+        class Fake:
+            def get(self, path, timeout=None):
+                if "status_filter=failure" in path:
+                    return {"data": [{"status": "failure"}] * calibrate.PAGE_SIZE,
+                            "total_pages": 25}
+                return {"data": [{"model": "up-a", "status": "success"}]}
+
+        result = calibrate.calibrate(Fake(), models=["up-a"])
+        self.assertEqual(result["error"], "spend_logs_truncated")
+
+    def test_capped_server_count_is_reported_even_with_short_page(self):
+        class Fake:
+            def get(self, path, timeout=None):
+                if "status_filter=failure" in path:
+                    return {"data": [], "total_pages": 1, "total_is_capped": True}
+                return {"data": [{"model": "up-a", "status": "success"}]}
+
+        result = calibrate.calibrate(Fake(), models=["up-a"])
+        self.assertEqual(result["error"], "spend_logs_truncated")
+
+
+class RouterQuotaAttributionTest(unittest.TestCase):
+    def test_router_logged_failure_is_attributed_to_its_deployment(self):
+        # The row's group is the router; only ``model_id`` names the provider.
+        class Fake:
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model": "up-a", "model_group": "auto", "model_id": "dep-1",
+                    "status": "failure",
+                    "metadata": {"error_information": {
+                        "error_code": 429,
+                        "error_message": "quota will reset at 17:00",
+                    }},
+                }]}
+
+        result = calibrate.calibrate(Fake(), min_samples=1)
+        self.assertEqual(result["quota_exhausted_deployments"], {"dep-1": 1})
+
+    def test_cli_maps_deployments_to_public_groups_and_never_a_router(self):
+        from auto_router_pool import cli
+
+        rows = [
+            {"model_name": "auto", "model_info": {"id": "r"},
+             "litellm_params": {"complexity_router_config": {"tiers": {}}}},
+            {"model_name": "kimi", "model_info": {"id": "dep-1"}},
+            {"model_name": "sol", "model_info": {"id": "dep-2"}},
+        ]
+        calibration = {
+            "quota_exhausted": {"auto": 1},
+            "quota_exhausted_deployments": {"dep-1": 1},
         }
-        failure = {
-            "model": "up-a", "model_group": "auto", "status": "failure",
-            "metadata": None,
+        self.assertEqual(cli.provider_risk_from_quota(calibration, rows), {"kimi": 0.0})
+
+    def test_one_deployment_does_not_penalize_unrelated_upstream_siblings(self):
+        from auto_router_pool import cli
+
+        rows = [
+            {"model_name": "auto", "model_info": {"id": "router"},
+             "litellm_params": {"complexity_router_config": {"tiers": {}}}},
+            {"model_name": "kimi", "model_info": {"id": "dep-1"},
+             "litellm_params": {"model": "vendor/model"}},
+            {"model_name": "sol", "model_info": {"id": "dep-2"},
+             "litellm_params": {"model": "vendor/model"}},
+            {"model_name": "old-kimi", "model_info": {"id": "dep-1"},
+             "litellm_params": {"model": "vendor/model"}},
+        ]
+        calibration = {
+            "quota_exhausted": {"auto": 1},
+            "quota_exhausted_deployments": {"dep-1": 1, "retired": 2},
+            "quota_exhausted_upstream_models": {"vendor/model": 1},
         }
-        calls = []
+        self.assertEqual(
+            cli.provider_risk_from_quota(calibration, rows, aliases={"old-kimi": "kimi"}),
+            {"kimi": 0.0},
+        )
+        self.assertEqual(calibration["quota_exhausted_unmapped"], {"retired": 2})
 
-        def fake_fetch(*args, **kwargs):
-            calls.append(kwargs.get("mode"))
-            if kwargs.get("mode") == "quota":
-                return [failure]
-            return [success]
+    def test_router_row_without_deployment_reports_unmapped_count(self):
+        class Fake:
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model": "up-a", "model_group": "smart-pool", "status": "failure",
+                    "metadata": {"error_information": {
+                        "error_message": "quota will reset at 17:00",
+                    }},
+                }]}
 
-        with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
-            result = calibrate.calibrate(
-                None, days=7, models=["up-a"], db=True
-            )
-        self.assertEqual(calls, ["calibrate", "reliability", "quota"])
+        result = calibrate.calibrate(Fake(), router_names={"smart-pool"})
         self.assertEqual(result["quota_exhausted"], {})
+        self.assertEqual(result["quota_exhausted_missing_model_id"], 1)
 
 
 class DbProjectionTest(unittest.TestCase):
-    def query(self, mode):
+    def query(self, mode, words=()):
         from auto_router_pool.spend_logs import DB_SPEND_SCRIPT
 
         observed = {}
@@ -319,21 +424,27 @@ class DbProjectionTest(unittest.TestCase):
         psycopg.connect.return_value = Connection()
         with mock.patch.dict(sys.modules, {"psycopg": psycopg}), \
              mock.patch.dict("os.environ", {"DATABASE_URL": "postgresql://localhost/test"}), \
-             mock.patch.object(sys, "argv", ["-", "7", '["up-a"]', "12000", mode]), \
-             contextlib.redirect_stdout(io.StringIO()):
+             mock.patch.object(sys, "argv", ["-", "7", '["up-a"]', "12000", mode,
+                                             json.dumps(list(words))]), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.suppress(SystemExit):
             exec(DB_SPEND_SCRIPT, {})
         return observed["sql"], observed["params"]
 
-    def test_reliability_avoids_metadata_while_quota_keeps_failure_evidence(self):
-        reliability, reliability_params = self.query("reliability")
-        quota, quota_params = self.query("quota")
+    def test_reliability_avoids_metadata(self):
+        reliability, params = self.query("reliability")
         self.assertIn("NULL::jsonb AS metadata", reliability.split("FROM")[0])
-        self.assertNotIn("NULL::jsonb AS metadata", quota.split("FROM")[0])
-        self.assertIn("model_group, metadata, status", quota.split("FROM")[0])
-        self.assertIn("status = 'failure'", quota.split("WHERE")[1])
-        self.assertEqual(reliability_params, [7, ["up-a"], 12000])
-        self.assertEqual(quota_params, reliability_params)
+        self.assertEqual(params, [7, ["up-a"], 12000])
 
+    def test_quota_is_counted_in_sql_without_a_row_limit(self):
+        quota, params = self.query("quota", words=["quota will reset"])
+        head = quota.split("FROM")[0]
+        self.assertIn("COUNT(*)", head)
+        self.assertNotIn("metadata", head)
+        self.assertIn("status = 'failure'", quota)
+        self.assertIn("GROUP BY model_group, model_id", quota)
+        self.assertNotIn("LIMIT", quota)
+        self.assertEqual(params, [7, ["%quota will reset%"], ["up-a"]])
 
 if __name__ == "__main__":
     unittest.main()

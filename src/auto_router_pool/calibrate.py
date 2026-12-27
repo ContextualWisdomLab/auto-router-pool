@@ -142,7 +142,8 @@ def recent(entries, hours: float = LIMIT_HOURS, now: float | None = None) -> lis
     return kept
 
 
-def _page(client, days: int, page_size: int, page: int, model: str | None):
+def _page(client, days: int, page_size: int, page: int, model: str | None,
+          status: str | None = None):
     """Fetch one dated spend-log page, excluding internal checks and including today."""
     end = datetime.now(timezone.utc).date()
     start = end - timedelta(days=days)
@@ -157,21 +158,31 @@ def _page(client, days: int, page_size: int, page: int, model: str | None):
     }
     if model is not None:
         params["model"] = model
+    if status is not None:
+        params["status_filter"] = status
     payload = client.get("/spend/logs/v2?" + urlencode(params))
-    if not isinstance(payload, dict) or payload.get("error_status") is not None:
-        return None, str((payload or {}).get("error_status") or "bad_payload")
+    if not isinstance(payload, dict):
+        return None, "bad_payload"
+    if payload.get("error_status") is not None:
+        return None, str(payload["error_status"])
     return payload, None
 
 
 def _pages(client, days: int, page_size: int, max_pages: int, model: str | None = None,
-           spread: bool = False):
+           spread: bool = False, status: str | None = None):
     """Collect bounded spend-log pages; return collected rows alongside any fetch error."""
-    payload, error = _page(client, days, page_size, 1, model)
+    payload, error = _page(client, days, page_size, 1, model, status)
     if error or payload is None:
         return [], error or "bad_payload"
     entries = list(payload.get("data") or [])
+    if status is not None and payload.get("total_is_capped"):
+        return entries, "spend_logs_truncated"
+    if (status is not None and isinstance(payload.get("total_pages"), int)
+            and payload["total_pages"] > 1 and len(entries) < page_size):
+        return entries, "spend_logs_truncated"
     if len(entries) < page_size:
         return entries, None
+    data = entries
     pages = list(range(2, max_pages + 1))
     if spread:
         # Newest-first pages would sample one moment of the week; spacing the
@@ -182,19 +193,26 @@ def _pages(client, days: int, page_size: int, max_pages: int, model: str | None 
     for page in pages:
         if page < 2:
             continue
-        payload, error = _page(client, days, page_size, page, model)
+        payload, error = _page(client, days, page_size, page, model, status)
         if error or payload is None:
             return entries, error or "bad_payload"
         data = payload.get("data") or []
         entries.extend(data)
         if len(data) < page_size:
             break
+    if status is not None:
+        total_pages = payload.get("total_pages")
+        if (payload.get("total_is_capped")
+                or (isinstance(total_pages, int) and total_pages > max_pages)
+                or (len(data) == page_size and not isinstance(total_pages, int))):
+            return entries, "spend_logs_truncated"
     return entries, None
 
 
 def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
                max_pages: int = MAX_PAGES, models=None, spread: bool = False,
-               workers: int = LOG_WORKERS, db: bool | str = False):
+               workers: int = LOG_WORKERS, db: bool | str = False,
+               status: str | None = None):
     """``(entries, error)`` from ``/spend/logs/v2`` over the last ``days``.
 
     The route caps a single query at 10,000 rows, which on a busy gateway covers
@@ -208,18 +226,23 @@ def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
 
         mode = db if isinstance(db, str) else "all"
         limit = 5000 if mode == "calibrate" else (12000 if mode in ("limits", "reliability") else 4000)
-        entries = fetch(days=days, models=models, limit=limit, mode=mode)
+        extra = {}
+        if mode == "quota":
+            from .tuning import QUOTA_WORDS
+
+            extra["words"] = QUOTA_WORDS
+        entries = fetch(days=days, models=models, limit=limit, mode=mode, **extra)
         if entries is None:
             return [], "db_unavailable"
         return entries, None
     if not models:
-        return _pages(client, days, page_size, max_pages, spread=spread)
+        return _pages(client, days, page_size, max_pages, spread=spread, status=status)
     entries = []
     seen = set()
     with ThreadPoolExecutor(max_workers=min(workers, len(models))) as pool:
         per_model = list(pool.map(
             lambda model: _pages(client, days, page_size, max_pages,
-                                model=model, spread=spread),
+                                model=model, spread=spread, status=status),
             models,
         ))
     # Read back in roster order so the deduplication keeps the same rows it
@@ -270,7 +293,7 @@ def measure_limits(client, models, days: int = 1, max_pages: int = 2,
 
 def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
               max_pages_per_model: int = 4, max_models: int = 40,
-              models=None, db: bool = False) -> dict:
+              models=None, db: bool = False, router_names=(), aliases=None) -> dict:
     """Calibrated multipliers, with the policy defaults as an explicit fallback.
 
     ``models`` is the roster to measure. The caller knows the candidates it can
@@ -349,29 +372,46 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
     # Quota-exhaustion evidence (``error_information.error_message`` naming a
     # hard 5-hour usage cap) lives in failed rows' metadata. The reliability
     # slice NULLs metadata to avoid reading large JSON payloads on every row,
-    # so quota evidence is fetched from a separate slice on the DB path; on the
-    # HTTP path the rows already carry metadata, so quota is read from them.
-    if db:
-        quota_entries, quota_error = fetch_logs(
-            client, days=days, max_pages=max_pages_per_model,
-            models=chosen or None, db="quota",
-        )
-        if quota_error and not error:
-            error = quota_error
-        quota_source = quota_entries or ()
-    else:
-        quota_source = rates
+    # so quota evidence is a separate reading. The DB path counts it in SQL over
+    # the whole window; the HTTP path reads sequential failure pages rather than
+    # the multiplier sample and reports a truncated result as incomplete.
+    quota_entries, quota_error = fetch_logs(
+        client, days=days, max_pages=MAX_PAGES, models=chosen or None,
+        db=("quota" if db else False), status=(None if db else "failure"),
+        spread=False,
+    )
+    if quota_error and not error:
+        error = quota_error
+    quota_source = quota_entries or ()
     from .tuning import quota_exhausted as _quota_exhausted
     quota: dict[str, int] = {}
+    quota_by_deployment: dict[str, int] = {}
+    quota_unidentified = 0
+    aliases = set(aliases or ())
+    router_names = set(router_names or ())
     for entry in quota_source:
         if str(entry.get("status") or "").lower() in ("success", "successful"):
             continue
-        if not _quota_exhausted(entry):
+        # A database row is already a per-deployment count of matching failures.
+        count = entry.get("quota_count")
+        if count is None:
+            if not _quota_exhausted(entry):
+                continue
+            count = 1
+        count = int(count)
+        if count <= 0:
             continue
         group = str(entry.get("model_group") or "")
-        if group:
-            quota[group] = quota.get(group, 0) + 1
+        deployment = str(entry.get("model_id") or "")
+        if group and group not in router_names and group not in aliases:
+            quota[group] = quota.get(group, 0) + count
+        if deployment:
+            quota_by_deployment[deployment] = quota_by_deployment.get(deployment, 0) + count
+        elif not group or group in router_names or group in aliases:
+            quota_unidentified += count
     result["quota_exhausted"] = quota
+    result["quota_exhausted_deployments"] = quota_by_deployment
+    result["quota_exhausted_missing_model_id"] = quota_unidentified
     # What a run of this traffic costs in tokens, measured from the same rows:
     # the pool prices candidates with it instead of a written-down mix.
     result["token_mix"] = log_mix(entries)
