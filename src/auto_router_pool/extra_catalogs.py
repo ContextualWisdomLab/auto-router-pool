@@ -3136,7 +3136,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             ):
                 continue
             base, number = public, 2
-            while public in taken:
+            while public in taken or public.lower() in retired_set:
                 public = f"{base}-{number}"
                 number += 1
             if _model_banned(banned, mid, public):

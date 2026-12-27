@@ -2063,6 +2063,16 @@ class StealthSafeguardsTest(unittest.TestCase):
         self.assertEqual(actions, [])
 
 
+    def test_a_collision_name_is_never_a_retired_name(self):
+        rows = [{"model_name": "alpha", "litellm_params": {}, "model_info": {}}]
+        actions = extra.plan_openrouter_stealth(
+            {"data": [{"id": "stealth/alpha", "name": "Alpha Stealth"}]},
+            rows, retired={"alpha-2"},
+        )
+        created = [body["model_name"] for action, body in actions if action == "create"]
+        self.assertEqual(created, ["alpha-3"])
+
+
 class BannedProviderRegistrationTest(unittest.TestCase):
     def test_separate_provider_registration_applies_banned_models(self):
         planned = extra.plan_credential_models(
