@@ -489,6 +489,20 @@ class SeedUnblockTest(unittest.TestCase):
         self.assertEqual(unblocked, ["alpha-extra"])
         self.assertEqual(calls, ["/model/alpha-extra/update"])
 
+    def test_a_seed_whose_upstream_identity_is_banned_stays_blocked(self):
+        deployment = row("alpha", blocked=True)
+        deployment["model_info"]["id"] = "a"
+        deployment["model_info"]["lmstudio_model_id"] = "org/foo"
+
+        class Client:
+            def post(self, *args):
+                raise AssertionError("an upstream-banned seed must not be unblocked")
+
+        self.assertEqual(
+            live.seed_unblock(Client(), [deployment], {"alpha": "a"}, banned={"foo"}, apply=True),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

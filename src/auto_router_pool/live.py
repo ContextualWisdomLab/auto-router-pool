@@ -18,6 +18,7 @@ from .apply import VERIFY_DELAYS
 from .cli import Settings
 from .client import Client, deployment_health, models
 from .limits import is_router
+from . import operator_bans
 from .operator_bans import MARKER
 from .pool import MIN_INPUT_TOKENS, row_kind
 
@@ -642,6 +643,9 @@ def seed_unblock(
             continue
         row = id_to_row.get(deployment_id)
         if not row or row["model_name"] != model_name:
+            continue
+        # A route registered under another public name but a banned upstream id.
+        if banned and operator_bans.matching([row], banned):
             continue
         info = row.get("model_info") or {}
         if not info.get("blocked"):
