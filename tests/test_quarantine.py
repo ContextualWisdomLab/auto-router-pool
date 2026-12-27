@@ -1109,6 +1109,30 @@ class SweepTest(unittest.TestCase):
         self.assertFalse(rows[0]["model_info"]["blocked"])
         self.assertFalse(rows[1]["model_info"]["blocked"])
 
+    def test_last_context_floor_deployment_is_kept_without_per_deployment_health(self):
+        # With no deployment-scoped health the sweep narrows to the first live
+        # row; when that row is the short one, the only long-context deployment
+        # must still not be blocked.
+        for order in (("short", "long"), ("long", "short")):
+            with self.subTest(order=order):
+                rows = [
+                    row("g", dep, window=400000 if dep == "long" else 32000,
+                        marked=False)
+                    for dep in order
+                ]
+                client = FakeClient()
+                actions = quarantine.sweep(
+                    client, rows, ["g"],
+                    probe=lambda name: (False, "unavailable_500"), apply=True,
+                )
+                long_row = next(r for r in rows if r["model_info"]["id"] == "long")
+                self.assertFalse(long_row["model_info"]["blocked"])
+                self.assertNotIn(
+                    ("POST", "/model/block", {"model_id": "long"}),
+                    [tuple(c) for c in client.calls],
+                )
+                self.assertTrue(actions)
+
 
 class LiveFailureSweepTest(unittest.TestCase):
     def test_blocks_managed_deployment_failing_on_live_surface_even_when_acompletion_passes(self):
@@ -1911,6 +1935,27 @@ class VerifyDeploymentsTest(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertTrue(rows[0]["model_info"]["blocked"])
         self.assertEqual(client.calls, [])
+
+    def test_structure_recovery_keeps_a_budget_block(self):
+        """A recovered model id does not lift a credential budget block."""
+        for other in (quarantine.BUDGET_MARKER, quarantine.TRIAGE_MARKER,
+                      quarantine.LIVE_FAILURE_MARKER):
+            with self.subTest(marker=other):
+                rows = [self._structure_row(
+                    "gpt-6-astra", "dep-1", blocked=True,
+                    markers={quarantine.STRUCTURE_MARKER: True, other: True},
+                )]
+                client = FakeClient()
+                actions = quarantine.verify_deployments(
+                    client, rows, ["gpt-6-astra"], lambda mid: ("ok", None),
+                    apply=True,
+                )
+                self.assertEqual(actions[0]["reason"], "structure_recovered")
+                self.assertNotIn("/model/unblock", [c[1] for c in client.calls])
+                info = rows[0]["model_info"]
+                self.assertTrue(info["blocked"])
+                self.assertFalse(info[quarantine.STRUCTURE_MARKER])
+                self.assertTrue(info[other])
 
     def test_model_in_current_ban_list_is_not_unblocked(self):
         """Deployment in current operator_bans set stays blocked."""

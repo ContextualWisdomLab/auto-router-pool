@@ -534,14 +534,23 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                     continue
                 if not info.get(STRUCTURE_MARKER):
                     continue
+                # A structural block can coexist with a budget, triage or
+                # live-failure block. Recovering the model id proves nothing
+                # about those, so the deployment stays blocked and only the
+                # structure marker is cleared.
+                still_blocked = any(info.get(marker) for marker in (
+                    MARKER, BUDGET_MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER,
+                    CLIPROXY_MANUAL_BLOCK,
+                ))
                 if apply:
-                    client.post("/model/unblock", {"model_id": deployment})
+                    if not still_blocked:
+                        client.post("/model/unblock", {"model_id": deployment})
                     client.patch(
                         f"/model/{deployment}/update",
                         {"model_info": {STRUCTURE_MARKER: False}},
                     )
                     info[STRUCTURE_MARKER] = False
-                    info["blocked"] = bool(info.get(MARKER))
+                    info["blocked"] = still_blocked
                 actions.append({"model": name, "deployment": deployment,
                                 "action": "cleared", "reason": "structure_recovered"})
                 continue
@@ -716,29 +725,29 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                 })
                 continue
             to_block = failing if len(failing) < len(live) else live[1:]
-            # Blocking the last deployment that meets the context floor drops
-            # the group below the long-context routing bar even though a
-            # healthy deployment remains. Keep such a deployment out of the
-            # block set; the health-based separation above is unchanged.
-            survivors = [row for row in live if row not in to_block]
-            if survivors and input_window(survivors, name) < MIN_INPUT_TOKENS:
-                needed = max(
-                    (
-                        row for row in to_block
-                        if type((row.get("model_info") or {}).get("max_input_tokens")) is int
-                        and (row.get("model_info") or {}).get("max_input_tokens") >= MIN_INPUT_TOKENS
-                    ),
-                    key=lambda row: (row.get("model_info") or {}).get("max_input_tokens") or 0,
-                    default=None,
-                )
-                if needed is not None:
-                    to_block = [row for row in to_block if row is not needed]
-                    actions.append({
-                        "model": name,
-                        "deployment": (needed.get("model_info") or {}).get("id"),
-                        "action": "kept",
-                        "reason": f"{detail};last_context_floor_deployment",
-                    })
+        # Blocking the last deployment that meets the context floor drops
+        # the group below the long-context routing bar even though a
+        # healthy deployment remains. Keep such a deployment out of the
+        # block set; the health-based separation above is unchanged.
+        survivors = [row for row in live if row not in to_block]
+        if survivors and input_window(survivors, name) < MIN_INPUT_TOKENS:
+            needed = max(
+                (
+                    row for row in to_block
+                    if type((row.get("model_info") or {}).get("max_input_tokens")) is int
+                    and (row.get("model_info") or {}).get("max_input_tokens") >= MIN_INPUT_TOKENS
+                ),
+                key=lambda row: (row.get("model_info") or {}).get("max_input_tokens") or 0,
+                default=None,
+            )
+            if needed is not None:
+                to_block = [row for row in to_block if row is not needed]
+                actions.append({
+                    "model": name,
+                    "deployment": (needed.get("model_info") or {}).get("id"),
+                    "action": "kept",
+                    "reason": f"{detail};last_context_floor_deployment",
+                })
         for row in to_block:
             info = row.get("model_info") or {}
             if apply:
