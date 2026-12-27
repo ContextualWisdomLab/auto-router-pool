@@ -1118,6 +1118,25 @@ class RoutingCheckTest(unittest.TestCase):
             apply.routing_check(Down())["error"], "model_info_503"
         )
 
+    def test_a_tier_map_fallback_router_is_still_probed_without_discovery(self):
+        router = live_router({"SIMPLE": ["member"]}, name="smart-pool")
+        client = RoutingClient([router], [{"model": "foreign"}])
+        from unittest.mock import patch
+
+        with patch.object(apply, "discover_router_names", return_value=set()):
+            result = apply.routing_check(client)
+        self.assertEqual([call[1]["model"] for call in client.posts], ["smart-pool"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["routers"][0]["reason"], "served_outside_tiers")
+
+    def test_a_malformed_fallback_target_is_not_a_clean_graph(self):
+        client = RoutingClient(
+            [live_router(self.TIERS)], [], settings={"fallbacks": [{"budget": "not-a-list"}]},
+        )
+        with self.assertRaisesRegex(RuntimeError, "invalid fallbacks"):
+            apply.clear_auto_fallback(client, routers=["auto"])
+        self.assertEqual(client.posts, [])
+
     def test_no_router_configured_is_not_a_pass(self):
         self.assertFalse(apply.routing_check(RoutingClient([], []))["ok"])
 

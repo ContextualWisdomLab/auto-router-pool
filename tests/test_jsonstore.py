@@ -48,6 +48,34 @@ class WriteTest(unittest.TestCase):
             self.assertIn(jsonstore.read(path), documents)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_replacement_preserves_existing_state_permissions(self):
+        import os
+        import stat
+
+        if os.name == "nt":
+            self.skipTest("POSIX permission bits")
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "state.json"
+            path.write_text("{}\n")
+            path.chmod(0o640)
+            self.assertTrue(jsonstore.write_atomic(path, {"a": 1}))
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+    def test_new_state_file_obeys_the_process_umask(self):
+        import os
+        import stat
+
+        if os.name == "nt":
+            self.skipTest("POSIX permission bits")
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "state.json"
+            old_mask = os.umask(0o027)
+            try:
+                self.assertTrue(jsonstore.write_atomic(path, {"a": 1}))
+            finally:
+                os.umask(old_mask)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
     def test_no_temporary_file_is_left_behind(self):
         with tempfile.TemporaryDirectory() as home:
             path = Path(home) / "state.json"

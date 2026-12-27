@@ -1766,24 +1766,46 @@ class CliproxyRecoverySweepTest(unittest.TestCase):
         class ArrayBlock(FakeClient):
             def post(self, path, body, timeout=None):
                 self.calls.append(("POST", path, body))
-                return [{"ok": False}]
+                return [{"ok": False}] if path == "/model/block" else {}
 
         client = ArrayBlock()
-        verified = []
         actions = quarantine.cliproxy_recovery_sweep(
-            client, rows, lambda mid: (verified.append(mid), "ok")[1],
+            client, rows, lambda _mid: "ok",
             catalog_ids={"claude-fable-5-2"}, retired=set(), apply=True,
             workers=1,
-            direct_verify=lambda mid: (verified.append(mid),
-                                       {"ok": True, "deployment_id": mid})[1],
+            direct_verify=lambda _mid: {"ok": False, "reason": "bad_answer"},
         )
         self.assertEqual(len(actions), 1)
         self.assertEqual(actions[0]["action"], "failed")
-        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertIn("bad_answer;reblock_malformed_response:list", actions[0]["detail"])
         self.assertEqual(
             [c[1] for c in client.calls],
             ["/model/unblock", "/model/block"],
         )
+
+    def test_array_unblock_response_reblocks_without_running_verification(self):
+        row = self._cp_row("candidate", "cp-array-unblock", "openai/candidate",
+                           extra_info={quarantine.MARKER: True})
+
+        class ArrayUnblock(FakeClient):
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return [{"ok": False}] if path == "/model/unblock" else {}
+
+        client = ArrayUnblock()
+        verified = []
+        actions = quarantine.cliproxy_recovery_sweep(
+            client, [row], lambda _identifier: "ok", catalog_ids={"candidate"},
+            retired=set(), apply=True, workers=1,
+            direct_verify=lambda identifier: (
+                verified.append(identifier), {"ok": True, "deployment_id": identifier}
+            )[1],
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertIn("unblock_malformed_response", actions[0]["detail"])
+        self.assertEqual(verified, [])
+        self.assertEqual([call[1] for call in client.calls],
+                         ["/model/unblock", "/model/block"])
 
     def test_a_lost_unblock_response_reblocks_instead_of_releasing(self):
         """The provisional unblock sits inside the recovery boundary.

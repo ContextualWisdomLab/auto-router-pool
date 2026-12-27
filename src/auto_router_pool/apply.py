@@ -1195,7 +1195,9 @@ def _router_fallbacks(client, routers) -> tuple[list[dict], set[str]]:
     if edges is None:
         edges = []
     if not isinstance(edges, list) or any(
-        not isinstance(entry, dict) or len(entry) != 1 for entry in edges
+        not isinstance(entry, dict) or len(entry) != 1
+        or not isinstance(next(iter(entry.values())), list)
+        for entry in edges
     ):
         raise RuntimeError("router settings unavailable (invalid fallbacks); fallbacks unchanged")
     if routers is not None:
@@ -1378,6 +1380,12 @@ def routing_check(client, router_names=(), routes=None) -> dict:
         return {"ok": False, "error": f"model_info_{status}", "routers": []}
     rows = info.get("data") or []
     watched = set(router_names) or discover_router_names(rows)
+    if not watched:
+        # A tier map is itself configured router evidence, matching
+        # tier_integrity when labels are omitted or discovery cannot identify one.
+        watched = {
+            str(row.get("model_name") or "") for row in rows if _router_tiers(row)
+        }
     # A model_group_alias lists the same deployment ids under a second name, so
     # one id can legitimately answer to several group names.
     names_of: dict[str, list[str]] = {}

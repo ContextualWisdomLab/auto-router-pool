@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
+import secrets
+import stat
 from pathlib import Path
 
 
@@ -26,15 +27,36 @@ def read(path: Path, default=None):
 def write_atomic(path: Path, data) -> bool:
     """Replace ``path`` with ``data`` in one step; ``False`` if it could not."""
     path = Path(path)
+    mode = None
     try:
-        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+        info = path.stat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        mode = stat.S_IMODE(info.st_mode)
+    for _ in range(10):
+        temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
         try:
+            fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            break
+        except FileExistsError:
+            continue
+        except OSError:
+            return False
+    else:
+        return False
+    try:
+        try:
+            if mode is not None:
+                os.chmod(temporary, mode)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, indent=1, sort_keys=True)
                 handle.write("\n")
             os.replace(temporary, path)
         finally:
-            Path(temporary).unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
     except OSError:
         return False
     return True
