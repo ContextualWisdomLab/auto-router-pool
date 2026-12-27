@@ -1,6 +1,9 @@
+import http.server
 import io
 import json
+import re
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -204,6 +207,14 @@ class SetServersTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             headroom.set_servers(text, "headroom", [LOCAL[0]])
 
+    def test_crlf_file_keeps_crlf_on_kept_and_added_lines(self):
+        crlf = DYNAMIC.replace("\n", "\r\n")
+        rolled = headroom.set_servers(crlf, "headroom", LOCAL)
+        self.assertEqual(rolled, DYNAMIC.replace(f'          - url: "{REMOTE}"\n', "").replace("\n", "\r\n"))
+        added = headroom.set_servers(rolled, "headroom", LOCAL + [REMOTE])
+        self.assertEqual(added, crlf)
+        self.assertNotIn("\n", added.replace("\r\n", ""))
+
     def test_two_backups_in_the_same_second_do_not_overwrite_each_other(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dynamic.yml"
@@ -275,6 +286,17 @@ class CheckTest(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn(f"server_unhealthy:{REMOTE}", report["problems"])
         self.assertFalse(headroom._healthy(non_dict))
+
+    def test_non_string_version_is_reported_not_a_crash(self):
+        for version in (["0.43.1"], {"v": 1}, 43):
+            with self.subTest(version=version):
+                body = {"status": 200, "body": {"status": "healthy", "ready": True, "version": version},
+                        "error": None}
+                report = headroom.check(DYNAMIC, "headroom", "http://172.21.0.1:8787",
+                                        fetch=fetcher({LOCAL[0]: body}))
+                self.assertIn("version_mismatch", report["problems"])
+                self.assertIsNone(report["servers"][0]["version"])
+                json.dumps(report)
 
     def test_null_body_is_unhealthy(self):
         report = headroom.check(DYNAMIC, "headroom", "http://172.21.0.1:8787",
@@ -404,6 +426,44 @@ class CliTest(unittest.TestCase):
                 probe.assert_not_called()
                 self.assertEqual(self.dynamic.read_text(), DYNAMIC)
 
+    def test_apply_does_not_claim_traefik_adopted_the_list(self):
+        """The readback proves the file. No Traefik API is exposed, so adoption is unproven."""
+        output = io.StringIO()
+        with mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(output):
+            headroom.run(self.args(headroom_servers=",".join(LOCAL), apply=True))
+        plan, _ = json.JSONDecoder().raw_decode(output.getvalue())
+        self.assertEqual(plan["headroom_servers"]["traefik_adoption"], "unverified")
+
+    def test_apply_preserves_crlf_bytes_outside_the_server_lines(self):
+        original = DYNAMIC.replace("\n", "\r\n").encode()
+        self.dynamic.write_bytes(original)
+        with mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(io.StringIO()):
+            code = headroom.run(self.args(headroom_servers=",".join(LOCAL), apply=True))
+        self.assertEqual(code, 0)
+        expected = DYNAMIC.replace(f'          - url: "{REMOTE}"\n', "").replace("\n", "\r\n").encode()
+        self.assertEqual(self.dynamic.read_bytes(), expected)
+        self.assertEqual(next(self.root.glob("dynamic.yml.bak-headroom-*")).read_bytes(), original)
+
+    def test_the_apply_lock_belongs_to_the_target_file_not_the_state_directory(self):
+        """Two operators with different --home still write one file, so the file carries the lock."""
+        import fcntl
+
+        from auto_router_pool import cli
+
+        args = cli.parse_args(["--headroom-servers", ",".join(LOCAL), "--apply", "--headroom-settle", "0",
+                               "--traefik-dynamic", str(self.dynamic), "--home", str(self.root / "other-home")])
+        output = io.StringIO()
+        other = self.dynamic.with_name(self.dynamic.name + ".headroom.lock")
+        other.touch()
+        with other.open("r") as held, mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(output):
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code = cli.run(args)
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertIn('"skipped": "locked"', output.getvalue())
+        self.assertEqual(self.dynamic.read_text(), DYNAMIC)
+        self.assertEqual(list(self.root.glob("*.bak-headroom-*")), [])
+
     def test_apply_and_both_headroom_flags_together_are_allowed(self):
         from auto_router_pool import cli
 
@@ -415,6 +475,56 @@ class CliTest(unittest.TestCase):
                 mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(output):
             self.assertEqual(cli.run(args), 0, output.getvalue())
         self.assertEqual(headroom.servers(self.dynamic.read_text(), "headroom"), LOCAL)
+
+
+class _Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.server.redirect_to:
+            self.send_response(302)
+            self.send_header("Location", self.server.redirect_to + self.path)
+            self.end_headers()
+            return
+        body = json.dumps({"status": "healthy", "ready": True, "version": "0.43.1"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class FetchHealthTest(unittest.TestCase):
+    def serve(self, redirect_to=""):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Health)
+        server.redirect_to = redirect_to
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_a_server_that_answers_directly_is_healthy(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertTrue(headroom._healthy(headroom.fetch_health(self.serve())))
+
+    def test_a_redirect_is_not_followed_so_another_servers_health_cannot_vouch(self):
+        healthy_elsewhere = self.serve()
+        redirecting = self.serve(redirect_to=healthy_elsewhere)
+        with mock.patch.dict("os.environ", {}, clear=True):
+            probe = headroom.fetch_health(redirecting)
+            plan = headroom.plan_servers(DYNAMIC, "headroom", LOCAL + [REMOTE, redirecting])
+        self.assertEqual(probe["status"], 302)
+        self.assertFalse(headroom._healthy(probe))
+        self.assertIn(redirecting, plan["refused"])
+
+
+class DocsTest(unittest.TestCase):
+    def test_the_adr_names_no_host_address(self):
+        """AGENTS.md: never put a host address in the repository; loopback is not a host."""
+        adr = Path(__file__).resolve().parent.parent / "docs" / "adr" / "0019-headroom-balance-through-traefik.md"
+        found = [a for a in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", adr.read_text()) if not a.startswith("127.")]
+        self.assertEqual(found, [])
 
 
 if __name__ == "__main__":

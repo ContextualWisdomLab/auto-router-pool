@@ -9,10 +9,10 @@ Headroom is the `headroom-ai[proxy]==0.43.1` compression proxy. In this
 deployment LiteLLM reaches it through the `headroom-compression` pre-call
 guardrail (`api_base: http://headroom:8787`, `default_on: true`,
 `unreachable_fallback: fail_open`, `ccr_retrieval: true`). The name `headroom`
-resolves through `extra_hosts` to the host gateway `172.21.0.1:8787`, which is
+resolves through `extra_hosts` to the host gateway on port 8787, which is
 the Traefik `headroom` entrypoint. The Traefik file provider's `headroom` service
 lists the three local replicas (`127.0.0.1:8687-8689`) and a remote replica
-(`192.168.68.4:8687`). The remote replica was already running with the same image
+(listed only in the Traefik dynamic file). The remote replica was already running with the same image
 (`agent-gateway-headroom:0.43.1`, image ID `275258a43a34`), the same `HEADROOM_*`
 environment and its own state volume, but the code, tests and docs did not
 describe it, and the file had no retry or rollback record.
@@ -58,13 +58,19 @@ store and is out of scope here. The remote host's container was created before
 this change and is not described by any compose file in this repository; its
 creation command is not recorded here.
 
+Limits of the apply path: it locks the dynamic file itself (a
+`.headroom.lock` file beside it), does not follow redirects when judging health,
+and keeps the file's line endings. Its readback proves the file, not that Traefik
+reloaded it; the report says `traefik_adoption: unverified`. Confirm a removal
+from the access log with `--headroom-check --headroom-access-log`.
+
 ## Alternatives considered
 
 - LiteLLM router deployments for Headroom: rejected. The guardrail is a single
   `api_base`, not a model group, so a router would not reach it.
 - A second Traefik or nginx in front: rejected. Traefik already runs and owns the
   health policy.
-- Hard-coding `192.168.68.4` in code or in the compose file: rejected. The host
+- Hard-coding the remote host address in code or in the compose file: rejected. The host
   belongs in the inventory the project already reads.
 - Retry on every status code: rejected. Only transport failures are retried by
   Traefik's default policy, which avoids duplicating an upstream call.

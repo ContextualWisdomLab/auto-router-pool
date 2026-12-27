@@ -24,6 +24,7 @@ reported, not worked around.
 
 from __future__ import annotations
 
+import fcntl
 import ipaddress
 import json
 import os
@@ -192,10 +193,13 @@ def set_servers(text: str, service: str, urls: list[str]) -> str:
             raise ValueError(f"servers of {service!r} are not one '- url:' line each; edit the file by hand")
     first = lines[indices[0]]
     prefix = first[: len(first) - len(first.lstrip())]
-    ending = "\n" if first.endswith("\n") else ""
-    kept = {url: lines[index].rstrip("\r\n") + "\n" for index, url in found}
-    replacement = [kept.get(url, f'{prefix}- url: "{url}"\n') for url in urls]
-    replacement[-1] = replacement[-1].rstrip("\n") + ending
+    # Replaced lines use the file's own terminator; the last one keeps whatever
+    # the old last server line had (nothing at end of file).
+    eol = "\r\n" if first.endswith("\r\n") else "\n"
+    ending = lines[indices[-1]][len(lines[indices[-1]].rstrip("\r\n")):]
+    kept = {url: lines[index].rstrip("\r\n") for index, url in found}
+    replacement = [kept.get(url, f'{prefix}- url: "{url}"') + eol for url in urls]
+    replacement[-1] = replacement[-1][: -len(eol)] + ending
     lines[indices[0]: indices[-1] + 1] = replacement
     return "".join(lines)
 
@@ -210,13 +214,23 @@ def access_split(lines, router: str) -> Counter:
     return split
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def fetch_health(url: str, path: str = "/health", timeout: float = 10.0) -> dict:
-    """``{"status": code, "body": json|None, "error": str|None}`` for one health probe."""
+    """``{"status": code, "body": json|None, "error": str|None}`` for one health probe.
+
+    Redirects are not followed: the listed address must answer for itself, so a
+    3xx is reported as ``http_3xx`` and is not healthy.
+    """
     try:
-        with urllib.request.urlopen(url.rstrip("/") + path, timeout=timeout) as response:
+        with urllib.request.build_opener(_NoRedirect).open(url.rstrip("/") + path, timeout=timeout) as response:
             raw = response.read()
             status = response.status
     except urllib.error.HTTPError as error:
+        error.close()
         return {"status": error.code, "body": None, "error": f"http_{error.code}"}
     except (OSError, ValueError) as error:
         return {"status": None, "body": None, "error": type(error).__name__}
@@ -249,11 +263,12 @@ def check(text: str, service: str, entrypoint: str | None, fetch=None,
     for url in listed:
         probe = fetch(url, path or "/health")
         body = probe.get("body")
+        version = body.get("version") if isinstance(body, dict) else None
         healthy = _healthy(probe)
         instances.append({
             "url": url,
             "healthy": healthy,
-            "version": body.get("version") if isinstance(body, dict) else None,
+            "version": version if isinstance(version, str) else None,
             "error": probe.get("error"),
         })
         if not healthy:
@@ -290,6 +305,12 @@ def check(text: str, service: str, entrypoint: str | None, fetch=None,
     return report
 
 
+def _read(path: Path) -> str:
+    """The file's text with its line terminators untouched."""
+    with open(path, newline="") as stream:
+        return stream.read()
+
+
 def write(path: Path, text: str, now: datetime | None = None) -> Path:
     """Back up ``path`` beside itself, then replace it atomically. Returns the backup.
 
@@ -312,7 +333,7 @@ def write(path: Path, text: str, now: datetime | None = None) -> Path:
     shutil.copystat(path, backup)
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(handle, "w") as stream:
+        with os.fdopen(handle, "w", newline="") as stream:
             stream.write(text)
         shutil.copymode(path, temporary)
         os.replace(temporary, path)
@@ -346,7 +367,23 @@ def run(args) -> int:
         print(json.dumps({"error": "missing environment", "names": ["HEADROOM_TRAEFIK_DYNAMIC"]}))
         return 1
     dynamic = Path(source).expanduser()
-    text = dynamic.read_text()
+    if args.headroom_servers is None or not args.apply:
+        return _run(args, dynamic)
+    # The lock sits beside the file it guards: callers with different state
+    # directories still write one inventory. It is held from before the read, so
+    # no apply plans from a list another apply is replacing.
+    target = dynamic.resolve()
+    with open(target.with_name(target.name + ".headroom.lock"), "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(json.dumps({"skipped": "locked", "job": "headroom_servers"}))
+            return 0
+        return _run(args, dynamic)
+
+
+def _run(args, dynamic: Path) -> int:
+    text = _read(dynamic)
     service = args.headroom_service
     entrypoint = args.headroom_entrypoint or os.environ.get("HEADROOM_ENTRYPOINT")
     static = dynamic.with_name("traefik.yml")
@@ -367,15 +404,18 @@ def run(args) -> int:
         plan["applied"] = bool(args.apply and updated != text)
         if plan["applied"]:
             plan["backup"] = str(write(dynamic, updated))
-            readback = servers(dynamic.read_text(), service)
+            readback = servers(_read(dynamic), service)
             plan["readback"] = readback == urls
             if not plan["readback"]:
                 print(json.dumps({"headroom_servers": plan, "error": "readback mismatch"}, indent=2))
                 return 1
             # Traefik's file watcher reloads asynchronously; give it a moment
-            # before judging the entrypoint.
+            # before judging the entrypoint. A healthy entrypoint does not show
+            # which list is active (the old one answers too), and no Traefik API
+            # is exposed here to ask, so adoption is reported as unproven.
+            plan["traefik_adoption"] = "unverified"
             time.sleep(args.headroom_settle)
-            text = dynamic.read_text()
+            text = _read(dynamic)
         print(json.dumps({"headroom_servers": plan}, indent=2))
         if not args.apply:
             return 0
