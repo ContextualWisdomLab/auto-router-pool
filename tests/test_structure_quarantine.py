@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 from auto_router_pool import quarantine
@@ -64,6 +65,19 @@ class StructureErrorTest(unittest.TestCase):
     def test_a_cooldown_is_not_structural(self):
         self.assertFalse(quarantine.structure_error("deployment is cooling down"))
 
+    def test_model_name_containing_blocked_model_is_not_gateway_denial(self):
+        self.assertTrue(quarantine.structure_error("invalid model 'unblocked model'"))
+        self.assertTrue(quarantine.structure_error(
+            "model not found; request blocked by upstream policy"
+        ))
+        self.assertFalse(quarantine.structure_error("Model is blocked"))
+        self.assertTrue(quarantine.structure_error(
+            'Model is blocked; model name "model not found"'
+        ))
+        self.assertFalse(quarantine.structure_error(
+            '{"error":{"message":"Model is blocked","code":403}}'
+        ))
+
 
 class VerifyDeploymentsTest(unittest.TestCase):
     def health_from(self, answers):
@@ -118,9 +132,13 @@ class VerifyDeploymentsTest(unittest.TestCase):
         actions = quarantine.verify_deployments(
             client, rows, {"g"}, self.health_from({"fixed": ("ok", "")}), apply=True,
         )
-        self.assertEqual(actions[0]["action"], "cleared")
-        self.assertEqual(client.posts, [("/model/unblock", {"model_id": "fixed"})])
-        self.assertFalse(rows[0]["model_info"]["blocked"])
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertEqual(actions[0]["detail"], "deployment_readback_mismatch;block_rolled_back")
+        self.assertEqual(client.posts, [
+            ("/model/unblock", {"model_id": "fixed"}),
+            ("/model/block", {"model_id": "fixed"}),
+        ])
+        self.assertTrue(rows[0]["model_info"]["blocked"])
 
     def test_an_already_known_broken_deployment_is_not_reblocked(self):
         rows = [row("g", "a"), row("g", "bad", blocked=True)]
@@ -236,9 +254,13 @@ class VerifyDeploymentsTest(unittest.TestCase):
         actions = quarantine.verify_deployments(
             client, rows, {"g"}, self.health_from({"fixed": ("ok", "")}), apply=True,
         )
-        self.assertEqual(actions[0]["action"], "cleared")
-        self.assertFalse(rows[0]["model_info"]["blocked"])
-        self.assertNotIn(quarantine.BLOCKED_REASON_FIELD, rows[0]["model_info"])
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertEqual(actions[0]["detail"], "deployment_readback_mismatch;block_rolled_back")
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertEqual(
+            rows[0]["model_info"][quarantine.BLOCKED_REASON_FIELD],
+            "upstream_model_rejected: old",
+        )
 
     def test_503_is_structural_blocked_reason(self):
         rows = [row("g", "good"), row("g", "bad")]
@@ -267,6 +289,130 @@ class VerifyDeploymentsTest(unittest.TestCase):
         )
         self.assertEqual(actions, [])
         self.assertFalse(rows[1]["model_info"]["blocked"])
+
+
+class MergingGateway:
+    """Exercise writes against the gateway's model-info merge and null rules."""
+
+    def __init__(self, rows):
+        self.rows = copy.deepcopy(rows)
+        self.posts = []
+        self.patches = []
+        self.fail_patch = False
+        self.fail_post: str | None = None
+        self.hide_readback = False
+        self.null_clears = False
+        self.clear_fields: set[str] = set()
+
+    def get(self, path) -> dict:
+        assert path == "/model/info"
+        if self.hide_readback:
+            return {"error_status": "unreachable"}
+        return {"data": copy.deepcopy(self.rows)}
+
+    def post(self, path, body):
+        self.posts.append((path, body))
+        if self.fail_post == path:
+            return {"error_status": 503}
+        info: dict = next(row["model_info"] for row in self.rows if row["model_info"]["id"] == body["model_id"])
+        info["blocked"] = path == "/model/block"
+        return {"ok": True}
+
+    def patch(self, path, body):
+        self.patches.append((path, body))
+        if self.fail_patch:
+            return {"error_status": 503}
+        deployment = path.split("/")[2]
+        info: dict = next(row["model_info"] for row in self.rows if row["model_info"]["id"] == deployment)
+        info.update({
+            k: v for k, v in body["model_info"].items()
+            if v is not None or self.null_clears
+        })
+        for field in self.clear_fields & set(body["model_info"]):
+            info.pop(field, None)
+        return {"ok": True}
+
+
+class VerifiedQuarantineTest(unittest.TestCase):
+    def test_preview_matches_apply_without_mutating_input(self):
+        rows = [row("g", "a"), row("g", "b")]
+        original = copy.deepcopy(rows)
+        health = lambda _: ("unhealthy", "invalid model")
+        preview = quarantine.verify_deployments(MergingGateway(rows), rows, {"g"}, health)
+        applied_rows = copy.deepcopy(rows)
+        actual = quarantine.verify_deployments(
+            MergingGateway(applied_rows), applied_rows, {"g"}, health, apply=True,
+        )
+        self.assertEqual(rows, original)
+        self.assertEqual([x["action"] for x in preview], [x["action"] for x in actual])
+        self.assertEqual([x["action"] for x in preview], ["blocked", "kept"])
+        self.assertEqual(preview[1]["reason"], "last_deployment")
+
+    def test_existing_manual_block_is_never_released_on_patch_failure(self):
+        rows = [row("g", "good"), row("g", "manual", blocked=True), row("g", "bad")]
+        client = MergingGateway(rows)
+        client.fail_patch = True
+        quarantine.verify_deployments(
+            client, rows, {"g"},
+            lambda deployment: (
+                ("ok", "") if deployment == "good"
+                else ("unhealthy", "invalid model")
+            ), apply=True,
+        )
+        self.assertEqual(client.posts[0], ("/model/block", {"model_id": "bad"}))
+        self.assertTrue(client.rows[1]["model_info"]["blocked"])
+        self.assertNotIn(("/model/unblock", {"model_id": "manual"}), client.posts)
+
+    def test_recovery_clears_real_gateway_metadata_and_checks_readback(self):
+        rows = [row("g", "fixed", blocked=True)]
+        info = rows[0]["model_info"]
+        info[quarantine.STRUCTURE_MARKER] = True
+        info[quarantine.BLOCKED_REASON_FIELD] = "upstream_model_rejected: invalid model"
+        client = MergingGateway(rows)
+        client.clear_fields.add(quarantine.BLOCKED_REASON_FIELD)
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"}, lambda _: ("ok", ""), apply=True,
+        )
+        self.assertEqual(actions[0]["action"], "cleared")
+        actual = client.get("/model/info")["data"][0]["model_info"]
+        self.assertIs(actual["blocked"], False)
+        self.assertIs(actual[quarantine.STRUCTURE_MARKER], False)
+        self.assertNotIn(quarantine.BLOCKED_REASON_FIELD, actual)
+        self.assertEqual(info[quarantine.BLOCKED_REASON_FIELD], "")
+
+    def test_recovery_does_not_clear_other_owners(self):
+        for marker in (quarantine.MARKER, quarantine.BUDGET_MARKER,
+                       quarantine.TRIAGE_MARKER, quarantine.LIVE_FAILURE_MARKER,
+                       quarantine.CLIPROXY_MANUAL_BLOCK):
+            with self.subTest(marker=marker):
+                rows = [row("g", "fixed", blocked=True)]
+                rows[0]["model_info"].update({quarantine.STRUCTURE_MARKER: True, marker: True})
+                client = MergingGateway(rows)
+                quarantine.verify_deployments(client, rows, {"g"}, lambda _: ("ok", ""), apply=True)
+                self.assertEqual(client.posts, [])
+                self.assertTrue(client.rows[0]["model_info"]["blocked"])
+
+    def test_failed_unblock_keeps_marker_and_reason(self):
+        rows = [row("g", "fixed", blocked=True)]
+        rows[0]["model_info"].update({quarantine.STRUCTURE_MARKER: True,
+                                      quarantine.BLOCKED_REASON_FIELD: "upstream_model_rejected: invalid"})
+        client = MergingGateway(rows)
+        client.fail_post = "/model/unblock"
+        result = quarantine.verify_deployments(client, rows, {"g"}, lambda _: ("ok", ""), apply=True)
+        self.assertEqual(result[0]["action"], "failed")
+        self.assertEqual(client.patches, [])
+        self.assertTrue(rows[0]["model_info"][quarantine.STRUCTURE_MARKER])
+        self.assertTrue(client.rows[0]["model_info"]["blocked"])
+
+    def test_failed_or_ambiguous_readback_is_not_reported_as_success(self):
+        rows = [row("g", "fixed", blocked=True)]
+        rows[0]["model_info"].update({quarantine.STRUCTURE_MARKER: True,
+                                      quarantine.BLOCKED_REASON_FIELD: "upstream_model_rejected: invalid"})
+        client = MergingGateway(rows)
+        client.hide_readback = True
+        result = quarantine.verify_deployments(client, rows, {"g"}, lambda _: ("ok", ""), apply=True)
+        self.assertEqual(result[0]["action"], "failed")
+        self.assertTrue(rows[0]["model_info"]["blocked"])
 
 
 if __name__ == "__main__":

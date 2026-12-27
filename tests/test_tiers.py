@@ -727,23 +727,31 @@ class SuccessorForTierTest(unittest.TestCase):
 class ReplaceRetiredInTiersTest(unittest.TestCase):
     def test_retired_member_replaced_by_floor_clearing_successor(self):
         tier_map = {
-            "T_CHAT": [("retired-model", "medium"), ("other-model", "medium")],
+            tiers.T_CHAT: [("retired-model", "medium"), ("other-model", "medium")],
         }
         replacements = {"retired-model": "replacement-model"}
+        evidence = {"replacement-model": {"deployments": [{
+            "deployment": "replacement-id", "blocked": False,
+            "operations": {"/v1/chat/completions": {"output": "text", "conflict": False}},
+            "tools": "supported", "reasoning": "supported", "vision": False,
+        }]}}
         ladders = {
             "replacement-model": {
-                "medium": {"index": 60.0, "in": 1, "out": 1},
+                "medium": {"index": 60.0, "in": 1, "out": 1,
+                           "dims": {"broad": 60}},
             },
         }
-        out = tiers.replace_retired_in_tiers(
+        out, _ = tiers.replace_retired_in_tiers(
             tier_map, replacements, retired={"retired-model"},
-            floors={"T_CHAT": 50.0}, ladders=ladders,
+            floors={"auto": {tiers.T_CHAT: {"broad": 50.0}}},
+            ladders=ladders, evidence=evidence,
         )
-        self.assertEqual(out["T_CHAT"], [("replacement-model", "medium"), ("other-model", "medium")])
+        out = out.get("auto", out)
+        self.assertEqual(out[tiers.T_CHAT], [("replacement-model", "medium"), ("other-model", "medium")])
 
     def test_retired_member_dropped_when_successor_below_floor(self):
         tier_map = {
-            "T_CHAT": [("retired-model", "medium")],
+            tiers.T_CHAT: [("retired-model", "medium")],
         }
         replacements = {"retired-model": "replacement-model"}
         ladders = {
@@ -751,51 +759,147 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
                 "medium": {"index": 40.0, "in": 1, "out": 1},
             },
         }
-        out = tiers.replace_retired_in_tiers(
+        out, _ = tiers.replace_retired_in_tiers(
             tier_map, replacements, retired={"retired-model"},
-            floors={"T_CHAT": 50.0}, ladders=ladders,
+            floors={tiers.T_CHAT: 50.0}, ladders=ladders,
         )
         self.assertEqual(out, {})
 
     def test_retired_member_dropped_when_successor_retired(self):
         tier_map = {
-            "T_CHAT": [("retired-model", "medium")],
+            tiers.T_CHAT: [("retired-model", "medium")],
         }
         replacements = {"retired-model": "also-retired"}
-        out = tiers.replace_retired_in_tiers(
+        out, _ = tiers.replace_retired_in_tiers(
             tier_map, replacements, retired={"retired-model", "also-retired"},
         )
         self.assertEqual(out, {})
 
-    def test_retired_member_kept_when_no_floor_or_ladders(self):
+    def test_retired_member_dropped_when_no_floor_or_ladders(self):
         tier_map = {
-            "T_CHAT": [("retired-model", "medium")],
+            tiers.T_CHAT: [("retired-model", "medium")],
         }
         replacements = {"retired-model": "replacement-model"}
-        out = tiers.replace_retired_in_tiers(
+        out, receipts = tiers.replace_retired_in_tiers(
             tier_map, replacements, retired={"retired-model"},
         )
-        self.assertEqual(out["T_CHAT"], [("replacement-model", "medium")])
+        out = out.get("auto", out)
+        self.assertEqual(out, {})
+        self.assertIn("no_measured_rungs", receipts[0]["reasons"])
+
+    def test_floor_check_uses_the_exact_served_effort_rung(self):
+        tier_map = {tiers.T_CHAT: [("retired-model", "medium")]}
+        ladders = {
+            "replacement-model": {
+                "high": {"index": 60.0, "dims": {"broad": 60.0}, "in": 1.0, "out": 1.0},
+                "medium": {"index": 40.0, "dims": {"broad": 40.0}, "in": 1.0, "out": 1.0},
+            },
+        }
+        evidence = {"replacement-model": {"deployments": [{
+            "deployment": "replacement-deployment", "blocked": False,
+            "operations": {"/v1/chat/completions": {"output": "text", "conflict": False}},
+            "tools": "supported", "reasoning": "supported", "vision": False,
+        }]}}
+        contract = {"version": 2, "operation": "/v1/chat/completions", "output": "text",
+                    "forbidden": ("image", "video", "embedding"), "tools": "required",
+                    "vision": False, "reasoning": False}
+        dropped, _ = tiers.replace_retired_in_tiers(
+            tier_map, {"retired-model": "replacement-model"},
+            retired={"retired-model"}, floors={tiers.T_CHAT: {"broad": 50.0}}, ladders=ladders,
+            evidence=evidence, contracts_by_tier={"auto": {tiers.T_CHAT: contract}},
+        )
+        self.assertEqual(dropped, {})
+        ladders["replacement-model"]["high"]["index"] = 45.0
+        ladders["replacement-model"]["high"]["dims"]["broad"] = 45.0
+        ladders["replacement-model"]["medium"]["index"] = 55.0
+        ladders["replacement-model"]["medium"]["dims"]["broad"] = 55.0
+        replaced, _ = tiers.replace_retired_in_tiers(
+            tier_map, {"retired-model": "replacement-model"},
+            retired={"retired-model"}, floors={tiers.T_CHAT: {"broad": 50.0}}, ladders=ladders,
+            evidence=evidence, contracts_by_tier={"auto": {tiers.T_CHAT: contract}},
+        )
+        self.assertEqual(replaced.get(tiers.T_CHAT, []), [("replacement-model", "medium")])
+
+    def test_replacement_requires_an_exact_supported_effort(self):
+        out, _ = tiers.replace_retired_in_tiers(
+            {tiers.T_CHAT: [("retired-model", "medium")]},
+            {"retired-model": "replacement-model"},
+            retired={"retired-model"},
+            ladders={"replacement-model": {"max": {"index": 60.0}}},
+            effort_support={"replacement-model": {"max"}},
+        )
+        self.assertEqual(out, {})
+
+    def test_replacement_program_uses_every_required_construct_and_cheapest_rung(self):
+        plan, receipts = tiers.replace_retired_in_tiers(
+            {tiers.T_CODE: [("retired", "medium")]},
+            {"retired": "candidate"}, retired={"retired"},
+            ladders={"candidate": {
+                "medium": {"index": 60, "in": 2, "out": 2,
+                            "dims": {"code": 90, "agentic": 70}},
+                "high": {"index": 60, "in": 1, "out": 1,
+                         "dims": {"code": 90, "agentic": 45}},
+            }},
+            evidence={"candidate": {"deployments": [{
+                "deployment": "candidate-live", "blocked": False,
+                "operations": {"/v1/chat/completions": {"output": "text", "conflict": False}},
+                "tools": "supported", "reasoning": "supported", "vision": False,
+            }]}},
+            contracts_by_tier={tiers.T_CODE: {"version": 2,
+                "operation": "/v1/chat/completions", "output": "text",
+                "forbidden": ("image", "video", "embedding"),
+                "tools": "required", "vision": False,
+                "reasoning": False}},
+            floors={tiers.T_CODE: {"code": 80, "agentic": 60}},
+            effort_support={"candidate": {"medium", "high", "max"}},
+        )
+        self.assertEqual(plan.get(tiers.T_CODE, []), [("candidate", "medium")])
+        self.assertEqual(receipts[0]["selected_effort"], "medium")
+        self.assertAlmostEqual(receipts[0]["price_usd"], 0.06)
+
+    def test_replacement_program_reports_each_inadmissible_reason(self):
+        plan, receipts = tiers.replace_retired_in_tiers(
+            {tiers.T_CODE: [("retired", "medium")]},
+            {"retired": "candidate"}, retired={"retired"},
+            ladders={"candidate": {"medium": {
+                "index": 60, "in": 1, "out": 1,
+                "dims": {"code": 90, "agentic": 40},
+            }}},
+            evidence={"candidate": {"deployments": [{
+                "deployment": "candidate-live", "blocked": False,
+                "operations": {"/v1/chat/completions": {"output": "text", "conflict": False}},
+                "tools": "unknown", "reasoning": "supported", "vision": False,
+            }]}},
+            contracts_by_tier={tiers.T_CODE: {"version": 2,
+                "operation": "/v1/chat/completions", "output": "text",
+                "forbidden": ("image", "video", "embedding"),
+                "tools": "required", "vision": False,
+                "reasoning": False}},
+            floors={tiers.T_CODE: {"code": 80, "agentic": 60}},
+            effort_support={"candidate": {"medium"}},
+        )
+        self.assertEqual(plan.get(tiers.T_CODE, []), [])
+        reasons = set(receipts[0]["reasons"])
+        self.assertIn("below_floor:agentic", reasons)
+        self.assertTrue(any(reason.startswith("tools_unknown:") for reason in reasons))
 
     def test_duplicate_successor_deduplicated(self):
         tier_map = {
-            "T_CHAT": [("retired-model", "medium"), ("replacement-model", "medium")],
+            tiers.T_CHAT: [("retired-model", "medium"), ("replacement-model", "medium")],
         }
         replacements = {"retired-model": "replacement-model"}
-        out = tiers.replace_retired_in_tiers(
+        out, _ = tiers.replace_retired_in_tiers(
             tier_map, replacements, retired={"retired-model"},
         )
-        self.assertEqual(out["T_CHAT"], [("replacement-model", "medium")])
+        self.assertEqual(out.get("auto", out)[tiers.T_CHAT], [("replacement-model", "medium")])
 
     def test_empty_tier_map(self):
-        self.assertEqual(tiers.replace_retired_in_tiers({}, {}), {})
+        self.assertEqual(tiers.replace_retired_in_tiers({}, {})[0], {})
 
     def test_no_replacements_returns_tier_map(self):
-        tier_map = {"T_CHAT": [("model-a", "medium")]}
-        self.assertEqual(
-            tiers.replace_retired_in_tiers(tier_map, {}, retired=set()),
-            tier_map,
-        )
+        tier_map = {tiers.T_CHAT: [("model-a", "medium")]}
+        out, _ = tiers.replace_retired_in_tiers(tier_map, {}, retired=set())
+        self.assertEqual(out.get("auto", out).get(tiers.T_CHAT), tier_map[tiers.T_CHAT])
 
 
 class CheapFirstTest(unittest.TestCase):

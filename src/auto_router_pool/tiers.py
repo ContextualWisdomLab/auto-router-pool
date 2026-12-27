@@ -41,16 +41,16 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from . import contracts
-from .capabilities import EFFORT_ORDER
+from . import contracts, optimize
 from .assign import (
     dimensional_resolution,
     grow,
     measured_dimensions,
     members,
     place,
-    resolution as assign_resolution,
 )
+from .assign import resolution as assign_resolution
+from .capabilities import EFFORT_ORDER
 from .catalog import strip_routing_suffix
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
@@ -865,58 +865,212 @@ def replace_retired_in_tiers(
     tier_map: dict,
     replacements: dict[str, str],
     retired: set[str] | None = None,
-    floors: dict[str, float] | None = None,
+    floors: dict | None = None,
     ladders: dict | None = None,
-) -> dict:
-    """Replace retired models in a tier map with floor-clearing successors.
+    unavailable=(),
+    effort_support=None,
+    *,
+    router: str = "auto",
+    evidence=None,
+    contracts_by_tier=None,
+    quality_floors=None,
+    mix=None,
+    rates=None,
+    free_models=(),
+    prices=None,
+    measured=None,
+    scored_via=None,
+    aliases=(),
+    specialized=None,
+    constraints=None,
+    merged=None,
+) -> tuple[dict, list[dict]]:
+    """Choose safe successor rungs through a multidimensional minimum-cost LP.
 
-    ``replacements`` maps a retired model name to its successor. Each entry that
-    names a retired tier member is replaced only when the successor's measured
-    index clears the tier's role floor (if a floor is supplied). A successor
-    that is itself retired, or whose measured index is missing or below the
-    floor, is skipped and the retired member is dropped instead.
-
-    Returns a new tier map with duplicates removed (keeping first occurrence).
+    Each successor effort rung is a binary column. Serving registration,
+    availability, capability, effort, family and deduplication are column bans;
+    every tier construct has its own score floor row. The objective minimizes
+    measured split USD per answered request. Unfeasible retired entries are
+    dropped with a receipt naming the row that prohibited a valid assignment.
     """
-    retired_set = set(retired or ())
-    floor_by_role = dict(floors or {})
-    out: dict[str, list[tuple]] = {}
-    for tier, entries in (tier_map or {}).items():
-        seen: set[str] = set()
-        kept: list[tuple] = []
-        floor = floor_by_role.get(tier)
-        for model, effort in entries:
-            if model in retired_set:
-                # P4: drop retired models with no entry in replacements.
-                if model not in replacements:
-                    continue
-                successor = replacements[model]
-                if successor in retired_set or successor in seen:
-                    continue
-                if floor is not None:
-                    # P5: when floor is supplied but ladders is None, still
-                    # require the successor to clear the floor -- without a
-                    # ladder we cannot verify it, so skip the replacement.
-                    if ladders is None:
-                        continue
-                    succ_index = None
-                    for variants in (ladders.get(successor) or {}).values():
-                        if isinstance(variants, dict) and variants.get("index") is not None:
-                            succ_index = variants["index"]
-                            break
-                    if succ_index is None or float(succ_index) < float(floor):
-                        continue
-                kept.append((successor, effort))
-                seen.add(successor)
-            else:
-                if model in seen:
-                    continue
-                kept.append((model, effort))
-                seen.add(model)
-        if kept:
-            out[tier] = kept
-    return out
+    from .assign import split_cost, token_mix
 
+    mix = mix or token_mix()
+    retired_set = set(retired or ()) | set(replacements)
+    unavailable_set = set(unavailable or ())
+    alias_set = set(aliases or ())
+    free_set = set(free_models or ())
+    price_map, measured_map = prices or {}, measured or {}
+    score_sources = set(scored_via or ())
+    rate_map = rates or {}
+    contract_table = contracts_by_tier or TIER_CONTRACTS
+    media = set().union(*(set(names) for names in (specialized or {}).values())) if specialized else set()
+    output: dict[str, list[tuple]] = {}
+    receipts: list[dict] = []
+
+    def live_deployments(name):
+        """Return currently registered, unblocked deployments for one group."""
+        record = (evidence or {}).get(name)
+        deployments = record if isinstance(record, list) else (record or {}).get("deployments") or []
+        return [row for row in deployments if not row.get("blocked")]
+
+    def coordinate(rung, dimension):
+        """Read one measured score coordinate without synthesizing an aggregate."""
+        dims = rung.get("dims") or {}
+        value = rung.get("index") if dimension == "intel" and not dims else dims.get(dimension)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    for tier, entries in (tier_map or {}).items():
+        if tier in MEDIA_TIERS:
+            output[tier] = entries
+            continue
+        seen, kept = set(), []
+        floors_map = floors or {}
+        floor_table = floors_map.get(router, floors_map)
+        floor = floor_table.get(tier) if isinstance(floor_table, dict) else None
+        if floor is None and isinstance(floors, dict) and isinstance(floors.get(router), dict):
+            role = (TIER_FLOORS.get(router) or {}).get(tier)
+            if role is not None:
+                floor = (floors.get(router) or {}).get(role)
+        task_dimensions = measured_dimensions(ladders or {}) & set(TASK_DIMENSIONS)
+        if isinstance(floor, dict):
+            dimensions = list(floor)
+        elif floor is not None and task_dimensions:
+            # An aggregate scalar cannot stand in for the task coordinates.
+            floor = None
+            dimensions = []
+        elif floor is not None:
+            dimensions = ["intel"]
+        else:
+            dimensions = []
+        if quality_floors:
+            floor = dict(floor) if isinstance(floor, dict) else ({"intel": float(floor)} if floor is not None else None)
+            if floor is not None:
+                for metric, threshold in quality_floors.items():
+                    floor[metric] = threshold if floor.get(metric) is None else max(floor[metric], threshold)
+        dimensions = list(floor) if isinstance(floor, dict) else (["intel"] if floor is not None else [])
+        contract = (contract_table.get(router) or {}).get(tier) or tier_contract(router, tier)
+        for retired_name, entry_effort in entries:
+            if retired_name not in retired_set:
+                if retired_name not in seen:
+                    kept.append((retired_name, entry_effort))
+                    seen.add(retired_name)
+                continue
+            successor = replacements.get(retired_name)
+            receipt = {"program": "retirement_replacement", "router": router,
+                       "tier": tier, "retired": retired_name, "successor": successor,
+                       "floor": floor, "rungs": [], "action": "dropped"}
+            if not isinstance(successor, str) or not successor:
+                receipt["reasons"] = ["no_replacement_record"]
+                receipts.append(receipt)
+                continue
+            if successor in seen and successor not in retired_set:
+                # The tier program already admitted the successor on its own
+                # measured score; the retired entry is withdrawn, not doubled.
+                receipt["action"] = "already_member"
+                receipt["reasons"] = []
+                receipts.append(receipt)
+                continue
+            serving = live_deployments(successor)
+            supported = (effort_support or {}).get(successor)
+            rung_names, rung_entries, costs, rung_bans, rung_reasons, successes = [], [], [], [], [], []
+            for rung_name, rung in ((ladders or {}).get(successor) or {}).items():
+                reasons = []
+                if not serving:
+                    reasons.append("no_registered_live_deployment")
+                if successor in unavailable_set:
+                    reasons.append("availability_zero")
+                if successor in retired_set:
+                    reasons.append("successor_retired")
+                if successor in alias_set:
+                    reasons.append("alias_not_deployment")
+                if successor in seen:
+                    reasons.append("duplicate_successor")
+                if rung_name != entry_effort:
+                    reasons.append("effort_mismatch")
+                if supported is not None and rung_name not in supported:
+                    reasons.append("unsupported_effort")
+                if (successor in media) != (tier in MEDIA_TIERS):
+                    reasons.append("family_mismatch")
+                if contract is None:
+                    reasons.append("missing_tier_contract")
+                elif evidence is not None:
+                    reasons.extend(contracts.verdict(contract, evidence.get(successor)) or [])
+                if floor is None or not dimensions:
+                    reasons.append("missing_tier_floor")
+                else:
+                    for dimension in dimensions:
+                        value = coordinate(rung, dimension)
+                        threshold = floor[dimension] if isinstance(floor, dict) else floor
+                        if value is None:
+                            reasons.append("missing_measure:" + dimension)
+                        elif value < threshold:
+                            reasons.append("below_floor:" + dimension)
+                reasons = list(dict.fromkeys(reasons))
+                split = split_cost({**rung, "effort": rung_name}, mix)
+                if successor in free_set:
+                    split = (0.0, 0.0, 0.0)
+                elif successor in measured_map:
+                    split = (float(measured_map[successor]) * (mix["in"] + mix["out"]), 0.0, 0.0)
+                elif successor in price_map:
+                    pin, pout = price_map[successor]
+                    split = (float(pin) * mix["in"], float(pout) * mix["out"], 0.0)
+                elif successor in score_sources:
+                    reasons.append("price_unmeasured")
+                fact = rate_map.get(successor) or {}
+                reliability = fact.get("rate") if isinstance(fact, dict) else None
+                if not isinstance(reliability, (int, float)) or isinstance(reliability, bool) or reliability <= 0:
+                    reliability = 1.0
+                rung_names.append(rung_name)
+                rung_entries.append(rung)
+                costs.append(split)
+                successes.append(float(reliability))
+                rung_bans.append(bool(reasons))
+                rung_reasons.append(reasons)
+                receipt["rungs"].append({"effort": rung_name, "price_usd": round(sum(split), 10),
+                                         "admissible": not reasons, "reasons": reasons})
+            if not rung_names:
+                receipt["reasons"] = ["no_measured_rungs"]
+                receipts.append(receipt)
+                continue
+            if floor is None or not dimensions:
+                receipt["reasons"] = ["missing_tier_floor"]
+                receipts.append(receipt)
+                continue
+            score_columns = {
+                dimension: [coordinate(rung, dimension) if coordinate(rung, dimension) is not None else -1e300
+                            for rung in rung_entries]
+                for dimension in dimensions
+            }
+            goal = optimize.Goal(
+                names=rung_names,
+                in_usd=[parts[0] for parts in costs],
+                reason_usd=[parts[2] for parts in costs],
+                out_usd=[parts[1] for parts in costs],
+                success=successes,
+                dims=score_columns,
+                floors={dimension: floor[dimension] if isinstance(floor, dict) else floor
+                        for dimension in dimensions},
+                banned=rung_bans,
+            )
+            selected = optimize.choose_one(successor, goal)
+            if selected is None:
+                receipt["reasons"] = list(dict.fromkeys(
+                    reason for reasons in rung_reasons for reason in reasons
+                )) or ["linear_program_infeasible"]
+            else:
+                chosen = rung_names[selected]
+                kept.append((successor, chosen))
+                seen.add(successor)
+                receipt.update({"action": "replaced", "selected_effort": chosen,
+                                "price_usd": round(sum(costs[selected]), 10), "reasons": []})
+            receipts.append(receipt)
+        if kept:
+            output[tier] = kept
+    if constraints is not None:
+        constraints.append({"program": "retirement_replacement", "router": router,
+                            "receipts": receipts})
+    return output, receipts
 
 def _score_spread(ladders: dict, dimensions) -> dict[str, float]:
     """Finest positive adjacent gap across all measured roster values."""
@@ -1428,6 +1582,9 @@ def routers(
     unavailable=(),
     quality_floors=None,
     effort_support=None,
+    retired_models=(),
+    replacements=None,
+    previous_tiers=None,
 ):
     """Map router name -> tier spec.
 
@@ -1479,24 +1636,6 @@ def routers(
         name: _reachable_tiers(name, tier_map, excluded)
         for name, tier_map in maps.items()
     }
-    if ladders and (floors or task_floors):
-        maps = {
-            name: derived_tiers(
-                name, tier_map, score_map(name), task_floors.get(name, floors) or {},
-                mix, allow, micro,
-                () if name == "auto-classify" else free_models,
-                caps=task_caps.get(name, caps),
-                gaps=gaps,
-                evidence=evidence,
-                anchors=(anchors or {}).get(name),
-                unavailable=unavailable,
-                constraints=constraints,
-                merged=merged,
-                quality_floors=quality_floors,
-                effort_support=effort_support,
-            )
-            for name, tier_map in maps.items()
-        }
     if ladders:
         maps = {
             name: grow(
@@ -1520,6 +1659,66 @@ def routers(
                     for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
                 },
                 quality_floors=quality_floors,
+            )
+            for name, tier_map in maps.items()
+        }
+    if retired_models or replacements:
+        retained_maps = {}
+        previous = previous_tiers or {}
+        retired_set = set(retired_models or ())
+        for router_name, tier_map in maps.items():
+            for tier, entries in (previous.get(router_name) or {}).items():
+                retired_entries = [entry for entry in entries if entry[0] in retired_set]
+                if retired_entries:
+                    current = tier_map.setdefault(tier, [])
+                    current[:] = [entry for entry in current if entry[0] not in retired_set]
+                    current.extend(retired_entries)
+            router_floors = {}
+            linked_floors = task_floors.get(router_name) or {}
+            for tier, role in (TIER_FLOORS.get(router_name) or {}).items():
+                axes = _canonical(TIER_DIMENSIONS.get(router_name, {}).get(tier), merged)
+                anchor = (anchors or {}).get(router_name, {}).get(role)
+                if not isinstance(anchor, dict):
+                    anchor = linked_floors.get(role)
+                if isinstance(anchor, dict) and axes and set(axes) <= set(anchor):
+                    router_floors[tier] = {axis: anchor[axis] for axis in axes}
+                elif tier in linked_floors and isinstance(linked_floors[tier], dict):
+                    router_floors[tier] = {axis: linked_floors[tier][axis]
+                                           for axis in axes if axis in linked_floors[tier]}
+                elif role in (floors or {}) and (not axes or not linked_floors):
+                    router_floors[tier] = (floors or {})[role]
+            planned, receipts = replace_retired_in_tiers(
+                tier_map, replacements or {}, retired=retired_set,
+                floors={router_name: router_floors}, ladders=score_map(router_name),
+                unavailable=unavailable, effort_support=effort_support,
+                router=router_name, evidence=evidence, contracts_by_tier=TIER_CONTRACTS,
+                quality_floors=quality_floors, mix=mix, free_models=free_models,
+                prices=prices, measured=measured, scored_via=scored_via,
+                specialized=specialized, constraints=constraints, merged=merged,
+            )
+            retained_maps[router_name] = planned
+            if gaps is not None:
+                gaps.extend({"router": router_name, "tier": receipt.get("tier"),
+                             "retired": receipt.get("retired"), "successor": receipt.get("successor"),
+                             "reasons": receipt.get("reasons", []),
+                             "reason": "retirement_replacement"}
+                            for receipt in receipts if receipt.get("action") not in ("replaced", "already_member"))
+        maps = retained_maps
+    if ladders and (floors or task_floors):
+        maps = {
+            name: derived_tiers(
+                name, tier_map, score_map(name), task_floors.get(name, floors) or {},
+                mix, allow, micro,
+                () if name == "auto-classify" else free_models,
+                caps=task_caps.get(name, caps),
+                gaps=gaps,
+                evidence=evidence,
+                anchors=(anchors or {}).get(name),
+                unavailable=unavailable,
+                constraints=constraints,
+                merged=merged,
+                quality_floors=quality_floors,
+                effort_support=effort_support,
             )
             for name, tier_map in maps.items()
         }

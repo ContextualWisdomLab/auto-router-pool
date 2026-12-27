@@ -17,20 +17,26 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
-from typing import AbstractSet
 import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import AbstractSet
 
 from . import jsonstore
 from .extra_catalogs import litellm_container, retired_names
 from .limits import is_router
-from .pool import MIN_INPUT_TOKENS, batch_models, card_declares_free, decision_models, input_window
+from .pool import (
+    MIN_INPUT_TOKENS,
+    batch_models,
+    card_declares_free,
+    decision_models,
+    input_window,
+)
 
 MARKER = "auto_pool_quarantined"
 TRIAGE_MARKER = "auto_pool_triage_blocked"
@@ -458,23 +464,20 @@ BLOCKED_REASON_FIELD = "blocked_reason"
 # A 400 from LiteLLM's own model-block mechanism is not a structural withdrawal:
 # the deployment is blocked by the gateway, not rejected by the upstream. Such a
 # 400 does not fill blocked_reason and keeps existing behaviour.
-MODEL_BLOCK_400_MARKERS = (
+MODEL_BLOCK_400_MESSAGES = frozenset({
     "model is blocked",
     "deployment is blocked",
-    "blocked by",
-    "blocked model",
-)
+})
 
 
 def _is_model_block_400(error: str) -> bool:
-    """Whether a 400 comes from LiteLLM's own model-block mechanism.
+    """Recognize LiteLLM's exact own-block diagnostic, never an ID substring.
 
-    An upstream rejection of the model id itself (``model not found``,
-    ``unexpected model name format``) is structural; a gateway block of the
-    deployment is not, and must not be treated as a removal target.
+    ``deployment_health_detail`` returns LiteLLM's diagnostic text but not the
+    HTTP status. Only complete, known gateway messages are exempted; a phrase
+    embedded in an upstream error or model name is not enough.
     """
-    text = (error or "").lower()
-    return any(marker in text for marker in MODEL_BLOCK_400_MARKERS)
+    return (error or "").strip().lower() in MODEL_BLOCK_400_MESSAGES
 
 
 # An upstream that refuses the *model id itself* is not a flaky deployment: the
@@ -497,11 +500,10 @@ STRUCTURE_ERRORS = (
 def structure_error(error: str) -> bool:
     """Whether an upstream answer says the model id itself is unusable.
 
-    A 400 from LiteLLM's own model-block mechanism is not structural: the
-    deployment is blocked by the gateway, not rejected by the upstream. Such a
-    400 does not fill ``blocked_reason`` and keeps existing behaviour.
+    Exact LiteLLM own-block diagnostics are not structural. Other text is
+    matched case-insensitively against the upstream permanent-rejection list.
     """
-    text = (error or "").lower()
+    text = (error or "").strip().lower()
     if _is_model_block_400(text):
         return False
     return any(marker in text for marker in STRUCTURE_ERRORS)
@@ -532,6 +534,11 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
         if row.get("model_name") in managed:
             grouped.setdefault(row["model_name"], []).append(row)
 
+    simulated_blocks: set[str] = set()
+    block_owners = (
+        MARKER, TRIAGE_MARKER, BUDGET_MARKER, LIVE_FAILURE_MARKER,
+        CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
+    )
     for name in sorted(grouped):
         if in_use is not None and name in in_use:
             # It answered real traffic this window, so a probe cannot call it
@@ -545,45 +552,89 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                 continue
             state, error = health(deployment)
             if state == "ok":
-                # A recovered deployment clears its structural block and its
-                # blocked_reason so it is not excluded after reload (P1).
-                if info.get(MARKER) or row.get("model_name") in operator_bans:
+                if (
+                    row.get("model_name") in operator_bans
+                    or any(info.get(marker) for marker in block_owners)
+                ):
                     continue
                 if not info.get(STRUCTURE_MARKER):
                     continue
                 if apply:
-                    client.post("/model/unblock", {"model_id": deployment})
-                    # P1: clear the structural marker and the blocked_reason so
-                    # the deployment is not excluded after reload. Use None to
-                    # clear the field rather than a sentinel value; patch
-                    # failures are reported but do not abort the recovery.
-                    patch: dict = {STRUCTURE_MARKER: False}
-                    patch[BLOCKED_REASON_FIELD] = None
-                    patch_result = client.patch(
-                        f"/model/{deployment}/update",
-                        {"model_info": patch},
-                    )
-                    if patch_result.get("error_status") is not None:
+                    unblock = client.post("/model/unblock", {"model_id": deployment})
+                    if unblock.get("error_status") is not None:
                         actions.append({
                             "model": name, "deployment": deployment,
                             "action": "failed",
-                            "detail": f"metadata_{patch_result['error_status']}",
+                            "detail": f"unblock_{unblock['error_status']}",
+                        })
+                        continue
+                    patch_result = client.patch(
+                        f"/model/{deployment}/update",
+                        {"model_info": {STRUCTURE_MARKER: False, BLOCKED_REASON_FIELD: ""}},
+                    )
+                    if patch_result.get("error_status") is not None:
+                        rollback = client.post("/model/block", {"model_id": deployment})
+                        rollback_error = rollback.get("error_status")
+                        actions.append({
+                            "model": name, "deployment": deployment,
+                            "action": "failed",
+                            "detail": f"metadata_{patch_result['error_status']};" + (
+                                "block_rolled_back" if rollback_error is None
+                                else f"rollback_{rollback_error}"
+                            ),
+                        })
+                        continue
+                    readback = (
+                        client.get("/model/info")
+                        if callable(getattr(client, "get", None))
+                        else {"error_status": "readback_unavailable"}
+                    )
+                    read_rows = readback.get("data") if isinstance(readback, dict) else None
+                    if isinstance(readback, dict) and readback.get("error_status") is not None:
+                        read_rows = None
+                    matches = [
+                        (item.get("model_info") or {}) for item in read_rows or []
+                        if isinstance(item, dict)
+                        and (item.get("model_info") or {}).get("id") == deployment
+                    ] if isinstance(read_rows, list) else []
+                    verified = bool(matches) and all(
+                        model_info.get("blocked") is False
+                        and model_info.get(STRUCTURE_MARKER) is False
+                        and not model_info.get(BLOCKED_REASON_FIELD)
+                        for model_info in matches
+                    )
+                    if not verified:
+                        rollback = client.post("/model/block", {"model_id": deployment})
+                        rollback_error = rollback.get("error_status")
+                        actions.append({
+                            "model": name, "deployment": deployment,
+                            "action": "failed",
+                            "detail": "deployment_readback_mismatch;" + (
+                                "block_rolled_back" if rollback_error is None
+                                else f"rollback_{rollback_error}"
+                            ),
                         })
                         continue
                     info[STRUCTURE_MARKER] = False
-                    info["blocked"] = bool(info.get(MARKER))
-                    info.pop(BLOCKED_REASON_FIELD, None)
+                    info[BLOCKED_REASON_FIELD] = ""
+                    info["blocked"] = False
                 actions.append({"model": name, "deployment": deployment,
                                 "action": "cleared", "reason": "structure_recovered"})
                 continue
             if state != "unhealthy" or not structure_error(error):
                 continue
-            if info.get(STRUCTURE_MARKER):
+            if (
+                info.get("blocked")
+                or row.get("model_name") in operator_bans
+                or any(info.get(marker) for marker in block_owners)
+                or info.get(STRUCTURE_MARKER)
+            ):
                 continue
             others = [
                 other for other in group
                 if other is not row
                 and not (other.get("model_info") or {}).get("blocked")
+                and str((other.get("model_info") or {}).get("id") or "") not in simulated_blocks
             ]
             if not others:
                 actions.append({"model": name, "deployment": deployment,
@@ -604,11 +655,9 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                     f"/model/{deployment}/update",
                     {"model_info": patch},
                 )
-                # P2: Handle a failed metadata patch after a successful block.
                 if patch_result.get("error_status") is not None:
                     rollback = client.post("/model/unblock", {"model_id": deployment})
                     rollback_error = rollback.get("error_status")
-                    info["blocked"] = rollback_error is not None
                     actions.append({
                         "model": name, "deployment": deployment,
                         "action": "failed",
@@ -618,11 +667,10 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                         ),
                     })
                     continue
-                # A preview leaves the row alone: the flags are the gateway's
-                # state, and only a written block may claim them.
                 info["blocked"] = True
                 info[STRUCTURE_MARKER] = True
                 info[BLOCKED_REASON_FIELD] = patch[BLOCKED_REASON_FIELD]
+            simulated_blocks.add(str(deployment))
             actions.append({
                 "model": name, "deployment": deployment,
                 "action": "blocked", "reason": "upstream_model_rejected",
@@ -1045,7 +1093,8 @@ def recent_traffic(
     cutoff = current - timedelta(minutes=window_minutes)
     entries = None
     if use_db:
-        from .spend_logs import fetch, recent as recent_rows
+        from .spend_logs import fetch
+        from .spend_logs import recent as recent_rows
 
         rows = fetch(days=1, limit=2000, mode="traffic")
         if rows is not None:

@@ -321,6 +321,32 @@ def choose(
     return int(np.argmax(result.x))
 
 
+def choose_one(name: str, goal: Goal, *, report: dict | None = None) -> int | None:
+    """Solve one candidate's rung binaries under every measured admission row.
+
+    A tier fallback is a one-choice problem: ``x[rung]`` is one only for the
+    selected effort, rung availability and capability constrain those columns,
+    and each quality coordinate contributes an independent floor inequality.
+    The primary objective is the exact per-run USD; callers can read the chosen
+    effort and receipt, never substitute another hand-picked rung after solve.
+    """
+    selected = choose(goal)
+    if report is not None:
+        report.update({
+            "model": name,
+            "admitted": selected is not None,
+            "reason": None if selected is not None else "infeasible",
+            "selected_effort": goal.names[selected] if selected is not None else None,
+            "price_usd": round(goal.expected()[selected], 10) if selected is not None else None,
+            "rungs": [
+                {"effort": effort, "price_usd": round(price, 10),
+                 "admissible": not goal.banned[index]}
+                for index, (effort, price) in enumerate(zip(goal.names, goal.expected()))
+            ],
+        })
+    return selected
+
+
 def quality_conflict(goal: Goal) -> dict:
     """Diagnose an irreducible quality conflict without returning a relaxed choice.
 

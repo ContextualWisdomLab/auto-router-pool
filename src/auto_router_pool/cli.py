@@ -20,42 +20,52 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import AbstractSet
 
-from . import aa
-from . import contracts
-from . import coverage
-from . import jsonstore
-from . import retirements
-from . import tool_sources
-from . import tool_verify
-from . import parameter_sources
-from . import operator_bans
-from . import quality_evidence
-from .assign import (
-    efficiency, place, unreliable,
-    require_role_optimizer, resolution, roles, schedule,
-    set_reasoning_multipliers, set_token_mix, traffic_mix,
+from . import (
+    aa,
+    contracts,
+    coverage,
+    jsonstore,
+    operator_bans,
+    parameter_sources,
+    quality_evidence,
+    retirements,
+    tool_sources,
+    tool_verify,
+    tuning,
 )
-from .psychometrics import link, load_base_form, scale_report
-from .plandiff import price_source, role_feasibility, tier_diff
-from . import tuning
-from .calibrate import calibrate as calibrate_effort, measure_limits
-from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
-from .limits import is_router as limits_is_router
-from .apply import apply as apply_changes
 from .apply import (
+    DECISION_CLASSIFIER,
     auto_fallback_edges,
     backup,
     classifier_drift,
-    context_drift,
-    suffix_drift,
     clear_auto_fallback,
+    context_drift,
+    effort_supports,
     ensure_tier_fallbacks,
     plan,
     routing_check,
     smoke,
+    suffix_drift,
     tier_integrity,
     validate,
 )
+from .apply import apply as apply_changes
+from .assign import (
+    efficiency,
+    place,
+    require_role_optimizer,
+    resolution,
+    roles,
+    schedule,
+    set_reasoning_multipliers,
+    set_token_mix,
+    traffic_mix,
+    unreliable,
+)
+from .calibrate import calibrate as calibrate_effort
+from .calibrate import measure_limits
+from .catalog import sync as sync_catalog
+from .catalog import sync_batch
 from .client import (
     Client,
     RegistryReader,
@@ -67,89 +77,102 @@ from .client import (
     probe_with_usage,
     verify_deployment,
 )
-from .apply import DECISION_CLASSIFIER, effort_supports
-from .catalog import sync as sync_catalog
-from .catalog import sync_batch
 from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
-from .limits import is_router, router_names as discover_router_names
+from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits, is_router
+from .limits import is_router as limits_is_router
+from .limits import router_names as discover_router_names
 from .maintenance import (
-    chat_only_transport_pass,
     case_normalize_pass,
+    chat_only_transport_pass,
     context_sync_pass,
+    cooldown_lookup,
     effort_suffix_pass,
+    exempt_router_cooldowns,
     health_report,
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
     rename_numeric_suffix_groups,
-    routing_suffix_pass,
-    router_metadata_pass,
-    exempt_router_cooldowns,
     repair_cooldowns,
-    cooldown_lookup,
+    router_metadata_pass,
+    routing_suffix_pass,
 )
 from .modality_benchmarks import load as load_modality_benchmarks
+from .plandiff import price_source, role_feasibility, tier_diff
 from .pool import (
     MIN_INPUT_TOKENS,
+    batch_models,
     changed_scores,
     chat_capable,
-    fingerprint,
-    flaky_deployments,
-    group_state,
-    input_window,
-    classifier_demand_rpm,
-    pick_classifier,
-    select_classifier,
-    pick_default,
-    pick_micro,
-    live_units,
-    unavailable_groups,
-    score_hashes,
-    stable_deployments,
-    batch_models,
     classifier_candidates,
+    classifier_demand_rpm,
     decision_candidates,
     decision_catalog,
     decision_models,
-    media_plan,
-    mode_report,
-    single_unit_groups,
     declared_free_models,
+    fingerprint,
+    flaky_deployments,
     free_gaps,
     free_models,
+    group_state,
+    input_window,
+    live_units,
+    media_plan,
+    mode_report,
+    pick_default,
+    pick_micro,
+    score_hashes,
+    select_classifier,
+    single_unit_groups,
+    stable_deployments,
+    unavailable_groups,
 )
+from .psychometrics import link, load_base_form, scale_report
 from .quarantine import (
     CLIPROXY_CREDENTIAL,
-    blocked_recovery_sweep,
     TRIAGE_MARKER,
+    blocked_recovery_sweep,
     budget_sweep,
     cliproxy_model_owners,
-    cliproxy_recovery_sweep,
     cliproxy_rate_limit_watch,
+    cliproxy_recovery_sweep,
+    decision_failure_stats_from_report,
+    failure_stats_from_report,
     heal_stuck_cliproxy_cooldowns,
+    health_many,
+    in_use_models,
+    live_failure_sweep,
     oauth_exhausted_deployment_ids,
     probe_cliproxy_cooldown,
     probe_cliproxy_oauth_quotas,
-    health_many,
-    in_use_models,
-    decision_failure_stats_from_report,
-    live_failure_sweep,
-    spend_failure_report,
-    failure_stats_from_report,
-    unhealthy_decision_groups,
     recent_routes,
     recent_traffic,
+    spend_failure_report,
+    unhealthy_decision_groups,
     verify_deployments,
 )
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
-    T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
-    enforced_contract, policies, publishable, redundant, replace_retired_in_tiers,
-    routers, survivor, task_anchor_gaps as missing_task_anchor_dimensions,
+    FRONTIER,
+    MIN_TIERS,
+    ROUTERS,
+    T_CODE,
+    T_OPS,
+    TASK_DIMENSIONS,
+    TIER_CONTRACTS,
+    TIER_DIMENSIONS,
+    TIER_FLOORS,
+    dimension_map,
+    enforced_contract,
+    policies,
+    publishable,
+    redundant,
+    routers,
+    survivor,
 )
+from .tiers import task_anchor_gaps as missing_task_anchor_dimensions
 
 
 def default_home() -> Path:
@@ -756,7 +779,7 @@ def csv(value) -> tuple[str, ...]:
     return tuple(part.strip() for part in (value or "").split(",") if part.strip())
 
 
-def required_env(settings: "Settings") -> list[str]:
+def required_env(settings: Settings) -> list[str]:
     """Only the LiteLLM admin key is mandatory; a catalogue proxy is optional."""
     return [name for name, value in (("LITELLM_MASTER_KEY", settings.key),) if not value]
 
@@ -1323,6 +1346,8 @@ def _run_locked(args, settings: Settings) -> int:
     try:
         retired_models = retirements.retired_now(settings.home)
         retirement_report = retirements.report(settings.home)
+        retirements.attach_replacements(retirement_report, rows, retired_models)
+        replacements = retirements.retirement_replacements(retirement_report)
     except (OSError, ValueError) as error:
         # Reading the ledger failed, which is not the same as "nothing is
         # retired": the undated legacy list may name models that must stay
@@ -2057,7 +2082,7 @@ def _run_locked(args, settings: Settings) -> int:
     removed_unavailable = set(removed_models) - live_groups
     unavailable = (
         unavailable_groups(rows, effective_cooled)
-        | set(retired_models)
+        | (set(retired_models) - set(replacements))
         | removed_unavailable
     )
     clock.mark("effort")
@@ -2387,6 +2412,9 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            retired_models=retired_models,
+            replacements=replacements,
+            previous_tiers=previous_tiers,
         )
         # A partial task-scale link can certify some dimensions but leave a
         # required construct unmeasured (for example an anchor inversion).
@@ -2432,6 +2460,9 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                retired_models=retired_models,
+                replacements=replacements,
+                previous_tiers=previous_tiers,
             )
             tier_gaps.extend(fallback_gaps)
             for router_name, missing in task_relaxed.items():
@@ -2458,6 +2489,13 @@ def _run_locked(args, settings: Settings) -> int:
         replan_path.touch()
         print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}, ensure_ascii=False))
         return 1
+    # Successor replacement is solved inside tiers.routers before its capability
+    # and availability membership compiler, using the enriched report above.
+    retirement_replacement_receipts = [
+        row for item in tier_constraints
+        if item.get("program") == "retirement_replacement"
+        for row in item.get("receipts") or ()
+    ]
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
     # deployment is a single point of failure, and `auto` has no separate
@@ -2475,36 +2513,6 @@ def _run_locked(args, settings: Settings) -> int:
         )
         for router, tier_map in router_map.items()
     }
-    # EOL 모델 배제 및 후계자 교체: 은퇴 모델이 라우팅 tiers에 있으면,
-    # 증거-자격 후계자(quality floor를 clearing하는 측정 모델)로 교체한다.
-    replacements = retirements.retirement_replacements(retirement_report)
-    if replacements and retired_models:
-        floor_by_role: dict[str, float] = {}
-        for role, chosen in (
-            ("budget", budget), ("primary", primary),
-            ("premium", premium),
-        ):
-            if chosen and len(chosen) > 2 and chosen[2] is not None:
-                floor_by_role[role] = chosen[2]
-        runner_up_tuple = assigned.get("runner_up")
-        if (
-            runner_up_tuple and len(runner_up_tuple) > 2
-            and runner_up_tuple[2] is not None
-        ):
-            floor_by_role["runner_up"] = runner_up_tuple[2]
-        router_map = {
-            router: replace_retired_in_tiers(
-                tier_map, replacements,
-                retired=retired_models,
-                floors={
-                    tier: floor_by_role[role]
-                    for tier, role in TIER_FLOORS.get(router, {}).items()
-                    if role in floor_by_role
-                },
-                ladders=candidates,
-            )
-            for router, tier_map in router_map.items()
-        }
     # ``auto`` is the chat router even though it carries the media tiers. A
     # measured plan that filled no text tier at all must not be written: the
     # patch would replace every chat tier with an image or video generator, and
@@ -2822,6 +2830,14 @@ def _run_locked(args, settings: Settings) -> int:
         "router_metadata": router_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
+        "retirement_replacements": retirement_replacement_receipts,
+        "tiers": {
+            router: {
+                tier: [{"model": model, "effort": effort} for model, effort in entries]
+                for tier, entries in tier_map.items()
+            }
+            for router, tier_map in router_map.items()
+        },
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
         # How each media tier was decided: the measured quality floor it applied

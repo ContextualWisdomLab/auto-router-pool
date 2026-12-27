@@ -816,6 +816,10 @@ class RefreshTest(unittest.TestCase):
         contexts.enter_context(mock.patch.object(cli.Settings, "from_env",
                                           return_value=cli.Settings(home=self.home, key="test")))
         contexts.enter_context(mock.patch.object(cli, "Client", return_value=self))
+        contexts.enter_context(mock.patch.object(cli.retirements, "retired_now", return_value=set()))
+        contexts.enter_context(mock.patch.object(cli.retirements, "report", return_value={
+            "expired": [], "scheduled": [], "deprecated": [],
+        }))
         contexts.enter_context(mock.patch.object(cli.aa, "get_variants", side_effect=self.variants))
         # The tick reads cooldown state from Redis and spend logs from
         # PostgreSQL; unit tests must never shell out to live containers, so
@@ -1176,6 +1180,96 @@ class RefreshTest(unittest.TestCase):
         with redirect_stdout(out):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
+
+    def test_refresh_enriches_retirements_and_replaces_before_contract_filtering(self):
+        retired = "retired-model"
+        successor = "pool-successor"
+        self.rows.append({"model_name": successor, "model_info": {
+            "id": successor, "max_input_tokens": 400000, "mode": "chat",
+            "tool_calling": {"status": "supported", "verified": True,
+                             "method": "tool_roundtrip"},
+            "output_modalities": ["text"], "supported_endpoints": ["chat"],
+            "reasoning_effort_levels": ["low", "medium", "high", "xhigh", "max"],
+        }})
+        self.rows.append({"model_name": retired, "model_info": {
+            "id": retired, "max_input_tokens": 400000, "mode": "chat",
+            "tool_calling": {"status": "supported", "verified": True,
+                             "method": "tool_roundtrip"},
+            "output_modalities": ["text"], "supported_endpoints": ["chat"],
+            "reasoning_effort_levels": ["low", "medium", "high", "xhigh", "max"],
+        }})
+        report = {"expired": [{"model": retired, "replacement": successor}],
+                  "scheduled": [], "deprecated": []}
+        self.home.joinpath("model-retirements.json").write_text(json.dumps({
+            "models": {retired: {"model": retired, "retires_at": "2020-01-01",
+                                 "replacement": successor}}
+        }))
+        cli.save_state(
+            self.state_path, "previous", {},
+            tiers={"auto": {cli.T_CODE: [(retired, "max")]}},
+        )
+        # The tier's floor is a measured construct vector, so the fixture needs
+        # a captured base form and task-bearing AA rows: aggregate scores alone
+        # cannot certify the code tier.
+        from auto_router_pool.psychometrics import capture
+        fields = dict(cli.TASK_DIMENSIONS)
+        scores = {"pool-primary": 60.0, "pool-budget": 30.0, retired: 30.0, successor: 60.0}
+
+        def with_tasks(name, *args, **kwargs):
+            score = scores.get(name, 30.0)
+            return {"max": {"index": score, "in": 1.0, "out": 2.0,
+                            "tasks": {field: score for field in fields.values()}}}, None
+
+        population = {name: {"max": {"index": score, "in": 1.0, "out": 2.0,
+                                     "tasks": {f: score for f in fields.values()}}}
+                      for name, score in scores.items()}
+        population.update({
+            name: {"max": {"tasks": {f: score for f in fields.values()}}}
+            for name, score in (("reference-a", 45.0), ("reference-b", 75.0))
+        })
+        (self.home / "auto-pool-score-base-form.json").write_text(
+            json.dumps(capture(population, fields)))
+        mock.patch.object(cli.aa, "get_variants", side_effect=with_tasks).start()
+        self.addCleanup(mock.patch.stopall)
+        original_routers = cli.routers
+        observed = {}
+
+        def retirements_attached(value, rows, names):
+            value["expired"][0]["replacement_registered"] = True
+
+        def inspect_plan(*args, **kwargs):
+            observed["unavailable"] = set(kwargs.get("unavailable", ()))
+            observed["evidence"] = kwargs.get("evidence")
+            observed["floors"] = kwargs.get("floors")
+            observed["task_floors"] = kwargs.get("task_floors")
+            return original_routers(*args, **kwargs)
+
+        with mock.patch.object(cli.retirements, "report", return_value=report), \
+             mock.patch.object(cli.retirements, "retired_now", return_value={retired}), \
+             mock.patch.object(cli.retirements, "attach_replacements", side_effect=retirements_attached) as attach, \
+             mock.patch.object(cli, "routers", side_effect=inspect_plan), \
+             mock.patch.object(cli, "roles", wraps=cli.roles):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 0, output)
+        attach.assert_called_once()
+        self.assertNotIn(retired, observed["unavailable"])
+        self.assertTrue(observed["floors"])
+        plan = output["retirement_replacements"]
+        if not any(item["action"] in ("replaced", "already_member")
+                   and item["successor"] == successor for item in plan):
+            print("replacement receipts:", plan)
+            print("role floors:", observed.get("floors"))
+            print("task floors:", observed.get("task_floors"))
+        self.assertTrue(any(item["action"] in ("replaced", "already_member")
+                            and item["successor"] == successor for item in plan))
+        self.assertNotIn(retired, [item["model"] for item in
+                                   output["tiers"]["auto"][cli.T_CODE]])
+        self.assertIn(successor, [item["model"] for item in
+                                  output["tiers"]["auto"][cli.T_CODE]])
+        self.assertTrue(any(
+            item.get("reason") == "retirement_replacement"
+            for item in output["tier_gaps"]
+        ) is False)
 
     def test_an_in_place_cache_upgrade_is_reported_apart_from_refetches(self):
         """A schema upgrade costs no fetch, so it is not counted as a refetch."""
@@ -1905,7 +1999,8 @@ class OAuthStateTest(unittest.TestCase):
 
 class OAuthQuotaStateSeparationTest(unittest.TestCase):
     def test_oauth_quota_observation_persists_independently_of_state_fingerprint(self):
-        import json, tempfile
+        import json
+        import tempfile
         from unittest import mock
         with tempfile.TemporaryDirectory() as home:
             home_path = Path(home)
