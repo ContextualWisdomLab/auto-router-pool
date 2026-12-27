@@ -96,6 +96,7 @@ def _declared(info: dict) -> dict:
         "mode": info.get("mode"),
         "endpoints": list(info.get("supported_endpoints") or []),
         "output_modalities": info.get("output_modalities"),
+        "vision": contracts.supports_vision(info),
         "tools": contracts.tool_status(info),
         "advertised_tools": info.get("supports_function_calling"),
     }
@@ -437,6 +438,7 @@ def evidence(receipt: dict) -> dict:
         ].append({
             "deployment": item.get("deployment"),
             "blocked": bool(item.get("blocked")),
+            "vision": bool(declared.get("vision")),
             "operations": operations,
             "tools": resolved,
             "advertised_tools": advertised,

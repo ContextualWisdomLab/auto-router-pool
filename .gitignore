@@ -13,3 +13,4 @@ auto-pool-before-*.json
 *.lock
 *.log
 .env
+.coverage
