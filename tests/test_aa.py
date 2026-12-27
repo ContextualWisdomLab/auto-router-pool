@@ -202,6 +202,55 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(cache["brand-2-sol"]["variants"]["low"]["tasks"], {"calendarBench": 0.5})
         self.assertTrue(aa.cache_complete(cache))
 
+    def test_listed_unscored_refetch_settles_upgrade_debt_without_repeating(self):
+        cache = {"brand-2-sol": {"schema": 6, "fetched": 10,
+                                 "variants": {"max": {
+                                     "index": 40, "numeric": {"intelligenceIndex": 40}}}}}
+        calls = []
+
+        def unscored(url):
+            calls.append(url)
+            return page([{"slug": "brand-2-sol"}])
+
+        first = aa.refresh_stale(cache, fetch=unscored)
+        self.assertNotIn("upgraded_from", cache["brand-2-sol"])
+        self.assertIn("unscored_at", cache["brand-2-sol"])
+        self.assertFalse(aa.cache_complete(cache))
+        second = aa.refresh_stale(cache, fetch=unscored)
+        self.assertEqual((first, second), (1, 0))
+        self.assertEqual(calls, [aa.DEFAULT_BASE + "brand-2-sol"])
+        self.assertEqual(aa.get_variants("brand-2-sol", cache, fetch=lambda _: self.fail("not due")),
+                         ({}, "aa_unscored"))
+
+    def test_unscored_renamed_target_settles_the_alias_upgrade_debt(self):
+        from unittest.mock import patch
+
+        alias, canonical = "brand-2-sol-extra", "brand-2-sol"
+        cache = {alias: {"schema": 6, "fetched": 10,
+                        "variants": {"max": {"index": 40,
+                                              "numeric": {"intelligenceIndex": 40}}},
+                        "resolved_slug": canonical}}
+        calls = []
+
+        def unscored(url):
+            calls.append(url)
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            if url.endswith("/sitemap.xml"):
+                return f"<urlset><url><loc>{aa.DEFAULT_BASE}{canonical}</loc></url></urlset>"
+            return page([{"slug": canonical}])
+
+        with patch.dict(aa._index_cache, clear=True), patch.dict(aa._resolved, {}, clear=True):
+            first = aa.refresh_stale(cache, fetch=unscored)
+            self.assertNotIn("upgraded_from", cache[alias])
+            self.assertIn("unscored_at", cache[alias])
+            second = aa.refresh_stale(cache, fetch=unscored)
+        self.assertEqual((first, second), (1, 0))
+        self.assertEqual(calls.count(aa.DEFAULT_BASE + alias), 1)
+        self.assertEqual(calls.count(aa.DEFAULT_BASE + canonical), 1)
+        self.assertEqual(aa.get_variants(alias, cache, fetch=lambda _: self.fail("not due")),
+                         ({}, "aa_unscored"))
+
     def test_schema_six_debt_keeps_its_place_in_the_bounded_queue(self):
         cache = {f"model-{n}": {"schema": 6, "fetched": n, "variants": {"max": {"index": 1}}}
                  for n in range(aa.UPGRADE_REFETCH_PER_TICK + 1)}
@@ -860,6 +909,55 @@ class WithdrawnEntryCompletenessTest(unittest.TestCase):
         cache = self.cache()
         aa.refresh_stale(cache, fetch=fetch)
         self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertFalse(aa.cache_complete(cache))
+
+    def test_confirmed_withdrawal_after_unscored_page_completes_capture(self):
+        from auto_router_pool import psychometrics
+
+        dimensions = {"code": "livecodebench", "calendar": "calendarBench"}
+        cache = self.cache()
+        withdrawn = cache["withdrawn-model"]
+        withdrawn["schema"] = aa.CACHE_SCHEMA
+        withdrawn["upgraded_from"] = aa.CACHE_SCHEMA - 1
+        withdrawn["unscored_at"] = time.time() - 1
+        withdrawn["unscored_base"] = aa.site_root(aa.DEFAULT_BASE)
+        withdrawn["variants"] = {"max": {"index": 40,
+                                          "tasks": {"livecodebench": 0.5}}}
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            return self.fetch(404)(url)
+
+        aa.refresh_stale(cache, fetch=fetch)
+        self.assertEqual(withdrawn["absent_schema"], aa.CACHE_SCHEMA)
+        self.assertEqual([url for url in calls if not url.endswith("/sitemap.xml")],
+                         [aa.DEFAULT_BASE + "withdrawn-model"])
+        self.assertNotIn("unscored_at", withdrawn)
+        self.assertTrue(aa.cache_complete(cache))
+        form, status = psychometrics.load_base_form(
+            None, {slug: entry.get("variants") or {} for slug, entry in cache.items()},
+            dimensions, complete=aa.cache_complete(cache),
+        )
+        self.assertEqual(status, "captured")
+        self.assertEqual(form["observed"]["code"],
+                         {"withdrawn-model": 0.5, "brand-2-sol": 0.81})
+
+    def test_unreadable_sitemap_keeps_unscored_capture_blocked(self):
+        cache = self.cache()
+        entry = cache["withdrawn-model"]
+        entry["schema"] = aa.CACHE_SCHEMA
+        entry["unscored_at"] = time.time() - 1
+        entry["unscored_base"] = aa.site_root(aa.DEFAULT_BASE)
+
+        def unavailable(url):
+            if url.endswith("/sitemap.xml"):
+                raise OSError("offline")
+            raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+
+        variants, error = aa.get_variants("withdrawn-model", cache, fetch=unavailable, force=True)
+        self.assertEqual((variants, error), ({}, "fetch_error"))
+        self.assertIn("unscored_at", entry)
+        self.assertNotIn("absent_schema", entry)
         self.assertFalse(aa.cache_complete(cache))
 
     def test_republished_page_clears_the_absence_mark(self):

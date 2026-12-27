@@ -753,13 +753,19 @@ def get_variants(
                 _resolved[slug] = target
                 cache[slug] = {**cache[target], "resolved_slug": target}
             if failure == "aa_unscored":
+                if isinstance(entry, dict):
+                    entry.pop("upgraded_from", None)
                 target_entry = cache.get(target)
                 if isinstance(target_entry, dict):
                     if not target_entry.get("variants") and isinstance(entry, dict):
                         cache[slug] = {**entry, "resolved_slug": target,
                                        "unscored_at": time.time(), "unscored_base": root}
                     else:
-                        cache[slug] = {**target_entry, "resolved_slug": target}
+                        alias_entry = {**target_entry, "resolved_slug": target,
+                                       "unscored_at": target_entry.get("unscored_at", time.time()),
+                                       "unscored_base": target_entry.get("unscored_base", root)}
+                        alias_entry.pop("upgraded_from", None)
+                        cache[slug] = alias_entry
                 return {}, failure
             if failure == "no_aa_entry":
                 return {}, failure
@@ -797,6 +803,8 @@ def get_variants(
                 entry["absent_fetched"] = time.time()
                 entry["absent_base"] = root
                 entry.pop("upgraded_from", None)
+                entry.pop("unscored_at", None)
+                entry.pop("unscored_base", None)
                 entry.pop("resolved_slug", None)
                 entry.pop("resolved_to", None)
         return {}, "aa_ambiguous" if note == "ambiguous" else "no_aa_entry"
@@ -813,6 +821,7 @@ def get_variants(
                 cache[slug] = entry
             entry["unscored_at"] = time.time()
             entry["unscored_base"] = site_root(base)
+            entry.pop("upgraded_from", None)
         return {}, ("aa_unscored" if listed else "no_aa_entry")
     refreshed = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
