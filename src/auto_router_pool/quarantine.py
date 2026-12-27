@@ -772,6 +772,7 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
     """
     actions: list[dict] = []
     pending: dict = {}
+    other_owned: dict[str, dict] = {}
     delays = (
         VERIFY_DELAYS
         if verify_delays is None and isinstance(getattr(client, "base", None), str)
@@ -814,18 +815,23 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
 
     for deployment, receipt in list(pending.items()):
         name = receipt["model"]
-        info = next((
-            row["model_info"] for row in rows if row.get("model_name") == name
-            and (row.get("model_info") or {}).get("id") == deployment
-        ), {"id": deployment})
+        matches = [
+            row for row in rows
+            if (row.get("model_info") or {}).get("id") == deployment
+        ]
+        if len(matches) == 1 and isinstance(matches[0].get("model_name"), str):
+            name = matches[0]["model_name"]
+        info = matches[0]["model_info"] if len(matches) == 1 else {"id": deployment}
         # A prior blocked snapshot also contradicts an all-negative readback.
         # Otherwise "not blocked", "unowned" and "absent" need a full window.
         observed = readback(name, deployment, lambda seen: seen.get("blocked") and (
             seen.get(MARKER) or _other_block(seen)
         ), _ABSENT, consistent=_recovery_state)
-        if info.get("blocked") and (observed is _ABSENT or (
-            observed is not None and not observed.get("blocked")
-        )):
+        if observed is not None and (
+            info.get("blocked") and (observed is _ABSENT or not observed.get("blocked"))
+            or any(info.get(marker) and not observed.get(marker)
+                   for marker in (MARKER, *_other_block_markers()))
+        ):
             observed = None
         if observed is _ABSENT:
             # Deleted from the registry: there is no block left to undo.
@@ -837,6 +843,8 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                 client, name, info, observed, retry_marker=False, delays=delays,
                 sleep=sleep, durable=True,
             )
+        if resolution == "unresolved;other_block_owner" and observed is not None:
+            other_owned[deployment] = dict(observed)
         action = "failed"
         if resolution in _RESOLVED_QUARANTINE:
             if finish(deployment):
@@ -850,29 +858,51 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
 
     for name in sorted(set(names)):
         group = [row for row in rows if row["model_name"] == name]
+        if not apply:
+            group = [{**row, "model_info": dict(row.get("model_info") or {})} for row in group]
         if not group:
             continue
         for row in group:
             info = row.get("model_info") or {}
             deployment = info.get("id")
-            if deployment in pending:
+            if deployment in pending and deployment not in other_owned:
                 continue
             if not (info.get(TRIAGE_MARKER) and deployment and health):
                 continue
             if health(deployment) != "ok":
                 continue
-            still_blocked = any(info.get(marker) for marker in (
-                MARKER, BUDGET_MARKER, LIVE_FAILURE_MARKER, CLIPROXY_MANUAL_BLOCK,
-            ))
+            still_blocked = any(
+                info.get(marker) or other_owned.get(deployment, {}).get(marker)
+                for marker in (MARKER, *_other_block_markers()) if marker != TRIAGE_MARKER
+            )
             if apply:
                 if not still_blocked:
-                    result = client.post("/model/unblock", {"model_id": deployment})
-                    if result.get("error_status") is not None:
+                    error = _write_error(client.post, "/model/unblock", {"model_id": deployment})
+                    if error:
+                        actions.append({"model": name, "deployment": deployment,
+                                        "action": "failed", "detail": f"unblock_{error}"})
                         continue
-                client.patch(
-                    f"/model/{deployment}/update",
+                    if deployment in pending:
+                        observed = readback(
+                            name, deployment,
+                            lambda seen: not seen.get("blocked") and seen.get(TRIAGE_MARKER)
+                            and not any(seen.get(marker) for marker in (MARKER, *_other_block_markers())
+                                        if marker != TRIAGE_MARKER),
+                        )
+                        if (observed is None or observed.get("blocked") or not observed.get(TRIAGE_MARKER)
+                                or any(observed.get(marker) for marker in (MARKER, *_other_block_markers())
+                                       if marker != TRIAGE_MARKER)):
+                            actions.append({"model": name, "deployment": deployment,
+                                            "action": "failed", "detail": "unblock_unconfirmed"})
+                            continue
+                error = _write_error(
+                    client.patch, f"/model/{deployment}/update",
                     {"model_info": {TRIAGE_MARKER: False}},
                 )
+                if error:
+                    actions.append({"model": name, "deployment": deployment,
+                                    "action": "failed", "detail": f"metadata_{error}"})
+                    continue
             info[TRIAGE_MARKER] = False
             info["blocked"] = still_blocked
             actions.append({
@@ -1042,7 +1072,8 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                                                   and (seen.get(MARKER) or _other_block(seen))),
                                 consistent=_recovery_state,
                             )
-                        if block_error and observed is not None and not observed.get("blocked"):
+                        if (recovery_path is not None and observed is not None
+                                and not observed.get("blocked")):
                             actions.append({**record, "detail": f"{problem};unresolved;readback_unconverged"})
                             continue
                         resolution = _rollback_quarantine(
