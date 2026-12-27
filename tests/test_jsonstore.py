@@ -61,6 +61,29 @@ class WriteTest(unittest.TestCase):
             self.assertTrue(jsonstore.write_atomic(path, {"a": 1}))
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
 
+    def test_mode_preservation_failure_closes_the_temporary_file(self):
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "state.json"
+            path.write_text("{}\n")
+            fd, handle = None, None
+            original_fdopen = os.fdopen
+
+            def track_fdopen(open_fd, *args, **kwargs):
+                nonlocal fd, handle
+                fd = open_fd
+                handle = original_fdopen(open_fd, *args, **kwargs)
+                return handle
+
+            with patch.object(jsonstore.os, "fdopen", side_effect=track_fdopen), \
+                    patch.object(jsonstore.os, "chmod", side_effect=OSError("read-only fs")):
+                self.assertFalse(jsonstore.write_atomic(path, {"a": 1}))
+            self.assertIsNotNone(handle)
+            self.assertTrue(handle.closed)
+            self.assertFalse(os.path.exists(path.with_name(path.name + ".tmp")))
+
     def test_new_state_file_obeys_the_process_umask(self):
         import os
         import stat

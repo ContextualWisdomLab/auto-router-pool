@@ -49,9 +49,9 @@ def write_atomic(path: Path, data) -> bool:
         return False
     try:
         try:
-            if mode is not None:
-                os.chmod(temporary, mode)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                if mode is not None:
+                    os.chmod(temporary, mode)
                 json.dump(data, handle, indent=1, sort_keys=True)
                 handle.write("\n")
             os.replace(temporary, path)
