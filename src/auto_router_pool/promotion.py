@@ -157,7 +157,10 @@ def promote(client, plan: dict, read, write, restore) -> dict:
     }
 
 
-_FRACTION = re.compile(r"(?<=[0-9]{2}:[0-9]{2}:[0-9]{2})[.,]([0-9]+)")
+# The fraction belongs to the time of day: ``HH:MM:SS`` must follow the date-time
+# separator. A character before ``HH`` that is a sign or a digit means the
+# ``HH:MM:SS`` is a UTC offset (``+01:00:00``), whose fraction is not accepted.
+_FRACTION = re.compile(r"(?<=[^-+0-9][0-9]{2}:[0-9]{2}:[0-9]{2})[.,]([0-9]+)")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Failure causes in the one order a receipt reports them, so a reason string
 # never depends on which check ran first or on input order.
@@ -173,8 +176,13 @@ def _instant(value) -> Fraction:
     microseconds, so ``.0000001Z`` and ``.0000009Z`` collapsed to one instant on
     3.11+ and were refused on 3.10. Parsing the fraction here makes the order of
     two starts, and their order against ``promoted_at``, identical on every
-    supported Python. A missing value, a missing UTC offset, or a fraction in
-    any position other than extended ``HH:MM:SS.f`` raises ``ValueError``.
+    supported Python. The accepted grammar is an ISO date and time, an optional
+    fraction of the time-of-day second (``.`` or ``,`` and digits, extended
+    ``HH:MM:SS.f`` only), and a UTC offset that is ``Z`` or ``+/-HH:MM`` with
+    optional whole ``:SS``. A fraction of the offset (``+01:00:00.5``) is not
+    read as a fraction of the time, which would shift the instant by the offset's
+    seconds; it is refused. A missing value, a missing UTC offset, or a fraction
+    in any other position raises ``ValueError``.
     """
     if not isinstance(value, str):
         raise ValueError("timestamp_missing")

@@ -3,6 +3,8 @@ import random
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 
 from auto_router_pool import promotion
@@ -385,6 +387,74 @@ class ScheduledReceiptTest(unittest.TestCase):
                 )
                 self.assertFalse(result["verified"])
                 self.assertEqual(result["reason"], "scheduled_start_invalid")
+
+    def test_a_fraction_inside_the_utc_offset_is_an_invalid_start(self):
+        # 10:01:00+01:00:00.5 is 09:00:59.5Z. Reading ".5" as a fraction of the
+        # time of day and "+01:00:00" as the offset gave 09:01:00.5Z, one second
+        # late, which moved a run across the promotion boundary.
+        promoted = "2026-12-06T09:01:00Z"
+        for bad in ("2026-12-06T10:01:00+01:00:00.5",
+                    "2026-12-06T10:01:00-01:00:00,5",
+                    "2026-12-06T10:01:00.5+01:00:00.5",
+                    "2026-12-06T10:01:00Z.5"):
+            with self.subTest(started_at=bad):
+                result = promotion.scheduled_receipt(
+                    [self.receipt(started_at=bad), self.receipt()],
+                    plan(promoted_at=promoted),
+                )
+                self.assertFalse(result["verified"])
+                self.assertEqual(result["reason"], "scheduled_start_invalid")
+                self.assertIsNone(result["receipt"])
+                with self.assertRaisesRegex(
+                    promotion.PromotionError, "promotion_start_invalid"
+                ):
+                    promotion.validate_plan(plan(promoted_at=bad))
+
+    def test_an_offset_with_whole_seconds_is_read_exactly(self):
+        # Offset seconds are part of the grammar: 10:01:00+01:00:30 is 09:00:30Z.
+        early = self.receipt(started_at="2026-12-06T10:01:00+01:00:30",
+                             exit_status=1)
+        late = self.receipt(started_at="2026-12-06T09:00:31Z")
+        for order in ((early, late), (late, early)):
+            result = promotion.scheduled_receipt(
+                list(order), plan(promoted_at="2026-12-06T09:00:30Z")
+            )
+            self.assertFalse(result["verified"])
+            self.assertEqual(result["reason"], "exit_status")
+            self.assertEqual(result["receipt"], early)
+
+    def test_the_instant_matches_an_independent_calculation(self):
+        # The oracle is integer arithmetic on the fields that built the text, not
+        # a second parse of it: whole UTC seconds plus the fraction as a ratio.
+        rng = random.Random(1028)
+        for _ in range(300):
+            wall = datetime(2026, rng.randint(1, 12), rng.randint(1, 28),
+                            rng.randint(0, 23), rng.randint(0, 59),
+                            rng.randint(0, 59))
+            digits = "".join(rng.choice("0123456789")
+                             for _ in range(rng.randint(0, 12)))
+            text = wall.isoformat()
+            if digits:
+                text += rng.choice(".,") + digits
+            if rng.random() < 0.2:
+                text += "Z"
+                offset = 0
+            else:
+                sign = rng.choice((1, -1))
+                hours, minutes, seconds = (rng.randint(0, 23), rng.randint(0, 59),
+                                           rng.randint(0, 59))
+                text += "%s%02d:%02d" % ("+" if sign > 0 else "-", hours, minutes)
+                if rng.random() < 0.5:
+                    text += ":%02d" % seconds
+                else:
+                    seconds = 0
+                offset = sign * (hours * 3600 + minutes * 60 + seconds)
+            local = int((wall - datetime(1970, 1, 1)).total_seconds())
+            expected = Fraction(local - offset)
+            if digits:
+                expected += Fraction(int(digits), 10 ** len(digits))
+            with self.subTest(text=text):
+                self.assertEqual(promotion._instant(text), expected)
 
     def test_a_malformed_receipt_row_fails_closed_in_any_position(self):
         good = self.receipt()

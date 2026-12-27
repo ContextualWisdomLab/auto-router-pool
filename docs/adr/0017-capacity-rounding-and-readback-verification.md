@@ -70,7 +70,9 @@ something other than the evidence:
   as a rational number and added to the whole-second UTC value, so ordering and
   the comparison against `promoted_at` are the same on every supported Python.
   A fraction is accepted only in extended `HH:MM:SS` form after `.` or `,`; any
-  other fraction notation is an unreadable start, never a guess.
+  other fraction notation is an unreadable start, never a guess. This includes a
+  fraction of the UTC offset (`+01:00:00.5`): it is refused rather than read as
+  a fraction of the time of day, which would move the instant by one second.
 - An unreadable `started_at` on a scheduled row is `scheduled_start_invalid`. A
   scheduled row that is not an object, or a receipt collection that is not
   iterable, is `scheduled_receipt_invalid`. Both fail closed with no receipt,
