@@ -687,3 +687,16 @@ resets CLIProxyAPI, `--maintenance --apply` touches `auto-pool-replan-pending`
 and `--watch` bypasses its fingerprint skip so recovered models re-enter the
 pool automatically on the very next tick. Keep `~/auto-router-pool` checked out
 on `main` so cron (`scripts/gateway-task.sh`) never silently skips ticks.
+
+## A scheduled readback is judged as a set of exact instants (ADR 0017)
+
+`promotion.scheduled_receipt` is a function of the receipts, never of their
+order or of the Python version. `promoted_at` and every scheduled `started_at`
+must carry a UTC offset; `validate_plan` rejects an unreadable `promoted_at`
+before `promote` touches anything. Instants are compared exactly, with the
+fraction parsed as a rational, because `datetime.fromisoformat` truncates past
+microseconds on 3.11+ and refuses them on 3.10. A malformed scheduled row fails
+closed. Receipts tied at the earliest instant are verified only if all prove the
+plan; otherwise the cause is reported as the full set, or `equal_earliest_conflict`
+when they disagree, and no single receipt is selected. Do not invent a run id or
+sequence tiebreak the receipt contract does not carry.
