@@ -111,3 +111,19 @@ the live gateway:
 - **Hardcode `reasoning_effort: "none"` for every LLM classifier**: rejected
   because some non-reasoning deployments reject `reasoning_effort` and some
   reasoning deployments explicitly set `supports_none_reasoning_effort: false`.
+
+## Addendum (2026-12-23): task fields are matched case-insensitively
+
+AA began publishing `frontiercode20`, `frontiercode` and
+`automationbenchPartialScore`. The exact-key lookup left `tasks` without the
+code benchmark, so `code` was measured 0/73 and every tier that needs it was
+withheld. `aa._task_scores` now resolves each `TASK_FIELDS` name exact spelling
+first, then case-insensitively, and stores it under the canonical name;
+`numeric` keeps the published spelling, and a field published under another
+case is not inventoried as `absent`. `CACHE_SCHEMA` is `6`. A schema-5 entry
+already holds every published top-level number in `numeric`, so `aa._upgrade`
+rebuilds its `tasks` in place, so the entry answers at once. Schema 5 also
+dropped whole effort rows that only a case-renamed task scored, which `numeric`
+cannot show, so an upgraded entry is marked `upgraded_from` and refetched once,
+`aa.UPGRADE_REFETCH_PER_TICK` pages per tick (oldest first) rather than all 76
+live pages in one tick; older schemas still refetch immediately.

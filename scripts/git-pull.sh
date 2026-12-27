@@ -21,9 +21,11 @@
 # Untracked files are ignored: they are not imported, and a pull that refused
 # over a stray log file would never advance such a tree.
 #
-# A skip logs its reason and exits 0 -- that tick simply had nothing to do. A
-# failed fetch, or a main that has diverged from origin/main, exits 1, because
-# those need a person to look.
+# Lock contention logs its reason and exits 0 -- that tick simply had nothing
+# to do. A production checkout that is not on main or has tracked
+# modifications, a failed fetch, or a main that has diverged from origin/main
+# exits 1, because those need a person to look and exiting 0 hid a stopped
+# allocation for about 16 hours on 2026-12-26.
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
@@ -42,13 +44,13 @@ fi
 
 branch="$(git branch --show-current 2>/dev/null || true)"
 if [ "$branch" != "main" ]; then
-    echo "git-pull: skipped (checked out: ${branch:-detached}, not main)"
-    exit 0
+    echo "git-pull: failed (checked out: ${branch:-detached}, not main; cron must run from the dedicated production checkout)"
+    exit 1
 fi
 
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-    echo "git-pull: skipped (tracked files modified)"
-    exit 0
+    echo "git-pull: failed (tracked files modified in the production checkout)"
+    exit 1
 fi
 
 before="$(git rev-parse --short HEAD 2>/dev/null)"
@@ -61,6 +63,13 @@ fi
 
 if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
     echo "git-pull: failed (main has diverged from origin/main; not fast-forwarding)"
+    exit 1
+fi
+
+# Fast-forward also succeeds when local main is merely ahead. A production
+# checkout with unpushed local commits is broken, not up to date.
+if [ "$(git rev-parse HEAD 2>/dev/null)" != "$(git rev-parse origin/main 2>/dev/null)" ]; then
+    echo "git-pull: failed (main has local commits that are not on origin/main)"
     exit 1
 fi
 

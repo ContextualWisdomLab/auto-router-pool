@@ -27,7 +27,16 @@ MARKERS = ('"initialModels":[', '"models":[')
 # old cache entry is refetched instead of being read as "the fact is absent".
 # 4: reject nonfinite aggregate and task measurements on the routing path.
 # 5: retain task-scored rows that omit aggregate intelligenceIndex.
-CACHE_SCHEMA = 5
+# 6: match TASK_FIELDS case-insensitively (AA now publishes ``frontiercode20``).
+#    A schema-5 entry already holds every published top-level number in
+#    ``numeric``, so its rungs are upgraded in place (``_upgrade``) and answer at
+#    once; it still owes one refetch, because schema 5 dropped a whole effort row
+#    that carried only a case-renamed task score, which ``numeric`` cannot show.
+CACHE_SCHEMA = 6
+# An upgraded entry owes one refetch for the rows schema 5 dropped. The debt is
+# paid a few pages per tick, oldest first, so an upgrade never becomes the AA
+# fetch storm that refetching the whole cache would be.
+UPGRADE_REFETCH_PER_TICK = 4
 
 # Per-task evals AA publishes alongside the aggregate index. They are the raw
 # material for a task-specific tier floor: the same eval is already on one scale
@@ -44,6 +53,137 @@ TASK_FIELDS = (
     "mkaClimbWsr", "automationBenchPartialScore",
 )
 STRUCTURAL = ("missing_array", "fetch_error")
+
+
+def _task_key(row: dict, field: str) -> str | None:
+    """The row key that carries ``field``: exact spelling first, then any case.
+
+    AA renames a field's case without changing the eval (``frontierCode20`` ->
+    ``frontiercode20``), and an exact lookup turned that into "not measured".
+    """
+    if _finite(row.get(field)):
+        return field
+    folded = field.lower()
+    for key, value in row.items():
+        if isinstance(key, str) and key.lower() == folded and _finite(value):
+            return key
+    return field if field in row else None
+
+
+def _task_scores(row: dict) -> dict:
+    """Finite TASK_FIELDS scores stored under their canonical names."""
+    tasks = {}
+    for field in TASK_FIELDS:
+        key = _task_key(row, field)
+        if key is not None and _finite(row.get(key)):
+            tasks[field] = row[key]
+    return tasks
+
+
+_CANONICAL_TASKS = {field.lower(): field for field in TASK_FIELDS}
+
+
+def _canonical_path(path: object) -> object:
+    """A top-level task field's canonical name in any published case."""
+    return _CANONICAL_TASKS.get(path.lower(), path) if isinstance(path, str) else path
+
+
+def _canonical_inventory(items: list, tasks: dict) -> list[dict]:
+    """Inventory items with task paths folded onto their canonical names.
+
+    A task leaf is recorded once: the exact-case leaf wins over another spelling
+    whatever the key order, and a canonical name ``tasks`` measured is dropped.
+    """
+    kept: dict = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        path = _canonical_path(item.get("path"))
+        if path in tasks or (path in kept and item.get("path") != path):
+            continue
+        kept[path] = {**item, "path": path}
+    return list(kept.values())
+
+
+def _task_inventory(row: dict, tasks: dict) -> list[dict]:
+    """``_field_inventory`` reconciled with the canonical task scores.
+
+    A task field's null or nonnumeric leaf is recorded once, under its canonical
+    name, whatever case AA published it in. A canonical name that some spelling
+    measured is not inventoried, and one with no leaf at all is absent.
+    """
+    items = _canonical_inventory(_field_inventory(row), tasks)
+    recorded = {item["path"] for item in items}
+    return items + [
+        {"path": field, "status": "absent"}
+        for field in TASK_FIELDS if field not in recorded and field not in tasks
+    ]
+
+
+def _undecidable(variant: dict, tasks: dict) -> bool:
+    """Whether a schema-5 rung cannot say what a fresh parse would record.
+
+    Two finite spellings of one task field leave the winning row unknown, and a
+    leaf stored under another spelling sits beside an ``absent`` schema 5 may
+    have synthesised, so its status cannot be recovered either.
+    """
+    spellings: dict = {}
+    for key, value in (variant.get("numeric") or {}).items():
+        path = _canonical_path(key)
+        if path in TASK_FIELDS and _finite(value):
+            spellings.setdefault(path, set()).add(key)
+    if any(len(keys) > 1 for keys in spellings.values()):
+        return True
+    return any(
+        isinstance(item, dict) and _canonical_path(item.get("path")) in TASK_FIELDS
+        and item.get("path") != _canonical_path(item.get("path"))
+        and _canonical_path(item.get("path")) not in tasks
+        for item in variant.get("field_inventory") or ()
+    )
+
+
+def _upgrade(entry: dict) -> bool:
+    """Bring a schema-5 cache entry to the current schema without a fetch.
+
+    Schema 5 dropped a case-renamed task score from ``tasks`` but kept it in
+    ``numeric`` (every finite top-level field, as published), so the tasks are
+    recomputed from ``numeric``. A rung whose spellings make that ambiguous
+    leaves the entry at schema 5. An upgraded entry is marked ``upgraded_from``:
+    schema 5 dropped whole rows that only a case-renamed task scored, so
+    ``refresh_stale`` still refetches it once. Older schemas lack facts
+    ``numeric`` cannot supply and are left for ``refresh_stale`` to refetch.
+    """
+    if entry.get("schema", 1) != 5:
+        return False
+    variants = [v for v in (entry.get("variants") or {}).values() if isinstance(v, dict)]
+    recovered = [
+        {**_task_scores(v.get("numeric") or {}), **(v.get("tasks") or {})} for v in variants
+    ]
+    if any(_undecidable(v, tasks) for v, tasks in zip(variants, recovered)):
+        return False
+    for variant, tasks in zip(variants, recovered):
+        if tasks:
+            variant["tasks"] = tasks
+            if isinstance(variant.get("source"), dict):
+                variant["source"]["task_fields"] = sorted(tasks)
+        if isinstance(variant.get("field_inventory"), list):
+            variant["field_inventory"] = _canonical_inventory(variant["field_inventory"], tasks)
+    # A fixed 5 -> 6 step: a later bump still refetches what this cannot supply.
+    entry["schema"] = 6
+    entry["upgraded_from"] = 5
+    return True
+
+
+def upgrade_cache(cache: dict) -> int:
+    """Upgrade every cache entry that ``_upgrade`` can answer; count them.
+
+    The count is reported apart from ``refresh_stale``'s, which counts fetches:
+    an entry upgraded here cost no AA traffic.
+    """
+    return sum(
+        1 for entry in (cache or {}).values()
+        if isinstance(entry, dict) and "variants" in entry and _upgrade(entry)
+    )
 
 
 class LayoutError(ValueError):
@@ -135,12 +275,16 @@ def numerical_population(html: str, *, source_url: str | None = None,
         effort = effort_info.get("slug") if isinstance(effort_info, dict) else None
         source_id = row.get("id")
         source_id = source_id if isinstance(source_id, str) and source_id.strip() else None
+        tasks = _task_scores(row)
         entry = {
             "source_id": source_id,
             "numeric": {key: value for key, value in row.items() if _finite(value)},
             "numeric_fields": _numeric_fields(row),
-            "tasks": {field: row[field] for field in TASK_FIELDS if _finite(row.get(field))},
-            "field_inventory": _field_inventory(row),
+            "tasks": tasks,
+            # Raw spellings stay in ``numeric``; a task leaf is reported under
+            # the canonical name ``tasks`` uses, so one record never calls a
+            # field both measured and absent.
+            "field_inventory": _canonical_inventory(_field_inventory(row), tasks),
             "source": {"slug": slug, "url": source_url, "fetched_at": fetched_at,
                        "payload_sha256": digest},
         }
@@ -186,11 +330,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         index = model.get("intelligenceIndex")
         has_index = _finite(index)
         effort = (model.get("effort") or {}).get("slug") or (suffix or "max")
-        tasks = {
-            field: model[field]
-            for field in TASK_FIELDS
-            if _finite(model.get(field))
-        }
+        tasks = _task_scores(model)
         if not has_index and not tasks:
             listed += 1
             continue
@@ -211,29 +351,30 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
             if _finite(value)
         }
         row_numeric_fields = _numeric_fields(model)
-        row_field_inventory = _field_inventory(model) + [
-            {"path": field, "status": "absent"}
-            for field in TASK_FIELDS
-            if field not in model
-        ]
+        row_field_inventory = _task_inventory(model, tasks)
         existing = variants.get(effort)
         if not has_index and existing is not None and _finite(existing.get("index")):
-            merged_tasks = {**tasks, **(existing.get("tasks") or {})}
+            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
+            # Recomputed from the merged numbers so the exact spelling wins
+            # whichever row published it, as it does inside one row.
+            merged_tasks = _task_scores(merged_numeric)
             if merged_tasks:
                 existing["tasks"] = merged_tasks
                 existing["source"]["task_fields"] = sorted(merged_tasks)
-            merged_numeric = {**row_numeric, **(existing.get("numeric") or {})}
             existing["numeric"] = merged_numeric
             merged_numeric_fields = _merge_by_path(
                 row_numeric_fields, existing.get("numeric_fields") or []
             )
             measured_paths = {item["path"] for item in merged_numeric_fields}
             existing["numeric_fields"] = merged_numeric_fields
+            # A canonical task the merged rows measured is not absent, whichever
+            # spelling measured it.
             existing["field_inventory"] = [
                 item for item in _merge_by_path(
                     row_field_inventory, existing.get("field_inventory") or []
                 )
                 if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in merged_tasks
             ]
             if existing.get("in") is None and model.get("price1mInputTokens") is not None:
                 existing["in"] = model["price1mInputTokens"]
@@ -252,8 +393,8 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
         prior_out = None
         prior_meta: dict[str, object] = {}
         if existing is not None and not _finite(existing.get("index")):
-            tasks = {**(existing.get("tasks") or {}), **tasks}
             numeric = {**(existing.get("numeric") or {}), **numeric}
+            tasks = _task_scores(numeric)
             numeric_fields = _merge_by_path(
                 existing.get("numeric_fields") or [], numeric_fields
             )
@@ -263,6 +404,7 @@ def parse_page(html: str, slug: str, *, source_url: str | None = None,
                     existing.get("field_inventory") or [], field_inventory
                 )
                 if item.get("path") not in measured_paths
+                and _canonical_path(item.get("path")) not in tasks
             ]
             prior_in = existing.get("in")
             prior_out = existing.get("out")
@@ -430,20 +572,34 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     answer", and this is where that is acted on. Only entries that cannot answer
     are fetched, so a cache at the current schema costs no traffic.
     """
-    stale = [
-        slug for slug, entry in (cache or {}).items()
-        if isinstance(entry, dict)
-        and "variants" in entry
-        and entry.get("schema", 1) < CACHE_SCHEMA
-    ]
+    # An upgraded entry answers at once but still owes its refetch: the rows an
+    # older parser dropped are not in the cache to upgrade. That debt is paid
+    # ``UPGRADE_REFETCH_PER_TICK`` pages at a time, oldest first.
+    upgrade_cache(cache)
+    entries = [(slug, entry) for slug, entry in (cache or {}).items()
+               if isinstance(entry, dict) and "variants" in entry]
+    stale = [slug for slug, entry in entries if entry.get("schema", 1) < CACHE_SCHEMA]
+    # Oldest first, but an entry whose refetch failed goes behind those not yet
+    # tried: ``fetched`` stays the time of the last good fetch, ``refetch_tried``
+    # is the cursor, so a few failing pages never hold the whole budget.
+    owing = sorted(
+        (item for item in entries
+         if item[1].get("schema", 1) >= CACHE_SCHEMA and "upgraded_from" in item[1]),
+        key=lambda item: (item[1].get("refetch_tried") or 0, item[1].get("fetched") or 0),
+    )
+    due = [slug for slug, _ in owing[:UPGRADE_REFETCH_PER_TICK]]
+    for slug in due:
+        cache[slug]["refetch_tried"] = time.time()
+    stale += due
     for slug in stale:
         get_variants(slug, cache, base=base, ttl=ttl, force=True, fetch=fetch)
-    # Count what actually moved to the current schema: a fetch that failed leaves
-    # the entry stale and is retried next tick, and reporting it as refetched
-    # would hide that.
+    # Count what a fetch actually moved to the current schema: a fetch that failed
+    # leaves the entry stale and is retried next tick, and reporting it as
+    # refetched would hide that. In-place upgrades are ``upgrade_cache``'s count.
     return sum(
         1 for slug in stale
         if (cache.get(slug) or {}).get("schema", 1) >= CACHE_SCHEMA
+        and "upgraded_from" not in (cache.get(slug) or {})
     )
 
 
@@ -458,6 +614,23 @@ def get_variants(
 ):
     """Return ``(variants, error)``; cached numbers are reused inside ``ttl``."""
     entry = cache.get(slug)
+    if isinstance(entry, dict) and "variants" in entry:
+        _upgrade(entry)
+    # A redirect's own variants are a copy from when it was resolved; the
+    # published entry is the one later fetches keep current, so a fresh one is
+    # read through. Once that goes stale the registered URL is tried again, so a
+    # name that starts serving its own page is noticed.
+    target = entry.get("resolved_to") if isinstance(entry, dict) else None
+    followed = cache.get(target) if isinstance(target, str) else None
+    if (
+        not force
+        and isinstance(followed, dict)
+        and "variants" in followed
+        and followed.get("schema", 1) >= CACHE_SCHEMA
+        and time.time() - followed.get("fetched", 0) < ttl
+    ):
+        _resolved.setdefault(slug, target)
+        return followed["variants"], None
     if (
         not force
         and entry
@@ -490,9 +663,16 @@ def get_variants(
             published, note = resolve_slug(slug, model_index())
             if published and published != slug:
                 _resolved[slug] = published
-                return get_variants(
+                result = get_variants(
                     published, cache, base=base, ttl=ttl, force=True, fetch=fetch
                 )
+                # The page answered under its published name. The registered
+                # name's entry -- upgraded, refused an upgrade, or absent --
+                # becomes a redirect to it, so it stops owing a refetch and a
+                # later process still knows the two names are one model.
+                if result[1] is None and isinstance(cache.get(published), dict):
+                    cache[slug] = {**cache[published], "resolved_to": published}
+                return result
             if note == "ambiguous":
                 return (entry["variants"] if entry else {}), "aa_ambiguous"
             return (entry["variants"] if entry else {}), "no_aa_entry"
@@ -508,6 +688,8 @@ def get_variants(
     cache[slug] = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
     }
+    # The name now serves its own page, so an earlier redirect no longer holds.
+    _resolved.pop(slug, None)
     return variants, None
 
 # AA's own URL space, used only to *resolve* a name to a page. The gateway
@@ -527,6 +709,14 @@ def _cached_slugs() -> set[str]:
 # tick can report "the page is under another name" instead of leaving the reader
 # to conclude AA never scored the model.
 _resolved: dict[str, str] = {}
+
+
+def remember_resolutions(cache: dict) -> None:
+    """Restore ``registered -> published`` from redirect entries a past tick cached."""
+    for slug, entry in (cache or {}).items():
+        target = entry.get("resolved_to") if isinstance(entry, dict) else None
+        if isinstance(target, str) and target and target != slug:
+            _resolved.setdefault(slug, target)
 
 
 def resolved_slugs() -> dict[str, str]:

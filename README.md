@@ -639,6 +639,19 @@ run from tier planning because the two write different things (router settings
 vs. router tiers), and keeping them apart means one failing never half-applies
 the other.
 
+### Client model catalogue
+
+`--sync-client-catalog --apply --home ~/.config/agent-gateway` refreshes the
+model choices Codex, Claude, Grok and opencode offer, from the gateway's own
+model list (`client_catalog.py`). Selected models and credentials are never
+changed, a model that disappears is kept for two observations before it is
+retired from the clients, and every write is backed up under
+`client-backups/` in the state directory first. Preview is the default, as
+with every other task. This used to be a loose script in the state directory
+run by its own systemd timer, outside version control; the timer now calls
+`scripts/gateway-task.sh` from the production checkout instead, so the code
+that rewrites client configurations is the reviewed code on `main`.
+
 A **decision model** is a different kind of endpoint, not a cheaper chat model: it
 takes a state plus a schema of typed questions and returns calibrated
 probabilities in one forward pass, so it can never fill a routing tier. Such a
@@ -945,17 +958,22 @@ schedule is 30 minutes rather than the shortest interval the lock would tolerate
 a denser cron spends the same probe traffic to reach the same decision, and a
 slot barely longer than a tick leaves the next run queued on the lock.
 
-Run both through `scripts/gateway-task.sh`. It fetches `main`, fast-forwards only,
-and refuses to run unless HEAD is `main` with a clean tracked tree, so a tick can
-never execute a branch checkout or a file that is half-saved — that is exactly
-how an in-progress edit reached the gateway log once. A skipped tick logs the
-reason and exits 0: the gateway keeps the last applied configuration.
+Run both through `scripts/gateway-task.sh`, from a dedicated production
+checkout that nobody edits by hand (on s1, `~/auto-router-pool-production`).
+Never point cron at a development checkout: the wrapper fetches `main`,
+fast-forwards only, and refuses to run unless HEAD is `main` with a clean
+tracked tree, so a tick can never execute a branch checkout or a file that is
+half-saved — that is exactly how an in-progress edit reached the gateway log
+once. The same refusal, pointed at a development checkout, stopped every
+allocation tick for about 16 hours on 2026-12-26 when that checkout sat on a
+work branch. Lock contention logs and exits 0; a production checkout that is
+off `main`, dirty, or diverged exits 1, because that state needs a person.
 
 ```cron
-*/30 * * * * /path/to/auto-router-pool/scripts/gateway-task.sh --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+*/30 * * * * /path/to/auto-router-pool-production/scripts/gateway-task.sh --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 # Safety net: a full re-score and re-plan even when the catalogue is unchanged.
 # :10 starts after the :00 tick has released the lock and 20 minutes before :30.
-10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+10 4,12,20 * * * /path/to/auto-router-pool-production/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
 
 `--watch --apply` intentionally skips full spend-log scans (`measure_limits`) when
@@ -976,7 +994,7 @@ can never rewrite files under a task that is importing them:
 
 ```cron
 # :07 avoids the :12/:13/:42/:43 task ticks.
-7 * * * * /path/to/auto-router-pool/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
+7 * * * * /path/to/auto-router-pool-production/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
 ```
 
 An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
@@ -987,9 +1005,10 @@ pulls immediately before it runs anything, so that is the pull the gateway
 depends on; this tick only keeps the checkout itself current.
 
 It is fast-forward only, runs only on `main` with a clean tracked tree, exits 0
-when there was nothing to do (`up to date`, another branch, modified files,
-lock held) and 1 when a fetch failed or `main` has diverged from `origin/main`,
-so the log names the tick that needs a person.
+when there was nothing to do (`up to date`, lock held) and 1 when the
+production checkout is on another branch or has modified tracked files, a
+fetch failed, or `main` has diverged from `origin/main`, so the log names the
+tick that needs a person.
 
 An ordinary pull needs no reinstall: the editable install is a `.pth` pointing at
 `src/`, so the pulled code is what the next `import` loads. A pull that touches
@@ -1120,11 +1139,15 @@ no runtime state.
 
 ## Tests
 
+The property tests need `hypothesis`. With the editable install above, add the
+dev group first:
+
 ```bash
+.venv/bin/python -m pip install -e ".[dev]"   # adds pytest and hypothesis
 python3 -m pytest -q
 # or, if an unrelated installed plugin stalls collection:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q
-python3 -m unittest discover -s tests   # stdlib only
+python3 -m unittest discover -s tests   # stdlib only (property tests run when hypothesis is installed)
 ```
 
 The suite covers the page parser (including the layout-break and
