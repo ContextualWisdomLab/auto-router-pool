@@ -1620,16 +1620,17 @@ def grow(
                 if not _without_availability(reasons):
                     retained.append((model, effort))
             kept = retained
-        # A cooled seed can define the score cell but cannot occupy a live slot.
-        live_count = sum(model not in unavailable for model, _ in kept)
-        if not all_rungs or (limit is not None and live_count >= limit):
+        live = [(model, effort) for model, effort in kept if model not in unavailable]
+        if not all_rungs or (limit is not None and len(live) >= limit):
             grown[tier] = kept
             continue
 
+        # A cooled seed describes the original cell only when no live seed
+        # survives. It must not change the score or window of a surviving tier.
         placed = []
         placed_any = []
         window = None
-        for model, effort in kept:
+        for model, effort in live or kept:
             here_indexed = next(
                 (r for r in (indexed_rungs.get(model) or []) if r["effort"] == effort), None
             )
@@ -1714,7 +1715,7 @@ def grow(
                 if per_tier_admit else None
             ),
         )
-        room = len(extra) if limit is None else min(limit - live_count, len(extra))
+        room = len(extra) if limit is None else min(limit - len(live), len(extra))
         grown[tier] = _free_first(kept + extra[:room], free_models)
         if constraints is not None:
             # A grown member is a published member, so the receipt is closed

@@ -744,17 +744,17 @@ class UnavailableCapacityTest(unittest.TestCase):
 
     def test_bounded_growth_counts_only_live_members(self):
         ladders = {
-            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "dead": {"high": {"index": 10.0, "in": 1.0, "out": 1.0}},
             "incumbent": {"medium": {"index": 20.0, "in": 0.4, "out": 0.4}},
-            "cheap": {"low": {"index": 20.0, "in": 0.1, "out": 0.1}},
-            "costly": {"low": {"index": 20.0, "in": 0.2, "out": 0.2}},
+            "peer": {"low": {"index": 20.0, "in": 0.2, "out": 0.2}},
+            "below": {"low": {"index": 10.0, "in": 0.1, "out": 0.1}},
         }
         built = tiers.routers(
             "incumbent", "dead", "dead", "dead", ladders=ladders,
             unavailable={"dead"}, per_tier=2,
         )
         self.assertCountEqual(built["auto"][tiers.T_CHAT], [
-            ("incumbent", "medium"), ("cheap", "low"),
+            ("incumbent", "medium"), ("peer", "low"),
         ])
 
     def test_bounded_refill_reports_only_the_new_members_it_can_fit(self):
