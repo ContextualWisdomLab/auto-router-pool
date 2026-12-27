@@ -645,6 +645,55 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(required_assignment(chosen["runner_up"])[0], "sol")
         self.assertEqual(required_assignment(chosen["budget"])[0], "budget")
 
+    def test_unusable_proven_capacity_does_not_unbar_nonqualifying_models(self):
+        roster = {
+            "fresh": ladder(max=100.0),
+            "outcome-failure": ladder(max=90.0),
+            "too-expensive-rung": {
+                "max": {"index": 80.0, "in": 1, "out": 1},
+                "low": {"index": 55.0, "in": 0.1, "out": 0.1},
+            },
+            "capable": ladder(max=96.0),
+            "other": ladder(max=60.0),
+            "weak": ladder(max=30.0),
+        }
+        capacities = {
+            name: {"rpm": 100.0, "turns": 100}
+            for name in ("too-expensive-rung", "capable", "other", "weak")
+        }
+        capacities["capable"]["rpm"] = 80.0
+        capacities["fresh"] = {"rpm": 90.0, "turns": 100}
+        rates = {"outcome-failure": {"rate": 0.0, "samples": 100}}
+        gaps = []
+        captured = {}
+        choose = assign.optimize.choose_pool
+
+        from copy import copy
+
+        def capture(programs, *args, **kwargs):
+            captured.setdefault("seen", []).append({
+                role: copy(goal) for role, goal in programs.items()
+            })
+            captured.update(programs)
+            return choose(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            chosen = assign.roles(
+                roster, capacities=capacities, rates=rates,
+                previous={"premium": "capable", "primary": "other",
+                          "runner_up": "weak", "budget": "fresh"},
+                require_tools={"premium": True},
+                tools={name: int(name == "capable") for name in roster}, gaps=gaps,
+            )
+        self.assertEqual(required_assignment(chosen["premium"])[0], "capable")
+        snapshots = captured.get("seen", [])
+        self.assertTrue(snapshots)
+        initial = snapshots[0]["premium"]
+        for name in ("fresh", "outcome-failure", "too-expensive-rung"):
+            indices = [i for i, candidate in enumerate(initial.names) if candidate == name]
+            self.assertTrue(indices, name)
+            self.assertTrue(all(initial.banned[i] for i in indices), name)
+
     def test_unavailable_group_is_fixed_out_of_the_role_program(self):
         """A blocked/depleted group cannot set a floor or win a role."""
         chosen = assign.roles(self.ladders, unavailable={"astra"})

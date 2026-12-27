@@ -1085,9 +1085,10 @@ def roles(ladders: dict, previous: dict | None = None,
                 )
             ]
             if usable_proven:
-                # A column the program may not pick, not a shorter list: the
-                # exclusion stays a constraint of the same program.
-                kept = {name for name, _ in proven}
+                # Only rows proved by all active constraints can represent this
+                # role: bad outcomes, insufficient capacity, floor failures and
+                # capability failures remain explicitly barred in the same LP.
+                kept = set(usable_proven)
                 barred = {name for name, _ in candidates} - kept
             elif gaps is not None:
                 gaps.append({
