@@ -222,6 +222,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     capability. ``write_report`` is off for a scoped in-tick pass, so a plan
     does not overwrite the whole-registry coverage receipt with a subset.
     """
+    pending_removal_errors = catalog.reconcile_pending_removals(client, home) if apply else []
     probe = probe or audit.probe_tools
     checked_at = _now_iso(now)
     items, excluded = _tool_items(rows, aliases, groups)
@@ -317,7 +318,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         for answer in answers if remove_missing and _missing(answer)
     ]
     removed: list[dict] = []
-    remove_errors: list[dict] = []
+    remove_errors: list[dict] = [dict(error) for error in pending_removal_errors]
     if apply and would_remove:
         confirmed = []
         for entry in would_remove:
@@ -336,6 +337,19 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 # The second answer is the current one: a transient path can
                 # recover, and the row must not be deleted on the first 404.
                 match.update(again)
+        if confirmed:
+            intents = [{"group": entry["group"], "deployment": entry["deployment"],
+                        "reason": "tool_probe_404"} for entry in confirmed]
+            try:
+                catalog.prepare_removals(home, intents)
+            except OSError:
+                remove_errors.append({"error": "removal_ledger_unconfirmed",
+                                      "affected": [
+                                          {"group": item["group"],
+                                           "deployment": item["deployment"]}
+                                          for item in intents
+                                      ]})
+                confirmed = []
         for entry in confirmed:
             response = client.post("/model/delete", {"id": entry["deployment"]})
             status = response.get("error_status") if isinstance(response, dict) else None
@@ -347,26 +361,47 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 })
                 continue
             removed.append(entry)
-        if removed:
-            try:
-                catalog.record_removed(
-                    Path(home), [entry["group"] for entry in removed],
-                    "tool_probe_404",
-                )
-            except OSError:
-                remove_errors.append({"error": "removal_ledger_unconfirmed"})
+        if confirmed:
+            deleted_ids = {entry["deployment"] for entry in removed}
             after = client.get("/model/info")
-            if isinstance(after, dict) and after.get("error_status") is None:
-                live = {
-                    str((row.get("model_info") or {}).get("id"))
-                    for row in after.get("data") or []
-                }
-                removed = [
-                    entry for entry in removed
-                    if entry["deployment"] not in live
-                ]
+            data = after.get("data") if isinstance(after, dict) else None
+            if (isinstance(data, list) and after.get("error_status") is None
+                    and all(isinstance(row, dict) and isinstance(row.get("model_info"), dict)
+                            and isinstance(row["model_info"].get("id"), str)
+                            and row["model_info"]["id"] for row in data)):
+                live = {row["model_info"]["id"] for row in data}
+                removed = [entry for entry in removed if entry["deployment"] not in live]
+                for entry in confirmed:
+                    if entry["deployment"] in live:
+                        remove_errors.append({"error": "remove_readback_present",
+                                              "group": entry["group"],
+                                              "deployment": entry["deployment"]})
+                removal_errors = catalog.reconcile_pending_removals(
+                    client, home, readback=after,
+                )
+                for error in removal_errors:
+                    error.setdefault("affected", [
+                        {"group": entry["group"], "deployment": entry["deployment"]}
+                        for entry in confirmed if entry["deployment"] in deleted_ids
+                    ])
+                remove_errors.extend(removal_errors)
+                if removal_errors:
+                    failed_deployments = {
+                        item["deployment"]
+                        for error in removal_errors
+                        for item in error.get("affected", [])
+                    }
+                    for answer in answers:
+                        if answer["deployment"] in failed_deployments:
+                            answer["reason"] = "removal_ledger_unconfirmed"
             else:
-                remove_errors.append({"error": "remove_readback_failed"})
+                remove_errors.append({"error": "remove_readback_failed",
+                                      "affected": [
+                                          {"group": entry["group"],
+                                           "deployment": entry["deployment"]}
+                                          for entry in confirmed
+                                      ]})
+                removed = []
 
     gone = {entry["deployment"] for entry in removed}
     errors: list[dict] = []

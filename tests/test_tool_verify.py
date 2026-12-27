@@ -182,7 +182,7 @@ class VerifyTest(unittest.TestCase):
 
     def test_a_confirmed_404_deletes_the_deployment(self):
         rows = [row("a", "dep-a")]
-        client = FakeClient()
+        client = FakeClient(after=[row("anchor", "dep-anchor")])
         with TemporaryDirectory() as home:
             report = tool_verify.verify(
                 client, rows, Path(home), apply=True, workers=1,
@@ -201,20 +201,152 @@ class VerifyTest(unittest.TestCase):
         self.assertTrue(report["coverage"]["complete"])
 
     def test_unconfirmed_removal_ledger_is_reported_without_hiding_deletion(self):
+        """A failed ledger write must not let an unverified deletion proceed."""
         rows = [row("a", "dep-a")]
-        client = FakeClient()
+        client = FakeClient(after=[row("still-live", "dep-live")])
         with TemporaryDirectory() as home, \
                 mock.patch.object(catalog.jsonstore, "write_atomic", return_value=False):
             report = tool_verify.verify(
-                client, rows, Path(home), apply=True, workers=1,
+                client, rows, home, apply=True, workers=1,
                 probe=respond({"dep-a": {
                     "status": "unknown", "reason": "http_404",
                     "cause": "model_not_found",
                 }}),
             )
-        self.assertEqual(len(report["removed"]), 1)
-        self.assertEqual(report["remove_errors"], [{"error": "removal_ledger_unconfirmed"}])
-        client.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
+        self.assertEqual(report["removed"], [])
+        affected = report["remove_errors"][0]["affected"]
+        self.assertEqual([{key: item[key] for key in ("group", "deployment")}
+                          for item in affected],
+                         [{"group": "a", "deployment": "dep-a"}])
+        self.assertEqual(report["remove_errors"][0]["error"], "removal_ledger_unconfirmed")
+        client.post.assert_not_called()
+        self.assertEqual(catalog.load_removed(Path(home)), {})
+        self.assertEqual(catalog.load_pending_removals(Path(home)), {})
+
+    def test_delete_404_persists_intent_before_delete_and_recovers_after_restart(self):
+        """An unconfirmed final ledger write cannot lose a confirmed deletion."""
+        rows = [row("a", "dep-a")]
+        client = FakeClient(after=[row("anchor", "dep-anchor")])
+        with TemporaryDirectory() as home:
+            home = Path(home)
+            real_write = catalog.jsonstore.write_atomic
+
+            def fail_ledger(path, data):
+                if Path(path).name == catalog.REMOVED_FILE:
+                    return False
+                return real_write(path, data)
+
+            with mock.patch.object(catalog.jsonstore, "write_atomic", side_effect=fail_ledger):
+                report = tool_verify.verify(
+                    client, rows, home, apply=True, workers=1, write_report=False,
+                    probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+                )
+            self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-a"])
+            error = next(item for item in report["remove_errors"]
+                         if item["error"] == "removal_ledger_unconfirmed")
+            self.assertEqual(error["affected"][0]["group"], "a")
+            self.assertEqual(error["affected"][0]["deployment"], "dep-a")
+            self.assertEqual(error["affected"][0]["reason"], "tool_probe_404")
+            self.assertEqual(error["affected"][0]["at"],
+                             catalog.load_pending_removals(home)["dep-a"]["at"])
+            self.assertEqual(catalog.load_removed(home), {})
+            after_restart = FakeClient(after=[row("still-live", "dep-live")])
+            self.assertEqual(catalog.reconcile_pending_removals(after_restart, home), [])
+            self.assertIn("a", catalog.active_removed(catalog.load_removed(home)))
+            self.assertEqual(catalog.load_pending_removals(home), {})
+
+    def test_a_post_replace_intent_sync_failure_keeps_recovery_visible(self):
+        import errno
+        import os
+        import stat
+
+        if os.name != "posix":
+            self.skipTest("directory sync is attempted only on POSIX")
+        rows = [row("a", "dep-a")]
+        client = FakeClient(after=[row("a", "dep-a"), row("anchor", "dep-anchor")])
+        real_sync = os.fsync
+        directory_syncs = []
+
+        def fail_intent_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                directory_syncs.append(fd)
+                raise OSError(errno.EIO, "directory sync failed")
+            real_sync(fd)
+
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            with mock.patch.object(catalog.jsonstore.os, "fsync", side_effect=fail_intent_directory):
+                report = tool_verify.verify(
+                    client, rows, home, apply=True, workers=1, write_report=False,
+                    probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+                )
+            self.assertTrue(directory_syncs)
+            self.assertEqual(report["remove_errors"][0]["error"], "removal_ledger_unconfirmed")
+            self.assertEqual(report["remove_errors"][0]["affected"][0]["deployment"], "dep-a")
+            self.assertNotIn(("/model/delete", {"id": "dep-a"}), [
+                (call.args[0], call.args[1]) for call in client.post.call_args_list
+            ])
+            # The new intent may be visible after replace, but it is never treated as confirmed.
+            self.assertEqual(report["removed"], [])
+
+    def test_delete_is_not_sent_when_durable_intent_cannot_be_recorded(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient(after=[row("anchor", "dep-anchor")])
+        with TemporaryDirectory() as home, \
+                mock.patch.object(catalog.jsonstore, "write_atomic", return_value=False):
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1, write_report=False,
+                probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+            )
+        client.post.assert_not_called()
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(report["remove_errors"][0]["error"], "removal_ledger_unconfirmed")
+        affected = report["remove_errors"][0]["affected"]
+        self.assertEqual([{key: item[key] for key in ("group", "deployment")}
+                          for item in affected],
+                         [{"group": "a", "deployment": "dep-a"}])
+
+    def test_ledger_failure_preserves_pending_identity_and_confirmation(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient(after=[row("anchor", "dep-anchor")])
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            real_write = catalog.jsonstore.write_atomic
+
+            def fail_ledger(path, data):
+                if Path(path).name == catalog.REMOVED_FILE:
+                    return False
+                return real_write(path, data)
+
+            with mock.patch.object(catalog.jsonstore, "write_atomic", side_effect=fail_ledger):
+                report = tool_verify.verify(
+                    client, rows, home, apply=True, workers=1, write_report=False,
+                    probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+                )
+            self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-a"])
+            self.assertEqual(report["remove_errors"][0]["error"], "removal_ledger_unconfirmed")
+            self.assertEqual(report["remove_errors"][0]["affected"][0]["deployment"], "dep-a")
+            pending = catalog.load_pending_removals(home)
+            self.assertEqual(pending["dep-a"]["group"], "a")
+            self.assertNotIn("a", catalog.load_removed(home))
+            intent_at = pending["dep-a"]["at"]
+            after_restart = FakeClient(after=[row("anchor", "dep-anchor")])
+            self.assertEqual(catalog.reconcile_pending_removals(after_restart, home), [])
+            self.assertEqual(catalog.load_removed(home)["a"]["at"], intent_at)
+
+    def test_a_preview_never_reconciles_a_pending_deletion(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            intent = {"group": "gone", "deployment": "dep-gone", "reason": "tool_probe_404"}
+            catalog.prepare_removals(home, [intent])
+            before = (home / catalog.PENDING_REMOVALS_FILE).read_bytes()
+            client = FakeClient(after=[row("anchor", "dep-anchor")])
+            report = tool_verify.verify(client, [], home, apply=False, workers=1,
+                                        write_report=False)
+            self.assertEqual(report["removed"], [])
+            self.assertEqual((home / catalog.PENDING_REMOVALS_FILE).read_bytes(), before)
+            self.assertFalse((home / catalog.REMOVED_FILE).exists())
+            client.post.assert_not_called()
 
     def test_a_404_that_recovers_on_confirmation_is_not_deleted(self):
         calls = {"n": 0}

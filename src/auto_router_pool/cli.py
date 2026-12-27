@@ -69,6 +69,7 @@ from .client import (
     verify_deployment,
 )
 from .apply import DECISION_CLASSIFIER, effort_supports
+from .catalog import reconcile_pending_removals
 from .catalog import sync as sync_catalog
 from .catalog import sync_batch
 from .dedupe import run as dedupe_run
@@ -1358,6 +1359,14 @@ def _run_locked(args, settings: Settings) -> int:
         group_aliases = retirements.derived_aliases(rows)
         aliases_source = "registry"
     clock.mark("aliases")
+
+    pending_removal_errors = (
+        reconcile_pending_removals(litellm, settings.home) if args.apply else []
+    )
+    if pending_removal_errors:
+        print(json.dumps({"result": "removal_reconciliation_failed",
+                          "removal_errors": pending_removal_errors}, ensure_ascii=False))
+        return 1
 
     if args.audit:
         # The audit is a receipt over every row, not a candidate shortlist. It
