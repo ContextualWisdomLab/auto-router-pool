@@ -653,6 +653,16 @@ class RemovalTest(unittest.TestCase):
             )
             self.assertEqual(catalog.active_removed(ledger, later), set())
 
+    def test_an_unconfirmed_removal_ledger_write_is_reported(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home, \
+                patch.object(catalog.jsonstore, "write_atomic", return_value=False):
+            with self.assertRaisesRegex(OSError, "removal ledger.*unconfirmed"):
+                catalog.record_removed(Path(home), ["gone"], "discovery_404")
+
     def test_a_removed_model_is_not_planned_again(self):
         luna = entry("gpt-6-luna", maker="OpenAI")
         planned = catalog.plan(

@@ -689,7 +689,7 @@ def save_state(
     *, classifier_demand_rpm: float | None = None,
     oauth_exhausted=None,
     oauth_exhausted_deployments=None,
-):
+) -> bool:
     """Atomically persist the validated fingerprint, scores and compiled role/tier map."""
     state = {
         "fingerprint": fingerprint_value,
@@ -720,7 +720,7 @@ def save_state(
         state["oauth_exhausted_deployments"] = sorted(set(oauth_exhausted_deployments))
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
-    jsonstore.write_atomic(path, state)
+    return jsonstore.write_atomic(path, state)
 
 
 def merge_survivors(merged_constructs: dict) -> dict:
@@ -1316,6 +1316,11 @@ def _run_locked(args, settings: Settings) -> int:
         # the health data the run already collected.
         if rate_limit_unreadable:
             return 1
+        if any(
+            item.get("error") == "removal_ledger_unconfirmed"
+            for item in (output.get("tool_verification") or {}).get("remove_errors", [])
+        ):
+            return 1
         proxy_result = output.get("cliproxy_catalog")
         if isinstance(proxy_result, dict) and (
             proxy_result.get("errors") or proxy_result.get("error") or proxy_result.get("skipped")
@@ -1443,6 +1448,11 @@ def _run_locked(args, settings: Settings) -> int:
             litellm, catalog_rows, settings.home, prices=catalog, apply=args.apply,
             banned=banned_models
         )
+        if catalog_sync.get("error") == "removal_ledger_unconfirmed":
+            (settings.home / "auto-pool-replan-pending").touch()
+            print(json.dumps({"result": "removal_ledger_unconfirmed",
+                              "catalog_sync": catalog_sync}, ensure_ascii=False))
+            return 1
         if args.apply and catalog_sync.get("actions"):
             rows = models(litellm)  # the new groups are routable from here on
 
@@ -2086,6 +2096,14 @@ def _run_locked(args, settings: Settings) -> int:
             # tick's routed groups.
             write_report=False,
         )
+        if any(
+            item.get("error") == "removal_ledger_unconfirmed"
+            for item in tool_evidence.get("remove_errors", [])
+        ):
+            pending_marker.touch()
+            print(json.dumps({"result": "removal_ledger_unconfirmed",
+                              "tool_evidence": tool_evidence}, ensure_ascii=False))
+            return 1
         if args.apply and (tool_evidence["written"] or tool_evidence["removed"]):
             # The contract below reads these rows; a written record the rows do
             # not carry yet would keep the group excluded for one more tick.
@@ -3098,12 +3116,17 @@ def _run_locked(args, settings: Settings) -> int:
     )
     if not changes and not (args.apply and pending):
         if not fallback_pending:
-            save_state(
+            saved = save_state(
                 state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
                 classifier_demand_rpm=min_classifier_rpm,
                 oauth_exhausted=oauth_exhausted_groups,
                 oauth_exhausted_deployments=oauth_exhausted_deployments,
             )
+            if not saved:
+                if args.apply:
+                    pending_path.touch()
+                print(json.dumps({**summary, "result": "state_write_failed"}, ensure_ascii=False))
+                return 1
             replan_path.unlink(missing_ok=True)
         if args.apply:
             rate_limit.clear_recovery_pending(settings.home)
@@ -3243,20 +3266,24 @@ def _run_locked(args, settings: Settings) -> int:
     if output.get("result") in ("limits_failed", "routing_failed", "fallbacks_failed"):
         pending_path.touch()
     else:
-        pending_path.unlink(missing_ok=True)
-        save_state(
+        saved = save_state(
             state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
             classifier_demand_rpm=min_classifier_rpm,
             oauth_exhausted=oauth_exhausted_groups,
             oauth_exhausted_deployments=oauth_exhausted_deployments,
         )
-        replan_path.unlink(missing_ok=True)
-        rate_limit.clear_recovery_pending(settings.home)
+        if saved:
+            pending_path.unlink(missing_ok=True)
+            replan_path.unlink(missing_ok=True)
+            rate_limit.clear_recovery_pending(settings.home)
+        else:
+            pending_path.touch()
+            output["result"] = "state_write_failed"
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))
     return 1 if output.get("result") in (
-        "limits_failed", "routing_failed", "fallbacks_failed",
+        "limits_failed", "routing_failed", "fallbacks_failed", "state_write_failed",
     ) else 0
 
 

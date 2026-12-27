@@ -25,7 +25,13 @@ def read(path: Path, default=None):
 
 
 def write_atomic(path: Path, data) -> bool:
-    """Replace ``path`` with ``data`` in one step; ``False`` if it could not."""
+    """Replace ``path`` atomically, reporting whether the write was confirmed.
+
+    On POSIX, sync the containing directory after replacing the file. If that
+    sync fails, return ``False`` even though the new file may already be
+    visible. Other platforms get atomic replacement but no directory-sync
+    guarantee. This does not sync newly created ancestors of the directory.
+    """
     path = Path(path)
     mode = None
     try:
@@ -57,6 +63,12 @@ def write_atomic(path: Path, data) -> bool:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
+            if os.name == "posix":
+                directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
     except OSError:

@@ -1556,6 +1556,63 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
         self.assertEqual(self.state_path.read_bytes(), original_state)
 
+    def test_post_replace_state_sync_failure_is_not_reported_as_applied(self):
+        import errno
+        import stat
+
+        if os.name != "posix":
+            self.skipTest("directory sync is only attempted on POSIX")
+        real_sync = os.fsync
+        failed = []
+
+        def fail_state_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and self.state_path.exists():
+                failed.append(True)
+                raise OSError(errno.EIO, "directory sync failed")
+            real_sync(fd)
+
+        with mock.patch.object(cli.jsonstore.os, "fsync", side_effect=fail_state_directory_sync):
+            code, output = self.refresh("--apply")
+        self.assertTrue(failed)
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "state_write_failed")
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+        self.assertIn("fingerprint", json.loads(self.state_path.read_text()))
+
+    def test_an_unconfirmed_removal_ledger_stops_the_refresh(self):
+        receipt = {"error": "removal_ledger_unconfirmed", "removed": ["gone"]}
+        with mock.patch.object(cli, "sync_catalog", return_value=receipt):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "removal_ledger_unconfirmed")
+        self.assertEqual(output["catalog_sync"], receipt)
+        self.assertTrue((self.home / "auto-pool-replan-pending").exists())
+
+    def test_an_unchanged_refresh_with_unconfirmed_state_reports_failure(self):
+        self.assertEqual(self.refresh("--apply")[0], 0)
+        with mock.patch.object(cli.jsonstore, "write_atomic", return_value=False):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "state_write_failed")
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_an_unconfirmed_tool_probe_ledger_stops_the_refresh(self):
+        receipt = {"remove_errors": [{"error": "removal_ledger_unconfirmed"}],
+                   "removed": [{"group": "gone"}], "written": 0}
+        with mock.patch.object(cli.tool_verify, "verify", return_value=receipt):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "removal_ledger_unconfirmed")
+        self.assertEqual(output["tool_evidence"], receipt)
+        self.assertTrue((self.home / "auto-pool-replan-pending").exists())
+
+    def test_an_unconfirmed_refresh_state_is_reported_and_keeps_the_retry_marker(self):
+        with mock.patch.object(cli.jsonstore, "write_atomic", return_value=False):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "state_write_failed")
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
     def test_a_route_that_does_not_dispatch_is_not_an_applied_tick(self):
         # The config was accepted; the probe landed on the router's own name, so
         # the route is unverified. The pending marker has to survive and the exit

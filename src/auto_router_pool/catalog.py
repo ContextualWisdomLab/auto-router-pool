@@ -542,7 +542,8 @@ def record_removed(home: Path, names, reason: str) -> dict:
     for name in names:
         if name:
             ledger[str(name)] = {"at": stamp, "reason": reason}
-    jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger)
+    if not jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger):
+        raise OSError("removal ledger write unconfirmed; it may already be visible")
     return ledger
 
 
@@ -1263,7 +1264,10 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
              if item.get("action") == "removed" and item.get("model")}
         )
         if gone:
-            record_removed(Path(home), gone, "discovery_404")
+            try:
+                record_removed(Path(home), gone, "discovery_404")
+            except OSError:
+                summary["error"] = "removal_ledger_unconfirmed"
         summary["removed"] = gone
         summary["actions"] = actions
     else:

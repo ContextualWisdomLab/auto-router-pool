@@ -200,6 +200,22 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(ledger["a"]["reason"], "tool_probe_404")
         self.assertTrue(report["coverage"]["complete"])
 
+    def test_unconfirmed_removal_ledger_is_reported_without_hiding_deletion(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient()
+        with TemporaryDirectory() as home, \
+                mock.patch.object(catalog.jsonstore, "write_atomic", return_value=False):
+            report = tool_verify.verify(
+                client, rows, Path(home), apply=True, workers=1,
+                probe=respond({"dep-a": {
+                    "status": "unknown", "reason": "http_404",
+                    "cause": "model_not_found",
+                }}),
+            )
+        self.assertEqual(len(report["removed"]), 1)
+        self.assertEqual(report["remove_errors"], [{"error": "removal_ledger_unconfirmed"}])
+        client.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
+
     def test_a_404_that_recovers_on_confirmation_is_not_deleted(self):
         calls = {"n": 0}
 

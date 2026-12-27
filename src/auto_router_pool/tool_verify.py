@@ -348,10 +348,13 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                 continue
             removed.append(entry)
         if removed:
-            catalog.record_removed(
-                Path(home), [entry["group"] for entry in removed],
-                "tool_probe_404",
-            )
+            try:
+                catalog.record_removed(
+                    Path(home), [entry["group"] for entry in removed],
+                    "tool_probe_404",
+                )
+            except OSError:
+                remove_errors.append({"error": "removal_ledger_unconfirmed"})
             after = client.get("/model/info")
             if isinstance(after, dict) and after.get("error_status") is None:
                 live = {
