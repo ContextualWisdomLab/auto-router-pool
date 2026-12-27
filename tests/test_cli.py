@@ -1365,6 +1365,50 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((variants, error), ({}, "no_aa_entry"))
         self.assertEqual(cli.reference_population(cache, {}), {"pool-primary": cache["pool-primary"]["variants"]})
 
+    def test_unscored_renamed_page_does_not_enter_refresh_candidates(self):
+        """A reachable alias must not route on an unscored target's old score."""
+        import urllib.error
+        from email.message import Message
+
+        alias, canonical = "pool-primary", "provider-pool-primary"
+        old = {"max": {"index": 99.0, "in": 1.0, "out": 2.0}}
+        (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
+            alias: {"schema": cli.aa.CACHE_SCHEMA, "fetched": 0,
+                    "resolved_slug": canonical, "variants": old},
+        }))
+
+        def fetch(url):
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            if url.endswith("/sitemap.xml"):
+                return f"<urlset><url><loc>{cli.aa.DEFAULT_BASE}{canonical}</loc></url></urlset>"
+            payload = json.dumps([{"slug": canonical}]).replace('"', '\\"')
+            return f'<html><script>self.x={{"initialModels":{payload}}}</script></html>'
+
+        def measured(name, cache, **kwargs):
+            if name not in (alias, canonical):
+                return self.variants(name, cache, **kwargs)
+            kwargs["fetch"] = fetch
+            return self.aa_get_variants(name, cache, **kwargs)
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh("--refresh-scores")
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+        self.assertFalse(any(alias in tier["entries"]
+                             for tier in output["tier_plan"]["assignments"]))
+        self.assertEqual(code, 0)
+        saved = json.loads((self.home / "auto-pool-aa-cache.json").read_text())
+        self.assertEqual(saved[alias]["variants"], old)
+        self.assertIn("unscored_at", saved[alias])
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+
     def test_a_cached_aa_redirect_is_one_model_in_the_reference_population(self):
         cache = {"brand-2-sol": {"variants": {"max": {"index": 1}},
                                  "resolved_to": "creator-brand-2-sol"},

@@ -1721,8 +1721,10 @@ class SlugResolutionTest(unittest.TestCase):
         from unittest.mock import patch
 
         alias, canonical = "brand-2-sol-extra", "brand-2-sol"
-        cache = {alias: {"schema": 6, "fetched": 0, "resolved_slug": canonical,
-                         "variants": {"max": {"index": 55.0}}}}
+        cache = {alias: {"schema": aa.CACHE_SCHEMA, "fetched": time.time(), "resolved_slug": canonical,
+                         "variants": {"max": {"index": 55.0}}},
+                 canonical: {"schema": aa.CACHE_SCHEMA, "fetched": time.time(),
+                             "variants": {"max": {"index": 55.0}}}}
 
         def fetch(url):
             if url.endswith("/" + alias):
@@ -1734,9 +1736,23 @@ class SlugResolutionTest(unittest.TestCase):
         with patch.dict(aa._index_cache, clear=True), patch.dict(aa._resolved, {alias: canonical}):
             variants, error = aa.get_variants(alias, cache, force=True, fetch=fetch)
             self.assertEqual(error, "aa_unscored")
-            self.assertEqual(variants["max"]["index"], 55.0)
+            self.assertEqual(variants, {})
+            self.assertEqual(cache[alias]["variants"]["max"]["index"], 55.0)
             self.assertEqual(aa.resolved_slug(alias), canonical)
             self.assertFalse(aa.cache_complete(cache))
+            variants, error = aa.get_variants(alias, cache, fetch=lambda _: self.fail("not due"))
+            self.assertEqual((variants, error), ({}, "aa_unscored"))
+            self.assertNotIn("absent_schema", cache[alias])
+            with patch.object(aa.time, "time", return_value=cache[alias]["unscored_at"] + aa.NEGATIVE_TTL):
+                variants, error = aa.get_variants(
+                    alias, cache, fetch=lambda _: (_ for _ in ()).throw(OSError("offline")))
+            self.assertEqual((variants, error), ({}, "fetch_error"))
+            recovered = page([{"slug": alias, "intelligenceIndex": 77,
+                               "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+            variants, error = aa.get_variants(alias, cache, force=True, fetch=lambda _: recovered)
+            self.assertIsNone(error)
+            self.assertEqual(variants["max"]["index"], 77)
+            self.assertNotIn("unscored_at", cache[alias])
 
     def test_a_stale_rename_is_dropped_from_resolved_slugs_on_re_resolution(self):
         from unittest.mock import patch

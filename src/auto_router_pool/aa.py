@@ -569,6 +569,7 @@ def cache_complete(cache: dict) -> bool:
     entries = list((cache or {}).values())
     return bool(entries) and all(
         isinstance(entry, dict)
+        and "unscored_at" not in entry
         and "upgraded_from" not in entry
         and (
             entry.get("absent_schema", 0) >= CACHE_SCHEMA
@@ -664,6 +665,13 @@ def get_variants(
     never followed recursively through aliases.
     """
     entry = cache.get(slug)
+    unscored = isinstance(entry, dict) and "unscored_at" in entry
+    if unscored and not force and isinstance(entry, dict):
+        checked = entry.get("unscored_at")
+        if (entry.get("unscored_base") == site_root(base)
+                and isinstance(checked, (int, float)) and _finite(checked)
+                and 0 <= time.time() - checked < min(ttl, NEGATIVE_TTL)):
+            return {}, "aa_unscored"
     absent = isinstance(entry, dict) and entry.get("absent_schema", 0) >= CACHE_SCHEMA
     if absent and not force and isinstance(entry, dict):
         checked = entry.get("absent_fetched")
@@ -671,7 +679,7 @@ def get_variants(
                 and isinstance(checked, (int, float)) and _finite(checked)
                 and 0 <= time.time() - checked < min(ttl, NEGATIVE_TTL)):
             return {}, "no_aa_entry"
-    if isinstance(entry, dict) and "variants" in entry and not absent:
+    if isinstance(entry, dict) and "variants" in entry and not absent and not unscored:
         _upgrade(entry)
     # A redirect's own variants are a copy from when it was resolved; the
     # published entry is the one later fetches keep current, so a fresh one is
@@ -687,6 +695,7 @@ def get_variants(
     if (
         not force
         and not absent
+        and not unscored
         and isinstance(target, str)
         and isinstance(followed, dict)
         and not target_absent
@@ -699,6 +708,7 @@ def get_variants(
     if (
         not force
         and not absent
+        and not unscored
         and not target_absent
         and entry
         and entry.get("schema", 1) >= CACHE_SCHEMA
@@ -716,11 +726,11 @@ def get_variants(
             page, slug, source_url=source_url, fetched_at=fetched_at
         )
     except LayoutError:
-        return (entry["variants"] if entry and not absent else {}), "missing_array"
+        return (entry["variants"] if entry and not absent and not unscored else {}), "missing_array"
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
-        prior = entry["variants"] if entry and not absent else {}
+        prior = entry["variants"] if entry and not absent and not unscored else {}
         if code != 404:
             return prior, "fetch_error"
 
@@ -742,7 +752,18 @@ def get_variants(
             if failure is None and target in cache:
                 _resolved[slug] = target
                 cache[slug] = {**cache[target], "resolved_slug": target}
-            return (found or prior, failure) if failure != "no_aa_entry" else ({}, failure)
+            if failure == "aa_unscored":
+                target_entry = cache.get(target)
+                if isinstance(target_entry, dict):
+                    if not target_entry.get("variants") and isinstance(entry, dict):
+                        cache[slug] = {**entry, "resolved_slug": target,
+                                       "unscored_at": time.time(), "unscored_base": root}
+                    else:
+                        cache[slug] = {**target_entry, "resolved_slug": target}
+                return {}, failure
+            if failure == "no_aa_entry":
+                return {}, failure
+            return found or prior, failure
 
         # A cached rename is a hint, never evidence of withdrawal. A retry
         # cannot follow another cached rename back to the original slug.
@@ -780,12 +801,18 @@ def get_variants(
                 entry.pop("resolved_to", None)
         return {}, "aa_ambiguous" if note == "ambiguous" else "no_aa_entry"
     except Exception:
-        return (entry["variants"] if entry and not absent else {}), "fetch_error"
+        return (entry["variants"] if entry and not absent and not unscored else {}), "fetch_error"
 
     if not variants:
         # Two different facts share the empty result: AA lists the model but has
         # not scored it, or the page carries no entry for this name at all. Only
         # the first is a published-but-unscored model.
+        if listed:
+            if not isinstance(entry, dict):
+                entry = {"fetched": time.time(), "schema": CACHE_SCHEMA, "variants": {}}
+                cache[slug] = entry
+            entry["unscored_at"] = time.time()
+            entry["unscored_base"] = site_root(base)
         return {}, ("aa_unscored" if listed else "no_aa_entry")
     refreshed = {
         "fetched": time.time(), "schema": CACHE_SCHEMA, "variants": variants,
