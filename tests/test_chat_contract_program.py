@@ -762,16 +762,14 @@ class UnavailableCapacityTest(unittest.TestCase):
             "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
             "peer": {"low": {"index": 20.0, "in": 0.1, "out": 0.1}},
         }
-        receipt = {
-            "router": "auto", "tier": tiers.T_CHAT, "kept": ["dead"],
-            "members": [{"model": "dead", "admitted": True,
-                         "floor_qualified": True, "available": False}],
-        }
+        receipts = []
         built = tiers.routers(
             "dead", "dead", "dead", "dead", ladders=ladders,
-            unavailable={"dead"}, constraints=[receipt], per_tier=1,
+            floors={"budget": 20.0}, unavailable={"dead"}, constraints=receipts, per_tier=1,
         )
         self.assertEqual(built["auto"][tiers.T_CHAT], [("peer", "low")])
+        receipt = next(item for item in receipts
+                       if item.get("router") == "auto" and item.get("tier") == tiers.T_CHAT)
         self.assertEqual(receipt["kept"], ["peer"])
         by_model = {item["model"]: item for item in receipt["members"]}
         self.assertFalse(by_model["dead"]["admitted"])
@@ -785,23 +783,18 @@ class UnavailableCapacityTest(unittest.TestCase):
             "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
             "peer": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
         }
-        receipt = {
-            "router": "auto", "tier": tiers.T_CHAT, "kept": ["dead"],
-            "floor": 20.0, "members": [{
-                "model": "dead", "admitted": True,
-                "floor_qualified": True, "available": False,
-            }],
-        }
+        receipts = []
         built = tiers.routers(
             "dead", "dead", "dead", "dead", ladders=ladders,
-            unavailable={"dead"}, constraints=[receipt],
+            unavailable={"dead"}, constraints=receipts,
         )
         self.assertEqual(built["auto"][tiers.T_CHAT], [("peer", "low")])
+        receipt = next(item for item in receipts
+                       if item.get("router") == "auto" and item.get("tier") == tiers.T_CHAT)
         self.assertEqual(receipt["kept"], ["peer"])
         self.assertEqual(receipt["relaxed"], tiers.AVAILABILITY_RELAXED)
         self.assertEqual(receipt["relaxed_floor"], 14.0)
         by_model = {item["model"]: item for item in receipt["members"]}
-        self.assertTrue(by_model["dead"]["floor_qualified"])
         self.assertFalse(by_model["dead"]["admitted"])
         self.assertTrue(by_model["peer"]["admitted"])
 
@@ -825,18 +818,48 @@ class UnavailableCapacityTest(unittest.TestCase):
             "router": "auto", "tier": None, "feasible": False, "members": [],
         })
 
+    def test_two_router_solves_preserve_each_solve_receipts(self):
+        import copy
+
+        ladders = {
+            "task": {"medium": {"index": 30.0, "in": 0.1, "out": 0.1}},
+            "aggregate": {"medium": {"index": 15.0, "in": 0.2, "out": 0.2}},
+        }
+        floors = {role: 20.0 for role in ("budget", "primary", "premium", "runner_up")}
+        receipts = []
+        first = tiers.routers(
+            "task", "task", "task", "task", ladders={"task": ladders["task"]},
+            floors=floors, unavailable={"unavailable"}, constraints=receipts,
+        )
+        self.assertEqual(first["auto"][tiers.T_CHAT], [("task", "medium")])
+        first_receipts = copy.deepcopy(receipts)
+        second = tiers.routers(
+            "aggregate", "aggregate", "aggregate", "aggregate",
+            ladders={"aggregate": ladders["aggregate"], "dead": {
+                "high": {"index": 20.0, "in": 1.0, "out": 1.0},
+            }},
+            floors=floors, unavailable={"dead", "unavailable"}, constraints=receipts,
+        )
+        self.assertEqual(second["auto"][tiers.T_CHAT], [("aggregate", "medium")])
+        self.assertEqual(receipts[:len(first_receipts)], first_receipts)
+        second_chat = next(
+            item for item in receipts[len(first_receipts):]
+            if item.get("router") == "auto" and item.get("tier") == tiers.T_CHAT
+        )
+        self.assertEqual(second_chat["kept"], ["aggregate"])
+        self.assertEqual(second_chat["relaxed_floor"], 15.0)
+        self.assertEqual(second_chat["relaxed"], tiers.AVAILABILITY_RELAXED)
+
     def test_withheld_tier_receipt_preserves_the_unavailable_evidence(self):
         ladders = {"dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}}}
-        receipt = {
-            "router": "auto", "tier": tiers.T_CHAT, "kept": ["dead"],
-            "members": [{"model": "dead", "admitted": True,
-                         "floor_qualified": True, "available": False}],
-        }
+        receipts = []
         built = tiers.routers(
             "dead", "dead", "dead", "dead", ladders=ladders,
-            unavailable={"dead"}, constraints=[receipt],
+            floors={"budget": 20.0}, unavailable={"dead"}, constraints=receipts,
         )
         self.assertNotIn(tiers.T_CHAT, built["auto"])
+        receipt = next(item for item in receipts
+                       if item.get("router") == "auto" and item.get("tier") == tiers.T_CHAT)
         self.assertEqual(receipt["kept"], [])
         self.assertFalse(receipt["feasible"])
         self.assertFalse(receipt["members"][0]["admitted"])

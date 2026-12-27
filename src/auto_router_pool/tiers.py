@@ -1682,6 +1682,11 @@ def routers(
     score so a live sibling can fill it. A floor nobody reached stays
     withheld.
     """
+    # Each call is a separate solve. Keep its receipts local so a fallback
+    # cannot rewrite the task-scale evidence from a prior call.
+    collected_constraints = constraints
+    if constraints is not None:
+        constraints = []
     media = {name for names in (specialized or {}).values() for name in names}
 
     def allow(tier, name):
@@ -1825,6 +1830,8 @@ def routers(
         for name, tier_map in maps.items():
             for tier, entries in tier_map.items():
                 _record_advertised(constraints, name, tier, entries, evidence)
+    if collected_constraints is not None:
+        collected_constraints.extend(constraints)
     return maps
 
 
@@ -1925,8 +1932,14 @@ def _enforce_availability(
             )
             if gaps is not None:
                 gaps.append(note)
-            for item in constraints or ():
-                if item.get("router") == router and item.get("tier") == tier and "kept" in item:
+            if constraints is not None:
+                matching = [item for item in constraints
+                            if item.get("router") == router and item.get("tier") == tier
+                            and "kept" in item]
+                if not matching:
+                    matching = [{"router": router, "tier": tier, "members": []}]
+                    constraints.extend(matching)
+                for item in matching:
                     item.update(note)
                     known = {member.get("model") for member in item.get("members") or ()}
                     item.setdefault("members", []).extend(
