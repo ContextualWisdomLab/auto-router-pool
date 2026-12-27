@@ -375,11 +375,15 @@ decision is structural.
 
 ## Live refresh needs the patched checkout and verification of /model/info
 
-Edits in a workspace copy do not affect `~/auto-router-pool` or its cron job.
-`scripts/gateway-task.sh` also skips a checkout with tracked modifications, so
-an uncommitted fix is never picked up by cron. Apply the change to the live
-checkout, run maintenance and refresh with the live `.venv`, and read the live
-`auto` row from `/model/info` to prove it changed. A full refresh takes many
+Cron runs from the dedicated production checkout
+`~/auto-router-pool-production`, never from the development checkout
+`~/auto-router-pool`. Edits in a workspace copy or in the development
+checkout do not affect cron, and the development checkout may sit on any
+branch. `scripts/gateway-task.sh` refuses a production checkout with tracked
+modifications, so an uncommitted fix is never picked up by cron. Merge the
+change, let the production checkout fast-forward to it, run maintenance and
+refresh there with its `.venv`, and read the live `auto` row from
+`/model/info` to prove it changed. A full refresh takes many
 minutes and maintenance can exceed a short command timeout; run long steps in
 background, check exit status, and never treat an interrupted partial write as
 a completed apply.
@@ -421,10 +425,13 @@ focused tests. Graph output under `/tmp` is evidence only; do not commit it.
 ## Ship and keep the cron checkout clean
 
 A fix is unfinished until it is committed, pushed, opened as a reviewed PR and
-merged. `scripts/gateway-task.sh` skips a checkout with uncommitted tracked
-changes, so a dirty live checkout silently stops the scheduled refresh from
-using the fix; commit and merge the change, then verify the live row after the
-next applied refresh or maintenance run.
+merged. Cron runs only from the dedicated production checkout
+`~/auto-router-pool-production`, which nobody edits by hand and which stays
+on `main`; `scripts/gateway-task.sh` fails loudly if that checkout is off
+`main` or dirty. Never point cron back at the development checkout: on
+2026-12-26 a work-branch checkout there stopped every allocation tick for
+about 16 hours. Commit and merge the change, then verify the live row after
+the next applied refresh or maintenance run from the production checkout.
 
 ## Headroom load is balanced across hosts through Traefik
 
@@ -636,6 +643,67 @@ identically to `auto`. Closing caught `urllib.error.HTTPError` responses in
 file handles and eliminates all four Python 3.14 `ResourceWarning: Implicitly
 cleaning up <HTTPError>` messages so the full test suite runs warning-free.
 
+## Workstream C: a CLIProxyAPI rate limit that should have cleared but did not
+
+`rate_limit.cliproxy_rate_limit_watch` (ADR 0021) tracks one episode per
+CLIProxyAPI deployment in `cliproxy-rate-limit-episodes-v2.json` (schema v2, key
+`deployments`): when the limit started, the earliest announced reset, the reset
+source (`reset_seconds`, `retry-after` or `reset_time`), a redacted last
+upstream error, the newest probes and `probe_count`. A deployment is
+`not_recovering` when its announced reset plus `grace_seconds` has passed while
+the latest probe is still a rate limit, or when no reset was ever announced and
+the episode outlived `unannounced_bound_seconds`. Once a rate limit is observed,
+`availability_held` remains true through intervening 402/credit, 5xx and
+unmeasured probes; none is reclassified as rate-limit-not-recovering, but none
+releases routing eligibility until an `ok` probe clears the episode. A 402/credit
+answer is `budget_exhausted`, a 5xx is `upstream_error`; a `hosted_vllm` "Too Many Requests" is an ordinary throttle
+outside the `cliproxyapi-shared` credential and is never tracked.
+
+Rules:
+
+- Scope is CLIProxyAPI rows that are blocked or in a LiteLLM cooldown, plus any
+  row with an episode. Other credentials are never probed and never tracked.
+- The watcher never writes to the registry. Not-recovering deployments are
+  compiled as unavailable by the plan (`unavailable_ids` unioned with Redis
+  cooldown ids), so their groups leave the tiers until one probe answers; they
+  are never deleted and the recovery sweeps restore them on their own evidence.
+  A successful episode clear writes `auto-pool-replan-pending` so a maintenance
+  run cannot consume the recovery signal before a successful plan publication.
+  `plan_drift` includes Redis cooldown IDs, and the v2-aware `live.py` terminal
+  fallback picker honors active episodes too.
+- Every bound comes from `RateLimitPolicy` with documented environment
+  overrides (`AUTO_POOL_RATE_LIMIT_{GRACE,UNANNOUNCED,BACKOFF_BASE,
+  BACKOFF_MAX,PROBE_HISTORY}`); defaults reuse existing policy constants. Probe
+  timestamps use the injected clock at response receipt, not the start of a
+  sequential probe batch.
+  Backoff doubles from the base to the cap and never delays the detection
+  deadline. A preview writes nothing.
+- The v2 state file is the only episode memory and survives restarts; a legacy v1
+  file (ADR 0016, per-upstream) is read for migration but never overwritten, so
+  rollback cannot destroy v2 history. An unreadable existing v2 file is reported
+  and fails closed rather than becoming an empty state. The watcher,
+  `--health-report` (read-only snapshot) and the `--watch` no-change line all
+  read the same file, so one schema change must keep all three working.
+- Absence of evidence is not evidence of absence. An empty `/model/info` read
+  (`rows == []`, what `models()` returns on an unreadable registry) is an
+  outage: the watcher keeps every saved episode, reports them unprobed with
+  `registry_read_empty`, and writes nothing — an empty read must never delete
+  episodes as `deployment_gone`, or the next tick would re-admit every throttled
+  group without one answering probe. A migrated v1 episode carries the neutral
+  `cooldown` scope, never an inferred `blocked`: the v1 record does not say how
+  the deployment was held, and claiming blocked would end the episode on the
+  first unblocked row without a probe.
+- A recovery a sweep verified in this tick outranks the watcher's earlier
+  verdict. The sweeps run after the watcher, so `cli.py` collects their
+  `unblocked` actions and `rate_limit.reconcile_recovered` drops those
+  deployments from the report (recording `recovery_sweep_unblocked` in
+  `cleared`) before `unavailable_ids` and `plan_drift` run; `plan_drift`
+  counts them as returning groups. Conversely, a healthy run's exclusion
+  lists are its own measurements: `rate_limit.overlay_stored` falls back to
+  the persisted lists only when the episode save (or read) failed, so a
+  preview's fresh `not_recovering` verdict reaches the plan instead of being
+  replaced by the stale saved list.
+
 ## Never generate `-2`/`-3` counters in `plan_lmstudio`, and verify live terminal fallback health
 
 `extra_catalogs.plan_lmstudio` was the last remaining path that appended numeric
@@ -685,8 +753,26 @@ both Codex (`chatgpt.com/backend-api/wham/usage`) and Claude
 (`api.anthropic.com/api/oauth/usage`). When `heal_stuck_cliproxy_cooldowns`
 resets CLIProxyAPI, `--maintenance --apply` touches `auto-pool-replan-pending`
 and `--watch` bypasses its fingerprint skip so recovered models re-enter the
-pool automatically on the very next tick. Keep `~/auto-router-pool` checked out
-on `main` so cron (`scripts/gateway-task.sh`) never silently skips ticks.
+pool automatically on the very next tick. Cron runs from the dedicated
+production checkout `~/auto-router-pool-production` on `main`, so the
+development checkout's branch can never stop a tick.
+
+## A published field name is matched by case, not spelling (ADR 0020 addendum)
+
+AA renamed `frontierCode20` to `frontiercode20` without changing the eval, and
+the exact-key `TASK_FIELDS` lookup measured `code` 0/73 on every tick, so every
+tier that needs `code` was withheld. `aa._task_scores` matches exact case first,
+then any case, and stores the canonical name. A cache-shape change that the
+cached `numeric` can already answer is upgraded in place (`aa._upgrade`) and
+answers at once. It is marked `upgraded_from` and owes one refetch for the rows
+the old parser dropped, paid `aa.UPGRADE_REFETCH_PER_TICK` pages per tick,
+oldest first: a schema bump that refetches every page in one tick is an AA fetch
+storm.
+## GitHub CLI check polling
+
+- Do not run `gh run watch` or `gh pr checks --watch` concurrently across agents, shells, or repositories. If a long-running watcher is necessary, serialize it: only one active watcher for the shared GitHub account.
+- Prefer spaced one-shot `gh pr checks` calls, or `gh run list` followed by `gh run view <id>` for one run's detail. `gh run view` reports a single workflow run, not the PR's whole check matrix: a single run's success must never be reported as the PR passing all checks. Coordinate polling ownership, avoid tight retry loops, and never report an in-progress check as passed.
+- Concurrent watcher traffic can trigger GitHub HTTP 403/secondary rate limits. Stop duplicate watchers, respect `Retry-After` or rate-limit reset and back off before retrying; distinguish rate limiting from authorization failure. Do not log out, rotate credentials, or re-authenticate merely because a poll returned 403.
 
 ## A scheduled readback is judged as a set of exact instants (ADR 0017)
 

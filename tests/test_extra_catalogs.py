@@ -12,6 +12,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+try:
+    from hypothesis import given, settings, strategies as st
+    _HAS_HYPOTHESIS = True
+except ImportError:
+    _HAS_HYPOTHESIS = False
+
 from auto_router_pool import extra_catalogs as extra
 
 PRICE = {
@@ -721,6 +727,228 @@ class CursorCloudTest(unittest.TestCase):
             self.assertEqual(result["removed"], ["old"])
             self.assertTrue((home / "cursor-cloud-model-catalog.json").exists())
 
+
+class SyncCursorCloudValidationTest(unittest.TestCase):
+    """Malformed Cursor cloud catalogues are bounded error records, never raises."""
+
+    def _snapshot(self, client, home=None):
+        if home is not None:
+            return extra.sync_cursor_cloud(client, home)
+        with tempfile.TemporaryDirectory() as tmp:
+            return extra.sync_cursor_cloud(client, Path(tmp))
+
+    def test_payload_not_a_dict_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return ["items", "here"]
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_missing_items_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"other": 1}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_items_is_none_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": None}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_items_is_a_string_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": "cloud-a"}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog"})
+
+    def test_non_dict_member_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}, "not-a-dict", 7]}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog_entries"})
+
+    def test_member_without_id_never_raises(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"name": "cloud-a"}]}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "invalid_cursor_cloud_catalog_entries"})
+
+    def test_duplicate_ids_never_raise(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "a"}, {"id": "a"}, {"id": "b"}]}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "duplicate_cursor_cloud_model_ids"})
+
+    def test_http_error_status_still_reported(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"error_status": 404}
+        result = self._snapshot(Client())
+        self.assertEqual(result, {"error": "http_404"})
+
+    def test_valid_payload_still_snapshot(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}, {"id": "cloud-b"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_text(
+                json.dumps({"items": [{"id": "old"}]})
+            )
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["models"], 2)
+        self.assertEqual(result["added"], ["cloud-a", "cloud-b"])
+        self.assertEqual(result["removed"], ["old"])
+
+    def test_corrupt_previous_snapshot_is_an_empty_snapshot(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_text("{not json")
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
+    def test_a_non_utf8_previous_snapshot_is_an_empty_snapshot(self):
+        # Undecodable bytes are corrupt content, like malformed JSON: the
+        # function reports instead of raising UnicodeDecodeError.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_bytes(b"\xff\xfe\x00garbage")
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
+    def test_a_non_ascii_snapshot_survives_a_non_utf8_default_encoding(self):
+        # The snapshot is decoded as UTF-8, so it must also be written as
+        # UTF-8 whatever the locale says; otherwise a valid baseline reads as
+        # corrupt and every id is reported as added again.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "modèle-é"}]}
+        real_fdopen = os.fdopen
+
+        def latin1_default(fd, mode="r", *args, encoding=None, **kwargs):
+            if "b" not in mode and encoding is None:
+                encoding = "latin-1"
+            return real_fdopen(fd, mode, *args, encoding=encoding, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(extra.os, "fdopen", latin1_default):
+            home = Path(tmp)
+            first = extra.sync_cursor_cloud(Client(), home)
+            second = extra.sync_cursor_cloud(Client(), home)
+            raw = (home / "cursor-cloud-model-catalog.json").read_bytes()
+        self.assertEqual(first["added"], ["modèle-é"])
+        self.assertEqual(second["added"], [])
+        self.assertEqual(second["removed"], [])
+        self.assertIn("modèle-é".encode("utf-8"), raw)
+
+    def test_unreadable_previous_snapshot_fails_closed_and_is_kept(self):
+        # A transient read failure is not an empty baseline: reporting every id
+        # as added and overwriting the file would erase the change history.
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            path = home / "cursor-cloud-model-catalog.json"
+            baseline = json.dumps({"items": [{"id": "old"}]})
+            path.write_text(baseline)
+            original = Path.read_bytes
+
+            def unreadable(self, *args, **kwargs):
+                if self == path:
+                    raise PermissionError(13, "Permission denied")
+                return original(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_bytes", unreadable):
+                result = extra.sync_cursor_cloud(Client(), home)
+            self.assertEqual(result, {"error": "cursor_cloud_snapshot_unreadable"})
+            self.assertEqual(path.read_text(), baseline)
+
+    def test_previous_items_not_a_list_is_ignored(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        for value in (5, True, "x", {"id": "old"}):
+            with self.subTest(items=value), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                (home / "cursor-cloud-model-catalog.json").write_text(
+                    json.dumps({"items": value})
+                )
+                result = extra.sync_cursor_cloud(Client(), home)
+                self.assertEqual(result["added"], ["cloud-a"])
+                self.assertEqual(result["removed"], [])
+
+    def test_error_status_is_a_fixed_token_not_upstream_text(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"error_status": "Service Unavailable <script>"}
+        self.assertEqual(self._snapshot(Client()), {"error": "http_error"})
+
+    def test_previous_catalog_not_a_dict_is_ignored(self):
+        class Client:
+            def get(self, path, timeout=None):
+                return {"items": [{"id": "cloud-a"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cursor-cloud-model-catalog.json").write_text(json.dumps(["corrupt"]))
+            result = extra.sync_cursor_cloud(Client(), home)
+        self.assertEqual(result["added"], ["cloud-a"])
+        self.assertEqual(result["removed"], [])
+
+
+if _HAS_HYPOTHESIS:
+    class SyncCursorCloudPropertyTest(unittest.TestCase):
+        @settings(deadline=None)
+        @given(payload=st.one_of(
+            st.none(),
+            st.text(),
+            st.integers(),
+            st.lists(st.integers()),
+            st.dictionaries(st.text(), st.integers()),
+            st.dictionaries(st.just("items"), st.none()),
+            st.dictionaries(st.just("items"), st.text()),
+            st.dictionaries(st.just("items"), st.lists(st.one_of(
+                st.dictionaries(st.just("id"), st.text(min_size=1)),
+                st.text(), st.integers(), st.none(),
+            ))),
+            st.dictionaries(st.just("items"), st.lists(
+                st.dictionaries(st.just("id"), st.text(min_size=1)),
+                min_size=1, max_size=4,
+            ).filter(lambda items: len({i.get("id") for i in items if isinstance(i, dict)}) == len(items))),
+            st.dictionaries(st.just("error_status"), st.integers()),
+        ))
+        def test_every_payload_shape_returns_a_record_never_raises(self, payload):
+            class Client:
+                def get(self, path, timeout=None):
+                    return payload
+            with tempfile.TemporaryDirectory() as tmp:
+                result = extra.sync_cursor_cloud(Client(), Path(tmp))
+            self.assertIsInstance(result, dict)
+            # Either a bounded sanitized error record, or a successful snapshot record.
+            self.assertTrue(
+                "error" in result or "models" in result,
+                f"unexpected sync result: {result!r}",
+            )
+else:
+    @unittest.skip("hypothesis not installed")
+    class SyncCursorCloudPropertyTest(unittest.TestCase):
+        def test_every_payload_shape_returns_a_record_never_raises(self):
+            pass
 
 
 class LMStudioTest(unittest.TestCase):
