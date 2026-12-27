@@ -1357,6 +1357,36 @@ class GrowTest(unittest.TestCase):
         self.assertFalse(receipt["members"][0]["admitted"])
         self.assertEqual(receipt["members"][0]["reason"], "availability_zero")
 
+    def test_unavailable_extra_never_reenters_growth_or_receipt(self):
+        ladders = {
+            "seed": {"max": {"index": 60.0, "in": 1.0, "out": 1.0}},
+            "blocked": {"max": {"index": 60.0, "in": 0.01, "out": 0.01}},
+            "peer": {"max": {"index": 60.0, "in": 0.1, "out": 0.1}},
+        }
+        for limit in (None, 1, 2):
+            with self.subTest(limit=limit):
+                receipt = {
+                    "router": "auto", "tier": "tier", "kept": ["seed"],
+                    "members": [
+                        {"model": "seed", "admitted": True},
+                        {"model": "blocked", "admitted": False,
+                         "available": False, "reason": "availability_zero"},
+                        {"model": "peer", "admitted": False},
+                    ],
+                }
+                grown = assign.grow(
+                    {"tier": [("seed", "max")]}, ladders,
+                    mix={"in": 24.0, "out": 6.0}, unavailable={"blocked"},
+                    limit=limit, constraints=[receipt], router="auto",
+                )
+                self.assertNotIn("blocked", dict(grown["tier"]))
+                blocked = next(item for item in receipt["members"] if item["model"] == "blocked")
+                self.assertFalse(blocked["admitted"])
+                self.assertFalse(blocked["available"])
+                self.assertEqual(blocked["reason"], "availability_zero")
+                self.assertEqual(receipt["kept"], [model for model, _ in grown["tier"]])
+                self.assertEqual("peer" in dict(grown["tier"]), limit != 1)
+
     def test_growth_cannot_add_unsupported_rungs(self):
         ladders = {
             "base": ladder(high=80.0),

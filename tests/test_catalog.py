@@ -689,6 +689,85 @@ class RemovalTest(unittest.TestCase):
         ])
         self.assertEqual([body["model"] for _, _, body in client.calls], ["m", "id-m", "id-m"])
 
+    def test_a_group_named_like_its_deployment_id_is_never_deleted_on_group_404s(self):
+        class Ambiguous(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {"model_name": "same", "model_info": {"id": "same", "mode": "chat"}},
+                    {"model_name": "same", "model_info": {"id": "sibling", "mode": "chat"}},
+                ]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 404}
+                return {}
+
+        client = Ambiguous()
+        records = catalog.probe_new_deployments(client, ["same"])
+        self.assertFalse(any(call[1] == "/model/delete" for call in client.calls))
+        self.assertEqual(records[0]["action"], "capabilities")
+        self.assertEqual(records[0]["detail"], "deferred_unconfirmed_404")
+        self.assertEqual(
+            [body["model"] for _, path, body in client.calls if path == "/v1/chat/completions"],
+            ["same"],
+        )
+
+    def test_another_group_cannot_shadow_a_deployment_id_during_confirmation(self):
+        class Shadowed(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {"model_name": "group", "model_info": {"id": "id-new", "mode": "chat"}},
+                    {"model_name": "id-new", "model_info": {"id": "other", "mode": "chat"}},
+                ]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        gateway = Shadowed()
+        records = catalog.probe_new_deployments(gateway, ["group"])
+        self.assertEqual(records, [{
+            "model": "group", "action": "capabilities", "detail": "deferred_unconfirmed_404",
+        }])
+        self.assertFalse(any(path == "/model/delete" for _, path, _ in gateway.calls))
+        self.assertEqual(
+            [body["model"] for _, path, body in gateway.calls if path == "/v1/chat/completions"],
+            ["group"],
+        )
+
+    def test_invalid_registry_identifiers_never_become_probe_targets(self):
+        for identifier in (None, "", 0, False, ["id"]):
+            with self.subTest(identifier=identifier):
+                row = {"model_info": {"id": identifier, "mode": "chat"}}
+                self.assertIsNone(catalog._chat_identifier(row))
+        self.assertEqual(catalog._chat_identifier({
+            "model_info": {"id": "id-new", "mode": "chat"},
+        }), "id-new")
+
+    def test_a_distinct_deployment_id_still_confirms_and_deletes_only_the_pinned_row(self):
+        class Pinned(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {"model_name": "group", "model_info": {"id": "retired", "mode": "chat"}},
+                    {"model_name": "group", "model_info": {"id": "healthy", "mode": "chat"}},
+                ]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        client = Pinned()
+        records = catalog.probe_new_deployments(client, ["group"])
+        self.assertEqual(records, [{
+            "model": "group", "action": "removed", "reason": "discovery_404",
+        }])
+        self.assertEqual(
+            [body["model"] for _, path, body in client.calls if path == "/v1/chat/completions"],
+            ["group", "retired", "retired"],
+        )
+        self.assertEqual(client.calls[-1], ("POST", "/model/delete", {"id": "retired"}))
+
     def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
         class Busy(FakeClient):
             def get(self, path, timeout=None):
@@ -842,6 +921,18 @@ class ToolAttributionTest(unittest.TestCase):
             "new-id",
         ))
 
+    def test_an_empty_follow_up_header_is_absent_not_a_different_deployment(self):
+        record = {"served": "new-id", "roundtrip": False, "final_served": ""}
+        self.assertTrue(catalog._attributed(record, "new-id"))
+        record["roundtrip"] = True
+        self.assertFalse(catalog._attributed(record, "new-id"))
+        for malformed in (0, False):
+            with self.subTest(final_served=malformed):
+                self.assertFalse(catalog._attributed(
+                    {"served": "new-id", "roundtrip": False, "final_served": malformed},
+                    "new-id",
+                ))
+
     def test_a_fallback_answer_is_not_stored_as_tool_evidence(self):
         class Fallback:
             def get(self, path, timeout=None):
@@ -877,6 +968,34 @@ class ToolAttributionTest(unittest.TestCase):
         gateway = Fallback()
         catalog.probe_new_deployments(gateway, ["new"])
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
+
+    def test_an_empty_failed_follow_up_header_preserves_first_turn_tool_proof(self):
+        class EmptyHeader(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model_name": "new",
+                    "model_info": {"id": "id-new", "mode": "chat"},
+                }]}
+
+            def post(self, path, body, timeout=None):
+                return {"model": "new"}
+
+            def post_with_headers(self, path, body, timeout=None):
+                self.calls.append(("PROBE", path, body))
+                if sum(call[0] == "PROBE" for call in self.calls) == 1:
+                    return {"choices": [{"message": {"tool_calls": [{
+                        "id": "call-1", "function": {
+                            "name": client.TOOL_PROBE_NAME,
+                            "arguments": json.dumps({"nonce": client.TOOL_PROBE_NONCE}),
+                        },
+                    }]}}]}, {"x-litellm-model-id": "id-new"}
+                return {"error_status": 429}, {"x-litellm-model-id": ""}
+
+        gateway = EmptyHeader()
+        catalog.probe_new_deployments(gateway, ["new"])
+        patch = next(body for verb, _, body in gateway.calls if verb == "PATCH")
+        self.assertEqual(patch["model_info"]["tool_calling"]["status"], "supported")
+        self.assertFalse(patch["model_info"]["tool_calling"]["roundtrip"])
 
     def optional_probe_patch(self, final, *, first_id="id-new", final_id="id-new"):
         """Measure through the real probe sequence: strict refusal, then optional call."""

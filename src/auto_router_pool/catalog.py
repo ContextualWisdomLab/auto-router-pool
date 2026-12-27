@@ -983,24 +983,29 @@ def _row_name(row: dict) -> str | None:
     return str(name) if name else None
 
 
-def _capability_rows(client, names, limit: int | None) -> dict:
-    """``{name: row}`` for the requested names, in the order they were asked for."""
+def _capability_rows(client, names, limit: int | None) -> tuple[dict, set[str]]:
+    """Requested rows in caller order and all public names in the registry."""
     info = client.get("/model/info")
     rows = info.get("data") if isinstance(info, dict) else None
     if not isinstance(rows, list):
-        return {}
+        return {}, set()
     wanted = list(dict.fromkeys(names or ()))
     if limit is not None:
         wanted = wanted[:limit]
     by_name = {}
+    group_names = set()
     for row in rows:
+        if not isinstance(row, dict):
+            continue
         name = _row_name(row)
+        if name:
+            group_names.add(name)
         if name in wanted and name not in by_name:
             by_name[name] = row
     # The caller names the order: a resume cursor asks for the models the last
     # pass did not reach first. Rebuilding the dict in registry order would ask
     # the same leading models on every refresh.
-    return {name: by_name[name] for name in wanted if name in by_name}
+    return {name: by_name[name] for name in wanted if name in by_name}, group_names
 
 
 def _chat_identifier(row: dict) -> str | None:
@@ -1010,9 +1015,10 @@ def _chat_identifier(row: dict) -> str | None:
     probe cannot prove a generator without producing one, so they are skipped.
     """
     model_info = row.get("model_info") or {}
-    if model_info.get("mode") != "chat":
+    identifier = model_info.get("id")
+    if model_info.get("mode") != "chat" or not isinstance(identifier, str) or not identifier:
         return None
-    return model_info.get("id")
+    return identifier
 
 
 def _attributed(record: dict, identifier: str) -> bool:
@@ -1046,6 +1052,8 @@ def _attributed(record: dict, identifier: str) -> bool:
     # to name this row. A failed follow-up that reports no id stays attributed
     # to the first call; a completed answer with no id does not.
     final = record.get("final_served")
+    if final == "":
+        final = None
     if final is not None and str(final) != str(identifier):
         return False
     if "roundtrip" not in record:
@@ -1053,7 +1061,7 @@ def _attributed(record: dict, identifier: str) -> bool:
     return record["roundtrip"] is False or bool(final)
 
 
-def _measure_capabilities(client, name: str, identifier: str) -> dict:
+def _measure_capabilities(client, name: str, identifier: str, group_names=()) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
         effort_probe,
@@ -1067,6 +1075,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
     if not ok:
         if reason != "unavailable_404":
             return {"remove": False, "reason": reason}
+        # A public group sharing the deployment ID makes the request target
+        # ambiguous. Repeated 404s then cannot identify the row to delete.
+        if identifier == name or identifier in group_names:
+            return {"remove": False, "reason": "unconfirmed_404"}
         # A group response does not identify a deployment. Require two 404s
         # pinned to the row that would be deleted; any other result defers it.
         for _ in range(2):
@@ -1172,7 +1184,8 @@ def probe_new_deployments(
     results = []
     budget = None if deadline is None else _PassBudget(client, deadline)
     probing = client if budget is None else budget
-    for name, row in _capability_rows(client, names, limit).items():
+    rows, group_names = _capability_rows(client, names, limit)
+    for name, row in rows.items():
         if budget is not None and budget.expired():
             break
         identifier = _chat_identifier(row)
@@ -1180,7 +1193,7 @@ def probe_new_deployments(
             if completed is not None:
                 completed.append(name)
             continue
-        measured = _measure_capabilities(probing, name, identifier)
+        measured = _measure_capabilities(probing, name, identifier, group_names)
         if budget is not None and budget.spent:
             # The pass ran out mid-measurement: a partial ladder is not evidence,
             # so nothing is written and the model stays first in line next time.
