@@ -1262,6 +1262,9 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     blocker (``quality_floor`` or ``availability``); ``relaxed_constraint`` is
     reported only when a model was actually chosen by dropping ``min_rpm``.
     """
+    # ``unavailable`` may be a one-shot iterator and is read by several solves
+    # (initial, relaxed, blocker); freeze it once so none sees it drained.
+    unavailable = frozenset(unavailable or ())
     vision = {
         row["model_name"] for row in rows or []
         if (row.get("model_info") or {}).get("supports_vision")

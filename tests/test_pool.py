@@ -614,6 +614,21 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertFalse(note["capacity_relaxed"])
         self.assertEqual(note["infeasible_constraint"], "availability")
 
+    def test_select_classifier_accepts_a_one_shot_unavailable_iterator(self):
+        # ``unavailable`` is documented as any iterable. A generator consumed by
+        # the first solve must not reach the blocker re-solve empty, which would
+        # report the unavailable group as a quality_floor failure.
+        ladder = {"low": {"index": 40.0, "in": 0.2, "out": 0.4}}
+        rows = [{"model_name": "a", "model_info": {"id": "a1", "rpm": 10}}]
+        for demand in (None, 50.0):
+            model, note = pool.select_classifier(
+                rows, {"a": ladder}, 30.0,
+                unavailable=(name for name in ("a",)), min_rpm=demand,
+            )
+            self.assertIsNone(model)
+            self.assertEqual(note["infeasible_constraint"], "availability")
+            self.assertFalse(note["capacity_relaxed"])
+
     def test_select_classifier_infeasibility_is_never_reported_as_min_rpm_relaxed(self):
         # Seeded sweep (no hypothesis dependency): whatever the ladders, floor
         # and demand, a ``None`` model names quality_floor or availability and
