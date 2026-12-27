@@ -1227,6 +1227,17 @@ def classifier_demand_rpm(measured_limits: dict | None, router_names) -> float:
     return total
 
 
+def _classifier_blocker(rows, candidates, unavailable, vision) -> str:
+    """Name the constraint that left the classifier program with no answer.
+
+    Re-solves with the quality floors lifted and only availability kept: if that
+    is feasible the quality floor was the blocker, otherwise nothing admissible
+    remained (every candidate unavailable, unscored or unmeasured).
+    """
+    lifted = _solve_serving_quality(rows, candidates, unavailable, None, vision=vision)
+    return "quality_floor" if lifted is not None else "availability"
+
+
 def select_classifier(rows: list[dict], candidates: dict[str, dict],
                       floor: float | None = None, unavailable=(), quality_floors=None,
                       min_rpm: float | None = None,
@@ -1242,6 +1253,14 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     constraint and reports ``capacity_relaxed=True`` along with ``required_rpm``
     and the relaxed constraint name so callers can distinguish a demand-safe
     choice from a relaxed fallback. Vision is a tie-break, not a requirement.
+
+    Quality is never relaxed. The quality floor is judged at each candidate's
+    serving rung (``serving_rung``), the rung the default path really runs at,
+    not at a higher effort the classifier call never requests. When no candidate
+    meets it the result is ``(None, note)`` with ``capacity_status="infeasible"``,
+    ``capacity_relaxed=False`` and ``infeasible_constraint`` naming the true
+    blocker (``quality_floor`` or ``availability``); ``relaxed_constraint`` is
+    reported only when a model was actually chosen by dropping ``min_rpm``.
     """
     vision = {
         row["model_name"] for row in rows or []
@@ -1269,7 +1288,16 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         relaxed = _solve_serving_quality(
             rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
         )
-        model = None if relaxed is None else relaxed[0]
+        if relaxed is None:
+            return None, {
+                "required_rpm": round(demand, 2),
+                "capacity_rpm": None,
+                "capacity_status": "infeasible",
+                "capacity_relaxed": False,
+                "infeasible_constraint": _classifier_blocker(
+                    rows, candidates, unavailable, vision),
+            }
+        model = relaxed[0]
         cap = (
             None
             if model is None
@@ -1278,7 +1306,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         return model, {
             "required_rpm": round(demand, 2),
             "capacity_rpm": None if cap is None else round(cap, 2),
-            "capacity_status": "infeasible" if model is None else "relaxed",
+            "capacity_status": "relaxed",
             "capacity_relaxed": True,
             "relaxed_constraint": "min_rpm",
         }
@@ -1291,11 +1319,16 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         if (model is None or not rows)
         else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
     )
+    blocker = (
+        {"infeasible_constraint": _classifier_blocker(rows, candidates, unavailable, vision)}
+        if model is None else {}
+    )
     return model, {
         "required_rpm": round(demand, 2),
         "capacity_rpm": None if cap is None else round(cap, 2),
         "capacity_status": "infeasible" if model is None else "unconstrained",
         "capacity_relaxed": False,
+        **blocker,
     }
 
 

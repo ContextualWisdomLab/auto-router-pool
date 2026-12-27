@@ -586,6 +586,67 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertEqual(note["required_rpm"], 367.0)
         self.assertEqual(note["capacity_rpm"], 50.0)
 
+    def test_select_classifier_names_quality_floor_when_it_is_the_blocker(self):
+        # Serving rung is the weakest measured effort (index 40); the budget
+        # role's floor (48) is only reached at max effort. Quality, not RPM,
+        # is what makes the program infeasible, and it must not be relaxed.
+        ladder = {"low": {"index": 40.0, "in": 0.2, "out": 0.4},
+                  "max": {"index": 55.0, "in": 0.2, "out": 0.4}}
+        rows = [{"model_name": "a", "model_info": {"id": "a1", "rpm": 10}},
+                {"model_name": "b", "model_info": {"id": "b1", "rpm": 20}}]
+        for demand in (None, 367.0):
+            model, note = pool.select_classifier(
+                rows, {"a": ladder, "b": ladder}, 48.0, min_rpm=demand,
+            )
+            self.assertIsNone(model)
+            self.assertEqual(note["capacity_status"], "infeasible")
+            self.assertFalse(note["capacity_relaxed"])
+            self.assertNotIn("relaxed_constraint", note)
+            self.assertEqual(note["infeasible_constraint"], "quality_floor")
+
+    def test_select_classifier_names_availability_when_nothing_is_admissible(self):
+        ladder = {"low": {"index": 40.0, "in": 0.2, "out": 0.4}}
+        rows = [{"model_name": "a", "model_info": {"id": "a1", "rpm": 10}}]
+        model, note = pool.select_classifier(
+            rows, {"a": ladder}, 30.0, unavailable={"a"}, min_rpm=50.0,
+        )
+        self.assertIsNone(model)
+        self.assertFalse(note["capacity_relaxed"])
+        self.assertEqual(note["infeasible_constraint"], "availability")
+
+    def test_select_classifier_infeasibility_is_never_reported_as_min_rpm_relaxed(self):
+        # Seeded sweep (no hypothesis dependency): whatever the ladders, floor
+        # and demand, a ``None`` model names quality_floor or availability and
+        # never claims the RPM constraint was relaxed.
+        import random
+        rng = random.Random(1128)
+        for _ in range(400):
+            count = rng.randint(1, 4)
+            lows = [rng.uniform(1, 100) for _ in range(count)]
+            lift = rng.uniform(0, 50)
+            floor = rng.uniform(1, 100)
+            demand = rng.choice([None, rng.uniform(1, 1000)])
+            candidates, rows = {}, []
+            for position, low in enumerate(lows):
+                name = f"m{position}"
+                price = 0.1 * (position + 1)
+                candidates[name] = {
+                    "low": {"index": low, "in": price, "out": 0.2},
+                    "max": {"index": low + lift, "in": price, "out": 0.2},
+                }
+                rows.append({"model_name": name, "model_info": {
+                    "id": f"id{position}", "rpm": rng.randint(1, 500)}})
+            model, note = pool.select_classifier(rows, candidates, floor, min_rpm=demand)
+            if model is None:
+                self.assertFalse(note["capacity_relaxed"])
+                self.assertNotIn("relaxed_constraint", note)
+                self.assertEqual(note["capacity_status"], "infeasible")
+                self.assertEqual(note["infeasible_constraint"], "quality_floor")
+                self.assertTrue(all(low < floor for low in lows))
+            else:
+                self.assertNotIn("infeasible_constraint", note)
+                self.assertGreaterEqual(candidates[model]["low"]["index"], floor)
+
     def test_classifier_target_routers_excludes_unmanaged_and_refused(self):
         from auto_router_pool import cli, tiers
         text_tier = next(iter(tiers.TIER_CONTRACTS["auto"]))
