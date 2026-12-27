@@ -99,7 +99,6 @@ from .pool import (
     group_state,
     input_window,
     classifier_demand_rpm,
-    pick_classifier,
     select_classifier,
     pick_default,
     pick_micro,
@@ -119,6 +118,7 @@ from .pool import (
     free_gaps,
     free_models,
 )
+from . import rate_limit
 from .quarantine import (
     CLIPROXY_CREDENTIAL,
     blocked_recovery_sweep,
@@ -126,10 +126,8 @@ from .quarantine import (
     budget_sweep,
     cliproxy_model_owners,
     cliproxy_recovery_sweep,
-    cliproxy_rate_limit_watch,
     heal_stuck_cliproxy_cooldowns,
     oauth_exhausted_deployment_ids,
-    probe_cliproxy_cooldown,
     probe_cliproxy_oauth_quotas,
     health_many,
     in_use_models,
@@ -280,6 +278,10 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
     for slug, entry in (cache or {}).items():
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue
+        # An AA redirect copies its target's variants at resolution time; the
+        # target's own entry is the current one.
+        if isinstance(cache.get(entry.get("resolved_to")), dict):
+            continue
         canonical = alias_slugs.get(slug) or slug
         population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
     for name, variants in (candidates or {}).items():
@@ -408,20 +410,21 @@ def apply_preview_tool_evidence(rows: list[dict], report: dict) -> None:
     the gateway. Unknown answers remain unresolved, while card claims are never
     promoted unless the probe produced a verified supported/unsupported result.
     """
-    by_deployment = {
-        str((row.get("model_info") or {}).get("id")): row
-        for row in rows
-        if (row.get("model_info") or {}).get("id")
-    }
+    by_deployment: dict[str, list[dict]] = {}
+    for row in rows:
+        dep_id = (row.get("model_info") or {}).get("id")
+        if dep_id:
+            by_deployment.setdefault(str(dep_id), []).append(row)
     for patch in report.get("patches") or ():
         if patch.get("status") not in (contracts.SUPPORTED, contracts.UNSUPPORTED):
             continue
-        row = by_deployment.get(str(patch.get("deployment")))
-        if row is None:
+        matched_rows = by_deployment.get(str(patch.get("deployment")))
+        if not matched_rows:
             continue
         record = dict(patch.get("model_info", {}).get("tool_calling") or {})
         if record.get("verified") is True:
-            row.setdefault("model_info", {})["tool_calling"] = record
+            for row in matched_rows:
+                row.setdefault("model_info", {})["tool_calling"] = dict(record)
 
 
 def filter_excluded_models(names, excluded, rows, retired=()) -> list[str]:
@@ -518,27 +521,27 @@ def load_json(path: Path) -> dict:
 
 
 def cliproxy_rate_limit_report(litellm, rows, settings, apply: bool) -> dict:
-    """Measure CLIProxyAPI cooldowns that should already have released."""
+    """Track CLIProxyAPI rate-limit episodes and use upstream quota reset evidence."""
     credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
     has_cliproxy = any(
         isinstance(row, dict)
         and (row.get("litellm_params") or {}).get("litellm_credential_name") == credential
         for row in rows
     )
-    cooling_ids = cooldown_lookup(rows)[0] if has_cliproxy else frozenset()
-    return cliproxy_rate_limit_watch(
+    cooled = cooldown_lookup(rows)[0] if has_cliproxy else frozenset()
+    return rate_limit.cliproxy_rate_limit_watch(
         rows,
         lambda model_id: deployment_health_detail(litellm, model_id),
-        lambda upstream: probe_cliproxy_cooldown(
+        lambda upstream: rate_limit.probe_cliproxy(
             settings.cliproxy_base, settings.cpkey, upstream
         ),
         home=settings.home,
         apply=apply,
+        cooled=cooled,
         quota_probe=lambda: probe_cliproxy_oauth_quotas(settings.home),
         model_owners=lambda: cliproxy_model_owners(
             settings.cliproxy_base, settings.cpkey
         ),
-        cooling_deployments=cooling_ids,
     )
 
 
@@ -902,6 +905,10 @@ def parse_args(argv=None):
         help="guest declarations (default: <home>/auto-pool-guests.json)",
     )
     parser.add_argument(
+        "--sync-client-catalog", action="store_true",
+        help="refresh Codex, Claude, Grok and opencode model choices from the gateway and exit",
+    )
+    parser.add_argument(
         "--live-fallbacks", action="store_true",
         help="keep every fallback chain ending on a live model (own run, no tier write)",
     )
@@ -1028,6 +1035,19 @@ def run(args) -> int:
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
+    if args.sync_client_catalog:
+        # The client catalogue sync ships in this package
+        # (``client_catalog.py``). It used to be a loose script under
+        # ~/.config/agent-gateway run by its own systemd timer, outside
+        # version control; routing it through this flag means it runs from
+        # the production checkout like every other gateway task. ``--home``
+        # is the agent-gateway state directory, as for the other tasks.
+        from .client_catalog import main as client_catalog_main
+
+        argv = ["--apply"] if args.apply else []
+        if args.home:
+            argv += ["--home", str(args.home)]
+        return client_catalog_main(argv)
     if args.live_fallbacks:
         # The fallback sanitizer ships in this package (``live.py``). Running it
         # through this flag leaves the host nothing to schedule but one script,
@@ -1098,6 +1118,7 @@ def _run_locked(args, settings: Settings) -> int:
         except (OSError, ValueError):
             prices = {}
         output = {}
+        rate_limit_unreadable = False
         if args.sync_catalogs or args.sync_tool_claims:
             # Public directories describe the model, not the deployment, and
             # their positive tool-calling claims are the only evidence many
@@ -1193,6 +1214,17 @@ def _run_locked(args, settings: Settings) -> int:
             output["cliproxy_rate_limit"] = cliproxy_rate_limit_report(
                 litellm, rows, settings, args.apply
             )
+            # A failed episode write is as unsafe as an unreadable file: the
+            # next tick would not know this tick's probes. Fail closed, as the
+            # quarantine path of a refresh does, and keep the replan marker so
+            # the unsaved observation is never taken for durable state.
+            rate_limit_unsaved = (
+                output["cliproxy_rate_limit"].get("state_readable") is False
+                or output["cliproxy_rate_limit"].get("state_saved") is False
+            )
+            rate_limit_unreadable = rate_limit_unreadable or rate_limit_unsaved
+            if args.apply and rate_limit_unsaved:
+                (settings.home / "auto-pool-replan-pending").touch()
             output["cliproxy_rate_limit_heal"] = heal_stuck_cliproxy_cooldowns(
                 output["cliproxy_rate_limit"],
                 home=settings.home,
@@ -1215,6 +1247,14 @@ def _run_locked(args, settings: Settings) -> int:
             output["health"] = health_report(
                 litellm, rows, settings.home, redact=settings.key
             )
+            # The stored rate-limit episodes, read without probing anything. A
+            # maintenance pass in the same run already measured them this
+            # tick; its report (with the probes and clears) is kept.
+            stored_rate_limit = rate_limit.snapshot(settings.home)
+            rate_limit_unreadable = rate_limit_unreadable or (
+                stored_rate_limit.get("state_readable") is False
+            )
+            output.setdefault("cliproxy_rate_limit", stored_rate_limit)
         if args.retirements:
             try:
                 output["retirements"] = retirements.sync(
@@ -1257,6 +1297,11 @@ def _run_locked(args, settings: Settings) -> int:
                 workers=args.tool_probe_workers,
             )
         print(json.dumps(output, ensure_ascii=False))
+        # The report is printed first, then the exit code is decided: an
+        # unreadable episode file or a failing catalogue sync must not hide
+        # the health data the run already collected.
+        if rate_limit_unreadable:
+            return 1
         proxy_result = output.get("cliproxy_catalog")
         if isinstance(proxy_result, dict) and (
             proxy_result.get("errors") or proxy_result.get("error") or proxy_result.get("skipped")
@@ -1449,8 +1494,10 @@ def _run_locked(args, settings: Settings) -> int:
     # honest: a group that answers is unblocked, one that cannot is narrowed.
     budget_quarantine: list[dict] = []
     cliproxy_recovery: list[dict] = []
-    cliproxy_rate_limit: dict = {}
+    cliproxy_rate_limit: dict = rate_limit.snapshot(settings.home)
     cliproxy_rate_limit_heal: dict = {}
+    settings.home.mkdir(parents=True, exist_ok=True)
+    pending_marker = settings.home / "auto-pool-replan-pending"
     quarantine: list[dict] = []
     structure_quarantine: list[dict] = []
     live_failure_quarantine: list[dict] = []
@@ -1475,6 +1522,12 @@ def _run_locked(args, settings: Settings) -> int:
         cliproxy_rate_limit = cliproxy_rate_limit_report(
             litellm, rows, settings, args.apply
         )
+        if cliproxy_rate_limit.get("state_saved") is False:
+            if args.apply:
+                pending_marker.touch()
+            print(json.dumps({"result": "rate_limit_state_write_failed",
+                              "cliproxy_rate_limit": rate_limit.summary(cliproxy_rate_limit)}))
+            return 1
         cliproxy_rate_limit_heal = heal_stuck_cliproxy_cooldowns(
             cliproxy_rate_limit,
             home=settings.home,
@@ -1575,6 +1628,22 @@ def _run_locked(args, settings: Settings) -> int:
             rows = models(litellm)
         clock.mark("structure_quarantine")
 
+        # The sweeps above unblocked these deployments with their own probe and
+        # registry readback, after the watcher had already held them out of the
+        # plan. Drop the stale verdict now, so the same tick's availability and
+        # drift checks compile the recovery instead of the earlier exclusion.
+        recovered_ids = {
+            action["deployment"]
+            for sweep in (blocked_recovery, cliproxy_recovery, live_failure_quarantine)
+            for action in sweep
+            if isinstance(action, dict)
+            and action.get("action") == "unblocked"
+            and action.get("reason") != "live_failure_cooldown_elapsed"
+            and isinstance(action.get("deployment"), str)
+        }
+        if recovered_ids:
+            rate_limit.reconcile_recovered(cliproxy_rate_limit, recovered_ids)
+
     tier_fallbacks: dict | None = None
     router_cooldowns: dict | None = None
 
@@ -1619,7 +1688,7 @@ def _run_locked(args, settings: Settings) -> int:
     state_path = settings.home / "auto-pool-state.json"
     cache_path = settings.home / "auto-pool-aa-cache.json"
     pending_path = settings.home / "auto-pool-fallback-pending"
-    replan_path = settings.home / "auto-pool-replan-pending"
+    replan_path = pending_marker
     fallback_pending = pending_path.exists()
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
@@ -1666,6 +1735,23 @@ def _run_locked(args, settings: Settings) -> int:
         oauth_exhausted_groups != previous_oauth_exhausted
         or oauth_exhausted_deployments != previous_oauth_deployments
     )
+    stored_rate_limit = rate_limit.snapshot(settings.home)
+    if stored_rate_limit.get("state_readable") is False:
+        cliproxy_rate_limit["state_saved"] = False
+        cliproxy_rate_limit["state_error"] = "state_read_failed"
+        if args.apply:
+            # Fail closed, as the watcher's own read failure does above: a
+            # plan published from an unreadable episode file would clear the
+            # replan and recovery markers on a guess.
+            pending_marker.touch()
+            rate_limit.overlay_stored(cliproxy_rate_limit, stored_rate_limit)
+            print(json.dumps({"result": "rate_limit_state_read_failed",
+                              "cliproxy_rate_limit": rate_limit.summary(cliproxy_rate_limit)}))
+            return 1
+    # A healthy run's exclusion lists are this tick's own measurements; only a
+    # failed save (or an unreadable file above) falls back to the persisted
+    # lists, so an unsaved observation cannot masquerade as durable state.
+    rate_limit.overlay_stored(cliproxy_rate_limit, stored_rate_limit)
     retirement_drift = bool(excluded_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
@@ -1681,7 +1767,15 @@ def _run_locked(args, settings: Settings) -> int:
         for row in rows
     )
     unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
-    cooled_ids, cooldown_evidence = cooldown_lookup(rows)
+    live_cooled_ids, cooldown_evidence = cooldown_lookup(rows)
+    rate_limit_drift = rate_limit.plan_drift(
+        cliproxy_rate_limit, rows, selected_models(rows, group_aliases), live_cooled_ids
+    )
+    if replan_path.exists() or rate_limit.recovery_pending(settings.home):
+        rate_limit_drift.append("pending_rate_limit_replan")
+    # A CLIProxyAPI limit that outlived its announced reset stays unavailable
+    # after LiteLLM's own cooldown key expires, until one probe answers.
+    cooled_ids = live_cooled_ids | rate_limit.unavailable_ids(cliproxy_rate_limit)
     if (
         args.watch
         and frozen_quality is None
@@ -1702,6 +1796,7 @@ def _run_locked(args, settings: Settings) -> int:
         and not alias_drift
         and not routing_suffix_drift
         and not case_drift
+        and not rate_limit_drift
     ):
         # Cooldowns and recoveries never touch the catalogue, so a fingerprint
         # match alone would keep a model that can no longer answer. Re-plan only
@@ -1778,15 +1873,22 @@ def _run_locked(args, settings: Settings) -> int:
                 "result": fast_result,
                 "fingerprint": current_fp[:12],
                 "tier_fallbacks": tier_fallbacks,
+                "cliproxy_rate_limit": rate_limit.summary(cliproxy_rate_limit),
                 "timings": clock.spans,
             }))
             return 0
 
     cache = load_json(cache_path)
+    # A redirect a past tick resolved is one model under two names; without this
+    # a new process would count the registered and published entries twice.
+    aa.remember_resolutions(cache)
     # An entry written by an older parser cannot answer the questions the current
     # one asks. Refetch those once, here, so a blocked or unroutable model does
     # not carry a stale fact into the coverage audit just because it was never
     # probed this tick.
+    # A schema the cached numbers can already answer is upgraded without a fetch,
+    # and counted apart from the refetches.
+    upgraded_in_place = aa.upgrade_cache(cache)
     stale_refetched = aa.refresh_stale(cache, base=settings.aa_base)
     previous_scores = state.get("scores", {})
     # Keeping an admissible incumbent in its role stops a benchmark refresh that
@@ -1971,7 +2073,12 @@ def _run_locked(args, settings: Settings) -> int:
 
     if structural:
         # Deliberately no state write: the watcher keeps retrying instead of
-        # pinning a fingerprint that would hide the broken model forever.
+        # pinning a fingerprint that would hide the broken model forever. The
+        # AA cache is still saved: it holds only pages that parsed, and the
+        # upgrade-refetch cursor in it must advance, or the same oldest pages
+        # are retried on every failing tick. The write is atomic: a save cut
+        # short must leave the previous cache, not an unreadable file.
+        jsonstore.write_atomic(cache_path, cache)
         print(
             json.dumps(
                 {"result": "aa_unparseable", "models": structural, "status": status},
@@ -1982,7 +2089,7 @@ def _run_locked(args, settings: Settings) -> int:
 
     hashes = score_hashes(cache)
     updates = changed_scores(hashes, previous_scores)
-    cache_path.write_text(json.dumps(cache))
+    jsonstore.write_atomic(cache_path, cache)
 
     # Effort cost is measured, not guessed: the gateway's own spend log records
     # the rung each routed request ran at and the output tokens it produced.
@@ -2034,6 +2141,10 @@ def _run_locked(args, settings: Settings) -> int:
     # Availability is a constraint of the role program too, not only of tier
     # membership. A blocked or cooled group must not set a role floor or win a
     # role on price; it is compiled to x=0 before any solve.
+    # The fast path may have re-read the cooldowns after a quarantine; the
+    # not-recovering CLIProxyAPI episodes stay unavailable either way, and
+    # confirmed OAuth exhaustion is the same transient x = 0 constraint.
+    cooled_ids = cooled_ids | rate_limit.unavailable_ids(cliproxy_rate_limit)
     effective_cooled = set(cooled_ids) | set(oauth_exhausted_ids)
     units = live_units(rows, effective_cooled)
     unavailable = unavailable_groups(rows, effective_cooled)
@@ -2843,9 +2954,11 @@ def _run_locked(args, settings: Settings) -> int:
         # registry name and the benchmark page differ" is visible instead of
         # looking like a model AA never scored.
         "aa_slugs": aa.resolved_slugs(),
-        # Cache entries an older parser wrote and this tick refetched, so a model
-        # that is not probed still contributes facts the current parser reads.
-        "aa_refresh": {"stale_refetched": stale_refetched},
+        # Cache entries an older parser wrote and this tick refetched or upgraded
+        # in place, so a model that is not probed still contributes facts the
+        # current parser reads.
+        "aa_refresh": {"stale_refetched": stale_refetched,
+                       "upgraded_in_place": upgraded_in_place},
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
@@ -2944,9 +3057,11 @@ def _run_locked(args, settings: Settings) -> int:
         or fallback_preview.get("added")
         or fallback_preview.get("pruned")
     )
+    recovery_pending = rate_limit.recovery_pending(settings.home)
     pending = (
         fallback_pending or limits_pending or router_limits_pending
-        or bool(auto_fallbacks) or (args.apply and fallback_drift)
+        or bool(auto_fallbacks) or recovery_pending
+        or (args.apply and fallback_drift)
     )
     if not changes and not (args.apply and pending):
         if not fallback_pending:
@@ -2957,6 +3072,8 @@ def _run_locked(args, settings: Settings) -> int:
                 oauth_exhausted_deployments=oauth_exhausted_deployments,
             )
             replan_path.unlink(missing_ok=True)
+        if args.apply:
+            rate_limit.clear_recovery_pending(settings.home)
         print(json.dumps({**summary, "result": "unchanged"}, ensure_ascii=False))
         return 0
 
@@ -3101,6 +3218,7 @@ def _run_locked(args, settings: Settings) -> int:
             oauth_exhausted_deployments=oauth_exhausted_deployments,
         )
         replan_path.unlink(missing_ok=True)
+        rate_limit.clear_recovery_pending(settings.home)
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))
