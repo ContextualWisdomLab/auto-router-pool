@@ -352,13 +352,15 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         # whose every call fails; a wrong write is worse than no write.
         return {"error": "model_info_unavailable", "status": blocked_error}
     dead = _dead_deployments(entries)
-    # Quota evidence is tallied from the full window before dead deployments
-    # are removed: a fully spent provider never logs a success, so filtering it
-    # out would silence the quota reading this feature is meant to catch.
+    # Quota evidence is a separate failure-only read, not the bounded retry-rate
+    # sample: newer successes would otherwise push an older quota failure out of
+    # it. It is tallied before dead deployments are removed, because a fully
+    # spent provider never logs a success.
+    failures, quota_error = fetch_logs(
+        client, days=days, max_pages=max_pages, status="failure",
+    )
     quota_evidence: dict[str, int] = {}
-    for entry in entries:
-        if str(entry.get("status") or "").lower() in ("success", "successful"):
-            continue
+    for entry in failures:
         if not quota_exhausted(entry):
             continue
         identifier = str(entry.get("model_id") or "")
@@ -424,6 +426,10 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         "changes": changes,
         "per_deployment": per_deployment,
     }
+    if quota_error:
+        # An incomplete failure read can hide a spent provider: say so instead
+        # of presenting a short tally as the whole window.
+        report["quota_evidence_error"] = quota_error
     if not apply or not (changes or per_deployment) or proposal["skipped"]:
         report["applied"] = False
         return report

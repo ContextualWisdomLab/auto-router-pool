@@ -420,6 +420,48 @@ class FailureClassTest(unittest.TestCase):
         self.assertEqual(report["evidence"]["quota_exhausted"], {"d1": 40})
         self.assertIn("d1", report["per_deployment"])
 
+    def test_a_quota_failure_behind_a_full_success_sample_is_still_counted(self):
+        # The retry-rate sample is bounded and newest-first, so enough newer
+        # successes push an older quota failure out of it. Quota evidence is a
+        # separate failure-only read and must not depend on that sample.
+        quota = failed(429, "quota will reset at 17:00", model_id="d1")
+        reads = []
+
+        def fake_fetch(client, **kwargs):
+            reads.append(kwargs.get("status"))
+            if kwargs.get("status") == "failure":
+                return [quota], None
+            return [entry(model_id="d2") for _ in range(40)], None
+
+        class Client:
+            def get(self, path, timeout=None):
+                if path == "/model/info":
+                    return {"data": [{"model_info": {"id": "d1"}},
+                                     {"model_info": {"id": "d2"}}]}
+                return {"current_values": {}}
+
+        with mock.patch.object(tuning, "fetch_logs", side_effect=fake_fetch):
+            report = tuning.tune(Client())
+        self.assertIn("failure", reads)
+        self.assertEqual(report["evidence"]["quota_exhausted"], {"d1": 1})
+        self.assertIn("d1", report["per_deployment"])
+
+    def test_a_truncated_quota_read_is_reported_not_hidden(self):
+        def fake_fetch(client, **kwargs):
+            if kwargs.get("status") == "failure":
+                return [], "spend_logs_truncated"
+            return [entry(model_id="d2") for _ in range(40)], None
+
+        class Client:
+            def get(self, path, timeout=None):
+                if path == "/model/info":
+                    return {"data": [{"model_info": {"id": "d2"}}]}
+                return {"current_values": {}}
+
+        with mock.patch.object(tuning, "fetch_logs", side_effect=fake_fetch):
+            report = tuning.tune(Client())
+        self.assertEqual(report["quota_evidence_error"], "spend_logs_truncated")
+
     def test_a_quota_reset_wording_is_detected(self):
         self.assertTrue(tuning.quota_exhausted(
             failed(429, "quota will reset at 17:00")

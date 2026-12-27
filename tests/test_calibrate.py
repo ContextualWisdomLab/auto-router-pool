@@ -272,6 +272,33 @@ class DbQuotaRiskTest(unittest.TestCase):
         self.assertEqual(result["quota_exhausted_deployments"], {})
 
 
+class QuotaScopeTest(unittest.TestCase):
+    """Quota evidence covers the whole roster, not the effort-sample cap."""
+
+    def scopes(self, **kwargs):
+        from auto_router_pool import spend_logs
+
+        seen = {}
+
+        def fake_fetch(*args, **options):
+            seen[options.get("mode")] = options.get("models")
+            return []
+
+        with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
+            calibrate.calibrate(None, db=True, **kwargs)
+        return seen
+
+    def test_a_model_past_the_sample_cap_is_still_queried_for_quota(self):
+        roster = ["up-%02d" % index for index in range(45)]
+        seen = self.scopes(models=roster)
+        self.assertEqual(len(seen["calibrate"]), 40)
+        self.assertEqual(sorted(seen["quota"]), sorted(roster))
+        self.assertIn("up-44", seen["quota"])
+
+    def test_discovery_does_not_limit_quota_to_models_with_effort_records(self):
+        self.assertIsNone(self.scopes()["quota"])
+
+
 class HttpQuotaCoverageTest(unittest.TestCase):
     def test_every_failure_page_is_read_not_the_spread_sample(self):
         # Six full failure pages; a quota failure sits only on the last one.

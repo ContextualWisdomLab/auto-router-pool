@@ -301,8 +301,12 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
     the 10,000-row cap hides everything that ran earlier in the week.
     """
     chosen = []
+    # The effort sample is capped for cost, but quota evidence is a count over
+    # the whole roster: a model past the cap, or one with failures and no
+    # effort records, must still be able to show a spent provider.
+    roster = sorted({str(model) for model in models or () if model})
     if models:
-        chosen = sorted({str(model) for model in models if model})[:max_models]
+        chosen = roster[:max_models]
         entries, error = fetch_logs(
             client, days=days, max_pages=max_pages_per_model, models=chosen,
             spread=True, db=("calibrate" if db else False),
@@ -376,7 +380,7 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
     # the whole window; the HTTP path reads sequential failure pages rather than
     # the multiplier sample and reports a truncated result as incomplete.
     quota_entries, quota_error = fetch_logs(
-        client, days=days, max_pages=MAX_PAGES, models=chosen or None,
+        client, days=days, max_pages=MAX_PAGES, models=roster or None,
         db=("quota" if db else False), status=(None if db else "failure"),
         spread=False,
     )
