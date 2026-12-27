@@ -1243,6 +1243,25 @@ class RefreshTest(unittest.TestCase):
             output["score_link"]["auto"]["base_form"].startswith("deferred")
         )
 
+    def test_refresh_cannot_freeze_calendar_from_a_shortlist(self):
+        path = self.home / "auto-pool-score-base-form.json"
+        fields = dict(cli.TASK_DIMENSIONS)
+        del fields["calendar"]
+        path.write_text(json.dumps({"version": 1, "fields": fields,
+                                    "observed": {"code": {"pool-primary": 50.0}}}))
+        before = path.read_bytes()
+
+        def measured(name, *args, **kwargs):
+            variants, error = self.variants(name)
+            variants["max"]["tasks"] = {"calendarBench": 0.75}
+            return variants, error
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["score_link"]["auto"]["base_form"].startswith("deferred"))
+        self.assertEqual(path.read_bytes(), before)
+
     def test_frozen_quality_is_attached_before_role_program(self):
         """The role solver receives separate pinned metrics, not a judge average."""
         from auto_router_pool import quality_evidence
@@ -1343,14 +1362,15 @@ class RefreshTest(unittest.TestCase):
 
     def test_a_stale_redirect_copy_never_outranks_its_target(self):
         """Registered key first: ``setdefault`` adopted the copy's 57.3 over the target's 61.0."""
-        cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
-                                 "resolved_to": "creator-brand-2-sol"},
-                 "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
-        with mock.patch.dict(cli.aa._resolved, {}, clear=True):
-            cli.aa.remember_resolutions(cache)
-            population = cli.reference_population(
-                cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
-        self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+        for marker in ("resolved_to", "resolved_slug"):
+            cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
+                                     marker: "creator-brand-2-sol"},
+                     "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
+            with self.subTest(marker=marker), mock.patch.dict(cli.aa._resolved, {}, clear=True):
+                cli.aa.remember_resolutions(cache)
+                population = cli.reference_population(
+                    cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+                self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
 
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""

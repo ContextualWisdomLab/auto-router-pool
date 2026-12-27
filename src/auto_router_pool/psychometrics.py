@@ -511,16 +511,12 @@ def load_base_form(path, population, dimensions: dict,
                    complete: bool = True) -> tuple[dict, str]:
     """``(base_form, status)``: the persisted form, created once from today's data.
 
-    The base form is append-only: the first capture is the fixed form every
-    later refresh equates to, and a re-capture would move the scale under
-    observations that have already been certified. So an existing file wins and
-    the status says so; only its absence allows a capture.
-
-    A file written by an older version, or for a different construct mapping, is
-    not silently reused: scores measured against another field are not the same
-    measurement, so the status reports the mismatch and the base form is empty.
-    A caller that gets ``{}`` publishes the link as unavailable instead of
-    computing a percentile on whatever shortlist is present.
+    Existing observations stay fixed. Matching version-1 and current forms
+    are reused. A version-1 mapping may also gain new constructs if every
+    original field is unchanged. Migration and backfill both wait for a
+    complete population with observations for every new or missing construct.
+    Other versions and incompatible mappings return an empty form and a
+    mismatch status; they cannot supply a comparable scale.
 
     ``complete`` says whether ``population`` is the pre-filter, in-scope
     population rather than the shortlist this tick could route. A form captured
@@ -596,6 +592,8 @@ def load_base_form(path, population, dimensions: dict,
             for name, field in stored_fields.items()
         )
         if compatible:
+            if not complete:
+                return stored, "deferred: migration requires the measured in-scope population"
             additions = capture_missing(added)
             if set(additions) != set(added):
                 return stored, "deferred: added dimensions are not fully observed"

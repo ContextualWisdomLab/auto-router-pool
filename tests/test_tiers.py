@@ -64,6 +64,29 @@ class RedundancyTest(unittest.TestCase):
         }
         self.assertEqual(tiers.task_anchor_gaps("auto", floors), [])
 
+    def test_missing_calendar_scores_withhold_operations_without_weakening_its_floor(self):
+        shared = {"code": 80.0, "agentic": 80.0, "knowledge": 80.0}
+        full = {**shared, "calendar": 0.0}
+        task = {name: {"max": {"index": 80.0, "in": 1, "out": 1, "dims": dims}}
+                for name, dims in (("measured", full), ("missing", shared))}
+        gaps, receipts = [], []
+
+        def solve(floor):
+            return tiers.routers(
+                "missing", "measured", "missing", "measured", (), ladders=task,
+                task_ladders={"auto": task}, task_floors={"auto": {"premium": floor}},
+                gaps=gaps, constraints=receipts,
+            )["auto"]
+
+        self.assertEqual(solve(full)[tiers.T_OPS], [("measured", "max")])
+        receipt = next(r for r in receipts if r.get("tier") == tiers.T_OPS)
+        rejected = next(r for r in receipt["members"] if r["model"] == "missing")
+        self.assertEqual(rejected["missing"], ["calendar"])
+        self.assertNotIn(tiers.T_OPS, solve(shared))
+        gap = next(g for g in gaps if g.get("tier") == tiers.T_OPS)
+        self.assertEqual(gap["missing_evidence"], ["calendar"])
+        self.assertEqual(gap["kept"], [])
+
     def test_partial_task_anchors_keep_complete_tiers_and_withhold_incomplete_ones(self):
         aggregate = {
             "p": ladder(max=60.0), "m": ladder(max=65.0),

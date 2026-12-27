@@ -8,6 +8,8 @@ import urllib.error
 
 from auto_router_pool import aa
 
+PUBLIC = aa.site_root(aa.DEFAULT_BASE)
+
 
 def page(models):
     payload = json.dumps(models).replace('"', '\\"')
@@ -185,8 +187,38 @@ class ParseTest(unittest.TestCase):
         self.assertIs(variants["max"]["open_weights"], False)
         self.assertEqual(cache["brand-2-sol"]["schema"], aa.CACHE_SCHEMA)
 
+    def test_main_schema_six_recovers_calendar_and_refetches_dropped_rungs(self):
+        entry = {"schema": 6, "fetched": time.time(), "variants": {"max": {
+            "index": 57.3, "numeric": {"calendarbench": 0.76}, "tasks": {"gpqa": 0.8},
+        }}}
+        cache = {"brand-2-sol": entry}
+        variants, error = aa.get_variants("brand-2-sol", cache, fetch=lambda _: self.fail("not due"))
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["tasks"], {"calendarBench": 0.76, "gpqa": 0.8})
+        self.assertFalse(aa.cache_complete(cache))
+        low = {"slug": "brand-2-sol-low", "calendarBench": 0.5}
+        self.assertEqual(aa.refresh_stale(cache, fetch=lambda _: page([MODELS[0], low])), 1)
+        self.assertEqual(cache["brand-2-sol"]["variants"]["low"]["tasks"], {"calendarBench": 0.5})
+        self.assertTrue(aa.cache_complete(cache))
+
+    def test_schema_six_debt_keeps_its_place_in_the_bounded_queue(self):
+        cache = {f"model-{n}": {"schema": 6, "fetched": n, "variants": {"max": {"index": 1}}}
+                 for n in range(aa.UPGRADE_REFETCH_PER_TICK + 1)}
+        cache["model-0"].update(upgraded_from=5, refetch_tried=10)
+        calls = []
+
+        def offline(url):
+            calls.append(url)
+            raise OSError("offline")
+
+        aa.refresh_stale(cache, fetch=offline)
+        self.assertEqual(len(calls), aa.UPGRADE_REFETCH_PER_TICK)
+        self.assertNotIn(aa.DEFAULT_BASE + "model-0", calls)
+        self.assertEqual(cache["model-0"]["upgraded_from"], 5)
+        self.assertFalse(aa.cache_complete(cache))
+
     def test_calendarbench_schema_refetches_old_cached_scores(self):
-        # A stale schema-5 entry predating CalendarBench cannot answer for the
+        # A stale entry predating CalendarBench cannot answer for the
         # calendar coordinate; refresh_stale refetches it and the fresh parse
         # carries the calendarBench score at the current schema.
         cache = {"brand-2-sol": {
@@ -461,7 +493,7 @@ class ParseTest(unittest.TestCase):
         fetch.calls = []
         original = (aa.resolve_slug, aa.model_index, dict(aa._resolved))
         aa.resolve_slug = lambda slug, index: ("creator-brand-2-sol", None)
-        aa.model_index = lambda: {}
+        aa.model_index = lambda **kwargs: {}
 
         def restore():
             aa.resolve_slug, aa.model_index = original[0], original[1]
@@ -521,6 +553,7 @@ class ParseTest(unittest.TestCase):
                                           fetch=lambda url: page([MODELS[0]]))
         self.assertIsNone(error)
         self.assertEqual(aa.resolved_slug("brand-2-sol"), "brand-2-sol")
+        self.assertNotIn("resolved_slug", cache["brand-2-sol"])
         self.assertNotIn("resolved_to", cache["brand-2-sol"])
 
     def test_the_exact_spelling_wins_when_two_rows_of_one_effort_merge(self):
@@ -555,6 +588,7 @@ class ParseTest(unittest.TestCase):
         variants, error = aa.get_variants("brand-2-sol", cache, ttl=1e12, fetch=fetch)
         self.assertIsNone(error)
         self.assertEqual(variants["max"]["tasks"], {"frontierCode": 3.0})
+
     def test_stale_population_stays_incomplete_until_retry_succeeds(self):
         cache = {
             "brand-2-sol": {"fetched": 10, "variants": {
@@ -708,9 +742,8 @@ class NotFoundTest(unittest.TestCase):
         self.assertEqual((variants, error), ({}, "fetch_error"))
 
     def test_confirmed_404_of_an_uncached_slug_is_no_aa_entry(self):
-        # Thread fix: the sitemap check runs for uncached slugs too, so a 404
-        # whose current index is readable and carries no rename is a confirmed
-        # absence, not a transport failure.
+        from unittest.mock import patch
+
         def call(url):
             if url.endswith("/sitemap.xml"):
                 return ("<urlset>"
@@ -718,9 +751,7 @@ class NotFoundTest(unittest.TestCase):
                         "</url></urlset>")
             raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
 
-        with unittest.mock.patch.dict(aa._index_cache,
-                                      {"fetched": 0, "slugs": set()},
-                                      clear=True):
+        with patch.dict(aa._index_cache, clear=True):
             variants, error = aa.get_variants("brand-9-sol", {}, fetch=call)
         self.assertEqual((variants, error), ({}, "no_aa_entry"))
 
@@ -753,7 +784,7 @@ class WithdrawnEntryCompletenessTest(unittest.TestCase):
 
     def setUp(self):
         from unittest.mock import patch
-        patcher = patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True)
+        patcher = patch.dict(aa._index_cache, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -815,11 +846,9 @@ class WithdrawnEntryCompletenessTest(unittest.TestCase):
                     for _ in range(2):
                         aa.refresh_stale(cache, fetch=failure)
                 self.assertFalse(aa.cache_complete(cache))
-                _, status = self.migrate(cache)
-                # brand-2-sol carries calendarBench in its variants, so a
-                # compatible legacy base form is migrated on refresh even
-                # though completeness is blocked (thread-6 finding).
-                self.assertIn("migrated", status)
+                form, status = self.migrate(cache)
+                self.assertTrue(status.startswith("deferred"))
+                self.assertNotIn("calendar", form["observed"])
 
     def test_404_with_unreadable_index_is_not_confirmed_absence(self):
         # An unreadable sitemap means the renamed-page lookup could not run,
@@ -892,9 +921,63 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
 
     def setUp(self):
         from unittest.mock import patch
-        patcher = patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True)
+        patcher = patch.dict(aa._index_cache, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_exact_cached_slug_needs_current_evidence(self):
+        for sitemap, expected in ((None, "fetch_error"), ("withdrawn-model", "fetch_error"),
+                                  ("other-model", "no_aa_entry")):
+            for cached in (True, False):
+                with self.subTest(sitemap=sitemap, cached=cached):
+                    cache = self.cache() if cached else {}
+                    aa._index_cache[PUBLIC] = (time.time(), {"withdrawn-model"})
+                    calls = []
+
+                    def fetch(url, calls=calls, sitemap=sitemap):
+                        calls.append(url)
+                        if url.endswith("/sitemap.xml"):
+                            if not sitemap:
+                                raise OSError("offline")
+                            return f"<urlset><url><loc>https://artificialanalysis.ai/models/{sitemap}</loc></url></urlset>"
+                        raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+
+                    variants, error = aa.get_variants("withdrawn-model", cache, force=True, fetch=fetch)
+                    self.assertEqual(calls, [aa.DEFAULT_BASE + "withdrawn-model",
+                                             "https://artificialanalysis.ai/sitemap.xml"])
+                    self.assertEqual(error, expected)
+                    if cached:
+                        self.assertEqual(variants, self.cache()["withdrawn-model"]["variants"])
+                        self.assertEqual(aa.cache_complete(cache), expected == "no_aa_entry")
+                    else:
+                        self.assertEqual(cache, {})
+
+    def test_public_and_mirror_indexes_never_supply_each_others_renames(self):
+        public, mirror = "https://artificialanalysis.ai", "https://mirror.test"
+        xml = "<urlset><url><loc>https://mirror.test/models/withdrawn-model-v2</loc></url></urlset>"
+        self.assertEqual(aa.current_model_index(lambda _: xml, mirror), {"withdrawn-model-v2"})
+        self.assertEqual(aa.model_index(fetch=lambda _: "<urlset/>", base=public), set())
+        self.assertEqual(aa.model_index(fetch=lambda _: self.INDEX_XML, base=public),
+                         {"brand-2-sol", "other-model"})
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/sitemap.xml"):
+                return xml
+            if url.endswith("/withdrawn-model-v2"):
+                return page([dict(MODELS[0], slug="withdrawn-model-v2")])
+            raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+
+        from unittest.mock import patch
+        with patch.dict(aa._resolved, {}, clear=True):
+            variants, error = aa.get_variants("withdrawn-model", {}, base=mirror + "/aa/models/", fetch=fetch)
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["tasks"]["calendarBench"], 0.88)
+        self.assertEqual(calls, [mirror + "/aa/models/withdrawn-model",
+                                 mirror + "/aa/models/withdrawn-model-v2"])
+        self.assertEqual(aa.model_index(fetch=lambda _: "<urlset/>", ttl=0, base=public),
+                         {"brand-2-sol", "other-model"})
 
     def test_stale_or_unreadable_index_does_not_confirm_absence(self):
         # When this tick's sitemap cannot be read, the stale cached index must not
@@ -902,7 +985,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         # entry blocking. The cached index is fresh by its own TTL, nonempty,
         # and omits the slug: exactly the index that used to certify absence.
         import time
-        aa._index_cache.update(fetched=time.time(), slugs={"brand-2-sol", "other-model"})
+        aa._index_cache[PUBLIC] = (time.time(), {"brand-2-sol", "other-model"})
         cache = self.cache()
         calls = []
 
@@ -923,7 +1006,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         # error and be retried, never as the confirmed "no_aa_entry".
         for sitemap in (None, "<urlset/>"):
             with self.subTest(sitemap=sitemap):
-                aa._index_cache.update(fetched=0, slugs=set())
+                aa._index_cache.clear()
                 cache = self.cache()
 
                 def fetch(url, sitemap=sitemap):
@@ -947,7 +1030,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         # A truncated sitemap lists another model but omits the withdrawn slug
         # and never closes urlset. It is not a usable current index, so the
         # 404 stays unconfirmed and the entry keeps blocking.
-        aa._index_cache.update(fetched=0, slugs=set())
+        aa._index_cache.clear()
         cache = self.cache()
         calls = []
 
@@ -970,7 +1053,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         # Interleaved tags can still end with </urlset> and list other models.
         # Only a document that parses counts as read, so the 404 stays
         # unconfirmed and the entry keeps blocking.
-        aa._index_cache.update(fetched=0, slugs=set())
+        aa._index_cache.clear()
         cache = self.cache()
 
         def fetch(url):
@@ -989,7 +1072,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
     def test_valid_sitemap_with_trailing_comment_is_accepted(self):
         # A well-formed document with a trailing comment is a usable current
         # index: the slug is certified absent and completeness passes.
-        aa._index_cache.update(fetched=0, slugs=set())
+        aa._index_cache.clear()
         cache = self.cache()
 
         def fetch(url):
@@ -1006,7 +1089,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         # A valid XML document whose root is not a sitemap (an HTML error page
         # served with 200, for example) is not a current index even when it
         # carries <loc> entries, so the 404 stays unconfirmed.
-        aa._index_cache.update(fetched=0, slugs=set())
+        aa._index_cache.clear()
         cache = self.cache()
 
         def fetch(url):
@@ -1050,7 +1133,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         # slug is certified absent and completeness passes, instead of the
         # literal-tag extraction reading no locations and leaving the 404
         # unconfirmed.
-        aa._index_cache.update(fetched=0, slugs=set())
+        aa._index_cache.clear()
         cache = self.cache()
 
         def fetch(url):
@@ -1155,7 +1238,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
                                  (("other-model", "x-old-v2"), False)):
             with self.subTest(current=current), \
                     patch.dict(aa._resolved, {}, clear=True):
-                aa._index_cache.update(fetched=time.time(), slugs={"x-old-v2"})
+                aa._index_cache[PUBLIC] = (time.time(), {"x-old-v2"})
                 cache = {"x-old": {"fetched": 10, "schema": 5,
                                    "variants": {"max": {"index": 40}}}}
                 xml = "<urlset>" + "".join(
@@ -1293,7 +1376,7 @@ class SlugResolutionTest(unittest.TestCase):
                                (0, Mock(side_effect=OSError("offline"))),
                                (0, Mock(return_value="<urlset/>"))):
             with self.subTest(fetched=fetched), patch.dict(aa._index_cache,
-                    {"fetched": fetched, "slugs": {"known-model"}}, clear=True):
+                    {PUBLIC: (fetched, {"known-model"})}, clear=True):
                 self.assertEqual(aa.model_index(fetch=fetch), {"known-model"})
         self.assertIsInstance(aa.resolved_slugs(), dict)
         with patch.dict(aa._resolved, {"provider-name": "canonical-name"}, clear=True):
@@ -1308,10 +1391,10 @@ class SlugResolutionTest(unittest.TestCase):
         xml = "<urlset>" + "".join(
             f"<url><loc>https://example.test/models/{slug}</loc></url>" for slug in urls
         ) + "</urlset>"
-        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True):
+        with patch.dict(aa._index_cache, clear=True):
             self.assertEqual(aa.model_index(fetch=lambda _: xml), {"known-model"})
         self.assertEqual(aa.resolve_slug("known-model-provider", set(urls)), ("known-model", "resolved"))
-        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set(urls)}, clear=True):
+        with patch.dict(aa._index_cache, {PUBLIC: (0, set(urls))}, clear=True):
             self.assertEqual(aa.model_index(fetch=lambda _: "<urlset/>"), {"known-model"})
     def test_successful_alias_refresh_updates_the_stale_alias_cache(self):
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
@@ -1341,6 +1424,11 @@ class SlugResolutionTest(unittest.TestCase):
         self.assertEqual(seen[-1].split("/")[-1], canonical)
 
     def test_restart_restores_alias_resolution_for_population(self):
+        from unittest.mock import patch
+
+        aliases = patch.dict(aa._resolved, clear=True)
+        aliases.start()
+        self.addCleanup(aliases.stop)
         resolved = page([{"slug": "nemotron-3-5-super-vl", "intelligenceIndex": 50,
                           "price1mInputTokens": 1, "price1mOutputTokens": 4}])
         alias = "nemotron-3-5-super-vl-120b-a12b"
@@ -1352,7 +1440,6 @@ class SlugResolutionTest(unittest.TestCase):
                             "variants": {"max": {"index": 50, "tasks": {"index": 50}}}},
                 }
         serialized = json.loads(json.dumps(cache))
-        aa._resolved.clear()
         variants, error = aa.get_variants(alias, serialized, ttl=3600,
                                           fetch=lambda url: resolved)
         self.assertIsNone(error)
@@ -1374,7 +1461,7 @@ class SlugResolutionTest(unittest.TestCase):
                "<url><loc>https://example.test/models/known-model</loc>"
                "<image:image><image:loc>https://example.test/images/models/"
                "known-model-hero.jpg</image:loc></image:image></url></urlset>")
-        with patch.dict(aa._index_cache, {"fetched": 0, "slugs": set()}, clear=True):
+        with patch.dict(aa._index_cache, clear=True):
             self.assertEqual(aa.model_index(fetch=lambda _: xml), {"known-model"})
 
     def test_a_404_retries_the_resolved_slug(self):
@@ -1439,92 +1526,50 @@ class SlugResolutionTest(unittest.TestCase):
             "nemotron-3-5-super-vl",
         )
 
-    def test_a_stale_rename_is_dropped_from_resolved_slugs_on_re_resolution(self):
-        # AA no longer publishes a page under the renamed name: a re-resolution
-        # must forget the alias instead of letting it linger in resolved_slugs.
-        alias = "nemotron-3-5-super-vl-120b-a12b"
-        canonical = "nemotron-3-5-super-vl"
-        sitemap = ("<urlset>"
-                   "<url><loc>https://artificialanalysis.ai/models/%s</loc></url>"
-                   "</urlset>" % canonical)
+    def test_a_listed_but_unscored_rename_is_not_a_withdrawal(self):
+        from unittest.mock import patch
 
-        def page_fetch(url):
-            if url.endswith("/sitemap.xml"):
-                return sitemap
+        alias, canonical = "brand-2-sol-extra", "brand-2-sol"
+        cache = {alias: {"schema": 6, "fetched": 0, "resolved_slug": canonical,
+                         "variants": {"max": {"index": 55.0}}}}
+
+        def fetch(url):
             if url.endswith("/" + alias):
-                raise urllib.error.HTTPError(url, 404, "missing", Message(),
-                                             io.BytesIO(b""))
-            return page([{"slug": canonical, "intelligenceIndex": 50,
-                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
-
-        original = aa.model_index
-        aa.model_index = lambda *args, **kwargs: self.INDEX
-        try:
-            variants, error = aa.get_variants(alias, {}, fetch=page_fetch)
-        finally:
-            aa.model_index = original
-        self.assertIsNone(error)
-        self.assertTrue(variants)
-        self.assertEqual(aa.resolved_slugs().get(alias), canonical)
-
-        # Re-resolution when the renamed page is gone: entry is stale so it is
-        # refetched, aliases the slug, then the rename page 404s and the alias
-        # must be dropped from resolved_slugs.
-        aa._resolved[alias] = canonical
-        stale_cache = {alias: {"fetched": 0, "schema": aa.CACHE_SCHEMA,
-                               "variants": {"max": {"index": 1}},
-                               "resolved_slug": canonical}}
-
-        def gone_fetch(url):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
             if url.endswith("/sitemap.xml"):
-                return sitemap
-            raise urllib.error.HTTPError(url, 404, "missing", Message(),
-                                         io.BytesIO(b""))
+                return f"<urlset><url><loc>{aa.DEFAULT_BASE}{canonical}</loc></url></urlset>"
+            return page([{"slug": canonical}])
 
-        aa.model_index = lambda *args, **kwargs: self.INDEX
-        try:
-            variants, error = aa.get_variants(alias, stale_cache,
-                                              force=True, fetch=gone_fetch)
-        finally:
-            aa.model_index = original
-        self.assertEqual(error, "no_aa_entry")
-        self.assertNotIn(alias, aa.resolved_slugs())
+        with patch.dict(aa._index_cache, clear=True), patch.dict(aa._resolved, {alias: canonical}):
+            variants, error = aa.get_variants(alias, cache, force=True, fetch=fetch)
+            self.assertEqual(error, "aa_unscored")
+            self.assertEqual(variants["max"]["index"], 55.0)
+            self.assertEqual(aa.resolved_slug(alias), canonical)
+            self.assertFalse(aa.cache_complete(cache))
 
+    def test_a_stale_rename_is_dropped_from_resolved_slugs_on_re_resolution(self):
+        from unittest.mock import patch
 
+        alias, canonical = "brand-2-sol-extra", "brand-2-sol"
+        for published, expected in ((canonical, "fetch_error"), ("other-model", "no_aa_entry")):
+            with self.subTest(published=published), patch.dict(aa._resolved, {alias: canonical}), \
+                    patch.dict(aa._index_cache, {PUBLIC: (time.time(), {canonical})}, clear=True):
+                cache = {alias: {"fetched": 0, "schema": aa.CACHE_SCHEMA, "resolved_slug": canonical,
+                                 "variants": {"max": {"index": 1}}}}
+                reads = []
 
-        original = aa.model_index
-        aa.model_index = lambda *args, **kwargs: self.INDEX
-        try:
-            variants, error = aa.get_variants(alias, {}, fetch=page_fetch)
-        finally:
-            aa.model_index = original
-        self.assertIsNone(error)
-        self.assertTrue(variants)
-        self.assertEqual(aa.resolved_slugs().get(alias), canonical)
+                def fetch(url, reads=reads, published=published):
+                    if url.endswith("/sitemap.xml"):
+                        reads.append(url)
+                        return f"<urlset><url><loc>https://artificialanalysis.ai/models/{published}</loc></url></urlset>"
+                    raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
 
-        # Re-resolution when the renamed page is gone: entry is stale so it is
-        # refetched, aliases the slug, then the rename page 404s and the alias
-        # must be dropped from resolved_slugs.
-        aa._resolved[alias] = canonical
-        stale_cache = {alias: {"fetched": 0, "schema": aa.CACHE_SCHEMA,
-                               "variants": {"max": {"index": 1}},
-                               "resolved_slug": canonical}}
-
-        def gone_fetch(url):
-            if url.endswith("/sitemap.xml"):
-                return sitemap
-            raise urllib.error.HTTPError(url, 404, "missing", Message(),
-                                         io.BytesIO(b""))
-
-        aa.model_index = lambda *args, **kwargs: self.INDEX
-        try:
-            variants, error = aa.get_variants(alias, stale_cache,
-                                              force=True, fetch=gone_fetch)
-        finally:
-            aa.model_index = original
-        self.assertEqual(error, "no_aa_entry")
-        self.assertNotIn(alias, aa.resolved_slugs())
-
+                variants, error = aa.get_variants(alias, cache, force=True, fetch=fetch)
+                self.assertEqual(error, expected)
+                self.assertEqual(variants, {"max": {"index": 1}})
+                self.assertEqual(len(reads), 1)
+                self.assertEqual(aa.resolved_slug(alias), canonical if published == canonical else alias)
+                self.assertEqual("resolved_slug" in cache[alias], published == canonical)
 
 
 class TaskOnlyDuplicateEffortMergeTest(unittest.TestCase):

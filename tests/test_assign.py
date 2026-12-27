@@ -462,12 +462,20 @@ class LinkTest(unittest.TestCase):
             legacy["version"] = psychometrics.LEGACY_BASE_FORM_VERSION
             path.write_text(__import__("json").dumps(legacy))
             current = {"code": "code", "calendar": "calendarBench"}
+            before = path.read_bytes()
+            shortlist = {"a": copy.deepcopy(self.LADDERS["a"])}
+            shortlist["a"]["max"]["tasks"]["calendarBench"] = 0.4
             deferred, status = psychometrics.load_base_form(
-                path, self.LADDERS, current, complete=False
+                path, shortlist, current, complete=False
             )
             self.assertTrue(status.startswith("deferred"))
             self.assertEqual(deferred, legacy)
-            self.assertEqual(__import__("json").loads(path.read_text()), legacy)
+            self.assertEqual(path.read_bytes(), before)
+            population = {**shortlist, "b": {"max": {"tasks": {"calendarBench": 0.8}}}}
+            migrated, status = psychometrics.load_base_form(path, population, current, complete=True)
+            self.assertTrue(status.startswith("migrated"))
+            self.assertEqual(migrated["observed"]["calendar"], {"a": 0.4, "b": 0.8})
+            self.assertEqual(migrated["observed"]["code"], legacy["observed"]["code"])
 
     def test_legacy_mapping_with_changed_field_is_rejected(self):
         with TemporaryDirectory() as folder:
