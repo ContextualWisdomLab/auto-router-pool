@@ -805,6 +805,26 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertFalse(by_model["dead"]["admitted"])
         self.assertTrue(by_model["peer"]["admitted"])
 
+    def test_duplicate_router_receipts_each_match_the_final_tier(self):
+        unavailable = {"dead"}
+        tier_map = {"auto": {tiers.T_CHAT: [("live", "low")]}}
+        receipts = [
+            {"router": "auto", "tier": tiers.T_CHAT, "kept": ["dead"],
+             "feasible": True, "members": [{"model": "dead", "admitted": True}]},
+            {"router": "auto", "tier": tiers.T_CHAT, "kept": ["old"],
+             "feasible": True, "members": [{"model": "old", "admitted": True}]},
+            {"router": "auto", "tier": None, "feasible": False, "members": []},
+        ]
+        tiers._reconcile_tier_receipts(receipts, tier_map, unavailable)
+        for receipt in receipts[:2]:
+            self.assertEqual(receipt["kept"], ["live"])
+            self.assertTrue(receipt["feasible"])
+            self.assertFalse(receipt["members"][0]["admitted"])
+        self.assertFalse(receipts[0]["members"][0]["available"])
+        self.assertEqual(receipts[2], {
+            "router": "auto", "tier": None, "feasible": False, "members": [],
+        })
+
     def test_withheld_tier_receipt_preserves_the_unavailable_evidence(self):
         ladders = {"dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}}}
         receipt = {

@@ -1856,12 +1856,10 @@ def _reconcile_tier_receipts(constraints, maps, unavailable=()) -> None:
     if constraints is None or not unavailable:
         return
     skip = set(unavailable)
-    latest = {}
     for item in constraints:
-        key = (item.get("router"), item.get("tier"))
-        if "kept" in item and key[0] in maps:
-            latest[key] = item
-    for (router, tier), item in latest.items():
+        router, tier = item.get("router"), item.get("tier")
+        if "kept" not in item or router not in maps:
+            continue
         entries = maps[router].get(tier, ())
         chosen = {model: effort for model, effort in entries}
         item["kept"] = list(chosen)
