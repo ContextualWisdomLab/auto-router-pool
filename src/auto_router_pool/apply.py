@@ -732,24 +732,21 @@ def _patch_body(change: dict, *, rollback: bool = False) -> dict:
     """Build the forward or rollback patch from a recorded router change."""
     body = {}
     if "litellm_params" in change:
-        body["litellm_params"] = change["previous"] if rollback else change["litellm_params"]
+        previous = change["previous"]
+        params = change["litellm_params"]
+        body["litellm_params"] = {
+            key: previous.get(key) if rollback else value
+            for key, value in params.items()
+            if key not in previous or previous[key] != value
+        }
     if "model_info" in change:
+        info = change["model_info"]
         if rollback:
             previous = change.get("previous_model_info")
             if previous is None:
-                previous = {}
-                for key, value in (
-                    ("max_input_tokens", change.get("previous_max_input_tokens")),
-                    ("max_output_tokens", change.get("previous_max_output_tokens")),
-                    ("max_tokens", change.get("previous_max_tokens")),
-                ):
-                    if value is not None:
-                        previous[key] = value
-            body["model_info"] = {
-                key: previous.get(key) for key in change["model_info"]
-            }
-        else:
-            body["model_info"] = change["model_info"]
+                previous = {key: change.get(f"previous_{key}") for key in info}
+            info = {key: previous.get(key) for key in info}
+        body["model_info"] = info
     return body
 
 
@@ -766,7 +763,13 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
     drift: list[str] = []
     for change in changes:
         name = change["model_name"]
-        got = after.get(name, {})
+        got = after.get(change["id"], {})
+        if not got:
+            drift.append(f"{name}:missing")
+            continue
+        for key, expected in _patch_body(change).get("litellm_params", {}).items():
+            if (got.get("litellm_params") or {}).get(key) != expected:
+                drift.append(f"{name}:{key}")
         if "config" in change:
             actual = got.get("litellm_params", {}).get("complexity_router_config", {})
             classifier = change.get("classifier")
@@ -833,26 +836,41 @@ def _receipt_load(path: Path) -> list[dict]:
         return []
     with path.open(encoding="utf-8") as stream:
         value = json.load(stream)
-    return value.get("changes") or []
+    if (not isinstance(value, dict) or type(value.get("schema")) is not int
+            or value["schema"] != 1 or not isinstance(value.get("changes"), list)
+            or not value["changes"]):
+        raise ValueError("invalid recovery receipt")
+    for change in value["changes"]:
+        if (not isinstance(change, dict) or not isinstance(change.get("id"), str)
+                or not change["id"].strip() or "/" in change["id"]):
+            raise ValueError("invalid recovery receipt")
+        info = change.get("model_info", {})
+        params = change.get("litellm_params", {})
+        if (not isinstance(info, dict) or not isinstance(params, dict)
+                or not (info or params)
+                or not set(info) <= {"max_input_tokens", "max_output_tokens", "max_tokens"}
+                or not isinstance(change.get("previous_model_info", {}), dict)
+                or ("previous_model_info" not in change and any(
+                    f"previous_{key}" not in change for key in info))
+                or ("litellm_params" in change and not isinstance(change.get("previous"), dict))
+                or ("config" in change and "complexity_router_config" not in params)):
+            raise ValueError("invalid recovery receipt")
+    return value["changes"]
 
 
-def _same_state(change: dict, row: dict) -> bool:
-    """Verify every field this change can restore, per target."""
+def _matches(row: dict, body: dict, change: dict) -> bool:
+    """Check just the written keys; a newly added parameter must disappear on rollback."""
     if not row:
         return False
-    if "model_info" in change:
-        expected = change.get("previous_model_info")
-        if expected is None:
-            expected = {"max_input_tokens": change.get("previous_max_input_tokens")}
-        expected = {**dict.fromkeys(change["model_info"]), **expected}
-        actual = row.get("model_info") or {}
-        if any(actual.get(key) != value for key, value in expected.items()):
+    for section, fields in body.items():
+        actual = row.get(section)
+        if not isinstance(actual, dict):
             return False
-    if "config" in change:
-        actual = (row.get("litellm_params") or {}).get("complexity_router_config", {})
-        expected = (change.get("previous") or {}).get("complexity_router_config", {})
-        if actual != expected:
-            return False
+        for key, value in fields.items():
+            if actual.get(key) != value:
+                return False
+            if section == "litellm_params" and (key in actual) != (key in change["previous"]):
+                return False
     return True
 
 
@@ -861,124 +879,117 @@ def _patch_ok(result) -> bool:
     return not (isinstance(result, dict) and result.get("error_status") is not None)
 
 
-def _rollback(client, changes: list[dict], *, recovery: bool = False) -> bool:
-    """Compensate deployments by id; recovery refuses unrelated current states."""
-    complete = True
+def _read_deployments(client) -> dict[str, dict]:
+    """Index registry rows by deployment, not the shared group label."""
+    payload = client.get("/model/info")
+    if payload.get("error_status") is not None or not isinstance(payload.get("data"), list):
+        raise ValueError("registry unavailable")
+    return {row["model_info"]["id"]: row for row in payload["data"]
+            if isinstance(row, dict) and (row.get("model_info") or {}).get("id")}
+
+
+def _rollback(client, changes: list[dict], *, recovery: bool = False,
+              delays=(), sleep=time.sleep) -> list[str]:
+    """Restore in reverse order and return the IDs without proof of restoration."""
+    failed = []
+    if recovery and delays:
+        # The first replica may still show the pre-write state. Wait one
+        # reload window before using that state to skip any compensation.
+        sleep(sum(delays))
     for change in reversed(changes):
+        ident = change["id"]
+        restore = _patch_body(change, rollback=True)
         if recovery:
             try:
-                rows = client.get("/model/info").get("data", [])
-                got = next((row for row in rows
-                            if (row.get("model_info") or {}).get("id") == change["id"]), {})
-                if _same_state(change, got):
+                row = _read_deployments(client).get(ident, {})
+                if _matches(row, restore, change):
                     continue
-                intended = _patch_body(change)
-                if not got or any(
-                    (got.get(section) or {}).get(key) != value
-                    for section, fields in intended.items()
+                # Partial writes can leave a mix of old and planned values.
+                if not row or any(
+                    row[section].get(key) not in (value, restore[section][key])
+                    for section, fields in _patch_body(change).items()
                     for key, value in fields.items()
                 ):
-                    return False
+                    failed.append(ident)
+                    continue
             except Exception:
-                return False
-        rollback_ok = True
+                failed.append(ident)
+                continue
         try:
-            rollback_ok = _patch_ok(client.patch(
-                f"/model/{change['id']}/update", _patch_body(change, rollback=True)
-            ))
+            accepted = _patch_ok(client.patch(f"/model/{ident}/update", restore))
         except Exception:
-            rollback_ok = False
-        if not rollback_ok:
-            complete = False
-        try:
-            rows = client.get("/model/info").get("data", [])
-            got = next((row for row in rows
-                        if (row.get("model_info") or {}).get("id") == change["id"]), {})
-            if not rollback_ok or not _same_state(change, got):
-                complete = False
-        except Exception:
-            complete = False
-    return complete
+            accepted = False
+        for delay in (0, *delays):
+            if delay:
+                sleep(delay)
+            try:
+                restored = _matches(_read_deployments(client).get(ident, {}), restore, change)
+            except Exception:
+                restored = False
+            if not accepted or restored:
+                break
+        if not accepted or not restored:
+            failed.append(ident)
+    return failed
 
 
 def apply(client, changes: list[dict], recovery_receipt=None,
           *, verify_delays: tuple[float, ...] | None = None,
           sleep=time.sleep):
-    """Persist rollback intent before patching; clear only after verified completion.
-
-    Every failure path compensates applied changes in reverse order, verifies
-    each deployment back to its exact previous state, and raises
-    ``rollback_incomplete`` when compensation is not provably restored — never
-    ``rolled back``. Rollback intent is persisted as a create-only receipt so
-    the next tick can replay it.
-    """
-    receipt = Path(recovery_receipt) if recovery_receipt is not None else None
-    if receipt is not None:
-        pending = _receipt_load(receipt)
-        if pending:
-            if not _rollback(client, pending, recovery=True):
-                raise RuntimeError("recovery_incomplete")
-            receipt.unlink(missing_ok=True)
-    if not changes:
-        return
-    if receipt is not None:
-        _receipt_write(receipt, changes)
-
-    applied = []
-    compensation = changes if receipt is not None else applied
-    for change in changes:
-        if (
-            "model_info" in change
-            and "max_output_tokens" in change["model_info"]
-            and change.get("previous_max_output_tokens") is None
-        ):
-            raise RuntimeError(
-                "cannot apply max_output_tokens without a supported rollback removal"
-            )
-        try:
-            result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
-        except Exception as error:
-            if not _rollback(client, compensation, recovery=receipt is not None):
-                raise RuntimeError("forward patch failed; rollback_incomplete") from error
-            if receipt is not None:
-                receipt.unlink(missing_ok=True)
-            raise RuntimeError(f"forward patch failed: {error}") from error
-        if not _patch_ok(result):
-            status = result.get("error_status")
-            if not _rollback(client, compensation, recovery=receipt is not None):
-                raise RuntimeError("forward patch failed; rollback_incomplete")
-            if receipt is not None:
-                receipt.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"forward patch failed: patch failed for {change['model_name']}: error_{status}"
-            )
-        applied.append(change)
-
+    """Replay pending intent before applying a preflighted batch and verifying it by ID."""
     delays = (
         VERIFY_DELAYS
         if verify_delays is None and isinstance(getattr(client, "base", None), str)
         else tuple(verify_delays or ())
     )
-    drift: list[str] = []
-    for attempt in range(len(delays) + 1):
-        payload = client.get("/model/info")
-        rows = payload.get("data", []) if isinstance(payload, dict) else []
-        after = {row["model_name"]: row for row in rows if isinstance(row, dict)}
-        drift = _verify_drift(after, changes)
-        if not drift:
-            break
-        if attempt < len(delays):
-            sleep(delays[attempt])
-    if drift:
-        if not _rollback(client, compensation, recovery=receipt is not None):
-            raise RuntimeError(
-                f"verification failed ({', '.join(drift)}); rollback_incomplete"
-            )
-        if receipt is not None:
+    receipt = Path(recovery_receipt) if recovery_receipt is not None else None
+    if receipt is not None:
+        pending = _receipt_load(receipt)
+        if pending:
+            failed = _rollback(client, pending, recovery=True, delays=delays, sleep=sleep)
+            if failed:
+                raise RuntimeError(f"recovery_incomplete: {', '.join(failed)}")
             receipt.unlink(missing_ok=True)
-        raise RuntimeError(f"verification failed ({', '.join(drift)}); rolled back")
+    if not changes:
+        return
+    for change in changes:
+        if ("max_output_tokens" in change.get("model_info", {})
+                and _patch_body(change, rollback=True)["model_info"]["max_output_tokens"] is None):
+            raise RuntimeError("cannot apply max_output_tokens without a supported rollback removal")
+    if receipt is not None:
+        _receipt_write(receipt, changes)
+
+    for index, change in enumerate(changes):
+        try:
+            result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
+        except Exception as error:
+            reason = f"forward patch failed for {change['model_name']}: {type(error).__name__}"
+        else:
+            if _patch_ok(result):
+                continue
+            reason = f"forward patch failed: patch failed for {change['model_name']}: error_{result['error_status']}"
+        # A lost response is not proof that the in-flight write failed.
+        failed = _rollback(client, changes[:index + 1], recovery=True, delays=delays, sleep=sleep)
+        break
+    else:
+        for attempt in range(len(delays) + 1):
+            try:
+                drift = _verify_drift(_read_deployments(client), changes)
+            except Exception as error:
+                drift = [f"readback: {type(error).__name__}"]
+            if not drift:
+                if receipt is not None:
+                    receipt.unlink(missing_ok=True)
+                return
+            if attempt < len(delays):
+                sleep(delays[attempt])
+        reason = f"verification failed ({', '.join(drift)})"
+        failed = _rollback(client, changes, recovery=receipt is not None, delays=delays, sleep=sleep)
+    if failed:
+        raise RuntimeError(f"{reason}; rollback_incomplete: {', '.join(failed)}")
     if receipt is not None:
         receipt.unlink(missing_ok=True)
+    raise RuntimeError(f"{reason}; rolled back")
 
 
 def _fallback_edges(settings: dict) -> dict[str, list[str]]:

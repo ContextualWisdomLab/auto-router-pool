@@ -3185,7 +3185,7 @@ def _run_locked(args, settings: Settings) -> int:
             # so the next run retries the deployments that still lack a rate.
             output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
-    except (ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
         return 1
 

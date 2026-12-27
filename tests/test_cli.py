@@ -1578,6 +1578,21 @@ class RefreshTest(unittest.TestCase):
         self.assertFalse(receipt_path.exists())
         self.assertFalse(pending_path.exists())
 
+    def test_malformed_receipts_reject_before_planning(self):
+        receipt = self.home / "auto-pool-apply-recovery.json"
+        for value in ([], None, {}, {"schema": 1, "changes": []},
+                      {"schema": 1, "changes": [{}]},
+                      {"schema": 1, "changes": [{"id": "auto"}]},
+                      {"schema": 2, "changes": []}):
+            with self.subTest(value=value), mock.patch.object(cli, "plan") as plan:
+                receipt.write_text(json.dumps(value))
+                code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "rejected"))
+                self.assertIn("invalid recovery receipt", report["error"])
+                plan.assert_not_called()
+                self.assertEqual(self.patch_count, 0)
+                self.assertEqual(json.loads(receipt.read_text()), value)
+
     def test_failed_receipt_recovery_preserves_pending_marker_and_aborts(self):
         receipt_path = self.home / "auto-pool-apply-recovery.json"
         pending_path = self.home / "auto-pool-fallback-pending"
@@ -1595,7 +1610,7 @@ class RefreshTest(unittest.TestCase):
                 mock.patch.object(cli, "plan", return_value=[]) as plan:
             code, report = self.refresh("--apply", "--watch")
         self.assertEqual((code, report["result"]), (1, "rejected"))
-        self.assertIn("recovery_incomplete", report["error"])
+        self.assertEqual(report["error"], "recovery_incomplete: auto")
         patch.assert_called_once()
         plan.assert_not_called()
         self.assertEqual(receipt_path.read_bytes(), original_receipt)
