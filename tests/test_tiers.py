@@ -1,4 +1,5 @@
 import unittest
+from typing import ClassVar
 from unittest import mock
 
 from auto_router_pool import assign, tiers
@@ -682,48 +683,6 @@ class ClampEffortPropertyTest(unittest.TestCase):
 
 
 
-class SuccessorForTierTest(unittest.TestCase):
-    def test_successor_found_when_retired_and_replacement_share_a_tier(self):
-        tier_map = {
-            "T_CHAT": [("retired-model", "medium"), ("replacement-model", "medium")],
-            "T_CODE": [("other", "high")],
-        }
-        result = tiers.successor_for_tier(
-            tier_map, "retired-model", "replacement-model", retired=set(),
-        )
-        self.assertEqual(result, {"tier": "T_CHAT", "successor": "replacement-model"})
-
-    def test_no_successor_when_retired_not_in_tier(self):
-        tier_map = {
-            "T_CHAT": [("other-model", "medium")],
-        }
-        result = tiers.successor_for_tier(
-            tier_map, "retired-model", "replacement-model", retired=set(),
-        )
-        self.assertIsNone(result)
-
-    def test_no_successor_when_replacement_not_in_tier(self):
-        tier_map = {
-            "T_CHAT": [("retired-model", "medium"), ("other-model", "medium")],
-        }
-        result = tiers.successor_for_tier(
-            tier_map, "retired-model", "replacement-model", retired=set(),
-        )
-        self.assertIsNone(result)
-
-    def test_retired_or_replacement_retired_is_none(self):
-        tier_map = {
-            "T_CHAT": [("retired-model", "medium"), ("replacement-model", "medium")],
-        }
-        result = tiers.successor_for_tier(
-            tier_map, "retired-model", "replacement-model", retired={"retired-model"},
-        )
-        self.assertIsNone(result)
-
-    def test_empty_tier_map_is_none(self):
-        self.assertIsNone(tiers.successor_for_tier({}, "x", "y"))
-
-
 class ReplaceRetiredInTiersTest(unittest.TestCase):
     def test_retired_member_replaced_by_floor_clearing_successor(self):
         tier_map = {
@@ -903,7 +862,7 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
 
 
 class CheapFirstTest(unittest.TestCase):
-    LADDERS = {
+    LADDERS: ClassVar[dict] = {
         "pricey": {"max": {"index": 60, "in": 10.0, "out": 30.0}},
         "cheap": {"max": {"index": 59, "in": 0.1, "out": 0.2}},
         "free": {"max": {"index": 58, "in": 0.0, "out": 0.0}},
@@ -960,7 +919,7 @@ class PinnedPriceOrderTest(unittest.TestCase):
 
 
 class MeasuredPriceOrderTest(unittest.TestCase):
-    LADDERS = {
+    LADDERS: ClassVar[dict] = {
         "rated": {"max": {"index": 50, "in": 1e-5, "out": 2e-5}},
     }
 

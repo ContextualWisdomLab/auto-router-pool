@@ -1,8 +1,8 @@
 import copy
 import json
 import unittest
-from unittest import mock
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from auto_router_pool import quarantine, rate_limit
 

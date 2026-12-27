@@ -603,7 +603,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         ):
             dropped.add(row_index)
             if relaxed is not None:
-                relaxed.append("capacity:%s:%s" % (role, name))
+                relaxed.append(f"capacity:{role}:{name}")
             result = solve(*without(dropped))
             if result is not None:
                 break
@@ -616,7 +616,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         dropped |= distinct_rows[rank]
         result = solve(*without(dropped))
         if result is not None and relaxed is not None:
-            relaxed.append("distinctness:%s" % ROLES.get(rank, rank))
+            relaxed.append(f"distinctness:{ROLES.get(rank, rank)}")
     if result is None:
         return None
 

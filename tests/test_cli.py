@@ -1,12 +1,13 @@
-from copy import deepcopy
 import io
 import json
 import os
 import unittest
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import ClassVar
 from unittest import mock
 
 from auto_router_pool import cli, client, maintenance, psychometrics
@@ -97,7 +98,7 @@ class ExcludedModelsTest(unittest.TestCase):
 
 
 class CatalogueTest(unittest.TestCase):
-    ROWS = [
+    ROWS: ClassVar[list] = [
         info_row("brand-2-sol"), info_row("brand-2-astra"),
         info_row("auto"), info_row("auto-strix"), info_row("__advisor_fable"),
         info_row("vendor/brand-2-sol"),
@@ -893,9 +894,7 @@ class RefreshTest(unittest.TestCase):
                     "completion_tokens": 120,
                     "total_tokens": 1020 + turn,
                     "status": "success",
-                    "startTime": "2026-12-01T00:%02d:%02dZ" % (
-                        turn // 8, (turn % 8) * 7
-                    ),
+                    "startTime": f"2026-12-01T00:{turn // 8:02d}:{(turn % 8) * 7:02d}Z",
                 }
                 for turn in range(24)
             ]}
@@ -1804,6 +1803,7 @@ class RefreshTest(unittest.TestCase):
         import json
         import tempfile
         from pathlib import Path
+
         from auto_router_pool import operator_bans
 
         # Create rows with a deployment
@@ -2108,7 +2108,7 @@ class RefreshTest(unittest.TestCase):
             return real_redundant(tier_map, units, gaps, min_tiers=min_tiers, router=router)
 
         with mock.patch.object(cli, "routers", return_value=measured),                 mock.patch.object(cli, "redundant", side_effect=spy):
-            code, output = self.refresh("--apply")
+            code, _output = self.refresh("--apply")
 
         self.assertEqual(code, 0)
         self.assertIn(cli.MIN_TIERS, seen_min_tiers)

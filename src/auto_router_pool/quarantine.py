@@ -17,14 +17,14 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
-from typing import AbstractSet
 import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Set as AbstractSet
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from . import jsonstore
 from .extra_catalogs import litellm_container, retired_names
@@ -503,8 +503,10 @@ def _is_model_block_400(error: str) -> bool:
 
 # An upstream that refuses the *model id itself* is not a flaky deployment: the
 # same call will fail the same way forever, and no retry or cooldown will help.
-# Provider-account causes (503 auth_unavailable / no auth available) are also
-# structural: the account can no longer serve the model, and waiting will not help.
+# Provider-credential 503s (auth_unavailable / no auth available) are NOT listed:
+# a credential can recover, so they stay transient. Only an upstream answer that
+# says the account no longer serves the model ("no longer available for your
+# account") is permanent.
 STRUCTURE_ERRORS = (
     "unexpected model name format",
     "model not found",
@@ -2027,13 +2029,12 @@ def oauth_exhausted_deployment_ids(
             if dep_id in previous:
                 exhausted.add(dep_id)
             continue
+        # Do not declare brand-new provider exhaustion while another eligible
+        # account for that provider failed its probe and may still be open.
         if _upstream_quota_available(
             upstream, owner, quotas, now_dt=now_dt, model_scoped=True
-        ) is None:
-            # Do not declare brand-new provider exhaustion while another eligible
-            # account for that provider failed its probe and may still be open.
-            if not _has_unverified_account(owner) or dep_id in previous:
-                exhausted.add(dep_id)
+        ) is None and (not _has_unverified_account(owner) or dep_id in previous):
+            exhausted.add(dep_id)
     return exhausted
 
 

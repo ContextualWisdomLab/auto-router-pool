@@ -15,10 +15,10 @@ import json
 import os
 import sys
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AbstractSet
 
 from . import (
     aa,
@@ -28,6 +28,7 @@ from . import (
     operator_bans,
     parameter_sources,
     quality_evidence,
+    rate_limit,
     retirements,
     tool_sources,
     tool_verify,
@@ -129,7 +130,6 @@ from .pool import (
     unavailable_groups,
 )
 from .psychometrics import link, load_base_form, scale_report
-from . import rate_limit
 from .quarantine import (
     CLIPROXY_CREDENTIAL,
     TRIAGE_MARKER,
@@ -635,7 +635,7 @@ def cliproxy_oauth_exhausted_ids(
     try:
         quotas = probe_cliproxy_oauth_quotas(settings.home)
         owners = cliproxy_model_owners(settings.cliproxy_base, settings.cpkey)
-    except Exception:
+    except Exception:  # noqa: BLE001 - any probe failure means "not observed"
         if probe_status is not None:
             probe_status["observed"] = False
         return retained | blocked_retained

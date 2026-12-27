@@ -41,6 +41,8 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
+import itertools
+
 from . import contracts, optimize
 from .assign import (
     dimensional_resolution,
@@ -839,28 +841,6 @@ def add_exploration(router: str, tier_map: dict, models, constraints=None) -> di
     return tier_map
 
 
-def successor_for_tier(
-    tier_map: dict,
-    retired_model: str,
-    replacement: str,
-    retired: set[str] | None = None,
-) -> dict | None:
-    """Find a floor-clearing successor for a retired model's tier placement.
-
-    Returns ``{"tier": tier_name, "successor": replacement_model}`` when the
-    replacement is already a member of a tier that the retired model occupied,
-    or ``None`` when no such tier exists. Does not mutate the tier map.
-    """
-    retired = set(retired or ())
-    if retired_model in retired or replacement in retired:
-        return None
-    for tier, entries in (tier_map or {}).items():
-        members = {name for name, _ in entries if isinstance(name, str)}
-        if retired_model in members and replacement in members:
-            return {"tier": tier, "successor": replacement}
-    return None
-
-
 def replace_retired_in_tiers(
     tier_map: dict,
     replacements: dict[str, str],
@@ -1086,7 +1066,7 @@ def _score_spread(ladders: dict, dimensions) -> dict[str, float]:
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     values.append(float(value))
         values = sorted(set(values))
-        gaps = [right - left for left, right in zip(values, values[1:]) if right > left]
+        gaps = [right - left for left, right in itertools.pairwise(values) if right > left]
         out[dimension] = min(gaps) if gaps else 0.0
     return out
 
@@ -1551,6 +1531,11 @@ def policies(maps: dict, unavailable=()) -> dict:
     return out
 
 
+def _tier_cap_lookup(plan: dict, here: dict):
+    """Bind one router's tier->role plan and role caps, not the loop variable."""
+    return lambda tier: here.get(plan.get(tier))
+
+
 def routers(
     primary: str,
     premium: str,
@@ -1645,11 +1630,7 @@ def routers(
                 # predictable labels, not the cheapest model that answers.
                 () if name == "auto-classify" else free_models,
                 admit=_grow_admit(name, evidence, excluded, unavailable),
-                caps=(
-                    lambda tier, plan=TIER_FLOORS.get(name, {}),
-                    here=task_caps.get(name, caps) or {}:
-                    here.get(plan.get(tier))
-                ),
+                caps=_tier_cap_lookup(TIER_FLOORS.get(name, {}), task_caps.get(name, caps) or {}),
                 router=name,
                 constraints=constraints,
                 unavailable=unavailable,
@@ -1779,7 +1760,7 @@ def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
                     "model": model,
                     "contract": contract.get("version"),
                     "reasons": [
-                        "operation %s is not %s" % (contract.get("operation"), wanted)
+                        "operation {} is not {}".format(contract.get("operation"), wanted)
                     ],
                 })
     return kept
