@@ -2092,7 +2092,7 @@ class UnusedCredentialsTest(unittest.TestCase):
 class DedicatedBanTest(unittest.TestCase):
     def test_sync_all_excludes_banned_names_in_real_provider_plans(self):
         banned = {"grok-4.6", "claude-blocked", "org-a-shared",
-                  "stealth-stealth_2f_tinsel-alpha"}
+                  "stealth-stealth_2f_tinsel_2d_alpha"}
         rows = [{"model_name": "tinsel-alpha", "model_info": {}, "litellm_params": {}}]
         models = [{"id": f"org-{org}/shared", "type": "llm"} for org in ("a", "b")]
 
