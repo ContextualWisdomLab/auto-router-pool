@@ -3141,7 +3141,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
                     continue
             if _model_banned(banned, mid, public):
                 continue
-            taken.add(public)
+            taken.add(public.lower())
             create_params = {
                 "model": f"openrouter/{mid}",
                 "custom_llm_provider": "openrouter",
