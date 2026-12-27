@@ -261,7 +261,7 @@ def _clears_caps(rung: dict, caps) -> bool:
 
 
 def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
-                     caps=None, dimensions=None):
+                     caps=None, dimensions=None, effort_support=None):
     """The original coordinates, set to the strongest live candidate's scores.
 
     Availability is never relaxed. After every floor-qualified member has
@@ -293,6 +293,7 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
         declared = {dimension: None for dimension in dimensions}
         found = _best_live_floor(
             ladders, declared, unavailable, allow=allow, admit=admit, caps=caps,
+            effort_support=effort_support,
         )
         if found is not None:
             return found
@@ -309,10 +310,11 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
             continue
         # A task-only rung carries no aggregate index, but its construct
         # vector is still a measurement that can set the relaxed bar.
+        supported = (effort_support or {}).get(name)
         for rung in _rungs(variants or {}, allow_indexless=True):
-            # The cap is checked first: a rung that cannot enter ``live`` must
-            # not decide that the roster is task-measured, or its score would
-            # empty the construct set the cap-qualified siblings are ranked on.
+            if supported is not None and rung["effort"] not in supported:
+                continue
+            # Only a cap-qualified rung can make the roster task-measured.
             if caps and not _clears_caps(rung, caps):
                 continue
             task_measured = task_measured or bool(rung["dims"])
@@ -354,7 +356,7 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
 
 def _fill_live_siblings(
     ladders, floor, mix, allow, admit, unavailable,
-    free_models=(), caps=None, slack=0.0, dimensions=None,
+    free_models=(), caps=None, slack=0.0, dimensions=None, effort_support=None,
 ):
     """Re-solve at the best live score. Returns ``(picked, receipt, floor)``.
 
@@ -363,7 +365,7 @@ def _fill_live_siblings(
     """
     relaxed_floor = _best_live_floor(
         ladders, floor, unavailable, allow=allow, admit=admit, caps=caps,
-        dimensions=dimensions,
+        dimensions=dimensions, effort_support=effort_support,
     )
     if relaxed_floor is None:
         return [], [], None
@@ -376,6 +378,7 @@ def _fill_live_siblings(
         slack=slack,
         admit=admit,
         report=receipt,
+        effort_support=effort_support,
     )
     return picked, receipt, relaxed_floor
 
@@ -1295,6 +1298,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 free_models=free_models,
                 caps=(caps or {}).get(role),
                 slack=0.0,
+                effort_support=effort_support,
             )
             if retry:
                 picked = retry
@@ -1733,22 +1737,9 @@ def routers(
             )
             for name, tier_map in maps.items()
         }
-    # Refill unavailable template members before grow applies contract rows.
-    # A dead seed may also fail its contract; grow must drop it, but the
-    # availability pass still needs to see the template's original gap.
-    maps = {
-        name: _enforce_availability(
-            name, tier_map, unavailable,
-            ladders=score_map(name), mix=mix, allow=allow,
-            caps=task_caps.get(name) or caps,
-            evidence=evidence, excluded=excluded, gaps=gaps,
-            tier_dimensions={
-                tier: _canonical(dims, merged)
-                for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
-            },
-        )
-        for name, tier_map in maps.items()
-    }
+    # Growth can fill the original score cell without a relaxation. Keep its
+    # seeds separately so a contract or effort rejection cannot hide a cooldown.
+    seeds = maps
     if ladders:
         maps = {
             name: grow(
@@ -1775,15 +1766,14 @@ def routers(
             )
             for name, tier_map in maps.items()
         }
-    # Availability is compiled before the contract pass. A dead template
-    # member may also fail its contract; removing it first would erase the
-    # empty tier and prevent the live-sibling refill from seeing the gap.
     maps = {
         name: _enforce_availability(
             name, tier_map, unavailable,
             ladders=score_map(name), mix=mix, allow=allow,
             caps=task_caps.get(name) or caps,
             evidence=evidence, excluded=excluded, gaps=gaps,
+            seeds=seeds[name], effort_support=effort_support, limit=per_tier,
+            free_models=() if name == "auto-classify" else free_models,
             tier_dimensions={
                 tier: _canonical(dims, merged)
                 for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
@@ -1791,7 +1781,6 @@ def routers(
         )
         for name, tier_map in maps.items()
     }
-
     if ladders:
         # The classification group keeps its deliberate order: it needs
         # predictable labels, and its own model is pinned by configuration.
@@ -1858,47 +1847,47 @@ def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
 def _enforce_availability(
     router: str, tier_map: dict, unavailable=(), *,
     ladders=None, mix=None, allow=None, caps=None, evidence=None,
-    excluded=None, gaps=None, tier_dimensions=None,
+    excluded=None, gaps=None, tier_dimensions=None, seeds=None, effort_support=None,
+    free_models=(), limit=None,
 ) -> dict:
-    """Drop availability-0 members; refill an emptied text tier with a live sibling.
+    """Refill an emptied text template only if one of its seeds was unavailable.
 
-    This is the same membership program as :func:`derived_tiers`, applied to
-    template paths that never entered it. Media tiers are left as measured.
-    A text tier that still has a live member keeps those members, in order.
-    A text tier whose selected members all have availability 0 is re-solved
-    at the best live candidate's score; if nothing live remains, or the
-    tier had no members to begin with, it is withheld. ``tier_dimensions``
-    names each tier's declared coordinates, so the relaxed floor keeps the
-    tier's coordinate set and only lowers the bound.
+    Keep admitted members from growth in order. The original ``seeds`` carry
+    the availability evidence even when growth rejected a seed for another
+    reason. Only the score floor changes in the retry; availability, the
+    output/tool contract, price caps and supported efforts still apply.
     """
     skip = set(unavailable or ())
     if not skip:
         return tier_map
     out = {}
+    seeds = tier_map if seeds is None else seeds
     for tier, entries in (tier_map or {}).items():
         if is_media(router, tier):
             out[tier] = entries
             continue
-        kept = [
-            entry for entry in (entries or [])
-            if member_name(entry) not in skip
-        ]
+        admit = _admits(router, tier, evidence, excluded, skip)
+        kept = []
+        for entry in entries or ():
+            model = member_name(entry)
+            if model and (admit is None or not admit(model)):
+                kept.append(entry)
         if kept:
             out[tier] = kept
             continue
-        dropped = [
-            entry for entry in (entries or [])
-            if member_name(entry) in skip
-        ]
-        if not dropped or not serves_text(router, tier) or not ladders:
+        if not ladders or not serves_text(router, tier) or (limit is not None and limit <= 0):
+            continue
+        if not any(member_name(entry) in skip for entry in seeds.get(tier) or ()):
             continue
         allow_model = (lambda model, t=tier: allow(t, model)) if allow else None
-        admit = _admits(router, tier, evidence, excluded, skip)
         filled, _, relaxed_floor = _fill_live_siblings(
             ladders, None, mix, allow_model, admit, skip,
+            free_models=free_models,
             caps=(caps or {}).get((TIER_FLOORS.get(router) or {}).get(tier)),
             dimensions=(tier_dimensions or {}).get(tier),
+            effort_support=effort_support,
         )
+        filled = filled[:limit]
         if filled:
             out[tier] = filled
             if gaps is not None:

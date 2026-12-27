@@ -700,11 +700,95 @@ class UnavailableCapacityTest(unittest.TestCase):
                 "id": name, "mode": "chat", "tool_calling": verified,
             }} for name in ("dead", "sibling")
         ])
+        gaps = []
         built = tiers.routers(
             "unregistered", "dead", "dead", "dead",
-            ladders=ladders, unavailable={"dead"}, evidence=evidence,
+            ladders=ladders, unavailable={"dead"}, evidence=evidence, gaps=gaps,
         )
         self.assertEqual(built["auto"].get(tiers.T_CHAT), [("sibling", "low")])
+        chat_gaps = [gap for gap in gaps if gap["router"] == "auto" and gap["tier"] == tiers.T_CHAT]
+        self.assertEqual([gap["relaxed"] for gap in chat_gaps], [tiers.AVAILABILITY_RELAXED])
+
+    def test_contract_only_failure_does_not_relax_a_template_floor(self):
+        ladders = {"live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}}}
+        evidence = contracts.inventory([{
+            "model_name": "live", "model_info": {
+                "id": "live", "mode": "chat",
+                "tool_calling": {"status": contracts.SUPPORTED, "verified": True},
+            },
+        }])
+        gaps = []
+        built = tiers.routers(
+            "unregistered", "unregistered", "unregistered", "unregistered",
+            ladders=ladders, unavailable={"unrelated"}, evidence=evidence, gaps=gaps,
+        )
+        self.assertNotIn(tiers.T_CHAT, built["auto"])
+        self.assertFalse(any(gap.get("relaxed") and gap["tier"] == tiers.T_CHAT for gap in gaps))
+
+    def test_growth_can_fill_the_original_cell_without_relaxation(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "peer": {"low": {"index": 20.0, "in": 0.1, "out": 0.1}},
+            "stronger": {"low": {"index": 30.0, "in": 0.2, "out": 0.2}},
+        }
+        for limit in (None, 1):
+            with self.subTest(limit=limit):
+                gaps = []
+                built = tiers.routers(
+                    "dead", "dead", "dead", "dead", ladders=ladders,
+                    unavailable={"dead"}, per_tier=limit, gaps=gaps,
+                )
+                self.assertEqual(built["auto"][tiers.T_CHAT], [("peer", "low")])
+                self.assertFalse(any(gap.get("relaxed") and gap["tier"] == tiers.T_CHAT
+                                     for gap in gaps))
+
+    def test_bounded_growth_counts_only_live_members(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "incumbent": {"medium": {"index": 20.0, "in": 0.4, "out": 0.4}},
+            "cheap": {"low": {"index": 20.0, "in": 0.1, "out": 0.1}},
+            "costly": {"low": {"index": 20.0, "in": 0.2, "out": 0.2}},
+        }
+        built = tiers.routers(
+            "incumbent", "dead", "dead", "dead", ladders=ladders,
+            unavailable={"dead"}, per_tier=2,
+        )
+        self.assertCountEqual(built["auto"][tiers.T_CHAT], [
+            ("incumbent", "medium"), ("cheap", "low"),
+        ])
+
+    def test_bounded_refill_reports_only_the_new_members_it_can_fit(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "cheap": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+            "costly": {"low": {"index": 14.0, "in": 0.2, "out": 0.2}},
+        }
+        gaps = []
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", ladders=ladders,
+            unavailable={"dead"}, per_tier=1, gaps=gaps,
+        )
+        self.assertEqual(built["auto"][tiers.T_CHAT], [("cheap", "low")])
+        chat_gap = next(gap for gap in gaps if gap["router"] == "auto" and gap["tier"] == tiers.T_CHAT)
+        self.assertEqual(chat_gap["kept"], ["cheap"])
+        self.assertEqual(chat_gap["relaxed_floor"], 14.0)
+
+    def test_template_refill_uses_a_supported_rung_for_the_relaxed_floor(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "sibling": {
+                "medium": {"index": 16.0, "in": 0.2, "out": 0.2},
+                "low": {"index": 14.0, "in": 0.1, "out": 0.1},
+            },
+        }
+        gaps = []
+        built = tiers.routers(
+            "sibling", "dead", "dead", "dead",
+            ladders=ladders, unavailable={"dead"}, effort_support={"sibling": {"low"}}, gaps=gaps,
+        )
+        self.assertEqual(built["auto"][tiers.T_CHAT], [("sibling", "low")])
+        chat_gaps = [gap for gap in gaps if gap["router"] == "auto" and gap["tier"] == tiers.T_CHAT]
+        self.assertEqual([gap["relaxed_floor"] for gap in chat_gaps], [14.0])
 
     def test_routers_refills_a_tier_grow_would_empty(self):
         # floors is None and evidence is None, so derived_tiers never runs.
