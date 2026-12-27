@@ -370,6 +370,25 @@ class VerifyTest(unittest.TestCase):
         self.assertTrue(any(item["error"] == "remove_readback_failed"
                             for item in report["remove_errors"]))
 
+    def test_a_refused_delete_is_not_also_reported_as_still_present(self):
+        rows = [row("a", "dep-a"), row("b", "dep-b")]
+        client = FakeClient(after=[row("a", "dep-a"), row("anchor", "dep-anchor")])
+        client.post = mock.Mock(side_effect=lambda path, body, **_: (
+            {"error_status": 503} if body["id"] == "dep-a" else {}
+        ))
+        with TemporaryDirectory() as directory:
+            report = tool_verify.verify(
+                client, rows, Path(directory), apply=True, workers=1, write_report=False,
+                probe=respond({
+                    "dep-a": {"status": "unknown", "reason": "http_404"},
+                    "dep-b": {"status": "unknown", "reason": "http_404"},
+                }),
+            )
+        errors = [(item["error"], item.get("deployment")) for item in report["remove_errors"]]
+        self.assertIn(("delete_503", "dep-a"), errors)
+        self.assertNotIn(("remove_readback_present", "dep-a"), errors)
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-b"])
+
     def test_a_preview_never_reconciles_a_pending_deletion(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)

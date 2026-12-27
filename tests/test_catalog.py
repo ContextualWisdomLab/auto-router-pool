@@ -815,6 +815,7 @@ class RemovalTest(unittest.TestCase):
                                   "model_info": {"id": "id-gone", "mode": "chat"}}]}
 
             def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
                 if path == "/v1/chat/completions":
                     return {"error_status": 404}
                 return {}
@@ -823,6 +824,9 @@ class RemovalTest(unittest.TestCase):
                 mock.patch.object(catalog.jsonstore, "write_atomic", return_value=False):
             client = Gone()
             results = catalog.probe_new_deployments(client, ["gone"], home=Path(directory))
+            # The probe itself was recorded, so an absent delete is a real absence.
+            self.assertIn(("POST", "/v1/chat/completions"),
+                          [call[:2] for call in client.calls])
             self.assertEqual(results[0]["detail"], "removal_intent_unconfirmed")
             self.assertEqual(results[0]["affected"],
                              [{"group": "gone", "deployment": "id-gone"}])

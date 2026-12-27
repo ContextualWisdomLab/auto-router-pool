@@ -371,7 +371,9 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             if live is not None:
                 removed = [entry for entry in removed if entry["deployment"] not in live]
                 for entry in confirmed:
-                    if entry["deployment"] in live:
+                    # Only an accepted delete can be "still present"; a delete the
+                    # gateway refused already has its own delete_<status> error.
+                    if entry["deployment"] in deleted_ids and entry["deployment"] in live:
                         remove_errors.append({"error": "remove_readback_present",
                                               "group": entry["group"],
                                               "deployment": entry["deployment"]})
