@@ -39,9 +39,8 @@ from .psychometrics import link, load_base_form, scale_report
 from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
-from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits, usable_capacity
-from . import policy as policy_module
-from .policy import CURRENT as POLICY
+from .limits import apply_limits, usable_capacity
+from . import policy
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
@@ -145,7 +144,7 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
+    FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
     T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
     enforced_contract, member_name, policies, publishable, redundant, routers,
     survivor,
@@ -586,11 +585,16 @@ def router_members(tier_maps: dict) -> dict[str, set]:
     }
 
 
-def group_capacity(rows: list[dict], names) -> dict[str, tuple[float, float]]:
+def group_capacity(
+    rows: list[dict], names, measured_limits: dict | None = None,
+    deployment_limits: dict | None = None,
+) -> dict[str, tuple[float, float]]:
     """``{group: (rpm, tpm)}`` each group can plan on, for relaxation ranking.
 
     The rows are indexed by group once, so the cost is one pass over the
-    registry however many candidates the roster carries.
+    registry however many candidates the roster carries. Spend-log measurements
+    fill missing stated limits and raise stale ones without capping unmeasured
+    routes at a quiet-hour lower bound.
     """
     wanted = set(names or ())
     by_group: dict[str, list[dict]] = {}
@@ -599,7 +603,10 @@ def group_capacity(rows: list[dict], names) -> dict[str, tuple[float, float]]:
             by_group.setdefault(row["model_name"], []).append(row)
     out = {}
     for name in sorted(wanted):
-        figure = usable_capacity(by_group.get(name, ()), [name])
+        figure = usable_capacity(
+            by_group.get(name, ()), [name],
+            measured=measured_limits, deployments=deployment_limits,
+        )
         out[name] = (float(figure["rpm"]), float(figure["tpm"]))
     return out
 
@@ -623,21 +630,29 @@ def unavailable_rows(rows: list[dict], cooled_ids) -> list[dict]:
     return out
 
 
-def capacity_report(rows: list[dict], before: dict, after: dict) -> dict:
+def capacity_report(
+    rows: list[dict], before: dict, after: dict, measured_limits: dict | None = None,
+    deployment_limits: dict | None = None,
+) -> dict:
     """Usable RPM/TPM per router over the live and the planned tier members.
 
     ``before`` is the tier map the registry serves now and ``after`` the map
-    this plan would publish. Both figures come from ``limits.usable_capacity``
-    over the same rows, so the difference is the membership change alone; the
-    blocked and unmeasured deployments behind each figure are named.
+    this plan would publish. Both figures include the same spend-log evidence
+    and blocked state, so only the membership differs.
     """
     old = router_members(before)
     new = router_members(after)
     report = {}
     for router in sorted(set(old) | set(new)):
         report[router] = {
-            "before": usable_capacity(rows, old.get(router, ())),
-            "after": usable_capacity(rows, new.get(router, ())),
+            "before": usable_capacity(
+                rows, old.get(router, ()),
+                measured=measured_limits, deployments=deployment_limits,
+            ),
+            "after": usable_capacity(
+                rows, new.get(router, ()),
+                measured=measured_limits, deployments=deployment_limits,
+            ),
         }
     return report
 
@@ -1102,10 +1117,19 @@ def run(args) -> int:
     """Execute a locked controller tick, refusing unverified or infeasible router writes."""
     settings = Settings.from_env(args.env_file)
     try:
-        policy_module.check_environment()
-    except policy_module.PolicyError as error:
+        configured = policy.load()
+    except policy.PolicyError as error:
         print(json.dumps({"error": "policy_unloaded", "detail": str(error)}, ensure_ascii=False))
         return 2
+    token = policy.active.set(configured)
+    try:
+        return _run_configured(args, settings)
+    finally:
+        policy.active.reset(token)
+
+
+def _run_configured(args, settings: Settings) -> int:
+    """Dispatch a command only after its environment and policy are valid."""
     if args.home:
         settings.home = args.home
     if args.micro is not None:
@@ -2530,7 +2554,9 @@ def _run_locked(args, settings: Settings) -> int:
     tier_relaxations: list[dict] = []
     fallback_relaxations: list[dict] = []
     capacity_rows = unavailable_rows(rows, effective_cooled)
-    member_capacity = group_capacity(capacity_rows, candidates)
+    member_capacity = group_capacity(
+        capacity_rows, candidates, measured_limits, deployment_limits,
+    )
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2577,7 +2603,8 @@ def _run_locked(args, settings: Settings) -> int:
                 if missing:
                     task_relaxed[router_name] = missing
         if task_relaxed:
-            tier_gaps.extend(task_tier_gaps)
+            # Keep the failed attempt's diagnostics, not its membership decisions.
+            tier_constraints, contract_excluded = [], []
             fallback_gaps: list[dict] = []
             router_map = routers(
                 primary[0], premium[0], budget[0], runner_up, micro,
@@ -2607,8 +2634,15 @@ def _run_locked(args, settings: Settings) -> int:
                 capacity=member_capacity,
                 relaxations=fallback_relaxations,
             )
-            tier_relaxations[:] = fallback_relaxations
-            tier_gaps.extend(fallback_gaps)
+            for scale_name, gaps, relaxations in (
+                ("task", task_tier_gaps, tier_relaxations),
+                ("aggregate", fallback_gaps, fallback_relaxations),
+            ):
+                for item in gaps + relaxations:
+                    item["scale"] = scale_name
+                    item["discarded"] = scale_name == "task"
+                tier_gaps.extend(gaps)
+            tier_relaxations.extend(fallback_relaxations)
             for router_name, missing in task_relaxed.items():
                 tier_gaps.append({
                     "router": router_name,
@@ -2642,7 +2676,7 @@ def _run_locked(args, settings: Settings) -> int:
         router: redundant(
             tier_map, units, tier_gaps,
             min_tiers=(
-                MIN_TIERS
+                policy.current().min_tiers
                 if any(tier in TIER_CONTRACTS["auto"] for tier in tier_map)
                 else 1
             ),
@@ -2876,6 +2910,17 @@ def _run_locked(args, settings: Settings) -> int:
     )
     effective_tiers = effective_router_map(rows, changes)
     clock.mark("plan")
+    try:
+        capacity = capacity_report(
+            capacity_rows, effective_router_map(rows, []), effective_tiers,
+            measured_limits=measured_limits, deployment_limits=deployment_limits,
+        )
+    except RuntimeError as error:
+        if not str(error).startswith("capacity_solver_failed:"):
+            raise
+        replan_path.touch()
+        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}))
+        return 1
     summary = {
         "catalogue": source,
         "quality_evidence": quality_report,
@@ -3054,9 +3099,9 @@ def _run_locked(args, settings: Settings) -> int:
         # written. They are measurement conditions, not score bands, and they
         # are published rather than left as hidden constants.
         "limits_measurement": {
-            "min_turns": MIN_TURNS,
-            "min_minutes": MIN_MINUTES,
-            "window_seconds": WINDOW_SECONDS,
+            "min_turns": policy.current().capacity_min_turns,
+            "min_minutes": policy.current().capacity_min_minutes,
+            "window_seconds": policy.current().capacity_bucket_seconds,
             "groups": len(measured_limits),
         },
         "aliases": {"source": aliases_source, "count": len(group_aliases)},
@@ -3068,10 +3113,8 @@ def _run_locked(args, settings: Settings) -> int:
         "tier_relaxations": tier_relaxations,
         # ``after`` is the map that would actually be served: the serialized
         # plan plus every router the plan leaves untouched.
-        "capacity": capacity_report(
-            capacity_rows, effective_router_map(rows, []), effective_tiers,
-        ),
-        "policy": POLICY.as_dict(),
+        "capacity": capacity,
+        "policy": policy.current().as_dict(),
         "capability_contracts": {
             "version": contracts.CONTRACT_VERSION,
             "excluded": contract_excluded,

@@ -4,11 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import fields
 
-from . import optimize
+from . import optimize, policy
 from .assign import cost, split_cost
-from .policy import CURRENT as POLICY
 
 ROUTING_POLICY_VERSION = 2
 
@@ -25,14 +23,9 @@ def fingerprint(rows: list[dict], names: list[str]) -> str:
         (row["model_name"], bool((row.get("model_info") or {}).get("blocked")))
         for row in rows
     )
-    policy = []
-    for field in fields(POLICY):
-        value = getattr(POLICY, field.name)
-        if isinstance(value, tuple):
-            value = list(value)
-        policy.append([field.name, value])
     payload = json.dumps(
-        [ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked, policy],
+        [ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked,
+         list(policy.current().as_dict().items())],
         sort_keys=True,
     ).encode()
     return hashlib.sha256(payload).hexdigest()

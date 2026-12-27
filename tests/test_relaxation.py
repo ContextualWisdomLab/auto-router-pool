@@ -228,6 +228,27 @@ class RelaxMembershipPropertyTest(unittest.TestCase):
             e for e in report["unrelaxable"] if e["constraint"] == "fixed_ban"
         )
         self.assertEqual(fixed_entry["excluded"], {"y": ["floor_limit:a"]})
+        self.assertEqual(report["status"], "feasible")
+
+    def test_fixed_ban_is_not_a_shortfall_when_a_relaxed_member_fills_the_tier(self):
+        report = optimize.relax_membership(
+            [Rung("fixed", "high", {"a": 2.0}), Rung("other", "high", {"a": 7.0})],
+            {"a": 8.0}, want=1, limit={"a": 3.0}, fixed=[("fixed", "high")],
+        )
+        self.assertEqual(report["members"], [("other", "high")])
+        self.assertEqual(report["status"], "relaxed")
+        self.assertEqual(report["unrelaxable"][0]["constraint"], "fixed_ban")
+
+    def test_shortfall_names_banned_efforts_without_excluding_admitted_model(self):
+        report = optimize.relax_membership([
+            Rung("x", "high", {"a": 6.0}),
+            Rung("x", "low", {"a": 6.0}, banned="unsupported_effort"),
+            Rung("y", "high", {"a": 6.0}, banned="contract"),
+        ], {"a": 5.0}, want=2)
+        gap = report["unrelaxable"][0]
+        self.assertEqual(gap["reasons"], ["contract", "unsupported_effort"])
+        self.assertEqual(gap["excluded"], {"y": ["contract"]})
+        self.assertEqual(report["members"], [("x", "high")])
 
     def test_without_a_solver_the_report_is_unresolved(self):
         from unittest import mock
@@ -309,6 +330,38 @@ class RelaxMembersTest(unittest.TestCase):
         self.assertEqual(report["relaxations"][0]["constraint"], "price_cap")
         self.assertEqual(sorted(m for m, _ in report["members"]), ["cheap", "dear"])
         self.assertEqual(report["status"], "relaxed")
+
+    def test_cap_relaxation_that_still_falls_short_reports_both_facts(self):
+        report = assign.relax_members(
+            {"dear": _ladder(60.0, cin=100, cout=100)}, 59.0, self.MIX,
+            caps=(0.01, 0.01), want=2,
+        )
+        self.assertEqual(report["members"], [("dear", "max")])
+        self.assertEqual(report["relaxations"][0]["constraint"], "price_cap")
+        self.assertEqual(report["unrelaxable"][0]["short_by"], 1)
+        self.assertEqual(report["status"], "relaxed_short")
+
+    def test_unsolved_uncapped_program_cannot_displace_the_capped_result(self):
+        from unittest import mock
+
+        original = optimize.relax_membership
+        attempts = []
+
+        def solve(*args, **kwargs):
+            result = original(*args, **kwargs)
+            attempts.append(result)
+            if len(attempts) == 2:
+                result.update(status="unresolved", members=[], relaxations=[])
+            return result
+
+        with mock.patch.object(optimize, "relax_membership", side_effect=solve):
+            report = assign.relax_members(
+                {"cheap": _ladder(60.0, cin=0.1, cout=0.1), "dear": _ladder(60.0)},
+                59.0, self.MIX, caps=(0.01, 0.01), want=2,
+            )
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(report["members"], [("cheap", "max")])
+        self.assertEqual(report["status"], "unrelaxable")
 
     def test_price_cap_kept_when_dropping_it_does_not_help(self):
         ladders = {
@@ -452,6 +505,78 @@ class UsableCapacityTest(unittest.TestCase):
         self.assertEqual(figure["blocked"], ["cool", "param-blocked"])
         self.assertEqual(figure["unmeasured"], ["bare"])
 
+    def test_measured_group_capacity_fills_missing_rates_and_raises_stale_ones(self):
+        rows = [
+            self.row("g", "1", rpm=10, tpm=1000),
+            self.row("g", "2", rpm=20, tpm=500),
+        ]
+        figure = limits.usable_capacity(
+            rows, ["g"], measured={"g": {"rpm": 35, "tpm": 4000}},
+        )
+        self.assertEqual((figure["rpm"], figure["tpm"]), (35, 4000))
+        self.assertEqual(figure["allowances"], 1)
+        self.assertEqual(figure["unmeasured"], [])
+
+    def test_measured_capacity_fills_a_blank_rate(self):
+        rows = [self.row("g", "1", rpm=10)]
+        figure = limits.usable_capacity(
+            rows, ["g"], measured={"g": {"rpm": 35, "tpm": 4000}},
+        )
+        self.assertEqual((figure["rpm"], figure["tpm"]), (35, 4000))
+
+    def test_deployment_readings_do_not_transfer_a_cooldown_to_a_live_sibling(self):
+        rows = [self.row("g", "live"), self.row("g", "cool", blocked=True)]
+        figure = limits.usable_capacity(
+            rows, ["g"], measured={"g": {"rpm": 500, "tpm": 8000}},
+            deployments={"live": {"rpm": 7}, "cool": {"rpm": 493, "tpm": 8000}},
+        )
+        self.assertEqual((figure["rpm"], figure["tpm"]), (7, 0))
+        self.assertEqual(figure["blocked"], ["cool"])
+        self.assertEqual(figure["unmeasured"], [])
+
+    def test_group_readings_never_count_missing_blocked_or_thin_samples(self):
+        rows = [self.row("g", "1", blocked=True), self.row("other", "2")]
+        fact = {"rpm": 50, "tpm": 500}
+        figure = limits.usable_capacity(
+            rows, ["g", "absent", "other"],
+            measured={"g": fact, "absent": fact, "other": {**fact, "turns": 1}},
+        )
+        self.assertEqual((figure["rpm"], figure["tpm"]), (0, 0))
+        self.assertEqual(figure["unmeasured"], ["2"])
+
+    def test_independent_measured_allowances_add_and_shared_ones_count_once(self):
+        rows = [self.row("a", "1", model="one"), self.row("b", "2", model="one"),
+                self.row("c", "3", model="two", tpm=100)]
+        figure = limits.usable_capacity(
+            rows, ["a", "b", "c"], measured={"a": {"rpm": 11}, "b": {"rpm": 9},
+                                             "c": {"rpm": 5, "tpm": 10}},
+            headroom=0.5,
+        )
+        self.assertEqual((figure["rpm"], figure["tpm"]), (8, 50))
+        self.assertEqual(figure["allowances"], 2)
+        self.assertEqual(figure["unmeasured"], [])
+
+    def test_overlapping_group_evidence_is_solved_over_shared_allowances(self):
+        # x+y >= 10, x+z >= 9, y+w >= 9: choosing the largest group alone
+        # understates capacity; summing all three would count x and y twice.
+        rows = [self.row(name, name + key, credential=key, model="same")
+                for name, keys in (("a", "xy"), ("b", "xz"), ("c", "yw"))
+                for key in keys]
+        figure = limits.usable_capacity(
+            rows, ["a", "b", "c"], measured={"a": {"rpm": 10}, "b": {"rpm": 9},
+                                             "c": {"rpm": 9}},
+        )
+        self.assertEqual(figure["rpm"], 18)
+
+    def test_group_total_is_not_copied_to_each_deployment_or_rounded_up(self):
+        rows = [self.row("g", "1"), self.row("g", "2", credential="another")]
+        figure = limits.usable_capacity(rows, ["g"], measured={"g": {"rpm": 35}})
+        self.assertEqual(figure["rpm"], 35)
+        self.assertEqual(limits.usable_capacity(
+            rows, ["g"], measured={"g": {"rpm": 35}},
+            deployments={"1": {"rpm": 30}, "2": {"rpm": 10}},
+        )["rpm"], 40)
+
     def test_rate_stated_on_litellm_params_counts(self):
         rows = [self.row("g", "1", params={"rpm": 40})]
         figure = limits.usable_capacity(rows, ["g"])
@@ -472,10 +597,13 @@ class UsableCapacityTest(unittest.TestCase):
         self.assertEqual((figure["rpm"], figure["tpm"]), (4, 49))
         self.assertEqual(figure["headroom"], 0.5)
 
-    def test_allowance_falls_back_to_api_base_then_group(self):
+    def test_allowance_falls_back_to_api_base_then_deployment(self):
         by_base = {"model_name": "g", "litellm_params": {"api_base": "http://h", "model": "m"}}
         self.assertEqual(limits._allowance_key(by_base), ("http://h", "m"))
-        self.assertEqual(limits._allowance_key({"model_name": "g"}), ("", "g"))
+        first = self.row("g", "d1", credential=None, rpm=10)
+        second = self.row("g", "d2", credential=None, rpm=30)
+        figure = limits.usable_capacity([first, second, dict(first)], ["g"])
+        self.assertEqual((figure["rpm"], figure["allowances"]), (40, 2))
 
 
 if __name__ == "__main__":

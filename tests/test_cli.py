@@ -1018,9 +1018,18 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(report["not_recovering"], [])
         self.assertEqual(report["not_recovering_count"], 0)
         self.assertEqual(report["cleared"][0]["reason"], "recovery_sweep_unblocked")
-        # The verified recovery reaches the plan: the frontier tier keeps the
-        # recovered model instead of falling to its sibling.
-        self.assertEqual(output["frontier"]["efforts"], {"pool-primary": "max"})
+        # Recovery admits the member to the solve. The single-unit frontier
+        # is withheld independently once enough redundant text tiers exist.
+        frontier = next(item for item in output["tier_relaxations"]
+                        if item["tier"] == cli.FRONTIER)
+        self.assertEqual(frontier["members"], ["pool-primary"])
+        self.assertTrue(any(
+            gap.get("tier") == cli.FRONTIER and gap.get("withheld") == ["pool-primary"]
+            and gap.get("units") == 1 for gap in output["tier_gaps"]
+        ))
+        published = self.router["litellm_params"]["complexity_router_config"]["tiers"]
+        self.assertIn("pool-primary", published[cli.T_CODE])
+        self.assertNotIn(cli.FRONTIER, published)
 
     def test_preview_keeps_the_measured_not_recovering_list(self):
         """A healthy preview's exclusion lists are its own measurements."""
@@ -1483,7 +1492,17 @@ class RefreshTest(unittest.TestCase):
         population = {name: measured(name)[0] for name in ("pool-primary", "pool-budget")}
         base = psychometrics.capture(population, cli.TASK_DIMENSIONS)
         (self.home / "auto-pool-score-base-form.json").write_text(json.dumps(base))
-        with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
+        original = cli.routers
+
+        def record_attempt(*args, **kwargs):
+            result = original(*args, **kwargs)
+            stage = "task" if kwargs["task_ladders"] else "aggregate"
+            for key in ("constraints", "excluded", "relaxations", "gaps"):
+                kwargs[key].append({"sentinel": stage})
+            return result
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.object(cli, "routers", side_effect=record_attempt):
             code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
         self.assertTrue(any(
@@ -1491,6 +1510,12 @@ class RefreshTest(unittest.TestCase):
             and gap.get("relaxed") == "task_scale_incomplete"
             for gap in output["tier_gaps"]
         ))
+        for rows in (output["tier_constraints"], output["capability_contracts"]["excluded"]):
+            self.assertEqual([r["sentinel"] for r in rows if "sentinel" in r], ["aggregate"])
+        for key in ("tier_relaxations", "tier_gaps"):
+            attempts = [(r["sentinel"], r["scale"], r["discarded"])
+                        for r in output[key] if "sentinel" in r]
+            self.assertEqual(attempts, [("task", "task", True), ("aggregate", "aggregate", False)])
         self.assertNotIn("auto-strix", output["refused_routers"])
         self.assertGreater(self.patch_count, 0)
 
@@ -1612,6 +1637,31 @@ class RefreshTest(unittest.TestCase):
         self.assertNotIn(stale, json.dumps(self.fallbacks))
         self.assertIn({"other": ["keep"]}, self.fallbacks)
         self.assertTrue(output["tier_fallbacks"]["pruned"])
+
+    def test_shared_capacity_solve_failure_prevents_router_publication(self):
+        with mock.patch.object(cli, "capacity_report", side_effect=RuntimeError(
+            "capacity_solver_failed:shared_allowances"
+        )):
+            code, output = self.refresh("--apply")
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertEqual(output["error"], "capacity_solver_failed:shared_allowances")
+        self.assertEqual(self.patch_count, 0)
+
+    def test_refresh_ranks_and_reports_spend_capacity_on_uncapped_rows(self):
+        measured = {
+            "limits": {"pool-primary": {"rpm": 12, "tpm": 700, "turns": 40}},
+            "deployment_limits": {"pool-budget": {"rpm": 8, "tpm": 200, "turns": 40}},
+        }
+        with mock.patch.object(cli, "measure_limits", return_value=measured), \
+                mock.patch.object(cli, "routers", wraps=cli.routers) as solve:
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(solve.call_args.kwargs["capacity"], {
+            "pool-primary": (12, 700), "pool-budget": (8, 200),
+        })
+        after = output["capacity"]["auto"]["after"]
+        self.assertEqual((after["rpm"], after["tpm"]), (20, 900))
+        self.assertEqual(output["limits"]["would_write"], [])
 
     def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
         self.rows.append({
@@ -1831,7 +1881,7 @@ class RefreshTest(unittest.TestCase):
             code, output = self.refresh("--apply")
 
         self.assertEqual(code, 0)
-        self.assertIn(cli.MIN_TIERS, seen_min_tiers)
+        self.assertIn(tiers_mod.MIN_TIERS, seen_min_tiers)
 
     def test_incomplete_task_evidence_keeps_the_live_router(self):
         self.rows.append({
@@ -2125,18 +2175,48 @@ class CapacityReportTest(unittest.TestCase):
         self.assertEqual(cli.group_capacity(rows, ["a"]), {"a": (0.0, 0.0)})
         self.assertEqual(cli.unavailable_rows(self.ROWS, ()), self.ROWS)
 
-    def test_a_policy_named_only_in_the_env_file_stops_the_run(self):
-        with TemporaryDirectory() as home:
+    def test_policy_in_env_file_reaches_the_planner_and_watch_fingerprint(self):
+        from auto_router_pool import assign, limits, pool, tiers
+
+        before = pool.fingerprint([], [])
+        with TemporaryDirectory() as home, mock.patch.dict(os.environ, {}, clear=True):
+            path = Path(home) / "policy.json"
+            path.write_text(json.dumps({
+                "capacity_min_turns": 7, "capacity_min_minutes": 1,
+                "capacity_headroom": 0.5, "tier_min_members": 4, "min_tiers": 3,
+            }))
             env = Path(home) / "env"
-            env.write_text("AUTO_POOL_POLICY=/late.json\n", encoding="utf-8")
-            args = cli.parse_args(["--env-file", str(env), "--home", home])
-            out = io.StringIO()
-            with mock.patch.dict(os.environ, {}, clear=False), redirect_stdout(out):
-                os.environ.pop("AUTO_POOL_POLICY", None)
-                with mock.patch.object(cli.policy_module, "SOURCE", None):
-                    code = cli.run(args)
-        self.assertEqual(code, 2)
-        self.assertEqual(json.loads(out.getvalue())["error"], "policy_unloaded")
+            env.write_text(f"AUTO_POOL_POLICY={path}\nLITELLM_MASTER_KEY=fixture\n")
+
+            def inspect(args, settings):
+                self.assertEqual(limits.MIN_TURNS, 7)
+                self.assertEqual(tiers.MIN_TIERS, 3)
+                from contextvars import Context
+                self.assertEqual(Context().run(pool.fingerprint, [], []), before)
+                self.assertTrue(assign._capacity_measured({"rpm": 2, "turns": 7}))
+                self.assertEqual(limits.usable_capacity(self.ROWS, ["a"])["rpm"], 5)
+                self.assertIn("a", limits.observed_limits([
+                    {"model_group": "a", "status": "success", "startTime": 100},
+                ]))
+                receipts = []
+                tiers._frontier("a", "a", "a", {"a": {}}, None, relaxations=receipts)
+                self.assertEqual(receipts[0]["want"], 4)
+                self.assertNotEqual(pool.fingerprint([], []), before)
+                return 0
+
+            with mock.patch.object(cli, "_run_locked", side_effect=inspect) as run:
+                self.assertEqual(cli.main(["--env-file", str(env), "--home", home]), 0)
+                run.assert_called_once()
+        self.assertEqual(pool.fingerprint([], []), before)
+
+    def test_bad_policy_in_env_file_stops_before_the_gateway(self):
+        with TemporaryDirectory() as home, mock.patch.dict(os.environ, {}, clear=True):
+            env = Path(home) / "env"
+            env.write_text(f"AUTO_POOL_POLICY={home}/missing.json\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out, mock.patch.object(cli, "Client") as client:
+                self.assertEqual(cli.main(["--env-file", str(env), "--home", home]), 2)
+                client.assert_not_called()
+            self.assertEqual(json.loads(out.getvalue())["error"], "policy_unloaded")
 
     def test_before_and_after_name_blocked_and_unmeasured(self):
         report = cli.capacity_report(

@@ -4,6 +4,8 @@ from __future__ import annotations
 import ast
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +15,7 @@ from auto_router_pool import policy
 from auto_router_pool.policy import Policy, PolicyError
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "auto_router_pool"
-PLANNERS = ("assign", "tiers", "optimize")
+PLANNERS = ("assign", "tiers", "optimize", "limits")
 
 
 class PolicyValidationTest(unittest.TestCase):
@@ -128,22 +130,19 @@ class PolicyLoadTest(unittest.TestCase):
             with self.assertRaisesRegex(PolicyError, "tier_min_units"):
                 policy.load(self.write(folder, {"tier_min_units": 0}))
 
-
-class CheckEnvironmentTest(unittest.TestCase):
-    def test_unchanged_environment_passes(self):
-        with mock.patch.object(policy, "SOURCE", "/p.json"), \
-                mock.patch.dict(os.environ, {policy.ENV: "/p.json"}):
-            policy.check_environment()
-        with mock.patch.object(policy, "SOURCE", None), \
-                mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(policy.ENV, None)
-            policy.check_environment()
-
-    def test_a_policy_named_after_import_is_refused(self):
-        with mock.patch.object(policy, "SOURCE", None), \
-                mock.patch.dict(os.environ, {policy.ENV: "/late.json"}):
-            with self.assertRaisesRegex(PolicyError, "env-file"):
-                policy.check_environment()
+    def test_bad_process_policy_is_a_cli_error_not_an_import_traceback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for source in (str(Path(folder) / "missing.json"),
+                           self.write(folder, {"tier_min_members": 0})):
+                with self.subTest(source=source):
+                    result = subprocess.run(
+                        [sys.executable, "-m", "auto_router_pool.cli", "--env-file", os.devnull],
+                        env={"PYTHONPATH": str(SRC.parent), policy.ENV: source},
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["error"], "policy_unloaded")
+                    self.assertNotIn("Traceback", result.stderr)
 
 
 # Literals a planner may compare against: binary-variable rounding and the
@@ -172,6 +171,17 @@ def _literal(node) -> float | None:
     return None
 
 
+def _module_assignments(tree):
+    """Descend through module control flow, not function or class bodies."""
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            yield node
+        else:
+            yield from _module_assignments(node)
+
+
 class NoWrittenDownBandTest(unittest.TestCase):
     """Bands and thresholds are measured or loaded from policy, never literals."""
 
@@ -183,14 +193,10 @@ class NoWrittenDownBandTest(unittest.TestCase):
     def test_no_module_level_numeric_threshold(self):
         found = []
         for module, tree in self.trees():
-            for node in tree.body:
-                if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
-                    continue
+            for node in _module_assignments(tree):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                names = [t.id for t in targets if isinstance(t, ast.Name)]
-                if any((module, name) in ALLOWED_MODULE_CONSTANTS for name in names):
-                    continue
-                if not any(name.isupper() for name in names):
+                if all(isinstance(t, ast.Name) and (module, t.id) in ALLOWED_MODULE_CONSTANTS
+                       for t in targets):
                     continue
                 # A dict keyed by ordinals (``optimize.ROLES``) is a lookup
                 # table, not a threshold; only its values are inspected.
@@ -210,7 +216,8 @@ class NoWrittenDownBandTest(unittest.TestCase):
                     if value not in (None, 0.0):
                         found.append(f"{module}:{node.lineno}:{node.arg}={value}")
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    positional = node.args.args[-len(node.args.defaults):] if node.args.defaults else []
+                    args = node.args.posonlyargs + node.args.args
+                    positional = args[len(args) - len(node.args.defaults):]
                     pairs = list(zip(positional, node.args.defaults)) + [
                         (arg, default) for arg, default in
                         zip(node.args.kwonlyargs, node.args.kw_defaults) if default is not None
@@ -220,6 +227,18 @@ class NoWrittenDownBandTest(unittest.TestCase):
                         if arg.arg in THRESHOLD_ARGS and value not in (None, 0.0, 1.0):
                             found.append(f"{module}:{node.name}:{arg.arg}={value}")
         self.assertEqual(found, [])
+
+    def test_guard_rejects_positional_only_band_and_nested_module_threshold(self):
+        self.assertIn("limits", PLANNERS)
+        for source, check in (
+            ("def f(band=-0.5, /, other=1): pass", self.test_no_numeric_literal_passed_as_a_band),
+            ("if enabled: fallback_limit = 3", self.test_no_module_level_numeric_threshold),
+            ("band: float = 0.3", self.test_no_module_level_numeric_threshold),
+        ):
+            with self.subTest(source=source), mock.patch.object(
+                self, "trees", return_value=[("limits", ast.parse(source))],
+            ), self.assertRaisesRegex(AssertionError, "limits:"):
+                check()
 
     def test_signed_literals_are_literals(self):
         self.assertEqual(_literal(ast.parse("-3", mode="eval").body), -3.0)

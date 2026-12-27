@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
@@ -147,23 +148,12 @@ def load(path: str | os.PathLike | None = None) -> Policy:
     return from_mapping(values)
 
 
-# The file the import-time policy came from (``None``: the defaults).
-SOURCE: str | None = os.environ.get(ENV) or None
-CURRENT = load()
+# A CLI tick installs its validated policy after loading the environment. Keep
+# concurrent callers independent, even if a second tick exits at the lock.
+CURRENT = Policy()
+active: ContextVar[Policy] = ContextVar("active_policy")
 
 
-def check_environment() -> None:
-    """Refuse a policy that was named only after the planner was imported.
-
-    The thresholds are read once, when ``policy`` is imported, and copied into
-    module constants (``limits.MIN_TURNS``, ``tiers.MIN_TIERS``). A variable
-    that first appears later -- for example from ``--env-file`` -- would be
-    silently ignored and the plan would run on the defaults, so the CLI calls
-    this after loading its environment and stops with ``PolicyError``.
-    """
-    named = os.environ.get(ENV) or None
-    if named != SOURCE:
-        raise PolicyError(
-            f"{ENV} changed after import ({SOURCE!r} -> {named!r}); "
-            "set it in the process environment, not only in --env-file"
-        )
+def current() -> Policy:
+    """The active tick's policy, or the library defaults outside a tick."""
+    return active.get(CURRENT)

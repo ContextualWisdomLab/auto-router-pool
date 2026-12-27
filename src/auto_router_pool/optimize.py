@@ -751,7 +751,7 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
         "constraint": "min_members",
         "short_by": int(want) - target,
         "reasons": sorted({
-            reason for reasons in excluded.values() for reason in reasons
+            reason for reasons in banned.values() for reason in reasons
         }) or ["no_candidate"],
         "excluded": excluded,
     }]
@@ -913,8 +913,12 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
                 "constraint": f"ceiling:{dimension}", "amount": round(amount, 6),
                 "reason": f"fewer than {target} models fit inside the score cell",
             })
-    if report["relaxations"]:
-        report["status"] = "relaxed"
-    if report["unrelaxable"]:
-        report["status"] = "unrelaxable" if not report["relaxations"] else "relaxed_short"
+    report["status"] = membership_status(report)
     return report
+
+
+def membership_status(report: dict) -> str:
+    """A denied pin is a diagnostic, not necessarily a missing member."""
+    if report["target"] < report["want"]:
+        return "relaxed_short" if report["relaxations"] else "unrelaxable"
+    return "relaxed" if report["relaxations"] else "feasible"

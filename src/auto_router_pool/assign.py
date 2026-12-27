@@ -38,7 +38,7 @@ import math
 from math import isfinite
 
 from . import optimize
-from .limits import MIN_TURNS
+from .limits import capacity_measured as _capacity_measured
 
 
 def _scores(rung: dict) -> dict:
@@ -608,25 +608,6 @@ class RoleOptimizerUnavailable(RuntimeError):
 
 class RoleAssignmentFailed(RuntimeError):
     """A nonempty role program did not yield a valid assignment."""
-
-
-def _capacity_measured(fact) -> bool:
-    """Whether a group's TPM/RPM reading rests on enough turns to be a floor.
-
-    A rate read from three turns is a sample, not a capacity: ``limits`` itself
-    refuses to publish one under ``MIN_TURNS``. A figure with no turn count is
-    taken as measured, because callers that predate the count never supplied
-    one.
-    """
-    if not isinstance(fact, dict) or not (fact.get("tpm") or fact.get("rpm")):
-        return False
-    turns = fact.get("turns")
-    if turns is None:
-        return True
-    return (
-        isinstance(turns, (int, float)) and not isinstance(turns, bool)
-        and turns >= MIN_TURNS
-    )
 
 
 def _score_source(name: str, sources: dict | None) -> str:
@@ -1523,7 +1504,7 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
             )
             return (short, slack_used)
 
-        if rank(uncapped) < rank(report):
+        if uncapped["status"] != "unresolved" and rank(uncapped) < rank(report):
             uncapped["relaxations"].insert(0, {
                 "constraint": "price_cap",
                 "amount": None,
@@ -1532,8 +1513,7 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                     "cost policy and gives way before the quality floor"
                 ),
             })
-            if uncapped["status"] == "feasible":
-                uncapped["status"] = "relaxed"
+            uncapped["status"] = optimize.membership_status(uncapped)
             report = uncapped
     return report
 

@@ -478,14 +478,22 @@ class RoutersTest(unittest.TestCase):
             "p": ladder(max=40.0), "m": ladder(max=45.0),
             "b": ladder(max=30.0), "r": ladder(max=35.0),
         }
-        gaps, relaxations = [], []
+        gaps, relaxations, constraints = [], [], []
         routers = tiers.routers(
             "p", "m", "b", "r", (), ladders=ladders, band=3.0,
             floors={"budget": 30.0, "primary": 60.0, "premium": 65.0},
-            gaps=gaps, relaxations=relaxations,
+            gaps=gaps, relaxations=relaxations, constraints=constraints,
         )
         code = [model for model, _ in routers["auto"][tiers.T_CODE]]
         self.assertEqual(sorted(code), ["m", "p"])
+        constraint = next(r for r in constraints
+                          if r["router"] == "auto" and r["tier"] == tiers.T_CODE)
+        admitted = {r["model"]: r for r in constraint["members"] if r["admitted"]}
+        self.assertEqual(sorted(admitted), sorted(code))
+        self.assertEqual(admitted["p"]["effort"], "max")
+        self.assertEqual(admitted["p"]["strict"]["reason"], "below_floor")
+        self.assertEqual(admitted["p"]["relaxed"], ["floor:intel"])
+        self.assertNotIn("reason", admitted["p"])
         receipt = next(
             item for item in relaxations
             if item["router"] == "auto" and item["tier"] == tiers.T_CODE
@@ -789,17 +797,19 @@ class FrontierRelaxationTest(unittest.TestCase):
             "rejected": ladder(max=90.0), "primary": ladder(max=80.0),
             "mid": ladder(max=65.0),
         }
-        evidence = {"rejected": None}
-        relaxations = []
-        with mock.patch.object(
-            tiers, "_admits",
-            return_value=lambda model: ["contract"] if model == "rejected" else [],
-        ):
-            kept = tiers._relax_top(
-                ["rejected", "primary"], ladders, None, None, (), None, "auto",
-                tiers.FRONTIER, evidence, (), None, None, relaxations,
-                [("primary", "max")], floors={"budget": 60.0},
-            )
+        evidence = tiers.contracts.inventory([
+            {"model_name": name, "model_info": {
+                "id": name, "mode": "chat", "supports_reasoning": True,
+                "tool_calling": {"status": "supported", "verified": True,
+                                 "method": "tool_roundtrip"},
+            }} for name in ("primary", "mid")
+        ])
+        relaxations, excluded = [], []
+        kept = tiers._frontier(
+            "rejected", "primary", "primary", ladders, None, evidence=evidence,
+            excluded=excluded, relaxations=relaxations, floors={"budget": 60.0},
+        )
+        self.assertEqual([entry["model"] for entry in excluded], ["rejected"])
         self.assertEqual(sorted(model for model, _ in kept), ["mid", "primary"])
         self.assertAlmostEqual(relaxations[0]["relaxed"][0]["amount"], 15.0)
 
@@ -907,6 +917,35 @@ class FrontierRelaxationTest(unittest.TestCase):
         self.assertEqual(relaxations[0]["status"], "unrelaxable")
         self.assertEqual(relaxations[0]["unrelaxable"][0]["short_by"], 1)
 
+    def test_frontier_receipt_retains_attempted_relaxation_when_size_is_unchanged(self):
+        relaxed = [{"constraint": "floor:intel", "amount": 5.0}]
+        receipts = []
+        with mock.patch.object(tiers, "relax_members", return_value={
+            "status": "relaxed_short", "want": 2, "members": [("other", "max")],
+            "relaxations": relaxed, "unrelaxable": [{"short_by": 1}],
+        }):
+            kept = tiers._relax_top(
+                ["top"], {"top": ladder(max=60.0)}, None, None, (), None, "auto",
+                tiers.FRONTIER, None, (), None, None, receipts, [("top", "max")],
+            )
+        self.assertEqual(kept, [("top", "max")])
+        self.assertEqual(receipts[0]["relaxed"], relaxed)
+        self.assertFalse(receipts[0]["adopted"])
+
+    def test_frontier_names_contract_and_availability_blocks_on_measured_models(self):
+        receipts = []
+        kept = tiers._frontier(
+            "offline", "no-tools", "no-tools",
+            {"offline": ladder(max=60.0), "no-tools": ladder(max=61.0)}, None,
+            evidence={}, unavailable={"offline"}, relaxations=receipts,
+        )
+        self.assertEqual(kept, [])
+        gap = receipts[0]["unrelaxable"][0]
+        self.assertEqual(gap["constraint"], "min_members")
+        self.assertIn("availability_zero", gap["reasons"])
+        self.assertIn("contract", gap["reasons"])
+        self.assertNotIn("no_measurable_rung", gap["reasons"])
+
     def test_relax_top_no_measurable_rung_records_unrelaxable_receipt(self):
         # ghost carries no measurable rung on the tier's construct, so rungs is
         # empty and the early return still reports why the tier stayed short.
@@ -964,13 +1003,11 @@ class FrontierRelaxationTest(unittest.TestCase):
         }
         relaxations = []
         kept = tiers._relax_top(
-            ["mixed", "good"], ladders, None, None, (), ("code",), "auto",
+            ["mixed"], ladders, None, None, (), ("code",), "auto",
             tiers.FRONTIER, None, (), None, None, relaxations, [],
             quality_floors={"code": 5.0},
         )
-        # The failing max rung is excluded from the floor but the clearing high
-        # rung remains, so mixed contributes its clearing effort and both models
-        # join the widened tier (old model-wide filtering kept only good).
+        # Only mixed can set the floor; good is a non-role widening candidate.
         by_model = dict(kept)
         self.assertEqual(by_model, {"mixed": "high", "good": "max"})
 

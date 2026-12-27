@@ -41,7 +41,7 @@ are fallbacks for the same request.
 """
 from __future__ import annotations
 
-from . import contracts
+from . import contracts, policy
 from .capabilities import EFFORT_ORDER
 from .assign import (
     dimensional_resolution,
@@ -53,13 +53,21 @@ from .assign import (
     resolution as assign_resolution,
 )
 from .catalog import strip_routing_suffix
-from .policy import CURRENT as _POLICY
 
 ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
 
-# LiteLLM refuses a router whose tier_definitions is outside this range.
-MIN_TIERS = _POLICY.min_tiers
-MAX_TIERS = _POLICY.max_tiers
+
+def __getattr__(name: str) -> int:
+    """Expose the existing tier constants without freezing pre-env-file defaults."""
+    fields = {
+        "MIN_TIERS": "min_tiers", "MAX_TIERS": "max_tiers",
+        "MIN_TIER_DEFINITIONS": "min_tier_definitions",
+        "MAX_EXPLORATION_REPORT_CANDIDATES": "exploration_report_candidates",
+    }
+    if name not in fields:
+        raise AttributeError(name)
+    return getattr(policy.current(), fields[name])
+
 
 T_SIMPLE = "명시 정보 추출·단순 분류·고정 규칙 처리"
 T_CHAT = "대화·요약·번역·창작 텍스트"
@@ -141,9 +149,6 @@ def tier_contract(router: str, tier: str) -> dict | None:
 # placeholder ``"prompt"`` instead of the request. So whatever tier the
 # classifier picks, the request that follows is a chat or responses request.
 ROUTER_OPERATION = {name: contracts.CHAT for name in TIER_CONTRACTS}
-
-# The engine refuses a custom ``tier_definitions`` list shorter than this.
-MIN_TIER_DEFINITIONS = _POLICY.min_tier_definitions
 
 
 def reachable(router: str, tier: str) -> bool:
@@ -586,12 +591,13 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
     kept = list(dict.fromkeys(
         (model, effort) for model, effort, _ in placed["entries"]
     ))
-    want = _POLICY.tier_min_members
+    want = policy.current().tier_min_members
     if len(kept) < want:
         kept = _relax_top(
             models, ladders, band, mix, free_models, asked, router, tier,
-            evidence, unavailable, effort_support, capacity, relaxations, kept,
-            floors, quality_floors,
+            evidence=evidence, unavailable=unavailable, effort_support=effort_support,
+            capacity=capacity, relaxations=relaxations, kept=kept, floors=floors,
+            quality_floors=quality_floors,
         )
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
         gap = {
@@ -637,79 +643,50 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
 
     dimensions = list(asked) if asked else ["intel"]
     admit = _admits(router, tier, evidence, None, unavailable)
-    blocked = set(unavailable or ())
     free = set(free_models or ())
-    def clears(rung: dict) -> bool:
-        """Operator quality floors are rows of the program here too.
-
-        A rung below an operator floor cannot set the frontier floor or join
-        the widened tier any more than it could pass strict ``place``; letting
-        it set the floor lets ``floor_limit`` ban compliant strict members and
-        swap them out. Mirroring place's clears keeps the two candidate sets
-        identical.
-        """
-        scores = _scores(rung)
-        return all(
-            name in scores and scores[name] >= value
-            for name, value in (quality_floors or {}).items()
-        )
-    measured: list[tuple[str, dict]] = []
-    blocked_reasons: dict[str, set[str]] = {}
+    rungs = []
+    blocked_reasons = set()
     for model in models:
-        if model in blocked:
-            continue
-        if admit is not None and admit(model):
+        reasons = admit(model) if admit is not None else []
+        if reasons:
+            if "availability_zero" in reasons:
+                blocked_reasons.add("availability_zero")
+            if any(reason != "availability_zero" for reason in reasons):
+                blocked_reasons.add("contract")
             continue
         for rung in _rungs((ladders or {}).get(model) or {}):
-            if not all(name in _scores(rung) for name in dimensions):
+            scores = _scores(rung)
+            if not all(name in scores for name in dimensions):
                 continue
             if not (rung.get("price_measured", True) or model in free):
+                blocked_reasons.add("missing_measure:price")
                 continue
-            measured.append((model, rung))
-            if not clears(rung):
-                scores = _scores(rung)
-                failed = sorted({
-                    f"quality_floor:{name}"
-                    for name, value in (quality_floors or {}).items()
-                    if name not in scores or scores[name] < value
-                })
-                blocked_reasons.setdefault(model, set()).update(failed)
-    # Quality floors are applied per rung, not per model: a model whose one
-    # effort fails the floor can still contribute its clearing effort to the
-    # widening floor. blocked_reasons records the safety rule that excluded each
-    # model's rungs for the unrelaxable receipt; it does not remove a passing
-    # rung from the floor calculation, mirroring place's per-rung filter.
-    rungs = [rung for _, rung in measured if clears(rung)]
-    if not measured:
-        if relaxations is not None:
-            relaxations.append({
-                "program": "tier_membership", "router": router, "tier": tier,
-                "role": "frontier", "status": "unrelaxable",
-                "want": _POLICY.tier_min_members,
-                "members": [model for model, _ in kept],
-                "relaxed": [],
-                "unrelaxable": [{
-                    "constraint": "no_measurable_rung",
-                    "short_by": max(0, _POLICY.tier_min_members - len(kept)),
-                    "reasons": ["no_measurable_rung"],
-                }],
-            })
-        return kept
+            failed = {
+                f"quality_floor:{name}" for name, value in (quality_floors or {}).items()
+                if name not in scores or scores[name] < value
+            }
+            if failed:
+                blocked_reasons.update(failed)
+            else:
+                rungs.append(rung)
     if not rungs:
         if relaxations is not None:
+            if not blocked_reasons:
+                constraint = "no_measurable_rung"
+            elif all(reason.startswith("quality_floor:") for reason in blocked_reasons):
+                constraint = "quality_floor"
+            else:
+                constraint = "min_members"
             relaxations.append({
                 "program": "tier_membership", "router": router, "tier": tier,
                 "role": "frontier", "status": "unrelaxable",
-                "want": _POLICY.tier_min_members,
+                "want": policy.current().tier_min_members,
                 "members": [model for model, _ in kept],
                 "relaxed": [],
                 "unrelaxable": [{
-                    "constraint": "quality_floor",
-                    "short_by": max(0, _POLICY.tier_min_members - len(kept)),
-                    "reasons": sorted({
-                        reason for reasons in blocked_reasons.values()
-                        for reason in reasons
-                    }) or ["quality_floor"],
+                    "constraint": constraint,
+                    "short_by": max(0, policy.current().tier_min_members - len(kept)),
+                    "reasons": sorted(blocked_reasons) or [constraint],
                 }],
             })
         return kept
@@ -722,7 +699,7 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
         ladders, floor if asked else floor["intel"], mix,
         admit=admit,
         unavailable=unavailable, effort_support=effort_support,
-        want=_POLICY.tier_min_members, capacity=capacity,
+        want=policy.current().tier_min_members, capacity=capacity,
         scale=steps, fixed=kept,
         limit=_cut_floor_below(
             floors, None, floor if asked else floor["intel"], inclusive=True,
@@ -747,7 +724,8 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
             "status": relaxation["status"],
             "want": relaxation["want"],
             "members": [model for model, _ in final],
-            "relaxed": relaxation["relaxations"] if final is not kept else [],
+            "adopted": final is not kept,
+            "relaxed": relaxation["relaxations"],
             "unrelaxable": relaxation["unrelaxable"],
         })
     return final
@@ -804,7 +782,7 @@ def redundant(
             (model, effort) for model, effort in entries if unit_count(units, model) > 0
         ]
         total = sum(unit_count(units, model) for model, _ in live_entries)
-        if total >= _POLICY.tier_min_units:
+        if total >= policy.current().tier_min_units:
             kept[tier] = live_entries
             continue
         withheld.append({
@@ -964,12 +942,6 @@ TIER_DIMENSIONS = {
 }
 
 
-# Bound the number of candidates listed in each router's discovery receipt.
-# Unmeasured candidates are never published into production tiers: LiteLLM
-# randomly selects tier members, so list order cannot isolate them from peers.
-MAX_EXPLORATION_REPORT_CANDIDATES = _POLICY.exploration_report_candidates
-
-
 def add_exploration(router: str, tier_map: dict, models, constraints=None) -> dict:
     """Report reachable unmeasured candidates without adding them to tiers.
 
@@ -984,9 +956,9 @@ def add_exploration(router: str, tier_map: dict, models, constraints=None) -> di
             "tier": None,
             "feasible": False,
             "members": [],
-            "exploration_candidates": candidates[:MAX_EXPLORATION_REPORT_CANDIDATES],
+            "exploration_candidates": candidates[:policy.current().exploration_report_candidates],
             "candidate_count": len(candidates),
-            "truncated": len(candidates) > MAX_EXPLORATION_REPORT_CANDIDATES,
+            "truncated": len(candidates) > policy.current().exploration_report_candidates,
             "reason": (
                 "unmeasured candidates are reported but not published to "
                 "production tiers; tier members are selected at random"
@@ -1271,7 +1243,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             effort_support=effort_support,
         )
         relaxation = None
-        if len(picked) < _POLICY.tier_min_members:
+        if len(picked) < policy.current().tier_min_members:
             scale = (
                 dimensional_resolution(ladders, floor) if isinstance(floor, dict)
                 else {"intel": assign_resolution(ladders)}
@@ -1282,7 +1254,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 caps=(caps or {}).get(role), slack=slack, ceiling=ceiling,
                 admit=_admits(name, tier, evidence, None, unavailable),
                 unavailable=unavailable, effort_support=effort_support,
-                want=_POLICY.tier_min_members, capacity=capacity, scale=scale,
+                want=policy.current().tier_min_members, capacity=capacity, scale=scale,
                 fixed=picked, limit=_relaxable(
                     _cut_floor_below(floors, role, floor), slack,
                 ),
@@ -1290,6 +1262,15 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             )
             if len(relaxation["members"]) > len(picked):
                 picked = _order_like_members(relaxation["members"], ladders, mix, free_models)
+                selected = dict(picked)
+                for index, strict in enumerate(receipt):
+                    model = strict["model"]
+                    if model in selected and not strict["admitted"]:
+                        receipt[index] = {
+                            "model": model, "effort": selected[model], "admitted": True,
+                            "relaxed": [r["constraint"] for r in relaxation["relaxations"]],
+                            "strict": strict,
+                        }
             if relaxations is not None and (
                 relaxation["relaxations"]
                 or relaxation["unrelaxable"]

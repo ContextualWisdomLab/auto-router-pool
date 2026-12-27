@@ -81,7 +81,7 @@ class FingerprintTest(unittest.TestCase):
 
         rows, names = self.rows(False), ["model-primary"]
         previous = pool.fingerprint(rows, names)
-        with mock.patch.object(pool, "POLICY", Policy(tier_min_members=3)):
+        with mock.patch.object(pool.policy, "CURRENT", Policy(tier_min_members=3)):
             current = pool.fingerprint(rows, names)
         self.assertNotEqual(current, previous)
         # Reverting the patch restores the original digest.
