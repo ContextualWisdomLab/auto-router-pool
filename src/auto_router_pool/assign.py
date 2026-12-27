@@ -1605,28 +1605,33 @@ def grow(
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
         if per_tier_admit is not None or unavailable or effort_support:
-            # Availability 0 is not a reason to delete the member here. A
-            # template tier emptied by unavailability has to stay visible so
-            # the later refill can tell it from a tier that was already
-            # empty. A contract miss or an unsupported effort still removes it.
+            # An unavailable template seed can define its original score cell
+            # for growth, but it can never be a published tier member.
             retained = []
             for model, effort in kept:
                 levels = (effort_support or {}).get(model)
                 if levels is not None and effort not in levels:
                     continue
                 reasons = list(per_tier_admit(tier, model) or ()) if per_tier_admit else []
-                if model in unavailable:
-                    reasons.append(AVAILABILITY_ZERO)
                 if not _without_availability(reasons):
                     retained.append((model, effort))
             kept = retained
         live = [(model, effort) for model, effort in kept if model not in unavailable]
+        if constraints is not None:
+            for item in constraints:
+                if item.get("router") != router or item.get("tier") != tier or "kept" not in item:
+                    continue
+                item["kept"] = [model for model, _ in live]
+                item["feasible"] = bool(live)
+                for member in item.get("members") or ():
+                    if member.get("model") in unavailable:
+                        member["admitted"] = False
+                        member["available"] = False
+                        member["reason"] = AVAILABILITY_ZERO
         if not all_rungs or (limit is not None and len(live) >= limit):
-            grown[tier] = kept
+            grown[tier] = live
             continue
 
-        # A cooled seed describes the original cell only when no live seed
-        # survives. It must not change the score or window of a surviving tier.
         placed = []
         placed_any = []
         window = None
@@ -1644,7 +1649,7 @@ def grow(
             if windows and model in windows:
                 window = windows[model] if window is None else min(window, windows[model])
         if not placed_any:
-            grown[tier] = kept
+            grown[tier] = live
             continue
 
         declared = set((tier_dimensions or {}).get(tier) or ())
@@ -1660,7 +1665,7 @@ def grow(
             elif non_quality == ["intel"]:
                 dimensions = [name for name in dimensions if name == "intel" or name in quality_keys]
             elif non_quality:
-                grown[tier] = kept
+                grown[tier] = live
                 continue
         steps = bands_for(ladders, dimensions, band)
         # The cell is the intersection of all kept members' own measured floors
@@ -1716,7 +1721,7 @@ def grow(
             ),
         )
         room = len(extra) if limit is None else min(limit - len(live), len(extra))
-        grown[tier] = _free_first(kept + extra[:room], free_models)
+        grown[tier] = _free_first(live + extra[:room], free_models)
         if constraints is not None:
             # A grown member is a published member, so the receipt is closed
             # over the final order instead of describing only the first pass.

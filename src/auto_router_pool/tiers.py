@@ -261,7 +261,7 @@ def _clears_caps(rung: dict, caps) -> bool:
 
 
 def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
-                     caps=None, dimensions=None, effort_support=None):
+                     caps=None, dimensions=None, effort_support=None, free_models=()):
     """The original coordinates, set to the strongest live candidate's scores.
 
     Availability is never relaxed. After every floor-qualified member has
@@ -270,10 +270,8 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
     cheapest weak model (ADR 0001: the floor is relaxed explicitly and
     reported, never silently swapped for the nearest model).
 
-    ``caps`` (an ``(input_ratio, output_ratio)`` ceiling tuple or ``None``)
-    is honoured exactly as ``members`` honours it: a candidate over the
-    price-per-index ceiling cannot set the relaxed floor, so the members solve
-    that follows can actually admit whatever sets it.
+    Match the membership solve's effort, measured-price, free-model and
+    price-cap rows, so an ineligible rung cannot set the relaxed floor.
 
     The bar is the measured vector of one live candidate, never a blend. A
     dict ``floor`` ranks candidates on the constructs it names. With no floor
@@ -293,11 +291,12 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
         declared = {dimension: None for dimension in dimensions}
         found = _best_live_floor(
             ladders, declared, unavailable, allow=allow, admit=admit, caps=caps,
-            effort_support=effort_support,
+            effort_support=effort_support, free_models=free_models,
         )
         if found is not None:
             return found
     skip = set(unavailable or ())
+    free = set(free_models or ())
     asked = list(floor) if isinstance(floor, dict) else None
     live = []
     task_measured = False
@@ -314,8 +313,14 @@ def _best_live_floor(ladders, floor, unavailable=(), allow=None, admit=None,
         for rung in _rungs(variants or {}, allow_indexless=True):
             if supported is not None and rung["effort"] not in supported:
                 continue
-            # Only a cap-qualified rung can make the roster task-measured.
-            if caps and not _clears_caps(rung, caps):
+            if not rung.get("price_measured", True) and name not in free:
+                continue
+            # Match members(): a proven-free positive-index rung bypasses the
+            # price ratio, but every capped rung still needs a positive index.
+            if caps and (
+                (rung.get("index") or 0) <= 0
+                or (name not in free and not _clears_caps(rung, caps))
+            ):
                 continue
             task_measured = task_measured or bool(rung["dims"])
             live.append(rung)
@@ -365,7 +370,7 @@ def _fill_live_siblings(
     """
     relaxed_floor = _best_live_floor(
         ladders, floor, unavailable, allow=allow, admit=admit, caps=caps,
-        dimensions=dimensions, effort_support=effort_support,
+        dimensions=dimensions, effort_support=effort_support, free_models=free_models,
     )
     if relaxed_floor is None:
         return [], [], None
@@ -1771,7 +1776,7 @@ def routers(
             name, tier_map, unavailable,
             ladders=score_map(name), mix=mix, allow=allow,
             caps=task_caps.get(name) or caps,
-            evidence=evidence, excluded=excluded, gaps=gaps,
+            evidence=evidence, excluded=excluded, gaps=gaps, constraints=constraints,
             seeds=seeds[name], effort_support=effort_support, limit=per_tier,
             free_models=() if name == "auto-classify" else free_models,
             tier_dimensions={
@@ -1812,6 +1817,8 @@ def routers(
             )
             for name, tier_map in maps.items()
         }
+    _reconcile_tier_receipts(constraints, maps, unavailable)
+    if evidence is not None:
         # The final map is the one written, so it is also the one whose
         # advertised evidence must be recorded -- including ``FRONTIER`` and
         # the template paths that never enter ``derived_tiers``.
@@ -1844,11 +1851,37 @@ def _reachable_tiers(router: str, tier_map: dict, excluded=None) -> dict:
     return kept
 
 
+def _reconcile_tier_receipts(constraints, maps, unavailable=()) -> None:
+    """Close admission receipts over the availability-filtered tier maps."""
+    if constraints is None or not unavailable:
+        return
+    skip = set(unavailable)
+    latest = {}
+    for item in constraints:
+        key = (item.get("router"), item.get("tier"))
+        if "kept" in item and key[0] in maps:
+            latest[key] = item
+    for (router, tier), item in latest.items():
+        entries = maps[router].get(tier, ())
+        chosen = {model: effort for model, effort in entries}
+        item["kept"] = list(chosen)
+        item["feasible"] = bool(chosen)
+        for member in item.get("members") or ():
+            model = member.get("model")
+            member["admitted"] = model in chosen
+            if model in skip:
+                member["available"] = False
+                member["reason"] = "availability_zero"
+            elif model in chosen:
+                member["available"] = True
+                member["effort"] = chosen[model]
+
+
 def _enforce_availability(
     router: str, tier_map: dict, unavailable=(), *,
     ladders=None, mix=None, allow=None, caps=None, evidence=None,
     excluded=None, gaps=None, tier_dimensions=None, seeds=None, effort_support=None,
-    free_models=(), limit=None,
+    free_models=(), limit=None, constraints=None,
 ) -> dict:
     """Refill an emptied text template only if one of its seeds was unavailable.
 
@@ -1863,9 +1896,6 @@ def _enforce_availability(
     out = {}
     seeds = tier_map if seeds is None else seeds
     for tier, entries in (tier_map or {}).items():
-        if is_media(router, tier):
-            out[tier] = entries
-            continue
         admit = _admits(router, tier, evidence, excluded, skip)
         kept = []
         for entry in entries or ():
@@ -1875,12 +1905,14 @@ def _enforce_availability(
         if kept:
             out[tier] = kept
             continue
+        if is_media(router, tier):
+            continue
         if not ladders or not serves_text(router, tier) or (limit is not None and limit <= 0):
             continue
         if not any(member_name(entry) in skip for entry in seeds.get(tier) or ()):
             continue
         allow_model = (lambda model, t=tier: allow(t, model)) if allow else None
-        filled, _, relaxed_floor = _fill_live_siblings(
+        filled, refill_receipt, relaxed_floor = _fill_live_siblings(
             ladders, None, mix, allow_model, admit, skip,
             free_models=free_models,
             caps=(caps or {}).get((TIER_FLOORS.get(router) or {}).get(tier)),
@@ -1890,12 +1922,18 @@ def _enforce_availability(
         filled = filled[:limit]
         if filled:
             out[tier] = filled
+            note = _relaxation_note(
+                router, tier, [model for model, _ in filled], relaxed_floor,
+            )
             if gaps is not None:
-                gaps.append(_relaxation_note(
-                    router, tier,
-                    [model for model, _ in filled],
-                    relaxed_floor,
-                ))
+                gaps.append(note)
+            for item in constraints or ():
+                if item.get("router") == router and item.get("tier") == tier and "kept" in item:
+                    item.update(note)
+                    known = {member.get("model") for member in item.get("members") or ()}
+                    item.setdefault("members", []).extend(
+                        member for member in refill_receipt if member.get("model") not in known
+                    )
     return out
 
 

@@ -757,6 +757,134 @@ class UnavailableCapacityTest(unittest.TestCase):
             ("incumbent", "medium"), ("peer", "low"),
         ])
 
+    def test_grown_tier_receipt_keeps_only_published_available_members(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "peer": {"low": {"index": 20.0, "in": 0.1, "out": 0.1}},
+        }
+        receipt = {
+            "router": "auto", "tier": tiers.T_CHAT, "kept": ["dead"],
+            "members": [{"model": "dead", "admitted": True,
+                         "floor_qualified": True, "available": False}],
+        }
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", ladders=ladders,
+            unavailable={"dead"}, constraints=[receipt], per_tier=1,
+        )
+        self.assertEqual(built["auto"][tiers.T_CHAT], [("peer", "low")])
+        self.assertEqual(receipt["kept"], ["peer"])
+        by_model = {item["model"]: item for item in receipt["members"]}
+        self.assertFalse(by_model["dead"]["admitted"])
+        self.assertTrue(by_model["dead"]["floor_qualified"])
+        self.assertFalse(by_model["dead"]["available"])
+        self.assertTrue(by_model["peer"]["admitted"])
+        self.assertTrue(receipt["feasible"])
+
+    def test_refilled_tier_receipt_includes_relaxed_admission_and_floor(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "peer": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        receipt = {
+            "router": "auto", "tier": tiers.T_CHAT, "kept": ["dead"],
+            "floor": 20.0, "members": [{
+                "model": "dead", "admitted": True,
+                "floor_qualified": True, "available": False,
+            }],
+        }
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", ladders=ladders,
+            unavailable={"dead"}, constraints=[receipt],
+        )
+        self.assertEqual(built["auto"][tiers.T_CHAT], [("peer", "low")])
+        self.assertEqual(receipt["kept"], ["peer"])
+        self.assertEqual(receipt["relaxed"], tiers.AVAILABILITY_RELAXED)
+        self.assertEqual(receipt["relaxed_floor"], 14.0)
+        by_model = {item["model"]: item for item in receipt["members"]}
+        self.assertTrue(by_model["dead"]["floor_qualified"])
+        self.assertFalse(by_model["dead"]["admitted"])
+        self.assertTrue(by_model["peer"]["admitted"])
+
+    def test_withheld_tier_receipt_preserves_the_unavailable_evidence(self):
+        ladders = {"dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}}}
+        receipt = {
+            "router": "auto", "tier": tiers.T_CHAT, "kept": ["dead"],
+            "members": [{"model": "dead", "admitted": True,
+                         "floor_qualified": True, "available": False}],
+        }
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", ladders=ladders,
+            unavailable={"dead"}, constraints=[receipt],
+        )
+        self.assertNotIn(tiers.T_CHAT, built["auto"])
+        self.assertEqual(receipt["kept"], [])
+        self.assertFalse(receipt["feasible"])
+        self.assertFalse(receipt["members"][0]["admitted"])
+        self.assertTrue(receipt["members"][0]["floor_qualified"])
+        self.assertFalse(receipt["members"][0]["available"])
+
+    def test_free_and_unpriced_paid_rungs_set_only_eligible_refill_floors(self):
+        ladders = {
+            "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},
+            "unpriced": {"medium": {"index": 19.0, "in": None, "out": None}},
+            "live": {"low": {"index": 14.0, "in": 0.1, "out": 0.1}},
+        }
+        for free, caps, expected, floor in (
+            ((), None, [("live", "low")], 14.0),
+            ((), (0.1, 0.1), [("live", "low")], 14.0),
+            (("unpriced",), None, [("unpriced", "medium")], 19.0),
+            (("unpriced",), (0.1, 0.1), [("unpriced", "medium")], 19.0),
+        ):
+            with self.subTest(free=free, caps=caps):
+                picked, _, actual_floor = tiers._fill_live_siblings(
+                    ladders, None, {"in": 24, "out": 6}, None,
+                    tiers._admits("auto", tiers.T_CHAT, None, None, {"dead"}), {"dead"},
+                    free_models=free, caps=caps,
+                )
+                self.assertEqual(actual_floor, floor)
+                self.assertEqual(picked, expected)
+
+        self.assertIsNone(tiers._best_live_floor({"unpriced": ladders["unpriced"]}, None))
+        task_only = {"free": {"medium": {
+            "index": None, "in": None, "out": None, "dims": {"code": 19.0},
+        }}}
+        picked, _, actual_floor = tiers._fill_live_siblings(
+            task_only, None, {"in": 24, "out": 6}, None, None, (),
+            free_models=("free",), dimensions=("code",),
+        )
+        self.assertEqual(actual_floor, {"code": 19.0})
+        self.assertEqual(picked, [("free", "medium")])
+        self.assertIsNone(tiers._best_live_floor(
+            task_only, {"code": None}, free_models=("free",), caps=(0.1, 0.1),
+        ))
+
+        for free, expected, floor in (
+            ((), [("live", "low")], {"code": 14.0}),
+            (("unpriced",), [("unpriced", "medium")], {"code": 19.0}),
+        ):
+            with self.subTest(free=free, dimensions=("code",)):
+                task_ladders = {
+                    name: {effort: {**rung, "dims": {"code": rung["index"]}}
+                           for effort, rung in variants.items()}
+                    for name, variants in ladders.items()
+                }
+                picked, _, actual_floor = tiers._fill_live_siblings(
+                    task_ladders, None, {"in": 24, "out": 6}, None,
+                    tiers._admits("auto", tiers.T_CHAT, None, None, {"dead"}), {"dead"},
+                    free_models=free, dimensions=("code",),
+                )
+                self.assertEqual(actual_floor, floor)
+                self.assertEqual(picked, expected)
+
+        gaps = []
+        built = tiers.routers(
+            "dead", "dead", "dead", "dead", ladders=ladders,
+            unavailable={"dead"}, gaps=gaps,
+        )
+        self.assertEqual(built["auto"][tiers.T_CHAT], [("live", "low")])
+        gap = next(item for item in gaps if item["router"] == "auto" and item["tier"] == tiers.T_CHAT)
+        self.assertEqual(gap["relaxed_floor"], 14.0)
+
     def test_bounded_refill_reports_only_the_new_members_it_can_fit(self):
         ladders = {
             "dead": {"high": {"index": 20.0, "in": 1.0, "out": 1.0}},

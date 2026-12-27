@@ -1331,7 +1331,7 @@ class GrowTest(unittest.TestCase):
         )
         self.assertEqual(grown["tier"], [])
 
-    def test_unavailable_contract_compatible_seed_remains_for_refill(self):
+    def test_unavailable_contract_compatible_seed_is_not_published(self):
         grown = assign.grow(
             {"tier": [("seed", "max")]},
             {"seed": ladder(max=60.0)},
@@ -1339,7 +1339,23 @@ class GrowTest(unittest.TestCase):
             unavailable={"seed"},
             admit=lambda tier, model: [],
         )
-        self.assertEqual(grown["tier"], [("seed", "max")])
+        self.assertEqual(grown["tier"], [])
+
+    def test_growth_never_publishes_unavailable_seed_when_its_ladder_is_missing(self):
+        receipt = {
+            "router": "auto", "tier": "tier", "kept": ["dead"],
+            "members": [{"model": "dead", "effort": "max", "admitted": True}],
+        }
+        grown = assign.grow(
+            {"tier": [("dead", "max")]}, {"peer": ladder(max=60.0)},
+            unavailable={"dead"}, admit=lambda _tier, _model: [],
+            constraints=[receipt], router="auto",
+        )
+        self.assertEqual(grown["tier"], [])
+        self.assertEqual(receipt["kept"], [])
+        self.assertFalse(receipt["feasible"])
+        self.assertFalse(receipt["members"][0]["admitted"])
+        self.assertEqual(receipt["members"][0]["reason"], "availability_zero")
 
     def test_growth_cannot_add_unsupported_rungs(self):
         ladders = {
