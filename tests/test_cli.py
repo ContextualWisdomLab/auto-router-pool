@@ -1528,7 +1528,9 @@ class RefreshTest(unittest.TestCase):
             if r.get('router') == 'auto-strix' and r.get('discarded')
         ]
         self.assertTrue(discarded_strix)
-        self.assertTrue(all(r['scale'] == 'aggregate' for r in discarded_strix))
+        # score_map solves a router present in task_ladders on the task scale
+        # even when its ladder is empty; no aggregate score was used for it.
+        self.assertTrue(all(r['scale'] == 'task' for r in discarded_strix))
         self.assertNotIn("auto-strix", output["refused_routers"])
         self.assertGreater(self.patch_count, 0)
 

@@ -2648,11 +2648,14 @@ def _run_locked(args, settings: Settings) -> int:
                 for item in gaps + relaxations:
                     # The first solve can mix linked task ladders and aggregate
                     # ladders. Keep its actual per-router scale even when the
-                    # entire attempt was superseded by the aggregate solve.
+                    # entire attempt was superseded by the aggregate solve. A
+                    # router present in task_ladders is solved on that scale
+                    # even if its ladder is empty (tiers.score_map never
+                    # substitutes aggregate scores for it).
                     router = item.get("router")
                     item["scale"] = (
                         "task" if scale_name == "task"
-                        and (router is None or bool(task_ladders.get(router)))
+                        and (router is None or router in task_ladders)
                         else "aggregate"
                     )
                     item["discarded"] = scale_name == "task"
@@ -2679,7 +2682,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # Only routers with a task ladder solve on that scale. Other
                 # routers in the same call continue on the aggregate ladder.
                 item["scale"] = (
-                    "task" if task_ladders.get(item.get("router")) else "aggregate"
+                    "task" if item.get("router") in task_ladders else "aggregate"
                 )
                 item["discarded"] = False
             tier_gaps.extend(task_tier_gaps)
