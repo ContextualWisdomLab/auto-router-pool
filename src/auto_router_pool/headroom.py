@@ -54,17 +54,26 @@ def _unquote(value: str) -> str:
 
 
 def _strip_comment(value: str) -> str:
-    """Remove an inline YAML comment from a value, keeping quoted `#` intact."""
-    in_quote = None
-    for index, char in enumerate(value):
-        if in_quote:
-            if char == in_quote:
-                in_quote = None
-        elif char in "\"'":
-            in_quote = char
-        elif char == "#":
-            return value[:index].rstrip()
-    return value
+    """Remove an inline YAML comment from a scalar value.
+
+    YAML starts a comment at a ``#`` that follows whitespace, outside a quoted
+    scalar. A ``#`` inside quotes, or glued to the text before it (``/page#frag``),
+    belongs to the value.
+    """
+    text = value.strip()
+    quote = text[:1] if text[:1] in ("'", '"') else ""
+    index = 1 if quote else 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\" and quote == '"':
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char == "#" and (index == 0 or text[index - 1].isspace()):
+            return text[:index].rstrip()
+        index += 1
+    return text
 
 
 def _walk(text: str):
@@ -94,7 +103,9 @@ def _walk(text: str):
         # A sequence item closes parents by its raw (dash) indent; a plain key
         # closes by its key indent (position after the key name).
         close_threshold = indent if is_item else key_indent
-        value = _unquote(match["value"])
+        # The comment goes first: quotes only close a value that ends at the
+        # closing quote, and a ``key:  # note`` line still opens a block.
+        value = _unquote(_strip_comment(match["value"]))
         pending = value == ""
         # Close strictly deeper keys first.
         while stack and stack[-1][0] > close_threshold:
@@ -118,12 +129,12 @@ def _service_path(service: str) -> tuple[str, ...]:
 def server_lines(text: str, service: str) -> list[tuple[int, str]]:
     """``(line_index, url)`` of every server of ``service`` in the dynamic file.
 
-    Inline comments on server URLs are stripped before use, so
-    ``- url: "http://...:8687"  # old host`` is treated as ``http://...:8687``
-    for health checks and URL comparison.
+    ``_walk`` already removed the comment and the quotes, so
+    ``- url: "http://...:8687"  # old host`` is ``http://...:8687`` for health
+    checks and URL comparison.
     """
     target = _service_path(service) + ("servers", "url")
-    return [(index, _strip_comment(value)) for index, _, path, value in _walk(text) if path == target]
+    return [(index, value) for index, _, path, value in _walk(text) if path == target]
 
 
 def servers(text: str, service: str) -> list[str]:
@@ -158,7 +169,14 @@ def is_loopback(url: str) -> bool:
 
 
 def set_servers(text: str, service: str, urls: list[str]) -> str:
-    """Replace the server list of ``service``, keeping every other line as is."""
+    """Replace the server list of ``service``, keeping every other line as is.
+
+    A server that stays keeps its own line, comment included; only a server that
+    is added gets a new ``- url:`` line, and a removed server's line (and comment)
+    leaves with it. A list whose items do not each start with ``- url:`` on one
+    line (a bare ``-`` followed by ``url:``) is refused: rewriting its ``url:``
+    line as ``- url:`` would nest the item one level deeper.
+    """
     if not urls:
         raise ValueError("a load balancer needs at least one server")
     found = server_lines(text, service)
@@ -168,10 +186,15 @@ def set_servers(text: str, service: str, urls: list[str]) -> str:
     if indices != list(range(indices[0], indices[0] + len(indices))):
         raise ValueError(f"servers of {service!r} are not contiguous; edit the file by hand")
     lines = text.splitlines(keepends=True)
+    for index in indices:
+        match = _KEY.match(lines[index])
+        if not match or not match["item"]:
+            raise ValueError(f"servers of {service!r} are not one '- url:' line each; edit the file by hand")
     first = lines[indices[0]]
     prefix = first[: len(first) - len(first.lstrip())]
     ending = "\n" if first.endswith("\n") else ""
-    replacement = [f'{prefix}- url: "{url}"\n' for url in urls]
+    kept = {url: lines[index].rstrip("\r\n") + "\n" for index, url in found}
+    replacement = [kept.get(url, f'{prefix}- url: "{url}"\n') for url in urls]
     replacement[-1] = replacement[-1].rstrip("\n") + ending
     lines[indices[0]: indices[-1] + 1] = replacement
     return "".join(lines)
@@ -268,10 +291,25 @@ def check(text: str, service: str, entrypoint: str | None, fetch=None,
 
 
 def write(path: Path, text: str, now: datetime | None = None) -> Path:
-    """Back up ``path`` beside itself, then replace it atomically. Returns the backup."""
+    """Back up ``path`` beside itself, then replace it atomically. Returns the backup.
+
+    The backup is created exclusively: two applies in the same second each keep
+    their own pre-change copy, because the older one may be the only record of the
+    inventory before the first change.
+    """
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
-    backup = path.with_name(f"{path.name}.bak-headroom-{stamp}")
-    shutil.copy2(path, backup)
+    base = f"{path.name}.bak-headroom-{stamp}"
+    backup = path.with_name(base)
+    attempt = 0
+    while True:
+        try:
+            with open(backup, "xb") as target, open(path, "rb") as source:
+                shutil.copyfileobj(source, target)
+            break
+        except FileExistsError:
+            attempt += 1
+            backup = path.with_name(f"{base}-{attempt}")
+    shutil.copystat(path, backup)
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(handle, "w") as stream:

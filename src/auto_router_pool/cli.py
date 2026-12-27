@@ -1061,6 +1061,18 @@ def run(args) -> int:
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom runs in its own branch below and returns, so any other job
+        # flag on the same command line would be dropped without a word. Name it
+        # and refuse instead; ``--apply`` is the only flag that belongs to both.
+        other_jobs = sorted(
+            name for name, value in vars(args).items()
+            if value is True and name not in ("apply", "headroom_check")
+        )
+        if other_jobs:
+            print(json.dumps({"error": "headroom_cannot_combine_with_other_jobs", "flags": other_jobs}))
+            return 1
+
     if args.sync_client_catalog:
         # The client catalogue sync ships in this package
         # (``client_catalog.py``). It used to be a loose script under
@@ -1086,6 +1098,7 @@ def run(args) -> int:
             # Match the refresh path: hold auto-pool-refresh.lock so two runs
             # cannot rewrite the Traefik config at the same time, non-blocking
             # so an apply in flight simply skips this tick instead of hanging.
+            settings.home.mkdir(parents=True, exist_ok=True)
             lock_path = settings.home / "auto-pool-refresh.lock"
             lock_path.touch()
             with lock_path.open("r") as handle:

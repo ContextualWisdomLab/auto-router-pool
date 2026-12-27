@@ -106,16 +106,41 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(headroom.server_lines(compact, "headroom")[-1][0], 7)
 
     def test_strips_inline_comment_from_server_url(self):
-        """An inline comment on a server URL is stripped before health/URL use."""
+        """A comment after the closing quote is not part of the URL, and the quotes are removed."""
         commented = f"""http:
   services:
     headroom:
       loadBalancer:
         servers:
-          - url: "{LOCAL[0]}  # old loopback"
+          - url: "{LOCAL[0]}"  # old loopback
+          - url: '{LOCAL[1]}' # single quoted
+          - url: {LOCAL[2]}   # bare
           - url: "{REMOTE}"
 """
-        self.assertEqual(headroom.servers(commented, "headroom"), LOCAL[:1] + [REMOTE])
+        self.assertEqual(headroom.servers(commented, "headroom"), LOCAL + [REMOTE])
+        self.assertEqual(headroom.check(commented, "headroom", None, fetch=fetcher({}))["rollback_servers"], LOCAL)
+
+    def test_hash_inside_quotes_or_without_space_is_not_a_comment(self):
+        """YAML starts a comment at `#` preceded by whitespace and outside quotes."""
+        text = f"""http:
+  services:
+    headroom:
+      loadBalancer:
+        servers:
+          - url: "{LOCAL[0]}/a # b"
+          - url: {LOCAL[1]}/page#frag
+"""
+        self.assertEqual(headroom.servers(text, "headroom"), [f"{LOCAL[0]}/a # b", f"{LOCAL[1]}/page#frag"])
+
+    def test_comment_after_the_servers_key_keeps_the_list_attached(self):
+        text = f"""http:
+  services:
+    headroom:
+      loadBalancer:
+        servers:  # the list
+        - url: "{LOCAL[0]}"
+"""
+        self.assertEqual(headroom.servers(text, "headroom"), [LOCAL[0]])
 
 
     def test_entrypoint_comes_from_static_config(self):
@@ -155,6 +180,41 @@ class SetServersTest(unittest.TestCase):
                                 f'          weight: 1\n          - url: "{LOCAL[2]}"\n')
         with self.assertRaises(ValueError):
             headroom.set_servers(split, "headroom", LOCAL)
+
+    def test_a_kept_server_keeps_its_own_line_and_comment(self):
+        text = DYNAMIC.replace(f'- url: "{LOCAL[0]}"', f'- url: {LOCAL[0]}  # local replica')
+        text = text.replace(f'- url: "{REMOTE}"', f'- url: "{REMOTE}"  # remote replica')
+        rolled = headroom.set_servers(text, "headroom", LOCAL)
+        self.assertIn(f"- url: {LOCAL[0]}  # local replica\n", rolled)
+        # The comment of a removed server leaves with it.
+        self.assertNotIn("remote replica", rolled)
+        # Re-applying the same list is a no-op, so no write happens.
+        self.assertEqual(headroom.set_servers(text, "headroom", LOCAL + [REMOTE]), text)
+
+    def test_refuses_an_item_whose_dash_is_on_its_own_line(self):
+        """Rewriting `url:` as `- url:` under a bare `-` would nest the list one level deeper."""
+        text = f"""http:
+  services:
+    headroom:
+      loadBalancer:
+        servers:
+          -
+            url: "{LOCAL[0]}"
+"""
+        with self.assertRaises(ValueError):
+            headroom.set_servers(text, "headroom", [LOCAL[0]])
+
+    def test_two_backups_in_the_same_second_do_not_overwrite_each_other(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dynamic.yml"
+            path.write_text("first")
+            now = headroom.datetime(2026, 12, 28, 1, 2, 3, tzinfo=headroom.timezone.utc)
+            one = headroom.write(path, "second", now=now)
+            two = headroom.write(path, "third", now=now)
+            self.assertNotEqual(one, two)
+            self.assertEqual(one.read_text(), "first")
+            self.assertEqual(two.read_text(), "second")
+            self.assertEqual(path.read_text(), "third")
 
     def test_an_added_server_must_answer_first(self):
         plan = headroom.plan_servers(headroom.set_servers(DYNAMIC, "headroom", LOCAL), "headroom",
@@ -293,6 +353,68 @@ class CliTest(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=True), \
                 mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(io.StringIO()):
             self.assertEqual(cli.run(args), 0)
+
+    def test_apply_creates_a_missing_state_directory_for_the_lock(self):
+        from auto_router_pool import cli
+
+        home = self.root / "not" / "yet" / "state"
+        args = cli.parse_args(["--headroom-servers", ",".join(LOCAL), "--apply", "--headroom-settle", "0",
+                               "--traefik-dynamic", str(self.dynamic), "--home", str(home)])
+        output = io.StringIO()
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(output):
+            code = cli.run(args)
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertTrue((home / "auto-pool-refresh.lock").exists())
+        self.assertEqual(headroom.servers(self.dynamic.read_text(), "headroom"), LOCAL)
+
+    def test_a_held_refresh_lock_skips_the_apply_without_writing(self):
+        import fcntl
+
+        from auto_router_pool import cli
+
+        args = cli.parse_args(["--headroom-servers", ",".join(LOCAL), "--apply", "--headroom-settle", "0",
+                               "--traefik-dynamic", str(self.dynamic), "--home", str(self.root)])
+        lock = self.root / "auto-pool-refresh.lock"
+        lock.touch()
+        output = io.StringIO()
+        with lock.open("r") as held, mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(output):
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code = cli.run(args)
+        self.assertEqual(code, 0)
+        self.assertIn('"skipped": "locked"', output.getvalue())
+        self.assertEqual(self.dynamic.read_text(), DYNAMIC)
+
+    def test_a_headroom_flag_with_another_job_flag_is_refused_not_dropped(self):
+        from auto_router_pool import cli
+
+        for other in ("--maintenance", "--live-fallbacks", "--sync-client-catalog", "--tune"):
+            with self.subTest(other=other):
+                args = cli.parse_args(["--headroom-check", other, "--traefik-dynamic", str(self.dynamic)])
+                output = io.StringIO()
+                with mock.patch.dict("os.environ", {}, clear=True), \
+                        mock.patch.object(headroom, "fetch_health") as probe, \
+                        redirect_stdout(output):
+                    code = cli.run(args)
+                self.assertEqual(code, 1)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["error"], "headroom_cannot_combine_with_other_jobs")
+                self.assertEqual(report["flags"], [other.lstrip("-").replace("-", "_")])
+                probe.assert_not_called()
+                self.assertEqual(self.dynamic.read_text(), DYNAMIC)
+
+    def test_apply_and_both_headroom_flags_together_are_allowed(self):
+        from auto_router_pool import cli
+
+        args = cli.parse_args(["--headroom-check", "--headroom-servers", ",".join(LOCAL), "--apply",
+                               "--headroom-settle", "0", "--traefik-dynamic", str(self.dynamic),
+                               "--home", str(self.root)])
+        output = io.StringIO()
+        with mock.patch.dict("os.environ", {}, clear=True), \
+                mock.patch.object(headroom, "fetch_health", fetcher({})), redirect_stdout(output):
+            self.assertEqual(cli.run(args), 0, output.getvalue())
+        self.assertEqual(headroom.servers(self.dynamic.read_text(), "headroom"), LOCAL)
 
 
 if __name__ == "__main__":
