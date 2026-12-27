@@ -1208,7 +1208,7 @@ class SweepTest(unittest.TestCase):
             recovered = SweepMutationClient(fresh)
             actions = quarantine.sweep(
                 recovered, fresh, [], lambda _: (True, "ok"),
-                apply=True, recovery_path=path,
+                apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
             )
             self.assertEqual(actions[0]["action"], "unblocked")
             self.assertEqual(recovered.calls[0], ("GET", "/model/info", None))
@@ -1244,6 +1244,298 @@ class SweepTest(unittest.TestCase):
             self.assertEqual(actions[0]["detail"], "unresolved;other_block_owner")
             self.assertEqual(client.calls, [("GET", "/model/info", None)])
             self.assertIn('"b"', path.read_text())
+
+    def test_inconsistent_receipt_readbacks_do_not_clear_evidence(self):
+        from unittest.mock import patch
+
+        present = row("g", "b", blocked=True)["model_info"]
+        unblocked = row("g", "b")["model_info"]
+        traces = (
+            (None, quarantine._ABSENT),
+            (present, quarantine._ABSENT),
+            (present, unblocked),
+            (None, unblocked),
+            (quarantine._ABSENT, unblocked),
+            (unblocked, quarantine._ABSENT),
+        )
+        for trace in traces:
+            with self.subTest(trace=trace), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "pending.json"
+                path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+                rows = [row("g", "a"), row("g", "b", blocked=True)]
+                client = SweepMutationClient(rows)
+                with patch.object(quarantine, "_quarantine_readback", side_effect=trace):
+                    actions = quarantine.sweep(
+                        client, rows, [], lambda _: (True, "ok"), apply=True,
+                        recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+                    )
+                self.assertEqual(actions[0]["action"], "failed")
+                self.assertIn("unresolved", actions[0]["detail"])
+                self.assertIn("b", json.loads(path.read_text()))
+                self.assertFalse(any(call[0] == "POST" for call in client.calls))
+
+    def test_consistent_stale_receipt_readbacks_leave_unproven_block_held(self):
+        from unittest.mock import patch
+
+        for label in ("unblocked", "absent"):
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "pending.json"
+                path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+                rows = [row("g", "a"), row("g", "b", blocked=True)]
+                client = SweepMutationClient(rows)
+                stale = row("g", "b")["model_info"] if label == "unblocked" else quarantine._ABSENT
+                with patch.object(quarantine, "_quarantine_readback", return_value=stale):
+                    actions = quarantine.sweep(
+                        client, rows, [], lambda _: (True, "ok"), apply=True,
+                        recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+                    )
+                self.assertEqual(actions[0]["action"], "failed")
+                self.assertIn("b", json.loads(path.read_text()))
+                self.assertFalse(any(call[1] == "/model/unblock" for call in client.calls))
+
+    def test_no_verification_window_cannot_prove_a_receipt_negative(self):
+        for exists in (False, True):
+            with self.subTest(exists=exists), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "pending.json"
+                path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+                rows = [row("g", "a")] + ([row("g", "b")] if exists else [])
+                client = SweepMutationClient(rows)
+                actions = quarantine.sweep(
+                    client, rows, [], lambda _: (True, "ok"), apply=True,
+                    recovery_path=path, verify_delays=(), sleep=lambda _: None,
+                )
+                self.assertEqual(actions[0]["action"], "failed")
+                self.assertIn("b", json.loads(path.read_text()))
+
+    def test_mixed_receipt_then_healthy_probe_never_clears_ownership(self):
+        class ConflictingGateway(SweepMutationClient):
+            def __init__(self, rows):
+                super().__init__(rows)
+                self.tries = 0
+
+            def get(self, path):
+                data = super().get(path)
+                self.tries += 1
+                if self.tries == 1:
+                    data["data"][1]["model_info"].pop(quarantine.MARKER, None)
+                if self.tries == 2:
+                    data["data"][1]["model_info"]["blocked"] = False
+                    data["data"][1]["model_info"].pop(quarantine.MARKER, None)
+                return data
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            path.write_text(json.dumps({"b": quarantine._quarantine_receipt("g", "b")}))
+            rows = [row("g", "a"), row("g", "b", blocked=True, marked=True)]
+            registry = deepcopy(rows)
+            client = ConflictingGateway(registry)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (True, "ok"), apply=True,
+                recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual(actions[0]["action"], "failed")
+            self.assertIn("b", json.loads(path.read_text()))
+            self.assertFalse(any(call[0] in ("POST", "PATCH") for call in client.calls))
+            self.assertTrue(client.registry[1]["model_info"][quarantine.MARKER])
+
+    def test_failed_marker_response_does_not_undo_a_delayed_marker(self):
+        class DelayedMarkerReplica(SweepMutationClient):
+            def __init__(self, rows):
+                super().__init__(rows)
+                self.stale_marker_reads = 2
+
+            def patch(self, path, body):
+                super().patch(path, body)
+                return {"error_status": 503}
+
+            def get(self, path):
+                data = super().get(path)
+                info = data["data"][1]["model_info"]
+                if self.stale_marker_reads > 0:
+                    self.stale_marker_reads -= 1
+                    info.pop(quarantine.MARKER, None)
+                return data
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b")]
+            client = DelayedMarkerReplica(rows)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"), apply=True,
+                recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
+            self.assertTrue(client.registry[1]["model_info"]["blocked"])
+            self.assertTrue(client.registry[1]["model_info"][quarantine.MARKER])
+            self.assertEqual(actions[0]["detail"], "metadata_503;ownership_persisted")
+            self.assertEqual(json.loads(path.read_text()), {})
+
+    def test_failed_rollback_with_a_stale_unblocked_read_keeps_receipt(self):
+        class StaleAfterRollback(SweepMutationClient):
+            def __init__(self, rows, **kwargs):
+                super().__init__(rows, **kwargs)
+                self.stale_unblocked_reads = 2
+
+            def get(self, path):
+                data = super().get(path)
+                if any(call[1] == "/model/unblock" for call in self.calls):
+                    self.stale_unblocked_reads -= 1
+                    if self.stale_unblocked_reads >= 0:
+                        data["data"][1]["model_info"]["blocked"] = False
+                return data
+
+        for raises, applies in ((False, False), (True, False), (False, True)):
+            with self.subTest(raises=raises, applies=applies), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "pending.json"
+                rows = [row("g", "a"), row("g", "b")]
+                client = StaleAfterRollback(
+                    rows, patch_error=500, rollback_error=503, rollback_raises=raises,
+                    rollback_applies=applies,
+                )
+                actions = quarantine.sweep(
+                    client, rows, ["g"], lambda _: (False, "unavailable_500"), apply=True,
+                    recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+                )
+                self.assertIn("unresolved", actions[0]["detail"])
+                self.assertIn("b", json.loads(path.read_text()))
+                self.assertEqual(client.registry[1]["model_info"]["blocked"], not applies)
+                fresh_client = SweepMutationClient(client.registry)
+                recovered = quarantine.sweep(
+                    fresh_client, deepcopy(client.registry), [], lambda _: (True, "ok"),
+                    apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+                )
+                self.assertNotIn("b", json.loads(path.read_text()))
+                self.assertFalse(fresh_client.registry[1]["model_info"]["blocked"])
+                self.assertIn(recovered[0]["detail"], ("not_blocked", "block_rolled_back"))
+
+    def test_stale_clear_after_failed_unblock_keeps_ownership_marker(self):
+        class StaleAfterFailedRelease(SweepMutationClient):
+            def get(self, path):
+                data = super().get(path)
+                data["data"][1]["model_info"]["blocked"] = False
+                return data
+
+        for raises in (False, True):
+            with self.subTest(raises=raises), TemporaryDirectory() as tmp:
+                path = Path(tmp) / "pending.json"
+                rows = [row("g", "a"), row("g", "b", blocked=True, marked=True)]
+                client = StaleAfterFailedRelease(
+                    rows, rollback_error=503, rollback_raises=raises, rollback_applies=False,
+                )
+                actions = quarantine.sweep(
+                    client, rows, ["g"], lambda _: (True, "ok"), apply=True,
+                    recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+                )
+                self.assertEqual(actions[0]["action"], "failed")
+                self.assertEqual(client.registry[1]["model_info"][quarantine.MARKER], True)
+                self.assertFalse(any(call[0] == "PATCH" for call in client.calls))
+
+    def test_failed_unblock_with_late_other_owner_never_clears_marker(self):
+        class OtherOwnerAppears(SweepMutationClient):
+            def post(self, path, body, timeout=None):
+                result = super().post(path, body, timeout)
+                if path == "/model/unblock":
+                    self.registry[1]["model_info"][quarantine.CLIPROXY_MANUAL_BLOCK] = True
+                return result
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b", blocked=True, marked=True)]
+            client = OtherOwnerAppears(rows)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (True, "ok"), apply=True,
+                recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual(actions[0]["action"], "failed")
+            self.assertTrue(client.registry[1]["model_info"][quarantine.MARKER])
+            self.assertFalse(any(call[0] == "PATCH" for call in client.calls))
+
+    def test_healthy_release_retries_stale_unblock_and_marker_readbacks(self):
+        class LaggingRelease(SweepMutationClient):
+            def __init__(self, rows):
+                super().__init__(rows)
+                self.released = False
+                self.stale_unblock_reads = 1
+                self.stale_marker_reads = 1
+
+            def post(self, path, body, timeout=None):
+                result = super().post(path, body, timeout)
+                if path == "/model/unblock":
+                    self.released = True
+                return result
+
+            def get(self, path):
+                data = super().get(path)
+                info = data["data"][1]["model_info"]
+                if self.stale_unblock_reads > 0:
+                    self.stale_unblock_reads -= 1
+                    info["blocked"] = True
+                if self.released and any(call[0] == "PATCH" for call in self.calls) and self.stale_marker_reads > 0:
+                    self.stale_marker_reads -= 1
+                    info[quarantine.MARKER] = True
+                return data
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b", blocked=True, marked=True)]
+            client = LaggingRelease(rows)
+            slept = []
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (True, "ok"), apply=True,
+                recovery_path=path, verify_delays=(0.5,), sleep=slept.append,
+            )
+            self.assertEqual(actions, [{"model": "g", "deployment": "b", "action": "unblocked"}])
+            self.assertEqual(slept, [0.5, 0.5])
+            self.assertFalse(client.registry[1]["model_info"]["blocked"])
+            self.assertFalse(client.registry[1]["model_info"][quarantine.MARKER])
+
+    def test_healthy_multiple_blocked_siblings_narrow_normally(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b"), row("g", "c")]
+            client = SweepMutationClient(rows)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"), apply=True,
+                recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual([action["deployment"] for action in actions], ["b", "c"])
+            self.assertEqual([action["action"] for action in actions], ["blocked", "blocked"])
+            self.assertEqual(json.loads(path.read_text()), {})
+
+    def test_uncertain_block_with_unknown_siblings_stops_narrowing(self):
+        class UnreadableBlock(SweepMutationClient):
+            def get(self, path):
+                self.calls.append(("GET", path, None))
+                return {"error_status": 503}
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b"), row("g", "c")]
+            client = UnreadableBlock(rows, block_error=503)
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"), apply=True,
+                recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,
+            )
+            self.assertEqual(actions[0]["deployment"], "b")
+            self.assertIn("unresolved", actions[0]["detail"])
+            blocked = [call[2]["model_id"] for call in client.calls if call[1] == "/model/block"]
+            self.assertEqual(blocked, ["b"])
+            self.assertEqual(list(json.loads(path.read_text())), ["b"])
+
+    def test_failed_block_compensates_immediately_when_block_is_visible(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending.json"
+            rows = [row("g", "a"), row("g", "b")]
+            client = SweepMutationClient(rows, block_error=503)
+            slept = []
+            actions = quarantine.sweep(
+                client, rows, ["g"], lambda _: (False, "unavailable_500"), apply=True,
+                recovery_path=path, verify_delays=(0.5, 1.0), sleep=slept.append,
+            )
+            self.assertEqual(slept, [])
+            self.assertEqual(actions[0]["detail"], "block_503;block_rolled_back")
+            self.assertEqual(json.loads(path.read_text()), {})
+            self.assertFalse(client.registry[1]["model_info"]["blocked"])
 
     def test_stale_replica_readback_does_not_undo_a_complete_block(self):
         with TemporaryDirectory() as tmp:
@@ -1300,6 +1592,13 @@ class SweepTest(unittest.TestCase):
             rows = [row("g", "a"), row("g", "b", blocked=True)]
             stale = {"b": {"id": "b", "mode": "chat", "blocked": False, "max_input_tokens": 400000}}
             client = StaleReplicaClient(rows, stale)
+            actions = quarantine.sweep(
+                client, rows, [], lambda _: (True, "ok"),
+                apply=True, recovery_path=path, verify_delays=(0.5, 1.0), sleep=lambda _: None,
+            )
+            self.assertEqual(actions[0]["action"], "failed")
+            self.assertIn("b", json.loads(path.read_text()))
+            self.assertNotIn("/model/unblock", [call[1] for call in client.calls])
             actions = quarantine.sweep(
                 client, rows, [], lambda _: (True, "ok"),
                 apply=True, recovery_path=path, verify_delays=(0.5,), sleep=lambda _: None,

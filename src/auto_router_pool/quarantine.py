@@ -627,19 +627,39 @@ def _quarantine_readback(client, name, deployment, absent=None):
     return None
 
 
-def _settled_readback(client, name, deployment, settled, delays, sleep, absent=None):
-    """Re-read until ``settled(observed)`` or the delays run out; return the last read.
+def _settled_readback(client, name, deployment, settled, delays, sleep, absent=None, *,
+                      consistent=None):
+    """Re-read until settled, or require a full window of consistent observations.
 
-    A sibling replica may still serve the pre-write row for one reload cycle, so
-    one readback is not evidence against a write the gateway acknowledged.
+    A sibling replica may still serve a pre-write row for one reload cycle.
+    With ``consistent``, one failed or contradictory read leaves the result
+    unknown unless a later observation satisfies ``settled``.
     """
     observed = _quarantine_readback(client, name, deployment, absent)
+    baseline = consistent(observed) if consistent else None
+    all_consistent = baseline is not None
     for delay in delays:
         if observed is not None and settled(observed):
-            break
+            return observed
         sleep(delay)
         observed = _quarantine_readback(client, name, deployment, absent)
+        if consistent:
+            all_consistent = all_consistent and consistent(observed) == baseline
+    if observed is not None and settled(observed):
+        return observed
+    if consistent and (not delays or not all_consistent):
+        return None
     return observed
+
+
+def _recovery_state(observed):
+    if observed is _ABSENT:
+        return "absent"
+    if observed is None:
+        return None
+    if observed.get("blocked"):
+        return "blocked"
+    return "unblocked"
 
 
 def _other_block_markers() -> tuple[str, ...]:
@@ -672,7 +692,8 @@ def _quarantine_receipt(name, deployment) -> dict:
     ).encode()).hexdigest()}
 
 
-def _rollback_quarantine(client, name, info, observed, *, retry_marker) -> str:
+def _rollback_quarantine(client, name, info, observed, *, retry_marker,
+                         delays=(), sleep=time.sleep, durable=False) -> str:
     """Compensate an incomplete write, or leave the intent for a later tick."""
     deployment = info["id"]
     if observed is None:
@@ -685,23 +706,35 @@ def _rollback_quarantine(client, name, info, observed, *, retry_marker) -> str:
     if _other_block(observed):
         return "unresolved;other_block_owner"
     error = _write_error(client.post, "/model/unblock", {"model_id": deployment})
-    observed = _quarantine_readback(client, name, deployment)
+    observed = _settled_readback(
+        client, name, deployment,
+        (lambda seen: bool(seen.get("blocked") and (seen.get(MARKER) or _other_block(seen))))
+        if error and durable else
+        (lambda seen: not seen.get("blocked") or bool(seen.get(MARKER) or _other_block(seen))),
+        delays, sleep, consistent=_recovery_state if error and durable else None,
+    )
     if observed is not None:
         _observe_quarantine(info, observed)
-        if not info["blocked"]:
-            return "block_rolled_back"
         if info.get(MARKER):
             return "ownership_persisted"
-        if retry_marker and not _other_block(observed):
+        if _other_block(observed):
+            return "unresolved;other_block_owner"
+        if not info["blocked"]:
+            if error and durable:
+                return f"unresolved;rollback_{error}"
+            return "block_rolled_back"
+        if retry_marker:
             marker_error = _write_error(
                 client.patch, f"/model/{deployment}/update", {"model_info": {MARKER: True}},
             )
-            latest = _quarantine_readback(client, name, deployment)
+            latest = _settled_readback(
+                client, name, deployment,
+                lambda seen: bool(seen.get("blocked") and seen.get(MARKER)),
+                delays, sleep,
+            )
             if latest is not None:
                 _observe_quarantine(info, latest)
-                if not info["blocked"]:
-                    return "block_rolled_back"
-                if info.get(MARKER):
+                if info["blocked"] and info.get(MARKER):
                     return "ownership_persisted"
             return f"unresolved;rollback_{error or 'unconfirmed'};marker_{marker_error or 'unconfirmed'}"
     return f"unresolved;rollback_{error or 'unconfirmed'}"
@@ -745,8 +778,10 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         else tuple(verify_delays or ())
     )
 
-    def readback(name, deployment, settled, absent=None):
-        return _settled_readback(client, name, deployment, settled, delays, sleep, absent)
+    def readback(name, deployment, settled, absent=None, *, consistent=None):
+        return _settled_readback(
+            client, name, deployment, settled, delays, sleep, absent, consistent=consistent,
+        )
     if apply and recovery_path is not None:
         try:
             recovery_path.stat()
@@ -779,20 +814,29 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
 
     for deployment, receipt in list(pending.items()):
         name = receipt["model"]
-        # A block was sent, so "not blocked", "unowned" and "absent" are all
-        # distrusted until a reload window of re-reads agrees on them.
-        observed = readback(name, deployment, lambda seen: seen.get("blocked") and (
-            seen.get(MARKER) or _other_block(seen)
-        ), _ABSENT)
         info = next((
             row["model_info"] for row in rows if row.get("model_name") == name
             and (row.get("model_info") or {}).get("id") == deployment
         ), {"id": deployment})
+        # A prior blocked snapshot also contradicts an all-negative readback.
+        # Otherwise "not blocked", "unowned" and "absent" need a full window.
+        observed = readback(name, deployment, lambda seen: seen.get("blocked") and (
+            seen.get(MARKER) or _other_block(seen)
+        ), _ABSENT, consistent=_recovery_state)
+        if info.get("blocked") and (observed is _ABSENT or (
+            observed is not None and not observed.get("blocked")
+        )):
+            observed = None
         if observed is _ABSENT:
             # Deleted from the registry: there is no block left to undo.
             resolution = "deployment_absent"
+        elif observed is None:
+            resolution = "unresolved;readback_unavailable"
         else:
-            resolution = _rollback_quarantine(client, name, info, observed, retry_marker=False)
+            resolution = _rollback_quarantine(
+                client, name, info, observed, retry_marker=False, delays=delays,
+                sleep=sleep, durable=True,
+            )
         action = "failed"
         if resolution in _RESOLVED_QUARANTINE:
             if finish(deployment):
@@ -811,6 +855,8 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         for row in group:
             info = row.get("model_info") or {}
             deployment = info.get("id")
+            if deployment in pending:
+                continue
             if not (info.get(TRIAGE_MARKER) and deployment and health):
                 continue
             if health(deployment) != "ok":
@@ -870,7 +916,7 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         if ok:
             for row in group:
                 info = row.get("model_info") or {}
-                if not info.get(MARKER):
+                if info.get("id") in pending or not info.get(MARKER):
                     continue
                 still_blocked = _other_block(info)
                 if apply:
@@ -878,9 +924,17 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                     record = {"model": name, "deployment": deployment, "action": "failed"}
                     if info.get("blocked") and not still_blocked:
                         error = _write_error(client.post, "/model/unblock", {"model_id": deployment})
-                        if error or recovery_path is not None:
-                            observed = _quarantine_readback(client, name, deployment)
-                            if observed is None or observed.get("blocked"):
+                        if error:
+                            actions.append({**record, "detail": f"unblock_{error}"})
+                            continue
+                        if recovery_path is not None:
+                            observed = readback(
+                                name, deployment,
+                                lambda seen: not seen.get("blocked") or _other_block(seen),
+                            )
+                            if observed is not None:
+                                _observe_quarantine(info, observed)
+                            if observed is None or observed.get("blocked") or _other_block(observed):
                                 actions.append({**record, "detail": f"unblock_{error or 'unconfirmed'}"})
                                 continue
                         info["blocked"] = False
@@ -888,7 +942,10 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                         client.patch, f"/model/{deployment}/update", {"model_info": {MARKER: False}},
                     )
                     if error or recovery_path is not None:
-                        observed = _quarantine_readback(client, name, deployment)
+                        observed = readback(
+                            name, deployment, lambda seen: not seen.get(MARKER)
+                            and seen.get("blocked") == still_blocked,
+                        )
                         if observed is not None:
                             _observe_quarantine(info, observed)
                         if observed is None or info.get(MARKER) or info["blocked"] != still_blocked:
@@ -926,6 +983,8 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         # Narrow, never empty: the first live deployment is kept so a transient
         # failure cannot take a whole group out of routing.
         for row in live[1:]:
+            if any((member.get("model_info") or {}).get("id") in pending for member in group):
+                break
             info = row.get("model_info") or {}
             if not info.get("id"):
                 # No deployment id means nothing addressable to block.
@@ -956,9 +1015,16 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                     )
                 if block_error or metadata_error or recovery_path is not None:
                     observed = readback(name, deployment, lambda seen: seen.get("blocked") and (
-                        metadata_error is not None or seen.get(MARKER)
+                        block_error is not None or metadata_error is not None
+                        or seen.get(MARKER) or _other_block(seen)
                     ))
                     confirmed = observed is not None and observed.get("blocked") and observed.get(MARKER)
+                    if (not block_error and not metadata_error and recovery_path is not None
+                            and isinstance(observed, dict) and not observed.get("blocked")):
+                        # The marker PATCH succeeded but a stale unblocked replica
+                        # consumed the retry window; the receipt keeps recovery active.
+                        actions.append({**record, "detail": "unresolved;readback_unconverged"})
+                        continue
                     if not (block_error or metadata_error or confirmed):
                         # Both writes were acknowledged; an unsettled readback is
                         # no reason to undo them. The receipt resolves it next tick.
@@ -967,7 +1033,22 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
                     if block_error or metadata_error:
                         problem = (f"block_{block_error}" if block_error else
                                    f"metadata_{metadata_error}")
-                        resolution = _rollback_quarantine(client, name, info, observed, retry_marker=True)
+                        if (metadata_error and recovery_path is not None and observed is not None
+                                and observed.get("blocked") and not observed.get(MARKER)
+                                and not _other_block(observed)):
+                            observed = readback(
+                                name, deployment,
+                                lambda seen: bool(seen.get("blocked")
+                                                  and (seen.get(MARKER) or _other_block(seen))),
+                                consistent=_recovery_state,
+                            )
+                        if block_error and observed is not None and not observed.get("blocked"):
+                            actions.append({**record, "detail": f"{problem};unresolved;readback_unconverged"})
+                            continue
+                        resolution = _rollback_quarantine(
+                            client, name, info, observed, retry_marker=True, delays=delays,
+                            sleep=sleep, durable=recovery_path is not None,
+                        )
                         if resolution in _RESOLVED_QUARANTINE and not finish(deployment):
                             resolution += ";recovery_receipt_clear_failed"
                         actions.append({**record, "detail": f"{problem};{resolution}"})
