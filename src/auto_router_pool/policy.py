@@ -100,10 +100,15 @@ class Policy:
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise PolicyError(f"{name} must be an integer >= 0")
         headroom = self.capacity_headroom
-        if (not isinstance(headroom, (int, float)) or isinstance(headroom, bool)
-                or not 0 < float(headroom) <= 1):
+        if not isinstance(headroom, (int, float)) or isinstance(headroom, bool):
             raise PolicyError("capacity_headroom must be in (0, 1]")
-        object.__setattr__(self, "capacity_headroom", float(headroom))
+        try:
+            normalized_headroom = float(headroom)
+        except OverflowError:
+            raise PolicyError("capacity_headroom must be in (0, 1]") from None
+        if not 0 < normalized_headroom <= 1:
+            raise PolicyError("capacity_headroom must be in (0, 1]")
+        object.__setattr__(self, "capacity_headroom", normalized_headroom)
         for name in ("min_tiers", "min_tier_definitions"):
             if getattr(self, name) < ENGINE_MIN_TIERS:
                 raise PolicyError(f"{name} must be >= {ENGINE_MIN_TIERS} (engine minimum)")
@@ -141,7 +146,7 @@ def load(path: str | os.PathLike | None = None) -> Policy:
         return Policy()
     try:
         values = json.loads(Path(source).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise PolicyError(f"policy file unreadable: {source}") from error
     if not isinstance(values, dict):
         raise PolicyError("policy file must hold a JSON object")

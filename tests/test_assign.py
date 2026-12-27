@@ -966,14 +966,37 @@ class RolesTest(unittest.TestCase):
             # would stay unmeasured forever.
             "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
         }
-        measured = {name: {"tpm": 1000, "rpm": 10}
+        measured = {name: {"tpm": 1000, "rpm": 10, "turns": 40}
                     for name in ("top", "mid", "other")}
         exploring = assign.roles(roster, capacities=measured)
         self.assertEqual(required_assignment(exploring["budget"])[0], "unknown")
         # Once the log has measured every candidate the slot is empty, so the
         # ordinary program decides it instead of the rotation.
-        full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
+        full = {name: {"tpm": 1000, "rpm": 10, "turns": 40} for name in roster}
         self.assertIn(required_assignment(assign.roles(roster, capacities=full)["budget"])[0], roster)
+
+    def test_uncounted_capacity_is_reserved_for_exploration_not_a_proven_floor(self):
+        roster = {
+            "top": ladder(max=60.0, high=60.0),
+            "mid": ladder(max=57.0, high=57.0),
+            "other": ladder(max=55.5, high=55.5),
+            "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
+        }
+        facts = {name: {"tpm": 1000, "rpm": 10, "turns": 40}
+                 for name in ("top", "mid", "other")}
+        facts["unknown"] = {"tpm": 1000, "rpm": 10}
+        goals = {}
+        solve = assign.optimize.choose_pool
+
+        def capture(candidate_goals, *args, **kwargs):
+            goals.update(candidate_goals)
+            return solve(candidate_goals, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            chosen = assign.roles(roster, previous={"budget": "unknown"}, capacities=facts)
+        self.assertEqual(required_assignment(chosen["budget"])[0], "unknown")
+        self.assertFalse(goals["budget"].need)
+        self.assertFalse(assign._capacity_measured(facts["unknown"]))
 
     def test_a_role_with_proven_traffic_needs_a_model_whose_capacity_was_measured(self):
         # The incumbent proved 30 RPM and no candidate can meet it, so the
@@ -1043,7 +1066,7 @@ class RolesTest(unittest.TestCase):
             "other": ladder(max=55.5, high=55.5),
             "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
         }
-        measured = {name: {"tpm": 1000, "rpm": 10}
+        measured = {name: {"tpm": 1000, "rpm": 10, "turns": 40}
                     for name in ("top", "mid", "other")}
         chosen = assign.roles(
             roster, previous={"budget": "other"}, capacities=measured

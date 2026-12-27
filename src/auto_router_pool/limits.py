@@ -411,11 +411,11 @@ def _allowance_key(row: dict) -> tuple[str, str]:
 
 
 def capacity_measured(fact) -> bool:
-    """Apply the same evidence gate to roles and tiers, including legacy rates."""
+    """Require a finite sample count before treating logged throughput as capacity."""
     if not isinstance(fact, dict) or not (fact.get("tpm") or fact.get("rpm")):
         return False
     turns = fact.get("turns")
-    return turns is None or (
+    return (
         type(turns) in (int, float) and math.isfinite(turns)
         and turns >= policy.current().capacity_min_turns
     )
@@ -616,10 +616,9 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
                 # from a group-level split without per-deployment evidence.
                 continue
             fields, previous = {}, {}
-            turns = source.get("turns")
-            # A rate read from one or two requests says the endpoint was called,
-            # not how fast it can go.
-            if not isinstance(turns, (int, float)) or turns < policy.current().capacity_min_turns:
+            # A rate without a finite, sufficiently large sample is evidence of
+            # use, not of capacity. Apply the same gate as the role and tier solves.
+            if not capacity_measured(source):
                 continue
             for field in ("rpm", "tpm"):
                 measured = source.get(field)

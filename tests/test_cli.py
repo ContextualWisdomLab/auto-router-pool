@@ -1499,6 +1499,13 @@ class RefreshTest(unittest.TestCase):
             stage = "task" if kwargs["task_ladders"] else "aggregate"
             for key in ("constraints", "excluded", "relaxations", "gaps"):
                 kwargs[key].append({"sentinel": stage})
+            if stage == "task":
+                # This router has an explicit empty task ladder: score_map
+                # deliberately withholds it rather than using aggregate data.
+                self.assertIn("auto-strix", kwargs["task_ladders"])
+                self.assertFalse(kwargs["task_ladders"]["auto-strix"])
+                self.assertTrue(any(item.get("router") == "auto-strix"
+                                    for item in kwargs["relaxations"]))
             return result
 
         with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
@@ -1516,8 +1523,49 @@ class RefreshTest(unittest.TestCase):
             attempts = [(r["sentinel"], r["scale"], r["discarded"])
                         for r in output[key] if "sentinel" in r]
             self.assertEqual(attempts, [("task", "task", True), ("aggregate", "aggregate", False)])
+        discarded_strix = [
+            r for r in output['tier_relaxations']
+            if r.get('router') == 'auto-strix' and r.get('discarded')
+        ]
+        self.assertTrue(discarded_strix)
+        self.assertTrue(all(r['scale'] == 'aggregate' for r in discarded_strix))
         self.assertNotIn("auto-strix", output["refused_routers"])
         self.assertGreater(self.patch_count, 0)
+
+    def test_normal_aggregate_relaxations_have_scale_and_discarded_tags(self):
+        code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertTrue(output['tier_relaxations'])
+        self.assertTrue(all(
+            receipt.get('scale') == 'aggregate' and receipt.get('discarded') is False
+            for receipt in output['tier_relaxations']
+        ))
+
+    def test_normal_mixed_scale_relaxations_match_each_routers_score_source(self):
+        original = cli.routers
+
+        def record_mixed(*args, **kwargs):
+            # Only one router has task evidence; the remaining routers use the
+            # aggregate ladders in the same (non-fallback) planning call.
+            kwargs['task_ladders']['auto'] = kwargs['ladders']
+            for router in cli.TIER_FLOORS:
+                kwargs['relaxations'].append({'router': router, 'sentinel': True})
+            result = original(*args, **kwargs)
+            for router, required in cli.TIER_FLOORS.items():
+                result.setdefault(router, {}).update({
+                    tier: [('pool-primary', 'max')] for tier in required
+                })
+            return result
+
+        with mock.patch.object(cli, 'routers', side_effect=record_mixed):
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        receipts = [r for r in output['tier_relaxations'] if r.get('sentinel')]
+        self.assertEqual(len(receipts), len(cli.TIER_FLOORS))
+        for receipt in receipts:
+            self.assertEqual(receipt.get('scale'),
+                             'task' if receipt['router'] == 'auto' else 'aggregate')
+            self.assertIs(receipt.get('discarded'), False)
 
     def test_tier_fallbacks_are_reconciled_after_the_router_plan_is_applied(self):
         observed = []
@@ -1646,6 +1694,57 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
         self.assertEqual(output["error"], "capacity_solver_failed:shared_allowances")
         self.assertEqual(self.patch_count, 0)
+
+    def test_missing_shared_capacity_solver_is_reported_before_any_router_write(self):
+        measured = {
+            'limits': {'pool-primary': {'rpm': 40, 'turns': 50}},
+            'deployment_limits': {},
+        }
+        # One group spans two distinct provider allowances. Earlier solvers in
+        # this tick must still work before the injected overlapping witness.
+        self.rows[0]['litellm_params'] = {
+            'model': 'openai/shared', 'litellm_credential_name': 'key-a',
+        }
+        self.rows.append({
+            'model_name': 'pool-primary',
+            'model_info': {
+                'id': 'primary-2', 'mode': 'chat', 'max_input_tokens': 400000,
+                'supports_reasoning': True,
+                'tool_calling': {'status': 'supported', 'verified': True,
+                                 'method': 'tool_roundtrip'},
+            },
+            'litellm_params': {'model': 'openai/shared', 'litellm_credential_name': 'key-b'},
+        })
+        from auto_router_pool import limits, optimize
+
+        real_residual = limits._group_residual
+        reached = []
+
+        def unavailable_for_overlapping_allowances(bounds):
+            # Group estimates can contain several distinct allowances. Calling
+            # the real solver with overlapping witnesses exercises the branch
+            # that cannot use the independent-group closed form.
+            if not bounds or len(bounds[0][0]) < 2:
+                return real_residual(bounds)
+            keys = set(bounds[0][0])
+            overlapping = [(keys, bounds[0][1]),
+                           ({next(iter(keys)), ('extra-key', 'shared')}, 30)]
+            reached.append(True)
+            with mock.patch.object(optimize, '_solver', return_value=None):
+                return real_residual(overlapping)
+
+        cli.save_state(self.state_path, 'previous', {})
+        before = self.state_path.read_bytes()
+        with mock.patch.object(cli, 'measure_limits', return_value=measured), \
+                mock.patch('auto_router_pool.limits._group_residual',
+                           side_effect=unavailable_for_overlapping_allowances):
+            code, output = self.refresh('--apply')
+        self.assertTrue(reached)
+        self.assertEqual((code, output['result']), (1, 'routing_plan_infeasible'))
+        self.assertEqual(output['error'], 'capacity_solver_failed:shared_allowances')
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertTrue((self.home / 'auto-pool-replan-pending').exists())
 
     def test_refresh_ranks_and_reports_spend_capacity_on_uncapped_rows(self):
         measured = {
@@ -1882,6 +1981,17 @@ class RefreshTest(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn(tiers_mod.MIN_TIERS, seen_min_tiers)
+        published = self.router['litellm_params']['complexity_router_config']['tiers']
+        self.assertEqual(published, {
+            tiers_mod.T_CHAT: ['pool-budget'],
+            tiers_mod.T_CODE: ['pool-primary'],
+            tiers_mod.T_OPS: ['pool-primary'],
+        })
+        self.assertGreaterEqual(len(published), tiers_mod.MIN_TIERS)
+        with mock.patch.object(cli, "routers", return_value=measured), \
+                mock.patch.object(cli, 'redundant', side_effect=lambda tier_map, *a, **k: {}):
+            bad_code, _ = self.refresh('--apply')
+        self.assertNotEqual(bad_code, 0)
 
     def test_incomplete_task_evidence_keeps_the_live_router(self):
         self.rows.append({

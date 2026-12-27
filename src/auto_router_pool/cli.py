@@ -2554,9 +2554,16 @@ def _run_locked(args, settings: Settings) -> int:
     tier_relaxations: list[dict] = []
     fallback_relaxations: list[dict] = []
     capacity_rows = unavailable_rows(rows, effective_cooled)
-    member_capacity = group_capacity(
-        capacity_rows, candidates, measured_limits, deployment_limits,
-    )
+    try:
+        member_capacity = group_capacity(
+            capacity_rows, candidates, measured_limits, deployment_limits,
+        )
+    except RuntimeError as error:
+        if not str(error).startswith("capacity_solver_failed:"):
+            raise
+        replan_path.touch()
+        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}))
+        return 1
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2639,7 +2646,15 @@ def _run_locked(args, settings: Settings) -> int:
                 ("aggregate", fallback_gaps, fallback_relaxations),
             ):
                 for item in gaps + relaxations:
-                    item["scale"] = scale_name
+                    # The first solve can mix linked task ladders and aggregate
+                    # ladders. Keep its actual per-router scale even when the
+                    # entire attempt was superseded by the aggregate solve.
+                    router = item.get("router")
+                    item["scale"] = (
+                        "task" if scale_name == "task"
+                        and (router is None or bool(task_ladders.get(router)))
+                        else "aggregate"
+                    )
                     item["discarded"] = scale_name == "task"
                 tier_gaps.extend(gaps)
             tier_relaxations.extend(fallback_relaxations)
@@ -2660,6 +2675,13 @@ def _run_locked(args, settings: Settings) -> int:
                 if name not in task_relaxed
             }
         else:
+            for item in tier_relaxations:
+                # Only routers with a task ladder solve on that scale. Other
+                # routers in the same call continue on the aggregate ladder.
+                item["scale"] = (
+                    "task" if task_ladders.get(item.get("router")) else "aggregate"
+                )
+                item["discarded"] = False
             tier_gaps.extend(task_tier_gaps)
     except RuntimeError as error:
         if not str(error).startswith("membership_solver_failed:"):

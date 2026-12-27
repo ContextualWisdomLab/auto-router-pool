@@ -511,7 +511,7 @@ class UsableCapacityTest(unittest.TestCase):
             self.row("g", "2", rpm=20, tpm=500),
         ]
         figure = limits.usable_capacity(
-            rows, ["g"], measured={"g": {"rpm": 35, "tpm": 4000}},
+            rows, ["g"], measured={"g": {"rpm": 35, "tpm": 4000, "turns": 40}},
         )
         self.assertEqual((figure["rpm"], figure["tpm"]), (35, 4000))
         self.assertEqual(figure["allowances"], 1)
@@ -520,15 +520,15 @@ class UsableCapacityTest(unittest.TestCase):
     def test_measured_capacity_fills_a_blank_rate(self):
         rows = [self.row("g", "1", rpm=10)]
         figure = limits.usable_capacity(
-            rows, ["g"], measured={"g": {"rpm": 35, "tpm": 4000}},
+            rows, ["g"], measured={"g": {"rpm": 35, "tpm": 4000, "turns": 40}},
         )
         self.assertEqual((figure["rpm"], figure["tpm"]), (35, 4000))
 
     def test_deployment_readings_do_not_transfer_a_cooldown_to_a_live_sibling(self):
         rows = [self.row("g", "live"), self.row("g", "cool", blocked=True)]
         figure = limits.usable_capacity(
-            rows, ["g"], measured={"g": {"rpm": 500, "tpm": 8000}},
-            deployments={"live": {"rpm": 7}, "cool": {"rpm": 493, "tpm": 8000}},
+            rows, ["g"], measured={"g": {"rpm": 500, "tpm": 8000, "turns": 40}},
+            deployments={"live": {"rpm": 7, "turns": 40}, "cool": {"rpm": 493, "tpm": 8000, "turns": 40}},
         )
         self.assertEqual((figure["rpm"], figure["tpm"]), (7, 0))
         self.assertEqual(figure["blocked"], ["cool"])
@@ -548,8 +548,9 @@ class UsableCapacityTest(unittest.TestCase):
         rows = [self.row("a", "1", model="one"), self.row("b", "2", model="one"),
                 self.row("c", "3", model="two", tpm=100)]
         figure = limits.usable_capacity(
-            rows, ["a", "b", "c"], measured={"a": {"rpm": 11}, "b": {"rpm": 9},
-                                             "c": {"rpm": 5, "tpm": 10}},
+            rows, ["a", "b", "c"], measured={"a": {"rpm": 11, "turns": 40},
+                                             "b": {"rpm": 9, "turns": 40},
+                                             "c": {"rpm": 5, "tpm": 10, "turns": 40}},
             headroom=0.5,
         )
         self.assertEqual((figure["rpm"], figure["tpm"]), (8, 50))
@@ -563,18 +564,19 @@ class UsableCapacityTest(unittest.TestCase):
                 for name, keys in (("a", "xy"), ("b", "xz"), ("c", "yw"))
                 for key in keys]
         figure = limits.usable_capacity(
-            rows, ["a", "b", "c"], measured={"a": {"rpm": 10}, "b": {"rpm": 9},
-                                             "c": {"rpm": 9}},
+            rows, ["a", "b", "c"], measured={"a": {"rpm": 10, "turns": 40},
+                                             "b": {"rpm": 9, "turns": 40},
+                                             "c": {"rpm": 9, "turns": 40}},
         )
         self.assertEqual(figure["rpm"], 18)
 
     def test_group_total_is_not_copied_to_each_deployment_or_rounded_up(self):
         rows = [self.row("g", "1"), self.row("g", "2", credential="another")]
-        figure = limits.usable_capacity(rows, ["g"], measured={"g": {"rpm": 35}})
+        figure = limits.usable_capacity(rows, ["g"], measured={"g": {"rpm": 35, "turns": 40}})
         self.assertEqual(figure["rpm"], 35)
         self.assertEqual(limits.usable_capacity(
-            rows, ["g"], measured={"g": {"rpm": 35}},
-            deployments={"1": {"rpm": 30}, "2": {"rpm": 10}},
+            rows, ["g"], measured={"g": {"rpm": 35, "turns": 40}},
+            deployments={"1": {"rpm": 30, "turns": 40}, "2": {"rpm": 10, "turns": 40}},
         )["rpm"], 40)
 
     def test_rate_stated_on_litellm_params_counts(self):

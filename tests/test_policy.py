@@ -130,6 +130,39 @@ class PolicyLoadTest(unittest.TestCase):
             with self.assertRaisesRegex(PolicyError, "tier_min_units"):
                 policy.load(self.write(folder, {"tier_min_units": 0}))
 
+    def test_deeply_nested_policy_fails_cleanly_at_loader_and_cli(self):
+        with tempfile.TemporaryDirectory() as folder:
+            # Python 3.14's iterative decoder can parse 3,000 levels; 100,000
+            # reliably exercises its recursion/stack-limit error as well as 3.13.
+            path = self.write(folder, '[' * 100000 + '0' + ']' * 100000)
+            with self.assertRaisesRegex(PolicyError, 'policy file unreadable'):
+                policy.load(path)
+            result = subprocess.run(
+                [sys.executable, '-m', 'auto_router_pool.cli', '--env-file', os.devnull],
+                env={'PYTHONPATH': str(SRC.parent), policy.ENV: path},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['error'], 'policy_unloaded')
+            self.assertNotIn('Traceback', result.stderr)
+
+    def test_huge_numeric_headroom_fails_cleanly_at_loader_and_cli(self):
+        with tempfile.TemporaryDirectory() as folder:
+            # 10**400 is permitted by JSON's digit guard but overflows float().
+            with self.assertRaisesRegex(PolicyError, 'capacity_headroom'):
+                Policy(capacity_headroom=10**400)
+            path = self.write(folder, {'capacity_headroom': 10**400})
+            with self.assertRaisesRegex(PolicyError, 'capacity_headroom'):
+                policy.load(path)
+            result = subprocess.run(
+                [sys.executable, '-m', 'auto_router_pool.cli', '--env-file', os.devnull],
+                env={'PYTHONPATH': str(SRC.parent), policy.ENV: path},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['error'], 'policy_unloaded')
+            self.assertNotIn('Traceback', result.stderr)
+
     def test_bad_process_policy_is_a_cli_error_not_an_import_traceback(self):
         with tempfile.TemporaryDirectory() as folder:
             for source in (str(Path(folder) / "missing.json"),
@@ -148,10 +181,11 @@ class PolicyLoadTest(unittest.TestCase):
 # Literals a planner may compare against: binary-variable rounding and the
 # scipy MILP status code for "infeasible". Neither is a quality threshold.
 ALLOWED_COMPARISONS = {
-    "result.x[position] > 0.5",
-    "solution[index] > 0.5",
-    "initial != 2",
-    "outcome == 2",
+    ("assign", "schedule", "result.x[position] > 0.5"),
+    ("optimize", "choose_pool", "result.x[position] > 0.5"),
+    ("optimize", "relax_membership", "solution[index] > 0.5"),
+    ("optimize", "quality_conflict", "initial != 2"),
+    ("optimize", "quality_conflict", "outcome == 2"),
 }
 # A unit, not a threshold: the effort multiplier of the reference rung.
 ALLOWED_MODULE_CONSTANTS = {("assign", "REASONING_BASELINE")}
@@ -240,6 +274,14 @@ class NoWrittenDownBandTest(unittest.TestCase):
             ), self.assertRaisesRegex(AssertionError, "limits:"):
                 check()
 
+    def test_status_threshold_allowlist_is_module_and_function_scoped(self):
+        source = "def unrelated(outcome):\n    return outcome == 2"
+        for module in ("limits", "optimize"):
+            with self.subTest(module=module), mock.patch.object(
+                self, "trees", return_value=[(module, ast.parse(source))],
+            ), self.assertRaisesRegex(AssertionError, f"{module}:"):
+                self.test_no_comparison_against_a_written_down_threshold()
+
     def test_signed_literals_are_literals(self):
         self.assertEqual(_literal(ast.parse("-3", mode="eval").body), -3.0)
         self.assertEqual(_literal(ast.parse("+2.5", mode="eval").body), 2.5)
@@ -249,14 +291,22 @@ class NoWrittenDownBandTest(unittest.TestCase):
     def test_no_comparison_against_a_written_down_threshold(self):
         found = []
         for module, tree in self.trees():
+            parents = {child: parent for parent in ast.walk(tree)
+                       for child in ast.iter_child_nodes(parent)}
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Compare):
                     continue
                 sides = [node.left, *node.comparators]
                 if all(_literal(side) in (None, 0.0, 1.0) for side in sides):
                     continue
+                parent = parents.get(node)
+                while parent is not None and not isinstance(
+                    parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    parent = parents.get(parent)
+                scope = parent.name if parent is not None else None
                 text = ast.unparse(node)
-                if text not in ALLOWED_COMPARISONS:
+                if (module, scope, text) not in ALLOWED_COMPARISONS:
                     found.append(f"{module}:{node.lineno}:{text}")
         self.assertEqual(found, [])
 
