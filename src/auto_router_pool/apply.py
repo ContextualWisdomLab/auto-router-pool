@@ -671,7 +671,8 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                 "complexity_router_config": config,
                 **(
                     {"complexity_router_default_model": default}
-                    if default else {}
+                    if default and "complexity_router_default_model" in row["litellm_params"]
+                    else {}
                 ),
             }
         if cap_changed:
@@ -806,39 +807,79 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
     return drift
 
 
-def _receipt_write(path, changes: list[dict]) -> None:
-    """Create, but never replace, the recovery receipt."""
-    receipt = {"schema": 1, "changes": copy.deepcopy(changes)}
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    data = (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+def _sync_directory(path: Path) -> None:
+    """Persist directory entries after creating, replacing, or deleting state."""
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _atomic_record(path: Path, value: dict, *, create: bool = False) -> None:
+    """Write a private JSON record, then durably publish its directory entry."""
     staged = None
     try:
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.",
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.",
                                          delete=False) as stream:
             staged = Path(stream.name)
-            stream.write(data)
+            stream.write((json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(staged, target)
-        directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        if create:
+            os.link(staged, path)
+        else:
+            os.replace(staged, path)
+        _sync_directory(path.parent)
     finally:
         if staged is not None:
             staged.unlink(missing_ok=True)
 
 
-def _receipt_load(path: Path) -> list[dict]:
+def _receipt_write(path, changes: list[dict], *, attempted: int = 0) -> None:
+    """Create immutable intent and a separate initial attempted boundary."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    batch = os.urandom(16).hex()
+    _atomic_record(target, {"schema": 2, "batch": batch,
+                            "changes": copy.deepcopy(changes)}, create=True)
+    _atomic_record(_progress_path(target), {"schema": 1, "batch": batch,
+                                            "attempted": attempted, "phase": "active"})
+
+
+def _progress_path(receipt: Path) -> Path:
+    return receipt.with_name(receipt.name + ".progress")
+
+
+def _progress_write(receipt: Path, batch: str, attempted: int,
+                    phase: str = "active") -> None:
+    """Persist the in-flight boundary before making a gateway request."""
+    _atomic_record(_progress_path(receipt), {"schema": 1, "batch": batch,
+                                             "attempted": attempted, "phase": phase})
+
+
+def _receipt_clear(receipt: Path) -> None:
+    """Remove intent durably before its progress record to preserve replay bounds."""
+    receipt.unlink(missing_ok=True)
+    _sync_directory(receipt.parent)
+    _progress_path(receipt).unlink(missing_ok=True)
+    _sync_directory(receipt.parent)
+
+
+def _receipt_load(path: Path) -> tuple[list[dict], str | None, int]:
     if not path.exists():
-        return []
+        raise FileNotFoundError(path)
     with path.open(encoding="utf-8") as stream:
         value = json.load(stream)
     if (not isinstance(value, dict) or type(value.get("schema")) is not int
-            or value["schema"] != 1 or not isinstance(value.get("changes"), list)
+            or value["schema"] not in (1, 2) or not isinstance(value.get("changes"), list)
             or not value["changes"]):
+        raise ValueError("invalid recovery receipt")
+    batch = value.get("batch") if value["schema"] == 2 else None
+    if value["schema"] == 2 and (
+        not isinstance(batch, str) or len(batch) != 32
+        or any(c not in "0123456789abcdef" for c in batch)
+    ):
         raise ValueError("invalid recovery receipt")
     for change in value["changes"]:
         if (not isinstance(change, dict) or not isinstance(change.get("id"), str)
@@ -855,7 +896,22 @@ def _receipt_load(path: Path) -> list[dict]:
                 or ("litellm_params" in change and not isinstance(change.get("previous"), dict))
                 or ("config" in change and "complexity_router_config" not in params)):
             raise ValueError("invalid recovery receipt")
-    return value["changes"]
+    return value["changes"], batch, value["schema"]
+
+
+def _progress_load(receipt: Path, batch: str, length: int) -> tuple[int, str]:
+    path = _progress_path(receipt)
+    if not path.exists():
+        raise ValueError("missing recovery progress")
+    with path.open(encoding="utf-8") as stream:
+        value = json.load(stream)
+    if (not isinstance(value, dict) or type(value.get("schema")) is not int
+            or value["schema"] != 1 or value.get("batch") != batch
+            or type(value.get("attempted")) is not int
+            or not 0 <= value["attempted"] <= length
+            or value.get("phase") not in ("active", "done")):
+        raise ValueError("invalid recovery progress")
+    return value["attempted"], value["phase"]
 
 
 def _matches(row: dict, body: dict, change: dict) -> bool:
@@ -916,9 +972,10 @@ def _rollback(client, changes: list[dict], *, recovery: bool = False,
                 failed.append(ident)
                 continue
         try:
-            accepted = _patch_ok(client.patch(f"/model/{ident}/update", restore))
+            client.patch(f"/model/{ident}/update", restore)
         except Exception:
-            accepted = False
+            pass
+        restored = False
         for delay in (0, *delays):
             if delay:
                 sleep(delay)
@@ -926,9 +983,9 @@ def _rollback(client, changes: list[dict], *, recovery: bool = False,
                 restored = _matches(_read_deployments(client).get(ident, {}), restore, change)
             except Exception:
                 restored = False
-            if not accepted or restored:
+            if restored:
                 break
-        if not accepted or not restored:
+        if not restored:
             failed.append(ident)
     return failed
 
@@ -943,23 +1000,44 @@ def apply(client, changes: list[dict], recovery_receipt=None,
         else tuple(verify_delays or ())
     )
     receipt = Path(recovery_receipt) if recovery_receipt is not None else None
-    if receipt is not None:
-        pending = _receipt_load(receipt)
-        if pending:
-            failed = _rollback(client, pending, recovery=True, delays=delays, sleep=sleep)
+    if receipt is not None and receipt.exists():
+        pending, batch, schema = _receipt_load(receipt)
+        if schema != 2 or batch is None:
+            # A legacy receipt does not identify an attempted prefix; replay
+            # could overwrite another writer on a never-attempted deployment.
+            raise ValueError("legacy recovery receipt lacks attempted progress")
+        attempted, phase = _progress_load(receipt, batch, len(pending))
+        if phase == "active" and attempted:
+            failed = _rollback(client, pending[:attempted], recovery=True,
+                               delays=delays, sleep=sleep)
             if failed:
                 raise RuntimeError(f"recovery_incomplete: {', '.join(failed)}")
-            receipt.unlink(missing_ok=True)
+        if batch is not None and phase != "done":
+            _progress_write(receipt, batch, attempted, phase="done")
+        _receipt_clear(receipt)
     if not changes:
         return
     for change in changes:
-        if ("max_output_tokens" in change.get("model_info", {})
-                and _patch_body(change, rollback=True)["model_info"]["max_output_tokens"] is None):
-            raise RuntimeError("cannot apply max_output_tokens without a supported rollback removal")
+        restore = _patch_body(change, rollback=True)
+        missing_info = [key for key, value in restore.get("model_info", {}).items() if value is None]
+        previous = change.get("previous") or {}
+        missing_params = [key for key in restore.get("litellm_params", {})
+                          if key not in previous or previous[key] is None]
+        if missing_info or missing_params:
+            raise RuntimeError(
+                f"cannot apply fields without a supported rollback removal: {change['id']}"
+            )
     if receipt is not None:
         _receipt_write(receipt, changes)
+        _, batch, _ = _receipt_load(receipt)
+    else:
+        batch = None
+    attempted = 0
 
     for index, change in enumerate(changes):
+        if receipt is not None and batch is not None:
+            _progress_write(receipt, batch, index + 1)
+        attempted = index + 1
         try:
             result = client.patch(f"/model/{change['id']}/update", _patch_body(change))
         except Exception as error:
@@ -969,17 +1047,20 @@ def apply(client, changes: list[dict], recovery_receipt=None,
                 continue
             reason = f"forward patch failed: patch failed for {change['model_name']}: error_{result['error_status']}"
         # A lost response is not proof that the in-flight write failed.
-        failed = _rollback(client, changes[:index + 1], recovery=True, delays=delays, sleep=sleep)
+        failed = _rollback(client, changes[:index + 1], recovery=True,
+                           delays=delays, sleep=sleep)
         break
     else:
+        drift = ["readback unavailable"]
         for attempt in range(len(delays) + 1):
             try:
                 drift = _verify_drift(_read_deployments(client), changes)
             except Exception as error:
                 drift = [f"readback: {type(error).__name__}"]
             if not drift:
-                if receipt is not None:
-                    receipt.unlink(missing_ok=True)
+                if receipt is not None and batch is not None:
+                    _progress_write(receipt, batch, attempted, phase="done")
+                    _receipt_clear(receipt)
                 return
             if attempt < len(delays):
                 sleep(delays[attempt])
@@ -987,8 +1068,9 @@ def apply(client, changes: list[dict], recovery_receipt=None,
         failed = _rollback(client, changes, recovery=receipt is not None, delays=delays, sleep=sleep)
     if failed:
         raise RuntimeError(f"{reason}; rollback_incomplete: {', '.join(failed)}")
-    if receipt is not None:
-        receipt.unlink(missing_ok=True)
+    if receipt is not None and batch is not None:
+        _progress_write(receipt, batch, attempted, phase="done")
+        _receipt_clear(receipt)
     raise RuntimeError(f"{reason}; rolled back")
 
 

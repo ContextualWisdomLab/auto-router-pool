@@ -3088,6 +3088,7 @@ def _run_locked(args, settings: Settings) -> int:
         return 0
 
     output = {**summary, "result": "applied"}
+    writes_started = False
     try:
         # A marker left by an earlier tick means that tick patched the config and
         # could not verify the route. It is read before this tick writes one.
@@ -3105,6 +3106,7 @@ def _run_locked(args, settings: Settings) -> int:
             # skips recovery if a partial limit write fails or re-plan
             # validation rejects after limits have already been written.
             pending_path.touch()
+            writes_started = True
             # Apply deployment limit updates before publishing router configs so
             # LLM classifier selection sees the exact RPM limits that actually
             # succeeded in this run (failed PATCHes never count as live capacity).
@@ -3151,6 +3153,7 @@ def _run_locked(args, settings: Settings) -> int:
             # Model writes may persist without the fallback update. Mark the
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
+            writes_started = True
             apply_changes(litellm, changes, recovery_receipt=recovery_receipt)
             clock.mark("apply")
             # The tier map just changed, so the router's own rpm/tpm must be
@@ -3185,7 +3188,11 @@ def _run_locked(args, settings: Settings) -> int:
             # so the next run retries the deployments that still lack a rate.
             output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
-    except (OSError, ValueError, RuntimeError) as error:
+    except OSError as error:
+        result = "apply_incomplete" if writes_started else "rejected"
+        print(json.dumps({**output, "result": result, "error": str(error)}, ensure_ascii=False))
+        return 1
+    except (ValueError, RuntimeError) as error:
         print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
         return 1
 

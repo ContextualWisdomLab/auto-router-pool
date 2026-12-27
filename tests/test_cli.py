@@ -1556,11 +1556,12 @@ class RefreshTest(unittest.TestCase):
     def test_apply_recovers_receipt_even_with_an_empty_plan(self):
         receipt_path = self.home / "auto-pool-apply-recovery.json"
         pending_path = self.home / "auto-pool-fallback-pending"
-        receipt_path.write_text(json.dumps({"schema": 1, "changes": [{
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
             "id": "auto", "model_name": "auto",
             "model_info": {"max_input_tokens": 123},
             "previous_model_info": dict(self.router["model_info"]),
-        }]}))
+        }], attempted=1)
         self.router["model_info"]["max_input_tokens"] = 123
         pending_path.touch()
         original_receipt = receipt_path.read_bytes()
@@ -1593,14 +1594,32 @@ class RefreshTest(unittest.TestCase):
                 self.assertEqual(self.patch_count, 0)
                 self.assertEqual(json.loads(receipt.read_text()), value)
 
-    def test_failed_receipt_recovery_preserves_pending_marker_and_aborts(self):
+    def test_legacy_receipt_fails_closed_without_a_progress_boundary(self):
         receipt_path = self.home / "auto-pool-apply-recovery.json"
-        pending_path = self.home / "auto-pool-fallback-pending"
-        receipt_path.write_text(json.dumps({"schema": 1, "changes": [{
+        old = {"schema": 1, "changes": [{
             "id": "auto", "model_name": "auto",
             "model_info": {"max_input_tokens": 123},
             "previous_model_info": dict(self.router["model_info"]),
-        }]}))
+        }]}
+        receipt_path.write_text(json.dumps(old))
+        self.router["model_info"]["max_input_tokens"] = 123
+        with mock.patch.object(cli, "plan") as plan:
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertIn("legacy recovery receipt", report["error"])
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(json.loads(receipt_path.read_text()), old)
+        plan.assert_not_called()
+
+    def test_failed_receipt_recovery_preserves_pending_marker_and_aborts(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }], attempted=1)
         self.router["model_info"]["max_input_tokens"] = 123
         pending_path.touch()
         original_receipt = receipt_path.read_bytes()
@@ -1617,6 +1636,24 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue(pending_path.exists())
         self.assertEqual(self.state_path.read_bytes(), original_state)
         self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+
+    def test_local_io_failure_before_writes_is_rejected(self):
+        with mock.patch.object(cli, "backup", side_effect=OSError("disk full")):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "rejected")
+        self.assertEqual(self.patch_count, 0)
+
+    def test_local_io_failure_after_a_write_is_not_reported_as_rejected(self):
+        def write_then_fail(*args, **kwargs):
+            self.patch_count += 1
+            raise OSError("receipt cleanup failed")
+        with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "apply_incomplete")
+        self.assertIn("receipt cleanup failed", report["error"])
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         for name in ("other", "keep"):
