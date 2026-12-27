@@ -99,7 +99,6 @@ from .pool import (
     group_state,
     input_window,
     classifier_demand_rpm,
-    pick_classifier,
     select_classifier,
     pick_default,
     pick_micro,

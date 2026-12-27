@@ -588,22 +588,6 @@ def choose_pool(goals: dict, volumes: dict | None = None,
 
     dropped = set()
     result = solve(rows, lows, highs)
-    # The cheapest expected USD stays the pool's optimum even when the risk
-    # tie-break runs after it: the pins below cap *cost*, so they must read the
-    # cost optimum, not the tie-break's own objective value.
-    cost_optimum = float(result.fun) if result is not None else None
-    # Provider risk is the final tie-break, after the cheapest expected USD:
-    # once the minimum cost is fixed, the cheapest-risk assignment wins, so a
-    # weak provider (thin abuse monitoring or a hard usage cap such as a
-    # 5-hour quota) is chosen only when nothing strong clears the floor at the
-    # same price.
-    if result is not None and np.any(risk > 0):
-        best = float(result.fun)
-        rows2, lows2, highs2 = without(dropped)
-        rows2.append([float(value) for value in cost])
-        lows2.append(float("-inf"))
-        highs2.append(best + 1e-9)
-        result = solve(rows2, lows2, highs2, objective=risk)
     # A capacity floor is the rate the incumbent already served, and how much
     # that reading can be trusted is measured too: the turns behind it. When the
     # pool cannot meet every floor, the least-supported one is given up first and
@@ -632,6 +616,19 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     if result is None:
         return None
 
+    # Optimise risk only after the final feasible constraint set is known. The
+    # cost optimum belongs to that set, including any reported relaxations, and
+    # must stay fixed for both the risk pass and the incumbent-pin passes.
+    cost_optimum = float(result.fun)
+    if np.any(risk > 0):
+        risk_rows, risk_lows, risk_highs = without(dropped)
+        risk_rows.append([float(value) for value in cost])
+        risk_lows.append(float("-inf"))
+        risk_highs.append(cost_optimum + 1e-9)
+        result = solve(risk_rows, risk_lows, risk_highs, objective=risk)
+        if result is None:
+            return None
+
     # Incumbency is a tie-break *inside* the optimal set, not a filter on the
     # candidate list. The pinned solve adds ``cost <= optimum`` and one equality
     # per role that keeps it with its incumbent, so an incumbent survives only
@@ -639,16 +636,13 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     # as a pre-filter instead, incumbency shrinks a role's candidate list before
     # the program runs, which can leave two roles no choice but to share a model.
     if pins:
-        best = (
-            cost_optimum if cost_optimum is not None else float(result.fun)
-        )
         base = without(dropped)
         pinned_rows = [list(row) for row in base[0]]
         pinned_lows = list(base[1])
         pinned_highs = list(base[2])
         pinned_rows.append([float(value) for value in cost])
         pinned_lows.append(float("-inf"))
-        pinned_highs.append(best + 1e-9)
+        pinned_highs.append(cost_optimum + 1e-9)
         for role, name in pins.items():
             if role not in goals or not isinstance(name, str):
                 continue

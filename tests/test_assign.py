@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1601,18 +1602,56 @@ class ProviderRiskTest(unittest.TestCase):
         self.assertEqual([model for model, _ in grown["frontier"]], ["sol"])
 
     def test_roles_uses_provider_risk_as_a_final_tie_break(self):
-        # Two rosters cost the same and clear the same floor; the strong
-        # provider wins the primary role, and the weak one still holds budget
-        # when nothing else qualifies.
+        # The measured floor is 59 and all rungs cost 0.03 per run. With two
+        # models and four roles, only premium/primary must remain distinct.
+        # Enumerate the independent model-level feasible set instead of
+        # assuming which of two equally optimal roles holds the weak model.
         ladders = {
             "kimi": {"max": {"index": 60.0, "in": 1, "out": 1},
                      "high": {"index": 59.0, "in": 1, "out": 1}},
             "sol": {"max": {"index": 60.0, "in": 1, "out": 1},
                     "high": {"index": 59.0, "in": 1, "out": 1}},
         }
-        chosen = assign.roles(ladders, provider_risk={"kimi": 0.0, "sol": 1.0})
-        self.assertEqual(chosen["premium"][0], "sol")
-        self.assertEqual(chosen["budget"][0], "kimi")
+        roles = ("premium", "primary", "runner_up", "budget")
+        feasible = [
+            models for models in itertools.product(ladders, repeat=len(roles))
+            if models[0] != models[1]
+        ]
+        def objective(models):
+            return len(models) * 0.03, models.count("kimi")
+
+        optimum = min(map(objective, feasible))
+        self.assertEqual(len(feasible), 8)
+        self.assertEqual(optimum, (0.12, 1))
+        gaps = []
+        chosen = assign.roles(
+            ladders, provider_risk={"kimi": 0.0, "sol": 1.0}, gaps=gaps,
+        )
+        assignments = [required_assignment(chosen[role]) for role in roles]
+        models = tuple(value[0] for value in assignments)
+        self.assertIn(models, feasible)
+        self.assertEqual(objective(models), optimum)
+        actual_cost = sum(assign.cost(value[3], {"in": 24.0, "out": 6.0})
+                          for value in assignments)
+        self.assertAlmostEqual(actual_cost, optimum[0])
+        self.assertTrue(all(value[2] >= 59.0 for value in assignments))
+        for value in assignments:
+            self.assertIn(value[3]["effort"], ladders[value[0]])
+        self.assertIn("distinctness:runner_up", [gap.get("relaxed") for gap in gaps])
+
+    def test_roles_keeps_weak_provider_when_strong_provider_is_unavailable(self):
+        ladders = {
+            "kimi": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 1, "out": 1}},
+        }
+        chosen = assign.roles(
+            ladders, provider_risk={"kimi": 0.0, "sol": 1.0},
+            unavailable={"sol"},
+        )
+        for role in ("premium", "primary", "runner_up", "budget"):
+            assignment = required_assignment(chosen[role])
+            self.assertEqual(assignment[0], "kimi")
+            self.assertGreaterEqual(assignment[2], 60.0)
 
     def test_roles_keeps_a_weak_provider_when_it_is_cheaper(self):
         # Risk never beats money: a weak provider that clears the floor for

@@ -324,6 +324,57 @@ class PoolTest(unittest.TestCase):
         picked = optimize.choose_pool({"primary": priced})
         self.assertEqual(picked, {"primary": "kimi"})
 
+    def test_provider_risk_tie_break_survives_distinctness_relaxation(self):
+        premium = goal(
+            names=["weak", "strong"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]}, risk=[0.0, 1.0],
+        )
+        shared = goal(names=["shared"], dims={"intel": [58.0]})
+        relaxed = []
+        picked = optimize.choose_pool(
+            {"premium": premium, "primary": shared, "runner_up": shared},
+            relaxed=relaxed,
+        )
+        self.assertEqual(relaxed, ["distinctness:runner_up"])
+        self.assertEqual(picked, {
+            "premium": "strong", "primary": "shared", "runner_up": "shared",
+        })
+
+    def test_capacity_relaxation_preserves_cost_before_risk(self):
+        for weak_cost, expected in ((1.0, "strong"), (0.5, "weak")):
+            with self.subTest(weak_cost=weak_cost):
+                premium = goal(
+                    names=["weak", "strong"],
+                    in_usd=[weak_cost, 1.0], out_usd=[weak_cost, 1.0],
+                    dims={"intel": [58.0, 58.0]}, risk=[0.0, 1.0],
+                    need={"rpm": 50.0}, rpm=[5.0, 5.0],
+                    evidence={"rpm": 3.0},
+                )
+                relaxed = []
+                picked = optimize.choose_pool({"premium": premium}, relaxed=relaxed)
+                self.assertEqual(relaxed, ["capacity:premium:rpm"])
+                self.assertEqual(picked, {"premium": expected})
+
+    def test_pin_and_ban_are_preserved_after_relaxation(self):
+        premium = goal(
+            names=["weak", "strong"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]}, risk=[0.0, 1.0],
+            need={"rpm": 50.0}, rpm=[5.0, 5.0],
+        )
+        relaxed = []
+        pinned = optimize.choose_pool(
+            {"premium": premium}, pins={"premium": "weak"}, relaxed=relaxed,
+        )
+        self.assertEqual(relaxed, ["capacity:premium:rpm"])
+        self.assertEqual(pinned, {"premium": "weak"})
+        premium.banned[0] = True
+        relaxed = []
+        admitted = optimize.choose_pool(
+            {"premium": premium}, pins={"premium": "weak"}, relaxed=relaxed,
+        )
+        self.assertEqual(relaxed, ["capacity:premium:rpm"])
+        self.assertEqual(admitted, {"premium": "strong"})
+
     def test_a_missing_risk_reading_scores_strong(self):
         # The weak third candidate forces the risk solve. Verify its objective
         # assigns the missing and measured-strong candidates the same penalty,
