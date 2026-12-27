@@ -594,9 +594,9 @@ def refresh_stale(cache: dict, *, base: str = DEFAULT_BASE, fetch=fetch_page,
     are fetched, so a cache at the current schema costs no traffic.
 
     An entry whose absence was confirmed at this schema (``absent_schema``) is
-    settled too: AA's page is gone and a refetch can only 404 again, so it costs
-    no fetch. A later ``get_variants`` that succeeds replaces the entry and
-    drops the mark.
+    settled too, so this background migration does not repeatedly refetch it.
+    A normal lookup retries after the negative-cache TTL; a forced lookup always
+    retries. A successful fetch replaces the entry and drops the mark.
     """
     # An upgraded entry answers at once but still owes its refetch: the rows an
     # older parser dropped are not in the cache to upgrade. That debt is paid
@@ -657,11 +657,21 @@ def get_variants(
 
     ``current_index`` is a zero-argument callable returning a sitemap slug set
     read now (empty when the read failed); it defaults to one read through
-    ``fetch``. Only that read can certify a 404 as a withdrawal. A renamed
-    page is tried once (``_retry``), never followed recursively through aliases.
+    ``fetch``. Only that read can certify a 404 as a withdrawal. A confirmed
+    withdrawal returns no routing variants for at most ``NEGATIVE_TTL``, then
+    retries; a forced lookup always retries. Historical variants remain in the
+    cache as measurement evidence. A renamed page is tried once (``_retry``),
+    never followed recursively through aliases.
     """
     entry = cache.get(slug)
-    if isinstance(entry, dict) and "variants" in entry:
+    absent = isinstance(entry, dict) and entry.get("absent_schema", 0) >= CACHE_SCHEMA
+    if absent and not force and isinstance(entry, dict):
+        checked = entry.get("absent_fetched")
+        if (entry.get("absent_base") == site_root(base)
+                and isinstance(checked, (int, float)) and _finite(checked)
+                and 0 <= time.time() - checked < min(ttl, NEGATIVE_TTL)):
+            return {}, "no_aa_entry"
+    if isinstance(entry, dict) and "variants" in entry and not absent:
         _upgrade(entry)
     # A redirect's own variants are a copy from when it was resolved; the
     # published entry is the one later fetches keep current, so a fresh one is
@@ -669,10 +679,17 @@ def get_variants(
     # name that starts serving its own page is noticed.
     target = (entry.get("resolved_slug") or entry.get("resolved_to")) if isinstance(entry, dict) else None
     followed = cache.get(target) if isinstance(target, str) else None
+    target_absent = (
+        isinstance(followed, dict)
+        and followed.get("absent_schema", 0) >= CACHE_SCHEMA
+        and followed.get("absent_base") == site_root(base)
+    )
     if (
         not force
+        and not absent
         and isinstance(target, str)
         and isinstance(followed, dict)
+        and not target_absent
         and "variants" in followed
         and followed.get("schema", 1) >= CACHE_SCHEMA
         and time.time() - followed.get("fetched", 0) < ttl
@@ -681,6 +698,8 @@ def get_variants(
         return followed["variants"], None
     if (
         not force
+        and not absent
+        and not target_absent
         and entry
         and entry.get("schema", 1) >= CACHE_SCHEMA
         and time.time() - entry["fetched"] < ttl
@@ -697,17 +716,22 @@ def get_variants(
             page, slug, source_url=source_url, fetched_at=fetched_at
         )
     except LayoutError:
-        return (entry["variants"] if entry else {}), "missing_array"
+        return (entry["variants"] if entry and not absent else {}), "missing_array"
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
-        prior = entry["variants"] if entry else {}
+        prior = entry["variants"] if entry and not absent else {}
         if code != 404:
             return prior, "fetch_error"
 
         root = site_root(base)
         if current_index is None:
             current_index = memoize(lambda: current_model_index(fetch, root))
+        if isinstance(entry, dict) and entry.get("absent_base") != root:
+            # A cached negative from another host cannot describe this provider.
+            entry.pop("absent_schema", None)
+            entry.pop("absent_fetched", None)
+            entry.pop("absent_base", None)
 
         def follow(target):
             """Pin one rename and share the fresh sitemap with its retry."""
@@ -718,7 +742,7 @@ def get_variants(
             if failure is None and target in cache:
                 _resolved[slug] = target
                 cache[slug] = {**cache[target], "resolved_slug": target}
-            return found or prior, failure
+            return (found or prior, failure) if failure != "no_aa_entry" else ({}, failure)
 
         # A cached rename is a hint, never evidence of withdrawal. A retry
         # cannot follow another cached rename back to the original slug.
@@ -742,19 +766,21 @@ def get_variants(
         if published and not _retry:
             if published != attempted:
                 return follow(published)
-            return prior, "no_aa_entry"
+            return {}, "no_aa_entry"
         if not published:
             # No unique replacement. Preserve the old scores but settle the
             # schema debt and do not resurrect a withdrawn alias on restart.
             _resolved.pop(slug, None)
             if isinstance(entry, dict):
                 entry["absent_schema"] = CACHE_SCHEMA
+                entry["absent_fetched"] = time.time()
+                entry["absent_base"] = root
                 entry.pop("upgraded_from", None)
                 entry.pop("resolved_slug", None)
                 entry.pop("resolved_to", None)
-        return prior, "aa_ambiguous" if note == "ambiguous" else "no_aa_entry"
+        return {}, "aa_ambiguous" if note == "ambiguous" else "no_aa_entry"
     except Exception:
-        return (entry["variants"] if entry else {}), "fetch_error"
+        return (entry["variants"] if entry and not absent else {}), "fetch_error"
 
     if not variants:
         # Two different facts share the empty result: AA lists the model but has

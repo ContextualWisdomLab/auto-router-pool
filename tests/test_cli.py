@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import time
 import unittest
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout
@@ -818,6 +819,7 @@ class RefreshTest(unittest.TestCase):
     def setUp(self):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
+        self.aa_get_variants = cli.aa.get_variants
         self.home = Path(contexts.enter_context(TemporaryDirectory()))
         # A routable pool states its operation and carries the tool evidence the
         # capability probe writes; a row with neither is unverified, and the
@@ -1350,6 +1352,18 @@ class RefreshTest(unittest.TestCase):
             code, output = self.refresh()
         self.assertEqual((code, output.get("result")), (1, "aa_unparseable"))
         self.assertEqual(cache_file.read_text(), before)
+
+    def test_a_confirmed_withdrawal_is_not_a_live_candidate(self):
+        """A reachable upstream cannot turn an AA 404 into its old benchmark score."""
+        cache = {"pool-primary": {
+            "schema": cli.aa.CACHE_SCHEMA, "fetched": time.time(),
+            "absent_schema": cli.aa.CACHE_SCHEMA, "absent_fetched": time.time(),
+            "absent_base": cli.aa.site_root(cli.aa.DEFAULT_BASE),
+            "variants": {"max": {"index": 99.0, "in": 1.0, "out": 2.0}},
+        }}
+        variants, error = self.aa_get_variants("pool-primary", cache, fetch=lambda _: self.fail("not due"))
+        self.assertEqual((variants, error), ({}, "no_aa_entry"))
+        self.assertEqual(cli.reference_population(cache, {}), {"pool-primary": cache["pool-primary"]["variants"]})
 
     def test_a_cached_aa_redirect_is_one_model_in_the_reference_population(self):
         cache = {"brand-2-sol": {"variants": {"max": {"index": 1}},

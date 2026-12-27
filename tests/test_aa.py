@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import types
@@ -869,7 +870,7 @@ class WithdrawnEntryCompletenessTest(unittest.TestCase):
             aa.refresh_stale(cache, fetch=self.fetch(404))
         republished = [dict(MODELS[0], slug="withdrawn-model")]
         _, error = aa.get_variants(
-            "withdrawn-model", cache, fetch=lambda url: page(republished),
+            "withdrawn-model", cache, force=True, fetch=lambda url: page(republished),
         )
         self.assertIsNone(error)
         self.assertNotIn("absent_schema", cache["withdrawn-model"])
@@ -947,7 +948,9 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
                                              "https://artificialanalysis.ai/sitemap.xml"])
                     self.assertEqual(error, expected)
                     if cached:
-                        self.assertEqual(variants, self.cache()["withdrawn-model"]["variants"])
+                        expected_variants = ({} if expected == "no_aa_entry" else
+                                             self.cache()["withdrawn-model"]["variants"])
+                        self.assertEqual(variants, expected_variants)
                         self.assertEqual(aa.cache_complete(cache), expected == "no_aa_entry")
                     else:
                         self.assertEqual(cache, {})
@@ -1148,6 +1151,194 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         self.assertEqual(cache["withdrawn-model"]["absent_schema"], aa.CACHE_SCHEMA)
         self.assertTrue(aa.cache_complete(cache))
 
+    def test_confirmed_withdrawal_caches_negative_without_routing_history(self):
+        from unittest.mock import patch
+
+        clock = 1_000_000.0
+        cache = {"withdrawn-model": {"schema": 5, "fetched": clock - 1000,
+                                     "variants": {"max": {"index": 40}}}}
+        old_variants = cache["withdrawn-model"]["variants"]
+        calls = []
+
+        def withdrawn(url):
+            calls.append(url)
+            if url.endswith("/sitemap.xml"):
+                return self.INDEX_XML
+            raise urllib.error.HTTPError(url, 404, "x", Message(), io.BytesIO(b""))
+
+        with patch.object(aa.time, "time", return_value=clock):
+            variants, error = aa.get_variants("withdrawn-model", cache, force=True, fetch=withdrawn)
+            self.assertEqual((variants, error), ({}, "no_aa_entry"))
+            self.assertEqual(cache["withdrawn-model"]["variants"], old_variants)
+            self.assertEqual(cache["withdrawn-model"]["absent_fetched"], clock)
+            self.assertEqual(cache["withdrawn-model"]["absent_base"], PUBLIC)
+            self.assertNotIn("upgraded_from", cache["withdrawn-model"])
+            self.assertTrue(aa.cache_complete(cache))
+            calls.clear()
+            self.assertEqual(aa.get_variants("withdrawn-model", cache, fetch=withdrawn),
+                             ({}, "no_aa_entry"))
+            self.assertEqual(calls, [])
+            self.assertEqual(aa.refresh_stale(cache, fetch=withdrawn), 0)
+            self.assertEqual(calls, [])
+
+        with patch.object(aa.time, "time", return_value=clock + aa.NEGATIVE_TTL - 1):
+            self.assertEqual(aa.get_variants("withdrawn-model", cache, fetch=withdrawn),
+                             ({}, "no_aa_entry"))
+            self.assertEqual(calls, [])
+        with patch.object(aa.time, "time", return_value=clock + aa.NEGATIVE_TTL):
+            self.assertEqual(aa.get_variants("withdrawn-model", cache, fetch=withdrawn),
+                             ({}, "no_aa_entry"))
+            self.assertEqual(calls, [aa.DEFAULT_BASE + "withdrawn-model",
+                                     PUBLIC + "/sitemap.xml"])
+            self.assertEqual(cache["withdrawn-model"]["absent_fetched"], clock + aa.NEGATIVE_TTL)
+
+    def test_forced_and_expired_withdrawals_retry_without_reviving_old_scores(self):
+        from unittest.mock import patch
+
+        clock = 2_000_000.0
+        baseline = {"schema": aa.CACHE_SCHEMA, "fetched": clock - 10,
+                    "absent_schema": aa.CACHE_SCHEMA, "absent_base": PUBLIC,
+                    "absent_fetched": clock, "variants": {"max": {"index": 90}}}
+        for forced, delta, failure, expected in (
+            (True, 1, OSError("offline"), "fetch_error"),
+            (False, aa.NEGATIVE_TTL, OSError("offline"), "fetch_error"),
+            (True, 1, "<html>unexpected layout</html>", "missing_array"),
+        ):
+            with self.subTest(forced=forced, delta=delta, expected=expected), \
+                    patch.object(aa.time, "time", return_value=clock + delta):
+                entry = copy.deepcopy(baseline)
+                cache = {"withdrawn-model": entry}
+                def fetch(url, failure=failure):
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+                variants, error = aa.get_variants("withdrawn-model", cache, force=forced, fetch=fetch)
+                self.assertEqual((variants, error), ({}, expected))
+                self.assertEqual(entry, baseline)
+
+        calls = []
+        cache = {"withdrawn-model": copy.deepcopy(baseline)}
+        republished = page([{"slug": "withdrawn-model", "intelligenceIndex": 51,
+                             "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        with patch.object(aa.time, "time", return_value=clock + 1):
+            variants, error = aa.get_variants(
+                "withdrawn-model", cache, force=True,
+                fetch=lambda url: calls.append(url) or republished,
+            )
+        self.assertIsNone(error)
+        self.assertEqual(variants["max"]["index"], 51)
+        self.assertNotIn("absent_schema", cache["withdrawn-model"])
+        self.assertEqual(calls, [aa.DEFAULT_BASE + "withdrawn-model"])
+
+    def test_an_alias_copy_cannot_resurrect_a_target_tombstone(self):
+        from unittest.mock import patch
+
+        clock = 6_000_000.0
+        alias, target = "registered-name", "published-name"
+        cache = {
+            alias: {"schema": aa.CACHE_SCHEMA, "fetched": clock, "resolved_slug": target,
+                    "variants": {"max": {"index": 99}}},
+            target: {"schema": aa.CACHE_SCHEMA, "fetched": clock - 10,
+                     "absent_schema": aa.CACHE_SCHEMA, "absent_base": PUBLIC,
+                     "absent_fetched": clock - aa.NEGATIVE_TTL - 1,
+                     "variants": {"max": {"index": 99}}},
+        }
+        calls = []
+        fresh = page([{"slug": alias, "intelligenceIndex": 41,
+                       "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+
+        with patch.object(aa.time, "time", return_value=clock), \
+                patch.dict(aa._resolved, {alias: target}, clear=True):
+            variants, error = aa.get_variants(alias, cache, fetch=lambda url: calls.append(url) or fresh)
+            self.assertIsNone(error)
+            self.assertEqual(variants["max"]["index"], 41)
+            self.assertEqual(calls, [aa.DEFAULT_BASE + alias])
+            self.assertNotIn("resolved_slug", cache[alias])
+
+    def test_legacy_tombstones_and_provider_changes_are_revalidated(self):
+        from unittest.mock import patch
+
+        clock = 3_000_000.0
+        cases = (
+            {"schema": 6, "absent_schema": aa.CACHE_SCHEMA},
+            {"schema": aa.CACHE_SCHEMA, "absent_schema": aa.CACHE_SCHEMA,
+             "absent_base": "https://other.test", "absent_fetched": clock},
+        )
+        fresh = page([{"slug": "withdrawn-model", "intelligenceIndex": 60,
+                       "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+        for marker in cases:
+            with self.subTest(marker=marker), patch.object(aa.time, "time", return_value=clock):
+                cache = {"withdrawn-model": {**marker, "fetched": clock - 10,
+                                             "variants": {"max": {"index": 20}}}}
+                calls = []
+                variants, error = aa.get_variants(
+                    "withdrawn-model", cache,
+                    fetch=lambda url: calls.append(url) or fresh,
+                )
+                self.assertIsNone(error)
+                self.assertEqual(variants["max"]["index"], 60)
+                self.assertEqual(calls, [aa.DEFAULT_BASE + "withdrawn-model"])
+                self.assertNotIn("absent_schema", cache["withdrawn-model"])
+
+    def test_unproven_negative_rechecks_without_dropping_prior_measurements(self):
+        from unittest.mock import patch
+
+        clock = 4_000_000.0
+        baseline = {"schema": aa.CACHE_SCHEMA, "fetched": clock - 100,
+                    "absent_schema": aa.CACHE_SCHEMA, "absent_base": PUBLIC,
+                    "absent_fetched": clock, "variants": {"max": {"index": 80}}}
+        for marker in (
+            {"absent_fetched": None}, {"absent_fetched": clock + 1},
+            {"absent_base": None}, {"absent_base": "https://other.test"},
+        ):
+            with self.subTest(marker=marker), patch.object(aa.time, "time", return_value=clock):
+                entry = {**baseline, **marker}
+                calls = []
+                def unavailable(url, calls=calls):
+                    calls.append(url)
+                    raise OSError("offline")
+                variants, error = aa.get_variants("withdrawn-model", {"withdrawn-model": entry},
+                                                  fetch=unavailable)
+                self.assertEqual((variants, error), ({}, "fetch_error"))
+                self.assertEqual(calls, [aa.DEFAULT_BASE + "withdrawn-model"])
+                self.assertEqual(entry["variants"], {"max": {"index": 80}})
+
+    def test_a_recovered_alias_never_reads_its_withdrawn_targets_old_variants(self):
+        from unittest.mock import patch
+
+        clock = 5_000_000.0
+        alias, target = "brand-2-sol-extra", "brand-2-sol"
+        cache = {
+            alias: {"schema": aa.CACHE_SCHEMA, "fetched": 0,
+                    "absent_schema": aa.CACHE_SCHEMA, "absent_base": PUBLIC,
+                    "absent_fetched": clock, "variants": {"max": {"index": 10}}},
+            target: {"schema": aa.CACHE_SCHEMA, "fetched": clock,
+                     "absent_schema": aa.CACHE_SCHEMA, "absent_base": PUBLIC,
+                     "absent_fetched": clock, "variants": {"max": {"index": 99}}},
+        }
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if url.endswith("/sitemap.xml"):
+                return f"<urlset><url><loc>{aa.DEFAULT_BASE}{target}</loc></url></urlset>"
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            return page([{"slug": target, "intelligenceIndex": 40,
+                          "price1mInputTokens": 1, "price1mOutputTokens": 4}])
+
+        with patch.object(aa.time, "time", return_value=clock), \
+                patch.dict(aa._resolved, {}, clear=True):
+            variants, error = aa.get_variants(alias, cache, force=True, fetch=fetch)
+            self.assertIsNone(error)
+            self.assertEqual(variants["max"]["index"], 40)
+            self.assertEqual(cache[alias]["resolved_slug"], target)
+            self.assertNotIn("absent_schema", cache[alias])
+            self.assertNotIn("absent_schema", cache[target])
+            calls.clear()
+            variants, error = aa.get_variants(alias, cache, fetch=lambda url: calls.append(url))
+            self.assertEqual((variants["max"]["index"], error), (40, None))
+            self.assertEqual(calls, [])
+
     def test_absent_schema_entry_is_not_refetched_each_tick(self):
         # Once the 404 is confirmed against a current index, the mark settles
         # the entry: the next tick selects no stale entries and makes no AA
@@ -1173,7 +1364,7 @@ class StaleIndexAndSettledAbsentTest(unittest.TestCase):
         republished = [{"slug": "withdrawn-model", "intelligenceIndex": 50,
                         "price1mInputTokens": 1, "price1mOutputTokens": 4}]
         variants, error = aa.get_variants(
-            "withdrawn-model", cache,
+            "withdrawn-model", cache, force=True,
             fetch=lambda url: page(republished),
         )
         self.assertIsNone(error)
@@ -1566,7 +1757,7 @@ class SlugResolutionTest(unittest.TestCase):
 
                 variants, error = aa.get_variants(alias, cache, force=True, fetch=fetch)
                 self.assertEqual(error, expected)
-                self.assertEqual(variants, {"max": {"index": 1}})
+                self.assertEqual(variants, {"max": {"index": 1}} if published == canonical else {})
                 self.assertEqual(len(reads), 1)
                 self.assertEqual(aa.resolved_slug(alias), canonical if published == canonical else alias)
                 self.assertEqual("resolved_slug" in cache[alias], published == canonical)
