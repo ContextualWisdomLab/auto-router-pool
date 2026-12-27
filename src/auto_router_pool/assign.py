@@ -1617,7 +1617,7 @@ def grow(
                 reasons = list(per_tier_admit(tier, model) or ()) if per_tier_admit else []
                 if model in unavailable:
                     reasons.append(AVAILABILITY_ZERO)
-                if not _without_availability(reasons) or AVAILABILITY_ZERO in reasons:
+                if not _without_availability(reasons):
                     retained.append((model, effort))
             kept = retained
         if not all_rungs or (limit is not None and len(kept) >= limit):

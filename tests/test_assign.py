@@ -1318,6 +1318,29 @@ class GrowTest(unittest.TestCase):
         self.assertEqual(set(plain["frontier"]), set(boosted["frontier"]))
         self.assertEqual(plain["frontier"][0], ("paid", "max"))
 
+    def test_unavailable_contract_failing_seed_is_not_retained(self):
+        ladders = {
+            "seed": ladder(max=60.0),
+            "peer": ladder(max=60.0),
+        }
+        grown = assign.grow(
+            {"tier": [("seed", "max")]}, ladders,
+            mix={"in": 24.0, "out": 6.0},
+            unavailable={"seed"},
+            admit=lambda tier, model: ["contract_miss"] if model == "seed" else [],
+        )
+        self.assertEqual(grown["tier"], [])
+
+    def test_unavailable_contract_compatible_seed_remains_for_refill(self):
+        grown = assign.grow(
+            {"tier": [("seed", "max")]},
+            {"seed": ladder(max=60.0)},
+            mix={"in": 24.0, "out": 6.0},
+            unavailable={"seed"},
+            admit=lambda tier, model: [],
+        )
+        self.assertEqual(grown["tier"], [("seed", "max")])
+
     def test_growth_cannot_add_unsupported_rungs(self):
         ladders = {
             "base": ladder(high=80.0),

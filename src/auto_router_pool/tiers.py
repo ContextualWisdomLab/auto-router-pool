@@ -1733,6 +1733,22 @@ def routers(
             )
             for name, tier_map in maps.items()
         }
+    # Refill unavailable template members before grow applies contract rows.
+    # A dead seed may also fail its contract; grow must drop it, but the
+    # availability pass still needs to see the template's original gap.
+    maps = {
+        name: _enforce_availability(
+            name, tier_map, unavailable,
+            ladders=score_map(name), mix=mix, allow=allow,
+            caps=task_caps.get(name) or caps,
+            evidence=evidence, excluded=excluded, gaps=gaps,
+            tier_dimensions={
+                tier: _canonical(dims, merged)
+                for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
+            },
+        )
+        for name, tier_map in maps.items()
+    }
     if ladders:
         maps = {
             name: grow(
