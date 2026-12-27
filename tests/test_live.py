@@ -1,4 +1,7 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from auto_router_pool import live
 
@@ -274,6 +277,27 @@ class SanitizeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             live.sanitize(rows, {"fallbacks": [{"gpt-6.2-sol": ["grok-4.7"]}]}, PRICES)
 
+    def test_bans_are_excluded_from_terminals_and_fallback_targets(self):
+        rows = [
+            router(["gpt-6.2-sol"]),
+            row("gpt-6.2-sol"),
+            row("gemini-3.8-flash"),
+            row("claude-sonnet-5-5"),
+            row("banned-terminal"),
+            row("banned-neighbor"),
+        ]
+        settings = {"fallbacks": [
+            {"gpt-6.2-sol": ["banned-neighbor", "claude-sonnet-5-5"]},
+        ]}
+        result = live.sanitize(
+            rows, settings, PRICES,
+            banned={"banned-terminal", "banned-neighbor"},
+        )
+        graph = live.edges_from(result["fallbacks"])
+        self.assertNotIn("banned-terminal", result["terminals"].values())
+        self.assertNotIn("banned-neighbor", graph["gpt-6.2-sol"])
+        self.assertNotIn(result["terminal"], {"banned-terminal", "banned-neighbor"})
+
 
 class CrossFamilyTest(unittest.TestCase):
     """A fallback may not change the API family it was written for."""
@@ -390,8 +414,6 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertEqual(chosen, "gemini-3.8-flash")
 
     def test_cliproxy_cooling_groups_reads_active_release_state(self):
-        import json
-        import tempfile
         from pathlib import Path
 
         rows = [{
@@ -413,6 +435,94 @@ class CrossFamilyTest(unittest.TestCase):
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-5.6-luna"})
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), set())
 
+    def test_cliproxy_cooling_groups_falls_back_to_v1_when_v2_is_torn(self):
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-6-luna",
+            "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json{")
+            (home / "cliproxy-rate-limit-state.json").write_text(json.dumps({
+                "models": {"gpt-6-luna": {"deployments": ["d1"], "expected_release": 2000.0,
+                                          "stuck": False}},
+            }))
+            # The readable v1 copy keeps the home's cooldown basis alive.
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), set())
+            # Both torn: no basis is invented.
+            (home / "cliproxy-rate-limit-state.json").write_text("also-broken[")
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), set())
+
+    def test_cliproxy_cooling_groups_uses_the_index_without_a_usable_v2(self):
+        rows = [{"model_name": "g", "model_info": {"id": "d1"},
+                 "litellm_params": {"model": "openai/u"}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episode-index.json").write_text(
+                json.dumps({"version": 2, "deployments": ["d1"]}))
+            # The first v2 write failed: only the inventory exists.
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), {"g"})
+            v2 = home / "cliproxy-rate-limit-episodes-v2.json"
+            v2.write_text(json.dumps({"version": 2, "deployments": []}))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), {"g"})
+            # A valid empty map is authoritative over a stale inventory.
+            v2.write_text(json.dumps({"version": 2, "deployments": {}}))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), set())
+
+    def test_cliproxy_cooling_groups_reads_per_deployment_v2_episodes(self):
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-6-luna",
+            "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text(json.dumps({
+                "version": 2,
+                "deployments": {
+                    "d1": {"deployment": "d1", "model": "gpt-6-luna", "upstream": "gpt-6-luna",
+                           "state": "not_recovering", "availability_held": True, "started_at": 1000.0},
+                },
+            }))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text(json.dumps({
+                "version": 2,
+                "deployments": {
+                    "d1": {"deployment": "d1", "model": "gpt-6-luna", "upstream": "gpt-6-luna",
+                           "state": "cooling", "availability_held": False,
+                           "started_at": 1000.0, "announced_reset_at": 2000.0,
+                           "next_probe_at": 2100.0},
+                },
+            }))
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            # next_probe_at is only a re-probe schedule, not proof of recovery;
+            # a persisted cooling episode stays cooling until cleared.
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), {"gpt-6-luna"})
+
+    def test_cliproxy_cooling_groups_fails_closed_via_index_when_v2_unreadable_or_nondict(self):
+        from pathlib import Path
+
+        rows = [{
+            "model_name": "gpt-6-luna",
+            "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
+            "model_info": {"id": "d1", "blocked": False, "max_input_tokens": 500000},
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "cliproxy-rate-limit-episode-index.json").write_text(
+                json.dumps({"version": 2, "deployments": ["d1"]})
+            )
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text("broken{json")
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+            (home / "cliproxy-rate-limit-episodes-v2.json").write_text("[]")
+            self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=1500.0), {"gpt-6-luna"})
+
     def test_probe_live_terminal_skips_unhealthy_candidates(self):
         rows = [
             router(["claude-sonnet-5-5"]),
@@ -432,6 +542,55 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertEqual(probed, ["g1", "m1"])
         self.assertEqual(skipped, ["gpt-6-luna"])
         self.assertEqual(result["terminal"], "gemini-3.8-flash")
+
+
+class SeedUnblockTest(unittest.TestCase):
+    def test_manual_block_marker_survives_missing_ban_list(self):
+        deployment = row("alpha", blocked=True)
+        deployment["model_info"]["id"] = "a"
+        deployment["model_info"]["auto_pool_manual_block"] = True
+
+        class Client:
+            def post(self, *args):
+                raise AssertionError("manual block must not be cleared")
+
+        self.assertEqual(
+            live.seed_unblock(Client(), [deployment], {"alpha": "a"}, apply=True), []
+        )
+
+    def test_a_banned_seed_stays_blocked_and_its_neighbour_recovers(self):
+        rows = []
+        for name in ("alpha", "alpha-extra"):
+            deployment = row(name, blocked=True)
+            deployment["model_info"]["id"] = name
+            rows.append(deployment)
+        calls = []
+
+        class Client:
+            def post(self, path, body):
+                calls.append(path)
+                return {}
+
+        unblocked = live.seed_unblock(
+            Client(), rows, {"alpha": "alpha", "alpha-extra": "alpha-extra"},
+            banned={"alpha"}, apply=True,
+        )
+        self.assertEqual(unblocked, ["alpha-extra"])
+        self.assertEqual(calls, ["/model/alpha-extra/update"])
+
+    def test_a_seed_whose_upstream_identity_is_banned_stays_blocked(self):
+        deployment = row("alpha", blocked=True)
+        deployment["model_info"]["id"] = "a"
+        deployment["model_info"]["lmstudio_model_id"] = "org/foo"
+
+        class Client:
+            def post(self, *args):
+                raise AssertionError("an upstream-banned seed must not be unblocked")
+
+        self.assertEqual(
+            live.seed_unblock(Client(), [deployment], {"alpha": "a"}, banned={"foo"}, apply=True),
+            [],
+        )
 
 
 if __name__ == "__main__":

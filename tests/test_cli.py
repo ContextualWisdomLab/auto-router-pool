@@ -1,3 +1,4 @@
+from copy import deepcopy
 import io
 import json
 import os
@@ -202,6 +203,40 @@ class SettingsTest(unittest.TestCase):
 
 
 class MaintenanceTest(unittest.TestCase):
+    def test_health_report_prints_the_error_report_before_failing(self):
+        """A torn episode file must not hide the collected health summary."""
+        with TemporaryDirectory() as home:
+            client = mock.Mock()
+            client.get.side_effect = lambda path: {"data": []} if path == "/model/info" else {}
+            settings = cli.Settings(home=Path(home), key="test")
+            (Path(home) / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json")
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=client), \
+                    redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.run(cli.parse_args(["--health-report"])), 1)
+            result = json.loads(out.getvalue())
+            self.assertFalse(result["cliproxy_rate_limit"]["state_readable"])
+            self.assertEqual(result["cliproxy_rate_limit"]["state_error"], "state_read_failed")
+            self.assertIn("health", result)
+
+    def test_health_report_keeps_the_maintenance_rate_limit_measurement(self):
+        """--maintenance --health-report prints the probed report, not the stored one."""
+        with TemporaryDirectory() as home:
+            client = mock.Mock()
+            client.get.side_effect = lambda path: {"data": []} if path == "/model/info" else {}
+            settings = cli.Settings(home=Path(home), key="test")
+            (Path(home) / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json")
+            measured = {"stuck": [], "cleared": [{"deployment": "d1"}], "state_saved": None}
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=client), \
+                    mock.patch.object(cli, "cliproxy_rate_limit_report", return_value=measured), \
+                    redirect_stdout(io.StringIO()) as out:
+                code = cli.run(cli.parse_args(["--maintenance", "--health-report"]))
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["cliproxy_rate_limit"], measured)
+            # The torn file still fails the run after the report is printed.
+            self.assertEqual(code, 1)
+
     def test_price_lookup_uses_repaired_upstream_only_after_successful_patch(self):
         for status in ({}, {"error_status": 503}):
             with self.subTest(status=status), TemporaryDirectory() as home:
@@ -962,6 +997,70 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("structure_quarantine", output)
 
+    def test_sweep_verified_recovery_is_reconciled_before_availability(self):
+        """A deployment a sweep unblocked must not be excluded by the stale verdict."""
+        rate_limit_record = {
+            "deployment": "pool-primary", "model": "pool-primary",
+            "upstream": "u", "state": "not_recovering", "availability_held": True,
+        }
+        stale_report = {
+            "cooling": [], "not_recovering": [rate_limit_record], "other": [],
+            "cleared": [], "state_saved": True, "state_readable": True,
+            "cooling_count": 0, "not_recovering_count": 1, "stuck": [rate_limit_record],
+            "stuck_count": 1,
+        }
+        with mock.patch.object(cli.rate_limit, "cliproxy_rate_limit_watch",
+                               return_value=stale_report), \
+                mock.patch.object(cli, "blocked_recovery_sweep", return_value=[
+                    {"model": "pool-primary", "deployment": "pool-primary",
+                     "action": "unblocked", "reason": "health_recovered"},
+                ]), \
+                mock.patch.object(cli, "cliproxy_recovery_sweep", return_value=[]), \
+                mock.patch.object(cli, "live_failure_sweep", return_value=[]):
+            code, output = self.refresh("--apply", "--quarantine")
+        self.assertEqual(code, 0)
+        report = output["cliproxy_rate_limit"]
+        self.assertEqual(report["not_recovering"], [])
+        self.assertEqual(report["not_recovering_count"], 0)
+        self.assertEqual(report["cleared"][0]["reason"], "recovery_sweep_unblocked")
+        # The verified recovery reaches the plan: the frontier tier keeps the
+        # recovered model instead of falling to its sibling.
+        self.assertEqual(output["frontier"]["efforts"], {"pool-primary": "max"})
+
+    def test_preview_keeps_the_measured_not_recovering_list(self):
+        """A healthy preview's exclusion lists are its own measurements."""
+        self.cooldown = ({"pool-primary"}, True)
+        measured = {
+            "cooling": [], "not_recovering": [
+                {"deployment": "pool-primary", "model": "pool-primary",
+                 "state": "not_recovering", "availability_held": True},
+            ], "other": [], "cleared": [], "state_saved": None, "state_readable": True,
+            "cooling_count": 0, "not_recovering_count": 1, "stuck_count": 1,
+        }
+        with mock.patch.object(cli.rate_limit, "cliproxy_rate_limit_watch",
+                               return_value=measured), \
+                mock.patch.object(cli, "cliproxy_recovery_sweep", return_value=[]), \
+                mock.patch.object(cli, "blocked_recovery_sweep", return_value=[]), \
+                mock.patch.object(cli, "live_failure_sweep", return_value=[]):
+            code, output = self.refresh("--quarantine")
+        self.assertEqual(code, 0)
+        report = output["cliproxy_rate_limit"]
+        self.assertEqual([item["deployment"] for item in report["not_recovering"]],
+                         ["pool-primary"])
+        self.assertEqual(report["not_recovering_count"], 1)
+        # The measured verdict excludes the group from this preview's plan: the
+        # frontier tier falls to the sibling instead of naming the held model.
+        self.assertEqual(output["frontier"]["efforts"], {"pool-budget": "max"})
+
+    def test_an_unreadable_episode_file_stops_an_applied_tick(self):
+        """Without --quarantine the snapshot read is the only gate before planning."""
+        (self.home / "cliproxy-rate-limit-episodes-v2.json").write_text("not-json")
+        code, result = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["result"], "rate_limit_state_read_failed")
+        self.assertEqual(self.patch_count, 0)
+        self.assertTrue((self.home / "auto-pool-replan-pending").exists())
+
     def test_an_unmeasured_population_claims_no_linked_scale(self):
         code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
@@ -974,6 +1073,21 @@ class RefreshTest(unittest.TestCase):
             # than a percentile over the two models that happen to be present.
             self.assertTrue(all(size == 0 for size in report["population"].values()))
             self.assertEqual(report["comparable"], [])
+
+    def test_reference_population_restores_resolved_slug_from_cache(self):
+        cache = {
+            "nemotron-3-5-super-vl": {
+                "variants": {"max": {"tasks": {"frontierCode20": 75}}},
+            },
+            "nemotron-3-5-super-vl-120b-a12b": {
+                "resolved_to": "nemotron-3-5-super-vl",
+                "variants": {"max": {"tasks": {"frontierCode20": 75}}},
+            },
+        }
+        cli.aa._resolved.clear()
+        population = cli.reference_population(cache, {})
+        self.assertEqual(len(population), 1)
+        self.assertEqual(population["nemotron-3-5-super-vl"]["max"]["tasks"]["frontierCode20"], 75)
 
     def test_reference_population_deduplicates_aa_slug_and_gateway_name(self):
         cache = {
@@ -1370,6 +1484,26 @@ class RefreshTest(unittest.TestCase):
                          [["pool-primary", "max"], ["pool-budget", "max"]])
         self.assertEqual(self.patch_count, 0)
 
+    def test_classifier_lost_after_limit_writes_is_not_saved_as_applied(self):
+        """A replan with no classifier keeps the live routers and the retry marker."""
+        written = {"written": [{"deployment": "x", "fields": {"rpm": 1}}], "failed": []}
+        infeasible = (None, {"capacity_status": "infeasible"})
+        with mock.patch.object(cli, "select_classifier",
+                               side_effect=[("pool-budget", {}), infeasible]) as select, \
+                mock.patch.object(cli, "apply_limits", return_value=written), \
+                mock.patch.object(cli, "rows_with_written_limits",
+                                  side_effect=lambda rows, _written: rows), \
+                mock.patch.object(cli, "apply_changes") as publish:
+            code, output = self.refresh("--apply")
+        self.assertEqual(select.call_count, 2)
+        self.assertEqual(code, 1)
+        self.assertEqual(output["result"], "routing_plan_infeasible")
+        self.assertEqual(output["refused_routers"]["auto"]["reason"], "classifier_infeasible")
+        self.assertEqual(output["limits"], written)
+        publish.assert_not_called()
+        self.assertFalse(self.state_path.exists())
+        self.assertTrue((self.state_path.parent / "auto-pool-replan-pending").exists())
+
     def test_one_refused_router_prevents_partial_router_application(self):
         """A sibling plan cannot make an incomplete required router program succeed."""
         original = cli.plan
@@ -1558,6 +1692,177 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.patch_count, 1)
         self.assertEqual(self.fallbacks, [{"other": ["keep"]}])
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
+
+    # Operator bans (issue #104)
+
+    def ban_gateway(self, banned, *, persist_block=True):
+        """Write the ban file and record deployment writes the gateway receives.
+
+        The fixture ``post``/``patch`` accept router writes only; a ban adds a
+        block and a marker update per deployment. ``persist_block=False`` is a
+        gateway that acknowledges the block but never stores it.
+        """
+        from auto_router_pool import operator_bans
+
+        (self.home / operator_bans.DEFAULT_FILENAME).write_text(json.dumps(banned))
+        writes = []
+        get, post, patch = self.get, self.post, self.patch
+
+        def gateway_get(path):
+            # A readback is the gateway's stored copy, never the caller's rows.
+            if path == "/model/info":
+                return {"data": deepcopy(self.rows)}
+            return get(path)
+
+        def gateway_post(path, body, timeout=None):
+            if path == "/model/block":
+                writes.append(("block", body["model_id"]))
+                for row in self.rows:
+                    if persist_block and row["model_info"].get("id") == body["model_id"]:
+                        row["model_info"]["blocked"] = True
+                return {}
+            return post(path, body, timeout)
+
+        def gateway_patch(path, body):
+            if path == "/model/auto/update":
+                return patch(path, body)
+            writes.append(("update", path))
+            for row in self.rows:
+                if path == f"/model/{row['model_info'].get('id')}/update":
+                    row["model_info"].update(body.get("model_info") or {})
+            return {}
+
+        self.get, self.post, self.patch = gateway_get, gateway_post, gateway_patch
+        return writes
+
+    def routed(self, output):
+        tiers = self.router["litellm_params"]["complexity_router_config"].get("tiers") or {}
+        return {
+            "tiers": {member for members in tiers.values() for member in members},
+            "default": output["default_model"]["model"],
+            "classifier": output["classifier"].get("model"),
+            "fallbacks": json.dumps(self.fallbacks),
+        }
+
+    def test_a_ban_survives_two_applied_refreshes_and_spares_its_prefix_neighbour(self):
+        # Without the ban the cheaper pool-budget is default, classifier and a
+        # tier member. The registry still lists it on both runs, as an upstream
+        # catalogue that keeps advertising a model would.
+        neighbour = deepcopy(self.rows[1])
+        neighbour["model_name"] = neighbour["model_info"]["id"] = "pool-budget-extra"
+        self.rows.insert(2, neighbour)
+        writes = self.ban_gateway(["pool-budget"])
+
+        for _ in range(2):
+            code, output = self.refresh("--apply")
+            self.assertEqual(code, 0)
+            routed = self.routed(output)
+            self.assertNotIn("pool-budget", routed["tiers"])
+            self.assertNotIn("pool-budget", (routed["default"], routed["classifier"]))
+            self.assertNotIn('"pool-budget"', routed["fallbacks"])
+            self.assertIn("pool-budget-extra", routed["tiers"])
+        self.assertTrue(self.rows[1]["model_info"]["blocked"])
+        self.assertTrue(self.rows[1]["model_info"]["auto_pool_manual_block"])
+        self.assertNotIn("blocked", neighbour["model_info"])
+        self.assertEqual({target for _, target in writes},
+                         {"pool-budget", "/model/pool-budget/update"})
+
+    def test_a_ban_preview_writes_nothing(self):
+        writes = self.ban_gateway(["pool-budget"])
+        code, output = self.refresh()
+        self.assertEqual((code, output["result"]), (0, "preview"))
+        self.assertEqual((writes, self.patch_count), ([], 0))
+
+    def test_a_malformed_ban_list_stops_the_refresh_before_any_write(self):
+        for banned in ({"models": "pool-budget"}, [" pool-budget"], {"models": [], "x": 1}):
+            with self.subTest(banned=banned):
+                writes = self.ban_gateway(banned)
+                code, output = self.refresh("--apply")
+                self.assertEqual((code, output["error"]), (1, "operator_bans_unreadable"))
+                self.assertEqual((writes, self.patch_count), ([], 0))
+
+    def test_a_failed_ban_readback_stops_before_any_router_write(self):
+        writes = self.ban_gateway(["pool-budget"], persist_block=False)
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["error"], "operator_bans_failed")
+        self.assertIn("readback", output["detail"])
+        self.assertEqual(writes[0], ("block", "pool-budget"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_sync_catalogs_malformed_readback_stops_router_writes(self):
+        # Malformed: neither a list nor a dict with only a "models" key.
+        writes = self.ban_gateway({"invalid": True})
+        code, output = self.refresh("--sync-catalogs", "--apply", "--prefix", "pool-")
+        self.assertNotEqual(code, 0)
+        self.assertIn("operator_bans_unreadable", output.get("error", ""))
+        self.assertEqual((writes, self.patch_count), ([], 0))
+
+    def test_sync_catalogs_operator_bans_readback_verification(self):
+        # Test that operator_bans.enforce raises ValueError on failed readback
+        # when the banned deployment cannot be verified (missing blocked or MARKER).
+        import json
+        import tempfile
+        from pathlib import Path
+        from auto_router_pool import operator_bans
+
+        # Create rows with a deployment
+        rows = [
+            {"model_name": "pool-primary", "model_info": {"id": "dep-1"}},
+        ]
+
+        # Create ban file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ban_path = Path(tmpdir) / "auto-pool-bans.json"
+            ban_path.write_text(json.dumps({"models": ["pool-primary"]}))
+
+            # Create a client that returns rows without the marker
+            class ClientNoMarker:
+                def __init__(self, rows):
+                    self.rows = rows
+                def get(self, path):
+                    return {"data": [
+                        {"model_name": "pool-primary", "model_info": {"id": "dep-1"}}
+                    ]}
+                def post(self, path, body):
+                    return {"error_status": None}
+                def patch(self, path, body):
+                    return {"error_status": None}
+
+            client = ClientNoMarker(rows)
+            try:
+                operator_bans.enforce(client, rows, {"pool-primary"}, apply=True)
+                # If we get here, readback didn't fail as expected
+                self.fail("Expected ValueError for failed readback")
+            except ValueError as e:
+                # Expected - readback failed because marker is missing
+                self.assertIn("readback", str(e).lower().replace("\n", " "))
+
+    def test_sync_catalogs_operator_bans_readback_all_deployments(self):
+        # Test that operator_bans.enforce requires ALL expected deployments in readback
+        from auto_router_pool import operator_bans
+        rows = [
+            {"model_name": "alpha", "model_info": {"id": "a", "blocked": True, "auto_pool_manual_block": True}},
+            {"model_name": "alpha", "model_info": {"id": "b"}},
+        ]
+
+        # The enforce function expects ALL expected deployments to be in the readback
+        # If we only return one of two, it should fail
+        class PartialReadbackClient:
+            def get(self, path):
+                return {"data": [
+                    {"model_name": "alpha", "model_info": {
+                        "id": "a", "blocked": True,
+                        "auto_pool_manual_block": True,
+                    }}
+                ]}
+            def post(self, path, body):
+                return {"error_status": None}
+            def patch(self, path, body):
+                return {"error_status": None}
+
+        with self.assertRaisesRegex(ValueError, "readback"):
+            operator_bans.enforce(PartialReadbackClient(), rows, {"alpha"}, apply=True)
 
     def test_watch_reconciles_stale_tier_handoffs_without_router_changes(self):
         for name in ("other", "keep"):

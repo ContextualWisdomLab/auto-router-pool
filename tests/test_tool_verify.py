@@ -414,6 +414,28 @@ class CliTest(unittest.TestCase):
         self.assertEqual(args.tool_probe_workers, 2)
 
 
+class PreviewOverlaySharedDeploymentIdTest(unittest.TestCase):
+    def test_preview_overlay_updates_both_original_and_alias_rows_sharing_id(self):
+        original = {
+            "model_name": "primary-group",
+            "model_info": {"id": "dep-shared"},
+        }
+        alias = {
+            "model_name": "alias-group",
+            "model_info": {"id": "dep-shared"},
+        }
+        report = {
+            "patches": [{
+                "deployment": "dep-shared",
+                "status": "supported",
+                "model_info": {"tool_calling": {"status": "supported", "verified": True}},
+            }]
+        }
+        cli.apply_preview_tool_evidence([original, alias], report)
+        evidence = cli.role_tool_evidence([original, alias])
+        self.assertEqual(evidence["primary-group"], 1.0)
+        self.assertEqual(evidence["alias-group"], 1.0)
+
 
 class PreviewEvidenceTest(unittest.TestCase):
     def test_preview_uses_verified_probe_patches_without_gateway_writes(self):
