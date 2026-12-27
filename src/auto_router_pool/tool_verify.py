@@ -363,13 +363,12 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             removed.append(entry)
         if confirmed:
             deleted_ids = {entry["deployment"] for entry in removed}
-            after = client.get("/model/info")
-            data = after.get("data") if isinstance(after, dict) else None
-            if (isinstance(data, list) and after.get("error_status") is None
-                    and all(isinstance(row, dict) and isinstance(row.get("model_info"), dict)
-                            and isinstance(row["model_info"].get("id"), str)
-                            and row["model_info"]["id"] for row in data)):
-                live = {row["model_info"]["id"] for row in data}
+            try:
+                after = client.get("/model/info")
+            except (OSError, RuntimeError):
+                after = None
+            live = catalog.registry_ids(after)
+            if live is not None:
                 removed = [entry for entry in removed if entry["deployment"] not in live]
                 for entry in confirmed:
                     if entry["deployment"] in live:
@@ -395,13 +394,14 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                         if answer["deployment"] in failed_deployments:
                             answer["reason"] = "removal_ledger_unconfirmed"
             else:
+                # The deletes were accepted, so they stay reported as removed;
+                # only the confirmation is missing, and the intent stays pending.
                 remove_errors.append({"error": "remove_readback_failed",
                                       "affected": [
                                           {"group": entry["group"],
                                            "deployment": entry["deployment"]}
-                                          for entry in confirmed
+                                          for entry in removed
                                       ]})
-                removed = []
 
     gone = {entry["deployment"] for entry in removed}
     errors: list[dict] = []

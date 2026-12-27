@@ -227,6 +227,14 @@ def filtered(names, prefix: str = "", suffixes=(), exclude=()) -> list[str]:
     return sorted(set(found))
 
 
+# Catalogue-sync failures that mean a withdrawal could not be settled durably:
+# the run stops and keeps its retry marker rather than planning around them.
+REMOVAL_STOP_ERRORS = frozenset({
+    "removal_ledger_unconfirmed", "removal_reconciliation_failed",
+    "removal_journal_unreadable",
+})
+
+
 def discover(
     client: RegistryReader,
     prefix: str = "",
@@ -1457,9 +1465,9 @@ def _run_locked(args, settings: Settings) -> int:
             litellm, catalog_rows, settings.home, prices=catalog, apply=args.apply,
             banned=banned_models
         )
-        if catalog_sync.get("error") == "removal_ledger_unconfirmed":
+        if catalog_sync.get("error") in REMOVAL_STOP_ERRORS:
             (settings.home / "auto-pool-replan-pending").touch()
-            print(json.dumps({"result": "removal_ledger_unconfirmed",
+            print(json.dumps({"result": catalog_sync["error"],
                               "catalog_sync": catalog_sync}, ensure_ascii=False))
             return 1
         if args.apply and catalog_sync.get("actions"):

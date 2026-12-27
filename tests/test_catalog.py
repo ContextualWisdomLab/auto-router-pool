@@ -864,6 +864,80 @@ class RemovalTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertFalse((home / catalog.REMOVED_FILE).exists())
 
+    def test_record_removed_never_extends_an_active_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            first = catalog.record_removed(home, ["gone"], "discovery_404")["gone"]["at"]
+            later = catalog.record_removed(home, ["gone"], "tool_probe_404")
+            self.assertEqual(later["gone"]["at"], first)
+            self.assertEqual(later["gone"]["reason"], "discovery_404")
+            self.assertEqual(catalog.load_removed(home)["gone"]["at"], first)
+
+    def test_a_failed_discovery_readback_is_reported_not_raised(self):
+        for failure in (OSError("down"), {"error_status": 503}, {"data": []}):
+            with self.subTest(failure=repr(failure)), \
+                    tempfile.TemporaryDirectory() as directory:
+                class Gone(FakeClient):
+                    reads = 0
+
+                    def get(self, path, timeout=None):
+                        Gone.reads += 1
+                        if Gone.reads == 1:
+                            return {"data": [{"model_name": "gone", "model_info": {
+                                "id": "id-gone", "mode": "chat"}}]}
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+
+                    def post(self, path, body, timeout=None):
+                        self.calls.append(("POST", path, body))
+                        return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+                home = Path(directory)
+                results = catalog.probe_new_deployments(Gone(), ["gone"], home=home)
+                self.assertEqual(results[0]["action"], "removed")
+                self.assertEqual(results[0]["detail"], "remove_readback_unavailable")
+                self.assertEqual(results[0]["affected"],
+                                 [{"group": "gone", "deployment": "id-gone"}])
+                self.assertIn("id-gone", catalog.load_pending_removals(home))
+                self.assertEqual(catalog.load_removed(home), {})
+
+    def test_a_corrupt_removal_journal_is_not_reported_as_a_catalogue_outage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / catalog.PENDING_REMOVALS_FILE).write_text("{not json")
+            client = FakeClient()
+            client.post = mock.Mock(return_value={})
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"gone"}, {"gone": entry("gone")})):
+                report = catalog.sync(client, [], home, apply=True)
+            self.assertEqual(report["error"], "removal_journal_unreadable")
+            client.post.assert_not_called()
+
+    def test_an_update_404_is_recorded_only_when_the_registry_confirms_it_is_gone(self):
+        class Gone(FakeClient):
+            def __init__(self, live):
+                super().__init__()
+                self.live = live
+
+            def patch(self, path, body):
+                return {"error_status": 404}
+
+            def get(self, path, timeout=None):
+                rows = [{"model_name": "anchor", "model_info": {"id": "id-anchor"}}]
+                if self.live:
+                    rows.append({"model_name": "a", "model_info": {"id": "id-a"}})
+                return {"data": rows}
+
+        update = [("update", {"model_name": "a", "litellm_params": {},
+                              "model_info": {"id": "id-a"}})]
+        for live, recorded in ((False, True), (True, False)):
+            with self.subTest(live=live), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                catalog.apply_plan(Gone(live), update, home=home)
+                self.assertEqual("a" in catalog.load_removed(home), recorded)
+                self.assertEqual(catalog.load_pending_removals(home), {})
+
     def test_a_removed_model_is_not_planned_again(self):
         luna = entry("gpt-6-luna", maker="OpenAI")
         planned = catalog.plan(

@@ -213,15 +213,19 @@ class VerifyTest(unittest.TestCase):
                     "cause": "model_not_found",
                 }}),
             )
-        self.assertEqual(report["removed"], [])
-        affected = report["remove_errors"][0]["affected"]
-        self.assertEqual([{key: item[key] for key in ("group", "deployment")}
-                          for item in affected],
-                         [{"group": "a", "deployment": "dep-a"}])
-        self.assertEqual(report["remove_errors"][0]["error"], "removal_ledger_unconfirmed")
-        client.post.assert_not_called()
-        self.assertEqual(catalog.load_removed(Path(home)), {})
-        self.assertEqual(catalog.load_pending_removals(Path(home)), {})
+            self.assertEqual(report["removed"], [])
+            affected = report["remove_errors"][0]["affected"]
+            self.assertEqual([{key: item[key] for key in ("group", "deployment")}
+                              for item in affected],
+                             [{"group": "a", "deployment": "dep-a"}])
+            self.assertEqual(report["remove_errors"][0]["error"],
+                             "removal_ledger_unconfirmed")
+            client.post.assert_not_called()
+            # Checked while the directory still exists: a deleted directory would
+            # read as empty and make these assertions vacuous.
+            self.assertTrue(Path(home).is_dir())
+            self.assertEqual(catalog.load_removed(Path(home)), {})
+            self.assertEqual(catalog.load_pending_removals(Path(home)), {})
 
     def test_delete_404_persists_intent_before_delete_and_recovers_after_restart(self):
         """An unconfirmed final ledger write cannot lose a confirmed deletion."""
@@ -333,6 +337,38 @@ class VerifyTest(unittest.TestCase):
             after_restart = FakeClient(after=[row("anchor", "dep-anchor")])
             self.assertEqual(catalog.reconcile_pending_removals(after_restart, home), [])
             self.assertEqual(catalog.load_removed(home)["a"]["at"], intent_at)
+
+    def test_a_failed_readback_keeps_the_accepted_deletes_reported_as_removed(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient(after=[row("anchor", "dep-anchor")])
+        client.get = mock.Mock(return_value={"error_status": 503})
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            report = tool_verify.verify(
+                client, rows, home, apply=True, workers=1, write_report=False,
+                probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+            )
+            client.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
+            self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-a"])
+            error = next(item for item in report["remove_errors"]
+                         if item["error"] == "remove_readback_failed")
+            self.assertEqual(error["affected"], [{"group": "a", "deployment": "dep-a"}])
+            # Unconfirmed, so the intent stays pending and nothing is claimed durable.
+            self.assertIn("dep-a", catalog.load_pending_removals(home))
+            self.assertEqual(catalog.load_removed(home), {})
+
+    def test_a_raising_readback_does_not_abort_the_verification_pass(self):
+        rows = [row("a", "dep-a")]
+        client = FakeClient(after=[row("anchor", "dep-anchor")])
+        client.get = mock.Mock(side_effect=OSError("registry unreachable"))
+        with TemporaryDirectory() as directory:
+            report = tool_verify.verify(
+                client, rows, Path(directory), apply=True, workers=1, write_report=False,
+                probe=respond({"dep-a": {"status": "unknown", "reason": "http_404"}}),
+            )
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-a"])
+        self.assertTrue(any(item["error"] == "remove_readback_failed"
+                            for item in report["remove_errors"]))
 
     def test_a_preview_never_reconciles_a_pending_deletion(self):
         with TemporaryDirectory() as directory:

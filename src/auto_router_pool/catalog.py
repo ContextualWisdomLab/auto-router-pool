@@ -523,6 +523,10 @@ def _price_entry(prices, *keys) -> dict | None:
 
 REMOVED_FILE = "auto-pool-removed.json"
 PENDING_REMOVALS_FILE = "auto-pool-pending-removals.json"
+# Action details that mean a withdrawal could not be settled durably.
+_REMOVAL_FAILURES = frozenset({
+    "removal_intent_unconfirmed", "remove_readback_unavailable",
+})
 # How long a model the upstream answered 404 for is kept out of discovery. A
 # provider that stops serving a model usually restores it (or never does); one
 # day is long enough to stop the add/remove loop a discovery tick would run
@@ -543,7 +547,7 @@ def record_removed(home: Path, names, reason: str, *, at: str | None = None) -> 
     stamp = at or utc_now()
     active = active_removed(ledger)
     for name in names:
-        if name and (at is None or str(name) not in active):
+        if name and str(name) not in active:
             ledger[str(name)] = {"at": stamp, "reason": reason}
     if not jsonstore.write_atomic(path, ledger):
         raise OSError("removal ledger write unconfirmed; it may already be visible")
@@ -593,6 +597,27 @@ def prepare_removals(home: Path, entries: list[dict]) -> None:
         raise OSError("removal intent write unconfirmed")
 
 
+def registry_ids(response) -> set[str] | None:
+    """Deployment IDs from a ``/model/info`` answer, or ``None`` when unusable.
+
+    An error status, a missing or empty list and a row without a string ID are
+    all "cannot tell", never "nothing is registered": absence is only evidence
+    when the registry answered completely.
+    """
+    rows = response.get("data") if isinstance(response, dict) else None
+    if (not isinstance(rows, list) or not rows
+            or response.get("error_status") is not None):
+        return None
+    ids = set()
+    for row in rows:
+        info = row.get("model_info") if isinstance(row, dict) else None
+        identifier = info.get("id") if isinstance(info, dict) else None
+        if not isinstance(identifier, str) or not identifier:
+            return None
+        ids.add(identifier)
+    return ids
+
+
 def reconcile_pending_removals(
     client, home: Path, *, readback: dict | None = None,
 ) -> list[dict]:
@@ -617,13 +642,9 @@ def reconcile_pending_removals(
         response = readback if readback is not None else client.get("/model/info")
     except (OSError, RuntimeError):
         return [{"error": "removal_readback_unavailable", "affected": affected}]
-    rows = response.get("data") if isinstance(response, dict) else None
-    if (not isinstance(rows, list) or not rows or response.get("error_status") is not None
-            or any(not isinstance(row, dict) or not isinstance(row.get("model_info"), dict)
-                   or not isinstance(row["model_info"].get("id"), str)
-                   or not row["model_info"]["id"] for row in rows)):
+    present = registry_ids(response)
+    if present is None:
         return [{"error": "removal_readback_unavailable", "affected": affected}]
-    present = {row["model_info"]["id"] for row in rows}
     confirmed = [item for item in affected if item["deployment"] not in present]
     # If the cleanup write fails, retain live IDs so discovery can retry them;
     # confirmed withdrawals are cleared once recorded on the next successful run.
@@ -946,8 +967,45 @@ def apply_plan(client, planned, *, home: Path | None = None) -> list[dict]:
             if status == 404:
                 record["removed"] = name
         results.append(record)
+    if home is not None:
+        results.extend(_settle_update_404s(client, home, planned, results))
     results.extend(probe_new_deployments(client, created, home=home))
     return results
+
+
+def _settle_update_404s(client, home: Path, planned, results: list[dict]) -> list[dict]:
+    """Record an update's 404 only when the registry confirms the ID is gone.
+
+    ``plan`` builds updates from rows it just read, so a 404 is usually a
+    replica that has not reloaded yet, not a withdrawn deployment: recording it
+    blindly would hide a live group for the whole window. A complete registry
+    read that no longer lists the ID is the evidence; a live ID is left alone.
+    """
+    flagged = {record["removed"] for record in results if record.get("removed")}
+    entries = [
+        {"group": body["model_name"], "deployment": body["model_info"]["id"],
+         "reason": "discovery_404"}
+        for action, body in planned
+        if action == "update" and body["model_name"] in flagged
+        and isinstance(body.get("model_info", {}).get("id"), str)
+    ]
+    if not entries:
+        return []
+    try:
+        readback = client.get("/model/info")
+    except (OSError, RuntimeError):
+        readback = None
+    present = registry_ids(readback)
+    if present is None:
+        return [{"error": "removal_readback_unavailable", "affected": entries}]
+    gone = [entry for entry in entries if entry["deployment"] not in present]
+    if not gone:
+        return []
+    try:
+        prepare_removals(home, gone)
+    except OSError:
+        return [{"error": "removal_ledger_unconfirmed", "affected": gone}]
+    return reconcile_pending_removals(client, home, readback=readback)
 
 
 def remove_deployment(client, row: dict, reason: str) -> dict:
@@ -1139,22 +1197,21 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
                 continue
             removed = remove_deployment(client, row, "discovery_404")
             if removed.get("action") == "removed":
-                readback = client.get("/model/info")
-                rows = readback.get("data") if isinstance(readback, dict) else None
-                if (isinstance(rows, list) and rows and readback.get("error_status") is None
-                        and all(isinstance(item, dict) and isinstance(item.get("model_info"), dict)
-                                and isinstance(item["model_info"].get("id"), str)
-                                and item["model_info"]["id"] for item in rows)):
-                    if str(identifier) not in {item["model_info"]["id"] for item in rows}:
-                        removed["readback_absent"] = True
-                        removed["intent_at"] = load_pending_removals(home)[str(identifier)]["at"]
-                    else:
-                        removed = {"model": name, "action": "remove_failed",
-                                   "detail": "remove_readback_present"}
-                else:
+                # The delete was accepted, so the group is reported as removed
+                # whatever the readback says; an unreadable registry only means
+                # the pending intent stays for the next run to settle.
+                try:
+                    readback = client.get("/model/info")
+                except (OSError, RuntimeError):
+                    readback = None
+                present = registry_ids(readback)
+                if present is None:
+                    removed["detail"] = "remove_readback_unavailable"
+                    removed["affected"] = [{"group": name, "deployment": str(identifier)}]
+                elif str(identifier) in present:
                     removed = {"model": name, "action": "remove_failed",
-                               "detail": "remove_readback_unavailable"}
-                if removed.get("readback_absent"):
+                               "detail": "remove_readback_present"}
+                else:
                     results.extend(reconcile_pending_removals(
                         client, home, readback=readback,
                     ))
@@ -1361,8 +1418,6 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
         removed = active_removed(load_removed(Path(home)))
-        pending_entries = load_pending_removals(Path(home))
-        removed |= {entry["group"] for entry in pending_entries.values()}
     except RuntimeError as error:
         category = str(error)
         if category in {"credential_unavailable", "credentials_unavailable",
@@ -1374,6 +1429,12 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
     except (OSError, ValueError, urllib.error.URLError):
         return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+    try:
+        removed |= {
+            entry["group"] for entry in load_pending_removals(Path(home)).values()
+        }
+    except OSError:
+        return {"source": "experientiallabs", "error": "removal_journal_unreadable"}
     if apply:
         pending_removal_errors = reconcile_pending_removals(client, Path(home))
         if pending_removal_errors:
@@ -1415,14 +1476,14 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
     }
     if apply:
         actions = apply_plan(client, changes, home=Path(home))
-        if any(action.get("error") or action.get("detail") == "removal_intent_unconfirmed"
+        if any(action.get("error") or action.get("detail") in _REMOVAL_FAILURES
                for action in actions):
             summary["error"] = "removal_reconciliation_failed"
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
         missing_actions = probe_missing_capabilities(client, rows, home=Path(home))
         actions.extend(missing_actions)
-        if any(action.get("error") or action.get("detail") == "removal_intent_unconfirmed"
+        if any(action.get("error") or action.get("detail") in _REMOVAL_FAILURES
                for action in missing_actions):
             summary["error"] = "removal_reconciliation_failed"
         gone = sorted(
