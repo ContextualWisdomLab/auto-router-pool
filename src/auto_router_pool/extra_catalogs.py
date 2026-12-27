@@ -3113,7 +3113,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         if isinstance(mid, str) and mid:
             owned[mid] = row
     actions: list[tuple[str, dict | None]] = []
-    taken = {str(row.get("model_name")) for row in rows}
+    taken = {str(row.get("model_name")).lower() for row in rows}
     for mid, model in sorted(stealth.items()):
         previous = owned.get(mid)
         if _model_banned(banned, mid, previous.get("model_name") if previous else None):
@@ -3135,10 +3135,10 @@ def plan_openrouter_stealth(payload, rows: list[dict],
                 or public.lower() in retired_set
             ):
                 continue
-            base, number = public, 2
-            while public in taken or public.lower() in retired_set:
-                public = f"{base}-{number}"
-                number += 1
+            if public.lower() in taken or public.lower() in retired_set:
+                public = catalog.strip_routing_suffix(mid.replace("/", "__"))
+                if public.lower() in taken or public.lower() in retired_set:
+                    continue
             if _model_banned(banned, mid, public):
                 continue
             taken.add(public)

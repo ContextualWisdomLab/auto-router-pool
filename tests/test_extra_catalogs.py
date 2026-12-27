@@ -1961,7 +1961,7 @@ class UnusedCredentialsTest(unittest.TestCase):
 
 class DedicatedBanTest(unittest.TestCase):
     def test_sync_all_excludes_banned_names_in_real_provider_plans(self):
-        banned = {"grok-4.6", "claude-blocked", "org-a-shared", "tinsel-alpha-2"}
+        banned = {"grok-4.6", "claude-blocked", "org-a-shared", "stealth__tinsel-alpha"}
         rows = [{"model_name": "tinsel-alpha", "model_info": {}, "litellm_params": {}}]
         models = [{"id": f"org-{org}/shared", "type": "llm"} for org in ("a", "b")]
 
@@ -2063,14 +2063,23 @@ class StealthSafeguardsTest(unittest.TestCase):
         self.assertEqual(actions, [])
 
 
-    def test_a_collision_name_is_never_a_retired_name(self):
+    def test_collision_uses_upstream_qualified_name_not_retired_name(self):
         rows = [{"model_name": "alpha", "litellm_params": {}, "model_info": {}}]
         actions = extra.plan_openrouter_stealth(
             {"data": [{"id": "stealth/alpha", "name": "Alpha Stealth"}]},
             rows, retired={"alpha-2"},
         )
         created = [body["model_name"] for action, body in actions if action == "create"]
-        self.assertEqual(created, ["alpha-3"])
+        self.assertEqual(created, ["stealth__alpha"])
+
+    def test_collision_uses_upstream_qualified_name(self):
+        rows = [{"model_name": "alpha", "litellm_params": {}, "model_info": {}}]
+        actions = extra.plan_openrouter_stealth(
+            {"data": [{"id": "stealth/alpha", "name": "Alpha Stealth"}]},
+            rows,
+        )
+        created = [body["model_name"] for action, body in actions if action == "create"]
+        self.assertEqual(created, ["stealth__alpha"])
 
 
 class BannedProviderRegistrationTest(unittest.TestCase):
