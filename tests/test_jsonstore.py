@@ -27,6 +27,54 @@ class WriteTest(unittest.TestCase):
             self.assertTrue(jsonstore.write_atomic(path, {"a": 2}))
             self.assertEqual(jsonstore.read(path), {"a": 2})
 
+    def test_complete_json_is_flushed_and_synced_before_replacement(self):
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "state.json"
+            path.write_bytes(b"{}\n")
+            expected = b'{\n "a": 1\n}\n'
+
+            def sync(fd):
+                [temporary] = path.parent.glob("*.tmp")
+                self.assertTrue(os.path.samestat(os.fstat(fd), temporary.stat()))
+                self.assertEqual(temporary.read_bytes(), expected)
+                self.assertEqual(path.read_bytes(), b"{}\n")
+                replace.assert_not_called()
+
+            with (
+                patch.object(jsonstore.os, "fsync", side_effect=sync) as fsync,
+                patch.object(jsonstore.os, "replace", wraps=os.replace) as replace,
+            ):
+                self.assertTrue(jsonstore.write_atomic(path, {"a": 1}))
+            fsync.assert_called_once()
+            replace.assert_called_once()
+            self.assertEqual(path.read_bytes(), expected)
+
+    def test_sync_failure_closes_and_discards_only_the_temporary_file(self):
+        import errno
+        import os
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / "state.json"
+            before = b'{"previous": true}\n'
+            path.write_bytes(before)
+            failure = OSError(errno.EIO, "sync failed")
+            with (
+                patch.object(jsonstore.os, "fsync", side_effect=failure) as sync,
+                patch.object(jsonstore.os, "replace") as replace,
+            ):
+                self.assertIs(jsonstore.write_atomic(path, {"a": 1}), False)
+            replace.assert_not_called()
+            sync.assert_called_once()
+            with self.assertRaises(OSError) as closed:
+                os.fstat(sync.call_args.args[0])
+            self.assertEqual(closed.exception.errno, errno.EBADF)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_overlapping_writers_each_publish_a_complete_document(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

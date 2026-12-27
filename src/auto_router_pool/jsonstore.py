@@ -54,6 +54,8 @@ def write_atomic(path: Path, data) -> bool:
                     os.chmod(temporary, mode)
                 json.dump(data, handle, indent=1, sort_keys=True)
                 handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
