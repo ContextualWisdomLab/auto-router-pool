@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from auto_router_pool import assign, optimize
 
@@ -324,16 +325,36 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(picked, {"primary": "kimi"})
 
     def test_a_missing_risk_reading_scores_strong(self):
-        # An unmeasured provider is never punished: absence of evidence is not
-        # a weak provider, so the missing reading ties with the strong one and
-        # cost decides without a pin forcing the answer.
-        unmeasured = goal(
-            names=["new", "sol"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
-            dims={"intel": [58.0, 58.0]},
-            risk=[None, 1.0],
-        )
-        picked = optimize.choose_pool({"primary": unmeasured})
-        self.assertEqual(picked, {"primary": "new"})
+        # The weak third candidate forces the risk solve. Verify its objective
+        # assigns the missing and measured-strong candidates the same penalty,
+        # irrespective of the solver's choice between them or list order.
+        for names in (["new", "sol", "weak"], ["weak", "sol", "new"]):
+            target = goal(
+                names=names, in_usd=[1.0] * 3, out_usd=[1.0] * 3,
+                dims={"intel": [58.0] * 3},
+                risk=[{"new": None, "sol": 1.0, "weak": 0.0}[name]
+                      for name in names],
+            )
+            objectives = []
+            solver = optimize._solver()
+            self.assertIsNotNone(solver)
+            assert solver is not None
+            milp, bounds, constraint = solver
+
+            def capture(*args, **kwargs):
+                objectives.append(list(kwargs["c"]))
+                return milp(*args, **kwargs)
+
+            with mock.patch.object(optimize, "_solver", return_value=(capture, bounds, constraint)):
+                picked = optimize.choose_pool({"primary": target})
+            winner = picked["primary"] if picked else None
+            self.assertIsNotNone(winner)
+            self.assertIn(winner, {"new", "sol"})
+            self.assertEqual(len(objectives), 2)
+            self.assertEqual(
+                dict(zip(names, objectives[1])),
+                {"new": 0.0, "sol": 0.0, "weak": 1.0},
+            )
 
     def test_unmeasured_risk_reading_beats_measured_weak_without_a_pin(self):
         # ``None`` (unmeasured, scores strong) must win a cost tie against a

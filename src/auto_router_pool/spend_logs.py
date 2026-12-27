@@ -33,21 +33,12 @@ columns = (
     'completion_tokens, "startTime" AS start_time, model, model_id, '
     'model_group, metadata, status, litellm_call_id'
 )
-if mode in ("limits", "traffic"):
+# Reliability counts need status and identity, not full metadata.
+if mode in ("limits", "traffic", "reliability"):
     columns = (
         'request_id, call_type, spend, total_tokens, prompt_tokens, '
         'completion_tokens, "startTime" AS start_time, model, model_id, '
         'model_group, NULL::jsonb AS metadata, status, litellm_call_id'
-    )
-elif mode == "reliability":
-    # Quota-exhaustion evidence is read from failed rows' metadata
-    # (error_information.error_message), so keep the metadata column instead of
-    # NULLing it: NULL metadata makes ``quota_exhausted`` always False and the
-    # whole provider-risk dimension unreachable on the DB path.
-    columns = (
-        'request_id, call_type, spend, total_tokens, prompt_tokens, '
-        'completion_tokens, "startTime" AS start_time, model, model_id, '
-        'model_group, metadata, status, litellm_call_id'
     )
 sql = (
     'SELECT ' + columns + ' '
@@ -61,6 +52,8 @@ if mode == "calibrate":
     sql += (
         "AND COALESCE(metadata #>> '{routing_decision,tier_litellm_params,reasoning_effort}', '') <> '' "
     )
+elif mode == "quota":
+    sql += "AND status = 'failure' "
 if models:
     sql += 'AND model = ANY(%s) '
     params.append(models)
@@ -102,9 +95,9 @@ def fetch(days: int = 7, models=None, limit: int = 20000, mode: str = "all",
 
     ``models`` is an optional list of upstream model ids.  The rows use the
     same field names as the ``/spend/logs/v2`` payload so calibration, limits
-    and traffic guards consume one shape.  ``mode`` lets callers avoid reading
-    the large metadata column (limits/traffic) or restrict the query to rows
-    that actually carry an effort reading (calibrate).
+    and traffic guards consume one shape. ``mode`` avoids metadata for limits,
+    traffic and reliability, restricts calibration to rows with effort readings,
+    and restricts quota evidence to failures.
     """
     request_models = sorted({str(model) for model in models or () if model})
     try:

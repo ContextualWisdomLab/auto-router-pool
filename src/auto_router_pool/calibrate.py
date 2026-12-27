@@ -194,7 +194,7 @@ def _pages(client, days: int, page_size: int, max_pages: int, model: str | None 
 
 def fetch_logs(client, days: int = 7, page_size: int = PAGE_SIZE,
                max_pages: int = MAX_PAGES, models=None, spread: bool = False,
-               workers: int = LOG_WORKERS, db: bool = False):
+               workers: int = LOG_WORKERS, db: bool | str = False):
     """``(entries, error)`` from ``/spend/logs/v2`` over the last ``days``.
 
     The route caps a single query at 10,000 rows, which on a busy gateway covers
@@ -346,14 +346,24 @@ def calibrate(client, days: int = 7, min_samples: int = MIN_SAMPLES,
         if rates_error and not error:
             error = rates_error
     result["groups"] = reliability(rates)
-    # A provider quota that ran out (a 5-hour usage cap, ``quota will reset``)
-    # is measured from the same rows: how many failures a group logged that
-    # name a hard usage cap. That count is the provider-risk evidence the role
-    # and membership programs weigh; a group with no such failure carries no
-    # reading at all, so it is never punished for absence of evidence.
+    # Quota-exhaustion evidence (``error_information.error_message`` naming a
+    # hard 5-hour usage cap) lives in failed rows' metadata. The reliability
+    # slice NULLs metadata to avoid reading large JSON payloads on every row,
+    # so quota evidence is fetched from a separate slice on the DB path; on the
+    # HTTP path the rows already carry metadata, so quota is read from them.
+    if db:
+        quota_entries, quota_error = fetch_logs(
+            client, days=days, max_pages=max_pages_per_model,
+            models=chosen or None, db="quota",
+        )
+        if quota_error and not error:
+            error = quota_error
+        quota_source = quota_entries or ()
+    else:
+        quota_source = rates
     from .tuning import quota_exhausted as _quota_exhausted
     quota: dict[str, int] = {}
-    for entry in rates:
+    for entry in quota_source:
         if str(entry.get("status") or "").lower() in ("success", "successful"):
             continue
         if not _quota_exhausted(entry):

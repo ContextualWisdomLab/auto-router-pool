@@ -1,4 +1,7 @@
+import contextlib
+import io
 import json
+import sys
 import unittest
 from unittest import mock
 
@@ -195,10 +198,6 @@ class ApplyTest(unittest.TestCase):
         self.assertAlmostEqual(after, before * 2.5)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DbReliabilityTest(unittest.TestCase):
     """A failure row without routing metadata must still lower the rate.
 
@@ -229,21 +228,17 @@ class DbReliabilityTest(unittest.TestCase):
 
         with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
             result = calibrate.calibrate(
-                None, days=7, models=["up-a"], db="reliability"
+                None, days=7, models=["up-a"], db=True
             )
         self.assertIn("reliability", calls)
         self.assertEqual(result["groups"]["auto"]["samples"], 2)
         self.assertAlmostEqual(result["groups"]["auto"]["rate"], 0.5)
 
+
 class DbQuotaRiskTest(unittest.TestCase):
-    """Quota-exhaustion evidence must come from failed rows' metadata.
+    """Quota evidence is read separately from the metadata-free reliability slice."""
 
-    The DB path's reliability slice now reads the metadata column instead of
-    NULLing it, so ``quota_exhausted`` can read a failure's
-    ``error_information.error_message`` on the production path.
-    """
-
-    def test_metadata_carrying_reliability_slice_detects_quota(self):
+    def test_quota_slice_detects_failure_metadata(self):
         from auto_router_pool import spend_logs
 
         success = {
@@ -261,14 +256,15 @@ class DbQuotaRiskTest(unittest.TestCase):
 
         def fake_fetch(*args, **kwargs):
             calls.append(kwargs.get("mode"))
-            if kwargs.get("mode") == "reliability":
-                return [success, failure]
+            if kwargs.get("mode") == "quota":
+                return [failure]
             return [success]
 
         with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
             result = calibrate.calibrate(
-                None, days=7, models=["up-a"], db="reliability"
+                None, days=7, models=["up-a"], db=True
             )
+        self.assertEqual(calls, ["calibrate", "reliability", "quota"])
         self.assertEqual(result["quota_exhausted"], {"auto": 1})
 
     def test_null_metadata_does_not_detect_quota(self):
@@ -286,14 +282,60 @@ class DbQuotaRiskTest(unittest.TestCase):
 
         def fake_fetch(*args, **kwargs):
             calls.append(kwargs.get("mode"))
-            if kwargs.get("mode") == "reliability":
-                return [success, failure]
+            if kwargs.get("mode") == "quota":
+                return [failure]
             return [success]
 
         with mock.patch.object(spend_logs, "fetch", side_effect=fake_fetch):
             result = calibrate.calibrate(
-                None, days=7, models=["up-a"], db="reliability"
+                None, days=7, models=["up-a"], db=True
             )
+        self.assertEqual(calls, ["calibrate", "reliability", "quota"])
         self.assertEqual(result["quota_exhausted"], {})
+
+
+class DbProjectionTest(unittest.TestCase):
+    def query(self, mode):
+        from auto_router_pool.spend_logs import DB_SPEND_SCRIPT
+
+        observed = {}
+
+        class Connection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params):
+                observed["sql"] = sql
+                observed["params"] = params
+                return self
+
+            def fetchall(self):
+                return []
+
+        psycopg = mock.Mock()
+        psycopg.connect.return_value = Connection()
+        with mock.patch.dict(sys.modules, {"psycopg": psycopg}), \
+             mock.patch.dict("os.environ", {"DATABASE_URL": "postgresql://localhost/test"}), \
+             mock.patch.object(sys, "argv", ["-", "7", '["up-a"]', "12000", mode]), \
+             contextlib.redirect_stdout(io.StringIO()):
+            exec(DB_SPEND_SCRIPT, {})
+        return observed["sql"], observed["params"]
+
+    def test_reliability_avoids_metadata_while_quota_keeps_failure_evidence(self):
+        reliability, reliability_params = self.query("reliability")
+        quota, quota_params = self.query("quota")
+        self.assertIn("NULL::jsonb AS metadata", reliability.split("FROM")[0])
+        self.assertNotIn("NULL::jsonb AS metadata", quota.split("FROM")[0])
+        self.assertIn("model_group, metadata, status", quota.split("FROM")[0])
+        self.assertIn("status = 'failure'", quota.split("WHERE")[1])
+        self.assertEqual(reliability_params, [7, ["up-a"], 12000])
+        self.assertEqual(quota_params, reliability_params)
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 

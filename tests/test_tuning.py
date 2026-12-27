@@ -367,10 +367,6 @@ class DeploymentPatchTest(unittest.TestCase):
 
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def failed(code=None, message="", model_id="d1"):
     row = entry(ok=False, model_id=model_id)
     if code is not None or message:
@@ -459,3 +455,7 @@ class LatencyEvidenceTest(unittest.TestCase):
         summary = tuning.summarise(rows)
         self.assertEqual(summary["p50_ms"], 2000)
         self.assertEqual(summary["total"], 50)
+
+
+if __name__ == "__main__":
+    unittest.main()
