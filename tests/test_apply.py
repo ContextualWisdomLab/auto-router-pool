@@ -817,6 +817,45 @@ class ApplyTest(unittest.TestCase):
             self.assertEqual(client.calls, [])
             self.assertTrue(receipt.exists())
 
+    def test_crash_between_the_two_initial_records_never_wedges_later_applies(self):
+        """A crash while publishing the initial records sent no PATCH, so it must not block replay."""
+        change = recovery_change("one", "one-id", 500000, 131072)
+        for crash_at in ("second_record", "second_sync"):
+            with self.subTest(crash_at=crash_at), tempfile.TemporaryDirectory() as tmp:
+                receipt = Path(tmp) / "recovery.json"
+                calls = {"n": 0}
+                real = apply._atomic_record if crash_at == "second_record" else apply._sync_directory
+
+                def crash_second(*args, **kwargs):
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise KeyboardInterrupt("process stopped between initial records")
+                    return real(*args, **kwargs)
+
+                target = "_atomic_record" if crash_at == "second_record" else "_sync_directory"
+                client = RecoveryClient([model("one", 500000)])
+                with mock.patch.object(apply, target, side_effect=crash_second):
+                    with self.assertRaises(KeyboardInterrupt):
+                        apply.apply(client, [change], receipt)
+                self.assertEqual(client.calls, [])
+                # Replay must neither fail nor touch the gateway, then a new batch must apply.
+                apply.apply(client, [], receipt)
+                self.assertEqual(client.calls, [])
+                apply.apply(client, [change], receipt)
+                self.assertEqual(client.rows[0]["model_info"]["max_input_tokens"], 131072)
+                self.assertFalse(receipt.exists())
+
+    def test_existing_receipt_keeps_its_own_progress_when_a_second_write_is_refused(self):
+        change = recovery_change("one", "one-id", 500000, 131072)
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "recovery.json"
+            apply._receipt_write(receipt, [change], attempted=1)
+            progress = receipt.with_name(receipt.name + ".progress")
+            before = (receipt.read_bytes(), progress.read_bytes())
+            with self.assertRaises(FileExistsError):
+                apply._receipt_write(receipt, [change])
+            self.assertEqual((receipt.read_bytes(), progress.read_bytes()), before)
+
     def test_progress_failure_after_first_patch_never_attempts_second(self):
         changes = [recovery_change("one", "one-id", 500000, 131072),
                    recovery_change("two", "two-id", 600000, 262144)]

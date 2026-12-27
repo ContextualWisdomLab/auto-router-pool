@@ -3188,12 +3188,10 @@ def _run_locked(args, settings: Settings) -> int:
             # so the next run retries the deployments that still lack a rate.
             output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
-    except OSError as error:
+    except (OSError, ValueError, RuntimeError) as error:
+        # Once a write was attempted, "rejected" would claim the gateway is untouched.
         result = "apply_incomplete" if writes_started else "rejected"
         print(json.dumps({**output, "result": result, "error": str(error)}, ensure_ascii=False))
-        return 1
-    except (ValueError, RuntimeError) as error:
-        print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
         return 1
 
     clock.mark("routing")

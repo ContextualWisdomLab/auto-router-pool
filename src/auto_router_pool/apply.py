@@ -837,14 +837,24 @@ def _atomic_record(path: Path, value: dict, *, create: bool = False) -> None:
 
 
 def _receipt_write(path, changes: list[dict], *, attempted: int = 0) -> None:
-    """Create immutable intent and a separate initial attempted boundary."""
+    """Create the attempted boundary, then the immutable intent that names it.
+
+    The boundary is published first so a receipt never exists without one: a
+    crash between the two records leaves only a progress file, which no replay
+    reads and the next write replaces. A receipt whose progress is missing
+    therefore means the boundary was lost after a write may have begun, and it
+    still fails closed.
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        # Never replace the progress that bounds a live receipt.
+        raise FileExistsError(target)
     batch = os.urandom(16).hex()
-    _atomic_record(target, {"schema": 2, "batch": batch,
-                            "changes": copy.deepcopy(changes)}, create=True)
     _atomic_record(_progress_path(target), {"schema": 1, "batch": batch,
                                             "attempted": attempted, "phase": "active"})
+    _atomic_record(target, {"schema": 2, "batch": batch,
+                            "changes": copy.deepcopy(changes)}, create=True)
 
 
 def _progress_path(receipt: Path) -> Path:

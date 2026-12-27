@@ -1655,6 +1655,27 @@ class RefreshTest(unittest.TestCase):
         self.assertIn("receipt cleanup failed", report["error"])
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
+    def test_runtime_failure_after_a_write_is_not_reported_as_rejected(self):
+        for error in (RuntimeError("forward patch failed; rollback_incomplete: auto"),
+                      ValueError("registry unavailable")):
+            with self.subTest(error=str(error)):
+                self.patch_count = 0
+
+                def write_then_fail(*args, **kwargs):
+                    self.patch_count += 1
+                    raise error
+                with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+                    code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "apply_incomplete"))
+                self.assertIn(str(error), report["error"])
+                self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_runtime_failure_before_any_write_is_rejected(self):
+        with mock.patch.object(cli, "validate", side_effect=RuntimeError("plan invalid")):
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         for name in ("other", "keep"):
             self.rows.append({"model_name": name, "model_info": {
@@ -1662,11 +1683,14 @@ class RefreshTest(unittest.TestCase):
             }})
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})
         original_state = self.state_path.read_text()
-        for path, flags in (("/router/settings", ()), ("/config/update", ("--watch",))):
+        # The first tick patched the routers before the fallback write failed, so
+        # it is incomplete; the watch tick patches nothing and is a plain rejection.
+        for path, flags, result in (("/router/settings", (), "apply_incomplete"),
+                                    ("/config/update", ("--watch",), "rejected")):
             with self.subTest(path=path):
                 self.fallback_error_at = path
                 code, output = self.refresh("--apply", *flags)
-                self.assertEqual((code, output["result"]), (1, "rejected"))
+                self.assertEqual((code, output["result"]), (1, result))
                 self.assertEqual(self.patch_count, 1)
                 self.assertEqual(self.fallbacks[0], {"auto": ["old"]})
                 self.assertEqual(self.state_path.read_text(), original_state)
