@@ -30,6 +30,7 @@ from . import tool_verify
 from . import parameter_sources
 from . import operator_bans
 from . import quality_evidence
+from . import refusal
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -279,8 +280,10 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue
         # An AA redirect copies its target's variants at resolution time; the
-        # target's own entry is the current one.
-        if isinstance(cache.get(entry.get("resolved_to")), dict):
+        # target's own entry is the current one. Redirects may carry the legacy
+        # ``resolved_to`` mark or the current ``resolved_slug`` mark.
+        if (isinstance(cache.get(entry.get("resolved_to")), dict)
+                or isinstance(cache.get(entry.get("resolved_slug")), dict)):
             continue
         canonical = alias_slugs.get(slug) or slug
         population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
@@ -464,9 +467,9 @@ def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
     )
 
 
-def verification(litellm, rows: list[dict]) -> dict:
+def verification(litellm, rows: list[dict], catalog: dict | None = None) -> dict:
     """Live checks a plan cannot make: dispatch, tier integrity and settings."""
-    routing = routing_check(litellm, routes=recent_routes(litellm))
+    routing = routing_check(litellm, routes=recent_routes(litellm), catalog=catalog)
     tiers = tier_integrity(rows)
     settings_report = tuning.tune(litellm)
     ok = bool(
@@ -1015,6 +1018,32 @@ def parse_args(argv=None):
         "--seed-file", type=Path, default=None,
         help='JSON {"group": "deployment-id"} to unblock for --live-fallbacks',
     )
+    parser.add_argument(
+        "--headroom-check", action="store_true",
+        help="health of every Headroom instance in the Traefik service, the entrypoint and the traffic split",
+    )
+    parser.add_argument(
+        "--headroom-servers", default=None,
+        help="comma separated server URLs for the Headroom service; --apply writes them (rollback: the "
+             "check's rollback_servers)",
+    )
+    parser.add_argument(
+        "--traefik-dynamic", default=None,
+        help="Traefik dynamic file that lists the Headroom servers (env HEADROOM_TRAEFIK_DYNAMIC)",
+    )
+    parser.add_argument("--headroom-service", default="headroom", help="Traefik service and entrypoint name")
+    parser.add_argument(
+        "--headroom-entrypoint", default=None,
+        help="balancer URL (env HEADROOM_ENTRYPOINT; default: the entrypoint in the sibling traefik.yml)",
+    )
+    parser.add_argument(
+        "--headroom-access-log", default=None,
+        help="Traefik access log ('-' for stdin) to measure the per-instance split",
+    )
+    parser.add_argument(
+        "--headroom-settle", type=float, default=5.0,
+        help="seconds to wait for Traefik to reload after --headroom-servers --apply",
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="file with KEY=VALUE secrets")
     parser.add_argument("--home", type=Path, default=None, help="state, cache and backup directory")
     parser.add_argument("--prefix", default="", help="only models whose id starts with this")
@@ -1035,6 +1064,18 @@ def run(args) -> int:
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom runs in its own branch below and returns, so any other job
+        # flag on the same command line would be dropped without a word. Name it
+        # and refuse instead; ``--apply`` is the only flag that belongs to both.
+        other_jobs = sorted(
+            name for name, value in vars(args).items()
+            if value is True and name not in ("apply", "headroom_check")
+        )
+        if other_jobs:
+            print(json.dumps({"error": "headroom_cannot_combine_with_other_jobs", "flags": other_jobs}))
+            return 1
+
     if args.sync_client_catalog:
         # The client catalogue sync ships in this package
         # (``client_catalog.py``). It used to be a loose script under
@@ -1048,6 +1089,29 @@ def run(args) -> int:
         if args.home:
             argv += ["--home", str(args.home)]
         return client_catalog_main(argv)
+
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom needs neither the LiteLLM master key nor the solver: the
+        # balance lives in Traefik. Read-only check/preview stay non-blocking;
+        # --apply holds auto-pool-refresh.lock so two runs cannot rewrite the
+        # Traefik config at the same time.
+        from . import headroom
+
+        if args.headroom_servers is not None and args.apply:
+            # Match the refresh path: hold auto-pool-refresh.lock so two runs
+            # cannot rewrite the Traefik config at the same time, non-blocking
+            # so an apply in flight simply skips this tick instead of hanging.
+            settings.home.mkdir(parents=True, exist_ok=True)
+            lock_path = settings.home / "auto-pool-refresh.lock"
+            lock_path.touch()
+            with lock_path.open("r") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    print(json.dumps({"skipped": "locked", "job": "headroom_servers"}))
+                    return 0
+                return headroom.run(args)
+        return headroom.run(args)
     if args.live_fallbacks:
         # The fallback sanitizer ships in this package (``live.py``). Running it
         # through this flag leaves the host nothing to schedule but one script,
@@ -1084,6 +1148,16 @@ def run(args) -> int:
 def _run_locked(args, settings: Settings) -> int:
     """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
+    pending_path = settings.home / "auto-pool-fallback-pending"
+    recovery_receipt = settings.home / "auto-pool-apply-recovery.json"
+    if args.apply and recovery_receipt.exists():
+        # Recover before planning or any other writes, including empty-plan ticks.
+        try:
+            pending_path.touch()
+            apply_changes(litellm, [], recovery_receipt=recovery_receipt)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(json.dumps({"result": "rejected", "error": str(error)}))
+            return 1
     clock = _Clock()
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
@@ -1589,6 +1663,7 @@ def _run_locked(args, settings: Settings) -> int:
             lambda name: probe(litellm, name), apply=args.apply,
             health=lambda model_id: deployment_health(litellm, model_id),
             in_use=in_use,
+            recovery_path=settings.home / "auto-pool-quarantine-recovery.json",
         )
         if quarantine and args.apply:
             rows = models(litellm)
@@ -2242,14 +2317,14 @@ def _run_locked(args, settings: Settings) -> int:
     if not (premium and primary and budget):
         report = {"error": "insufficient valid candidates", "status": status}
         if args.verify:
-            report["verification"] = verification(litellm, rows)
+            report["verification"] = verification(litellm, rows, catalog=catalog)
         print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = assigned["runner_up"]
     if not runner_up:
         report = {"error": "no runner-up candidate", "status": status}
         if args.verify:
-            report["verification"] = verification(litellm, rows)
+            report["verification"] = verification(litellm, rows, catalog=catalog)
         print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = runner_up[0]
@@ -2328,6 +2403,9 @@ def _run_locked(args, settings: Settings) -> int:
     task_anchors: dict = {}
     task_anchor_gaps: dict[str, list[dict]] = {}
     score_link: dict = {}
+    task_anchors: dict = {}
+    task_anchor_gaps: dict[str, list[dict]] = {}
+    score_link: dict = {}
     merged_survivors = merge_survivors(merged_constructs)
     for router_name in TIER_DIMENSIONS:
         # A merged construct is linked under its survivor, before the ladder is
@@ -2399,6 +2477,12 @@ def _run_locked(args, settings: Settings) -> int:
         # incomplete. derived_tiers checks each tier against its own construct
         # vector and withholds only the tiers whose anchor lacks a required
         # dimension; it must not silently switch those tiers to aggregate AA.
+        # Refusal coordinates are local measurements, not AA evals: attach
+        # them to the security routers' ladders so the membership program
+        # constrains attack and defense tiers on the measured direction.
+        # Unmeasured models gain no coordinate and stay ineligible there.
+        if router_name.startswith("auto-strix"):
+            scaled = refusal.attach(scaled)
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
@@ -2788,7 +2872,7 @@ def _run_locked(args, settings: Settings) -> int:
     changes = plan(
         rows, router_map, default, classifier,
         extras=policies(router_map, unavailable=unavailable),
-        refused=refused_routers, unavailable=unavailable,
+        refused=refused_routers, unavailable=unavailable, catalog=catalog,
     )
     effective_tiers = effective_router_map(rows, changes)
     clock.mark("plan")
@@ -3024,7 +3108,7 @@ def _run_locked(args, settings: Settings) -> int:
         # so this adds the checks a plan cannot make about the live gateway:
         # where a routed request actually lands, whether the tier map is intact,
         # and whether the retry/cooldown/timeout settings still match the logs.
-        live = verification(litellm, rows)
+        live = verification(litellm, rows, catalog=catalog)
         print(json.dumps({
             **summary,
             "result": "verified" if live["ok"] else "verification_failed",
@@ -3081,6 +3165,7 @@ def _run_locked(args, settings: Settings) -> int:
         return 0
 
     output = {**summary, "result": "applied"}
+    writes_started = False
     try:
         # A marker left by an earlier tick means that tick patched the config and
         # could not verify the route. It is read before this tick writes one.
@@ -3098,6 +3183,7 @@ def _run_locked(args, settings: Settings) -> int:
             # skips recovery if a partial limit write fails or re-plan
             # validation rejects after limits have already been written.
             pending_path.touch()
+            writes_started = True
             # Apply deployment limit updates before publishing router configs so
             # LLM classifier selection sees the exact RPM limits that actually
             # succeeded in this run (failed PATCHes never count as live capacity).
@@ -3128,6 +3214,7 @@ def _run_locked(args, settings: Settings) -> int:
                     effective_rows, router_map, default, classifier,
                     extras=policies(router_map, unavailable=unavailable),
                     refused=refused_routers, unavailable=unavailable,
+                    catalog=catalog,
                 )
                 if refused_routers:
                     # The limits are written but the routers are not: keep the
@@ -3152,7 +3239,8 @@ def _run_locked(args, settings: Settings) -> int:
             # Model writes may persist without the fallback update. Mark the
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
-            apply_changes(litellm, changes)
+            writes_started = True
+            apply_changes(litellm, changes, recovery_receipt=recovery_receipt)
             clock.mark("apply")
             # The tier map just changed, so the router's own rpm/tpm must be
             # recomputed over the members now published, not the old map the
@@ -3165,7 +3253,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # Accepted config is not the same as working routing: send one
                 # tiny request per router and confirm it lands on a tier member.
                 output["routing"] = routing_check(
-                    litellm, routes=recent_routes(litellm)
+                    litellm, routes=recent_routes(litellm), catalog=catalog
                 )
         if args.apply and router_limits_pending and not changes:
             post_router = router_metadata_pass(
@@ -3179,15 +3267,17 @@ def _run_locked(args, settings: Settings) -> int:
             # outside the ``changes`` branch too, or the marker would be cleared
             # unverified by a recovery tick that wrote nothing.
             output["routing"] = routing_check(
-                litellm, routes=recent_routes(litellm)
+                litellm, routes=recent_routes(litellm), catalog=catalog
             )
         if args.apply and (output.get("limits") or {}).get("failed"):
             # A refused PATCH is not an applied tick: keep the pending marker
             # so the next run retries the deployments that still lack a rate.
             output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
-    except (ValueError, RuntimeError) as error:
-        print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
+    except (OSError, ValueError, RuntimeError) as error:
+        # Once a write was attempted, "rejected" would claim the gateway is untouched.
+        result = "apply_incomplete" if writes_started else "rejected"
+        print(json.dumps({**output, "result": result, "error": str(error)}, ensure_ascii=False))
         return 1
 
     clock.mark("routing")
