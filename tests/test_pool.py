@@ -529,14 +529,42 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertEqual(note["relaxed"][0]["constraint"], "index_floor")
         self.assertEqual(note["capacity_status"], "unconstrained")
 
-    def test_relaxed_floor_and_relaxed_rpm_are_both_reported(self):
-        low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
+    def test_index_floor_relaxes_before_rpm_and_preserves_the_capacity_bar(self):
+        low_cap = {"low": {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}}
+        high_cap = {"high": {"low": {"index": 20.0, "in": 3.0, "out": 3.0}}}
+        rows = [
+            {"model_name": "low", "model_info": {"id": "d1", "rpm": 1}},
+            {"model_name": "high", "model_info": {"id": "d2", "rpm": 100}},
+        ]
+        model, note = pool.select_classifier(
+            rows, {"low": low_cap["low"], "high": high_cap["high"]}, 30.0,
+            min_rpm=50.0, relax=True,
+        )
+        self.assertEqual(model, "high")
+        self.assertFalse(note["capacity_relaxed"])
+        self.assertEqual(note["relaxed"], [
+            {"constraint": "index_floor", "requested": 30.0, "applied": 20.0}
+        ])
+
+    def test_rpm_relaxes_only_after_index_floor_cannot_be_met_above_demand(self):
+        low_cap = {"low": {"index": 20.0, "in": 0.1, "out": 0.1}}
         rows = [{"model_name": "low", "model_info": {"id": "d", "rpm": 1}}]
-        model, note = pool.select_classifier(rows, {"low": low}, 30.0,
-                                             min_rpm=50.0, relax=True)
+        model, note = pool.select_classifier(
+            rows, {"low": low_cap}, 30.0, min_rpm=50.0, relax=True,
+        )
         self.assertEqual(model, "low")
-        self.assertEqual(note["relaxed_constraint"], "min_rpm")
-        self.assertEqual(note["relaxed"][0]["constraint"], "index_floor")
+        self.assertTrue(note["capacity_relaxed"])
+        self.assertEqual(note["relaxed"], [
+            {"constraint": "min_rpm", "requested": 50.0, "applied": 1.0},
+            {"constraint": "index_floor", "requested": 30.0, "applied": 20.0},
+        ])
+
+    def test_attainable_index_rejects_nonfinite_dimension_measurements(self):
+        candidates = {
+            "broken": {"low": {"index": 90.0, "dims": {"code": float("nan")}}},
+            "valid": {"low": {"index": 20.0, "dims": {"code": 0.8}}},
+        }
+        self.assertEqual(pool._attainable_index([], candidates, (), {"code": 0.7}), 20.0)
 
     def test_unavailable_candidate_cannot_be_the_classifier(self):
         cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}

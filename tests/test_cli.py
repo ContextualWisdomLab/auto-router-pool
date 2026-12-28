@@ -1446,7 +1446,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
         self.assertEqual(output["constraints"], [
             "solver:role_assignment_no_solution:budget",
-            "role:budget:no_admissible_candidate(0/4 admissible;unavailable=4)",
+            "role:budget:no_admissible_candidate(0/4 models admissible;unavailable=4)",
             "relaxation_failed:quality_floors:budget",
         ])
 
@@ -1483,7 +1483,7 @@ class RefreshTest(unittest.TestCase):
                                     "unavailable": 2}},
         }])
         self.assertEqual(constraints, [
-            "role:primary:no_feasible_assignment(2/4 admissible;unavailable=2)"
+            "role:primary:no_feasible_assignment(2/4 models admissible;unavailable=2)"
         ])
 
     def test_role_gap_with_no_admissible_candidate_keeps_specific_reason(self):
@@ -1493,7 +1493,7 @@ class RefreshTest(unittest.TestCase):
                                     "unavailable": 4}},
         }])
         self.assertEqual(constraints, [
-            "role:premium:no_admissible_candidate(0/4 admissible;unavailable=4)"
+            "role:premium:no_admissible_candidate(0/4 models admissible;unavailable=4)"
         ])
 
     def test_infeasible_constraints_helper_is_total_over_odd_input(self):
@@ -1504,8 +1504,10 @@ class RefreshTest(unittest.TestCase):
             ["router:auto:default_violates_hard_rows:no_deployment_evidence"],
         )
         self.assertEqual(cli.infeasible_constraints({
-            "auto": {"reason": "incomplete_task_evidence", "tiers": {"SIMPLE": ["code"]}}
-        }), ["router:auto:incomplete_task_evidence:tier=SIMPLE:['code']"])
+            "auto": {"reason": "incomplete_task_evidence", "tiers": [
+                {"tier": "SIMPLE", "role": "primary", "missing": ["code"]}
+            ]}
+        }), ["router:auto:incomplete_task_evidence:tier=SIMPLE:role=primary:missing=code"])
 
     def test_refused_plan_cannot_be_verified_as_successful_live_routing(self):
         """A healthy incumbent is not evidence that the proposed program solved."""

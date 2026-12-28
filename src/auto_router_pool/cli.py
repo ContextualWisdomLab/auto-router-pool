@@ -1027,6 +1027,20 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _format_refused_tier(tier, value) -> str:
+    """Render task evidence gaps as stable tier/role/construct fields."""
+    if isinstance(value, dict):
+        role = value.get("role")
+        missing = value.get("missing") or []
+        fields = [f"tier={tier}"]
+        if role:
+            fields.append(f"role={role}")
+        if missing:
+            fields.append("missing=" + "+".join(str(item) for item in missing))
+        return ":".join(fields)
+    return f"tier={tier}:{value}"
+
+
 def infeasible_constraints(refused: dict | None = None, role_gaps=None, error=None) -> list[str]:
     """Name every constraint behind a ``routing_plan_infeasible`` record.
 
@@ -1043,20 +1057,20 @@ def infeasible_constraints(refused: dict | None = None, role_gaps=None, error=No
         if gap.get("relaxed") == "infeasible":
             for role, why in sorted((gap.get("barred") or {}).items()):
                 admissible = why.get("admissible", 0)
-                candidates = why.get("candidates", 0)
+                models = why.get("models", why.get("candidates", 0))
                 causes = ",".join(
                     f"{key}={value}" for key, value in sorted(why.items())
-                    if key not in ("candidates", "admissible") and value
+                    if key not in ("models", "candidates", "admissible") and value
                 ) or "none_barred"
                 if admissible == 0:
                     names.append(
                         f"role:{role}:no_admissible_candidate"
-                        f"({admissible}/{candidates} admissible;{causes})"
+                        f"({admissible}/{models} models admissible;{causes})"
                     )
                 else:
                     names.append(
                         f"role:{role}:no_feasible_assignment"
-                        f"({admissible}/{candidates} admissible;{causes})"
+                        f"({admissible}/{models} models admissible;{causes})"
                     )
             for note in gap.get("attempted") or ():
                 names.append(f"relaxation_failed:{note}")
@@ -1068,10 +1082,15 @@ def infeasible_constraints(refused: dict | None = None, role_gaps=None, error=No
             tiers = why.get("tiers")
             if isinstance(tiers, dict):
                 detail_items.extend(
-                    f"tier={tier}:{value}" for tier, value in sorted(tiers.items())
+                    _format_refused_tier(tier, value)
+                    for tier, value in sorted(tiers.items())
                 )
             elif isinstance(tiers, (list, tuple)):
-                detail_items.extend(f"tier={tier}" for tier in tiers)
+                for item in tiers:
+                    if isinstance(item, dict) and item.get("tier"):
+                        detail_items.append(_format_refused_tier(item["tier"], item))
+                    else:
+                        detail_items.append(f"tier={item}")
         detail = ",".join(str(item) for item in detail_items)
         reason = why.get("reason") if isinstance(why, dict) else str(why)
         names.append(f"router:{router}:{reason}" + (f":{detail}" if detail else ""))

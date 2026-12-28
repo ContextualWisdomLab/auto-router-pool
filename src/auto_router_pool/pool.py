@@ -1172,6 +1172,7 @@ def _attainable_index(rows, candidates, unavailable, quality_floors):
         dims = rung.get("dims") or {}
         if any(
             not isinstance(dims.get(key), (int, float)) or isinstance(dims.get(key), bool)
+            or not math.isfinite(float(dims[key]))
             or float(dims[key]) < float(level)
             for key, level in quality_floors.items() if key != "index"
         ):
@@ -1333,8 +1334,10 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             cap = group_rpm_capacity(rows, name, cooled_ids=cooled_ids)
             if cap is not None and cap < demand:
                 capacity_banned.add(name)
+        floor_relaxed: list | None = [] if relax else None
         solved = _solve_serving_quality(
-            rows, candidates, capacity_banned, quality_floors, floor=floor, vision=vision,
+            rows, candidates, capacity_banned, quality_floors, floor=floor,
+            vision=vision, relaxed=floor_relaxed,
         )
         if solved is not None:
             model = solved[0]
@@ -1344,8 +1347,11 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                 "capacity_rpm": None if cap is None else round(cap, 2),
                 "capacity_status": "unbounded" if cap is None else "satisfied",
                 "capacity_relaxed": False,
+                **({"relaxed": floor_relaxed} if floor_relaxed else {}),
             }
-        floor_relaxed: list | None = [] if relax else None
+        # Only after proving there is no floor-feasible candidate above demand
+        # may the LP drop the RPM bar. Keep this second relaxation explicit.
+        floor_relaxed = [] if relax else None
         relaxed = _solve_serving_quality(
             rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
             relaxed=floor_relaxed,
@@ -1356,13 +1362,18 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             if model is None
             else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
         )
+        relaxations = []
+        if model is not None:
+            relaxations.append({"constraint": "min_rpm", "requested": round(demand, 2),
+                                "applied": None if cap is None else round(cap, 2)})
+        relaxations.extend(floor_relaxed or [])
         return model, {
             "required_rpm": round(demand, 2),
             "capacity_rpm": None if cap is None else round(cap, 2),
             "capacity_status": "infeasible" if model is None else "relaxed",
             "capacity_relaxed": True,
             "relaxed_constraint": "min_rpm",
-            **({"relaxed": floor_relaxed} if floor_relaxed else {}),
+            **({"relaxed": relaxations} if relaxations else {}),
         }
     floor_relaxed = [] if relax else None
     solved = _solve_serving_quality(
