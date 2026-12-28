@@ -1148,6 +1148,16 @@ def run(args) -> int:
 def _run_locked(args, settings: Settings) -> int:
     """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
+    pending_path = settings.home / "auto-pool-fallback-pending"
+    recovery_receipt = settings.home / "auto-pool-apply-recovery.json"
+    if args.apply and recovery_receipt.exists():
+        # Recover before planning or any other writes, including empty-plan ticks.
+        try:
+            pending_path.touch()
+            apply_changes(litellm, [], recovery_receipt=recovery_receipt)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(json.dumps({"result": "rejected", "error": str(error)}))
+            return 1
     clock = _Clock()
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
@@ -3155,6 +3165,7 @@ def _run_locked(args, settings: Settings) -> int:
         return 0
 
     output = {**summary, "result": "applied"}
+    writes_started = False
     try:
         # A marker left by an earlier tick means that tick patched the config and
         # could not verify the route. It is read before this tick writes one.
@@ -3172,6 +3183,7 @@ def _run_locked(args, settings: Settings) -> int:
             # skips recovery if a partial limit write fails or re-plan
             # validation rejects after limits have already been written.
             pending_path.touch()
+            writes_started = True
             # Apply deployment limit updates before publishing router configs so
             # LLM classifier selection sees the exact RPM limits that actually
             # succeeded in this run (failed PATCHes never count as live capacity).
@@ -3227,7 +3239,8 @@ def _run_locked(args, settings: Settings) -> int:
             # Model writes may persist without the fallback update. Mark the
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
-            apply_changes(litellm, changes)
+            writes_started = True
+            apply_changes(litellm, changes, recovery_receipt=recovery_receipt)
             clock.mark("apply")
             # The tier map just changed, so the router's own rpm/tpm must be
             # recomputed over the members now published, not the old map the
@@ -3261,8 +3274,10 @@ def _run_locked(args, settings: Settings) -> int:
             # so the next run retries the deployments that still lack a rate.
             output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
-    except (ValueError, RuntimeError) as error:
-        print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
+    except (OSError, ValueError, RuntimeError) as error:
+        # Once a write was attempted, "rejected" would claim the gateway is untouched.
+        result = "apply_incomplete" if writes_started else "rejected"
+        print(json.dumps({**output, "result": result, "error": str(error)}, ensure_ascii=False))
         return 1
 
     clock.mark("routing")

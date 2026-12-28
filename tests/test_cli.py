@@ -1666,6 +1666,129 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, report["result"]), (1, "routing_failed"))
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
+    def test_apply_recovers_receipt_even_with_an_empty_plan(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }], attempted=1)
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        with mock.patch.object(cli, "plan", return_value=[]), \
+                mock.patch.object(cli, "routing_check", return_value={"ok": True}):
+            code, _ = self.refresh()
+            self.assertEqual(code, 0)
+            self.assertEqual(self.patch_count, 0)
+            self.assertEqual(receipt_path.read_bytes(), original_receipt)
+            self.assertTrue(pending_path.exists())
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["changed"]), (0, 0))
+        self.assertEqual(self.patch_count, 1)
+        self.assertEqual(self.router["model_info"]["max_input_tokens"], 400000)
+        self.assertFalse(receipt_path.exists())
+        self.assertFalse(pending_path.exists())
+
+    def test_malformed_receipts_reject_before_planning(self):
+        receipt = self.home / "auto-pool-apply-recovery.json"
+        for value in ([], None, {}, {"schema": 1, "changes": []},
+                      {"schema": 1, "changes": [{}]},
+                      {"schema": 1, "changes": [{"id": "auto"}]},
+                      {"schema": 2, "changes": []}):
+            with self.subTest(value=value), mock.patch.object(cli, "plan") as plan:
+                receipt.write_text(json.dumps(value))
+                code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "rejected"))
+                self.assertIn("invalid recovery receipt", report["error"])
+                plan.assert_not_called()
+                self.assertEqual(self.patch_count, 0)
+                self.assertEqual(json.loads(receipt.read_text()), value)
+
+    def test_legacy_receipt_fails_closed_without_a_progress_boundary(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        old = {"schema": 1, "changes": [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }]}
+        receipt_path.write_text(json.dumps(old))
+        self.router["model_info"]["max_input_tokens"] = 123
+        with mock.patch.object(cli, "plan") as plan:
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertIn("legacy recovery receipt", report["error"])
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(json.loads(receipt_path.read_text()), old)
+        plan.assert_not_called()
+
+    def test_failed_receipt_recovery_preserves_pending_marker_and_aborts(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }], attempted=1)
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        cli.save_state(self.state_path, "old-fingerprint", {})
+        original_state = self.state_path.read_bytes()
+        with mock.patch.object(self, "patch", return_value={"error_status": 503}) as patch, \
+                mock.patch.object(cli, "plan", return_value=[]) as plan:
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertEqual(report["error"], "recovery_incomplete: auto")
+        patch.assert_called_once()
+        plan.assert_not_called()
+        self.assertEqual(receipt_path.read_bytes(), original_receipt)
+        self.assertTrue(pending_path.exists())
+        self.assertEqual(self.state_path.read_bytes(), original_state)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+
+    def test_local_io_failure_before_writes_is_rejected(self):
+        with mock.patch.object(cli, "backup", side_effect=OSError("disk full")):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "rejected")
+        self.assertEqual(self.patch_count, 0)
+
+    def test_local_io_failure_after_a_write_is_not_reported_as_rejected(self):
+        def write_then_fail(*args, **kwargs):
+            self.patch_count += 1
+            raise OSError("receipt cleanup failed")
+        with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "apply_incomplete")
+        self.assertIn("receipt cleanup failed", report["error"])
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_runtime_failure_after_a_write_is_not_reported_as_rejected(self):
+        for error in (RuntimeError("forward patch failed; rollback_incomplete: auto"),
+                      ValueError("registry unavailable")):
+            with self.subTest(error=str(error)):
+                self.patch_count = 0
+
+                def write_then_fail(*args, **kwargs):
+                    self.patch_count += 1
+                    raise error
+                with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+                    code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "apply_incomplete"))
+                self.assertIn(str(error), report["error"])
+                self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_runtime_failure_before_any_write_is_rejected(self):
+        with mock.patch.object(cli, "validate", side_effect=RuntimeError("plan invalid")):
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         for name in ("other", "keep"):
             self.rows.append({"model_name": name, "model_info": {
@@ -1673,11 +1796,14 @@ class RefreshTest(unittest.TestCase):
             }})
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})
         original_state = self.state_path.read_text()
-        for path, flags in (("/router/settings", ()), ("/config/update", ("--watch",))):
+        # The first tick patched the routers before the fallback write failed, so
+        # it is incomplete; the watch tick patches nothing and is a plain rejection.
+        for path, flags, result in (("/router/settings", (), "apply_incomplete"),
+                                    ("/config/update", ("--watch",), "rejected")):
             with self.subTest(path=path):
                 self.fallback_error_at = path
                 code, output = self.refresh("--apply", *flags)
-                self.assertEqual((code, output["result"]), (1, "rejected"))
+                self.assertEqual((code, output["result"]), (1, result))
                 self.assertEqual(self.patch_count, 1)
                 self.assertEqual(self.fallbacks[0], {"auto": ["old"]})
                 self.assertEqual(self.state_path.read_text(), original_state)
