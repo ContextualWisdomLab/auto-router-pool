@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
+from fractions import Fraction
 
 
 class PromotionError(ValueError):
@@ -51,7 +53,13 @@ def config_digest(config) -> str:
 
 
 def validate_plan(plan: dict) -> dict:
-    """Refuse a plan that cannot be audited or rolled back."""
+    """Refuse a plan that cannot be audited or rolled back.
+
+    ``promoted_at`` must be an unambiguous instant (an ISO timestamp with a
+    UTC offset). The scheduled readback compares every receipt against it, so a
+    plan whose start cannot be read is refused here, before ``promote`` reads or
+    writes anything, rather than being published and then failing its proof.
+    """
     if not isinstance(plan, dict):
         raise PromotionError("plan_not_an_object")
     missing = [name for name in PLAN_FIELDS if not plan.get(name)]
@@ -60,6 +68,10 @@ def validate_plan(plan: dict) -> dict:
     missing = [name for name in STOP_FIELDS if name not in plan["stop"]]
     if missing:
         raise PromotionError("stop_missing:" + ",".join(missing))
+    try:
+        _instant(plan["promoted_at"])
+    except (ValueError, OverflowError):
+        raise PromotionError("promotion_start_invalid") from None
     if plan["revision"] == plan["incumbent_revision"]:
         raise PromotionError("revision_not_forward")
     if plan["config_digest"] == plan["incumbent_config_digest"]:
@@ -145,9 +157,66 @@ def promote(client, plan: dict, read, write, restore) -> dict:
     }
 
 
-def _utc(value: str) -> datetime:
-    """Parse an ISO timestamp, accepting a trailing Z as the UTC offset."""
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+# The fraction belongs to the time of day: ``HH:MM:SS`` must follow the date-time
+# separator. A character before ``HH`` that is a sign or a digit means the
+# ``HH:MM:SS`` is a UTC offset (``+01:00:00``), whose fraction is not accepted.
+_FRACTION = re.compile(r"(?<=[^-+0-9][0-9]{2}:[0-9]{2}:[0-9]{2})[.,]([0-9]+)")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+# Failure causes in the one order a receipt reports them, so a reason string
+# never depends on which check ran first or on input order.
+_PROBLEM_ORDER = ("exit_status", "revision", "applied_digest", "readback_digest")
+
+
+def _instant(value) -> Fraction:
+    """Parse an unambiguous timestamp to exact UTC seconds since the epoch.
+
+    The fractional second is read from the text as a rational number instead of
+    being handed to ``datetime.fromisoformat``: that parser accepts seven or more
+    fractional digits only from Python 3.11 and then truncates them to
+    microseconds, so ``.0000001Z`` and ``.0000009Z`` collapsed to one instant on
+    3.11+ and were refused on 3.10. Parsing the fraction here makes the order of
+    two starts, and their order against ``promoted_at``, identical on every
+    supported Python. The accepted grammar is an ISO date and time, an optional
+    fraction of the time-of-day second (``.`` or ``,`` and digits, extended
+    ``HH:MM:SS.f`` only), and a UTC offset that is ``Z`` or ``+/-HH:MM`` with
+    optional whole ``:SS``. A fraction of the offset (``+01:00:00.5``) is not
+    read as a fraction of the time, which would shift the instant by the offset's
+    seconds; it is refused. A missing value, a missing UTC offset, or a fraction
+    in any other position raises ``ValueError``.
+    """
+    if not isinstance(value, str):
+        raise ValueError("timestamp_missing")
+    fraction = Fraction(0)
+    match = _FRACTION.search(value)
+    if match:
+        digits = match.group(1)
+        fraction = Fraction(int(digits), 10 ** len(digits))
+        value = value[:match.start()] + value[match.end():]
+    if re.search(r"[.,]", value):
+        raise ValueError("timestamp_fraction_unsupported")
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(value)
+    if parsed.utcoffset() is None:
+        raise ValueError("timestamp_missing_timezone")
+    delta = parsed.astimezone(timezone.utc) - _EPOCH
+    return Fraction(delta.days * 86400 + delta.seconds) + fraction
+
+
+def _problems(item: dict, plan: dict) -> list[str]:
+    """Why one scheduled receipt does not prove the reviewed plan, in fixed order."""
+    failed = {
+        "exit_status": item.get("exit_status") != 0,
+        "revision": item.get("revision") != plan["revision"],
+        "applied_digest": item.get("applied_digest") != plan["config_digest"],
+        "readback_digest": item.get("readback_digest") != plan["config_digest"],
+    }
+    return [name for name in _PROBLEM_ORDER if failed[name]]
+
+
+def _receipt_key(item: dict) -> str:
+    """A stable text key for a receipt, so choosing among equals ignores input order."""
+    return json.dumps(item, sort_keys=True, default=repr, ensure_ascii=False)
 
 
 def scheduled_receipt(receipts, plan: dict) -> dict:
@@ -157,33 +226,61 @@ def scheduled_receipt(receipts, plan: dict) -> dict:
     are not this receipt. The next scheduled run is the one that proves the
     default branch was actually loaded, so the caller does not force-run the
     scheduler to manufacture evidence.
+
+    Receipts are ordered by their exact started instant (see ``_instant``). A
+    scheduled row that is not an object, or whose start cannot be read, fails
+    closed (``scheduled_receipt_invalid`` / ``scheduled_start_invalid``): it
+    could be the earliest run, so a later success must not hide it.
+
+    Several scheduled runs can share the earliest instant, and then time cannot
+    tell them apart, so the result must not depend on input order:
+
+    * all of them prove the plan: verified, reporting the receipt with the
+      smallest stable key;
+    * none does: not verified, ``reason`` is every distinct cause joined by
+      ``+`` in fixed order, and no receipt is selected;
+    * they disagree: not verified with ``equal_earliest_conflict`` and no
+      receipt is selected.
     """
     validate_plan(plan)
-    promoted = _utc(plan["promoted_at"])
-    ordered = sorted(
-        (item for item in receipts or () if item.get("trigger") == "schedule"),
-        key=lambda item: item.get("started_at") or "",
-    )
-    for item in ordered:
-        if not item.get("started_at"):
+    promoted = _instant(plan["promoted_at"])
+    eligible = []
+    try:
+        rows = iter(() if receipts is None else receipts)
+    except TypeError:
+        return {"verified": False, "reason": "scheduled_receipt_invalid",
+                "receipt": None}
+    for item in rows:
+        if not isinstance(item, dict):
+            return {"verified": False, "reason": "scheduled_receipt_invalid",
+                    "receipt": None}
+        if item.get("trigger") != "schedule":
             continue
-        if _utc(item["started_at"]) < promoted:
-            continue
-        problems = []
-        if item.get("exit_status") != 0:
-            problems.append("exit_status")
-        if item.get("revision") != plan["revision"]:
-            problems.append("revision")
-        if item.get("applied_digest") != plan["config_digest"]:
-            problems.append("applied_digest")
-        if item.get("readback_digest") != plan["config_digest"]:
-            problems.append("readback_digest")
-        return {
-            "verified": not problems,
-            "reason": "ok" if not problems else "+".join(problems),
-            "receipt": item,
-        }
-    return {"verified": False, "reason": "no_scheduled_run", "receipt": None}
+        try:
+            started = _instant(item.get("started_at"))
+        except (ValueError, OverflowError):
+            return {"verified": False, "reason": "scheduled_start_invalid",
+                    "receipt": None}
+        if started >= promoted:
+            eligible.append((started, item))
+    if not eligible:
+        return {"verified": False, "reason": "no_scheduled_run", "receipt": None}
+    earliest = min(started for started, _ in eligible)
+    group = [item for started, item in eligible if started == earliest]
+    causes = [_problems(item, plan) for item in group]
+    if not any(causes):
+        return {"verified": True, "reason": "ok",
+                "receipt": min(group, key=_receipt_key)}
+    if len(group) == 1:
+        return {"verified": False, "reason": "+".join(causes[0]),
+                "receipt": group[0]}
+    if all(causes):
+        union = {name for cause in causes for name in cause}
+        return {"verified": False,
+                "reason": "+".join(n for n in _PROBLEM_ORDER if n in union),
+                "receipt": None}
+    return {"verified": False, "reason": "equal_earliest_conflict",
+            "receipt": None}
 
 
 def cohort_decision(metrics: dict, stop: dict) -> dict:
