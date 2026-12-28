@@ -648,6 +648,41 @@ class RemovalTest(unittest.TestCase):
             self.assertIn("id-sibling", pending)
             self.assertEqual(catalog.load_removed(home), {})
 
+    def test_a_still_listed_delete_with_uncertain_cleanup_is_not_reported_removed(self):
+        class StillPresent(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{"model_name": "gone", "model_info": {
+                    "id": "id-gone", "mode": "chat",
+                }}]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        write = catalog.jsonstore.write_atomic
+
+        def fail_intent_clear(path, payload):
+            if path.name == catalog.PENDING_REMOVALS_FILE and not payload:
+                return False
+            return write(path, payload)
+
+        gateway = StillPresent()
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(catalog, "_catalog_snapshot",
+                                  return_value=({"gone"}, {"gone": entry("gone")})), \
+                mock.patch.object(catalog.jsonstore, "write_atomic", side_effect=fail_intent_clear):
+            home = Path(directory)
+            report = catalog.sync(gateway, [], home, apply=True)
+            self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), gateway.calls)
+            self.assertIn("id-gone", catalog.load_pending_removals(home))
+            self.assertEqual(catalog.load_removed(home), {})
+            self.assertEqual(report["error"], "removal_reconciliation_failed")
+            self.assertEqual(report["removed"], [])
+            receipt = report["actions"][-1]
+            self.assertEqual(receipt["action"], "remove_failed")
+            self.assertEqual(receipt["detail"], "removal_intent_unconfirmed")
+            self.assertEqual(receipt["affected"], [{"group": "gone", "deployment": "id-gone"}])
+
     def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
         class Busy(FakeClient):
             def get(self, path, timeout=None):

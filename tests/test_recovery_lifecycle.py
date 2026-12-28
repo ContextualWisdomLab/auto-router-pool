@@ -15,7 +15,10 @@ The fake gateway models the LiteLLM behaviour the live registry showed on
 The upstream recovers at a fixed time on a fake clock.
 """
 import copy
+from http.client import IncompleteRead
+from json import JSONDecodeError
 import unittest
+from unittest.mock import patch
 
 from auto_router_pool import pool, quarantine
 from auto_router_pool.client import deployment_health_detail, verify_deployment
@@ -227,32 +230,42 @@ class RecoveredProviderReturnsTest(unittest.TestCase):
         self.assertEqual(run_sweep(self.gateway, self.clock), [])
         self.assertEqual(self.gateway.writes, [])
 
-    def test_a_verify_transport_exception_restores_the_block(self):
-        # A truncated or non-JSON answer raises inside verify_deployment; the
-        # sweep must re-block anyway instead of leaving an unproven deployment
-        # routable (client.request_with_headers can raise ValueError and
-        # http.client.IncompleteRead on such answers).
-        self.clock.now = 200.0
-        def broken_verify(deployment):
-            raise ValueError("Expecting value: line 1 column 1")
-        actions = quarantine.cliproxy_recovery_sweep(
-            self.gateway, self.gateway.rows(),
-            lambda deployment: deployment_health_detail(self.gateway, deployment),
-            retired=set({"claude-fable-5"}),
-            direct_verify=broken_verify,
-            sleep=self.clock.sleep, apply=True, workers=1,
-        )
-        self.assertEqual(
-            [(a["action"], a["reason"]) for a in actions],
-            [("kept", "direct_verify_error:ValueError")],
-        )
-        info = self.gateway.deployments["cp-fable"]["model_info"]
-        self.assertTrue(info["blocked"])
-        self.assertTrue(info[quarantine.MARKER])
-        self.assertEqual(
-            [path for path, _ in self.gateway.writes],
-            ["/model/unblock", "/model/block"],
-        )
+    def test_a_verify_transport_exception_restores_the_block_and_continues(self):
+        for error, reload_lag in (
+            (JSONDecodeError("Expecting value", "<html>", 0), 0.0),
+            (IncompleteRead(b"{", 1), 1.2),
+        ):
+            with self.subTest(error=type(error).__name__, reload_lag=reload_lag):
+                gateway = FakeGateway(self.clock, recovers_at=0.0, reload_lag=reload_lag)
+                for deployment in ("failing", "healthy"):
+                    gateway.add(deployment, deployment, f"openai/{deployment}",
+                                blocked=True, **{quarantine.MARKER: True})
+                send = gateway.post_with_headers
+
+                def broken_response(path, body, timeout=None):
+                    payload, headers = send(path, body, timeout)
+                    if body["model"] == "failing" and payload.get("choices"):
+                        raise error
+                    return payload, headers
+
+                with patch.object(gateway, "post_with_headers", side_effect=broken_response):
+                    actions = run_sweep(gateway, self.clock)
+
+                self.assertEqual(
+                    [(a["deployment"], a["action"], a["reason"]) for a in actions],
+                    [("failing", "kept", f"direct_verify_error:{type(error).__name__}"),
+                     ("healthy", "unblocked", "exact_deployment_verified")],
+                )
+                self.assertEqual(gateway.writes, [
+                    ("/model/unblock", "failing"), ("/model/block", "failing"),
+                    ("/model/unblock", "healthy"), ("PATCH", "healthy"),
+                ])
+                failing = gateway.deployments["failing"]["model_info"]
+                self.assertTrue(failing["blocked"])
+                self.assertTrue(failing[quarantine.MARKER])
+                healthy = gateway.deployments["healthy"]["model_info"]
+                self.assertFalse(healthy["blocked"])
+                self.assertFalse(healthy[quarantine.MARKER])
 
     def test_a_readback_exception_restores_the_block(self):
         # /model/info also decodes JSON: an exception during the marker or

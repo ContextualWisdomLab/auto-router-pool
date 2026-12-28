@@ -1197,21 +1197,19 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
                 continue
             removed = remove_deployment(client, row, "discovery_404")
             if removed.get("action") == "removed":
-                # The delete was accepted, so the group is reported as removed
-                # whatever the readback says; an unreadable registry only means
-                # the pending intent stays for the next run to settle.
                 try:
                     readback = client.get("/model/info")
                 except (OSError, RuntimeError):
                     readback = None
                 present = registry_ids(readback)
                 if present is None:
+                    # An unreadable registry leaves the intent for reconciliation.
                     removed["detail"] = "remove_readback_unavailable"
                     removed["affected"] = [{"group": name, "deployment": str(identifier)}]
                 elif str(identifier) in present:
-                    # The delete was accepted but a replica still exposes the
-                    # deployment. It is not a confirmed withdrawal; clear the
-                    # intent so discovery can retry instead of hiding the group.
+                    # A listed deployment is not a withdrawal, even if the
+                    # intent cleanup fails. Clear only this deployment's intent.
+                    removed["action"] = "remove_failed"
                     try:
                         pending = load_pending_removals(home)
                         pending.pop(str(identifier), None)
