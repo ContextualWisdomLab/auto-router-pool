@@ -1766,5 +1766,27 @@ class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
         self.assert_borrower_retained(assigned)
 
 
+class EffortMixtureTest(unittest.TestCase):
+    VARIANTS = {
+        "low": {"index": 40.0, "in": 1.0, "out": 1.0},
+        "high": {"index": 60.0, "in": 1.0, "out": 9.0},
+    }
+
+    def test_floor_between_rungs_mixes_adjacent_rungs(self):
+        mixture = assign.effort_mixture(self.VARIANTS, 50.0)
+        self.assertEqual([effort for effort, _ in mixture], ["low", "high"])
+        weights = dict(mixture)
+        self.assertAlmostEqual(weights["low"], 0.5)
+        self.assertAlmostEqual(weights["high"], 0.5)
+
+    def test_floor_at_a_rung_uses_that_rung_alone(self):
+        self.assertEqual(
+            assign.effort_mixture(self.VARIANTS, 40.0), [("low", 1.0)]
+        )
+
+    def test_floor_above_every_rung_is_none(self):
+        self.assertIsNone(assign.effort_mixture(self.VARIANTS, 61.0))
+
+
 if __name__ == "__main__":
     unittest.main()
