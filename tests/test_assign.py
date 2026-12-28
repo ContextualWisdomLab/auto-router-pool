@@ -1840,11 +1840,16 @@ class VectorOnlyRequiredRoleConstructsTest(unittest.TestCase):
                         assign.roles(roster, required_constructs=('code', 'agentic'))
                     solve.assert_not_called()
 
-    def test_vector_only_rungs_do_not_change_legacy_role_assignment(self):
+    def test_vector_only_rungs_are_measured_for_role_assignment(self):
+        # ADR 0026: a construct vector is a measurement even without an
+        # aggregate index. Discarding it as unrated is what left one indexed
+        # model holding every role on 2026-12-28.
         roster = {
             'vector': {'max': {'in': 1, 'out': 1, 'dims': {'code': 99, 'agentic': 99}}},
         }
-        self.assertEqual(set(assign.roles(roster).values()), {None})
+        plans = assign.roles(roster)
+        self.assertTrue(all(value and value[0] == 'vector'
+                            for value in plans.values()))
 
 class IndexlessTaskMembersTest(unittest.TestCase):
     def test_members_admits_indexless_task_scored_model_to_task_tier(self):
@@ -1931,7 +1936,7 @@ class IndexlessTaskMembersTest(unittest.TestCase):
         rejected = {item["model"]: item for item in report if not item["admitted"]}
         self.assertIn("price", rejected["unpriced-paid"]["missing"])
 
-    def test_place_excludes_indexless_rungs_from_mixed_ladder(self):
+    def test_place_admits_indexless_rung_on_construct_dimensions(self):
         ladders = {
             "mixed": {
                 "high": {"index": 50.0, "in": 2.0, "out": 2.0, "dims": {"instruction": 70.0}},
@@ -1939,7 +1944,10 @@ class IndexlessTaskMembersTest(unittest.TestCase):
             }
         }
         placed = assign.place(["mixed"], ladders)
-        self.assertEqual(placed["entries"], [("mixed", "high", 50.0)])
+        # Both rungs measure instruction 70. The indexless rung is measured
+        # on that construct and cheaper, so frontier placement keeps it
+        # instead of discarding it for lacking an aggregate index.
+        self.assertEqual(placed["entries"], [("mixed", "low", None)])
 
     def test_members_and_place_reject_unpriced_indexed_model_unless_free(self):
         mix = {"in": 1.0, "out": 0.5}

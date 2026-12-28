@@ -30,6 +30,17 @@ is measured it is ineligible (``None``), because an unmeasured quota passing
 as unlimited is exactly how a subscription gets spent blind. A model absent
 from the map is not quota-governed at all (metered API pricing already
 charges it) and keeps multiplier 1.
+
+A free deployment is quota-governed by its free tier even when no probe can
+read the remaining share. On 2026-12-28 a free model with an unmeasured quota
+kept multiplier 1, led every fallback list as free, and took every tier while
+its measured capacity was a fraction of the classifier demand. Free models
+therefore enter the same compilation: an unmeasured free quota is charged
+the largest measured scarcity in the pool, and when the caller measured the
+demand against the free deployment's bounded capacity, at least that
+demand-to-capacity ratio. When neither measurement exists the free model is
+ineligible for a priced role rather than assumed unlimited, exactly like an
+unmeasured subscription.
 """
 
 from __future__ import annotations
@@ -93,13 +104,29 @@ def scarcity_map(readings: dict, now: float | None = None) -> dict:
     return compile_scarcity(measured, (readings or {}).keys())
 
 
-def compile_scarcity(measured: dict, governed) -> dict:
+def compile_scarcity(measured: dict, governed, free=(),
+                     demand_ratios: dict | None = None) -> dict:
     """Apply the unmeasured rule to already-compiled multipliers.
 
     ``measured`` maps a governed model to its scarcity; every name in
     ``governed`` appears in the result, unmeasured ones at the largest
-    measured scarcity, or ``None`` when nothing was measured.
+    measured scarcity, or ``None`` when nothing was measured. ``free`` names
+    free-tier models whose quota no probe measured: they are governed by
+    that unmeasured quota and take the same fallback, raised to their
+    measured demand-to-capacity ratio when the caller supplied one. A free
+    model that already has a measured scarcity keeps it.
     """
     finite = [value for value in measured.values() if math.isfinite(value)]
     fallback = max(finite) if finite else None
-    return {name: measured.get(name, fallback) for name in governed}
+    out = {name: measured.get(name, fallback) for name in governed}
+    for name in free or ():
+        if name in measured:
+            out[name] = measured[name]
+            continue
+        ratio = (demand_ratios or {}).get(name)
+        candidates = [value for value in (fallback, ratio)
+                      if isinstance(value, (int, float))
+                      and not isinstance(value, bool)
+                      and math.isfinite(float(value))]
+        out[name] = max(candidates) if candidates else None
+    return out

@@ -123,6 +123,7 @@ from .pool import (
     flaky_deployments,
     free_gaps,
     free_models,
+    group_rpm_capacity,
     group_state,
     input_window,
     live_units,
@@ -163,7 +164,8 @@ from .registry import ensure_guests, load_guests, registered
 from .tiers import (
     FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
     T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
-    enforced_contract, member_name, policies, publishable, redundant, routers,
+    enforced_contract, fill_missing_tiers, member_name, policies, publishable,
+    redundant, routers,
     survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
@@ -768,7 +770,8 @@ def cliproxy_oauth_exhausted_ids(
 
 
 
-def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None) -> dict:
+def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
+                   free=(), demand_rpm=None) -> dict:
     """``{group: scarcity | None}`` for quota-governed CLIProxy groups.
 
     The reading is the live OAuth probe's remaining share and reset clock
@@ -779,14 +782,18 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None) -> 
     proxy can serve from any credential -- and within an account the
     tightest window governs. A provider with accounts the probe could not
     read yields ``None`` (unmeasured, never unlimited); a provider with no
-    account at all governs nothing.
+    account at all governs nothing. Free-tier groups in ``free`` are governed
+    by their unmeasured free quota on the same terms, raised to the measured
+    demand-to-capacity ratio when ``demand_rpm`` and a bounded deployment
+    capacity are both known.
     """
     from .limits import is_router
     from .quota import QuotaReading, compile_scarcity, scarcity
     from .quarantine import _claude_window_applies
 
     if not isinstance(quotas, dict) or not isinstance(owners, dict):
-        return {}
+        quotas = quotas if isinstance(quotas, dict) else {}
+        owners = owners if isinstance(owners, dict) else {}
     credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
     alias_names = set(aliases or ())
     routers = {str(row.get("model_name")) for row in rows if is_router(row)}
@@ -848,7 +855,15 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None) -> 
                 best = tightest if best is None else min(best, tightest)
         if best is not None:
             measured[group] = best
-    return compile_scarcity(measured, governed_names)
+    demand_ratios = {}
+    if isinstance(demand_rpm, (int, float)) and demand_rpm > 0:
+        for name in free or ():
+            capacity = group_rpm_capacity(rows, name)
+            if capacity is not None and capacity > 0:
+                demand_ratios[name] = float(demand_rpm) / float(capacity)
+    return compile_scarcity(
+        measured, governed_names, free=free, demand_ratios=demand_ratios
+    )
 
 
 OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
@@ -2753,8 +2768,38 @@ def _run_locked(args, settings: Settings) -> int:
     # keeps off the general routers entirely. A group with no such failure has
     # no reading and is never punished for it.
     provider_risk = provider_risk_from_quota(effort_calibration, rows, aliases=group_aliases)
-    quota = quota_scarcity(rows, oauth_probe_status.get('quotas'),
-                           oauth_probe_status.get('owners'), aliases=group_aliases)
+    # Free deployments are governed by their unmeasured free quota. The free
+    # set is read before the role program, not after it, so an unmeasured
+    # free model cannot win every role at multiplier 1 and only then be
+    # reported as free. Demand is the measured router peak the classifier
+    # and the tiers must sustain.
+    early_free = measured_pricing(rows, observed_usage, base_models)["free"]
+    quota = quota_scarcity(
+        rows, oauth_probe_status.get('quotas'),
+        oauth_probe_status.get('owners'), aliases=group_aliases,
+        free=early_free,
+        demand_rpm=classifier_demand_rpm(measured_limits, router_names),
+    )
+    # The full measured population the anchor ranks belong to: every model
+    # the benchmark cache measured, linked on the same construct scale as
+    # the candidates, whether or not it can answer this tick. Availability
+    # decides who may be chosen. It must not redefine the floors.
+    linked_population = link(population, role_dimensions, base_form, population)
+    anchor_ladders = {
+        name: {
+            effort: {
+                **entry,
+                **(
+                    {"dims": linked_population[name][effort]["dims"]}
+                    if effort in linked_population.get(name, {})
+                    and linked_population[name][effort].get("dims")
+                    else {}
+                ),
+            }
+            for effort, entry in variants.items()
+        }
+        for name, variants in population.items()
+    }
     # Verified tool support is a 0/1 row of the role program, not a pre-filter:
     # a cheaper model that failed (or never ran) the round-trip cannot take a
     # tool-required role. ``None`` marks an unmeasured group so it is banned
@@ -2796,6 +2841,7 @@ def _run_locked(args, settings: Settings) -> int:
             quota=quota,
             unavailable=unavailable,
             anchors_out=role_anchors,
+            anchor_ladders=anchor_ladders,
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
@@ -2811,23 +2857,43 @@ def _run_locked(args, settings: Settings) -> int:
         role: (value[0] if value else None) for role, value in assigned.items()
     }
     previous_tiers = state.get("tiers") or {}
-    premium = assigned["premium"]
-    primary = assigned["primary"]
-    budget = assigned["budget"]
-    if not (premium and primary and budget):
-        report = {"error": "insufficient valid candidates", "status": status}
+    # A partial assignment publishes a partial plan. Refusing the whole tick
+    # because one role could not be filled kept the previous live map in
+    # place, and on 2026-12-28 that map was one model on every tier. Seed
+    # names for a missing role come from the nearest filled role so tier
+    # construction can run; the floors and the partial fill below use only
+    # the roles the program actually solved, and the gap record names the
+    # missing roles.
+    filled_roles = {role: value for role, value in assigned.items() if value}
+    if not filled_roles:
+        report = {"error": "insufficient valid candidates", "status": status,
+                  "role_gaps": role_gaps}
         if args.verify:
             report["verification"] = verification(litellm, rows, catalog=catalog)
         print(json.dumps(report, ensure_ascii=False))
         return 1
-    runner_up = assigned["runner_up"]
-    if not runner_up:
-        report = {"error": "no runner-up candidate", "status": status}
-        if args.verify:
-            report["verification"] = verification(litellm, rows, catalog=catalog)
-        print(json.dumps(report, ensure_ascii=False))
-        return 1
-    runner_up = runner_up[0]
+    role_order = ("budget", "runner_up", "primary", "premium")
+
+    def seed_role(role):
+        if assigned.get(role):
+            return assigned[role]
+        start = role_order.index(role)
+        for candidate in list(role_order[start:]) + list(reversed(role_order[:start])):
+            if assigned.get(candidate):
+                return assigned[candidate]
+        return None
+
+    premium = seed_role("premium")
+    primary = seed_role("primary")
+    budget = seed_role("budget")
+    runner_up = seed_role("runner_up")[0]
+    budget_index_floor = budget[2] if assigned.get("budget") else None
+    budget_anchor_vector = (
+        anchor_scores(candidates, role_anchors["budget"])
+        if role_anchors.get("budget") else None
+    ) or {}
+    instruction_floor = budget_anchor_vector.get("instruction")
+
 
     # Router writes wait until defaults, classifier and tier evidence are also
     # feasible, rather than treating a role assignment as a complete plan.
@@ -3010,8 +3076,13 @@ def _run_locked(args, settings: Settings) -> int:
     # floors and caps are still LP-derived: the role's serving index and its two
     # price-per-index ratios, never a template effort.
     anchor_floors, anchor_caps = {}, {}
-    for role, chosen in (("budget", budget), ("primary", primary), ("premium", premium)):
-        if chosen and chosen[3]:
+    for role in ("budget", "primary", "premium"):
+        chosen = assigned.get(role)
+        # Only a solved role sets an aggregate floor, and only when it has
+        # an aggregate index. A construct-measured role sets its floor on
+        # the construct scale above; inventing an index for it here is what
+        # discarded those models as unrated.
+        if chosen and chosen[3] and chosen[2] is not None:
             anchor_floors[role] = chosen[2]
             anchor_caps[role] = efficiency(chosen[3])
     # Pinned token prices per model group, used only to order score-equal tier
@@ -3122,10 +3193,13 @@ def _run_locked(args, settings: Settings) -> int:
                 if missing:
                     task_relaxed[router_name] = missing
         if task_relaxed:
-            # Keep the failed attempt's diagnostics, not its membership decisions.
-            tier_constraints, contract_excluded = [], []
+            # The aggregate solve fills tiers the construct scale could not
+            # certify. It does not replace the tiers the construct scale did
+            # certify: discarding those was how a roster of construct-only
+            # models collapsed onto the one model with an aggregate index.
+            task_router_map = router_map
             fallback_gaps: list[dict] = []
-            router_map = routers(
+            aggregate_router_map = routers(
                 primary[0], premium[0], budget[0], runner_up, micro,
                 ladders=aggregate_ladders,
                 windows={name: input_window(rows, name) for name in aggregate_ladders},
@@ -3133,7 +3207,13 @@ def _run_locked(args, settings: Settings) -> int:
                 free_models=free,
                 floors=anchor_floors,
                 caps=anchor_caps,
-                task_ladders={},
+                # A router with an explicitly empty task ladder refused the
+                # task scale. The aggregate fill must not substitute scores
+                # for it; score_map withholds it on the empty ladder.
+                task_ladders={
+                    name: {} for name, ladder in task_ladders.items()
+                    if not ladder
+                },
                 task_floors={},
                 task_caps={},
                 anchors={},
@@ -3159,6 +3239,17 @@ def _run_locked(args, settings: Settings) -> int:
                 capacity=member_capacity,
                 relaxations=fallback_relaxations,
             )
+            router_map = {
+                router: {
+                    **(
+                        {}
+                        if router in task_ladders and not task_ladders[router]
+                        else aggregate_router_map.get(router, {})
+                    ),
+                    **task_router_map.get(router, {}),
+                }
+                for router in set(aggregate_router_map) | set(task_router_map)
+            }
             for scale_name, gaps, relaxations in (
                 ("task", task_tier_gaps, tier_relaxations),
                 ("aggregate", fallback_gaps, fallback_relaxations),
@@ -3172,11 +3263,15 @@ def _run_locked(args, settings: Settings) -> int:
                     # substitutes aggregate scores for it).
                     router = item.get("router")
                     item["scale"] = (
-                        "task" if scale_name == "task"
-                        and (router is None or router in task_ladders)
+                        "task" if (
+                            scale_name == "task"
+                            and (router is None or router in task_ladders)
+                        ) or (
+                            router in task_ladders and not task_ladders[router]
+                        )
                         else "aggregate"
                     )
-                    item["discarded"] = scale_name == "task"
+                    item["discarded"] = False
                 tier_gaps.extend(gaps)
             tier_relaxations.extend(fallback_relaxations)
             for router_name, missing in task_relaxed.items():
@@ -3188,7 +3283,8 @@ def _run_locked(args, settings: Settings) -> int:
                     "missing_tiers": missing,
                     "reason": (
                         "linked task scale could not fill every text tier; "
-                        "solved on the measured aggregate dimension instead"
+                        "the aggregate dimension fills only the missing tiers "
+                        "and the construct tiers are kept"
                     ),
                 })
             task_anchor_gaps = {
@@ -3237,6 +3333,27 @@ def _run_locked(args, settings: Settings) -> int:
         )
         for router, tier_map in router_map.items()
     }
+    # Publish a partial plan for a router neither scale could fill enough
+    # to publish, from the solved role assignment, instead of keeping the
+    # previous live map. A router that already publishes enough measured
+    # tiers keeps its withheld tiers withheld: the redundancy rule withheld
+    # them on purpose. The fill is reported per tier in tier_gaps.
+    needy = {
+        name: tier_map for name, tier_map in router_map.items()
+        if not publishable(name, tier_map, unavailable)
+        or len([
+            tier for tier in tier_map
+            if tier in TIER_CONTRACTS.get(name, {})
+        ]) < policy.current().min_tiers
+    }
+    if needy:
+        router_map = {
+            **router_map,
+            **fill_missing_tiers(
+                needy, assigned, unavailable=unavailable,
+                evidence=capability_evidence, gaps=tier_gaps,
+            ),
+        }
     # Every configured router must retain a live text tier, even if its task
     # taxonomy also carries media tiers. A media-only map would send chat
     # requests to a generator; report that refusal before the writer runs.
@@ -3298,6 +3415,31 @@ def _run_locked(args, settings: Settings) -> int:
     # land on it: its candidates must prove text output and a tool round-trip
     # before the cheapest one is chosen. An incompatible group is omitted at
     # compilation time, exactly as in the tier program.
+    # The classifier and default instruction floor is the budget tier's
+    # measured instruction coordinate. When the budget anchor carries only
+    # an aggregate index, that coordinate comes from the weakest available
+    # instruction measurement instead: a model with no instruction
+    # measurement still cannot prove it can follow the classifier rubric.
+    task_instruction = (
+        (task_floors.get("auto") or {}).get("budget") or {}
+    ).get("instruction")
+    if isinstance(task_instruction, (int, float)):
+        instruction_floor = max(
+            float(task_instruction),
+            float(instruction_floor) if instruction_floor is not None
+            else float("-inf"),
+        )
+    elif instruction_floor is None:
+        measured_instruction = [
+            float(rung["dims"]["instruction"])
+            for name, variants in candidates.items()
+            if name not in unavailable
+            for rung in (variants or {}).values()
+            if isinstance((rung.get("dims") or {}).get("instruction"),
+                          (int, float))
+        ]
+        if measured_instruction:
+            instruction_floor = min(measured_instruction)
     default_contract = contracts.text(tools=True)
     # The whole registered chat population, not only the routed shortlist: a
     # group the tier program did not place can still be the cheapest model that
@@ -3325,8 +3467,9 @@ def _run_locked(args, settings: Settings) -> int:
     if default_candidates:
         default, default_note = pick_default(
             rows, default_candidates, default_preference,
-            floor=budget[2], unavailable=unavailable, quality_floors=quality_floors,
-            quota=quota,
+            floor=budget_index_floor, unavailable=unavailable,
+            quality_floors=quality_floors,
+            quota=quota, instruction_floor=instruction_floor,
         )
         if not default:
             default = None
@@ -3363,7 +3506,7 @@ def _run_locked(args, settings: Settings) -> int:
     if not default and retired_defaults and frozen_quality is None:
         relaxed: list[str] = []
         for constraint, contract, index_floor in (
-            ("quality_floors", default_contract, budget[2]),
+            ("quality_floors", default_contract, budget_index_floor),
             ("index_floor", default_contract, None),
             ("require_tools", contracts.text(), None),
         ):
@@ -3447,8 +3590,9 @@ def _run_locked(args, settings: Settings) -> int:
         # same floor beats the runner-up: an Opus judge on each turn costs more
         # than the tiering it saves.
         classifier_model, classifier_note = select_classifier(
-            rows, candidates, budget[2], unavailable=unavailable,
+            rows, candidates, budget_index_floor, unavailable=unavailable,
             quality_floors=quality_floors,
+            instruction_floor=instruction_floor,
             min_rpm=min_classifier_rpm,
             cooled_ids=effective_cooled,
             quota=quota,
@@ -3486,7 +3630,9 @@ def _run_locked(args, settings: Settings) -> int:
     deployed_routers = discover_router_names(rows)
     for router_name, gaps in task_anchor_gaps.items():
         if (router_name in deployed_routers and router_name in task_ladders
-                and not task_ladders[router_name]):
+                and not task_ladders[router_name]
+                and not publishable(router_name, router_map.get(router_name, {}),
+                                    unavailable)):
             refused_routers[router_name] = {
                 "reason": "incomplete_task_evidence",
                 "tiers": gaps,
@@ -3542,15 +3688,26 @@ def _run_locked(args, settings: Settings) -> int:
         # weight every price in this run was multiplied by.
         "token_mix": token_mix or {"measured": False},
         "pool": {
-            "premium": premium[0],
-            "primary": primary[0],
-            "budget": budget[0],
-            "runner_up": runner_up,
+            role: (assigned[role][0] if assigned.get(role) else None)
+            for role in ("premium", "primary", "budget", "runner_up")
         },
         "index": {
-            "premium": round(premium[2], 1),
-            "primary": round(primary[2], 1),
-            "budget": round(budget[2], 1),
+            role: (
+                round(assigned[role][2], 1)
+                if assigned.get(role) and assigned[role][2] is not None
+                else None
+            )
+            for role in ("premium", "primary", "budget")
+        },
+        "partial_plan": {
+            "missing_roles": sorted(
+                role for role, value in assigned.items() if not value
+            ),
+            "partial_tier_fills": [
+                item for item in tier_gaps
+                if item.get("relaxed") == "partial_tier_fill"
+            ],
+            "refused_routers": sorted(refused_routers),
         },
         "frontier": {
             "target": _rounded(frontier["target"]),
@@ -3760,7 +3917,11 @@ def _run_locked(args, settings: Settings) -> int:
         },
     }
 
-    if refused_routers:
+    if refused_routers and not changes:
+        # Nothing new publishes and a router was refused, so its live map
+        # would be retained silently. That is the infeasible case, and the
+        # replan marker keeps the next tick retrying. When other routers do
+        # publish, the partial plan applies and the marker stays below.
         replan_path.touch()
         print(json.dumps({
             **summary, "result": "routing_plan_infeasible",
@@ -3868,9 +4029,10 @@ def _run_locked(args, settings: Settings) -> int:
             ):
                 effective_rows = rows_with_written_limits(rows, written_limits)
                 classifier_model, classifier_note = select_classifier(
-                    effective_rows, candidates, budget[2],
+                    effective_rows, candidates, budget_index_floor,
                     unavailable=unavailable,
                     quality_floors=quality_floors,
+                    instruction_floor=instruction_floor,
                     min_rpm=min_classifier_rpm,
                     cooled_ids=effective_cooled,
                     quota=quota,
@@ -3887,9 +4049,9 @@ def _run_locked(args, settings: Settings) -> int:
                     refused=refused_routers, unavailable=unavailable,
                     retired=excluded_models, catalog=catalog,
                 )
-                if refused_routers:
-                    # The limits are written but the routers are not: keep the
-                    # live routers and leave both markers for the next tick.
+                if refused_routers and not changes:
+                    # The limits are written but no router can publish: keep
+                    # the live routers and leave both markers for the next tick.
                     replan_path.touch()
                     print(json.dumps({
                         **output, "changed": 0, "result": "routing_plan_infeasible",
@@ -3991,7 +4153,13 @@ def _run_locked(args, settings: Settings) -> int:
         )
         if saved:
             pending_path.unlink(missing_ok=True)
-            replan_path.unlink(missing_ok=True)
+            if refused_routers:
+                # A partial plan published, but a refused router still holds
+                # its previous map. Keep the replan marker so the next tick
+                # retries it instead of treating the partial plan as final.
+                replan_path.touch()
+            else:
+                replan_path.unlink(missing_ok=True)
             rate_limit.clear_recovery_pending(settings.home)
         else:
             pending_path.touch()
