@@ -58,9 +58,17 @@ Applied consistently:
 - `assign.place` / `assign.schedule` keep a tier's fallbacks score-equal and
   minimise its run cost. The admissible spread is `assign.resolution`, the
   finest gap between measured adjacent rungs, never a written-down band.
-- Within a tier, equal cost is broken by the highest measured index. A model is
-  never throttled to a rung with a lower index just to fit a cheaper tier:
-  `fable-5-1` belongs at xhigh (50.04), not max (49.28).
+- Within a tier, equal cost is broken by the least effort, then the highest
+  measured index. While the reasoning multiplier is unmeasured every rung
+  prices the same, and resolving that tie to the strongest rung published
+  `max` for every role and tier (2026-12-28): a tier buys the cheapest rung
+  near its floor, so the lower rung that clears the floor wins. A model is
+  still never throttled to a rung with a lower index just to fit a cheaper
+  tier: `fable-5-1` belongs at xhigh (50.04), not max (49.28).
+- A tier's floor is its role anchor's measured vector (budget the weakest
+  measured model, primary the next). Only premium keeps the
+  full-population optimum; the top level is never relaxed. Giving every
+  role the peak vector makes the budget tier a frontier tier.
 - Tier members are not named in a template. Each tier's floor is the measured
   index of the LP role for that level (`TIER_FLOORS`), and every model that can
   reach the floor is a member (`assign.members`).
@@ -84,9 +92,10 @@ Rules that follow:
    Derive every floor and tolerance from the measured roster.
 2. When a new assignment is added, write its program in the docstring and a test
    that proves a cheaper qualifying option beats an expensive higher-scoring one.
-3. A tie is settled by performance, then effort: cost first, then the highest
-   measured index inside the tier's resolution, then the cheaper rung. Never
-   pick a lower-index rung to make a model fit a lower tier.
+3. A tie is settled by effort, then performance: cost first, then the least
+   effort rung that clears the floor, then the highest measured index inside
+   the tier's resolution. Never pick a lower-index rung to make a model fit
+   a lower tier.
 4. If the floor is unreachable, relax the floor explicitly and report it; do not
    silently fall back to the most expensive candidate.
 5. An admissible incumbent keeps its role: the previous role table is passed to
@@ -368,7 +377,7 @@ has both `max_input_tokens` and `input_cost_per_token` after maintenance.
 
 ## A router name is an operator label, not a gateway built-in
 
-`auto`, `auto-classify`, `auto-strix` and `auto-advisor` are names this
+`auto`, `auto-classify`, `auto-security` and `auto-advisor` are names this
 software creates as LiteLLM model groups with operator configuration. None is
 a built-in gateway router; never cite the label itself as built-in behaviour.
 A config with custom `tier_definitions` carries its definitions, examples,
@@ -646,7 +655,7 @@ Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
 ## Never wipe `auto_router/*` deployments before DB awaits in LiteLLM `clear_cache()`
 
 LiteLLM v1.108.3's `model_management_endpoints.clear_cache()` deleted every
-`auto_router/*` deployment (`auto`, `auto-classify`, `auto-strix`,
+`auto_router/*` deployment (`auto`, `auto-classify`, `auto-security`,
 `auto-advisor`) and popped its strategy registries *before* awaiting PostgreSQL
 inside `proxy_config.add_deployment_locked()`. Because `add_deployment_locked`
 takes 1-3 seconds across DB fetches for 1,100+ models, every single

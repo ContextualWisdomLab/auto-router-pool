@@ -102,7 +102,7 @@ class CatalogueTest(unittest.TestCase):
     ROWS = [info_row("brand-2-sol"), info_row("brand-2-astra")] + [
         {"model_name": name, "model_info": {},
          "litellm_params": {"complexity_router_config": {"tiers": {}}}}
-        for name in ("auto", "auto-strix")
+        for name in ("auto", "auto-security", "auto-strix")
     ] + [info_row("__advisor_fable"), info_row("vendor/brand-2-sol")]
 
     def test_rows_are_a_catalogue_without_a_proxy(self):
@@ -331,7 +331,7 @@ class SelectedModelsTest(unittest.TestCase):
             {"model_name": "auto", "model_info": {},
              "litellm_params": {"complexity_router_config": {
                  "tiers": {"SIMPLE": ["budget"], "COMPLEX": ["primary", "premium"]}}}},
-            {"model_name": "auto-strix", "model_info": {},
+            {"model_name": "auto-security", "model_info": {},
              "litellm_params": {"complexity_router_config": {
                  "tiers": {"MEDIUM": ["primary"]}}}},
             info_row("plain-model"),
@@ -2076,10 +2076,11 @@ class RefreshTest(unittest.TestCase):
             code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
         self.assertTrue(any(
-            gap.get("router") == "auto-strix"
+            gap.get("router") == "auto-security"
             and gap.get("relaxed") == "task_scale_incomplete"
             for gap in output["tier_gaps"]
         ))
+        self.assertNotIn("auto-security", output["refused_routers"])
         for rows in (output["tier_constraints"], output["capability_contracts"]["excluded"]):
             self.assertEqual([r["sentinel"] for r in rows if "sentinel" in r], ["aggregate"])
         for key in ("tier_relaxations", "tier_gaps"):
@@ -3029,7 +3030,7 @@ class RefreshTest(unittest.TestCase):
                 tiers_mod.T_OPS: [("pool-primary", "high")],
             },
             "auto-classify": {"MEDIUM": [("pool-budget", "high")]},
-            "auto-strix": {"MEDIUM": [("pool-primary", "medium")]},
+            "auto-security": {"MEDIUM": [("pool-primary", "medium")]},
             "auto-advisor": {"MEDIUM": [("pool-budget", "high")]},
         }
         seen_min_tiers = []

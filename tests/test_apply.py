@@ -1602,10 +1602,10 @@ class AutoFallbackTest(unittest.TestCase):
         self.assertEqual(client.posts, [])
 
     def test_every_auto_router_edge_is_removed(self):
-        # ``auto-strix`` is the same kind of second router as ``auto``: leaving
+        # ``auto-security`` is the same kind of second router as ``auto``: leaving
         # it lets a failed tier retry outside the tier map.
         client = FallbackClient({"current_values": {"fallbacks": [
-            {"auto": ["old"]}, {"auto-strix": ["old"]},
+            {"auto": ["old"]}, {"auto-security": ["old"]},
             {"auto-classify": ["old"]}, {"other": ["keep"]},
         ]}})
         self.assertFalse(apply.clear_auto_fallback(client))
@@ -2293,9 +2293,14 @@ class TierFallbackClient:
 class AutoFallbackEdgesTest(unittest.TestCase):
     def test_reports_every_managed_router_source(self):
         client = TierFallbackClient([
-            {"auto": ["premium"]}, {"auto-strix": ["premium"]},
+            {"auto": ["premium"]}, {"auto-security": ["premium"]},
+            {"auto-strix": ["premium"]},
             {"leaf": ["other"]},
         ])
+        self.assertEqual(
+            apply.auto_fallback_edges(client, routers=["auto", "auto-security"]),
+            ["auto", "auto-security"],
+        )
         self.assertEqual(apply.auto_fallback_edges(client, routers=[]), [])
         self.assertEqual(
             apply.auto_fallback_edges(client, routers=["auto", "auto-strix"]),
@@ -2634,6 +2639,7 @@ class RoutingCheckCatalogTest(unittest.TestCase):
         self.assertEqual(result["routers"][0]["reason"], "incompatible_output")
         plain = apply.routing_check(StubClient(), router_names=("auto-router",))
         self.assertTrue(plain["ok"], plain)
+
 
 if __name__ == "__main__":
     unittest.main()
