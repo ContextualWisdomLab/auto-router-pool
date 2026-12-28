@@ -1157,6 +1157,76 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def _format_refused_tier(tier, value) -> str:
+    """Render task evidence gaps as stable tier/role/construct fields."""
+    if isinstance(value, dict):
+        role = value.get("role")
+        missing = value.get("missing") or []
+        fields = [f"tier={tier}"]
+        if role:
+            fields.append(f"role={role}")
+        if missing:
+            fields.append("missing=" + "+".join(str(item) for item in missing))
+        return ":".join(fields)
+    return f"tier={tier}:{value}"
+
+
+def infeasible_constraints(refused: dict | None = None, role_gaps=None, error=None) -> list[str]:
+    """Name every constraint behind a ``routing_plan_infeasible`` record.
+
+    The record used to carry only the refusal map (or a bare solver error), so a
+    reader of the log could not say which row of the program had failed. Each
+    entry is ``<scope>:<constraint>[:<detail>]`` so it can be grepped and counted.
+    """
+    names: list[str] = []
+    if error:
+        names.append(f"solver:{error}")
+    for gap in role_gaps or ():
+        if not isinstance(gap, dict):
+            continue
+        if gap.get("relaxed") == "infeasible":
+            for role, why in sorted((gap.get("barred") or {}).items()):
+                admissible = why.get("admissible", 0)
+                models = why.get("models", why.get("candidates", 0))
+                causes = ",".join(
+                    f"{key}={value}" for key, value in sorted(why.items())
+                    if key not in ("models", "candidates", "admissible") and value
+                ) or "none_barred"
+                if admissible == 0:
+                    names.append(
+                        f"role:{role}:no_admissible_candidate"
+                        f"({admissible}/{models} models admissible;{causes})"
+                    )
+                else:
+                    names.append(
+                        f"role:{role}:no_feasible_assignment"
+                        f"({admissible}/{models} models admissible;{causes})"
+                    )
+            for note in gap.get("attempted") or ():
+                names.append(f"relaxation_failed:{note}")
+        elif gap.get("relaxed"):
+            names.append(f"relaxed:{gap['relaxed']}")
+    for router, why in sorted((refused or {}).items()):
+        detail_items = list(why.get("violations") or []) if isinstance(why, dict) else []
+        if isinstance(why, dict):
+            tiers = why.get("tiers")
+            if isinstance(tiers, dict):
+                detail_items.extend(
+                    _format_refused_tier(tier, value)
+                    for tier, value in sorted(tiers.items())
+                )
+            elif isinstance(tiers, (list, tuple)):
+                for item in tiers:
+                    if isinstance(item, dict) and item.get("tier"):
+                        detail_items.append(_format_refused_tier(item["tier"], item))
+                    else:
+                        detail_items.append(f"tier={item}")
+        detail = ",".join(str(item) for item in detail_items)
+        reason = why.get("reason") if isinstance(why, dict) else str(why)
+        names.append(f"router:{router}:{reason}" + (f":{detail}" if detail else ""))
+    return names
+
+
 def run(args) -> int:
     """Execute a locked controller tick, refusing unverified or infeasible router writes."""
     settings = Settings.from_env(args.env_file)
@@ -2506,6 +2576,7 @@ def _run_locked(args, settings: Settings) -> int:
         print(json.dumps({
             "result": "routing_plan_infeasible",
             "error": str(error), "status": status, "role_gaps": role_gaps,
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
         }, ensure_ascii=False))
         return 1
     pool = {
@@ -2566,7 +2637,10 @@ def _run_locked(args, settings: Settings) -> int:
         if not str(error).startswith("membership_solver_failed:"):
             raise
         replan_path.touch()
-        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}, ensure_ascii=False))
+        print(json.dumps({
+            "result": "routing_plan_infeasible", "error": str(error),
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
+        }, ensure_ascii=False))
         return 1
     # Fewest score-equal tiers that cover every measured level of this roster.
     # This scalar schedule is descriptive only. Its published AA index must
@@ -2878,7 +2952,10 @@ def _run_locked(args, settings: Settings) -> int:
         if not str(error).startswith("membership_solver_failed:"):
             raise
         replan_path.touch()
-        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}, ensure_ascii=False))
+        print(json.dumps({
+            "result": "routing_plan_infeasible", "error": str(error),
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
+        }, ensure_ascii=False))
         return 1
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
@@ -3401,7 +3478,10 @@ def _run_locked(args, settings: Settings) -> int:
 
     if refused_routers:
         replan_path.touch()
-        print(json.dumps({**summary, "result": "routing_plan_infeasible"}, ensure_ascii=False))
+        print(json.dumps({
+            **summary, "result": "routing_plan_infeasible",
+            "constraints": infeasible_constraints(refused_routers, role_gaps),
+        }, ensure_ascii=False))
         return 1
 
     if args.verify:
@@ -3523,6 +3603,7 @@ def _run_locked(args, settings: Settings) -> int:
                     replan_path.touch()
                     print(json.dumps({
                         **output, "changed": 0, "result": "routing_plan_infeasible",
+                        "constraints": infeasible_constraints(refused_routers, role_gaps),
                     }, ensure_ascii=False))
                     return 1
                 effective_tiers = effective_router_map(effective_rows, changes)
