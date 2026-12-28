@@ -1044,7 +1044,10 @@ def replace_retired_in_tiers(
                 elif successor in price_map:
                     pin, pout = price_map[successor]
                     split = (float(pin) * mix["in"] * 1000, float(pout) * mix["out"] * 1000, 0.0)
-                elif successor in score_sources:
+                elif successor in score_sources or any(
+                    not isinstance(rung.get(side), (int, float))
+                    for side in ("in", "out")
+                ):
                     reasons.append("price_unmeasured")
                 fact = rate_map.get(successor) or {}
                 reliability = fact.get("rate") if isinstance(fact, dict) else None
@@ -1703,7 +1706,9 @@ def routers(
         previous = previous_tiers or {}
         retired_set = set(retired_models or ())
         for router_name, tier_map in maps.items():
-            for tier, entries in (previous.get(router_name) or {}).items():
+            for tier, entries in _reachable_tiers(
+                router_name, previous.get(router_name) or {}, excluded
+            ).items():
                 retired_entries = [entry for entry in entries if entry[0] in retired_set]
                 if retired_entries:
                     current = tier_map.setdefault(tier, [])

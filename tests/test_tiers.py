@@ -886,6 +886,36 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
         _, billed = tiers.replace_retired_in_tiers(**kwargs, measured={"candidate": 2e-6})
         self.assertAlmostEqual(billed[0]["price_usd"], 0.010)
 
+    def test_successor_requires_every_independent_gate(self):
+        from itertools import product
+
+        for registered, available, supported, above, priced in product((False, True), repeat=5):
+            with self.subTest(gates=(registered, available, supported, above, priced)):
+                plan, receipts = tiers.replace_retired_in_tiers(
+                    {tiers.T_CODE: [("old", "medium")]}, {"old": "new"},
+                    floors={tiers.T_CODE: {"code": 50, "agentic": 50}},
+                    ladders={"new": {"medium": {"dims": {"code": 60, "agentic": 60 if above else 40},
+                                                "in": 1 if priced else None, "out": 1}}},
+                    evidence={"new": {"deployments": [{"deployment": "d", "blocked": False,
+                        "operations": {"/v1/chat/completions": {"output": "text", "conflict": False}},
+                        "tools": "supported", "reasoning": "supported", "vision": False,
+                    }] if registered else []}},
+                    unavailable=() if available else ("new",),
+                    effort_support={"new": {"medium"} if supported else {"high"}},
+                    mix={"in": 1, "out": 1},
+                )
+                allowed = all((registered, available, supported, above, priced))
+                self.assertEqual(plan[tiers.T_CODE], [("new", "medium")] if allowed else [])
+                self.assertEqual(receipts[0]["action"], "replaced" if allowed else "dropped")
+
+    def test_previous_unreachable_media_tier_stays_withheld(self):
+        plan = tiers.routers(
+            "p", "m", "b", "r", retired_models={"old"},
+            previous_tiers={"auto": {tiers.T_IMAGE: [("old", None)]}},
+            mix={"in": 1, "out": 1},
+        )
+        self.assertNotIn(tiers.T_IMAGE, plan["auto"])
+
     def test_empty_tier_map(self):
         self.assertEqual(tiers.replace_retired_in_tiers({}, {})[0], {})
 

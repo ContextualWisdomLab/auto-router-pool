@@ -302,7 +302,6 @@ class MergingGateway:
         self.fail_post: str | None = None
         self.hide_readback = False
         self.null_clears = False
-        self.clear_fields: set[str] = set()
 
     def get(self, path) -> dict:
         assert path == "/model/info"
@@ -328,8 +327,6 @@ class MergingGateway:
             k: v for k, v in body["model_info"].items()
             if v is not None or self.null_clears
         })
-        for field in self.clear_fields & set(body["model_info"]):
-            info.pop(field, None)
         return {"ok": True}
 
 
@@ -348,6 +345,21 @@ class VerifiedQuarantineTest(unittest.TestCase):
         self.assertEqual([x["action"] for x in preview], [x["action"] for x in actual])
         self.assertEqual([x["action"] for x in preview], ["blocked", "kept"])
         self.assertEqual(preview[1]["reason"], "last_deployment")
+
+    def test_lost_patch_response_does_not_unblock_marked_deployment(self):
+        class LostResponse(MergingGateway):
+            def patch(self, path, body):
+                super().patch(path, body)
+                return {"error_status": "unreachable"}
+
+        rows = [row("g", "a"), row("g", "b")]
+        client = LostResponse(rows)
+        result = quarantine.verify_deployments(
+            client, rows, {"g"}, lambda _: ("unhealthy", "invalid model"), apply=True,
+        )
+        self.assertEqual(result[0]["detail"], "metadata_write_uncertain")
+        self.assertEqual(client.posts, [("/model/block", {"model_id": "a"})])
+        self.assertTrue(client.rows[0]["model_info"][quarantine.STRUCTURE_MARKER])
 
     def test_failed_rollback_keeps_last_sibling_unblocked(self):
         rows = [row("g", "a"), row("g", "b")]
@@ -408,7 +420,6 @@ class VerifiedQuarantineTest(unittest.TestCase):
         info[quarantine.STRUCTURE_MARKER] = True
         info[quarantine.BLOCKED_REASON_FIELD] = "upstream_model_rejected: invalid model"
         client = MergingGateway(rows)
-        client.clear_fields.add(quarantine.BLOCKED_REASON_FIELD)
         actions = quarantine.verify_deployments(
             client, rows, {"g"}, lambda _: ("ok", ""), apply=True,
         )
@@ -416,7 +427,7 @@ class VerifiedQuarantineTest(unittest.TestCase):
         actual = client.get("/model/info")["data"][0]["model_info"]
         self.assertIs(actual["blocked"], False)
         self.assertIs(actual[quarantine.STRUCTURE_MARKER], False)
-        self.assertNotIn(quarantine.BLOCKED_REASON_FIELD, actual)
+        self.assertEqual(actual[quarantine.BLOCKED_REASON_FIELD], "")
         self.assertEqual(info[quarantine.BLOCKED_REASON_FIELD], "")
 
     def test_recovery_does_not_clear_other_owners(self):

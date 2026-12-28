@@ -18,7 +18,7 @@ EOL(EOL, End-of-Life) 모델이 라우팅 풀이 제거되지 않고 계속 등�
 
 1. **400(모델 블록 조건 제외)/404/503 구조적 실패 시 `blocked_reason` 채움.**
    - `quarantine.py`에 `BLOCKED_REASON_FIELD = "blocked_reason"`과 `MODEL_BLOCK_400_MARKERS`를 추가한다.
-   - `structure_error()`는 공급자-계정 이유(`auth_unavailable`, `no auth available`, `no longer available for your account` 등)를 구조적 실패로 인식한다.
+   - `structure_error()`는 계정에서 모델이 철회됐다는 명시적 응답(`no longer available for your account`)을 구조적 실패로 본다. 인증 오류(`auth_unavailable`, `no auth available`)만으로는 차단하지 않는다.
    - LiteLLM 자체 모델 블록 400(`model is blocked` 등)은 `_is_model_block_400()`로 제외해, `blocked_reason`을 채우지 않고 기존 동작을 유지한다(SOUL #2 예외).
    - `verify_deployments()`는 구조적 실패 시 `blocked_reason`을 `model_info`에 쓰고, 회복 시 필드를 제거한다.
 

@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from typing import ClassVar
 
 from auto_router_pool import extra_catalogs, retirements
 
@@ -105,7 +106,7 @@ class NoticeParsingTest(unittest.TestCase):
 
 
 class LedgerTest(unittest.TestCase):
-    DISCOVERED = [{
+    DISCOVERED: ClassVar[list] = [{
         "credential": "azure-playground",
         "provider": "openai",
         "models": [{"id": "gpt-4o"}],
@@ -201,7 +202,7 @@ class LedgerTest(unittest.TestCase):
 
 
 class ReplacementSuggestionTest(unittest.TestCase):
-    ROWS = [
+    ROWS: ClassVar[list] = [
         {
             "model_name": "auto",
             "litellm_params": {"complexity_router_config": {
@@ -475,7 +476,7 @@ class DerivedAliasTest(unittest.TestCase):
 
 
 class EnforcementTest(unittest.TestCase):
-    ROWS = [
+    ROWS: ClassVar[list] = [
         {
             "model_name": "old-model",
             "litellm_params": {"model": "openai/old-model", "litellm_credential_name": "cred"},
@@ -607,8 +608,8 @@ class EnforcementTest(unittest.TestCase):
                 FakeClient(), rows, home, apply=True, today=date(2026, 12, 1)
             )
             self.assertEqual(
-                [item for item in result["redirects"]
-                 if item.get("to") == "live-model"][0]["action"],
+                next(item for item in result["redirects"]
+                 if item.get("to") == "live-model")["action"],
                 "aliased",
             )
             saved = json.loads((home / retirements.REPLACEMENT_FILE).read_text())
@@ -675,6 +676,19 @@ class EnforcementTest(unittest.TestCase):
 
 
 class RetirementReplacementsTest(unittest.TestCase):
+    def test_replacement_requires_expired_name_and_an_eligible_target(self):
+        for name in ("", "  old  "):
+            for registered in (False, True):
+                for local in ("", "  local  "):
+                    with self.subTest(name=name, registered=registered, local=local):
+                        record = {"model": name, "replacement": "  next  ",
+                                  "replacement_registered": registered,
+                                  "suggested_replacement": {"model": local}}
+                        target = "next" if registered else local.strip()
+                        expected = {name.strip(): target} if name.strip() and target else {}
+                        self.assertEqual(retirements.retirement_replacements(
+                            {"expired": [record]}), expected)
+
     def test_provider_replacement_wins(self):
         report = {"expired": [
             {"model": "gpt-4o", "replacement": "gpt-5.1", "replacement_registered": True},

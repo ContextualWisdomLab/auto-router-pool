@@ -706,6 +706,13 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                     {"model_info": patch},
                 )
                 if patch_result.get("error_status") is not None:
+                    if patch_result["error_status"] == "unreachable":
+                        # The write may have landed. Do not release the block
+                        # while its ownership metadata has an unknown state.
+                        info["blocked"] = True
+                        actions.append({"model": name, "deployment": deployment,
+                                        "action": "failed", "detail": "metadata_write_uncertain"})
+                        continue
                     rollback = client.post("/model/unblock", {"model_id": deployment})
                     rollback_error = rollback.get("error_status")
                     if rollback_error is not None:
