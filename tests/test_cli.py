@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import time
 import unittest
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout
@@ -820,6 +821,7 @@ class RefreshTest(unittest.TestCase):
     def setUp(self):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
+        self.aa_get_variants = cli.aa.get_variants
         self.home = Path(contexts.enter_context(TemporaryDirectory()))
         # A routable pool states its operation and carries the tool evidence the
         # capability probe writes; a row with neither is unverified, and the
@@ -852,10 +854,6 @@ class RefreshTest(unittest.TestCase):
         contexts.enter_context(mock.patch.object(cli.Settings, "from_env",
                                           return_value=cli.Settings(home=self.home, key="test")))
         contexts.enter_context(mock.patch.object(cli, "Client", return_value=self))
-        contexts.enter_context(mock.patch.object(cli.retirements, "retired_now", return_value=set()))
-        contexts.enter_context(mock.patch.object(cli.retirements, "report", return_value={
-            "expired": [], "scheduled": [], "deprecated": [],
-        }))
         contexts.enter_context(mock.patch.object(cli.aa, "get_variants", side_effect=self.variants))
         # The tick reads cooldown state from Redis and spend logs from
         # PostgreSQL; unit tests must never shell out to live containers, so
@@ -989,6 +987,274 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(output["no_cooldown_evidence"])
 
+    def test_an_applied_tick_purges_a_ledgered_route_still_registered(self):
+        # SOUL item 3: the upstream withdrew this route (ledgered), yet a row
+        # for it is still in /model/info. The tick deletes it before planning,
+        # and leaves the healthy pool untouched.
+        from auto_router_pool import catalog
+
+        healthy_before = [
+            (row.get("model_name"), (row.get("model_info") or {}).get("id"))
+            for row in self.rows
+        ]
+        self.rows.append({
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "openrouter/vendor/pool-gone"},
+            "model_info": {"id": "dead-gone", "max_input_tokens": 400000,
+                           "mode": "chat"},
+        })
+        catalog.record_removed(self.home, ["pool-gone"], "tool_probe_404",
+                               routes={"pool-gone": ["openrouter/vendor/pool-gone"]})
+        deleted = []
+        original = self.post
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                deleted.append(body["id"])
+                self.rows[:] = [
+                    row for row in self.rows
+                    if (row.get("model_info") or {}).get("id") != body["id"]
+                ]
+                return {}
+            return original(path, body, timeout=timeout)
+
+        self.post = post
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(deleted, ["dead-gone"])
+        self.assertEqual(
+            [item["deployment"] for item in output["purge_removed"]["removed"]],
+            ["dead-gone"],
+        )
+        self.assertNotIn("pool-gone", output["status"])
+        healthy_after = [
+            (row.get("model_name"), (row.get("model_info") or {}).get("id"))
+            for row in self.rows
+        ]
+        self.assertEqual(healthy_after, healthy_before)
+
+    def test_a_preview_tick_lists_the_purge_without_deleting(self):
+        from auto_router_pool import catalog
+
+        self.rows.append({
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "openrouter/vendor/pool-gone"},
+            "model_info": {"id": "dead-gone", "max_input_tokens": 400000,
+                           "mode": "chat"},
+        })
+        catalog.record_removed(self.home, ["pool-gone"], "tool_probe_404",
+                               routes={"pool-gone": ["openrouter/vendor/pool-gone"]})
+        code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [item["deployment"] for item in output["purge_removed"]["would_remove"]],
+            ["dead-gone"],
+        )
+        self.assertEqual(output["purge_removed"]["removed"], [])
+
+    def test_purge_reread_failure_keeps_healthy_snapshot_minus_deleted(self):
+        from auto_router_pool import catalog
+
+        baseline_code, baseline_output = self.refresh()
+        self.assertEqual(baseline_code, 0)
+        expected_healthy = set(baseline_output["status"])
+        self.rows.append({
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "openrouter/vendor/pool-gone"},
+            "model_info": {"id": "dead-gone", "max_input_tokens": 400000,
+                           "mode": "chat"},
+        })
+        catalog.record_removed(
+            self.home, ["pool-gone"], "tool_probe_404",
+            routes={"pool-gone": ["openrouter/vendor/pool-gone"]},
+        )
+        model_info_calls = [0]
+        orig_get = self.get
+        orig_post = self.post
+
+        def get(path, timeout=None):
+            if path == "/model/info":
+                model_info_calls[0] += 1
+                # Call 2 is the purge readback; call 3 is the re-read after it.
+                if model_info_calls[0] == 3:
+                    return {"error_status": 503}
+            return orig_get(path)
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                self.rows[:] = [
+                    row for row in self.rows
+                    if (row.get("model_info") or {}).get("id") != body["id"]
+                ]
+                return {}
+            return orig_post(path, body, timeout=timeout)
+
+        self.get = get
+        self.post = post
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [item["deployment"] for item in output["purge_removed"]["removed"]],
+            ["dead-gone"],
+        )
+        # Exact healthy model set remained in status (rows was NOT wiped or corrupted).
+        self.assertEqual(set(output["status"]), expected_healthy)
+        self.assertNotIn("pool-gone", output["status"])
+
+    def test_a_confirmed_purge_stays_excluded_even_when_re_read_listed_it(self):
+        # SOUL item 3 / CodeRabbit: a replica can still list a deleted row right
+        # after its own readback, so a confirmed deletion must stay out of the
+        # rest of this tick whether /model/info re-reads or not.
+        from auto_router_pool import catalog
+
+        self.rows.append({
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "openrouter/vendor/pool-gone"},
+            "model_info": {"id": "dead-gone", "max_input_tokens": 400000,
+                           "mode": "chat"},
+        })
+        catalog.record_removed(self.home, ["pool-gone"], "tool_probe_404",
+                               routes={"pool-gone": ["openrouter/vendor/pool-gone"]})
+        orig_get = self.get
+        orig_post = self.post
+        seen_deleted = []
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                seen_deleted.append(body["id"])
+                self.rows[:] = [
+                    row for row in self.rows
+                    if (row.get("model_info") or {}).get("id") != body["id"]
+                ]
+                return {}
+            return orig_post(path, body, timeout=timeout)
+
+        # The re-read lists the deleted row again (replica delay): success path
+        # must still exclude it, and it must not be planned or routed.
+        def get(path, timeout=None):
+            if path == "/model/info":
+                return {"data": list(self.rows)}
+            return orig_get(path)
+
+        self.get = get
+        self.post = post
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(seen_deleted, ["dead-gone"])
+        self.assertEqual(
+            [item["deployment"] for item in output["purge_removed"]["removed"]],
+            ["dead-gone"],
+        )
+        self.assertNotIn("pool-gone", output["status"])
+        self.assertEqual(set(output["status"]), {"pool-primary", "pool-budget"})
+
+    def test_purge_reread_retains_fresh_registry_fields_and_audit_only(self):
+        from auto_router_pool import audit, catalog
+
+        gone = {
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "example/pool-gone"},
+            "model_info": {"id": "dead-gone", "mode": "chat"},
+        }
+        self.rows.append(gone)
+        catalog.record_removed(
+            self.home, ["pool-gone"], "tool_probe_404",
+            routes={"pool-gone": ["example/pool-gone"]},
+        )
+        receipt = self.home / "audit.json"
+        receipt.write_text(json.dumps({"cells": [{
+            "deployment": audit.fingerprint("pool-budget"),
+            "dimension": "tools", "status": "unsupported",
+        }]}))
+        original_post = self.post
+        original_get = self.get
+        reads_after_delete = []
+        original_blocked = bool((self.rows[1].get("model_info") or {}).get("blocked"))
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                self.rows[:] = [r for r in self.rows if r is not gone]
+                return {}
+            return original_post(path, body, timeout=timeout)
+
+        def get(path, timeout=None):
+            if path == "/model/info" and gone not in self.rows:
+                reads_after_delete.append(1)
+                rows = [
+                    {**r, "model_info": dict(r.get("model_info") or {})}
+                    for r in self.rows
+                ]
+                for r in rows:
+                    if r.get("model_name") == "pool-budget":
+                        r["model_info"]["blocked"] = not original_blocked
+                return {"data": rows}
+            return original_get(path)
+
+        self.post, self.get = post, get
+        with (
+            mock.patch.object(cli, "case_normalize_pass", return_value=[]),
+            mock.patch.object(cli, "router_metadata_pass", return_value=[]),
+            mock.patch.object(cli, "price_sync_pass", return_value=[]),
+            mock.patch.object(cli, "sync_catalog", return_value={"actions": []}) as sync,
+        ):
+            self.refresh("--apply", "--audit-receipt", str(receipt))
+        self.assertGreaterEqual(len(reads_after_delete), 2)
+        self.assertNotIn(
+            "dead-gone", [
+                (row.get("model_info") or {}).get("id")
+                for row in sync.call_args.args[1]
+            ]
+        )
+        fresh = next(
+            r for r in sync.call_args.args[1] if r["model_name"] == "pool-budget"
+        )
+        self.assertTrue(fresh["model_info"]["blocked"])
+        self.assertEqual(fresh["model_info"]["tool_calling"]["status"], "unsupported")
+        self.assertEqual(fresh["model_info"]["tool_calling"]["method"], "deployment_audit")
+
+    def test_confirmed_purge_remains_excluded_after_later_registry_reload(self):
+        from auto_router_pool import catalog
+
+        gone = {
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "example/pool-gone"},
+            "model_info": {"id": "dead-gone", "mode": "chat"},
+        }
+        self.rows.append(gone)
+        catalog.record_removed(
+            self.home, ["pool-gone"], "tool_probe_404",
+            routes={"pool-gone": ["example/pool-gone"]},
+        )
+        original_post = self.post
+        original_get = self.get
+        reads_after_delete = []
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                self.rows[:] = [r for r in self.rows if r is not gone]
+                return {}
+            return original_post(path, body, timeout=timeout)
+
+        def get(path, timeout=None):
+            if path == "/model/info":
+                reads_after_delete.append(1)
+                rows = list(self.rows)
+                if len(reads_after_delete) >= 4:
+                    rows.append(gone)
+                return {"data": rows}
+            return original_get(path)
+
+        self.post, self.get = post, get
+        with (
+            mock.patch.object(cli, "case_normalize_pass", return_value=[{"action": "updated"}]),
+            mock.patch.object(cli, "sync_catalog", return_value={"actions": []}) as sync,
+        ):
+            self.refresh("--apply")
+        self.assertGreaterEqual(len(reads_after_delete), 3)
+        self.assertNotIn("dead-gone", [
+            (r.get("model_info") or {}).get("id") for r in sync.call_args.args[1]
+        ])
+
     def test_a_quarantine_tick_reports_the_deployment_sweep(self):
         # The sweep result used to be written into ``output`` before that dict
         # existed, which aborted the whole tick after the plan was built.
@@ -1022,9 +1288,18 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(report["not_recovering"], [])
         self.assertEqual(report["not_recovering_count"], 0)
         self.assertEqual(report["cleared"][0]["reason"], "recovery_sweep_unblocked")
-        # The verified recovery reaches the plan: the frontier tier keeps the
-        # recovered model instead of falling to its sibling.
-        self.assertEqual(output["frontier"]["efforts"], {"pool-primary": "max"})
+        # Recovery admits the member to the solve. The single-unit frontier
+        # is withheld independently once enough redundant text tiers exist.
+        frontier = next(item for item in output["tier_relaxations"]
+                        if item["tier"] == cli.FRONTIER)
+        self.assertEqual(frontier["members"], ["pool-primary"])
+        self.assertTrue(any(
+            gap.get("tier") == cli.FRONTIER and gap.get("withheld") == ["pool-primary"]
+            and gap.get("units") == 1 for gap in output["tier_gaps"]
+        ))
+        published = self.router["litellm_params"]["complexity_router_config"]["tiers"]
+        self.assertIn("pool-primary", published[cli.T_CODE])
+        self.assertNotIn(cli.FRONTIER, published)
 
     def test_preview_keeps_the_measured_not_recovering_list(self):
         """A healthy preview's exclusion lists are its own measurements."""
@@ -1105,6 +1380,20 @@ class RefreshTest(unittest.TestCase):
         )["observed"]["code"]
         self.assertEqual(sorted(observed.values()), [50.0, 75.0])
 
+    def test_reference_population_counts_a_base_model_benchmark_once(self):
+        # ``edge-chat`` borrows ``base-chat``'s AA ladder; the cached row and
+        # the candidate are one benchmark observation, not two.
+        cache = {"base-chat": {"variants": {"max": {"tasks": {"frontierCode20": 75}}}}}
+        candidates = {
+            "edge-chat": {"max": {"tasks": {"frontierCode20": 75}}},
+            "other": {"max": {"tasks": {"frontierCode20": 50}}},
+        }
+        with mock.patch.object(cli.aa, "resolved_slug", side_effect=lambda slug: slug):
+            population = cli.reference_population(
+                cache, candidates, base_models={"edge-chat": "base-chat"}
+            )
+        self.assertEqual(sorted(population), ["base-chat", "other"])
+
     def test_same_model_alias_does_not_move_other_candidates_scores(self):
         candidates = {
             "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
@@ -1149,17 +1438,17 @@ class RefreshTest(unittest.TestCase):
         # AA read, not from the shortlist this tick can route, so it may hold a
         # model the routing filters would drop.
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
-            "pool-primary": {"variants": {"max": {
+            "pool-primary": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 80, "in": 1, "out": 3,
                 "tasks": {"frontierCode20": 80.0,
                               "terminalBench41": 80.0},
             }}},
-            "pool-budget": {"variants": {"max": {
+            "pool-budget": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 40, "in": 0.1, "out": 0.2,
                 "tasks": {"frontierCode20": 40.0,
                               "terminalBench41": 40.0},
             }}},
-            "pool-blocked": {"variants": {"max": {
+            "pool-blocked": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 70, "in": 1, "out": 3,
                 "tasks": {"frontierCode20": 70.0,
                               "terminalBench41": 70.0},
@@ -1247,6 +1536,25 @@ class RefreshTest(unittest.TestCase):
             output["score_link"]["auto"]["base_form"].startswith("deferred")
         )
 
+    def test_refresh_cannot_freeze_calendar_from_a_shortlist(self):
+        path = self.home / "auto-pool-score-base-form.json"
+        fields = dict(cli.TASK_DIMENSIONS)
+        del fields["calendar"]
+        path.write_text(json.dumps({"version": 1, "fields": fields,
+                                    "observed": {"code": {"pool-primary": 50.0}}}))
+        before = path.read_bytes()
+
+        def measured(name, *args, **kwargs):
+            variants, error = self.variants(name)
+            variants["max"]["tasks"] = {"calendarBench": 0.75}
+            return variants, error
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["score_link"]["auto"]["base_form"].startswith("deferred"))
+        self.assertEqual(path.read_bytes(), before)
+
     def test_frozen_quality_is_attached_before_role_program(self):
         """The role solver receives separate pinned metrics, not a judge average."""
         from auto_router_pool import quality_evidence
@@ -1301,14 +1609,14 @@ class RefreshTest(unittest.TestCase):
             "id": successor, "max_input_tokens": 400000, "mode": "chat",
             "tool_calling": {"status": "supported", "verified": True,
                              "method": "tool_roundtrip"},
-            "output_modalities": ["text"], "supported_endpoints": ["chat"],
+            "output_modalities": ["text"], "supported_endpoints": ["/v1/chat/completions"],
             "reasoning_effort_levels": ["low", "medium", "high", "xhigh", "max"],
         }})
         self.rows.append({"model_name": retired, "model_info": {
             "id": retired, "max_input_tokens": 400000, "mode": "chat",
             "tool_calling": {"status": "supported", "verified": True,
                              "method": "tool_roundtrip"},
-            "output_modalities": ["text"], "supported_endpoints": ["chat"],
+            "output_modalities": ["text"], "supported_endpoints": ["/v1/chat/completions"],
             "reasoning_effort_levels": ["low", "medium", "high", "xhigh", "max"],
         }})
         report = {"expired": [{"model": retired, "replacement": successor}],
@@ -1426,6 +1734,62 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, output.get("result")), (1, "aa_unparseable"))
         self.assertEqual(cache_file.read_text(), before)
 
+    def test_a_confirmed_withdrawal_is_not_a_live_candidate(self):
+        """A reachable upstream cannot turn an AA 404 into its old benchmark score."""
+        cache = {"pool-primary": {
+            "schema": cli.aa.CACHE_SCHEMA, "fetched": time.time(),
+            "absent_schema": cli.aa.CACHE_SCHEMA, "absent_fetched": time.time(),
+            "absent_base": cli.aa.site_root(cli.aa.DEFAULT_BASE),
+            "variants": {"max": {"index": 99.0, "in": 1.0, "out": 2.0}},
+        }}
+        variants, error = self.aa_get_variants("pool-primary", cache, fetch=lambda _: self.fail("not due"))
+        self.assertEqual((variants, error), ({}, "no_aa_entry"))
+        self.assertEqual(cli.reference_population(cache, {}), {"pool-primary": cache["pool-primary"]["variants"]})
+
+    def test_unscored_renamed_page_does_not_enter_refresh_candidates(self):
+        """A reachable alias must not route on an unscored target's old score."""
+        import urllib.error
+        from email.message import Message
+
+        alias, canonical = "pool-primary", "provider-pool-primary"
+        old = {"max": {"index": 99.0, "in": 1.0, "out": 2.0}}
+        (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
+            alias: {"schema": cli.aa.CACHE_SCHEMA, "fetched": 0,
+                    "resolved_slug": canonical, "variants": old},
+        }))
+
+        def fetch(url):
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            if url.endswith("/sitemap.xml"):
+                return f"<urlset><url><loc>{cli.aa.DEFAULT_BASE}{canonical}</loc></url></urlset>"
+            payload = json.dumps([{"slug": canonical}]).replace('"', '\\"')
+            return f'<html><script>self.x={{"initialModels":{payload}}}</script></html>'
+
+        def measured(name, cache, **kwargs):
+            if name not in (alias, canonical):
+                return self.variants(name, cache, **kwargs)
+            kwargs["fetch"] = fetch
+            return self.aa_get_variants(name, cache, **kwargs)
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh("--refresh-scores")
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+        self.assertFalse(any(alias in tier["entries"]
+                             for tier in output["tier_plan"]["assignments"]))
+        self.assertEqual(code, 0)
+        saved = json.loads((self.home / "auto-pool-aa-cache.json").read_text())
+        self.assertEqual(saved[alias]["variants"], old)
+        self.assertIn("unscored_at", saved[alias])
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+
     def test_a_cached_aa_redirect_is_one_model_in_the_reference_population(self):
         cache = {"brand-2-sol": {"variants": {"max": {"index": 1}},
                                  "resolved_to": "creator-brand-2-sol"},
@@ -1437,14 +1801,15 @@ class RefreshTest(unittest.TestCase):
 
     def test_a_stale_redirect_copy_never_outranks_its_target(self):
         """Registered key first: ``setdefault`` adopted the copy's 57.3 over the target's 61.0."""
-        cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
-                                 "resolved_to": "creator-brand-2-sol"},
-                 "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
-        with mock.patch.dict(cli.aa._resolved, {}, clear=True):
-            cli.aa.remember_resolutions(cache)
-            population = cli.reference_population(
-                cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
-        self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+        for marker in ("resolved_to", "resolved_slug"):
+            cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
+                                     marker: "creator-brand-2-sol"},
+                     "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
+            with self.subTest(marker=marker), mock.patch.dict(cli.aa._resolved, {}, clear=True):
+                cli.aa.remember_resolutions(cache)
+                population = cli.reference_population(
+                    cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+                self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
 
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""
@@ -1597,7 +1962,24 @@ class RefreshTest(unittest.TestCase):
         population = {name: measured(name)[0] for name in ("pool-primary", "pool-budget")}
         base = psychometrics.capture(population, cli.TASK_DIMENSIONS)
         (self.home / "auto-pool-score-base-form.json").write_text(json.dumps(base))
-        with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
+        original = cli.routers
+
+        def record_attempt(*args, **kwargs):
+            result = original(*args, **kwargs)
+            stage = "task" if kwargs["task_ladders"] else "aggregate"
+            for key in ("constraints", "excluded", "relaxations", "gaps"):
+                kwargs[key].append({"sentinel": stage})
+            if stage == "task":
+                # This router has an explicit empty task ladder: score_map
+                # deliberately withholds it rather than using aggregate data.
+                self.assertIn("auto-strix", kwargs["task_ladders"])
+                self.assertFalse(kwargs["task_ladders"]["auto-strix"])
+                self.assertTrue(any(item.get("router") == "auto-strix"
+                                    for item in kwargs["relaxations"]))
+            return result
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.object(cli, "routers", side_effect=record_attempt):
             code, output = self.refresh("--apply")
         self.assertEqual(code, 0)
         self.assertTrue(any(
@@ -1605,8 +1987,57 @@ class RefreshTest(unittest.TestCase):
             and gap.get("relaxed") == "task_scale_incomplete"
             for gap in output["tier_gaps"]
         ))
+        for rows in (output["tier_constraints"], output["capability_contracts"]["excluded"]):
+            self.assertEqual([r["sentinel"] for r in rows if "sentinel" in r], ["aggregate"])
+        for key in ("tier_relaxations", "tier_gaps"):
+            attempts = [(r["sentinel"], r["scale"], r["discarded"])
+                        for r in output[key] if "sentinel" in r]
+            self.assertEqual(attempts, [("task", "task", True), ("aggregate", "aggregate", False)])
+        discarded_strix = [
+            r for r in output['tier_relaxations']
+            if r.get('router') == 'auto-strix' and r.get('discarded')
+        ]
+        self.assertTrue(discarded_strix)
+        # score_map solves a router present in task_ladders on the task scale
+        # even when its ladder is empty; no aggregate score was used for it.
+        self.assertTrue(all(r['scale'] == 'task' for r in discarded_strix))
         self.assertNotIn("auto-strix", output["refused_routers"])
         self.assertGreater(self.patch_count, 0)
+
+    def test_normal_aggregate_relaxations_have_scale_and_discarded_tags(self):
+        code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertTrue(output['tier_relaxations'])
+        self.assertTrue(all(
+            receipt.get('scale') == 'aggregate' and receipt.get('discarded') is False
+            for receipt in output['tier_relaxations']
+        ))
+
+    def test_normal_mixed_scale_relaxations_match_each_routers_score_source(self):
+        original = cli.routers
+
+        def record_mixed(*args, **kwargs):
+            # Only one router has task evidence; the remaining routers use the
+            # aggregate ladders in the same (non-fallback) planning call.
+            kwargs['task_ladders']['auto'] = kwargs['ladders']
+            for router in cli.TIER_FLOORS:
+                kwargs['relaxations'].append({'router': router, 'sentinel': True})
+            result = original(*args, **kwargs)
+            for router, required in cli.TIER_FLOORS.items():
+                result.setdefault(router, {}).update({
+                    tier: [('pool-primary', 'max')] for tier in required
+                })
+            return result
+
+        with mock.patch.object(cli, 'routers', side_effect=record_mixed):
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        receipts = [r for r in output['tier_relaxations'] if r.get('sentinel')]
+        self.assertEqual(len(receipts), len(cli.TIER_FLOORS))
+        for receipt in receipts:
+            self.assertEqual(receipt.get('scale'),
+                             'task' if receipt['router'] == 'auto' else 'aggregate')
+            self.assertIs(receipt.get('discarded'), False)
 
     def test_tier_fallbacks_are_reconciled_after_the_router_plan_is_applied(self):
         observed = []
@@ -1667,6 +2098,129 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, report["result"]), (1, "routing_failed"))
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
+    def test_apply_recovers_receipt_even_with_an_empty_plan(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }], attempted=1)
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        with mock.patch.object(cli, "plan", return_value=[]), \
+                mock.patch.object(cli, "routing_check", return_value={"ok": True}):
+            code, _ = self.refresh()
+            self.assertEqual(code, 0)
+            self.assertEqual(self.patch_count, 0)
+            self.assertEqual(receipt_path.read_bytes(), original_receipt)
+            self.assertTrue(pending_path.exists())
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["changed"]), (0, 0))
+        self.assertEqual(self.patch_count, 1)
+        self.assertEqual(self.router["model_info"]["max_input_tokens"], 400000)
+        self.assertFalse(receipt_path.exists())
+        self.assertFalse(pending_path.exists())
+
+    def test_malformed_receipts_reject_before_planning(self):
+        receipt = self.home / "auto-pool-apply-recovery.json"
+        for value in ([], None, {}, {"schema": 1, "changes": []},
+                      {"schema": 1, "changes": [{}]},
+                      {"schema": 1, "changes": [{"id": "auto"}]},
+                      {"schema": 2, "changes": []}):
+            with self.subTest(value=value), mock.patch.object(cli, "plan") as plan:
+                receipt.write_text(json.dumps(value))
+                code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "rejected"))
+                self.assertIn("invalid recovery receipt", report["error"])
+                plan.assert_not_called()
+                self.assertEqual(self.patch_count, 0)
+                self.assertEqual(json.loads(receipt.read_text()), value)
+
+    def test_legacy_receipt_fails_closed_without_a_progress_boundary(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        old = {"schema": 1, "changes": [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }]}
+        receipt_path.write_text(json.dumps(old))
+        self.router["model_info"]["max_input_tokens"] = 123
+        with mock.patch.object(cli, "plan") as plan:
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertIn("legacy recovery receipt", report["error"])
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(json.loads(receipt_path.read_text()), old)
+        plan.assert_not_called()
+
+    def test_failed_receipt_recovery_preserves_pending_marker_and_aborts(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }], attempted=1)
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        cli.save_state(self.state_path, "old-fingerprint", {})
+        original_state = self.state_path.read_bytes()
+        with mock.patch.object(self, "patch", return_value={"error_status": 503}) as patch, \
+                mock.patch.object(cli, "plan", return_value=[]) as plan:
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertEqual(report["error"], "recovery_incomplete: auto")
+        patch.assert_called_once()
+        plan.assert_not_called()
+        self.assertEqual(receipt_path.read_bytes(), original_receipt)
+        self.assertTrue(pending_path.exists())
+        self.assertEqual(self.state_path.read_bytes(), original_state)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+
+    def test_local_io_failure_before_writes_is_rejected(self):
+        with mock.patch.object(cli, "backup", side_effect=OSError("disk full")):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "rejected")
+        self.assertEqual(self.patch_count, 0)
+
+    def test_local_io_failure_after_a_write_is_not_reported_as_rejected(self):
+        def write_then_fail(*args, **kwargs):
+            self.patch_count += 1
+            raise OSError("receipt cleanup failed")
+        with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "apply_incomplete")
+        self.assertIn("receipt cleanup failed", report["error"])
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_runtime_failure_after_a_write_is_not_reported_as_rejected(self):
+        for error in (RuntimeError("forward patch failed; rollback_incomplete: auto"),
+                      ValueError("registry unavailable")):
+            with self.subTest(error=str(error)):
+                self.patch_count = 0
+
+                def write_then_fail(*args, **kwargs):
+                    self.patch_count += 1
+                    raise error
+                with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+                    code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "apply_incomplete"))
+                self.assertIn(str(error), report["error"])
+                self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_runtime_failure_before_any_write_is_rejected(self):
+        with mock.patch.object(cli, "validate", side_effect=RuntimeError("plan invalid")):
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         for name in ("other", "keep"):
             self.rows.append({"model_name": name, "model_info": {
@@ -1674,11 +2228,14 @@ class RefreshTest(unittest.TestCase):
             }})
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})
         original_state = self.state_path.read_text()
-        for path, flags in (("/router/settings", ()), ("/config/update", ("--watch",))):
+        # The first tick patched the routers before the fallback write failed, so
+        # it is incomplete; the watch tick patches nothing and is a plain rejection.
+        for path, flags, result in (("/router/settings", (), "apply_incomplete"),
+                                    ("/config/update", ("--watch",), "rejected")):
             with self.subTest(path=path):
                 self.fallback_error_at = path
                 code, output = self.refresh("--apply", *flags)
-                self.assertEqual((code, output["result"]), (1, "rejected"))
+                self.assertEqual((code, output["result"]), (1, result))
                 self.assertEqual(self.patch_count, 1)
                 self.assertEqual(self.fallbacks[0], {"auto": ["old"]})
                 self.assertEqual(self.state_path.read_text(), original_state)
@@ -1689,7 +2246,13 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh("--apply", "--watch")
         self.assertEqual((code, output["result"], output["changed"]), (0, "applied", 0))
         self.assertEqual(self.patch_count, 1)
-        self.assertEqual(self.fallbacks, [{"other": ["keep"]}])
+        # The light tiers widen to both pool models (the price cap gives way
+        # before the quality floor), so the managed tier handoff joins them;
+        # the ``auto`` router itself still carries no group-level fallback.
+        self.assertEqual(
+            self.fallbacks, [{"other": ["keep"]}, {"pool-budget": ["pool-primary"]}],
+        )
+        self.assertFalse(any("auto" in edge for edge in self.fallbacks))
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
 
     # Operator bans (issue #104)
@@ -1892,6 +2455,223 @@ class RefreshTest(unittest.TestCase):
         self.assertNotIn(stale, json.dumps(self.fallbacks))
         self.assertIn({"other": ["keep"]}, self.fallbacks)
         self.assertTrue(output["tier_fallbacks"]["pruned"])
+
+    def test_shared_capacity_solve_failure_prevents_router_publication(self):
+        with mock.patch.object(cli, "capacity_report", side_effect=RuntimeError(
+            "capacity_solver_failed:shared_allowances"
+        )):
+            code, output = self.refresh("--apply")
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertEqual(output["error"], "capacity_solver_failed:shared_allowances")
+        self.assertEqual(self.patch_count, 0)
+
+    def test_missing_shared_capacity_solver_is_reported_before_any_router_write(self):
+        measured = {
+            'limits': {'pool-primary': {'rpm': 40, 'turns': 50}},
+            'deployment_limits': {},
+        }
+        # One group spans two distinct provider allowances. Earlier solvers in
+        # this tick must still work before the injected overlapping witness.
+        self.rows[0]['litellm_params'] = {
+            'model': 'openai/shared', 'litellm_credential_name': 'key-a',
+        }
+        self.rows.append({
+            'model_name': 'pool-primary',
+            'model_info': {
+                'id': 'primary-2', 'mode': 'chat', 'max_input_tokens': 400000,
+                'supports_reasoning': True,
+                'tool_calling': {'status': 'supported', 'verified': True,
+                                 'method': 'tool_roundtrip'},
+            },
+            'litellm_params': {'model': 'openai/shared', 'litellm_credential_name': 'key-b'},
+        })
+        from auto_router_pool import limits, optimize
+
+        real_residual = limits._group_residual
+        reached = []
+
+        def unavailable_for_overlapping_allowances(bounds):
+            # Group estimates can contain several distinct allowances. Calling
+            # the real solver with overlapping witnesses exercises the branch
+            # that cannot use the independent-group closed form.
+            if not bounds or len(bounds[0][0]) < 2:
+                return real_residual(bounds)
+            keys = set(bounds[0][0])
+            overlapping = [(keys, bounds[0][1]),
+                           ({next(iter(keys)), ('extra-key', 'shared')}, 30)]
+            reached.append(True)
+            with mock.patch.object(optimize, '_solver', return_value=None):
+                return real_residual(overlapping)
+
+        cli.save_state(self.state_path, 'previous', {})
+        before = self.state_path.read_bytes()
+        with mock.patch.object(cli, 'measure_limits', return_value=measured), \
+                mock.patch('auto_router_pool.limits._group_residual',
+                           side_effect=unavailable_for_overlapping_allowances):
+            code, output = self.refresh('--apply')
+        self.assertTrue(reached)
+        self.assertEqual((code, output['result']), (1, 'routing_plan_infeasible'))
+        self.assertEqual(output['error'], 'capacity_solver_failed:shared_allowances')
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(self.state_path.read_bytes(), before)
+        self.assertTrue((self.home / 'auto-pool-replan-pending').exists())
+
+    def test_refresh_ranks_and_reports_spend_capacity_on_uncapped_rows(self):
+        measured = {
+            "limits": {"pool-primary": {"rpm": 12, "tpm": 700, "turns": 40}},
+            "deployment_limits": {"pool-budget": {"rpm": 8, "tpm": 200, "turns": 40}},
+        }
+        with mock.patch.object(cli, "measure_limits", return_value=measured), \
+                mock.patch.object(cli, "routers", wraps=cli.routers) as solve:
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(solve.call_args.kwargs["capacity"], {
+            "pool-primary": (12, 700), "pool-budget": (8, 200),
+        })
+        after = output["capacity"]["auto"]["after"]
+        self.assertEqual((after["rpm"], after["tpm"]), (20, 900))
+        self.assertEqual(output["limits"]["would_write"], [])
+    def test_watch_plans_a_full_refresh_when_a_managed_default_is_retired(self):
+        # A default outside the prefix, retired by the legacy list, must force
+        # a full re-plan on watch: skipping on fingerprint match would keep a
+        # model no request may reach serving as the router default.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        self.assertNotEqual(cfg.get("default_model"), "legacy-default")
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        # A watch run must not take the "no catalogue change" exit while a
+        # managed router's default is retired.
+        self.assertNotEqual(output.get("skipped"), "no catalogue change")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        # Once replaced, the drift is gone: the next watch tick skips again
+        # instead of re-planning on every tick.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_apply_rewrites_a_retired_default_without_other_changes(self):
+        # apply.plan had no params_changed for a default-only change, so a
+        # retired default stayed live on a normal --apply refresh too. The first
+        # apply publishes the tiers, so only the default differs afterwards.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get(
+                "complexity_router_default_model"), "legacy-default")
+
+    def test_a_retired_default_is_replaced_when_no_candidate_meets_the_default_contract(self):
+        # With no candidate meeting the default program, the slot was
+        # infeasible and plan() retained the live default even when it was
+        # retired; the watcher then re-planned on every tick. The slot's program
+        # is relaxed instead, and every dropped constraint is reported.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        solve = cli.pick_default
+
+        def floored_infeasible(*args, **kwargs):
+            if kwargs.get("floor") is not None:
+                return "", {"basis": "infeasible", "effort": None, "index": None}
+            return solve(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "pick_default", side_effect=floored_infeasible))
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        note = output["default_model"]
+        self.assertIn(note["model"], ("pool-primary", "pool-budget"))
+        # The budget index floor is the last quality constraint dropped, and
+        # its drop is reported on its own.
+        self.assertEqual(note["relaxed"], ["quality_floors", "index_floor"])
+        self.assertEqual(note["replaces"], ["legacy-default"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_config"]["default_model"],
+            note["model"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_default_model"], note["model"])
+        # The retirement drift is gone, so the next tick takes the fast path.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_router_defaults_follow_the_router_structure_not_its_label(self):
+        def router(name):
+            return {"model_name": name, "litellm_params": {
+                "complexity_router_config": {"tiers": {}},
+                "complexity_router_default_model": "old"}}
+
+        plain = {"model_name": "pool-primary", "litellm_params": {
+            "complexity_router_default_model": "not-a-router"}}
+        for label in ("auto", "smart-pool"):
+            with self.subTest(label=label):
+                self.assertEqual(cli.router_defaults([router(label), plain]), {"old"})
+
+    def test_the_rpm_replan_still_replaces_a_retired_default(self):
+        # A written RPM limit re-selects the LLM classifier and re-plans. That
+        # second plan() call had no retirement set, so a router whose only
+        # difference was its retired default planned no change and kept it.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        calls = []
+        real_plan = cli.plan
+
+        def recording_plan(*args, **kwargs):
+            calls.append(kwargs.get("retired"))
+            return real_plan(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "plan", side_effect=recording_plan))
+        self.enterContext(mock.patch.object(cli, "apply_limits", return_value={
+            "written": [{"id": "pool-budget", "fields": {"rpm": 1000}}],
+        }))
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(output["classifier"]["type"], "llm")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls, [{"legacy-default"}, {"legacy-default"}])
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get("default_model"),
+            "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get("complexity_router_default_model"),
+            "legacy-default")
 
     def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
         self.rows.append({
@@ -2111,7 +2891,18 @@ class RefreshTest(unittest.TestCase):
             code, _output = self.refresh("--apply")
 
         self.assertEqual(code, 0)
-        self.assertIn(cli.MIN_TIERS, seen_min_tiers)
+        self.assertIn(tiers_mod.MIN_TIERS, seen_min_tiers)
+        published = self.router['litellm_params']['complexity_router_config']['tiers']
+        self.assertEqual(published, {
+            tiers_mod.T_CHAT: ['pool-budget'],
+            tiers_mod.T_CODE: ['pool-primary'],
+            tiers_mod.T_OPS: ['pool-primary'],
+        })
+        self.assertGreaterEqual(len(published), tiers_mod.MIN_TIERS)
+        with mock.patch.object(cli, "routers", return_value=measured), \
+                mock.patch.object(cli, 'redundant', side_effect=lambda tier_map, *a, **k: {}):
+            bad_code, _ = self.refresh('--apply')
+        self.assertNotEqual(bad_code, 0)
 
     def test_incomplete_task_evidence_keeps_the_live_router(self):
         self.rows.append({
@@ -2369,6 +3160,99 @@ class OAuthQuotaStateSeparationTest(unittest.TestCase):
         )
         self.assertEqual(empty_result, set())
         self.assertTrue(empty_status.get("observed"))
+
+
+class CapacityReportTest(unittest.TestCase):
+    """Usable RPM/TPM before and after a plan, over the same registry rows."""
+
+    ROWS = [
+        {"model_name": "a", "model_info": {"id": "a1", "rpm": 10, "tpm": 100},
+         "litellm_params": {"model": "openai/a", "litellm_credential_name": "k"}},
+        {"model_name": "b", "model_info": {"id": "b1", "blocked": True, "rpm": 50},
+         "litellm_params": {"model": "openai/b", "litellm_credential_name": "k"}},
+        {"model_name": "c", "model_info": {"id": "c1"},
+         "litellm_params": {"model": "openai/c", "litellm_credential_name": "k", "rpm": 7}},
+        {"model_name": "d", "model_info": {"id": "d1"},
+         "litellm_params": {"model": "openai/d", "litellm_credential_name": "k"}},
+    ]
+
+    def test_router_members_reads_every_entry_shape(self):
+        found = cli.router_members({
+            "auto": {"x": [("a", "high"), "c", {"model_name": "d"}, ("", None)]},
+            "empty": {},
+        })
+        self.assertEqual(found, {"auto": {"a", "c", "d"}, "empty": set()})
+
+    def test_group_capacity_is_per_group(self):
+        self.assertEqual(
+            cli.group_capacity(self.ROWS, ["a", "b", "c"]),
+            {"a": (10.0, 100.0), "b": (0.0, 0.0), "c": (7.0, 0.0)},
+        )
+
+    def test_cooled_deployments_add_no_capacity(self):
+        rows = cli.unavailable_rows(self.ROWS, {"a1"})
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertNotIn("blocked", self.ROWS[0]["model_info"])
+        self.assertEqual(cli.group_capacity(rows, ["a"]), {"a": (0.0, 0.0)})
+        self.assertEqual(cli.unavailable_rows(self.ROWS, ()), self.ROWS)
+
+    def test_policy_in_env_file_reaches_the_planner_and_watch_fingerprint(self):
+        from auto_router_pool import assign, limits, pool, tiers
+
+        before = pool.fingerprint([], [])
+        with TemporaryDirectory() as home, mock.patch.dict(os.environ, {}, clear=True):
+            path = Path(home) / "policy.json"
+            path.write_text(json.dumps({
+                "capacity_min_turns": 7, "capacity_min_minutes": 1,
+                "capacity_headroom": 0.5, "tier_min_members": 4, "min_tiers": 3,
+            }))
+            env = Path(home) / "env"
+            env.write_text(f"AUTO_POOL_POLICY={path}\nLITELLM_MASTER_KEY=fixture\n")
+
+            def inspect(args, settings):
+                self.assertEqual(limits.MIN_TURNS, 7)
+                self.assertEqual(tiers.MIN_TIERS, 3)
+                from contextvars import Context
+                self.assertEqual(Context().run(pool.fingerprint, [], []), before)
+                self.assertTrue(assign._capacity_measured({"rpm": 2, "turns": 7}))
+                self.assertEqual(limits.usable_capacity(self.ROWS, ["a"])["rpm"], 5)
+                self.assertIn("a", limits.observed_limits([
+                    {"model_group": "a", "status": "success", "startTime": 100},
+                ]))
+                receipts = []
+                tiers._frontier("a", "a", "a", {"a": {}}, None, relaxations=receipts)
+                self.assertEqual(receipts[0]["want"], 4)
+                self.assertNotEqual(pool.fingerprint([], []), before)
+                return 0
+
+            with mock.patch.object(cli, "_run_locked", side_effect=inspect) as run:
+                self.assertEqual(cli.main(["--env-file", str(env), "--home", home]), 0)
+                run.assert_called_once()
+        self.assertEqual(pool.fingerprint([], []), before)
+
+    def test_bad_policy_in_env_file_stops_before_the_gateway(self):
+        with TemporaryDirectory() as home, mock.patch.dict(os.environ, {}, clear=True):
+            env = Path(home) / "env"
+            env.write_text(f"AUTO_POOL_POLICY={home}/missing.json\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out, mock.patch.object(cli, "Client") as client:
+                self.assertEqual(cli.main(["--env-file", str(env), "--home", home]), 2)
+                client.assert_not_called()
+            self.assertEqual(json.loads(out.getvalue())["error"], "policy_unloaded")
+
+    def test_before_and_after_name_blocked_and_unmeasured(self):
+        report = cli.capacity_report(
+            self.ROWS,
+            {"auto": {"t": [("b", "high"), ("d", "high")]}},
+            {"auto": {"t": [("a", "high"), ("c", "high")]}, "new": {"t": [("d", None)]}},
+        )
+        self.assertEqual(report["auto"]["before"]["rpm"], 0)
+        self.assertEqual(report["auto"]["before"]["blocked"], ["b1"])
+        self.assertEqual(report["auto"]["before"]["unmeasured"], ["d1"])
+        self.assertEqual(
+            (report["auto"]["after"]["rpm"], report["auto"]["after"]["tpm"]), (17, 100),
+        )
+        self.assertEqual(report["new"]["before"]["rpm"], 0)
+        self.assertEqual(report["new"]["after"]["unmeasured"], ["d1"])
 
 
 if __name__ == "__main__":

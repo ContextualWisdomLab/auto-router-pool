@@ -27,10 +27,10 @@
 #     failure for about 16 hours while the gateway served a stale pool.
 #
 # The repository lock guards only the fast git sync (fetch + fast-forward).
-# Once the checkout is in sync the lock is released *before* the long python
-# task starts, so a 14-minute --watch tick no longer starves the maintenance,
-# repair-cooldowns and live-fallbacks crons that share this lock. fd 9 is
-# closed before the exec, so it never survives into the python process.
+# Once the checkout is in sync, a recorded tick keeps the lock until its receipt
+# is published; otherwise it is released *before* the long python task starts,
+# so a 14-minute --watch tick no longer starves the other crons. fd 9 is closed
+# before unrecorded task execution, so it does not survive into the Python process.
 #
 # Untracked files are ignored: they are not imported.
 set -uo pipefail
@@ -39,6 +39,12 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 cd "$root" || exit 1
 
 gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || gitdir="$root/.git"
+record_tick=false
+if [[ "${1:-}" == --read-receipt || "${1:-}" == --record-receipt ]]; then
+    source "$root/scripts/tick-receipt.sh" || exit 1
+    tick_option "$gitdir/auto-router-pool-gateway.receipt" "$@"
+    shift
+fi
 lockfile="$gitdir/auto-router-pool-repo.lock"
 PROC_LOCKS="${PROC_LOCKS:-/proc/locks}"
 
@@ -73,34 +79,70 @@ if ! flock -w 120 9; then
     exit 0
 fi
 
-git fetch --quiet origin main 2>/dev/null
+if "$record_tick"; then
+    tick_begin || { echo "tick receipt: could not observe checkout" >&2; exit 1; }
+fi
+
+if "$record_tick"; then
+    if ! tick_pin_fetch; then
+        echo "gateway-task: failed (git fetch origin main)" >&2
+        exit 1
+    fi
+else
+    # Default mode keeps the original contract: an unreachable origin runs the
+    # task on the current checkout rather than skipping the tick.
+    git fetch --quiet origin main 2>/dev/null
+fi
 
 branch="$(git branch --show-current 2>/dev/null || true)"
 if [ "$branch" != "main" ]; then
     exec 9>&-
+    if "$record_tick"; then
+        echo "gateway-task: skipped (checked out: ${branch:-detached}, not main)"
+        exit 0
+    fi
     echo "gateway-task: failed (checked out: ${branch:-detached}, not main; cron must run from the dedicated production checkout)"
     exit 1
 fi
 
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     exec 9>&-
+    if "$record_tick"; then
+        echo "gateway-task: skipped (tracked files modified)"
+        exit 0
+    fi
     echo "gateway-task: failed (tracked files modified in the production checkout)"
     exit 1
 fi
 
-if ! git merge --ff-only --quiet origin/main 2>/dev/null; then
+if "$record_tick"; then
+    if ! tick_validate_fetch; then
+        echo "gateway-task: failed (checkout is not an ancestor of fetched main)" >&2
+        exit 1
+    fi
+else
+    tick_target=origin/main
+fi
+if ! git merge --ff-only --quiet "$tick_target" 2>/dev/null; then
     exec 9>&-
+    if "$record_tick"; then
+        echo "gateway-task: failed (main is not a fast-forward of fetched main)" >&2
+        exit 1
+    fi
     echo "gateway-task: failed (main is not a fast-forward of origin/main)"
     exit 1
 fi
+if "$record_tick"; then tick_cleanup_fetch; fi
 
-# Fast-forward also succeeds when local main is merely ahead, which would run
-# unpushed, unreviewed commits. The production checkout runs origin/main
-# exactly, nothing else.
-if [ "$(git rev-parse HEAD 2>/dev/null)" != "$(git rev-parse origin/main 2>/dev/null)" ]; then
-    exec 9>&-
-    echo "gateway-task: failed (main has local commits that are not on origin/main)"
-    exit 1
+if ! "$record_tick"; then
+    # Fast-forward also succeeds when local main is merely ahead, which would run
+    # unpushed, unreviewed commits. The production checkout runs origin/main
+    # exactly, nothing else.
+    if [ "$(git rev-parse HEAD 2>/dev/null)" != "$(git rev-parse origin/main 2>/dev/null)" ]; then
+        exec 9>&-
+        echo "gateway-task: failed (main has local commits that are not on origin/main)"
+        exit 1
+    fi
 fi
 
 # The checkout is in sync. Release the repository lock before the long python
@@ -117,4 +159,9 @@ else
     python=python3
 fi
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
+if "$record_tick"; then
+    tick_before="$(git rev-parse --verify HEAD 2>/dev/null)" || exit 1
+    tick_run "$python" -m auto_router_pool.cli "$@"
+    exit $?
+fi
 exec "$python" -m auto_router_pool.cli "$@"

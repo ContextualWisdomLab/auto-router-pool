@@ -625,7 +625,7 @@ class RemovalTest(unittest.TestCase):
         self.assertEqual(records[0]["detail"], "deferred_unavailable_429")
         self.assertEqual([call for call in client.calls if call[1] == "/model/delete"], [])
 
-    def test_an_update_that_404s_is_flagged_for_the_ledger(self):
+    def test_an_update_that_404s_reports_the_lost_row(self):
         class Gone(FakeClient):
             def patch(self, path, body):
                 return {"error_status": 404}
@@ -652,6 +652,142 @@ class RemovalTest(unittest.TestCase):
                 hours=catalog.REMOVED_TTL_HOURS + 1
             )
             self.assertEqual(catalog.active_removed(ledger, later), set())
+
+    def test_purge_deletes_only_the_withdrawn_route_still_registered(self):
+        # SOUL item 3: a ledgered route still in /model/info is removed; a
+        # sibling of the same group on another provider is healthy capacity.
+        rows = [
+            {"model_name": "gone", "litellm_params": {"model": "openrouter/x/gone"},
+             "model_info": {"id": "dead"}},
+            {"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+             "model_info": {"id": "alive"}},
+            {"model_name": "other", "litellm_params": {"model": "openai/other"},
+             "model_info": {"id": "o"}},
+        ]
+        client = mock.Mock()
+        client.post.return_value = {}
+        client.get.return_value = {"data": rows[1:]}
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "tool_probe_404",
+                                   routes={"gone": ["openrouter/x/gone"]})
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+            ledger = catalog.load_removed(Path(home))
+        client.post.assert_called_once_with("/model/delete", {"id": "dead"})
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dead"])
+        # The ledger keeps the entry so discovery cannot re-add the route.
+        self.assertIn("gone", ledger)
+
+    def test_purge_preview_writes_nothing(self):
+        rows = [{"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+                 "model_info": {"id": "dead"}}]
+        client = mock.Mock()
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "tool_probe_404",
+                                   routes={"gone": ["openai/gone"]})
+            report = catalog.purge_removed(client, rows, Path(home), apply=False)
+        client.post.assert_not_called()
+        self.assertEqual(report["would_remove"][0]["deployment"], "dead")
+        self.assertEqual(report["removed"], [])
+
+    def test_purge_never_deletes_on_a_group_name_alone(self):
+        # A legacy entry has no routes: deleting the whole group could remove a
+        # healthy sibling, so the row is reported, not deleted.
+        rows = [{"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+                 "model_info": {"id": "maybe"}}]
+        client = mock.Mock()
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "discovery_404")
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+        client.post.assert_not_called()
+        self.assertEqual(report["unverified"][0]["deployment"], "maybe")
+
+    def test_purge_reports_a_failed_delete_and_skips_routers(self):
+        rows = [
+            {"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+             "model_info": {"id": "dead"}},
+            {"model_name": "gone", "litellm_params": {
+                "model": "auto_router/gone", "complexity_router_config": {}},
+             "model_info": {"id": "router"}},
+        ]
+        client = mock.Mock()
+        client.post.return_value = {"error_status": 500}
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "tool_probe_404",
+                                   routes={"gone": ["openai/gone", "auto_router/gone"]})
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+        client.post.assert_called_once_with("/model/delete", {"id": "dead"})
+        self.assertEqual(report["failed"][0]["detail"], "error_500")
+        self.assertEqual(report["removed"], [])
+
+    def test_purge_reports_network_exception_and_non_dict_delete_response(self):
+        rows = [
+            {"model_name": "gone-a", "litellm_params": {"model": "openai/gone-a"},
+             "model_info": {"id": "dead-a"}},
+            {"model_name": "gone-b", "litellm_params": {"model": "openai/gone-b"},
+             "model_info": {"id": "dead-b"}},
+        ]
+        client = mock.Mock()
+        client.post.side_effect = [OSError("connection reset"), "ok"]
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gone-a", "gone-b"], "tool_probe_404",
+                routes={"gone-a": ["openai/gone-a"], "gone-b": ["openai/gone-b"]},
+            )
+            report = catalog.purge_removed(client, rows, Path(home), apply=True)
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(
+            [(item["deployment"], item["detail"]) for item in report["failed"]],
+            [("dead-a", "error_OSError"), ("dead-b", "invalid_response")],
+        )
+
+    def purge_with_readbacks(self, readbacks):
+        rows = [{"model_name": "gone", "litellm_params": {"model": "openai/gone"},
+                 "model_info": {"id": "dead"}}]
+        client = mock.Mock()
+        client.post.return_value = {}
+        client.get.side_effect = [
+            {"data": rows} if item == "stale" else item for item in readbacks
+        ]
+        slept = []
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["gone"], "tool_probe_404",
+                                   routes={"gone": ["openai/gone"]})
+            report = catalog.purge_removed(
+                client, rows, Path(home), apply=True,
+                verify_delays=(0.1, 0.2), sleep=slept.append,
+            )
+        client.post.assert_called_once_with("/model/delete", {"id": "dead"})
+        return report, slept
+
+    def test_purge_confirms_a_delete_once_a_later_readback_drops_the_row(self):
+        report, slept = self.purge_with_readbacks(["stale", {"data": []}])
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dead"])
+        self.assertEqual(report["failed"], [])
+        self.assertEqual(slept, [0.1])
+
+    def test_purge_reports_an_unconfirmed_delete_as_failed(self):
+        outage = {"error_status": 503}
+        for readbacks, detail in (
+            (["stale"] * 3, "remove_readback_stale"),
+            ([outage, OSError("reset"), outage], "remove_readback_failed"),
+        ):
+            with self.subTest(detail=detail):
+                report, slept = self.purge_with_readbacks(readbacks)
+                self.assertEqual(report["removed"], [])
+                self.assertEqual(
+                    [(item["deployment"], item["detail"]) for item in report["failed"]],
+                    [("dead", detail)],
+                )
+                self.assertEqual(slept, [0.1, 0.2])
+
+    def test_routes_accumulate_across_ledger_writes(self):
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(Path(home), ["g"], "tool_probe_404",
+                                   routes={"g": ["a/g"]})
+            catalog.record_removed(Path(home), ["g"], "discovery_404",
+                                   routes={"g": ["b/g"]})
+            ledger = catalog.load_removed(Path(home))
+        self.assertEqual(ledger["g"]["routes"], ["a/g", "b/g"])
 
     def test_a_removed_model_is_not_planned_again(self):
         luna = entry("gpt-6-luna", maker="OpenAI")
@@ -719,6 +855,39 @@ class SyncTest(unittest.TestCase):
         self.assertNotIn("error", result)
 
 
+    def test_an_update_404_keeps_a_healthy_model_in_discovery(self):
+        # An update 404 means the gateway lost the row, not that the upstream
+        # withdrew the model. Ledgering it kept a healthy model out of
+        # discovery for 24 hours; the next tick must re-create it instead, and
+        # the post-create probe is what ledgers a real upstream 404.
+        class Gone(FakeClient):
+            def patch(self, path, body):
+                return {"error_status": 404}
+
+        planned = [("update", {"model_name": "a",
+                               "litellm_params": {"model": "openai/a"},
+                               "model_info": {"id": "id-a"}})]
+        sibling = {"model_name": "a", "litellm_params": {"model": "openai/a"},
+                   "model_info": {"id": "id-b"}}
+        client = Gone()
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"a"}, {"a": {}})), \
+                    mock.patch.object(catalog, "plan", return_value=planned):
+                result = catalog.sync(client, [], Path(home), apply=True)
+            ledger = catalog.load_removed(Path(home))
+            purge = catalog.purge_removed(client, [sibling], Path(home), apply=True)
+            replanned = catalog.plan(
+                {"a"}, {"a": entry("a")}, [], removed=catalog.active_removed(ledger),
+            )
+        self.assertEqual(result["removed"], [])
+        self.assertEqual(result["actions"][0]["detail"], "error_404")
+        self.assertEqual(catalog.active_removed(ledger), set())
+        self.assertEqual(by_name(replanned, "a")[0], "create")
+        self.assertEqual(purge["unverified"], [])
+        self.assertNotIn(("POST", "/model/delete", {"id": "id-b"}), client.calls)
+
+
 class ToolAttributionTest(unittest.TestCase):
     """A group name is a routing alias, so a probe must name its server."""
 
@@ -779,6 +948,92 @@ class ToolAttributionTest(unittest.TestCase):
         catalog.probe_new_deployments(gateway, ["new"])
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
 
+VALID_TOOL_CALL = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{
+    "id": "call-1", "type": "function",
+    "function": {"name": client.TOOL_PROBE_NAME,
+                 "arguments": json.dumps({"nonce": client.TOOL_PROBE_NONCE})},
+}]}}]}
+ANSWERED = {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+BLANK = {"choices": [{"message": {"role": "assistant", "content": " "}}]}
+DEP1 = {"x-litellm-model-id": "dep-1"}
+DEP2 = {"x-litellm-model-id": "dep-2"}
+
+
+class Deployment:
+    """A chat deployment whose first turn is ``first``.
+
+    ``follow_up`` answers the request that carries the tool result, so each
+    test chooses how the round trip ends.
+    """
+
+    def __init__(self, follow_up, first=(VALID_TOOL_CALL, DEP1)):
+        self.follow_up = follow_up
+        self.first = first
+
+    def post_with_headers(self, path, body, timeout=None):
+        if any(message.get("role") == "tool" for message in body["messages"]):
+            return self.follow_up
+        return self.first
+
+
+class ToolFollowUpTest(unittest.TestCase):
+    """A valid first call proves support; the follow-up only diagnoses (ADR 0003)."""
+
+    def measure_gateway(self, gateway):
+        with mock.patch.object(client, "probe_chat_refusal", return_value=(True, "ok", None, "dep-1")), \
+                mock.patch.object(client, "effort_probe", return_value={"levels": [], "complete": True}), \
+                mock.patch.object(client, "supported_endpoints", return_value=[]):
+            return catalog._measure_capabilities(gateway, "m", "dep-1")
+
+    def measure(self, follow_up):
+        return self.measure_gateway(Deployment(follow_up))
+
+    def test_a_failed_follow_up_is_stored_with_its_diagnosis(self):
+        # The stored record carries the same diagnosis tool_verify writes.
+        stored = self.measure(({"error_status": 429, "error_body": {}}, {}))["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertFalse(stored["roundtrip"])
+        self.assertEqual(stored["followup"], client.failure_cause(429, {}))
+
+    def test_an_empty_follow_up_is_stored_with_its_diagnosis(self):
+        stored = self.measure((BLANK, DEP1))["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertFalse(stored["roundtrip"])
+        self.assertEqual(stored["followup"], "empty_final_answer")
+
+    def test_an_empty_follow_up_from_another_deployment_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((BLANK, DEP2)))
+
+    def test_a_completed_round_trip_without_a_served_header_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((ANSWERED, {})))
+
+    def test_a_round_trip_answered_by_another_deployment_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((ANSWERED, DEP2)))
+
+    def test_a_refused_tool_call_is_stored_as_a_verified_negative(self):
+        refused = Deployment(None, first=({"error_status": 400, "error_body": {}}, DEP1))
+        stored = self.measure_gateway(refused)["tool_calling"]
+        self.assertEqual(stored["status"], "unsupported")
+        self.assertTrue(stored["verified"])
+
+    def test_a_failed_follow_up_keeps_the_first_turn_attributed(self):
+        self.assertTrue(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_completed_round_trip_must_name_the_target(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": True, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_failed_follow_up_answered_elsewhere_is_not_attributed(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": "other-id"},
+            "new-id",
+        ))
+
 
 class ProbeWindowTest(unittest.TestCase):
     def rows(self, count):
@@ -806,6 +1061,283 @@ class ProbeWindowTest(unittest.TestCase):
         # It wraps, so every pending model is reached within a full cycle.
         wrapped = self.asked(2) + self.asked(3)
         self.assertEqual(set(first + second + wrapped), {"m%02d" % index for index in range(25)})
+
+
+class PurgeRemovedPerRouteTTLTest(unittest.TestCase):
+    def test_purge_removed_uses_per_route_ttl_so_recovered_sibling_is_kept(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        t0 = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+        t_after = t0 + timedelta(hours=25)
+        rows = [
+            {
+                "model_name": "shared-group",
+                "litellm_params": {"model": "prov-a/shared-group"},
+                "model_info": {"id": "dep-a", "mode": "chat"},
+            },
+            {
+                "model_name": "shared-group",
+                "litellm_params": {"model": "prov-b/shared-group"},
+                "model_info": {"id": "dep-b", "mode": "chat"},
+            },
+        ]
+        deleted = []
+        client = mock.Mock()
+        client.post.side_effect = lambda _p, body: (deleted.append(body["id"]) or {})
+        client.get.return_value = {"data": rows[:1]}
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["shared-group"], "tool_probe_404",
+                routes={"shared-group": ["prov-a/shared-group"]}, now=t0,
+            )
+            # 25 hours later prov-a has recovered and prov-b is newly withdrawn.
+            catalog.record_removed(
+                Path(home), ["shared-group"], "tool_probe_404",
+                routes={"shared-group": ["prov-b/shared-group"]}, now=t_after,
+            )
+            report = catalog.purge_removed(
+                client, rows, Path(home), apply=True, now=t_after,
+            )
+        self.assertEqual(deleted, ["dep-b"])
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-b"])
+
+
+
+
+class PurgeRemovedEndpointIdentityTest(unittest.TestCase):
+    def test_same_model_different_endpoint_is_not_purged_and_legacy_model_only_is_unverified(self):
+        from unittest import mock
+        row_a = {
+            "model_name": "gpt-4o",
+            "litellm_params": {
+                "model": "openai/gpt-4o",
+                "api_base": "https://a.example/v1",
+                "litellm_credential_name": "cred-a",
+            },
+            "model_info": {"id": "dep-a", "mode": "chat"},
+        }
+        row_b = {
+            "model_name": "gpt-4o",
+            "litellm_params": {
+                "model": "openai/gpt-4o",
+                "api_base": "https://b.example/v1",
+                "litellm_credential_name": "cred-b",
+            },
+            "model_info": {"id": "dep-b", "mode": "chat"},
+        }
+        deleted = []
+        client = mock.Mock()
+        client.post.side_effect = lambda _p, body: (deleted.append(body["id"]) or {})
+        client.get.return_value = {"data": [row_b]}
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "tool_probe_404",
+                routes={"gpt-4o": [catalog.route_identity(row_a)]},
+            )
+            report = catalog.purge_removed(client, [row_a, row_b], Path(home), apply=True)
+        self.assertEqual(deleted, ["dep-a"])
+        self.assertEqual([item["deployment"] for item in report["removed"]], ["dep-a"])
+        self.assertEqual(report["unverified"], [])
+
+        deleted2 = []
+        client2 = mock.Mock()
+        client2.post.side_effect = lambda _p, body: (deleted2.append(body["id"]) or {})
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "tool_probe_404",
+                routes={"gpt-4o": ["openai/gpt-4o"]},
+            )
+            report2 = catalog.purge_removed(client2, [row_a, row_b], Path(home), apply=True)
+        self.assertEqual(deleted2, [])
+        self.assertEqual(len(report2["unverified"]), 2)
+
+    def test_remove_deployment_records_qualified_route_identity_for_purge(self):
+        import tempfile
+        from unittest import mock
+        row_a = {
+            "model_name": "gpt-4o",
+            "litellm_params": {"model": "openai/gpt-4o", "api_base": "https://a.example/v1"},
+            "model_info": {"id": "dep-a"},
+        }
+        del_client = mock.Mock()
+        del_client.post.return_value = {"error_status": 500}
+        action = catalog.remove_deployment(del_client, row_a, "discovery_404")
+        self.assertEqual(action["route"], catalog.route_identity(row_a))
+        purged = []
+        purge_client = mock.Mock()
+        purge_client.post.side_effect = lambda _p, body: (purged.append(body["id"]) or {})
+        purge_client.get.return_value = {"data": []}
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "discovery_404",
+                routes={"gpt-4o": [action["route"]]},
+            )
+            report = catalog.purge_removed(purge_client, [row_a], Path(home), apply=True)
+        self.assertEqual(purged, ["dep-a"])
+        self.assertEqual(len(report["removed"]), 1)
+        self.assertEqual(report["unverified"], [])
+
+    def test_route_identity_never_carries_url_secrets(self):
+        import tempfile
+        from unittest import mock
+        secret_row = {
+            "model_name": "gpt-4o",
+            "litellm_params": {
+                "model": "openai/gpt-4o",
+                "api_base": "https://user:s3cr3t@A.example:8443/v1/?token=t0k3n#frag",
+            },
+            "model_info": {"id": "dep-a"},
+        }
+        identity = catalog.route_identity(secret_row)
+        self.assertRegex(
+            identity,
+            r"^openai/gpt-4o\|base=https://a\.example:8443/path-sha256-[0-9a-f]{16}\?query-sha256-[0-9a-f]{16}$",
+        )
+        for secret in ("s3cr3t", "user", "t0k3n", "frag"):
+            self.assertNotIn(secret, identity)
+        client = mock.Mock()
+        client.post.return_value = {}
+        action = catalog.remove_deployment(client, secret_row, "discovery_404")
+        with tempfile.TemporaryDirectory() as home:
+            catalog.record_removed(
+                Path(home), ["gpt-4o"], "discovery_404",
+                routes={"gpt-4o": [action["route"]]},
+            )
+            stored = (Path(home) / catalog.REMOVED_FILE).read_text()
+        self.assertNotIn("s3cr3t", json.dumps(action))
+        self.assertNotIn("s3cr3t", stored)
+        self.assertNotIn("t0k3n", stored)
+
+    def test_a_token_in_the_endpoint_path_is_hidden_but_still_distinguishes(self):
+        def identity(api_base):
+            return catalog.route_identity({"litellm_params": {
+                "model": "openai/m", "api_base": api_base,
+            }})
+
+        secret = identity("https://gateway.example/v1/token-secret")
+        self.assertNotIn("token-secret", secret)
+        self.assertEqual(secret, identity("https://gateway.example/v1/token-secret/"))
+        # Two paths on one host are two endpoints: merging them would let a
+        # withdrawal on one delete a healthy deployment on the other.
+        self.assertNotEqual(secret, identity("https://gateway.example/v1"))
+        self.assertEqual(identity("https://gateway.example/"),
+                         "openai/m|base=https://gateway.example")
+
+    def test_an_unparseable_api_base_is_hashed_not_echoed(self):
+        row = {
+            "model_name": "m",
+            "litellm_params": {"model": "openai/m", "api_base": "not a url secret"},
+            "model_info": {"id": "dep"},
+        }
+        identity = catalog.route_identity(row)
+        self.assertTrue(identity.startswith("openai/m|base=unparsed-sha256-"))
+        self.assertNotIn("secret", identity)
+        # Two spellings of the same unparseable value still collapse to one route.
+        self.assertEqual(
+            identity,
+            catalog.route_identity({
+                "model_name": "m",
+                "litellm_params": {"model": "openai/m", "api_base": "not a url secret"},
+                "model_info": {"id": "dep"},
+            }),
+        )
+class RouterMarkerProbeTest(unittest.TestCase):
+    """A strategy-router marker is not a callable model, so it is never probed.
+
+    The gateway answers ``400 strategy router marker, not a callable model`` for
+    ``model=auto`` on ``/v1/embeddings``. A router row has ``mode=chat`` and no
+    capability keys, so ``capabilities.missing`` reported it every hour and the
+    endpoint probe POSTed its name each time.
+    """
+
+    ROUTER_ROWS = {
+        "label": {"model_name": "auto", "litellm_params": {}},
+        # A non-default label is recognised by its configuration, not its name.
+        "marker": {"model_name": "smart-pool",
+                   "litellm_params": {"model": "auto_router/complexity_router"}},
+        "config": {"model_name": "smart-pool",
+                   "litellm_params": {"complexity_router_config": {"tiers": {}}}},
+    }
+
+    def row(self, name, identifier, **params):
+        return {"model_name": name, "litellm_params": params,
+                "model_info": {"id": identifier, "mode": "chat"}}
+
+    def gateway(self, rows):
+        class Gateway(FakeClient):
+            def get(self, path, timeout=None):
+                self.calls.append(("GET", path, None))
+                return {"data": rows}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/embeddings":
+                    return {"error_status": 400}
+                return {"model": body["model"]}
+
+        return Gateway()
+
+    def posted_models(self, gateway):
+        return [call[2]["model"] for call in gateway.calls if call[0] == "POST"]
+
+    def test_a_router_row_is_never_probed_by_either_entry_point(self):
+        for label, router in self.ROUTER_ROWS.items():
+            with self.subTest(router=label):
+                marker = {**router, "model_info": {"id": "id-router", "mode": "chat"}}
+                gateway = self.gateway([marker])
+                self.assertEqual(
+                    catalog.probe_missing_capabilities(
+                        gateway, [marker], rotation=0), [])
+                self.assertEqual(
+                    catalog.probe_new_deployments(
+                        gateway, [marker["model_name"]]), [])
+                self.assertEqual(self.posted_models(gateway), [])
+                self.assertEqual(
+                    [call for call in gateway.calls if call[0] == "PATCH"], [])
+
+    def test_a_real_chat_deployment_beside_a_router_is_still_probed(self):
+        real = self.row("real", "id-real", model="openai/real")
+        for label, router in self.ROUTER_ROWS.items():
+            with self.subTest(router=label):
+                marker = {**router, "model_info": {"id": "id-router", "mode": "chat"}}
+                rows = [marker, real]
+                gateway = self.gateway(rows)
+                records = catalog.probe_missing_capabilities(
+                    gateway, rows, rotation=0)
+                self.assertEqual([record["model"] for record in records], ["real"])
+                posted = set(self.posted_models(gateway))
+                self.assertEqual(posted, {"real"})
+                self.assertNotIn(marker["model_name"], posted)
+                self.assertIn("/v1/embeddings", [
+                    call[1] for call in gateway.calls
+                    if call[0] == "POST" and call[2]["model"] == "real"
+                ])
+
+
+    def test_a_malformed_row_does_not_stop_probing_the_rows_after_it(self):
+        # A registry row whose parameter fields are truthy but not objects
+        # must be skipped, not raise and abort the probe for every later row.
+        real = self.row("real", "id-real", model="openai/real")
+        malformed = [
+            {"model_name": "bad-params", "litellm_params": "openai/bad",
+             "model_info": {"id": "id-bad-params", "mode": "chat"}},
+            {"model_name": "bad-info", "litellm_params": {"model": "openai/bad"},
+             "model_info": ["mode", "chat"]},
+        ]
+        router = {**self.ROUTER_ROWS["marker"],
+                  "model_info": {"id": "id-router", "mode": "chat"}}
+        rows = [*malformed, router, real]
+        gateway = self.gateway(rows)
+        records = catalog.probe_missing_capabilities(gateway, rows, rotation=0)
+        self.assertEqual([record["model"] for record in records], ["real"])
+        self.assertEqual(set(self.posted_models(gateway)), {"real"})
+
+        gateway = self.gateway(rows)
+        records = catalog.probe_new_deployments(
+            gateway, [row["model_name"] for row in rows])
+        self.assertEqual([record["model"] for record in records], ["real"])
+        self.assertEqual(set(self.posted_models(gateway)), {"real"})
 
 
 if __name__ == "__main__":
