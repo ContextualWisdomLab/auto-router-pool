@@ -415,11 +415,17 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
         self.assertEqual(picked, "solid")
 
-    def test_an_unreachable_floor_is_infeasible_when_not_relaxed(self):
+    def test_an_unreachable_floor_relaxes_to_highest_serving(self):
         tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
         picked, note = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
-        self.assertEqual(picked, "")
-        self.assertEqual(note["basis"], "infeasible")
+        self.assertEqual(picked, "tiny")
+        self.assertEqual(note["basis"], "relaxed_quality_floor")
+        self.assertEqual(note["quality_floor"], 30.0)
+
+    def test_explicit_strict_mode_does_not_relax_an_unreachable_floor(self):
+        low = {"a": {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}}
+        self.assertEqual(pool.pick_default([], low, [], floor=30.0, relax=False)[0], "")
+        self.assertIsNone(pool.pick_classifier([], low, floor=30.0, relax=False))
 
     def test_an_unreachable_floor_is_relaxed_and_named_when_asked(self):
         """The default serves at its lowest rung, which can sit under a floor
@@ -449,6 +455,11 @@ class DefaultModelTest(unittest.TestCase):
             floor=30.0, unavailable={"gone"}, relax=True,
         )
         self.assertEqual((picked, note["basis"]), ("", "infeasible"))
+
+    def test_blocked_default_stays_barred_when_the_index_floor_drops(self):
+        rows = [{"model_name": "off", "model_info": {"blocked": True}}]
+        model, note = pool.pick_default(rows, {"off": self.SHARP_AT_MAX}, [], 90.0)
+        self.assertEqual((model, note["basis"]), ("", "infeasible"))
 
     def test_relaxation_keeps_the_operator_dimension_floors(self):
         weak = {"low": {"index": 10.0, "dims": {"suitability": 0.2}, "in": 0.1, "out": 0.1}}
@@ -518,9 +529,15 @@ class ClassifierPickTest(unittest.TestCase):
             ), "cheap"
         )
 
-    def test_nothing_above_the_floor_returns_none(self):
+    def test_nothing_above_the_floor_relaxes_to_highest_serving(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
-        self.assertIsNone(pool.pick_classifier([], {"low": low}, 30.0))
+        higher = {"low": {"index": 20.0, "in": 1.0, "out": 1.0}}
+        model, note = pool.select_classifier(
+            [], {"low": low, "higher": higher}, 30.0,
+        )
+        self.assertEqual(model, "higher")
+        self.assertEqual(note["relaxed_constraint"], "quality_floor")
+        self.assertEqual(note["quality_floor"], 30.0)
 
     def test_nothing_above_the_floor_is_relaxed_and_named_when_asked(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
@@ -530,21 +547,52 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertEqual(note["capacity_status"], "unconstrained")
 
     def test_index_floor_relaxes_before_rpm_and_preserves_the_capacity_bar(self):
-        low_cap = {"low": {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}}
-        high_cap = {"high": {"low": {"index": 20.0, "in": 3.0, "out": 3.0}}}
+        from auto_router_pool import cli
+
+        candidates = {
+            "slow": {"low": {"index": 40.0, "in": 0.1, "out": 0.1}},
+            "fast": {"low": {"index": 20.0, "in": 3.0, "out": 3.0}},
+        }
         rows = [
-            {"model_name": "low", "model_info": {"id": "d1", "rpm": 1}},
-            {"model_name": "high", "model_info": {"id": "d2", "rpm": 100}},
+            {"model_name": "slow", "model_info": {"id": "d1", "rpm": 1}},
+            {"model_name": "fast", "model_info": {"id": "d2", "rpm": 100}},
         ]
-        model, note = pool.select_classifier(
-            rows, {"low": low_cap["low"], "high": high_cap["high"]}, 30.0,
-            min_rpm=50.0, relax=True,
-        )
-        self.assertEqual(model, "high")
+        model, note = pool.select_classifier(rows, candidates, 30.0, min_rpm=50.0)
+        self.assertEqual(model, "fast")
         self.assertFalse(note["capacity_relaxed"])
         self.assertEqual(note["relaxed"], [
             {"constraint": "index_floor", "requested": 30.0, "applied": 20.0}
         ])
+        updated = cli.rows_with_written_limits(rows, [{"id": "d1", "fields": {"rpm": 60}}])
+        model, note = pool.select_classifier(updated, candidates, 30.0, min_rpm=50.0)
+        self.assertEqual(model, "slow")
+        self.assertFalse(note["capacity_relaxed"])
+        self.assertNotIn("relaxed", note)
+
+    def test_relaxation_minimizes_shortfall_then_run_cost(self):
+        candidates = {
+            "expensive": {"low": {"index": 20.0, "in": 5, "out": 5}},
+            "weak": {"low": {"index": 10.0, "in": 0, "out": 0}},
+            "cheap": {"low": {"index": 20.0, "in": 1, "out": 1}},
+        }
+        self.assertEqual(pool.pick_default([], candidates, [], 30.0)[0], "cheap")
+        self.assertEqual(pool.pick_classifier([], candidates, 30.0), "cheap")
+
+    def test_rpm_relaxation_cannot_restore_a_cooled_classifier(self):
+        rows = [{"model_name": "cooling", "model_info": {"id": "cold", "rpm": 30}}]
+        candidates = {"cooling": {"low": {"index": 10.0, "in": 1, "out": 1}}}
+        model, note = pool.select_classifier(rows, candidates, 40, min_rpm=50, cooled_ids={"cold"})
+        self.assertIsNone(model)
+        self.assertEqual(note["capacity_status"], "infeasible")
+
+    def test_relaxation_does_not_override_an_operator_floor(self):
+        candidate = {"low": {"index": 20.0, "dims": {"code": 0.2}, "in": 1, "out": 1}}
+        for floors in ({"code": 0.8}, {"index": 25.0}, {"missing": 0.0}):
+            with self.subTest(floors=floors):
+                self.assertEqual(pool.pick_default([], {"a": candidate}, [], 30.0,
+                                                   quality_floors=floors)[0], "")
+                self.assertIsNone(pool.select_classifier([], {"a": candidate}, 30.0,
+                                                         quality_floors=floors)[0])
 
     def test_rpm_relaxes_only_after_index_floor_cannot_be_met_above_demand(self):
         low_cap = {"low": {"index": 20.0, "in": 0.1, "out": 0.1}}
@@ -555,16 +603,18 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertEqual(model, "low")
         self.assertTrue(note["capacity_relaxed"])
         self.assertEqual(note["relaxed"], [
-            {"constraint": "min_rpm", "requested": 50.0, "applied": 1.0},
+            {"constraint": "min_rpm", "requested": 50.0, "applied": None},
             {"constraint": "index_floor", "requested": 30.0, "applied": 20.0},
         ])
 
     def test_attainable_index_rejects_nonfinite_dimension_measurements(self):
         candidates = {
-            "broken": {"low": {"index": 90.0, "dims": {"code": float("nan")}}},
-            "valid": {"low": {"index": 20.0, "dims": {"code": 0.8}}},
+            "broken": {"low": {"index": 90.0, "dims": {"code": float("nan")}, "in": 1, "out": 1}},
+            "valid": {"low": {"index": 20.0, "dims": {"code": 0.8}, "in": 2, "out": 2}},
         }
-        self.assertEqual(pool._attainable_index([], candidates, (), {"code": 0.7}), 20.0)
+        model, note = pool.select_classifier([], candidates, 30.0, quality_floors={"code": 0.7})
+        self.assertEqual(model, "valid")
+        self.assertEqual(note["relaxed"][0]["applied"], 20.0)
 
     def test_unavailable_candidate_cannot_be_the_classifier(self):
         cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}

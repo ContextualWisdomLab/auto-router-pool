@@ -1,3 +1,4 @@
+from copy import deepcopy
 import io
 import json
 import os
@@ -1434,10 +1435,10 @@ class RefreshTest(unittest.TestCase):
     def test_an_unsolvable_role_program_names_its_constraints(self):
         """The log carried a bare solver code, so no one could say what failed."""
         gap = {"program": "roles", "relaxed": "infeasible",
-               "barred": {"budget": {"candidates": 4, "admissible": 0, "unavailable": 4}},
+               "barred": {"budget": {"models": 4, "admissible": 0, "unavailable": 4}},
                "attempted": ["quality_floors:budget"]}
 
-        def fail(*args, gaps=None, **kwargs):
+        def fail(*args, gaps, **kwargs):
             gaps.append(gap)
             raise assign.RoleAssignmentFailed("role_assignment_no_solution:budget")
 
@@ -1450,36 +1451,24 @@ class RefreshTest(unittest.TestCase):
             "relaxation_failed:quality_floors:budget",
         ])
 
-    def test_role_gaps_are_included_for_frontier_solver_failure(self):
-        gap = {"program": "roles", "relaxed": "capacity:budget:tpm"}
-        with mock.patch.object(cli, "place", side_effect=RuntimeError("membership_solver_failed:frontier")), \
-                mock.patch.object(cli, "roles", side_effect=lambda *a, gaps=None, **k: (
-                    gaps.append(gap), {"premium": ("p", None, 40.0, {"index": 40}),
-                                       "primary": ("q", None, 30.0, {"index": 30}),
-                                       "runner_up": ("r", None, 20.0, {"index": 20}),
-                                       "budget": ("b", None, 10.0, {"index": 10})}
-                )[1]):
-            code, output = self.refresh()
-        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
-        self.assertIn("relaxed:capacity:budget:tpm", output["constraints"])
+    def test_membership_failures_preserve_prior_role_relaxations(self):
+        def solved(*args, gaps, **kwargs):
+            result = assign.roles(*args, gaps=gaps, **kwargs)
+            gaps.append({"program": "roles", "relaxed": "capacity:runner_up:rpm"})
+            return result
 
-    def test_role_gaps_are_included_for_frontier_membership_solver_failure(self):
-        gap = {"program": "roles", "relaxed": "capacity:runner_up:rpm"}
-        with mock.patch.object(cli, "place", side_effect=RuntimeError("membership_solver_failed:place")), \
-                mock.patch.object(cli, "roles", side_effect=lambda *a, gaps=None, **k: (
-                    gaps.append(gap), {"premium": ("p", None, 40.0, {"index": 40}),
-                                       "primary": ("q", None, 30.0, {"index": 30}),
-                                       "runner_up": ("r", None, 20.0, {"index": 20}),
-                                       "budget": ("b", None, 10.0, {"index": 10})}
-                )[1]):
-            code, output = self.refresh()
-        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
-        self.assertIn("relaxed:capacity:runner_up:rpm", output["constraints"])
+        for phase in ("place", "routers"):
+            with self.subTest(phase=phase), mock.patch.object(cli, "roles", side_effect=solved), \
+                    mock.patch.object(cli, phase, side_effect=RuntimeError(f"membership_solver_failed:{phase}")):
+                code, output = self.refresh()
+                self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+                self.assertIn(f"solver:membership_solver_failed:{phase}", output["constraints"])
+                self.assertIn("relaxed:capacity:runner_up:rpm", output["constraints"])
 
     def test_role_gap_with_admissible_candidate_is_not_called_unadmissible(self):
         constraints = cli.infeasible_constraints(role_gaps=[{
             "relaxed": "infeasible",
-            "barred": {"primary": {"candidates": 4, "admissible": 2,
+            "barred": {"primary": {"models": 4, "admissible": 2,
                                     "unavailable": 2}},
         }])
         self.assertEqual(constraints, [
@@ -1489,12 +1478,17 @@ class RefreshTest(unittest.TestCase):
     def test_role_gap_with_no_admissible_candidate_keeps_specific_reason(self):
         constraints = cli.infeasible_constraints(role_gaps=[{
             "relaxed": "infeasible",
-            "barred": {"premium": {"candidates": 4, "admissible": 0,
+            "barred": {"premium": {"models": 4, "admissible": 0,
                                     "unavailable": 4}},
         }])
         self.assertEqual(constraints, [
             "role:premium:no_admissible_candidate(0/4 models admissible;unavailable=4)"
         ])
+
+    def test_legacy_candidate_counts_are_not_reported_as_models(self):
+        self.assertEqual(cli.infeasible_constraints(role_gaps=[{
+            "relaxed": "infeasible", "barred": {"primary": {"candidates": 4, "admissible": 2}},
+        }]), ["role:primary:no_feasible_assignment(2/4 rungs admissible;none_barred)"])
 
     def test_infeasible_constraints_helper_is_total_over_odd_input(self):
         self.assertEqual(cli.infeasible_constraints(), [])
@@ -1676,6 +1670,177 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(self.patch_count, 1)
         self.assertEqual(self.fallbacks, [{"other": ["keep"]}])
         self.assertEqual(self.refresh("--apply", "--watch")[1]["skipped"], "no catalogue change")
+
+    # Operator bans (issue #104)
+
+    def ban_gateway(self, banned, *, persist_block=True):
+        """Write the ban file and record deployment writes the gateway receives.
+
+        The fixture ``post``/``patch`` accept router writes only; a ban adds a
+        block and a marker update per deployment. ``persist_block=False`` is a
+        gateway that acknowledges the block but never stores it.
+        """
+        from auto_router_pool import operator_bans
+
+        (self.home / operator_bans.DEFAULT_FILENAME).write_text(json.dumps(banned))
+        writes = []
+        get, post, patch = self.get, self.post, self.patch
+
+        def gateway_get(path):
+            # A readback is the gateway's stored copy, never the caller's rows.
+            if path == "/model/info":
+                return {"data": deepcopy(self.rows)}
+            return get(path)
+
+        def gateway_post(path, body, timeout=None):
+            if path == "/model/block":
+                writes.append(("block", body["model_id"]))
+                for row in self.rows:
+                    if persist_block and row["model_info"].get("id") == body["model_id"]:
+                        row["model_info"]["blocked"] = True
+                return {}
+            return post(path, body, timeout)
+
+        def gateway_patch(path, body):
+            if path == "/model/auto/update":
+                return patch(path, body)
+            writes.append(("update", path))
+            for row in self.rows:
+                if path == f"/model/{row['model_info'].get('id')}/update":
+                    row["model_info"].update(body.get("model_info") or {})
+            return {}
+
+        self.get, self.post, self.patch = gateway_get, gateway_post, gateway_patch
+        return writes
+
+    def routed(self, output):
+        tiers = self.router["litellm_params"]["complexity_router_config"].get("tiers") or {}
+        return {
+            "tiers": {member for members in tiers.values() for member in members},
+            "default": output["default_model"]["model"],
+            "classifier": output["classifier"].get("model"),
+            "fallbacks": json.dumps(self.fallbacks),
+        }
+
+    def test_a_ban_survives_two_applied_refreshes_and_spares_its_prefix_neighbour(self):
+        # Without the ban the cheaper pool-budget is default, classifier and a
+        # tier member. The registry still lists it on both runs, as an upstream
+        # catalogue that keeps advertising a model would.
+        neighbour = deepcopy(self.rows[1])
+        neighbour["model_name"] = neighbour["model_info"]["id"] = "pool-budget-extra"
+        self.rows.insert(2, neighbour)
+        writes = self.ban_gateway(["pool-budget"])
+
+        for _ in range(2):
+            code, output = self.refresh("--apply")
+            self.assertEqual(code, 0)
+            routed = self.routed(output)
+            self.assertNotIn("pool-budget", routed["tiers"])
+            self.assertNotIn("pool-budget", (routed["default"], routed["classifier"]))
+            self.assertNotIn('"pool-budget"', routed["fallbacks"])
+            self.assertIn("pool-budget-extra", routed["tiers"])
+        self.assertTrue(self.rows[1]["model_info"]["blocked"])
+        self.assertTrue(self.rows[1]["model_info"]["auto_pool_manual_block"])
+        self.assertNotIn("blocked", neighbour["model_info"])
+        self.assertEqual({target for _, target in writes},
+                         {"pool-budget", "/model/pool-budget/update"})
+
+    def test_a_ban_preview_writes_nothing(self):
+        writes = self.ban_gateway(["pool-budget"])
+        code, output = self.refresh()
+        self.assertEqual((code, output["result"]), (0, "preview"))
+        self.assertEqual((writes, self.patch_count), ([], 0))
+
+    def test_a_malformed_ban_list_stops_the_refresh_before_any_write(self):
+        for banned in ({"models": "pool-budget"}, [" pool-budget"], {"models": [], "x": 1}):
+            with self.subTest(banned=banned):
+                writes = self.ban_gateway(banned)
+                code, output = self.refresh("--apply")
+                self.assertEqual((code, output["error"]), (1, "operator_bans_unreadable"))
+                self.assertEqual((writes, self.patch_count), ([], 0))
+
+    def test_a_failed_ban_readback_stops_before_any_router_write(self):
+        writes = self.ban_gateway(["pool-budget"], persist_block=False)
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["error"], "operator_bans_failed")
+        self.assertIn("readback", output["detail"])
+        self.assertEqual(writes[0], ("block", "pool-budget"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_sync_catalogs_malformed_readback_stops_router_writes(self):
+        # Malformed: neither a list nor a dict with only a "models" key.
+        writes = self.ban_gateway({"invalid": True})
+        code, output = self.refresh("--sync-catalogs", "--apply", "--prefix", "pool-")
+        self.assertNotEqual(code, 0)
+        self.assertIn("operator_bans_unreadable", output.get("error", ""))
+        self.assertEqual((writes, self.patch_count), ([], 0))
+
+    def test_sync_catalogs_operator_bans_readback_verification(self):
+        # Test that operator_bans.enforce raises ValueError on failed readback
+        # when the banned deployment cannot be verified (missing blocked or MARKER).
+        import json
+        import tempfile
+        from pathlib import Path
+        from auto_router_pool import operator_bans
+
+        # Create rows with a deployment
+        rows = [
+            {"model_name": "pool-primary", "model_info": {"id": "dep-1"}},
+        ]
+
+        # Create ban file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ban_path = Path(tmpdir) / "auto-pool-bans.json"
+            ban_path.write_text(json.dumps({"models": ["pool-primary"]}))
+
+            # Create a client that returns rows without the marker
+            class ClientNoMarker:
+                def __init__(self, rows):
+                    self.rows = rows
+                def get(self, path):
+                    return {"data": [
+                        {"model_name": "pool-primary", "model_info": {"id": "dep-1"}}
+                    ]}
+                def post(self, path, body):
+                    return {"error_status": None}
+                def patch(self, path, body):
+                    return {"error_status": None}
+
+            client = ClientNoMarker(rows)
+            try:
+                operator_bans.enforce(client, rows, {"pool-primary"}, apply=True)
+                # If we get here, readback didn't fail as expected
+                self.fail("Expected ValueError for failed readback")
+            except ValueError as e:
+                # Expected - readback failed because marker is missing
+                self.assertIn("readback", str(e).lower().replace("\n", " "))
+
+    def test_sync_catalogs_operator_bans_readback_all_deployments(self):
+        # Test that operator_bans.enforce requires ALL expected deployments in readback
+        from auto_router_pool import operator_bans
+        rows = [
+            {"model_name": "alpha", "model_info": {"id": "a", "blocked": True, "auto_pool_manual_block": True}},
+            {"model_name": "alpha", "model_info": {"id": "b"}},
+        ]
+
+        # The enforce function expects ALL expected deployments to be in the readback
+        # If we only return one of two, it should fail
+        class PartialReadbackClient:
+            def get(self, path):
+                return {"data": [
+                    {"model_name": "alpha", "model_info": {
+                        "id": "a", "blocked": True,
+                        "auto_pool_manual_block": True,
+                    }}
+                ]}
+            def post(self, path, body):
+                return {"error_status": None}
+            def patch(self, path, body):
+                return {"error_status": None}
+
+        with self.assertRaisesRegex(ValueError, "readback"):
+            operator_bans.enforce(PartialReadbackClient(), rows, {"alpha"}, apply=True)
 
     def test_watch_reconciles_stale_tier_handoffs_without_router_changes(self):
         for name in ("other", "keep"):

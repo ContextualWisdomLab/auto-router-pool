@@ -667,6 +667,48 @@ def require_role_optimizer() -> None:
         raise RoleOptimizerUnavailable("role_assignment_solver_unavailable")
 
 
+def _role_constraint_counts(goal, candidates, excluded, unavailable, unproven, effort_support):
+    """A model is barred only when none of its measured rungs is admissible.
+
+    Count the role's own bounds, quality and capability rows. Capacity demand
+    and cross-role rows are relaxed inside choose_pool and reported separately.
+    """
+    causes: dict[str, set[str]] = {}
+    admissible = set()
+    for i, (name, rung) in enumerate(candidates):
+        reasons = causes.setdefault(name, set())
+        if goal.banned[i]:
+            if name in excluded:
+                reasons.add("excluded")
+            if name in unavailable:
+                reasons.add("unavailable")
+            if name in unproven:
+                reasons.add("unproven_capacity")
+            levels = effort_support.get(name)
+            if levels is not None and rung["effort"] not in levels:
+                reasons.add("effort_unsupported")
+        scores = _scores(rung)
+        missing = any(dim not in scores for dim in goal.floors)
+        below = not missing and any(not scores[dim] >= floor for dim, floor in goal.floors.items())
+        incapable = ((goal.require_tools and not goal.tools[i] >= 1.0)
+                     or (goal.require_reasoning and not goal.reasoning[i] >= 1.0))
+        if missing:
+            reasons.add("missing_floor")
+        if below:
+            reasons.add("below_floor")
+        if incapable:
+            reasons.add("capability")
+        if not (goal.banned[i] or missing or below or incapable):
+            admissible.add(name)
+    active = causes.keys() - admissible
+    counts = {key: sum(key in causes[name] for name in active) for key in (
+        "excluded", "unavailable", "unproven_capacity", "effort_unsupported",
+        "missing_floor", "below_floor", "capability",
+    )}
+    return {**counts, "models": len(causes), "rungs": len(candidates),
+            "banned": len(active), "admissible": len(admissible)}
+
+
 def roles(ladders: dict, previous: dict | None = None,
           rates: dict | None = None, capacities: dict | None = None,
           tools: dict | None = None, require_tools: dict | None = None,
@@ -713,10 +755,10 @@ def roles(ladders: dict, previous: dict | None = None,
     without a contract retain the legacy all-measured-dimensions behavior and
     continue to reject index-less rungs.
 
-    Infeasibility is settled in a fixed, reported order by ``choose_pool``:
-    dominance pairs first, then the capacity floors, then distinctness. A role
-    that still cannot be filled is returned as ``None`` -- the caller reports it
-    rather than substituting a model the program rejected.
+    ``choose_pool`` relaxes capacity then distinctness on each attempt. Retry
+    without exploration, then relax floors, capability and selection bounds.
+    Exhaustion raises ``RoleAssignmentFailed`` with the attempted rows in gaps;
+    success reports only relaxations still active in the winning program.
     """
     plans: dict[str, tuple | None] = {
         role: None for role in ("premium", "primary", "runner_up", "budget")
@@ -818,6 +860,7 @@ def roles(ladders: dict, previous: dict | None = None,
     goals = {}
     goal_specs: dict[str, dict] = {}
     base_bans: dict[str, list[bool]] = {}
+    unproven_by_role: dict[str, set[str]] = {}
     for role, rank in anchors.items():
         # A roster too thin for a rank still needs every role filled: the role
         # falls to the weakest measured model and distinctness -- the relaxable
@@ -1033,6 +1076,7 @@ def roles(ladders: dict, previous: dict | None = None,
         goals[role] = (candidates, goal)
         goal_specs[role] = spec
         base_bans[role] = base_banned
+        unproven_by_role[role] = unproven
 
     # A borrowed ladder is one measurement, so clones and their source cannot
     # both hold a role: they share one family for distinctness even though the
@@ -1061,40 +1105,8 @@ def roles(ladders: dict, previous: dict | None = None,
         for role in goals
         if isinstance(held.get(role), str) and held.get(role) not in excluded
     }
-    attempted_relaxations: list[str] = []
-
-    def attempt(use_reserve):
-        notes: list[str] = []
-        chosen = optimize.choose_pool(
-            programs, volumes, use_reserve, detail=True, relaxed=notes, pins=pins,
-            families=families,
-        )
-        attempted_relaxations.extend(notes)
-        return chosen, notes
-
-    picked, attempt_notes = attempt(reserve)
-    if picked is not None:
-        relaxed.extend(attempt_notes)
-    if picked is None and reserve:
-        attempted_relaxations.append("exploration")
-        # The exploration slot is the least important constraint: a roster whose
-        # only unmeasured candidate cannot reach the floor still needs a pool.
-        # Dropping it restores the budget role's measured capacity floor, which
-        # the exploration goal had to leave unconstrained -- otherwise the retry
-        # would quietly give up a guarantee it was never asked to give up.
-        hold = (capacities or {}).get(held.get("budget") or "") or {}
-        programs["budget"].need = _capacity_need(hold)
-        picked, attempt_notes = attempt(None)
-        if picked is not None:
-            relaxed.extend(attempt_notes)
-            relaxed.append("exploration")
-    elif unmeasured and not reserve and gaps is not None:
-        gaps.append({
-            "program": "roles",
-            "relaxed": "exploration_unavailable",
-            "reason": "no unmeasured candidate reaches the budget floor",
-            "roles": sorted(goals),
-        })
+    initial_programs = programs.copy()
+    attempted: list[str] = []
 
     def rebuild(role: str, **changes) -> None:
         spec = dict(goal_specs[role])
@@ -1109,16 +1121,37 @@ def roles(ladders: dict, previous: dict | None = None,
         programs[role] = optimize.Goal(**spec)
         goals[role] = (goals[role][0], programs[role])
 
-    pending_relaxations: list[str] = []
-
-    def retry_with(note: str) -> None:
-        nonlocal picked
-        pending_relaxations.append(note)
-        picked, notes = attempt(None)
-        if picked is not None:
+    def attempt(use_reserve=None, *, release=None):
+        # Outer releases persist across retries. Inner capacity/separation
+        # drops belong only to this solve and are retried from scratch.
+        if release:
+            attempted.append(release)
+            relaxed.append(release)
+        notes: list[str] = []
+        chosen = optimize.choose_pool(
+            programs, volumes, use_reserve, detail=True, relaxed=notes, pins=pins,
+            families=families,
+        )
+        if chosen is None:
+            attempted.extend(notes)
+        else:
             relaxed.extend(notes)
-            relaxed.extend(pending_relaxations)
-            pending_relaxations.clear()
+        return chosen
+
+    picked = attempt(reserve)
+    if picked is None and reserve:
+        hold = (capacities or {}).get(held.get("budget") or "") or {}
+        # Restore the incumbent's measured demand in the spec as well as in
+        # the live goal, so a later floor change cannot erase it again.
+        rebuild("budget", need=_capacity_need(hold) if _capacity_measured(hold) else {})
+        picked = attempt(release="exploration")
+    elif unmeasured and not reserve and gaps is not None:
+        gaps.append({
+            "program": "roles",
+            "relaxed": "exploration_unavailable",
+            "reason": "no unmeasured candidate reaches the budget floor",
+            "roles": sorted(goals),
+        })
 
     # The quality floor is the constraint most likely to be impossible after a
     # roster change (for example a floor built from a stale rung). Drop it from
@@ -1129,7 +1162,7 @@ def roles(ladders: dict, previous: dict | None = None,
             if role not in goals or not programs[role].floors:
                 continue
             rebuild(role, floors={})
-            retry_with("quality_floors:%s" % role)
+            picked = attempt(release=f"quality_floors:{role}")
             if picked is not None:
                 break
     # A required capability is still a constraint of the same program. Relax
@@ -1142,7 +1175,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 if not getattr(programs[role], flag):
                     continue
                 rebuild(role, **{flag: False})
-                retry_with("%s:%s" % (flag, role))
+                picked = attempt(release=f"{flag}:{role}")
                 if picked is not None:
                     break
             if picked is not None:
@@ -1161,87 +1194,25 @@ def roles(ladders: dict, previous: dict | None = None,
             ]
             if programs[role].banned == safe_banned:
                 continue
-            rebuild(role, banned=safe_banned)
-            retry_with("selection_bar:%s" % role)
+            base_bans[role] = safe_banned
+            rebuild(role)
+            picked = attempt(release=f"selection_bar:{role}")
             if picked is not None:
                 break
-    for note in relaxed:
-        if gaps is not None:
-            gaps.append({
-                "program": "roles",
-                "relaxed": note,
-                "roles": sorted(goals),
-            })
-    def _role_constraint_counts(goal, candidates) -> dict[str, int]:
-        """Count unique models against the final role rows, not an earlier snapshot."""
-        by_name: dict[str, list[int]] = {}
-        for index, (name, _) in enumerate(candidates):
-            by_name.setdefault(name, []).append(index)
-        counts = {key: 0 for key in (
-            "excluded", "unavailable", "unproven_capacity", "effort_unsupported",
-            "missing_floor", "below_floor", "capability", "banned", "admissible",
-        )}
-        for name, indices in by_name.items():
-            if name in excluded:
-                counts["excluded"] += 1
-            if name in unavailable:
-                counts["unavailable"] += 1
-            levels = (effort_support or {}).get(name)
-            if levels is not None and not any(
-                candidates[i][1]["effort"] in levels for i in indices
-            ):
-                counts["effort_unsupported"] += 1
-            measured = (capacities or {}).get(name) or {}
-            if not _capacity_measured(measured):
-                counts["unproven_capacity"] += 1
-            if any(any(
-                dimension not in _scores(candidates[i][1])
-                for dimension in goal.floors
-            ) for i in indices):
-                counts["missing_floor"] += 1
-            if any(any(
-                dimension in _scores(candidates[i][1])
-                and _scores(candidates[i][1])[dimension] < floor
-                for dimension, floor in goal.floors.items()
-            ) for i in indices):
-                counts["below_floor"] += 1
-            if any(
-                goal.require_tools and goal.tools[i] < 1
-                or goal.require_reasoning and goal.reasoning[i] < 1
-                for i in indices
-            ):
-                counts["capability"] += 1
-            if any(goal.banned[i] for i in indices):
-                counts["banned"] += 1
-            qualifies = any(
-                not goal.banned[i]
-                and all(
-                    dimension in _scores(candidates[i][1])
-                    and _scores(candidates[i][1])[dimension] >= floor
-                    for dimension, floor in goal.floors.items()
-                )
-                and (not goal.require_tools or goal.tools[i] >= 1)
-                and (not goal.require_reasoning or goal.reasoning[i] >= 1)
-                for i in indices
-            )
-            if qualifies:
-                counts["admissible"] += 1
-        counts["models"] = len(by_name)
-        counts["rungs"] = len(candidates)
-        return counts
-
-
     if picked is None:
         if gaps is not None:
             gaps.append({
                 "program": "roles",
                 "relaxed": "infeasible",
                 "roles": sorted(goals),
-                # Every relaxation that was tried before giving up, in order;
-                # a failed solve used to drop them with the notes.
-                "attempted": [*attempted_relaxations, *pending_relaxations],
+                "attempted": attempted,
+                "initial_barred": {role: _role_constraint_counts(
+                    goal, goals[role][0], excluded, unavailable,
+                    unproven_by_role[role], effort_support or {},
+                ) for role, goal in initial_programs.items()},
+                # Only zero-success and unavailable bans survive exhaustion.
                 "barred": {role: _role_constraint_counts(
-                    goal, goals[role][0]
+                    goal, goals[role][0], excluded, unavailable, (), {},
                 ) for role, goal in programs.items()},
                 "quality_diagnostics": {
                     role: optimize.quality_conflict(goal)
@@ -1251,6 +1222,9 @@ def roles(ladders: dict, previous: dict | None = None,
         raise RoleAssignmentFailed(
             "role_assignment_no_solution:" + "+".join(sorted(goals))
         )
+    if gaps is not None:
+        gaps.extend({"program": "roles", "relaxed": note, "roles": sorted(goals)}
+                    for note in relaxed)
     for role, (candidates, goal) in goals.items():
         index = picked.get(role)
         if not isinstance(index, int) or not 0 <= index < len(candidates):

@@ -237,6 +237,13 @@ class PoolTest(unittest.TestCase):
         self.assertEqual(picked, {"primary": "only", "runner_up": "only"})
         self.assertTrue(any(note.startswith("distinctness") for note in relaxed))
 
+    def test_an_infeasible_pool_reports_every_attempted_row_in_order(self):
+        dead = goal(names=["only"], banned=[True], need={"rpm": 2}, rpm=[1])
+        notes = []
+        picked = optimize.choose_pool({"premium": dead, "primary": dead}, relaxed=notes)
+        self.assertIsNone(picked)
+        self.assertEqual(notes, ["capacity:premium:rpm", "capacity:primary:rpm", "distinctness:primary"])
+
     def test_the_least_supported_capacity_floor_is_given_up_first(self):
         # Both roles prove a rate no candidate can meet. The floor backed by
         # fewer measured turns is the less certain reading, so it is the one

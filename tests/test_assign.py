@@ -988,27 +988,79 @@ class RolesTest(unittest.TestCase):
         full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
         self.assertIn(required_assignment(assign.roles(roster, capacities=full)["budget"])[0], roster)
 
-    def test_infeasible_diagnostics_keep_relaxations_from_failed_attempts(self):
-        roster = {
-            "top": ladder(max=60.0), "mid": ladder(max=55.0),
-            "low": ladder(max=50.0),
-        }
+    def test_failure_records_the_order_of_inner_and_outer_relaxations(self):
+        gaps = []
         calls = []
-        def failed(*args, relaxed=None, **kwargs):
-            calls.append(kwargs.get("reserve"))
-            relaxed.extend(["capacity:budget:tpm"] if len(calls) == 1 else [])
+
+        def fail(goals, volumes, reserve, *, relaxed, **kwargs):
+            calls.append(reserve)
+            relaxed.append(f"capacity:budget:{len(calls)}")
             return None
-        gaps: list[dict] = []
-        assign.set_token_mix({"in": 10.0, "out": 2.0})
-        try:
-            with mock.patch.object(assign.optimize, "choose_pool", side_effect=failed):
-                with self.assertRaises(assign.RoleAssignmentFailed):
-                    assign.roles(roster, capacities={"top": {"tpm": 100, "rpm": 2, "turns": 10}}, gaps=gaps)
-        finally:
-            assign.set_token_mix({"in": 24.0, "out": 6.0})
-        final = next(gap for gap in gaps if gap.get("relaxed") == "infeasible")
-        self.assertIn("capacity:budget:tpm", final["attempted"])
-        self.assertIn("exploration", final["attempted"])
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=fail):
+            with self.assertRaises(assign.RoleAssignmentFailed):
+                assign.roles({"one": ladder(max=10)}, gaps=gaps)
+        self.assertTrue(calls[0])
+        self.assertIsNone(calls[1])
+        failure = gaps[-1]
+        self.assertEqual(failure["attempted"][:5], [
+            "capacity:budget:1", "exploration", "capacity:budget:2",
+            "quality_floors:budget", "capacity:budget:3",
+        ])
+        self.assertEqual(failure["attempted"][-1], f"capacity:budget:{len(calls)}")
+        self.assertFalse(any(g["relaxed"].startswith("capacity:") for g in gaps))
+
+    def test_unavailable_budget_has_no_unmeasured_capacity_bar(self):
+        gaps = []
+        with self.assertRaises(assign.RoleAssignmentFailed):
+            assign.roles({"dead": ladder(max=10, low=5)}, unavailable={"dead"}, gaps=gaps)
+        counts = gaps[-1]["barred"]["budget"]
+        self.assertEqual((counts["models"], counts["rungs"]), (1, 2))
+        self.assertEqual((counts["unavailable"], counts["admissible"]), (1, 0))
+        self.assertEqual(counts.get("unproven_capacity", 0), 0)
+        self.assertIn("role:budget:no_admissible_candidate(0/1 models admissible;unavailable=1)",
+                      cli.infeasible_constraints(role_gaps=gaps))
+
+    def test_unmeasured_capabilities_are_barred_only_while_required(self):
+        gaps = []
+        with self.assertRaises(assign.RoleAssignmentFailed):
+            assign.roles({"dead": ladder(max=10)}, unavailable={"dead"}, gaps=gaps,
+                         require_tools={"primary": True}, require_reasoning={"premium": True})
+        failure = gaps[-1]
+        for role, flag in (("primary", "require_tools"), ("premium", "require_reasoning")):
+            self.assertIn(f"{flag}:{role}", failure["attempted"])
+            self.assertEqual(failure["initial_barred"][role]["capability"], 1)
+            self.assertEqual(failure["barred"][role]["capability"], 0)
+            self.assertEqual(failure["barred"][role]["unavailable"], 1)
+
+    def test_failed_attempt_notes_do_not_leak_into_success(self):
+        gaps = []
+        seen = []
+
+        def retry(goals, volumes, reserve, *, relaxed, **kwargs):
+            seen.append(goals["budget"].need)
+            if len(seen) < 3:
+                relaxed.append("capacity:primary:tpm")
+                return None
+            relaxed.append("capacity:budget:rpm")
+            return dict.fromkeys(goals, 0)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=retry):
+            assign.roles({"one": ladder(max=10)}, previous={"budget": "previous"},
+                         capacities={"previous": {"rpm": 10}}, gaps=gaps)
+        self.assertEqual(seen, [{}, {"rpm": 10}, {"rpm": 10}])
+        active = [gap["relaxed"] for gap in gaps]
+        self.assertIn("exploration", active)
+        self.assertIn("quality_floors:budget", active)
+        self.assertIn("capacity:budget:rpm", active)
+        self.assertNotIn("capacity:primary:tpm", active)
+
+    def test_selection_bar_release_uses_actual_final_bounds(self):
+        gaps = []
+        result = assign.roles({"only": ladder(max=10)}, effort_support={"only": set()}, gaps=gaps)
+        self.assertEqual({required_assignment(item)[0] for item in result.values()}, {"only"})
+        self.assertEqual({gap["relaxed"] for gap in gaps if gap["relaxed"].startswith("selection_bar:")},
+                         {f"selection_bar:{role}" for role in result})
 
     def test_a_role_with_proven_traffic_needs_a_model_whose_capacity_was_measured(self):
         # The incumbent proved 30 RPM and no candidate can meet it, so the
@@ -1382,30 +1434,48 @@ class GrowTest(unittest.TestCase):
 class RequiredRoleConstructsTest(unittest.TestCase):
     """Tests for vector-only required construct rungs (PR #157)."""
 
-    def test_infeasible_diagnostics_count_missing_floor_coordinates_as_inadmissible(self):
+    def test_active_and_relaxed_floor_counts_use_whole_models(self):
         roster = {
-            "top": {"max": {"index": 60, "in": 1, "out": 1,
-                             "dims": {"code": 99, "agentic": 99}}},
-            "partial": {"max": {"index": 50, "in": 1, "out": 1,
-                                 "dims": {"code": 80}}},
-            "third": {"max": {"index": 40, "in": 1, "out": 1,
-                               "dims": {"code": 60, "agentic": 60}}},
+            "top": {"max": {"index": 60, "in": 1, "out": 1, "dims": {"code": 99, "agentic": 99}},
+                    "low": {"index": 40, "in": 1, "out": 1, "dims": {"code": 20}}},
+            "partial": {"max": {"index": 50, "in": 1, "out": 1, "dims": {"code": 80}}},
+            "third": {"max": {"index": 40, "in": 1, "out": 1, "dims": {"code": 60, "agentic": 60}}},
         }
-        gaps: list[dict] = []
-        assign.set_token_mix({"in": 10.0, "out": 2.0})
-        try:
-            with mock.patch.object(assign.optimize, "choose_pool", return_value=None):
-                with self.assertRaises(assign.RoleAssignmentFailed):
-                    assign.roles(roster, gaps=gaps)
-        finally:
-            assign.set_token_mix({"in": 24.0, "out": 6.0})
-        final = [gap for gap in gaps if gap.get("relaxed") == "infeasible"][0]
-        self.assertEqual(final["barred"]["premium"]["models"], 3)
-        self.assertEqual(final["barred"]["premium"]["rungs"], 3)
-        self.assertEqual(final["barred"]["premium"]["admissible"], 3)
-        self.assertEqual(final["barred"]["premium"]["banned"], 0)
-        self.assertIn("models", final["barred"]["premium"])
-        self.assertIn("rungs", final["barred"]["premium"])
+        gaps = []
+        with mock.patch.object(assign.optimize, "choose_pool", return_value=None):
+            with self.assertRaises(assign.RoleAssignmentFailed):
+                assign.roles(roster, quality_floors={"code": 80, "agentic": 60}, gaps=gaps)
+        failure = gaps[-1]
+        self.assertIn("quality_floors:premium", failure["attempted"])
+        final = failure["barred"]["premium"]
+        self.assertEqual((final["models"], final["rungs"]), (3, 4))
+        self.assertEqual((final["admissible"], final["banned"]), (3, 0))
+        self.assertEqual((final["missing_floor"], final["below_floor"]), (0, 0))
+        initial = failure["initial_barred"]["premium"]
+        self.assertEqual((initial["admissible"], initial["banned"]), (1, 2))
+        self.assertEqual((initial["missing_floor"], initial["below_floor"]), (1, 1))
+
+    def test_diagnostics_match_the_solver_capability_lower_bound(self):
+        goal = assign.optimize.Goal(names=["ok", "missing"], require_tools=True,
+                                    tools=[2, None], require_reasoning=True, reasoning=[1, None])
+        candidates = [(name, {"index": 1, "effort": "low"}) for name in goal.names]
+        counts = assign._role_constraint_counts(goal, candidates, set(), set(), set(), {})
+        self.assertEqual((counts["admissible"], counts["capability"]), (1, 1))
+
+    def test_lifted_capacity_and_effort_bars_are_not_reported_as_final(self):
+        roster = {name: ladder(max=10) for name in ("known", "fresh", "unsupported")}
+        gaps = []
+        with mock.patch.object(assign.optimize, "choose_pool", return_value=None):
+            with self.assertRaises(assign.RoleAssignmentFailed):
+                assign.roles(roster, capacities={"known": {"rpm": 10}, "unsupported": {"rpm": 10}},
+                             effort_support={"unsupported": set()}, previous={"runner_up": "known"},
+                             gaps=gaps)
+        failure = gaps[-1]
+        initial = failure["initial_barred"]["runner_up"]
+        self.assertEqual((initial["unproven_capacity"], initial["effort_unsupported"]), (1, 1))
+        final = failure["barred"]["runner_up"]
+        self.assertEqual((final["admissible"], final["banned"]), (3, 0))
+        self.assertEqual((final["unproven_capacity"], final["effort_unsupported"]), (0, 0))
 
     def test_vector_only_complete_rungs_enter_the_required_construct_program(self):
         roster = {

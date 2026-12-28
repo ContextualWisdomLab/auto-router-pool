@@ -30,6 +30,7 @@ from . import tool_verify
 from . import parameter_sources
 from . import operator_bans
 from . import quality_evidence
+from . import refusal
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -1057,21 +1058,16 @@ def infeasible_constraints(refused: dict | None = None, role_gaps=None, error=No
         if gap.get("relaxed") == "infeasible":
             for role, why in sorted((gap.get("barred") or {}).items()):
                 admissible = why.get("admissible", 0)
-                models = why.get("models", why.get("candidates", 0))
+                models = why.get("models")
+                unit = "models" if "models" in why else "rungs"
+                if models is None:
+                    models = why.get("candidates", 0)
                 causes = ",".join(
                     f"{key}={value}" for key, value in sorted(why.items())
-                    if key not in ("models", "candidates", "admissible") and value
+                    if key not in ("models", "rungs", "candidates", "admissible", "banned") and value
                 ) or "none_barred"
-                if admissible == 0:
-                    names.append(
-                        f"role:{role}:no_admissible_candidate"
-                        f"({admissible}/{models} models admissible;{causes})"
-                    )
-                else:
-                    names.append(
-                        f"role:{role}:no_feasible_assignment"
-                        f"({admissible}/{models} models admissible;{causes})"
-                    )
+                reason = "no_admissible_candidate" if admissible == 0 else "no_feasible_assignment"
+                names.append(f"role:{role}:{reason}({admissible}/{models} {unit} admissible;{causes})")
             for note in gap.get("attempted") or ():
                 names.append(f"relaxation_failed:{note}")
         elif gap.get("relaxed"):
@@ -1139,16 +1135,6 @@ def run(args) -> int:
         print(json.dumps({"error": "missing environment", "names": missing}))
         return 1
 
-    # The pool is the solution of a program. Without the solver there is no
-    # assignment, and the previous one stays live: refusing here -- before the
-    # gateway is read -- is what keeps a rule-based answer from being published
-    # under the optimizer's name.
-    try:
-        require_role_optimizer()
-    except RuntimeError as error:
-        print(json.dumps({"error": str(error)}, ensure_ascii=False))
-        return 1
-
     settings.home.mkdir(parents=True, exist_ok=True)
     lock_path = settings.home / "auto-pool-refresh.lock"
     lock_path.touch()
@@ -1209,7 +1195,8 @@ def _run_locked(args, settings: Settings) -> int:
             )
         if args.sync_catalogs:
             output["catalogs"] = sync_provider_catalogs(
-                litellm, settings.home, rows, prices, apply=args.apply
+                litellm, settings.home, rows, prices, apply=args.apply,
+                banned=banned_models,
             )
             output["cliproxy_recovery"] = cliproxy_recovery_sweep(
                 litellm, rows,
@@ -1378,6 +1365,18 @@ def _run_locked(args, settings: Settings) -> int:
         ):
             return 1
         return 0
+
+    # The pool is the solution of a program. Without the solver there is no
+    # assignment, and the previous one stays live: refusing here -- before the
+    # gateway is read -- is what keeps a rule-based answer from being published
+    # under the optimizer's name. Maintenance commands (catalog syncs, health
+    # reports, retirements, ...) do not assign roles, so this check only guards
+    # the normal refresh path below.
+    try:
+        require_role_optimizer()
+    except RuntimeError as error:
+        print(json.dumps({"error": str(error)}, ensure_ascii=False))
+        return 1
 
     rows = models(litellm)
     try:
@@ -2470,6 +2469,12 @@ def _run_locked(args, settings: Settings) -> int:
         # incomplete. derived_tiers checks each tier against its own construct
         # vector and withholds only the tiers whose anchor lacks a required
         # dimension; it must not silently switch those tiers to aggregate AA.
+        # Refusal coordinates are local measurements, not AA evals: attach
+        # them to the security routers' ladders so the membership program
+        # constrains attack and defense tiers on the measured direction.
+        # Unmeasured models gain no coordinate and stay ineligible there.
+        if router_name.startswith("auto-strix"):
+            scaled = refusal.attach(scaled)
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps

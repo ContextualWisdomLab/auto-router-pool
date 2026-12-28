@@ -1084,144 +1084,77 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
     return units
 
 
-def _solve_strict(rows, candidates, unavailable, quality_floors,
-                  floor=None, preferred=(), vision=()):
-    """Solve serving selection with cost-first, explicit MILP tie objectives.
+def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
+                           floor=None, preferred=(), vision=(), relaxed=None):
+    """Minimize cost at the requested serving index, then break ties by quality.
 
-    The programme minimises measured run cost, then applies ordered secondary
-    objectives supplied by the caller. The solver pins each optimum exactly;
-    no price epsilon or score-as-price substitution is used.
+    If the roster floor is unreachable and relaxation is allowed, maximize the
+    attainable index subject to the same hard bounds and operator floors. Pin
+    that index and solve for cost again. Never relax an operator coordinate.
     """
     records = []
     unavailable_names = set(unavailable or ())
     requested = dict(quality_floors or {})
     if floor is not None:
-        current = requested.get("index")
-        requested["index"] = max(float(floor), float(current)) if current is not None else float(floor)
+        operator_index = requested.get("index")
+        requested["index"] = max(floor, operator_index) if operator_index is not None else floor
     for name, variants in (candidates or {}).items():
         rung, effort, basis = serving_rung(rows, name, variants)
         if rung is None:
             continue
         values = {}
-        missing = False
         rung_dims = rung.get("dims") or {}
-        for dimension in requested:
+        for dimension in {"index", *requested}:
             value = rung.get("index") if dimension == "index" else rung_dims.get(dimension)
-            if not isinstance(value, (int, float)) or isinstance(value, bool) \
-                    or not math.isfinite(float(value)):
-                missing = True
-            else:
+            if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and math.isfinite(float(value)):
                 values[dimension] = float(value)
+        missing = "index" not in values or not requested.keys() <= values.keys()
         records.append((name, rung, effort, basis, values, missing))
     if not records:
         return None
     names = [item[0] for item in records]
-    rungs = [(item[1], item[2], item[3]) for item in records]
     costs = [split_cost(item[1]) for item in records]
     banned = [item[5] or item[0] in unavailable_names for item in records]
     dims = {
         dimension: [item[4].get(dimension, 0.0) for item in records]
-        for dimension in requested
+        for dimension in {"index", *requested}
     }
-    floors = dict(requested)
     primary = optimize.Goal(
         names=names,
         in_usd=[value[0] for value in costs],
         out_usd=[value[1] for value in costs],
         reason_usd=[value[2] for value in costs],
-        dims=dims, floors=floors, banned=banned,
+        dims=dims, floors=requested, banned=banned,
     )
-    chosen = optimize.choose(primary)
-    if chosen is None:
-        return None
-    objectives = []
-    index_values = [item[1].get("index") or 0.0 for item in records]
-    objectives.append([-value for value in index_values])
+    by_index = [-item[4].get("index", 0.0) for item in records]
+    objectives = [by_index]
     if vision:
-        vision_values = [1.0 if name in set(vision) else 0.0 for name in names]
-        objectives.append([-value for value in vision_values])
+        objectives.append([-1.0 if name in vision else 0.0 for name in names])
     if preferred:
         order = {name: position for position, name in enumerate(preferred)}
         objectives.append([float(order.get(name, len(order))) for name in names])
     chosen = optimize.choose(primary, objectives=objectives)
+    if chosen is None and floor is not None and relaxed is not None:
+        # With a constant cost the first tie objective maximizes index. Only
+        # the roster floor is omitted; missing measurements remain barred.
+        reach = optimize.Goal(names=names, dims=dims, floors=dict(quality_floors or {}), banned=banned)
+        best = optimize.choose(reach, objectives=[by_index])
+        if best is not None and -by_index[best] < floor:
+            level = -by_index[best]
+            chosen = optimize.choose(primary, {**requested, "index": level}, objectives=objectives)
+            if chosen is not None:
+                relaxed.append({"constraint": "index_floor", "requested": round(floor, 4),
+                                "applied": round(level, 4)})
     if chosen is None:
         return None
-    return names[chosen], rungs[chosen]
-
-
-def _attainable_index(rows, candidates, unavailable, quality_floors):
-    """Highest measured index an admissible candidate offers, or ``None``.
-
-    Admissible means: not unavailable, has a measured serving rung, and reports
-    every dimension floor in ``quality_floors`` at or above its level. This is
-    the largest ``index >= f`` the program can satisfy, so it is the smallest
-    relaxation of the index floor that restores feasibility.
-    """
-    barred = set(unavailable or ())
-    best = None
-    for name, variants in (candidates or {}).items():
-        if name in barred:
-            continue
-        rung, _, _ = serving_rung(rows, name, variants)
-        if rung is None:
-            continue
-        index = rung.get("index")
-        if not isinstance(index, (int, float)) or isinstance(index, bool) \
-                or not math.isfinite(float(index)):
-            continue
-        dims = rung.get("dims") or {}
-        if any(
-            not isinstance(dims.get(key), (int, float)) or isinstance(dims.get(key), bool)
-            or not math.isfinite(float(dims[key]))
-            or float(dims[key]) < float(level)
-            for key, level in quality_floors.items() if key != "index"
-        ):
-            continue
-        best = float(index) if best is None else max(best, float(index))
-    return best
-
-
-def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
-                           floor=None, preferred=(), vision=(), relaxed=None):
-    """Solve serving selection; with ``relaxed`` a list, relax floors in order.
-
-    Without ``relaxed`` the quality floors are hard rows and an unreachable
-    floor is infeasible. With it, an infeasible program is relaxed in a fixed,
-    reported order, never by hand-picking a model:
-
-    ``index_floor`` -- lower the roster-derived index floor to the highest
-    index an admissible candidate (one that still meets every operator
-    dimension floor) has. The dimension floors are the operator's own
-    evidence and are never relaxed here.
-
-    Unavailable candidates stay barred in every step, so a roster with no live
-    candidate is still infeasible and the caller reports it.
-    """
-    floors = dict(quality_floors or {})
-    solved = _solve_strict(rows, candidates, unavailable, floors,
-                           floor=floor, preferred=preferred, vision=vision)
-    if solved is not None or relaxed is None:
-        return solved
-    requested = floors.get("index")
-    if floor is not None:
-        requested = float(floor) if requested is None else max(float(floor), float(requested))
-    requested_floors = requested
-    dims_only = {k: v for k, v in floors.items() if k != "index"}
-    attainable = _attainable_index(rows, candidates, unavailable, dims_only)
-    if attainable is not None and requested_floors is not None and attainable < requested_floors:
-        solved = _solve_strict(rows, candidates, unavailable, dims_only,
-                               floor=attainable, preferred=preferred, vision=vision)
-        if solved is not None:
-            relaxed.append({"constraint": "index_floor",
-                            "requested": round(requested_floors, 4),
-                            "applied": round(attainable, 4)})
-            return solved
-    return None
+    name, rung, effort, basis, _, _ = records[chosen]
+    return name, (rung, effort, basis)
 
 
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
                  floor: float | None = None, unavailable=(), quality_floors=None,
-                 relax: bool = False) -> tuple:
+                 relax: bool = True) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
@@ -1235,19 +1168,14 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     written into the policy. Choosing by index instead turns every request the
     classifier cannot place into the most expensive call in the pool; the
     default must be good enough, not the frontier. Ties break towards the higher
-    index, then towards the caller's preference order. When nothing reaches the
-    floor, the programme is infeasible rather than silently relaxing it. A model in
-    cooldown or with no live deployment is fixed at x = 0 and is never chosen;
-    if no candidate remains, the slot is infeasible.
-
-    ``relax=True`` lets an unreachable floor be relaxed in the order
-    ``_solve_serving_quality`` documents; the note then carries ``relaxed``
-    naming every constraint that was given up. A default that is left unsolved
-    leaves every router unpublished, which is worse than a reported relaxation.
+    index, then towards the caller's preference order. An unreachable roster
+    floor is lowered explicitly and reported, unless ``relax=False``. Neither
+    an unavailable model nor one missing operator evidence can fill the slot.
     """
     relaxed: list | None = [] if relax else None
+    barred = set(unavailable or ()) | unavailable_groups(rows)
     solved = _solve_serving_quality(
-        rows, candidates, unavailable, quality_floors, floor=floor,
+        rows, candidates, barred, quality_floors, floor=floor,
         preferred=preferred, relaxed=relaxed,
     )
     if solved is None:
@@ -1256,7 +1184,8 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     note = {"basis": basis, "effort": effort,
             "index": round(rung.get("index"), 1)}
     if relaxed:
-        note["relaxed"] = relaxed
+        note.update(basis="relaxed_quality_floor", quality_floor=round(relaxed[0]["requested"], 2),
+                    relaxed=relaxed)
     return name, note
 
 
@@ -1310,95 +1239,72 @@ def classifier_demand_rpm(measured_limits: dict | None, router_names) -> float:
 def select_classifier(rows: list[dict], candidates: dict[str, dict],
                       floor: float | None = None, unavailable=(), quality_floors=None,
                       min_rpm: float | None = None,
-                      cooled_ids=(), relax: bool = False) -> tuple[str | None, dict]:
-    """Select the cheapest viable classifier and report capacity-constraint status.
+                      cooled_ids=(), relax: bool = True) -> tuple[str | None, dict]:
+    """Minimize serving cost while retaining live availability and operator floors.
 
-    Classification runs on every request with ``disable_fallbacks=True``, so a
-    model group whose bounded live RPM falls below ``min_rpm`` trips
-    ``RouterRateLimitError`` and opens the classifier circuit breaker. When
-    ``min_rpm`` is positive and registry rows are present, candidates whose
-    bounded live RPM is below ``min_rpm`` are excluded first; if no candidate
-    meets the demand floor, the solver deliberately relaxes only the RPM
-    constraint and reports ``capacity_relaxed=True`` along with ``required_rpm``
-    and the relaxed constraint name so callers can distinguish a demand-safe
-    choice from a relaxed fallback. Vision is a tie-break, not a requirement.
+    Classification runs on every request. Try the roster index relaxation
+    under the measured RPM requirement before retrying without that requirement.
+    Only report relaxations used by the winning solve. Vision breaks ties.
     """
     vision = {
         row["model_name"] for row in rows or []
         if (row.get("model_info") or {}).get("supports_vision")
     }
     demand = float(min_rpm) if (min_rpm is not None and min_rpm > 0) else 0.0
-    if demand > 0 and rows:
-        capacity_banned = set(unavailable or ())
+    constrained = bool(demand and rows)
+    barred = set(unavailable or ()) | unavailable_groups(rows, cooled_ids)
+    low_capacity = set()
+    if constrained:
         for name in candidates or ():
             cap = group_rpm_capacity(rows, name, cooled_ids=cooled_ids)
-            if cap is not None and cap < demand:
-                capacity_banned.add(name)
-        floor_relaxed: list | None = [] if relax else None
-        solved = _solve_serving_quality(
-            rows, candidates, capacity_banned, quality_floors, floor=floor,
-            vision=vision, relaxed=floor_relaxed,
-        )
-        if solved is not None:
-            model = solved[0]
-            cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
-            return model, {
-                "required_rpm": round(demand, 2),
-                "capacity_rpm": None if cap is None else round(cap, 2),
-                "capacity_status": "unbounded" if cap is None else "satisfied",
-                "capacity_relaxed": False,
-                **({"relaxed": floor_relaxed} if floor_relaxed else {}),
-            }
-        # Only after proving there is no floor-feasible candidate above demand
-        # may the LP drop the RPM bar. Keep this second relaxation explicit.
-        floor_relaxed = [] if relax else None
-        relaxed = _solve_serving_quality(
-            rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
-            relaxed=floor_relaxed,
-        )
-        model = None if relaxed is None else relaxed[0]
-        cap = (
-            None
-            if model is None
-            else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
-        )
-        relaxations = []
-        if model is not None:
-            relaxations.append({"constraint": "min_rpm", "requested": round(demand, 2),
-                                "applied": None if cap is None else round(cap, 2)})
-        relaxations.extend(floor_relaxed or [])
-        return model, {
-            "required_rpm": round(demand, 2),
-            "capacity_rpm": None if cap is None else round(cap, 2),
-            "capacity_status": "infeasible" if model is None else "relaxed",
-            "capacity_relaxed": True,
-            "relaxed_constraint": "min_rpm",
-            **({"relaxed": relaxations} if relaxations else {}),
-        }
-    floor_relaxed = [] if relax else None
+            if cap == 0:
+                barred.add(name)
+            elif cap is not None and cap < demand:
+                low_capacity.add(name)
+    floor_relaxations: list[dict] = []
     solved = _solve_serving_quality(
-        rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
-        relaxed=floor_relaxed,
+        rows, candidates, barred | low_capacity, quality_floors, floor=floor,
+        vision=vision, relaxed=floor_relaxations if relax else None,
     )
+    dropped_rpm = solved is None and bool(low_capacity - barred)
+    if dropped_rpm:
+        solved = _solve_serving_quality(
+            rows, candidates, barred, quality_floors, floor=floor, vision=vision,
+            relaxed=floor_relaxations if relax else None,
+        )
     model = None if solved is None else solved[0]
-    cap = (
-        None
-        if (model is None or not rows)
-        else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
-    )
-    return model, {
+    cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids) if model and rows else None
+    status = "unconstrained"
+    if model is None:
+        status = "infeasible"
+    elif dropped_rpm:
+        status = "relaxed"
+    elif constrained:
+        status = "unbounded" if cap is None else "satisfied"
+    report = {
         "required_rpm": round(demand, 2),
         "capacity_rpm": None if cap is None else round(cap, 2),
-        "capacity_status": "infeasible" if model is None else "unconstrained",
-        "capacity_relaxed": False,
-        **({"relaxed": floor_relaxed} if floor_relaxed else {}),
+        "capacity_status": status,
+        "capacity_relaxed": dropped_rpm and model is not None,
     }
+    if floor_relaxations:
+        report.update(relaxed_constraint="quality_floor", quality_floor=round(floor_relaxations[0]["requested"], 2))
+    if dropped_rpm:
+        rpm_note = {"constraint": "min_rpm", "requested": report["required_rpm"], "applied": None}
+        if model is None:
+            report["attempted"] = [rpm_note]
+        else:
+            report["relaxed_constraint"] = "min_rpm"
+            floor_relaxations.insert(0, rpm_note)
+    if floor_relaxations:
+        report["relaxed"] = floor_relaxations
+    return model, report
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],
                     floor: float | None = None, unavailable=(), quality_floors=None,
                     min_rpm: float | None = None, cooled_ids=(),
-                    relax: bool = False) -> str | None:
+                    relax: bool = True) -> str | None:
     """Cheapest model that can still read the classifier rubric and sustain demand."""
     model, _ = select_classifier(
         rows, candidates, floor=floor, unavailable=unavailable,

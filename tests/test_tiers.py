@@ -153,13 +153,13 @@ class RedundancyTest(unittest.TestCase):
     def test_zero_quality_floor_is_preserved_against_negative_supplement(self):
         """A present zero remains a measurement when combining independent floors."""
         result = tiers.derived_tiers(
-            "auto-strix", {"SIMPLE": [("good", "max")]},
+            "auto-classify", {"SIMPLE": [("good", "max")]},
             {"good": {"max": {"index": 1.0, "in": 1.0, "out": 1.0,
-                                "dims": {"code": 0.0}}},
+                                "dims": {"instruction": 0.0}}},
              "low": {"max": {"index": 1.0, "in": 0.1, "out": 0.1,
-                               "dims": {"code": -0.5}}}},
-            {"budget": {"code": 0.0}}, None, lambda *_: True,
-            quality_floors={"code": -1.0},
+                               "dims": {"instruction": -0.5}}}},
+            {"budget": {"instruction": 0.0}}, None, lambda *_: True,
+            quality_floors={"instruction": -1.0},
         )
         self.assertEqual(result["SIMPLE"], [("good", "max")])
 
