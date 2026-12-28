@@ -752,7 +752,10 @@ def measured_price(usage: dict | None) -> float | None:
     return cost / tokens
 
 
-REASONING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
+# ``none`` is probed like every other rung: a deployment that rejects it
+# answers 400 and it is recorded as unsupported, instead of being assumed
+# from a ``minimal`` rung the deployment does accept.
+REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def effort_probe(client: ProbeWriter, model: str, levels=REASONING_LEVELS):

@@ -61,6 +61,24 @@ class EffortTest(unittest.TestCase):
             found["reasoning_effort_levels"], ["medium", "high", "xhigh", "max"]
         )
 
+    def test_none_is_kept_only_when_stated_or_flagged(self):
+        stated = capabilities.from_catalogues({
+            "model": {"reasoning_effort_levels": ["high", "none"]}
+        })
+        self.assertEqual(stated["reasoning_effort_levels"], ["none", "high"])
+        flagged = capabilities.from_catalogues({}, {
+            "supports_reasoning": True,
+            "supports_none_reasoning_effort": True,
+        })
+        self.assertEqual(
+            flagged["reasoning_effort_levels"], ["none", "medium", "high"])
+        # A minimal rung alone never implies none.
+        minimal = capabilities.from_catalogues({}, {
+            "supports_reasoning": True,
+            "supports_minimal_reasoning_effort": True,
+        })
+        self.assertNotIn("none", minimal["reasoning_effort_levels"])
+
     def test_a_model_without_reasoning_gets_no_ladder(self):
         found = capabilities.from_catalogues({}, {"mode": "chat"})
         self.assertNotIn("reasoning_effort_levels", found)

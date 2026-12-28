@@ -754,6 +754,19 @@ class BuildTest(unittest.TestCase):
     def test_unsupported_xhigh_moves_to_max(self):
         self.assertEqual(tiers.clamp_effort("xhigh", {"low", "high", "max"}), "max")
 
+    def test_unsupported_none_moves_to_adjacent_minimal(self):
+        # A sonnet ladder starts at minimal and rejects none; publishing
+        # the solved ``none`` rung verbatim is the reported failure.
+        allowed = {"minimal", "low", "medium", "high", "xhigh", "max"}
+        self.assertEqual(tiers.clamp_effort("none", allowed), "minimal")
+        _, configs = tiers.build({"SIMPLE": [("sonnet", "none")]}, {"sonnet": allowed})
+        self.assertEqual(
+            configs["SIMPLE"][0]["litellm_params"]["reasoning_effort"], "minimal")
+
+    def test_unknown_effort_is_not_published(self):
+        self.assertIsNone(tiers.clamp_effort("turbo", {"low", "high"}))
+        self.assertIsNone(tiers.clamp_effort("high", {"turbo"}))
+
     def test_native_reasoning_model_omits_allowed_openai_params(self):
         tier_map = {"COMPLEX": [("claude-sonnet-5-5-high", "high"), ("other", "high")]}
         _, configs = tiers.build(

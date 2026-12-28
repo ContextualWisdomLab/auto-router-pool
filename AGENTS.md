@@ -527,6 +527,22 @@ deployments (so `maintenance.prompt_cache_drop_pass` heals existing rows), and
 `tier_model_configs` for groups backed by Anthropic deployments (`apply.plan`
 passes that set from `rows`).
 
+## `none` effort is proven per deployment, never inferred
+
+`claude-sonnet-5-6` deployments declare `minimal..max` with default
+`medium` and reject `reasoning_effort: "none"` ("none reasoning effort is
+not supported by every deployment"), yet the classifier was pinned to
+`none` because a ladder starting at `minimal` -- or no ladder at all on the
+live deployment -- was read as proof. Support is now the intersection
+across every deployment of the group, blocked ones included
+(`apply.effort_supports`, `client_catalog.deployment_efforts`); `none` is
+probed like every other rung (`client.REASONING_LEVELS`) and published to
+tiers or the client catalogue only when that intersection contains it.
+The classifier takes the cheapest proven rung (`none`, else the adjacent
+`minimal`), and omits the parameter -- the deployment default -- when
+neither is proven. A `none` that is the declared default is labelled
+Default in the client catalogue.
+
 ## Audit `LiteLLM_SpendLogs` regularly and treat revoked accounts as structural
 
 The last 1,000 failure rows in `LiteLLM_SpendLogs` showed **430+ failures**

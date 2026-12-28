@@ -44,6 +44,73 @@ def load_origin(base):
     return origin
 AUTO_DESCRIPTION = '요청 난도를 평가해 저비용 모델 또는 고성능 모델을 선택합니다. 분류 실패 시 기본 고성능 모델을 사용합니다.'
 
+# Effort rungs a deployment can be sent, cheapest first. ``none`` is a real
+# rung only where every deployment of the group proves it; Anthropic
+# deployments accept ``minimal`` and still reject ``none``, so an inherited
+# template level is never proof. ``ultra`` is a client-side delegation mode,
+# not a reasoning_effort value sent to a deployment, so it is kept as the
+# template spells it and never validated against a deployment ladder.
+EFFORT_ORDER = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+EFFORT_FLAGS = {
+    'none': 'supports_none_reasoning_effort',
+    'minimal': 'supports_minimal_reasoning_effort',
+    'low': 'supports_low_reasoning_effort',
+    'xhigh': 'supports_xhigh_reasoning_effort',
+    'max': 'supports_max_reasoning_effort',
+}
+LEVEL_DESCRIPTIONS = {
+    'none': 'No reasoning',
+    'minimal': 'Fastest responses with minimal reasoning',
+    'low': 'Fast responses with lighter reasoning',
+    'medium': 'Balances speed and reasoning depth for everyday tasks',
+    'high': 'Greater reasoning depth for complex problems',
+    'xhigh': 'Extra high reasoning depth for complex problems',
+    'max': 'Maximum reasoning depth for the hardest problems',
+}
+
+
+def deployment_efforts(rows):
+    """``{model: (supported rungs or None, declared default or None)}``.
+
+    Support is the intersection across every deployment of the group,
+    blocked ones included: a cooling deployment later serves the same
+    published catalogue. A per-rung flag set false anywhere vetoes the
+    rung; set true everywhere it proves a rung a ladder omitted. A group
+    where no deployment declares a ladder is unknown (``None``), not
+    proven to accept anything.
+    """
+    groups = {}
+    for row in rows or []:
+        if isinstance(row, dict) and isinstance(row.get('model_name'), str):
+            groups.setdefault(row['model_name'], []).append(row.get('model_info') or {})
+    found = {}
+    for name, infos in groups.items():
+        declared = None
+        for info in infos:
+            params = info.get('supported_openai_params')
+            if info.get('supports_reasoning') is False:
+                values = set()
+            elif isinstance(params, list) and params and 'reasoning_effort' not in params:
+                values = set()
+            elif isinstance(info.get('reasoning_effort_levels'), list):
+                values = {str(v) for v in info['reasoning_effort_levels'] if v}
+            else:
+                continue
+            declared = values if declared is None else declared & values
+        if declared is not None:
+            for rung, flag in EFFORT_FLAGS.items():
+                if any(info.get(flag) is False for info in infos):
+                    declared.discard(rung)
+                elif declared and all(info.get(flag) is True for info in infos):
+                    declared.add(rung)
+            declared = [rung for rung in EFFORT_ORDER if rung in declared]
+        defaults = {
+            info.get('default_reasoning_effort') for info in infos
+            if isinstance(info.get('default_reasoning_effort'), str)
+        }
+        found[name] = (declared, defaults.pop() if len(defaults) == 1 else None)
+    return found
+
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
@@ -71,7 +138,7 @@ def rate(value):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
-def metadata_models(public, metadata, prices=None):
+def metadata_models(public, metadata, prices=None, deployments=None):
     rows = public.get('data')
     if not isinstance(rows, list) or not rows:
         raise ValueError('Refusing an empty or malformed public model list')
@@ -91,8 +158,16 @@ def metadata_models(public, metadata, prices=None):
         price = (prices or {}).get(pricing_key, {})
         if not isinstance(price, dict):
             price = {}
+        efforts, default_effort = (deployments or {}).get(name, (None, None))
+        if efforts is None and isinstance(info.get('reasoning_effort_levels'), list):
+            efforts = [rung for rung in EFFORT_ORDER
+                       if rung in info['reasoning_effort_levels']]
+        if default_effort is None and isinstance(info.get('default_reasoning_effort'), str):
+            default_effort = info['default_reasoning_effort']
         models[name] = {
             'name': name,
+            'efforts': efforts,
+            'default_effort': default_effort,
             'context': positive(row.get('max_input_tokens', info.get('context'))),
             'output': positive(row.get('max_output_tokens', info.get('output'))),
             'reasoning': info.get('reasoning') if type(info.get('reasoning')) is bool else None,
@@ -148,6 +223,57 @@ def top_toml(text, name, value):
     return root.rstrip() + '\n\n' + rest
 
 
+def _level_effort(level):
+    return level.get('effort') if isinstance(level, dict) else level
+
+
+def validated_levels(row, info):
+    """Publish only effort levels every deployment of the model supports.
+
+    A row that already offers levels offers exactly the proven set (plus
+    the client-side ``ultra`` mode it inherited); a row that offers none
+    gains none, so validation never invents a claim. When support is
+    unknown the inherited levels stay, except ``none``, which is only
+    ever published on proof. ``none`` that is also the model's declared
+    default is labelled Default, because choosing it is choosing the
+    deployment's own behaviour.
+    """
+    inherited = row.get('supported_reasoning_levels') or []
+    supported = (info or {}).get('efforts')
+    default_effort = (info or {}).get('default_effort')
+    if supported is None:
+        kept = [level for level in inherited if _level_effort(level) != 'none']
+    elif not inherited:
+        kept = []
+    else:
+        by_effort = {_level_effort(level): level for level in inherited}
+        kept = []
+        for rung in EFFORT_ORDER:
+            if rung not in supported:
+                continue
+            level = by_effort.get(rung)
+            if isinstance(level, dict):
+                level = dict(level)
+            else:
+                level = {'effort': rung, 'description': LEVEL_DESCRIPTIONS[rung]}
+            if rung == 'none' and default_effort == 'none':
+                level['description'] = 'Default (no reasoning)'
+            kept.append(level)
+        if 'ultra' in by_effort:
+            kept.append(by_effort['ultra'])
+    row['supported_reasoning_levels'] = kept
+    efforts = [_level_effort(level) for level in kept]
+    current = row.get('default_reasoning_level')
+    if current in efforts:
+        pass
+    elif default_effort in efforts:
+        row['default_reasoning_level'] = default_effort
+    else:
+        plain = [effort for effort in efforts if effort != 'ultra']
+        row['default_reasoning_level'] = plain[0] if plain else None
+    return row
+
+
 def codex_catalog(models, existing):
     by_name = {row['slug']: row for row in existing['models']}
     template = by_name.get('gpt-6.1-sol')
@@ -174,11 +300,12 @@ def codex_catalog(models, existing):
                        supports_parallel_tool_calls=False, supports_reasoning_effort_updates=False)
             if info.get('reasoning') is not True:
                 row.update(supported_reasoning_levels=[], default_reasoning_level=None)
+        validated_levels(row, info)
         result.append(row)
     return {'models': result}
 
 
-def plan_sync(home, base, models, key, state, editor, origin, node='node'):
+def plan_sync(home, base, models, key, state, editor, origin, node='node', deployments=None):
     current = set(models)
     retained, misses = retained_names(state, current)
     owned = set(state.get('owned', []))
@@ -192,7 +319,12 @@ def plan_sync(home, base, models, key, state, editor, origin, node='node'):
     if not any(row['slug'] == 'gpt-6.1-sol' for row in catalog['models']):
         catalog['models'].append(template)
     # Keep managed rows during the two-observation grace period.
-    grace = {row['slug']: row for row in catalog['models'] if row['slug'] in retained - current}
+    grace = {}
+    for row in catalog['models']:
+        if row['slug'] in retained - current:
+            efforts, default_effort = (deployments or {}).get(row['slug'], (None, None))
+            grace[row['slug']] = validated_levels(
+                row, {'efforts': efforts, 'default_effort': default_effort})
     new_catalog = codex_catalog(models, catalog)
     new_catalog['models'].extend(grace.values())
     desired.append((catalog_path, dump(new_catalog)))
@@ -377,10 +509,15 @@ def main(argv=None) -> int:
         prices = get_json(args.prices_url)
         if not isinstance(prices, dict):
             raise ValueError('Malformed public price catalog')
-        models = metadata_models(public, metadata, prices)
+        registry = get_json(origin + '/model/info', key)
+        rows = registry.get('data') if isinstance(registry, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise ValueError('Refusing a catalog without deployment evidence')
+        deployments = deployment_efforts(rows)
+        models = metadata_models(public, metadata, prices, deployments)
         state_path = base / 'client-catalog-sync-state.json'
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
-        plan, credentials_written = plan_sync(home, base, models, key, state, editor, origin, node)
+        plan, credentials_written = plan_sync(home, base, models, key, state, editor, origin, node, deployments)
         changed = apply_plan(home, base, plan, dry_run)
         print(dump({'dry_run': dry_run, 'model_count': len(models), 'changed_files': changed,
                     'defaults_changed': False, 'credentials_changed': credentials_written and not dry_run}).strip())
