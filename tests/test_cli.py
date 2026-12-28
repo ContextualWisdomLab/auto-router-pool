@@ -2,6 +2,7 @@ from copy import deepcopy
 import io
 import json
 import os
+import time
 import unittest
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout
@@ -819,6 +820,7 @@ class RefreshTest(unittest.TestCase):
     def setUp(self):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
+        self.aa_get_variants = cli.aa.get_variants
         self.home = Path(contexts.enter_context(TemporaryDirectory()))
         # A routable pool states its operation and carries the tool evidence the
         # capability probe writes; a row with neither is unverified, and the
@@ -1160,17 +1162,17 @@ class RefreshTest(unittest.TestCase):
         # AA read, not from the shortlist this tick can route, so it may hold a
         # model the routing filters would drop.
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
-            "pool-primary": {"variants": {"max": {
+            "pool-primary": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 80, "in": 1, "out": 3,
                 "tasks": {"frontierCode20": 80.0,
                               "terminalBench41": 80.0},
             }}},
-            "pool-budget": {"variants": {"max": {
+            "pool-budget": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 40, "in": 0.1, "out": 0.2,
                 "tasks": {"frontierCode20": 40.0,
                               "terminalBench41": 40.0},
             }}},
-            "pool-blocked": {"variants": {"max": {
+            "pool-blocked": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 70, "in": 1, "out": 3,
                 "tasks": {"frontierCode20": 70.0,
                               "terminalBench41": 70.0},
@@ -1257,6 +1259,25 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue(
             output["score_link"]["auto"]["base_form"].startswith("deferred")
         )
+
+    def test_refresh_cannot_freeze_calendar_from_a_shortlist(self):
+        path = self.home / "auto-pool-score-base-form.json"
+        fields = dict(cli.TASK_DIMENSIONS)
+        del fields["calendar"]
+        path.write_text(json.dumps({"version": 1, "fields": fields,
+                                    "observed": {"code": {"pool-primary": 50.0}}}))
+        before = path.read_bytes()
+
+        def measured(name, *args, **kwargs):
+            variants, error = self.variants(name)
+            variants["max"]["tasks"] = {"calendarBench": 0.75}
+            return variants, error
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["score_link"]["auto"]["base_form"].startswith("deferred"))
+        self.assertEqual(path.read_bytes(), before)
 
     def test_frozen_quality_is_attached_before_role_program(self):
         """The role solver receives separate pinned metrics, not a judge average."""
@@ -1347,6 +1368,62 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, output.get("result")), (1, "aa_unparseable"))
         self.assertEqual(cache_file.read_text(), before)
 
+    def test_a_confirmed_withdrawal_is_not_a_live_candidate(self):
+        """A reachable upstream cannot turn an AA 404 into its old benchmark score."""
+        cache = {"pool-primary": {
+            "schema": cli.aa.CACHE_SCHEMA, "fetched": time.time(),
+            "absent_schema": cli.aa.CACHE_SCHEMA, "absent_fetched": time.time(),
+            "absent_base": cli.aa.site_root(cli.aa.DEFAULT_BASE),
+            "variants": {"max": {"index": 99.0, "in": 1.0, "out": 2.0}},
+        }}
+        variants, error = self.aa_get_variants("pool-primary", cache, fetch=lambda _: self.fail("not due"))
+        self.assertEqual((variants, error), ({}, "no_aa_entry"))
+        self.assertEqual(cli.reference_population(cache, {}), {"pool-primary": cache["pool-primary"]["variants"]})
+
+    def test_unscored_renamed_page_does_not_enter_refresh_candidates(self):
+        """A reachable alias must not route on an unscored target's old score."""
+        import urllib.error
+        from email.message import Message
+
+        alias, canonical = "pool-primary", "provider-pool-primary"
+        old = {"max": {"index": 99.0, "in": 1.0, "out": 2.0}}
+        (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
+            alias: {"schema": cli.aa.CACHE_SCHEMA, "fetched": 0,
+                    "resolved_slug": canonical, "variants": old},
+        }))
+
+        def fetch(url):
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            if url.endswith("/sitemap.xml"):
+                return f"<urlset><url><loc>{cli.aa.DEFAULT_BASE}{canonical}</loc></url></urlset>"
+            payload = json.dumps([{"slug": canonical}]).replace('"', '\\"')
+            return f'<html><script>self.x={{"initialModels":{payload}}}</script></html>'
+
+        def measured(name, cache, **kwargs):
+            if name not in (alias, canonical):
+                return self.variants(name, cache, **kwargs)
+            kwargs["fetch"] = fetch
+            return self.aa_get_variants(name, cache, **kwargs)
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh("--refresh-scores")
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+        self.assertFalse(any(alias in tier["entries"]
+                             for tier in output["tier_plan"]["assignments"]))
+        self.assertEqual(code, 0)
+        saved = json.loads((self.home / "auto-pool-aa-cache.json").read_text())
+        self.assertEqual(saved[alias]["variants"], old)
+        self.assertIn("unscored_at", saved[alias])
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+
     def test_a_cached_aa_redirect_is_one_model_in_the_reference_population(self):
         cache = {"brand-2-sol": {"variants": {"max": {"index": 1}},
                                  "resolved_to": "creator-brand-2-sol"},
@@ -1358,14 +1435,15 @@ class RefreshTest(unittest.TestCase):
 
     def test_a_stale_redirect_copy_never_outranks_its_target(self):
         """Registered key first: ``setdefault`` adopted the copy's 57.3 over the target's 61.0."""
-        cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
-                                 "resolved_to": "creator-brand-2-sol"},
-                 "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
-        with mock.patch.dict(cli.aa._resolved, {}, clear=True):
-            cli.aa.remember_resolutions(cache)
-            population = cli.reference_population(
-                cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
-        self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+        for marker in ("resolved_to", "resolved_slug"):
+            cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
+                                     marker: "creator-brand-2-sol"},
+                     "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
+            with self.subTest(marker=marker), mock.patch.dict(cli.aa._resolved, {}, clear=True):
+                cli.aa.remember_resolutions(cache)
+                population = cli.reference_population(
+                    cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+                self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
 
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""

@@ -280,8 +280,10 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue
         # An AA redirect copies its target's variants at resolution time; the
-        # target's own entry is the current one.
-        if isinstance(cache.get(entry.get("resolved_to")), dict):
+        # target's own entry is the current one. Redirects may carry the legacy
+        # ``resolved_to`` mark or the current ``resolved_slug`` mark.
+        if (isinstance(cache.get(entry.get("resolved_to")), dict)
+                or isinstance(cache.get(entry.get("resolved_slug")), dict)):
             continue
         canonical = alias_slugs.get(slug) or slug
         population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
@@ -2326,6 +2328,9 @@ def _run_locked(args, settings: Settings) -> int:
     # and cannot create a new base. The all-rung v2 census remains an offline
     # API until an independent population manifest and units are available.
     task_ladders, task_floors, task_caps = {}, {}, {}
+    task_anchors: dict = {}
+    task_anchor_gaps: dict[str, list[dict]] = {}
+    score_link: dict = {}
     task_anchors: dict = {}
     task_anchor_gaps: dict[str, list[dict]] = {}
     score_link: dict = {}
