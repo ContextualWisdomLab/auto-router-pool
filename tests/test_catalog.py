@@ -616,6 +616,38 @@ class RemovalTest(unittest.TestCase):
             self.assertIn("gone", catalog.load_removed(home))
         self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
 
+    def test_a_delete_still_listed_clears_only_its_pending_intent(self):
+        class StillPresent(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {"model_name": "gone",
+                     "model_info": {"id": "id-gone", "mode": "chat"}},
+                    {"model_name": "gone",
+                     "model_info": {"id": "id-sibling", "mode": "chat"}},
+                ]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            catalog.prepare_removals(home, [{
+                "group": "sibling", "deployment": "id-sibling",
+                "reason": "tool_probe_404",
+            }])
+            results = catalog.probe_new_deployments(
+                StillPresent(), ["gone"], home=home,
+            )
+            self.assertEqual(results, [{
+                "model": "gone", "action": "remove_failed",
+                "detail": "remove_readback_present",
+            }])
+            pending = catalog.load_pending_removals(home)
+            self.assertNotIn("id-gone", pending)
+            self.assertIn("id-sibling", pending)
+            self.assertEqual(catalog.load_removed(home), {})
+
     def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
         class Busy(FakeClient):
             def get(self, path, timeout=None):

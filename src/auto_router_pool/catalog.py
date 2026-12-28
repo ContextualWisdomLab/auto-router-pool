@@ -1209,8 +1209,24 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
                     removed["detail"] = "remove_readback_unavailable"
                     removed["affected"] = [{"group": name, "deployment": str(identifier)}]
                 elif str(identifier) in present:
-                    removed = {"model": name, "action": "remove_failed",
-                               "detail": "remove_readback_present"}
+                    # The delete was accepted but a replica still exposes the
+                    # deployment. It is not a confirmed withdrawal; clear the
+                    # intent so discovery can retry instead of hiding the group.
+                    try:
+                        pending = load_pending_removals(home)
+                        pending.pop(str(identifier), None)
+                        if not jsonstore.write_atomic(
+                            Path(home) / PENDING_REMOVALS_FILE, pending,
+                        ):
+                            raise OSError("removal intent clear unconfirmed")
+                    except OSError:
+                        removed["detail"] = "removal_intent_unconfirmed"
+                        removed["affected"] = [{
+                            "group": name, "deployment": str(identifier),
+                        }]
+                    else:
+                        removed = {"model": name, "action": "remove_failed",
+                                   "detail": "remove_readback_present"}
                 else:
                     results.extend(reconcile_pending_removals(
                         client, home, readback=readback,
