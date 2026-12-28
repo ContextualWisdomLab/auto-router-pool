@@ -1269,6 +1269,24 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         relaxed = _solve_serving_quality(
             rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
         )
+        if relaxed is None and floor is not None:
+            # The budget floor itself is unreachable at serving effort (every
+            # cheap group blocked, the survivors' floor rungs below it).
+            # Refusing every router leaves the stale live config serving, so
+            # relax the quality floor deliberately: the highest serving index
+            # still available classifies until a cheap group returns.
+            relaxed = _highest_serving(rows, candidates, unavailable)
+            if relaxed is not None:
+                model = relaxed[0]
+                cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+                return model, {
+                    "required_rpm": round(demand, 2),
+                    "capacity_rpm": None if cap is None else round(cap, 2),
+                    "capacity_status": "relaxed",
+                    "capacity_relaxed": True,
+                    "relaxed_constraint": "quality_floor",
+                    "quality_floor": round(float(floor), 2),
+                }
         model = None if relaxed is None else relaxed[0]
         cap = (
             None
@@ -1285,6 +1303,22 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
     )
+    if solved is None and floor is not None:
+        solved = _highest_serving(rows, candidates, unavailable)
+        if solved is not None:
+            model = solved[0]
+            cap = (
+                None if not rows
+                else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+            )
+            return model, {
+                "required_rpm": round(demand, 2),
+                "capacity_rpm": None if cap is None else round(cap, 2),
+                "capacity_status": "relaxed",
+                "capacity_relaxed": True,
+                "relaxed_constraint": "quality_floor",
+                "quality_floor": round(float(floor), 2),
+            }
     model = None if solved is None else solved[0]
     cap = (
         None
@@ -1297,6 +1331,21 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         "capacity_status": "infeasible" if model is None else "unconstrained",
         "capacity_relaxed": False,
     }
+
+
+def _highest_serving(rows, candidates, unavailable):
+    """Available candidate with the highest serving-rung index, or ``None``."""
+    banned = set(unavailable or ())
+    best = None
+    for name, variants in (candidates or {}).items():
+        if name in banned:
+            continue
+        rung, effort, basis = serving_rung(rows, name, variants)
+        if rung is None:
+            continue
+        if best is None or rung["index"] > best[1][0]["index"]:
+            best = (name, (rung, effort, basis))
+    return best
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],
