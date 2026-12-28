@@ -589,24 +589,99 @@ class ApplyTest(unittest.TestCase):
 class RemovalTest(unittest.TestCase):
     def test_a_404_from_the_deployment_deletes_it(self):
         class Gone(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.live = True
+
             def get(self, path, timeout=None):
-                return {"data": [{
-                    "model_name": "gone",
-                    "model_info": {"id": "id-gone", "mode": "chat"},
-                }]}
+                rows = [{"model_name": "anchor", "model_info": {"id": "id-anchor"}}]
+                if self.live:
+                    rows.append({"model_name": "gone",
+                                 "model_info": {"id": "id-gone", "mode": "chat"}})
+                return {"data": rows}
 
             def post(self, path, body, timeout=None):
                 self.calls.append(("POST", path, body))
                 if path == "/v1/chat/completions":
                     return {"error_status": 404}
+                if path == "/model/delete":
+                    self.live = False
                 return {}
 
         client = Gone()
-        self.assertEqual(
-            catalog.probe_new_deployments(client, ["gone"]),
-            [{"model": "gone", "action": "removed", "reason": "discovery_404"}],
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            result = catalog.probe_new_deployments(client, ["gone"], home=home)
+            self.assertEqual(result[0]["action"], "removed")
+            self.assertIn("gone", catalog.load_removed(home))
         self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
+
+    def test_a_delete_still_listed_clears_only_its_pending_intent(self):
+        class StillPresent(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [
+                    {"model_name": "gone",
+                     "model_info": {"id": "id-gone", "mode": "chat"}},
+                    {"model_name": "gone",
+                     "model_info": {"id": "id-sibling", "mode": "chat"}},
+                ]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            catalog.prepare_removals(home, [{
+                "group": "sibling", "deployment": "id-sibling",
+                "reason": "tool_probe_404",
+            }])
+            results = catalog.probe_new_deployments(
+                StillPresent(), ["gone"], home=home,
+            )
+            self.assertEqual(results, [{
+                "model": "gone", "action": "remove_failed",
+                "detail": "remove_readback_present",
+            }])
+            pending = catalog.load_pending_removals(home)
+            self.assertNotIn("id-gone", pending)
+            self.assertIn("id-sibling", pending)
+            self.assertEqual(catalog.load_removed(home), {})
+
+    def test_a_still_listed_delete_with_uncertain_cleanup_is_not_reported_removed(self):
+        class StillPresent(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{"model_name": "gone", "model_info": {
+                    "id": "id-gone", "mode": "chat",
+                }}]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        write = catalog.jsonstore.write_atomic
+
+        def fail_intent_clear(path, payload):
+            if path.name == catalog.PENDING_REMOVALS_FILE and not payload:
+                return False
+            return write(path, payload)
+
+        gateway = StillPresent()
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(catalog, "_catalog_snapshot",
+                                  return_value=({"gone"}, {"gone": entry("gone")})), \
+                mock.patch.object(catalog.jsonstore, "write_atomic", side_effect=fail_intent_clear):
+            home = Path(directory)
+            report = catalog.sync(gateway, [], home, apply=True)
+            self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), gateway.calls)
+            self.assertIn("id-gone", catalog.load_pending_removals(home))
+            self.assertEqual(catalog.load_removed(home), {})
+            self.assertEqual(report["error"], "removal_reconciliation_failed")
+            self.assertEqual(report["removed"], [])
+            receipt = report["actions"][-1]
+            self.assertEqual(receipt["action"], "remove_failed")
+            self.assertEqual(receipt["detail"], "removal_intent_unconfirmed")
+            self.assertEqual(receipt["affected"], [{"group": "gone", "deployment": "id-gone"}])
 
     def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
         class Busy(FakeClient):
@@ -653,6 +728,286 @@ class RemovalTest(unittest.TestCase):
             )
             self.assertEqual(catalog.active_removed(ledger, later), set())
 
+    def test_an_unconfirmed_removal_ledger_write_is_reported(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home, \
+                patch.object(catalog.jsonstore, "write_atomic", return_value=False):
+            with self.assertRaisesRegex(OSError, "removal ledger.*unconfirmed"):
+                catalog.record_removed(Path(home), ["gone"], "discovery_404")
+
+    def test_pending_intents_resolve_against_registry_and_keep_the_404_time(self):
+        gone = {"group": "gone", "deployment": "id-gone", "reason": "discovery_404"}
+        live = {"group": "still-live", "deployment": "id-live", "reason": "tool_probe_404"}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            catalog.prepare_removals(home, [gone, live])
+            intent_at = catalog.load_pending_removals(home)["id-gone"]["at"]
+            client = FakeClient()
+            readback = {"data": [
+                {"model_name": "still-live", "model_info": {"id": "id-live"}},
+            ]}
+            client.get = mock.Mock(return_value=readback)
+            self.assertEqual(catalog.reconcile_pending_removals(client, home, readback=readback), [])
+            self.assertEqual(catalog.active_removed(catalog.load_removed(home)), {"gone"})
+            self.assertEqual(catalog.load_removed(home)["gone"]["at"], intent_at)
+            pending_after = catalog.load_pending_removals(home)
+            self.assertEqual(set(pending_after), {"id-live"})
+            self.assertEqual(pending_after["id-live"]["group"], "still-live")
+            self.assertNotIn("still-live", catalog.load_removed(home))
+
+    def test_mixed_reconciliation_keeps_live_intent_and_records_missing_id(self):
+        pending = [
+            {"group": "gone", "deployment": "id-gone", "reason": "discovery_404"},
+            {"group": "live", "deployment": "id-live", "reason": "tool_probe_404"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            catalog.prepare_removals(home, pending)
+            client = FakeClient()
+            client.get = mock.Mock(return_value={"data": [
+                {"model_name": "live", "model_info": {"id": "id-live"}},
+                {"model_name": "anchor", "model_info": {"id": "id-anchor"}},
+            ]})
+            self.assertEqual(catalog.reconcile_pending_removals(client, home), [])
+            self.assertIn("gone", catalog.active_removed(catalog.load_removed(home)))
+            pending_after = catalog.load_pending_removals(home)
+            self.assertEqual(set(pending_after), {"id-live"})
+            self.assertEqual(pending_after["id-live"]["group"], "live")
+            self.assertNotIn("live", catalog.load_removed(home))
+
+    def test_an_unreadable_or_empty_registry_keeps_the_pending_intent(self):
+        pending = {"group": "gone", "deployment": "id-gone", "reason": "discovery_404"}
+        for reply in ({"error_status": 503}, {"data": []}):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                catalog.prepare_removals(home, [pending])
+                client = FakeClient()
+                client.get = mock.Mock(return_value=reply)
+                errors = catalog.reconcile_pending_removals(client, home)
+                self.assertEqual(errors[0]["error"], "removal_readback_unavailable")
+                self.assertEqual(errors[0]["affected"][0]["deployment"], "id-gone")
+                self.assertEqual(catalog.load_removed(home), {})
+                self.assertIn("id-gone", catalog.load_pending_removals(home))
+
+    def test_a_failed_ledger_write_keeps_the_intent_for_the_next_process(self):
+        pending = {"group": "gone", "deployment": "id-gone", "reason": "discovery_404"}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            catalog.prepare_removals(home, [pending])
+            intent_at = catalog.load_pending_removals(home)["id-gone"]["at"]
+            real_write = catalog.jsonstore.write_atomic
+
+            def fail_ledger(path, data):
+                if Path(path).name == catalog.REMOVED_FILE:
+                    return False
+                return real_write(path, data)
+
+            client = FakeClient()
+            readback = {"data": [
+                {"model_name": "anchor", "model_info": {"id": "id-anchor"}},
+            ]}
+            client.get = mock.Mock(return_value=readback)
+            with mock.patch.object(catalog.jsonstore, "write_atomic", side_effect=fail_ledger):
+                errors = catalog.reconcile_pending_removals(client, home, readback=readback)
+            self.assertEqual(errors[0]["error"], "removal_ledger_unconfirmed")
+            self.assertEqual(errors[0]["affected"][0]["deployment"], "id-gone")
+            self.assertEqual(catalog.load_removed(home), {})
+            # A new process reads the retained intent and recovers once writes work.
+            self.assertEqual(catalog.reconcile_pending_removals(client, home), [])
+            self.assertEqual(catalog.load_removed(home)["gone"]["at"], intent_at)
+
+    def test_an_expired_ledger_entry_does_not_hide_a_new_withdrawal(self):
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            old = datetime.now(timezone.utc) - timedelta(hours=catalog.REMOVED_TTL_HOURS + 1)
+            (home / catalog.REMOVED_FILE).write_text(json.dumps({
+                "gone": {"at": old.isoformat(), "reason": "discovery_404"},
+            }))
+            catalog.prepare_removals(home, [
+                {"group": "gone", "deployment": "id-gone", "reason": "discovery_404"},
+            ])
+            intent_at = catalog.load_pending_removals(home)["id-gone"]["at"]
+            self.assertNotEqual(intent_at, old.isoformat())
+            client = FakeClient()
+            client.get = mock.Mock(return_value={"data": [
+                {"model_name": "anchor", "model_info": {"id": "id-anchor"}},
+            ]})
+            self.assertEqual(catalog.reconcile_pending_removals(client, home), [])
+            self.assertEqual(catalog.load_removed(home)["gone"]["at"], intent_at)
+            self.assertIn("gone", catalog.active_removed(catalog.load_removed(home)))
+
+    def test_discovery_delete_records_the_intent_before_the_delete_call(self):
+        class Gone(FakeClient):
+            def __init__(self, home):
+                super().__init__()
+                self.home = home
+                self.live = True
+                self.intent_present_at_delete = None
+
+            def get(self, path, timeout=None):
+                data = [{"model_name": "anchor", "model_info": {"id": "anchor-id"}}]
+                if self.live:
+                    data.append({"model_name": "gone",
+                                 "model_info": {"id": "id-gone", "mode": "chat"}})
+                return {"data": data}
+
+            def post(self, path, body, timeout=None):
+                if path == "/v1/chat/completions":
+                    return {"error_status": 404}
+                if path == "/model/delete":
+                    self.intent_present_at_delete = (
+                        self.home / catalog.PENDING_REMOVALS_FILE
+                    ).exists()
+                    self.live = False
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            client = Gone(home)
+            actions = catalog.probe_new_deployments(client, ["gone"], home=home)
+            self.assertEqual(actions[0]["action"], "removed")
+            self.assertTrue(client.intent_present_at_delete)
+            self.assertEqual(catalog.active_removed(catalog.load_removed(home)), {"gone"})
+            self.assertEqual(catalog.load_pending_removals(home), {})
+
+    def test_discovery_does_not_delete_when_the_intent_cannot_be_saved(self):
+        class Gone(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{"model_name": "gone",
+                                  "model_info": {"id": "id-gone", "mode": "chat"}}]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 404}
+                return {}
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(catalog.jsonstore, "write_atomic", return_value=False):
+            client = Gone()
+            results = catalog.probe_new_deployments(client, ["gone"], home=Path(directory))
+            # The probe itself was recorded, so an absent delete is a real absence.
+            self.assertIn(("POST", "/v1/chat/completions"),
+                          [call[:2] for call in client.calls])
+            self.assertEqual(results[0]["detail"], "removal_intent_unconfirmed")
+            self.assertEqual(results[0]["affected"],
+                             [{"group": "gone", "deployment": "id-gone"}])
+            self.assertNotIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
+
+    def test_the_next_discovery_run_does_not_recreate_an_unrecorded_deletion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            catalog.prepare_removals(home, [
+                {"group": "gone", "deployment": "id-gone", "reason": "discovery_404"},
+            ])
+            client = FakeClient()
+            client.get = mock.Mock(return_value={"data": [
+                {"model_name": "anchor", "model_info": {"id": "id-anchor"}},
+            ]})
+            client.post = mock.Mock(return_value={})
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"gone"}, {"gone": entry("gone")})):
+                report = catalog.sync(client, [], home, apply=True)
+            self.assertEqual(report["create"], 0)
+            self.assertEqual(report["removed_recently"], ["gone"])
+            client.post.assert_not_called()
+
+    def test_a_preview_leaves_the_pending_intent_untouched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            catalog.prepare_removals(home, [
+                {"group": "gone", "deployment": "id-gone", "reason": "tool_probe_404"},
+            ])
+            path = home / catalog.PENDING_REMOVALS_FILE
+            before = path.read_bytes()
+            client = FakeClient()
+            client.get = mock.Mock(return_value={"data": [
+                {"model_name": "anchor", "model_info": {"id": "id-anchor"}},
+            ]})
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"gone"}, {"gone": entry("gone")})):
+                catalog.sync(client, [], home, apply=False)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse((home / catalog.REMOVED_FILE).exists())
+
+    def test_record_removed_never_extends_an_active_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            first = catalog.record_removed(home, ["gone"], "discovery_404")["gone"]["at"]
+            later = catalog.record_removed(home, ["gone"], "tool_probe_404")
+            self.assertEqual(later["gone"]["at"], first)
+            self.assertEqual(later["gone"]["reason"], "discovery_404")
+            self.assertEqual(catalog.load_removed(home)["gone"]["at"], first)
+
+    def test_a_failed_discovery_readback_is_reported_not_raised(self):
+        for failure in (OSError("down"), {"error_status": 503}, {"data": []}):
+            with self.subTest(failure=repr(failure)), \
+                    tempfile.TemporaryDirectory() as directory:
+                class Gone(FakeClient):
+                    reads = 0
+
+                    def get(self, path, timeout=None):
+                        Gone.reads += 1
+                        if Gone.reads == 1:
+                            return {"data": [{"model_name": "gone", "model_info": {
+                                "id": "id-gone", "mode": "chat"}}]}
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return failure
+
+                    def post(self, path, body, timeout=None):
+                        self.calls.append(("POST", path, body))
+                        return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+                home = Path(directory)
+                results = catalog.probe_new_deployments(Gone(), ["gone"], home=home)
+                self.assertEqual(results[0]["action"], "removed")
+                self.assertEqual(results[0]["detail"], "remove_readback_unavailable")
+                self.assertEqual(results[0]["affected"],
+                                 [{"group": "gone", "deployment": "id-gone"}])
+                self.assertIn("id-gone", catalog.load_pending_removals(home))
+                self.assertEqual(catalog.load_removed(home), {})
+
+    def test_a_corrupt_removal_journal_is_not_reported_as_a_catalogue_outage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / catalog.PENDING_REMOVALS_FILE).write_text("{not json")
+            client = FakeClient()
+            client.post = mock.Mock(return_value={})
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"gone"}, {"gone": entry("gone")})):
+                report = catalog.sync(client, [], home, apply=True)
+            self.assertEqual(report["error"], "removal_journal_unreadable")
+            client.post.assert_not_called()
+
+    def test_an_update_404_is_recorded_only_when_the_registry_confirms_it_is_gone(self):
+        class Gone(FakeClient):
+            def __init__(self, live):
+                super().__init__()
+                self.live = live
+
+            def patch(self, path, body):
+                return {"error_status": 404}
+
+            def get(self, path, timeout=None):
+                rows = [{"model_name": "anchor", "model_info": {"id": "id-anchor"}}]
+                if self.live:
+                    rows.append({"model_name": "a", "model_info": {"id": "id-a"}})
+                return {"data": rows}
+
+        update = [("update", {"model_name": "a", "litellm_params": {},
+                              "model_info": {"id": "id-a"}})]
+        for live, recorded in ((False, True), (True, False)):
+            with self.subTest(live=live), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                catalog.apply_plan(Gone(live), update, home=home)
+                self.assertEqual("a" in catalog.load_removed(home), recorded)
+                self.assertEqual(catalog.load_pending_removals(home), {})
     def test_purge_deletes_only_the_withdrawn_route_still_registered(self):
         # SOUL item 3: a ledgered route still in /model/info is removed; a
         # sibling of the same group on another provider is healthy capacity.
@@ -1338,6 +1693,7 @@ class RouterMarkerProbeTest(unittest.TestCase):
             gateway, [row["model_name"] for row in rows])
         self.assertEqual([record["model"] for record in records], ["real"])
         self.assertEqual(set(self.posted_models(gateway)), {"real"})
+
 
 
 if __name__ == "__main__":

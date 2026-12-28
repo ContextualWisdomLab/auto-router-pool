@@ -269,6 +269,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
     capability. ``write_report`` is off for a scoped in-tick pass, so a plan
     does not overwrite the whole-registry coverage receipt with a subset.
     """
+    pending_removal_errors = catalog.reconcile_pending_removals(client, home) if apply else []
     probe = probe or audit.probe_tools
     checked_at = _now_iso(now)
     items, excluded = _tool_items(rows, aliases, groups)
@@ -369,7 +370,7 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         for answer in answers if remove_missing and _missing(answer)
     ]
     removed: list[dict] = []
-    remove_errors: list[dict] = []
+    remove_errors: list[dict] = [dict(error) for error in pending_removal_errors]
     confirmed: list[dict] = []
     if apply and first_pass_missing:
         # The second probe is the authoritative answer: a deployment that
@@ -396,8 +397,34 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         # Without apply there is no confirmation pass, so report the
         # first-pass candidates exactly as measured.
         would_remove = first_pass_missing
-    if apply and would_remove:
-        for entry in would_remove:
+    if apply and confirmed:
+        # Durable intent before any delete: a crash or a failed ledger write
+        # afterwards cannot lose a confirmed withdrawal, and the intent
+        # carries the withdrawn route so reconciliation records it.
+        route_of = {
+            str((row.get("model_info") or {}).get("id")):
+                catalog.route_identity(row)
+            for row in rows if isinstance(row, dict)
+        }
+        intents = [{
+            "group": entry["group"], "deployment": entry["deployment"],
+            "reason": "tool_probe_404",
+            **({"route": route_of[entry["deployment"]]}
+               if route_of.get(entry["deployment"]) else {}),
+        } for entry in confirmed]
+        try:
+            catalog.prepare_removals(home, intents)
+        except OSError:
+            remove_errors.append({"error": "removal_ledger_unconfirmed",
+                                  "affected": [
+                                      {"group": item["group"],
+                                       "deployment": item["deployment"]}
+                                      for item in intents
+                                  ]})
+            confirmed = []
+            would_remove = []
+    if apply and confirmed:
+        for entry in confirmed:
             try:
                 response = client.post("/model/delete", {"id": entry["deployment"]})
             except (OSError, ValueError, TypeError, urllib.error.URLError) as error:
@@ -425,22 +452,6 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
             removed.append(entry)
         if removed:
             attempted = list(removed)
-            route_of = {
-                str((row.get("model_info") or {}).get("id")):
-                    catalog.route_identity(row)
-                for row in rows
-            }
-            def _record_routes(entries):
-                routes: dict[str, list[str]] = {}
-                for entry in entries:
-                    route = route_of.get(str(entry["deployment"]))
-                    if route:
-                        routes.setdefault(entry["group"], []).append(route)
-                catalog.record_removed(
-                    Path(home), [entry["group"] for entry in entries],
-                    catalog.REASON_TOOL_PROBE_404, routes=routes,
-                )
-
             from .apply import VERIFY_DELAYS
 
             delays = (
@@ -461,13 +472,13 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                     isinstance(candidate, dict)
                     and candidate.get("error_status") is None
                     and isinstance(candidate.get("data"), list)
+                    and candidate.get("data")
                 ):
                     after = candidate
-                    live = {
-                        str((row.get("model_info") or {}).get("id"))
-                        for row in candidate.get("data") or []
-                    }
-                    if all(entry["deployment"] not in live for entry in attempted):
+                    live = catalog.registry_ids(candidate)
+                    if live is not None and all(
+                        entry["deployment"] not in live for entry in attempted
+                    ):
                         break
                 if attempt < len(delays) and delays[attempt] > 0:
                     sleep(delays[attempt])
@@ -480,21 +491,42 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
                     entry for entry in attempted
                     if entry["deployment"] in live
                 ]
-                if removed:
-                    _record_routes(removed)
                 if still_live:
                     remove_errors.append({
                         "error": "remove_readback_stale",
                         "deployments": [entry["deployment"] for entry in still_live],
                     })
+                # Reconciliation records each absent ID in the ledger (with
+                # its route) before clearing its intent; a present ID keeps
+                # its intent for the next tick.
+                removal_errors = catalog.reconcile_pending_removals(
+                    client, home, readback=after,
+                )
+                for error in removal_errors:
+                    error.setdefault("affected", [
+                        {"group": entry["group"], "deployment": entry["deployment"]}
+                        for entry in attempted
+                    ])
+                remove_errors.extend(removal_errors)
+                if removal_errors:
+                    failed_deployments = {
+                        item["deployment"]
+                        for error in removal_errors
+                        for item in error.get("affected", [])
+                    }
+                    for answer in answers:
+                        if answer["deployment"] in failed_deployments:
+                            answer["reason"] = "removal_ledger_unconfirmed"
             else:
-                # The repeated probe still proves the route was withdrawn. Keep
-                # that evidence in the ledger to prevent immediate rediscovery,
-                # while the deployment remains unresolved until readback succeeds.
-                _record_routes(attempted)
-                removed = []
+                # The deletes were accepted, so they stay reported as removed;
+                # only the confirmation is missing, and the intent (with the
+                # withdrawn route) stays pending for reconciliation.
                 remove_errors.append({
                     "error": "remove_readback_failed",
+                    "affected": [
+                        {"group": entry["group"], "deployment": entry["deployment"]}
+                        for entry in attempted
+                    ],
                     "deployments": [entry["deployment"] for entry in attempted],
                     **({"detail": readback_error} if readback_error else {}),
                 })

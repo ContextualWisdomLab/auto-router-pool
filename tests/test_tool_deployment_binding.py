@@ -165,3 +165,6 @@ class DeploymentBindingTest(unittest.TestCase):
         self.assertEqual((result["status"], result["verified"], result["roundtrip"]),
                          ("supported", True, True))
         self.assertNotIn("serving_id_missing", result)
+
+if __name__ == "__main__":
+    unittest.main()

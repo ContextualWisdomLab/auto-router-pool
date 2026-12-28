@@ -31,6 +31,8 @@ class FakeClient:
 
 
 def row(name, identifier, **params):
+    if name in {"auto", "auto-classify", "auto-strix", "auto-advisor"}:
+        params.setdefault("complexity_router_config", {"tiers": {}})
     return {
         "model_name": name,
         "litellm_params": params,
@@ -513,10 +515,6 @@ class RouterCooldownTest(unittest.TestCase):
         )
         self.assertEqual(result["would_change"], ["r1"])
         self.assertEqual([call for call in client.calls if call[0] == "PATCH"], [])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class CooldownCapTest(unittest.TestCase):
@@ -1085,3 +1083,7 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         # Idempotent: a router already publishing the full range is left
         # alone, so the tick does not patch it every run.
         self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

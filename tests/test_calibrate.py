@@ -145,10 +145,6 @@ class ApplyTest(unittest.TestCase):
         self.assertAlmostEqual(after, before * 2.5)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DbReliabilityTest(unittest.TestCase):
     """A failure row without routing metadata must still lower the rate.
 
@@ -184,3 +180,7 @@ class DbReliabilityTest(unittest.TestCase):
         self.assertIn("reliability", calls)
         self.assertEqual(result["groups"]["auto"]["samples"], 2)
         self.assertAlmostEqual(result["groups"]["auto"]["rate"], 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

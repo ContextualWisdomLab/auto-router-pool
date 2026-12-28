@@ -375,13 +375,14 @@ def is_router(row: dict) -> bool:
         return False
     params = row.get("litellm_params") or {}
     if not isinstance(params, dict):
-        # A malformed parameter field carries no router configuration; the
-        # name is still checked so a known router label stays a router.
-        params = {}
+        # A malformed parameter field carries no router configuration to
+        # judge structurally; only then does a known router label decide.
+        # A well-formed deployment that merely shares a router name is a
+        # deployment (ADR 0018: detect router rows structurally).
+        return row.get("model_name") in ROUTERS
     model = str(params.get("model") or "")
     return (
-        row.get("model_name") in ROUTERS
-        or isinstance(params.get("complexity_router_config"), dict)
+        isinstance(params.get("complexity_router_config"), dict)
         or model.startswith("auto_router/")
     )
 
