@@ -475,9 +475,15 @@ class ClassifierPickTest(unittest.TestCase):
             ), "cheap"
         )
 
-    def test_nothing_above_the_floor_returns_none(self):
+    def test_nothing_above_the_floor_relaxes_to_highest_serving(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
-        self.assertIsNone(pool.pick_classifier([], {"low": low}, 30.0))
+        higher = {"low": {"index": 20.0, "in": 1.0, "out": 1.0}}
+        model, note = pool.select_classifier(
+            [], {"low": low, "higher": higher}, 30.0,
+        )
+        self.assertEqual(model, "higher")
+        self.assertEqual(note["relaxed_constraint"], "quality_floor")
+        self.assertEqual(note["quality_floor"], 30.0)
 
     def test_unavailable_candidate_cannot_be_the_classifier(self):
         cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
