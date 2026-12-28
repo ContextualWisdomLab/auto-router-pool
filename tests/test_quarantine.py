@@ -1643,7 +1643,7 @@ class VerifyDeploymentsTest(unittest.TestCase):
         fresh = {"data": [{"model_name": "gpt-6-astra", "model_info": {
             "id": "dep-1", "blocked": False, quarantine.STRUCTURE_MARKER: False}}]}
         reads = iter([stale, stale, fresh])
-        client.get = lambda path: next(reads)
+        client.get = lambda path, timeout=None: next(reads)
         with mock.patch.object(quarantine.time, "sleep") as sleep:
             actions = quarantine.verify_deployments(
                 client, rows, ["gpt-6-astra"], lambda mid: ("ok", None),

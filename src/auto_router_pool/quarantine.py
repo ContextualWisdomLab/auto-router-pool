@@ -558,6 +558,8 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
             grouped.setdefault(row["model_name"], []).append(row)
 
     simulated_blocks: set[str] = set()
+    simulated_recoveries: set[str] = set()
+    retry_delays = iter(READBACK_DELAYS)
     block_owners = (
         MARKER, TRIAGE_MARKER, BUDGET_MARKER, LIVE_FAILURE_MARKER,
         CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
@@ -618,7 +620,7 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                     verified = False
                     for attempt in range(len(delays) + 1):
                         readback = (
-                            client.get("/model/info")
+                            (client.get("/model/info", timeout=5) if delays else client.get("/model/info"))
                             if callable(getattr(client, "get", None))
                             else {"error_status": "readback_unavailable"}
                         )
@@ -638,22 +640,33 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                         )
                         if verified or attempt >= len(delays):
                             break
-                        time.sleep(delays[attempt])
+                        delay = next(retry_delays, None)
+                        if delay is None:
+                            break
+                        time.sleep(delay)
                     if not verified:
                         rollback = client.post("/model/block", {"model_id": deployment})
                         rollback_error = rollback.get("error_status")
+                        restored = client.patch(
+                            f"/model/{deployment}/update",
+                            {"model_info": {STRUCTURE_MARKER: True,
+                                            BLOCKED_REASON_FIELD: info.get(BLOCKED_REASON_FIELD) or ""}},
+                        )
+                        restore_error = restored.get("error_status")
                         actions.append({
                             "model": name, "deployment": deployment,
                             "action": "failed",
                             "detail": "deployment_readback_mismatch;" + (
                                 "block_rolled_back" if rollback_error is None
                                 else f"rollback_{rollback_error}"
-                            ),
+                            ) + (f";metadata_restore_{restore_error}" if restore_error is not None else ""),
                         })
                         continue
                     info[STRUCTURE_MARKER] = False
                     info[BLOCKED_REASON_FIELD] = ""
                     info["blocked"] = False
+                else:
+                    simulated_recoveries.add(str(deployment))
                 actions.append({"model": name, "deployment": deployment,
                                 "action": "cleared", "reason": "structure_recovered"})
                 continue
@@ -669,7 +682,8 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
             others = [
                 other for other in group
                 if other is not row
-                and not (other.get("model_info") or {}).get("blocked")
+                and (not (other.get("model_info") or {}).get("blocked")
+                     or str((other.get("model_info") or {}).get("id") or "") in simulated_recoveries)
                 and str((other.get("model_info") or {}).get("id") or "") not in simulated_blocks
             ]
             if not others:
@@ -694,6 +708,8 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                 if patch_result.get("error_status") is not None:
                     rollback = client.post("/model/unblock", {"model_id": deployment})
                     rollback_error = rollback.get("error_status")
+                    if rollback_error is not None:
+                        info["blocked"] = True
                     actions.append({
                         "model": name, "deployment": deployment,
                         "action": "failed",

@@ -124,7 +124,7 @@ class VerifyDeploymentsTest(unittest.TestCase):
         self.assertEqual(actions[0]["action"], "kept")
         self.assertEqual(client.posts, [])
 
-    def test_a_recovered_deployment_is_unblocked(self):
+    def test_recovery_readback_mismatch_rolls_back_block(self):
         rows = [row("g", "fixed")]
         rows[0]["model_info"][quarantine.STRUCTURE_MARKER] = True
         rows[0]["model_info"]["blocked"] = True
@@ -337,7 +337,8 @@ class VerifiedQuarantineTest(unittest.TestCase):
     def test_preview_matches_apply_without_mutating_input(self):
         rows = [row("g", "a"), row("g", "b")]
         original = copy.deepcopy(rows)
-        health = lambda _: ("unhealthy", "invalid model")
+        def health(_):
+            return "unhealthy", "invalid model"
         preview = quarantine.verify_deployments(MergingGateway(rows), rows, {"g"}, health)
         applied_rows = copy.deepcopy(rows)
         actual = quarantine.verify_deployments(
@@ -347,6 +348,44 @@ class VerifiedQuarantineTest(unittest.TestCase):
         self.assertEqual([x["action"] for x in preview], [x["action"] for x in actual])
         self.assertEqual([x["action"] for x in preview], ["blocked", "kept"])
         self.assertEqual(preview[1]["reason"], "last_deployment")
+
+    def test_failed_rollback_keeps_last_sibling_unblocked(self):
+        rows = [row("g", "a"), row("g", "b")]
+        client = MergingGateway(rows)
+        client.fail_patch = True
+        client.fail_post = "/model/unblock"
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"}, lambda _: ("unhealthy", "invalid model"), apply=True,
+        )
+        self.assertEqual([a["action"] for a in actions], ["failed", "kept"])
+        self.assertTrue(rows[0]["model_info"]["blocked"])
+        self.assertFalse(rows[1]["model_info"]["blocked"])
+
+    def test_recovery_rollback_restores_ownership_on_gateway(self):
+        rows = [row("g", "a", blocked=True)]
+        rows[0]["model_info"].update({quarantine.STRUCTURE_MARKER: True,
+                                      quarantine.BLOCKED_REASON_FIELD: "invalid model"})
+        client = MergingGateway(rows)
+        client.hide_readback = True
+        actions = quarantine.verify_deployments(
+            client, rows, {"g"}, lambda _: ("ok", ""), apply=True,
+        )
+        self.assertEqual(actions[0]["action"], "failed")
+        self.assertEqual(client.rows, rows)
+
+    def test_preview_simulates_recovery_for_sibling_guard(self):
+        rows = [row("g", "a", blocked=True), row("g", "b")]
+        rows[0]["model_info"][quarantine.STRUCTURE_MARKER] = True
+        before = copy.deepcopy(rows)
+
+        def health(deployment):
+            return ("ok", "") if deployment == "a" else ("unhealthy", "invalid model")
+
+        preview = quarantine.verify_deployments(MergingGateway(rows), rows, {"g"}, health)
+        self.assertEqual(rows, before)
+        actual = quarantine.verify_deployments(MergingGateway(rows), rows, {"g"}, health, apply=True)
+        self.assertEqual(preview, actual)
+        self.assertEqual([a["action"] for a in preview], ["cleared", "blocked"])
 
     def test_existing_manual_block_is_never_released_on_patch_failure(self):
         rows = [row("g", "good"), row("g", "manual", blocked=True), row("g", "bad")]

@@ -944,7 +944,11 @@ def replace_retired_in_tiers(
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
     for tier, entries in (tier_map or {}).items():
-        if tier in MEDIA_TIERS:
+        # Retired media entries must pass the same registered-successor path as
+        # text members; modality tiers have no score floor, but still require
+        # live, reachable, same-family and operation-compatible deployments.
+        media_tier = tier in MEDIA_TIERS
+        if media_tier and not any(name in retired_set for name, _ in entries):
             output[tier] = entries
             continue
         seen, kept = set(), []
@@ -956,7 +960,9 @@ def replace_retired_in_tiers(
             if role is not None:
                 floor = (floors.get(router) or {}).get(role)
         task_dimensions = measured_dimensions(ladders or {}) & set(TASK_DIMENSIONS)
-        if isinstance(floor, dict):
+        if media_tier:
+            floor, dimensions = None, []
+        elif isinstance(floor, dict):
             dimensions = list(floor)
         elif floor is not None and task_dimensions:
             # An aggregate scalar cannot stand in for the task coordinates.
@@ -971,7 +977,7 @@ def replace_retired_in_tiers(
             if floor is not None:
                 for metric, threshold in quality_floors.items():
                     floor[metric] = threshold if floor.get(metric) is None else max(floor[metric], threshold)
-        dimensions = list(floor) if isinstance(floor, dict) else (["intel"] if floor is not None else [])
+        dimensions = [] if media_tier else (list(floor) if isinstance(floor, dict) else (["intel"] if floor is not None else []))
         contract = (contract_table.get(router) or {}).get(tier) or tier_contract(router, tier)
         for retired_name, entry_effort in entries:
             if retired_name not in retired_set:
@@ -1019,9 +1025,9 @@ def replace_retired_in_tiers(
                     reasons.append("missing_tier_contract")
                 elif evidence is not None:
                     reasons.extend(contracts.verdict(contract, evidence.get(successor)) or [])
-                if floor is None or not dimensions:
+                if not media_tier and (floor is None or not dimensions):
                     reasons.append("missing_tier_floor")
-                else:
+                elif not media_tier:
                     for dimension in dimensions:
                         value = coordinate(rung, dimension)
                         threshold = floor[dimension] if isinstance(floor, dict) else floor
@@ -1034,10 +1040,10 @@ def replace_retired_in_tiers(
                 if successor in free_set:
                     split = (0.0, 0.0, 0.0)
                 elif successor in measured_map:
-                    split = (float(measured_map[successor]) * (mix["in"] + mix["out"]), 0.0, 0.0)
+                    split = (float(measured_map[successor]) * (mix["in"] + mix["out"]) * 1000, 0.0, 0.0)
                 elif successor in price_map:
                     pin, pout = price_map[successor]
-                    split = (float(pin) * mix["in"], float(pout) * mix["out"], 0.0)
+                    split = (float(pin) * mix["in"] * 1000, float(pout) * mix["out"] * 1000, 0.0)
                 elif successor in score_sources:
                     reasons.append("price_unmeasured")
                 fact = rate_map.get(successor) or {}
@@ -1056,7 +1062,7 @@ def replace_retired_in_tiers(
                 receipt["reasons"] = ["no_measured_rungs"]
                 receipts.append(receipt)
                 continue
-            if floor is None or not dimensions:
+            if not media_tier and (floor is None or not dimensions):
                 receipt["reasons"] = ["missing_tier_floor"]
                 receipts.append(receipt)
                 continue
@@ -1088,8 +1094,8 @@ def replace_retired_in_tiers(
                 receipt.update({"action": "replaced", "selected_effort": chosen,
                                 "price_usd": round(sum(costs[selected]), 10), "reasons": []})
             receipts.append(receipt)
-        if kept:
-            output[tier] = kept
+        # Keep empty tier keys until downstream derivation has considered them.
+        output[tier] = kept
     if constraints is not None:
         constraints.append({"program": "retirement_replacement", "router": router,
                             "receipts": receipts})

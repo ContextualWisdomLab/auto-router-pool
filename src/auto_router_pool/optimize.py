@@ -591,6 +591,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         )
 
     dropped = set()
+    attempted = []
     result = solve(rows, lows, highs)
     # A capacity floor is the rate the incumbent already served, and how much
     # that reading can be trusted is measured too: the turns behind it. When the
@@ -602,8 +603,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             capacity_rows, key=lambda item: (item[3], item[1], item[2])
         ):
             dropped.add(row_index)
-            if relaxed is not None:
-                relaxed.append(f"capacity:{role}:{name}")
+            attempted.append(f"capacity:{role}:{name}")
             result = solve(*without(dropped))
             if result is not None:
                 break
@@ -615,10 +615,11 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             break
         dropped |= distinct_rows[rank]
         result = solve(*without(dropped))
-        if result is not None and relaxed is not None:
-            relaxed.append(f"distinctness:{ROLES.get(rank, rank)}")
+        attempted.append(f"distinctness:{ROLES.get(rank, rank)}")
     if result is None:
         return None
+    if relaxed is not None:
+        relaxed.extend(attempted)
 
     # Incumbency is a tie-break *inside* the optimal set, not a filter on the
     # candidate list. The pinned solve adds ``cost <= optimum`` and one equality

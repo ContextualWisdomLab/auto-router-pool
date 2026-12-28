@@ -722,7 +722,7 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
             tier_map, replacements, retired={"retired-model"},
             floors={tiers.T_CHAT: 50.0}, ladders=ladders,
         )
-        self.assertEqual(out, {})
+        self.assertEqual(out, {tiers.T_CHAT: []})
 
     def test_retired_member_dropped_when_successor_retired(self):
         tier_map = {
@@ -732,7 +732,7 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
         out, _ = tiers.replace_retired_in_tiers(
             tier_map, replacements, retired={"retired-model", "also-retired"},
         )
-        self.assertEqual(out, {})
+        self.assertEqual(out, {tiers.T_CHAT: []})
 
     def test_retired_member_dropped_when_no_floor_or_ladders(self):
         tier_map = {
@@ -743,7 +743,7 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
             tier_map, replacements, retired={"retired-model"},
         )
         out = out.get("auto", out)
-        self.assertEqual(out, {})
+        self.assertEqual(out, {tiers.T_CHAT: []})
         self.assertIn("no_measured_rungs", receipts[0]["reasons"])
 
     def test_floor_check_uses_the_exact_served_effort_rung(self):
@@ -767,7 +767,7 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
             retired={"retired-model"}, floors={tiers.T_CHAT: {"broad": 50.0}}, ladders=ladders,
             evidence=evidence, contracts_by_tier={"auto": {tiers.T_CHAT: contract}},
         )
-        self.assertEqual(dropped, {})
+        self.assertEqual(dropped, {tiers.T_CHAT: []})
         ladders["replacement-model"]["high"]["index"] = 45.0
         ladders["replacement-model"]["high"]["dims"]["broad"] = 45.0
         ladders["replacement-model"]["medium"]["index"] = 55.0
@@ -787,7 +787,7 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
             ladders={"replacement-model": {"max": {"index": 60.0}}},
             effort_support={"replacement-model": {"max"}},
         )
-        self.assertEqual(out, {})
+        self.assertEqual(out, {tiers.T_CHAT: []})
 
     def test_replacement_program_uses_every_required_construct_and_cheapest_rung(self):
         plan, receipts = tiers.replace_retired_in_tiers(
@@ -851,6 +851,40 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
             tier_map, replacements, retired={"retired-model"},
         )
         self.assertEqual(out.get("auto", out)[tiers.T_CHAT], [("replacement-model", "medium")])
+
+    def test_preserves_empty_tier_keys_for_downstream_derivation(self):
+        out, receipts = tiers.replace_retired_in_tiers(
+            {tiers.T_CHAT: []}, {"old": "new"}, retired={"old"}, mix={"in": 1, "out": 1})
+        self.assertEqual(out, {tiers.T_CHAT: []})
+        self.assertEqual(receipts, [])
+
+    def test_retired_media_is_not_copied_to_published_tier(self):
+        out, receipts = tiers.replace_retired_in_tiers(
+            {tiers.T_IMAGE: [("old-image", None), ("healthy-image", None)]},
+            {"old-image": "new-image"}, retired={"old-image"},
+            specialized={"image": ["new-image", "healthy-image"]},
+            mix={"in": 1, "out": 1},
+        )
+        self.assertEqual(out[tiers.T_IMAGE], [("healthy-image", None)])
+        self.assertEqual(receipts[0]["action"], "dropped")
+        self.assertIn("no_measured_rungs", receipts[0]["reasons"])
+
+    def test_gateway_price_per_token_is_converted_using_thousands_of_tokens(self):
+        evidence = {"candidate": {"deployments": [{
+            "deployment": "live", "blocked": False,
+            "operations": {"/v1/chat/completions": {"output": "text", "conflict": False}},
+            "tools": "supported", "reasoning": "supported", "vision": False,
+        }]}}
+        kwargs = {
+            "tier_map": {tiers.T_CHAT: [("old", "medium")]},
+            "replacements": {"old": "candidate"}, "retired": {"old"},
+            "ladders": {"candidate": {"medium": {"index": 60, "in": 2, "out": 4}}},
+            "floors": {tiers.T_CHAT: 50}, "evidence": evidence, "mix": {"in": 2, "out": 3},
+        }
+        _, priced = tiers.replace_retired_in_tiers(**kwargs, prices={"candidate": (2e-6, 4e-6)})
+        self.assertAlmostEqual(priced[0]["price_usd"], 0.016)
+        _, billed = tiers.replace_retired_in_tiers(**kwargs, measured={"candidate": 2e-6})
+        self.assertAlmostEqual(billed[0]["price_usd"], 0.010)
 
     def test_empty_tier_map(self):
         self.assertEqual(tiers.replace_retired_in_tiers({}, {})[0], {})
