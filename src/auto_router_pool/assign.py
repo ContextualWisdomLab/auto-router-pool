@@ -1874,7 +1874,13 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                     ban = "price_cap"
                 out.append(optimize.Rung(
                     model=name, effort=rung["effort"], scores=_scores(rung),
-                    cost=run_cost(rung, mix) * (quota_multiplier(name, quota) or 1.0),
+                    # A banned quota column keeps a finite coefficient:
+                    # x = 0 makes its price irrelevant, inf breaks the solver.
+                    cost=run_cost(rung, mix) * (
+                        quota_multiplier(name, quota)
+                        if quota_multiplier(name, quota) not in (None, float("inf"))
+                        else 0.0
+                    ),
                     capacity=tuple(capacity.get(name) or (0.0, 0.0)),
                     banned=ban,
                 ))
