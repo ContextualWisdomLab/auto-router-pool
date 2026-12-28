@@ -1329,6 +1329,10 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     unavailable = frozenset(unavailable or ())
     hard_quality_floors = dict(quality_floors or {})
     if instruction_floor is not None:
+        # The instruction coordinate is the floor. Keeping the aggregate
+        # floor beside it would bar every construct-measured model for
+        # lacking an index, which is the discard ADR 0026 removed.
+        floor = None
         quality_floors = {
             **hard_quality_floors,
             "instruction": max(
@@ -1469,6 +1473,10 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     unavailable = frozenset(unavailable or ())
     hard_quality_floors = dict(quality_floors or {})
     if instruction_floor is not None:
+        # The instruction coordinate is the floor, for the same reason as
+        # in pick_default: an aggregate floor beside it bars the
+        # construct-measured models this selection exists to admit.
+        floor = None
         quality_floors = {
             **hard_quality_floors,
             "instruction": max(

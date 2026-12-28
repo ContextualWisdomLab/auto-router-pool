@@ -146,6 +146,19 @@ class ClassifierInstructionFloorTest(unittest.TestCase):
         )
         self.assertEqual(model, "instructed")
 
+    def test_instruction_floor_replaces_the_aggregate_floor(self):
+        # Live on 2026-12-29 the classifier reported a relaxed quality
+        # floor because the budget aggregate index was passed beside the
+        # instruction floor and the construct-measured winner has no
+        # index to prove. The instruction coordinate is the floor.
+        candidates = {"instructed": construct(70.0, price=1.0)}
+        model, note = pool.select_classifier(
+            self.rows("instructed"), candidates, 16.28,
+            instruction_floor=50.0, min_rpm=10.0,
+        )
+        self.assertEqual(model, "instructed")
+        self.assertFalse(note["capacity_relaxed"])
+
     def test_capacity_relaxation_is_reported(self):
         candidates = {"instructed": construct(70.0, price=1.0)}
         rows = [{"model_name": "instructed",
