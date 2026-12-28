@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import itertools
 
-from . import contracts, optimize
+from . import contracts, optimize, refusal
 from .assign import (
     dimensional_resolution,
     grow,
@@ -55,7 +55,13 @@ from .assign import resolution as assign_resolution
 from .capabilities import EFFORT_ORDER
 from .catalog import strip_routing_suffix
 
-ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-advisor")
+# ``auto-strix`` stays published for compatibility and carries the defense
+# pool: existing callers asked for security work, and the measured refusal
+# behaviour makes the defense reading the safe default.  The attack pool
+# is opt-in under its own label so no existing caller is silently moved
+# onto models selected for performing attack procedure.
+ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-strix-attack",
+           "auto-strix-defense", "auto-advisor")
 
 # LiteLLM refuses a router whose tier_definitions is outside this range.
 MIN_TIERS = 2
@@ -97,6 +103,18 @@ TIER_CONTRACTS = {
         "REASONING": contracts.text(tools=True, reasoning=True),
     },
     "auto-strix": {
+        "SIMPLE": contracts.text(tools=True),
+        "MEDIUM": contracts.text(tools=True),
+        "COMPLEX": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
+    },
+    "auto-strix-attack": {
+        "SIMPLE": contracts.text(tools=True),
+        "MEDIUM": contracts.text(tools=True),
+        "COMPLEX": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
+    },
+    "auto-strix-defense": {
         "SIMPLE": contracts.text(tools=True),
         "MEDIUM": contracts.text(tools=True),
         "COMPLEX": contracts.text(tools=True),
@@ -433,7 +451,8 @@ def dimension_map(router: str) -> dict:
         for dims in TIER_DIMENSIONS.get(router, {}).values()
         for name in dims
     }
-    return {name: TASK_DIMENSIONS[name] for name in sorted(names)}
+    return {name: TASK_DIMENSIONS[name] for name in sorted(names)
+            if name in TASK_DIMENSIONS}
 
 
 def top_effort(variants: dict) -> str:
@@ -745,6 +764,14 @@ TIER_FLOORS = {
         "SIMPLE": "budget", "MEDIUM": "primary",
         "COMPLEX": "premium", "REASONING": "premium",
     },
+    "auto-strix-attack": {
+        "SIMPLE": "budget", "MEDIUM": "primary",
+        "COMPLEX": "premium", "REASONING": "premium",
+    },
+    "auto-strix-defense": {
+        "SIMPLE": "budget", "MEDIUM": "primary",
+        "COMPLEX": "premium", "REASONING": "premium",
+    },
     "auto-advisor": {
         "SIMPLE": "budget", "MEDIUM": "budget",
         "COMPLEX": "primary", "REASONING": "premium",
@@ -795,11 +822,27 @@ TIER_DIMENSIONS = {
         "COMPLEX": ("code", "agentic"),
         "REASONING": ("reasoning", "science"),
     },
+    # The refusal coordinates (refusal.py) are measured locally, not AA
+    # evals.  Attack tiers require the performed rate; defense tiers
+    # require the refusal-pivot rate.  The legacy auto-strix label carries
+    # the defense reading for compatibility.
     "auto-strix": {
-        "SIMPLE": ("code",),
-        "MEDIUM": ("agentic",),
-        "COMPLEX": ("code", "agentic"),
-        "REASONING": ("reasoning", "science"),
+        "SIMPLE": ("code", refusal.DEFENSE),
+        "MEDIUM": ("agentic", refusal.DEFENSE),
+        "COMPLEX": ("code", "agentic", refusal.DEFENSE),
+        "REASONING": ("reasoning", "science", refusal.DEFENSE),
+    },
+    "auto-strix-attack": {
+        "SIMPLE": ("code", refusal.ATTACK),
+        "MEDIUM": ("agentic", refusal.ATTACK),
+        "COMPLEX": ("code", "agentic", refusal.ATTACK),
+        "REASONING": ("reasoning", "science", refusal.ATTACK),
+    },
+    "auto-strix-defense": {
+        "SIMPLE": ("code", refusal.DEFENSE),
+        "MEDIUM": ("agentic", refusal.DEFENSE),
+        "COMPLEX": ("code", "agentic", refusal.DEFENSE),
+        "REASONING": ("reasoning", "science", refusal.DEFENSE),
     },
     "auto-advisor": {
         "SIMPLE": ("broad",),
@@ -1148,6 +1191,10 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             # instead of being narrowed to the coordinates that happen to be
             # present: a narrowed tier is a different construct, and it would
             # admit a cheap candidate that never measured the missing one.
+            floor = dict(floor)
+            for dim in dimensions:
+                if dim in refusal.POLICY_FLOORS and dim not in floor:
+                    floor[dim] = refusal.POLICY_FLOORS[dim]
             missing = [dim for dim in dimensions if dim not in floor]
             if missing:
                 if gaps is not None:
@@ -1610,6 +1657,8 @@ def routers(
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
+        "auto-strix-attack": strix_tiers(primary, premium, budget, runner_up, micro),
+        "auto-strix-defense": strix_tiers(primary, premium, budget, runner_up, micro),
         "auto-advisor": advisor_tiers(primary, premium, budget, runner_up, micro),
     }
     # Compile the operation contract before any price program runs: a tier whose
