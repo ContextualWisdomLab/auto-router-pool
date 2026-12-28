@@ -282,8 +282,10 @@ def reference_population(cache, candidates, aliases=None, base_models=None) -> d
         if not isinstance(entry, dict) or slug in redirected_slugs:
             continue
         # An AA redirect copies its target's variants at resolution time; the
-        # target's own entry is the current one.
-        if isinstance(cache.get(entry.get("resolved_to")), dict):
+        # target's own entry is the current one. Redirects may carry the legacy
+        # ``resolved_to`` mark or the current ``resolved_slug`` mark.
+        if (isinstance(cache.get(entry.get("resolved_to")), dict)
+                or isinstance(cache.get(entry.get("resolved_slug")), dict)):
             continue
         canonical = alias_slugs.get(slug) or slug
         population.setdefault(aa.resolved_slug(canonical), entry.get("variants") or {})
@@ -361,6 +363,21 @@ def selected_models(rows: list[dict], aliases=None) -> list[str]:
         for tier_names in (config.get("tiers") or {}).values():
             names.update(name for name in tier_names if name not in redirected)
     return sorted(names)
+
+
+def router_defaults(rows: list[dict]) -> set[str]:
+    """Default models of the managed routers: the path an unclassified request takes."""
+    names: set[str] = set()
+    for row in rows:
+        if not is_router(row):
+            continue
+        params = row.get("litellm_params") or {}
+        config = params.get("complexity_router_config") or {}
+        for value in (config.get("default_model"),
+                      params.get("complexity_router_default_model")):
+            if value:
+                names.add(str(value))
+    return names
 
 
 def role_reasoning_evidence(rows: list[dict]) -> dict[str, float | None]:
@@ -467,9 +484,9 @@ def blocked_tier_members(rows: list[dict], aliases=None) -> list[str]:
     )
 
 
-def verification(litellm, rows: list[dict]) -> dict:
+def verification(litellm, rows: list[dict], catalog: dict | None = None) -> dict:
     """Live checks a plan cannot make: dispatch, tier integrity and settings."""
-    routing = routing_check(litellm, routes=recent_routes(litellm))
+    routing = routing_check(litellm, routes=recent_routes(litellm), catalog=catalog)
     tiers = tier_integrity(rows)
     settings_report = tuning.tune(litellm)
     ok = bool(
@@ -1102,6 +1119,32 @@ def parse_args(argv=None):
         "--seed-file", type=Path, default=None,
         help='JSON {"group": "deployment-id"} to unblock for --live-fallbacks',
     )
+    parser.add_argument(
+        "--headroom-check", action="store_true",
+        help="health of every Headroom instance in the Traefik service, the entrypoint and the traffic split",
+    )
+    parser.add_argument(
+        "--headroom-servers", default=None,
+        help="comma separated server URLs for the Headroom service; --apply writes them (rollback: the "
+             "check's rollback_servers)",
+    )
+    parser.add_argument(
+        "--traefik-dynamic", default=None,
+        help="Traefik dynamic file that lists the Headroom servers (env HEADROOM_TRAEFIK_DYNAMIC)",
+    )
+    parser.add_argument("--headroom-service", default="headroom", help="Traefik service and entrypoint name")
+    parser.add_argument(
+        "--headroom-entrypoint", default=None,
+        help="balancer URL (env HEADROOM_ENTRYPOINT; default: the entrypoint in the sibling traefik.yml)",
+    )
+    parser.add_argument(
+        "--headroom-access-log", default=None,
+        help="Traefik access log ('-' for stdin) to measure the per-instance split",
+    )
+    parser.add_argument(
+        "--headroom-settle", type=float, default=5.0,
+        help="seconds to wait for Traefik to reload after --headroom-servers --apply",
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="file with KEY=VALUE secrets")
     parser.add_argument("--home", type=Path, default=None, help="state, cache and backup directory")
     parser.add_argument("--prefix", default="", help="only models whose id starts with this")
@@ -1136,6 +1179,18 @@ def _run_configured(args, settings: Settings) -> int:
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom runs in its own branch below and returns, so any other job
+        # flag on the same command line would be dropped without a word. Name it
+        # and refuse instead; ``--apply`` is the only flag that belongs to both.
+        other_jobs = sorted(
+            name for name, value in vars(args).items()
+            if value is True and name not in ("apply", "headroom_check")
+        )
+        if other_jobs:
+            print(json.dumps({"error": "headroom_cannot_combine_with_other_jobs", "flags": other_jobs}))
+            return 1
+
     if args.sync_client_catalog:
         # The client catalogue sync ships in this package
         # (``client_catalog.py``). It used to be a loose script under
@@ -1149,6 +1204,29 @@ def _run_configured(args, settings: Settings) -> int:
         if args.home:
             argv += ["--home", str(args.home)]
         return client_catalog_main(argv)
+
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom needs neither the LiteLLM master key nor the solver: the
+        # balance lives in Traefik. Read-only check/preview stay non-blocking;
+        # --apply holds auto-pool-refresh.lock so two runs cannot rewrite the
+        # Traefik config at the same time.
+        from . import headroom
+
+        if args.headroom_servers is not None and args.apply:
+            # Match the refresh path: hold auto-pool-refresh.lock so two runs
+            # cannot rewrite the Traefik config at the same time, non-blocking
+            # so an apply in flight simply skips this tick instead of hanging.
+            settings.home.mkdir(parents=True, exist_ok=True)
+            lock_path = settings.home / "auto-pool-refresh.lock"
+            lock_path.touch()
+            with lock_path.open("r") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    print(json.dumps({"skipped": "locked", "job": "headroom_servers"}))
+                    return 0
+                return headroom.run(args)
+        return headroom.run(args)
     if args.live_fallbacks:
         # The fallback sanitizer ships in this package (``live.py``). Running it
         # through this flag leaves the host nothing to schedule but one script,
@@ -1185,6 +1263,16 @@ def _run_configured(args, settings: Settings) -> int:
 def _run_locked(args, settings: Settings) -> int:
     """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
+    pending_path = settings.home / "auto-pool-fallback-pending"
+    recovery_receipt = settings.home / "auto-pool-apply-recovery.json"
+    if args.apply and recovery_receipt.exists():
+        # Recover before planning or any other writes, including empty-plan ticks.
+        try:
+            pending_path.touch()
+            apply_changes(litellm, [], recovery_receipt=recovery_receipt)
+        except (OSError, ValueError, RuntimeError) as error:
+            print(json.dumps({"result": "rejected", "error": str(error)}))
+            return 1
     clock = _Clock()
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
@@ -1454,6 +1542,7 @@ def _run_locked(args, settings: Settings) -> int:
         return 0 if receipt["totals"]["accounted"] else 1
 
     audit_applied = 0
+    audit_tool_records: dict[str, dict] = {}
     if args.audit_receipt:
         # A receipt is only evidence for the deployments it measured; applying
         # it writes verified tool records into these rows, which is what the
@@ -1461,7 +1550,17 @@ def _run_locked(args, settings: Settings) -> int:
         from .audit import apply as audit_apply
         from .audit import load as audit_load
 
-        rows, audit_applied = audit_apply(rows, audit_load(args.audit_receipt))
+        receipt = audit_load(args.audit_receipt)
+        rows, audit_applied = audit_apply(rows, receipt)
+        audit_tool_records = {
+            str(identifier): info["tool_calling"]
+            for row in rows
+            if (identifier := (row.get("model_info") or {}).get("id"))
+            and isinstance((info := row.get("model_info")), dict)
+            and isinstance(info.get("tool_calling"), dict)
+            and info["tool_calling"].get("verified") is True
+            and info["tool_calling"].get("method") == "deployment_audit"
+        }
 
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
@@ -1479,11 +1578,82 @@ def _run_locked(args, settings: Settings) -> int:
     # It may still be registered in the pool (a prior run added it before the
     # 404), so detect it here and keep it out of discovery and routing, the
     # same way a retired model is handled.
+    from . import catalog as _catalog
     try:
-        from . import catalog as _catalog
         removed_models = _catalog.active_removed(_catalog.load_removed(settings.home))
     except (OSError, ValueError):
         removed_models = set()
+
+    # SOUL item 3: a ledgered model that is still registered in the pool keeps
+    # being routed even though the upstream already withdrew it. Delete those
+    # rows before discovery and planning so they can never be selected again.
+    purge_report = None
+    confirmed_purge_ids: set[str] = set()
+
+    def live_rows() -> list[dict]:
+        rows = models(litellm)
+        rows = [
+            row for row in rows
+            if str((row.get("model_info") or {}).get("id") or "")
+            not in confirmed_purge_ids
+        ] if confirmed_purge_ids else rows
+        for row in rows:
+            identifier = str((row.get("model_info") or {}).get("id") or "")
+            tool_record = audit_tool_records.get(identifier)
+            if tool_record:
+                info = dict(row.get("model_info") or {})
+                info["tool_calling"] = dict(tool_record)
+                row["model_info"] = info
+        return rows
+
+    if removed_models:
+        purge_report = _catalog.purge_removed(
+            litellm, rows, settings.home, apply=args.apply,
+        )
+        if args.apply and purge_report.get("removed"):
+            # Re-read after deletions so the rest of this run plans against the
+            # registry as it now is. A confirmed deletion stays excluded from the
+            # rest of this run whether /model/info re-reads or not: a replica
+            # can still list the deleted row right after its own readback, and
+            # that row must not be planned or routed again this tick.
+            deleted_ids = {
+                str(item.get("deployment"))
+                for item in purge_report.get("removed") or []
+                if item.get("deployment")
+            }
+            confirmed_purge_ids.update(deleted_ids)
+            fresh = litellm.get("/model/info")
+            fresh_rows = fresh.get("data") if isinstance(fresh, dict) else None
+            if (
+                isinstance(fresh, dict)
+                and fresh.get("error_status") is None
+                and isinstance(fresh_rows, list)
+            ):
+                fresh = [
+                    row for row in fresh_rows
+                    if isinstance(row, dict)
+                    and str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
+                ]
+                # Overlay only receipt-proven tool records on fresh registry
+                # rows; the snapshot must not replace concurrently changed data.
+                for row in fresh:
+                    identifier = str((row.get("model_info") or {}).get("id") or "")
+                    tool_record = audit_tool_records.get(identifier)
+                    if tool_record:
+                        info = dict(row.get("model_info") or {})
+                        info["tool_calling"] = dict(tool_record)
+                        row["model_info"] = info
+                rows = fresh
+            else:
+                rows = [
+                    row for row in rows
+                    if str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
+                ]
+            try:
+                removed_models = _catalog.active_removed(
+                    _catalog.load_removed(settings.home))
+            except (OSError, ValueError):
+                removed_models = set()
 
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes
@@ -1521,10 +1691,10 @@ def _run_locked(args, settings: Settings) -> int:
             litellm, rows, apply=args.apply, aliases=alias_names,
         )
         if args.apply and any(change.get("action") == "updated" for change in case_changes):
-            rows = models(litellm)
+            rows = live_rows()
         router_changes = router_metadata_pass(litellm, rows, apply=args.apply)
         if args.apply and any(change.get("action") == "updated" for change in router_changes):
-            rows = models(litellm)
+            rows = live_rows()
         catalog_rows = [
             row for row in rows
             if row.get("model_name") not in alias_names
@@ -1534,7 +1704,7 @@ def _run_locked(args, settings: Settings) -> int:
             banned=banned_models
         )
         if args.apply and catalog_sync.get("actions"):
-            rows = models(litellm)  # the new groups are routable from here on
+            rows = live_rows()  # the new groups are routable from here on
 
     # Guests are models the operator can use that no catalogue sync carries: a
     # free upstream router, a decision endpoint, a preview alias. They are
@@ -1547,7 +1717,7 @@ def _run_locked(args, settings: Settings) -> int:
         guests = [guest for guest in guests if guest.get("model_name") not in banned_models]
         if args.apply:
             guest_results = ensure_guests(litellm, guests, rows)
-            rows = models(litellm)  # the new groups are routable from here on
+            rows = live_rows()  # the new groups are routable from here on
         else:
             guest_results = [
                 {
@@ -1690,6 +1860,7 @@ def _run_locked(args, settings: Settings) -> int:
             lambda name: probe(litellm, name), apply=args.apply,
             health=lambda model_id: deployment_health(litellm, model_id),
             in_use=in_use,
+            recovery_path=settings.home / "auto-pool-quarantine-recovery.json",
         )
         if quarantine and args.apply:
             rows = models(litellm)
@@ -1839,6 +2010,11 @@ def _run_locked(args, settings: Settings) -> int:
         oauth_exhausted_groups != previous_oauth_exhausted
         or oauth_exhausted_deployments != previous_oauth_deployments
     )
+    # A retired default is drift too: it sits outside the tiers and the
+    # fingerprint, so only the full plan replaces it.
+    retirement_drift = bool(
+        excluded_models & (set(selected_models(rows)) | router_defaults(rows))
+    )
     stored_rate_limit = rate_limit.snapshot(settings.home)
     if stored_rate_limit.get("state_readable") is False:
         cliproxy_rate_limit["state_saved"] = False
@@ -1856,7 +2032,6 @@ def _run_locked(args, settings: Settings) -> int:
     # failed save (or an unreadable file above) falls back to the persisted
     # lists, so an unsaved observation cannot masquerade as durable state.
     rate_limit.overlay_stored(cliproxy_rate_limit, stored_rate_limit)
-    retirement_drift = bool(excluded_models & set(selected_models(rows)))
     # A tier still naming a redirect has to be rebuilt from real groups, even
     # when nothing about the catalogue changed.
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
@@ -2343,14 +2518,14 @@ def _run_locked(args, settings: Settings) -> int:
     if not (premium and primary and budget):
         report = {"error": "insufficient valid candidates", "status": status}
         if args.verify:
-            report["verification"] = verification(litellm, rows)
+            report["verification"] = verification(litellm, rows, catalog=catalog)
         print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = assigned["runner_up"]
     if not runner_up:
         report = {"error": "no runner-up candidate", "status": status}
         if args.verify:
-            report["verification"] = verification(litellm, rows)
+            report["verification"] = verification(litellm, rows, catalog=catalog)
         print(json.dumps(report, ensure_ascii=False))
         return 1
     runner_up = runner_up[0]
@@ -2426,6 +2601,9 @@ def _run_locked(args, settings: Settings) -> int:
     # and cannot create a new base. The all-rung v2 census remains an offline
     # API until an independent population manifest and units are available.
     task_ladders, task_floors, task_caps = {}, {}, {}
+    task_anchors: dict = {}
+    task_anchor_gaps: dict[str, list[dict]] = {}
+    score_link: dict = {}
     task_anchors: dict = {}
     task_anchor_gaps: dict[str, list[dict]] = {}
     score_link: dict = {}
@@ -2786,21 +2964,28 @@ def _run_locked(args, settings: Settings) -> int:
     # group the tier program did not place can still be the cheapest model that
     # proves a tool round-trip, and leaving a stale tool-unverified default in
     # place would be the degraded path the contract exists to prevent.
-    default_candidates: dict[str, dict] = {}
-    for row in rows:
-        name = row.get("model_name")
-        info = row.get("model_info") or {}
-        if not name or info.get("blocked") or name in default_candidates:
-            continue
-        if info.get("mode") not in (None, "chat"):
-            continue
-        if not contracts.admitted(default_contract, capability_evidence.get(name)):
-            continue
-        default_candidates[name] = candidates.get(name) or {}
+    # A retired group is fixed at x = 0 here as in the tiers: it can neither be
+    # chosen nor replace itself.
+    def default_population(contract: dict) -> dict[str, dict]:
+        population: dict[str, dict] = {}
+        for row in rows:
+            name = row.get("model_name")
+            info = row.get("model_info") or {}
+            if (not name or info.get("blocked") or name in population
+                    or name in excluded_models):
+                continue
+            if info.get("mode") not in (None, "chat"):
+                continue
+            if not contracts.admitted(contract, capability_evidence.get(name)):
+                continue
+            population[name] = candidates.get(name) or {}
+        return population
+
+    default_preference = [primary[0], premium[0], runner_up, budget[0]]
+    default_candidates = default_population(default_contract)
     if default_candidates:
         default, default_note = pick_default(
-            rows, default_candidates,
-            [primary[0], premium[0], runner_up, budget[0]],
+            rows, default_candidates, default_preference,
             floor=budget[2], unavailable=unavailable, quality_floors=quality_floors,
         )
         if not default:
@@ -2828,6 +3013,33 @@ def _run_locked(args, settings: Settings) -> int:
             "retained": "previous_default",
             "constraint": "text+tools",
         }
+    # Retaining the live default is the answer to an infeasible slot only while
+    # that default is itself admissible. A retired one is not (x = 0), so the
+    # slot's own program is relaxed in the role order -- the per-construct
+    # quality floors, then the budget tier's index floor, then the tool
+    # requirement -- and every dropped constraint is reported. Frozen quality
+    # evidence forbids dropping a floor, so that mode stays infeasible.
+    retired_defaults = sorted(router_defaults(rows) & excluded_models)
+    if not default and retired_defaults and frozen_quality is None:
+        relaxed: list[str] = []
+        for constraint, contract, index_floor in (
+            ("quality_floors", default_contract, budget[2]),
+            ("index_floor", default_contract, None),
+            ("require_tools", contracts.text(), None),
+        ):
+            relaxed.append(constraint)
+            population = default_population(contract)
+            name, note = (pick_default(rows, population, default_preference,
+                                       floor=index_floor, unavailable=unavailable)
+                          if population else ("", {}))
+            if name:
+                default = name
+                default_note = {**note, "relaxed": list(relaxed),
+                                "replaces": retired_defaults}
+                break
+        else:
+            default_note = {**default_note, "relaxed": relaxed,
+                            "retired_default": retired_defaults}
     # A decision model answers "which tier" in one forward pass, so it is the
     # classifier whenever the gateway can actually call one; the LLM judge is the
     # fallback, not the default.
@@ -2942,6 +3154,7 @@ def _run_locked(args, settings: Settings) -> int:
         rows, router_map, default, classifier,
         extras=policies(router_map, unavailable=unavailable),
         refused=refused_routers, unavailable=unavailable,
+        retired=excluded_models, catalog=catalog,
     )
     effective_tiers = effective_router_map(rows, changes)
     clock.mark("plan")
@@ -3013,8 +3226,8 @@ def _run_locked(args, settings: Settings) -> int:
                 key: tool_evidence[key]
                 for key in (
                     "probed", "probe_supported", "probe_unsupported",
-                    "probe_unknown", "written", "removed", "unresolved",
-                    "coverage",
+                    "probe_unknown", "written", "removed", "remove_errors",
+                    "unresolved", "coverage",
                 )
             } if tool_evidence is not None else None
         ),
@@ -3047,6 +3260,7 @@ def _run_locked(args, settings: Settings) -> int:
         "router_metadata": router_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
+        "purge_removed": purge_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
         # How each media tier was decided: the measured quality floor it applied
@@ -3195,7 +3409,7 @@ def _run_locked(args, settings: Settings) -> int:
         # so this adds the checks a plan cannot make about the live gateway:
         # where a routed request actually lands, whether the tier map is intact,
         # and whether the retry/cooldown/timeout settings still match the logs.
-        live = verification(litellm, rows)
+        live = verification(litellm, rows, catalog=catalog)
         print(json.dumps({
             **summary,
             "result": "verified" if live["ok"] else "verification_failed",
@@ -3252,6 +3466,7 @@ def _run_locked(args, settings: Settings) -> int:
         return 0
 
     output = {**summary, "result": "applied"}
+    writes_started = False
     try:
         # A marker left by an earlier tick means that tick patched the config and
         # could not verify the route. It is read before this tick writes one.
@@ -3269,6 +3484,7 @@ def _run_locked(args, settings: Settings) -> int:
             # skips recovery if a partial limit write fails or re-plan
             # validation rejects after limits have already been written.
             pending_path.touch()
+            writes_started = True
             # Apply deployment limit updates before publishing router configs so
             # LLM classifier selection sees the exact RPM limits that actually
             # succeeded in this run (failed PATCHes never count as live capacity).
@@ -3299,6 +3515,7 @@ def _run_locked(args, settings: Settings) -> int:
                     effective_rows, router_map, default, classifier,
                     extras=policies(router_map, unavailable=unavailable),
                     refused=refused_routers, unavailable=unavailable,
+                    retired=excluded_models, catalog=catalog,
                 )
                 if refused_routers:
                     # The limits are written but the routers are not: keep the
@@ -3323,7 +3540,8 @@ def _run_locked(args, settings: Settings) -> int:
             # Model writes may persist without the fallback update. Mark the
             # refresh pending before patching so watch cannot skip recovery.
             pending_path.touch()
-            apply_changes(litellm, changes)
+            writes_started = True
+            apply_changes(litellm, changes, recovery_receipt=recovery_receipt)
             clock.mark("apply")
             # The tier map just changed, so the router's own rpm/tpm must be
             # recomputed over the members now published, not the old map the
@@ -3336,7 +3554,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # Accepted config is not the same as working routing: send one
                 # tiny request per router and confirm it lands on a tier member.
                 output["routing"] = routing_check(
-                    litellm, routes=recent_routes(litellm)
+                    litellm, routes=recent_routes(litellm), catalog=catalog
                 )
         if args.apply and router_limits_pending and not changes:
             post_router = router_metadata_pass(
@@ -3350,15 +3568,17 @@ def _run_locked(args, settings: Settings) -> int:
             # outside the ``changes`` branch too, or the marker would be cleared
             # unverified by a recovery tick that wrote nothing.
             output["routing"] = routing_check(
-                litellm, routes=recent_routes(litellm)
+                litellm, routes=recent_routes(litellm), catalog=catalog
             )
         if args.apply and (output.get("limits") or {}).get("failed"):
             # A refused PATCH is not an applied tick: keep the pending marker
             # so the next run retries the deployments that still lack a rate.
             output["result"] = "limits_failed"
         clear_auto_fallback(litellm, routers=router_names)
-    except (ValueError, RuntimeError) as error:
-        print(json.dumps({**output, "result": "rejected", "error": str(error)}, ensure_ascii=False))
+    except (OSError, ValueError, RuntimeError) as error:
+        # Once a write was attempted, "rejected" would claim the gateway is untouched.
+        result = "apply_incomplete" if writes_started else "rejected"
+        print(json.dumps({**output, "result": result, "error": str(error)}, ensure_ascii=False))
         return 1
 
     clock.mark("routing")

@@ -7,6 +7,7 @@ blocked or rate-limited model is a data point rather than a crash.
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -78,8 +79,15 @@ class Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as response:
-                payload = json.loads(response.read())
                 seen = {name.lower(): value for name, value in response.headers.items()}
+                try:
+                    payload = json.loads(response.read())
+                except (TypeError, ValueError):
+                    # Keep serving identity even when a successful response is
+                    # not JSON; pinned probes must fail closed on attribution,
+                    # not lose the evidence that was independently observed.
+                    return {"error_status": "malformed_response",
+                            "error_body": "invalid_json"}, seen
                 return payload, seen
         except urllib.error.HTTPError as error:
             try:
@@ -157,6 +165,94 @@ def budget_exceeded(error) -> bool:
     )
 
 
+# LiteLLM answers ``400 You passed in model=<id>. There are no healthy
+# deployments for this model`` when it is blocking the request itself (the
+# model was flagged as blocked, or it is behind a router with no healthy
+# deployment). That is a router-state block condition, not evidence the model
+# itself is withdrawn: the deployment is still registered and may answer again.
+# It must never drive the removal ledger (which the 404 path owns).
+LITELLM_BLOCK_CONDITION = "no healthy deployments for this model"
+
+# An upstream 400 that rejects the model id itself (not a parameter): the same
+# withdrawal a 404 states, phrased by providers that answer 400 instead.
+MODEL_GONE_MARKERS = (
+    "model_not_found", "model not found", "no such model",
+    "model does not exist", "model id does not exist",
+    "unknown provider for model",
+    "no longer available for your account",
+)
+_NON_MODEL_WORDS = (
+    r"(?:parameters?|field|tool|tool_choice|tools|option|argument|property|feature|setting"
+    r"|capability|endpoint|schema|format|mode|type|value|header|key|id|name|temperature"
+    r"|top_p|max_tokens|max_completion_tokens|response_format"
+    r"|config|configuration|input|request|function|functions"
+    r"|is|are|missing|required|for|with|on|in|to|of|by|from|at|as|the|this|that|a|an)"
+)
+# A non-model word ends where an identifier would not continue: ``functions``
+# alone is a parameter, but ``functions/custom`` or ``tool.v2`` is a model id.
+# ``\b`` is not enough because ``/`` and ``.`` are word boundaries; trailing
+# punctuation (``tool_choice.``, ``parameter:``) still ends the word, while
+# ``tool.v2`` or ``tools:free`` continues an id.
+_WORD_END = r"(?![a-z0-9_/@-]|[.:][a-z0-9_])"
+_MODEL_ID_TOKEN = (
+    r"(?!\b" + _NON_MODEL_WORDS + _WORD_END
+    + r")[a-z0-9][a-z0-9_./:@-]{0,120}[0-9./:@-][a-z0-9_./:@-]{0,120}"
+)
+_INVALID_MODEL_RE = re.compile(
+    r"\binvalid model(?:\s+(?:id|name)(?![a-z0-9_/@-]))?"
+    r"(?:\s*[:;.,!?]\s*(?:"
+    r"['\"`]" + _MODEL_ID_TOKEN + r"['\"`]"
+    r"|" + _MODEL_ID_TOKEN + r")"
+    r"|\s+id\s*$"
+    r"|\s+['\"`](?!" + _NON_MODEL_WORDS + _WORD_END
+    + r")[^'\"`\s]{1,120}['\"`]"
+    r"|\s+" + _MODEL_ID_TOKEN + r")"
+)
+_MODEL_DOES_NOT_EXIST_RE = re.compile(
+    r"\bmodel(?:\s+id)?\s+"
+    r"(?:['\"`](?!" + _NON_MODEL_WORDS + _WORD_END + r")[^'\"`\s]{1,120}['\"`]"
+    r"|(?!" + _NON_MODEL_WORDS + _WORD_END + r")[a-z0-9][a-z0-9_./:@-]{1,120})"
+    r"\s+does not exist\b"
+)
+
+
+def _is_model_gone_message(message: str) -> bool:
+    """Return whether a lower-cased 400/422 message says the model itself is gone.
+
+    ``message`` is the extracted error message (``error_message``), not the
+    ``str()`` of a JSON body: Python's repr escapes quotes, which defeated the
+    parameter exclusions and read ``invalid model: 'tool_choice' ...`` as a
+    withdrawal.
+    """
+    return (
+        any(marker in message for marker in MODEL_GONE_MARKERS)
+        or bool(_INVALID_MODEL_RE.search(message))
+        or bool(_MODEL_DOES_NOT_EXIST_RE.search(message))
+    )
+
+
+def _error_codes(body) -> set[str]:
+    """Lower-cased structured ``code``/``type`` values of an error body.
+
+    Upstream JSON is untrusted: a dict or list value is unhashable, so values
+    are collected in a list and only their text enters the set.
+    """
+    if not isinstance(body, dict):
+        return set()
+    found = [body.get("code"), body.get("type")]
+    error = body.get("error")
+    if isinstance(error, dict):
+        found += [error.get("code"), error.get("type")]
+    return {str(value).lower() for value in found if value}
+
+
+def _is_model_gone_body(body) -> bool:
+    """Whether a 400/422 error body states the requested model is gone."""
+    if "model_not_found" in _error_codes(body):
+        return True
+    return _is_model_gone_message(error_message(body))
+
+
 # Words that make a 429 a temporary rate limit rather than a spent credential.
 # A body can name both -- "Rate limit exceeded for model budget-chat" -- so the
 # status and the phrase have to be read together.
@@ -200,14 +296,36 @@ NOT_CHAT_PHRASES = (
 
 
 def error_message(body) -> str:
-    """The human-readable message of an error body, lower-cased."""
+    """The human-readable message of an error body, lower-cased.
+
+    Reads the text out of nested ``error.message``, ``detail[].message`` /
+    ``detail[].msg`` and top-level ``message`` / ``detail`` fields without
+    ever regex-searching the ``str()`` of a container: a quoted parameter
+    name inside a body (``'tool_choice'``) must not read as a withdrawn model
+    just because Python escapes its quotes.
+    """
     if not isinstance(body, dict):
-        return str(body or "").lower()
+        return " ".join(dict.fromkeys(_extract_message_strings(body))).lower()
     error = body.get("error")
     message = error.get("message") if isinstance(error, dict) else error
     if not message:
         message = body.get("message") or body.get("detail")
-    return str(message or "").lower()
+    extracted = _extract_message_strings(message)
+    return " ".join(dict.fromkeys(extracted)).lower()
+
+
+def _extract_message_strings(value) -> list[str]:
+    """Flatten nested ``message`` / ``msg`` strings out of a dict or list body."""
+    strings: list[str] = []
+    if isinstance(value, str):
+        strings.append(value)
+    elif isinstance(value, dict):
+        for key in ("message", "msg", "description"):
+            strings.extend(_extract_message_strings(value.get(key)))
+    elif isinstance(value, list):
+        for item in value:
+            strings.extend(_extract_message_strings(item))
+    return strings
 
 
 # Why an unreachable deployment could not answer, in terms the worklist can act
@@ -263,6 +381,24 @@ def not_a_chat_model(result: dict) -> bool:
         return False
     text = error_message(result.get("error_body"))
     return any(phrase in text for phrase in NOT_CHAT_PHRASES)
+
+
+NOT_CHAT_ROUTE = re.compile(r"does not serve chat\.?\s+post\s+(/v1/[a-z0-9_/-]+)")
+NON_CHAT_ROUTES = {"/v1/audio/transcriptions"}
+
+
+def not_chat_route(result: dict) -> str | None:
+    """The endpoint the provider names when it refuses chat for this model.
+
+    The answer ``This model does not serve chat. POST /v1/audio/transcriptions``
+    is the upstream's own statement of the route, so the registry can record that
+    route rather than a guess. Only a 400/404/422 that carries the phrase counts.
+    """
+    if not not_a_chat_model(result):
+        return None
+    match = NOT_CHAT_ROUTE.search(error_message(result.get("error_body")))
+    route = match.group(1) if match else None
+    return route if route in NON_CHAT_ROUTES else None
 
 
 def deployment_health_detail(
@@ -514,6 +650,39 @@ def usage_free(usage: dict | None) -> bool | None:
     # the gateway had nothing to bill. This gateway is not passthrough, so a
     # completed call with no cost is a free call.
     return True
+
+
+def probe_chat_refusal(client: ProbeWriter, model: str) -> tuple[bool, str, str | None, str | None]:
+    """Probe ``/v1/chat/completions`` and return ``(ok, reason, non_chat_route, served_id)``.
+
+    Uses ``post_with_headers`` when available so multi-deployment groups can
+    attribute a non-chat refusal to the exact serving deployment ID.
+    """
+    body = {
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+        "cache": dict(NO_CACHE),
+    }
+    headers: dict = {}
+    if hasattr(client, "post_with_headers"):
+        result, raw_headers = client.post_with_headers(
+            "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
+        )
+        if isinstance(raw_headers, dict):
+            headers = {str(k).lower(): v for k, v in raw_headers.items()}
+    else:
+        result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
+    served_id = headers.get("x-litellm-model-id") or None
+    status = result.get("error_status") if isinstance(result, dict) else None
+    if status is not None:
+        if not_a_chat_model(result):
+            return False, "not_chat", not_chat_route(result), served_id
+        return False, f"unavailable_{status}", None, served_id
+    served = result.get("model") if isinstance(result, dict) else None
+    if served and served != model:
+        return False, f"fallback_{served}", None, served_id
+    return True, "ok", None, served_id
 
 
 def probe_with_usage(client: ProbeWriter, model: str):
@@ -784,7 +953,7 @@ def _better_unknown(current, candidate):
 
 
 def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROBE_NONCE,
-                         methods=None):
+                         methods=None, *, expected_deployment=None):
     """Prove this deployment accepts tools and can emit a valid call.
 
     One method is not evidence about an adapter. A provider can reject a named
@@ -805,6 +974,14 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
     ``scaledown/toolcall``; for every other model the follow-up is attempted and
     recorded as ``roundtrip``/``followup``, but a failed or empty follow-up
     keeps the record ``supported`` and does not revoke the proof. A 429/5xx is ``unknown`` with a cause, never a zero.
+
+    A deployment-pinned probe requires a matching serving ID on the first
+    response, and rejects a follow-up served by a different deployment as
+    ``deployment_mismatch``. A follow-up with no serving ID does not hide the
+    answer. ``followup`` stays the outcome cause, and ``serving_id_missing``
+    records the gap beside it, on a completed round trip and on an error, a
+    malformed body or an empty answer. Group-level probes can still run
+    without that binding.
 
     The returned record is what ``model_info.tool_calling`` stores, so a later
     solve can read activation evidence instead of an advertised flag.
@@ -833,11 +1010,21 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
             client, "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
         )
         if not isinstance(first, dict):
-            first, first_headers = {}, {}
+            # Body shape is untrusted, but headers independently identify the
+            # deployment and must survive malformed payloads.
+            first = {}
+            first_headers = first_headers if isinstance(first_headers, dict) else {}
         served = {"served": first_headers.get("x-litellm-model-id"),
                   "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
                   "retries": first_headers.get("x-litellm-attempted-retries")}
         status = first.get("error_status")
+        if expected_deployment is not None and (
+            (served["served"] and served["served"] != expected_deployment)
+            or (not served["served"] and (status is None or status in (400, 404, 422)))
+        ):
+            return {"status": "unknown", "verified": False,
+                    "reason": "deployment_mismatch" if served["served"] else "deployment_id_missing",
+                    "attempts": tried + [method]}
         if status is not None:
             tried.append(method)
             if budget_exceeded(error_message(first.get("error_body"))):
@@ -846,6 +1033,35 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
                         "reason": "budget_exceeded", "cause": "credits_exhausted",
                         "attempts": tried, **served}
             if status in (400, 422):
+                # LiteLLM itself emits this when it has no healthy deployment
+                # for the requested model (a router-state block condition), not
+                # because the model cannot call tools. It must not be recorded
+                # as a verified tool denial -- that would wrongly strip the
+                # group from tool-bearing tiers. Treat it as unproven so the
+                # deployment stays measurable and is never a deletion target.
+                message = error_message(first.get("error_body") or "")
+                if LITELLM_BLOCK_CONDITION in message:
+                    unknown = {"status": "unknown", "verified": False,
+                               "method": "tool_roundtrip",
+                               "probe_method": method,
+                               "reason": "litellm_block_condition",
+                               "cause": "no_healthy_deployment", **served}
+                    # The gateway answers every method the same way.
+                    break
+                # The upstream rejected the model id itself, not the tools
+                # field: the route is gone, the same withdrawal a 404 states.
+                # It stays unknown (never a capability denial) and carries the
+                # cause the removal pass confirms before deleting.
+                if (
+                    not _request_shape_rejection(first.get("error_body"))
+                    and _is_model_gone_body(first.get("error_body"))
+                ):
+                    unknown = {"status": "unknown", "verified": False,
+                               "method": "tool_roundtrip",
+                               "probe_method": method,
+                               "reason": f"http_{status}",
+                               "cause": "model_not_found", **served}
+                    break
                 # This method's shape was refused. Another method may still be
                 # accepted, so keep the rejection as the verdict of last resort.
                 if _request_shape_rejection(first.get("error_body")):
@@ -962,10 +1178,24 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
             timeout=PROBE_TIMEOUT,
         )
         if not isinstance(second, dict):
-            second, second_headers = {}, {}
+            # Preserve serving identity so a pinned follow-up mismatch still
+            # fails closed even when its body is not an object.
+            second = {}
+            second_headers = second_headers if isinstance(second_headers, dict) else {}
         result.setdefault("final_served",
                           second_headers.get("x-litellm-model-id"))
         sstatus = second.get("error_status")
+        # A mismatched follow-up is evidence about a different deployment, so
+        # it cannot confirm this pin. A missing serving ID never does that:
+        # the first turn already verified, and serving_id_missing records the
+        # gap beside the follow-up's own outcome.
+        if expected_deployment is not None and result["final_served"] \
+                and result["final_served"] != expected_deployment:
+            return {"status": "unknown", "verified": False,
+                    "reason": "deployment_mismatch",
+                    "attempts": tried + [method]}
+        if expected_deployment is not None and not result["final_served"]:
+            result["serving_id_missing"] = True
         if sstatus is not None:
             result["roundtrip"] = False
             result["followup"] = failure_cause(sstatus, second.get("error_body"))

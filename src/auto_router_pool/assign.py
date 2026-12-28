@@ -481,6 +481,49 @@ def run_cost(rung: dict, mix=None) -> float:
     return sum(split_cost(rung, mix))
 
 
+def effort_mixture(variants: dict, floor: float, mix=None) -> list[tuple] | None:
+    """Cheapest effort mixture whose expected index reaches ``floor``.
+
+    Provider effort rungs are coarse (low, medium, high, xhigh, max) and
+    only measured rungs exist, so a tier floor usually falls between two
+    rungs and the next rung up overshoots it at full price. Routing a
+    share of requests at each adjacent rung makes the expected index a
+    continuous variable without inventing an unmeasured rung:
+
+        minimise   sum(w[r] * run_cost[r])
+        s.t.       sum(w[r] * index[r]) >= floor
+                   sum(w[r]) = 1,  w[r] >= 0
+
+    The optimum uses at most two rungs. Returns ``[(effort, weight)]``
+    sorted by index, or ``None`` when no rung reaches the floor. A
+    single rung at weight 1 is returned when it is already cheapest.
+    """
+    rungs = _rungs(variants)
+    if not rungs or rungs[-1]["index"] < floor:
+        return None
+    best = None
+    for rung in rungs:
+        if rung["index"] >= floor:
+            candidate = (run_cost(rung, mix), [(rung["effort"], 1.0)])
+            if best is None or candidate[0] < best[0]:
+                best = candidate
+    for lower, upper in zip(rungs, rungs[1:]):
+        if lower["index"] >= floor or upper["index"] < floor:
+            continue
+        span = upper["index"] - lower["index"]
+        if span <= 0:
+            continue
+        weight_upper = (floor - lower["index"]) / span
+        weight_lower = 1.0 - weight_upper
+        cost = (weight_lower * run_cost(lower, mix)
+                + weight_upper * run_cost(upper, mix))
+        candidate = (cost, [(lower["effort"], weight_lower),
+                            (upper["effort"], weight_upper)])
+        if best is None or candidate[0] < best[0]:
+            best = candidate
+    return None if best is None else best[1]
+
+
 def _peak(rungs: list[dict]) -> dict:
     """Highest measured value of each construct one model reached."""
     out: dict[str, float] = {}
@@ -657,7 +700,7 @@ def roles(ladders: dict, previous: dict | None = None,
           quality_floors: dict | None = None,
           effort_support: dict | None = None,
           unavailable=(),
-          required_constructs=None) -> dict[str, tuple | None]:
+          *, required_constructs: tuple[str, ...] | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -728,6 +771,12 @@ def roles(ladders: dict, previous: dict | None = None,
             ]
             for name, choices in rungs.items()
         }
+        # Resolution is read from the ladders, so an incomplete rung must leave
+        # them too: otherwise it sets the step that every contract floor uses.
+        ladders = {
+            name: {rung["effort"]: rung for rung in choices}
+            for name, choices in rungs.items()
+        }
     peaks = {name: _peak(choices) for name, choices in rungs.items() if choices}
     if not peaks:
         if contract_dimensions is not None:
@@ -761,7 +810,8 @@ def roles(ladders: dict, previous: dict | None = None,
     # quality population as well as the resolution calculation. Otherwise a
     # borrower's peak can raise a role floor that no selectable group can meet.
     population = selectable_peaks or peaks
-    dimensions = sorted({name for peak in population.values() for name in peak})
+    if dimensions is None:
+        dimensions = sorted({name for peak in population.values() for name in peak})
     steps = dimensional_resolution(selectable_ladders or ladders, dimensions)
     # A maximin order: the model whose weakest construct is strongest leads. No
     # construct is added to another, so a model cannot lead on the strength of

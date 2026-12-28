@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest import mock
 
@@ -167,12 +168,226 @@ class ChatCapableTest(unittest.TestCase):
         row["model_info"]["output_modalities"] = ["image"]
         self.assertFalse(pool.chat_capable([row], "gpt-image-2"))
 
-    def test_one_chat_deployment_makes_the_group_probeable(self):
-        rows = [self.row("embedding"), self.row("chat")]
+    def test_a_mixed_group_cannot_send_text_to_its_nonchat_sibling(self):
+        rows = [self.row("video_generation"), self.row("chat")]
+        self.assertFalse(pool.chat_capable(rows, "m"))
+        rows[0]["model_info"]["blocked"] = True
         self.assertTrue(pool.chat_capable(rows, "m"))
 
     def test_an_unregistered_group_is_not_chat(self):
         self.assertFalse(pool.chat_capable([], "m"))
+
+    def test_a_chat_model_that_also_searches_is_chat_family(self):
+        # chat_capable admits it, so row_kind must not call it search: a
+        # solver-chosen member would otherwise fail the apply family check.
+        row = self.row("chat")
+        row["model_info"]["supported_endpoints"] = ["/v1/chat/completions", "/v1/search"]
+        self.assertTrue(pool.chat_capable([row], "m"))
+        self.assertEqual(pool.row_kind(row), "chat")
+
+    def test_a_search_only_endpoint_list_is_search_family(self):
+        row = self.row("chat")
+        row["model_info"]["supported_endpoints"] = ["/v1/search"]
+        self.assertEqual(pool.row_kind(row), "search")
+
+
+class CatalogEntryTest(unittest.TestCase):
+    """The catalogue is the reference, so the row must be this model's own."""
+
+    def test_exact_and_bare_tail_matches_are_kept(self):
+        catalog = {"gemma-embed": {"mode": "embedding"}}
+        self.assertIs(pool.catalog_entry("gemma-embed", catalog), catalog["gemma-embed"])
+        self.assertIs(
+            pool.catalog_entry("lm_studio/gemma-embed", catalog),
+            catalog["gemma-embed"],
+        )
+
+    def test_a_same_provider_row_is_matched_by_tail(self):
+        catalog = {"openai/gpt-x": {"mode": "chat"}}
+        self.assertIs(
+            pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+            catalog["openai/gpt-x"],
+        )
+
+    def test_another_provider_same_tail_entry_is_not_used(self):
+        # ``other/foo`` being video_generation says nothing about
+        # ``provider/foo``: classifying one provider's default by another
+        # provider's row can block a valid plan on invented evidence.
+        catalog = {"other/foo": {"mode": "video_generation"}}
+        self.assertIsNone(pool.catalog_entry("provider/foo", catalog))
+
+    def test_an_ambiguous_bare_tail_is_not_guessed(self):
+        catalog = {
+            "one/foo": {"mode": "chat"},
+            "two/foo": {"mode": "video_generation"},
+        }
+        self.assertIsNone(pool.catalog_entry("provider/foo", catalog))
+
+    def test_the_providers_own_row_outranks_an_earlier_bare_key(self):
+        # The bare row comes first in insertion order; the provider's own
+        # row is still the evidence for ``openai/gpt-x``.
+        catalog = {"gpt-x": {"mode": "chat"}, "openai/gpt-x": {"mode": "evaluation"}}
+        self.assertIs(
+            pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+            catalog["openai/gpt-x"],
+        )
+
+    def test_a_bare_key_is_the_fallback_when_the_provider_has_no_row(self):
+        catalog = {"gpt-x": {"mode": "chat"}, "other/gpt-x": {"mode": "evaluation"}}
+        self.assertIs(pool.catalog_entry("openai/gpt-x", catalog), catalog["gpt-x"])
+
+    def test_same_provider_rows_that_disagree_are_not_guessed(self):
+        catalog = {
+            "openai/gpt-x": {"mode": "chat"},
+            "azure/openai/gpt-x": {"mode": "video_generation"},
+        }
+        self.assertIsNone(pool.catalog_entry("openrouter/openai/gpt-x", catalog))
+
+    def test_a_bare_upstream_with_disagreeing_provider_rows_is_not_guessed(self):
+        catalog = {"one/foo": {"mode": "chat"}, "two/foo": {"mode": "video_generation"}}
+        self.assertIsNone(pool.catalog_entry("foo:free", catalog))
+
+    def test_a_free_suffix_still_finds_its_row(self):
+        catalog = {"foo": {"mode": "chat"}}
+        self.assertIs(pool.catalog_entry("openai/foo:free", catalog), catalog["foo"])
+
+    def test_same_mode_rows_that_disagree_on_endpoints_drop_the_endpoints(self):
+        # Supports_decisions reads the row's endpoints, so two same-mode rows
+        # with different endpoint lists must not let catalogue order decide: the
+        # mode evidence is kept and the endpoint list is dropped.
+        decide = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/decisions"]}
+        plain = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"]}
+        row = {"model_name": "m", "litellm_params": {"model": "foo"}, "model_info": {}}
+        answers = set()
+        entries = set()
+        for catalog in ({"one/foo": decide, "two/foo": plain},
+                        {"two/foo": plain, "one/foo": decide}):
+            entry = pool.catalog_entry("foo", catalog)
+            self.assertEqual(entry, {"mode": "chat"})
+            entries.add(json.dumps(entry, sort_keys=True))
+            answers.add(pool.supports_decisions(row, catalog))
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(answers), 1)
+
+    def test_same_mode_rows_listing_endpoints_in_another_order_agree(self):
+        # Endpoint order inside one row is not disagreement between rows.
+        first = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/decisions"]}
+        second = {"mode": "chat", "supported_endpoints": ["/v1/decisions", "/v1/chat/completions"]}
+        entry = pool.catalog_entry("foo", {"one/foo": first, "two/foo": second})
+        self.assertEqual(entry, first)
+
+    def test_a_null_catalogue_row_on_the_fallback_path_is_skipped(self):
+        # An exact-key null returns early; only a tail match reaches the loop
+        # that ranks rows, so the null must be a *bare-key* row for an upstream
+        # that is not itself a key.
+        self.assertIsNone(pool.catalog_entry("openai/foo", {"foo": None}))
+        # A malformed row never hides a valid one that matches the same rank.
+        good = {"mode": "chat"}
+        self.assertIs(
+            pool.catalog_entry("openrouter/openai/foo",
+                               {"openai/foo": None, "azure/openai/foo": good}),
+            good,
+        )
+        self.assertIs(pool.catalog_entry("foo", {"a/foo": None, "b/foo": good}), good)
+        # The callers that reach it keep working instead of raising.
+        row = {"model_name": "foo", "litellm_params": {"model": "provider/foo"},
+               "model_info": {"mode": "chat"}}
+        self.assertTrue(pool.chat_capable([row], "foo", {"foo": None}))
+        self.assertIsNone(pool.model_price(row, [row], {"foo": None}))
+
+    def test_same_mode_rows_that_disagree_on_endpoints_keep_a_shared_price(self):
+        # The merged row is the evidence ``model_price`` reads: a price every
+        # row states identically is not in dispute, only the endpoint list is.
+        prices = {"input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions", "/v1/responses"],
+                  **prices}
+        bare = {"mode": "chat", **prices}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": listed, "azure/openai/gpt-x": bare},
+                        {"azure/openai/gpt-x": bare, "openai/gpt-x": listed}):
+            self.assertEqual(
+                pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+                {"mode": "chat", **prices},
+            )
+            self.assertEqual(pool.model_price(row, [row], catalog), 2e-06)
+
+    def test_a_shared_input_price_survives_a_row_that_omits_the_output_price(self):
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        sparse = {"mode": "chat", "input_cost_per_token": 2e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": listed, "azure/openai/gpt-x": sparse},
+                        {"azure/openai/gpt-x": sparse, "openai/gpt-x": listed}):
+            self.assertEqual(
+                pool.catalog_entry("openrouter/openai/gpt-x", catalog),
+                {"mode": "chat", "input_cost_per_token": 2e-06},
+            )
+            self.assertEqual(pool.model_price(row, [row], catalog), 2e-06)
+
+    def test_same_endpoints_and_disagreeing_prices_give_no_price_either_order(self):
+        # P4: even when endpoints agree, catalogue order must not let one row's
+        # price win. ``model_price`` must stay None both orders.
+        a = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+             "input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        b = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+             "input_cost_per_token": 3e-06, "output_cost_per_token": 4e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": a, "azure/openai/gpt-x": b},
+                        {"azure/openai/gpt-x": b, "openai/gpt-x": a}):
+            self.assertEqual(pool.catalog_entry("openrouter/openai/gpt-x", catalog), {"mode": "chat"})
+            self.assertIsNone(pool.model_price(row, [row], catalog))
+
+    def test_an_output_only_price_every_row_states_is_kept(self):
+        # No row states an input price, so nothing is disputed: the agreed
+        # output price is what ``model_price`` already used for one row.
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "output_cost_per_token": 4e-06}
+        bare = {"mode": "chat", "output_cost_per_token": 4e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        catalog = {"openai/gpt-x": listed, "azure/openai/gpt-x": bare}
+        self.assertEqual(pool.model_price(row, [row], catalog), 4e-06)
+
+    def test_a_malformed_unhashable_price_is_a_disagreement_not_a_crash(self):
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "input_cost_per_token": []}
+        bare = {"mode": "chat", "input_cost_per_token": []}
+        entry = pool.catalog_entry(
+            "openrouter/openai/gpt-x", {"openai/gpt-x": listed, "azure/openai/gpt-x": bare}
+        )
+        self.assertEqual(entry, {"mode": "chat"})
+
+    def test_same_mode_rows_that_disagree_on_endpoints_and_price_keep_no_price(self):
+        # ``rank[0]``'s price would let catalogue order decide again, and the
+        # output price they still agree on must not survive alone: without an
+        # input price ``model_price`` would read it as one.
+        listed = {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"],
+                  "input_cost_per_token": 2e-06, "output_cost_per_token": 4e-06}
+        other = {"mode": "chat", "input_cost_per_token": 3e-06, "output_cost_per_token": 4e-06}
+        row = {"model_name": "gpt-x", "litellm_params": {"model": "openrouter/openai/gpt-x"},
+               "model_info": {"mode": "chat"}}
+        for catalog in ({"openai/gpt-x": listed, "azure/openai/gpt-x": other},
+                        {"azure/openai/gpt-x": other, "openai/gpt-x": listed}):
+            self.assertEqual(
+                pool.catalog_entry("openrouter/openai/gpt-x", catalog), {"mode": "chat"}
+            )
+            self.assertIsNone(pool.model_price(row, [row], catalog))
+
+    def test_media_mode_rows_keep_mode_when_endpoints_disagree(self):
+        # row_kind must still see video_generation so the model stays out of
+        # text tiers; endpoints are dropped, not the mode evidence.
+        catalog = {
+            "openai/sora-x": {"mode": "video_generation", "supported_endpoints": ["/v1/videos"]},
+            "azure/openai/sora-x": {"mode": "video_generation"},
+        }
+        row = {"model_name": "sora-x", "litellm_params": {"model": "openrouter/openai/sora-x"},
+               "model_info": {"mode": "chat", "supported_endpoints": ["/v1/chat/completions"]}}
+        entry = pool.catalog_entry("openrouter/openai/sora-x", catalog)
+        self.assertEqual(entry, {"mode": "video_generation"})
+        self.assertEqual(pool.row_kind(row, catalog), "video")
 
 
 class ContextFloorTest(unittest.TestCase):
@@ -426,11 +641,12 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
         self.assertEqual(picked, "solid")
 
-    def test_an_unreachable_floor_is_infeasible(self):
+    def test_an_unreachable_floor_relaxes_to_cheapest_sufficient(self):
         tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
         picked, note = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
-        self.assertEqual(picked, "")
-        self.assertEqual(note["basis"], "infeasible")
+        self.assertEqual(picked, "tiny")
+        self.assertEqual(note["basis"], "relaxed_quality_floor")
+        self.assertEqual(note["quality_floor"], 30.0)
 
     def test_separate_quality_floors_keep_a_cheaper_qualifying_model(self):
         cheap = {"low": {"index": 40.0, "dims": {"suitability": 0.8,
@@ -486,9 +702,30 @@ class ClassifierPickTest(unittest.TestCase):
             ), "cheap"
         )
 
-    def test_nothing_above_the_floor_returns_none(self):
+    def test_unreachable_floor_relaxes_to_cheapest_sufficient(self):
+        # Serving rungs sit below the floor, but the cheap model proves
+        # the floor at its best rung. The frontier model must not win
+        # merely for the highest serving index.
+        cheap = {"low": {"index": 25.0, "in": 0.1, "out": 0.1},
+                 "max": {"index": 53.8, "in": 0.2, "out": 0.2}}
+        frontier = {"low": {"index": 45.0, "in": 8.0, "out": 40.0},
+                    "max": {"index": 61.5, "in": 8.0, "out": 40.0}}
+        model, note = pool.select_classifier(
+            [], {"cheap": cheap, "frontier": frontier}, 53.8,
+        )
+        self.assertEqual(model, "cheap")
+        self.assertEqual(note["relaxed_constraint"], "quality_floor")
+        self.assertEqual(note["quality_floor"], 53.8)
+
+    def test_nothing_proving_the_floor_relaxes_to_cheapest(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
-        self.assertIsNone(pool.pick_classifier([], {"low": low}, 30.0))
+        higher = {"low": {"index": 20.0, "in": 1.0, "out": 1.0}}
+        model, note = pool.select_classifier(
+            [], {"low": low, "higher": higher}, 30.0,
+        )
+        self.assertEqual(model, "low")
+        self.assertEqual(note["relaxed_constraint"], "quality_floor")
+        self.assertEqual(note["quality_floor"], 30.0)
 
     def test_unavailable_candidate_cannot_be_the_classifier(self):
         cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
@@ -596,6 +833,109 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertEqual(note["relaxed_constraint"], "min_rpm")
         self.assertEqual(note["required_rpm"], 367.0)
         self.assertEqual(note["capacity_rpm"], 50.0)
+
+    def test_select_classifier_names_quality_floor_when_it_is_the_blocker(self):
+        # With no index floor given, unsatisfiable dimension floors are the
+        # blocker: no model is chosen, nothing is reported relaxed, and the
+        # note names quality_floor rather than availability. (An unreachable
+        # index floor itself is relaxed to the cheapest sufficient model
+        # since ADR 0022; see the relaxation tests above.)
+        ladder = {"low": {"index": 40.0, "dims": {"suitability": 0.2},
+                          "in": 0.2, "out": 0.4}}
+        rows = [{"model_name": "a", "model_info": {"id": "a1", "rpm": 10}}]
+        for demand in (None, 367.0):
+            model, note = pool.select_classifier(
+                rows, {"a": ladder}, None,
+                quality_floors={"suitability": 0.8}, min_rpm=demand,
+            )
+            self.assertIsNone(model)
+            self.assertEqual(note["capacity_status"], "infeasible")
+            self.assertFalse(note["capacity_relaxed"])
+            self.assertNotIn("relaxed_constraint", note)
+            self.assertEqual(note["infeasible_constraint"], "quality_floor")
+
+    def test_select_classifier_names_availability_when_nothing_is_admissible(self):
+        ladder = {"low": {"index": 40.0, "in": 0.2, "out": 0.4}}
+        rows = [{"model_name": "a", "model_info": {"id": "a1", "rpm": 10}}]
+        for demand in (None, 50.0):
+            model, note = pool.select_classifier(
+                rows, {"a": ladder}, 30.0, unavailable={"a"}, min_rpm=demand,
+            )
+            self.assertIsNone(model)
+            self.assertEqual(note["capacity_status"], "infeasible")
+            self.assertFalse(note["capacity_relaxed"])
+            self.assertNotIn("relaxed_constraint", note)
+            self.assertEqual(note["infeasible_constraint"], "availability")
+
+    def test_select_classifier_accepts_a_one_shot_unavailable_iterator(self):
+        # ``unavailable`` is documented as any iterable. A generator consumed
+        # by the first solve must not reach a later solve empty, which would
+        # admit the barred group as the classifier.
+        ladder = {"low": {"index": 40.0, "in": 0.2, "out": 0.4}}
+        rows = [{"model_name": "a", "model_info": {"id": "a1", "rpm": 10}}]
+        for demand in (None, 50.0):
+            model, note = pool.select_classifier(
+                rows, {"a": ladder}, 99.0,
+                unavailable=(name for name in ("a",)), min_rpm=demand,
+            )
+            self.assertIsNone(model)
+            self.assertEqual(note["infeasible_constraint"], "availability")
+            self.assertFalse(note["capacity_relaxed"])
+            self.assertNotIn("relaxed_constraint", note)
+
+    def test_pick_default_accepts_a_one_shot_unavailable_iterator(self):
+        # The relaxed solve must not admit a group the strict solve barred
+        # just because ``unavailable`` was a one-shot iterator.
+        ladder = {"low": {"index": 40.0, "in": 0.2, "out": 0.4}}
+        picked, note = pool.pick_default(
+            [], {"a": ladder}, [], floor=99.0,
+            unavailable=(name for name in ("a",)),
+        )
+        self.assertEqual(picked, "")
+        self.assertEqual(note["basis"], "infeasible")
+
+    def test_select_classifier_infeasibility_is_never_reported_as_min_rpm_relaxed(self):
+        # Seeded sweep (no hypothesis dependency): whatever the ladders,
+        # floor, demand and availability, a ``None`` model names its blocker
+        # and never claims a constraint was relaxed to choose it.
+        import random
+        rng = random.Random(1128)
+        none_seen = 0
+        for _ in range(400):
+            count = rng.randint(1, 4)
+            lows = [rng.uniform(1, 100) for _ in range(count)]
+            lift = rng.uniform(0, 50)
+            floor = rng.uniform(1, 100)
+            demand = rng.choice([None, rng.uniform(1, 1000)])
+            candidates, rows = {}, []
+            for position, low in enumerate(lows):
+                name = f"m{position}"
+                price = 0.1 * (position + 1)
+                candidates[name] = {
+                    "low": {"index": low, "in": price, "out": 0.2},
+                    "max": {"index": low + lift, "in": price, "out": 0.2},
+                }
+                rows.append({"model_name": name, "model_info": {
+                    "id": f"id{position}", "rpm": rng.randint(1, 500)}})
+            unavailable = (
+                set(candidates) if rng.random() < 0.3
+                else {name for name in candidates if rng.random() < 0.3}
+            )
+            model, note = pool.select_classifier(
+                rows, candidates, floor, unavailable=unavailable, min_rpm=demand,
+            )
+            if model is None:
+                none_seen += 1
+                self.assertFalse(note["capacity_relaxed"])
+                self.assertNotIn("relaxed_constraint", note)
+                self.assertEqual(note["capacity_status"], "infeasible")
+                self.assertIn(note["infeasible_constraint"],
+                              ("quality_floor", "availability"))
+                self.assertEqual(set(candidates), unavailable)
+            else:
+                self.assertNotIn(model, unavailable)
+                self.assertNotIn("infeasible_constraint", note)
+        self.assertGreater(none_seen, 0)
 
     def test_classifier_target_routers_excludes_unmanaged_and_refused(self):
         from auto_router_pool import cli, tiers

@@ -1,3 +1,4 @@
+import copy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -434,6 +435,77 @@ class LinkTest(unittest.TestCase):
             )
             self.assertEqual(status, "reused")
             self.assertEqual(psychometrics.digest(first), psychometrics.digest(again))
+
+    def test_a_legacy_base_form_migrates_when_a_dimension_is_added(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy_dimensions = {"code": "code"}
+            legacy = psychometrics.capture(self.LADDERS, legacy_dimensions)
+            legacy["version"] = psychometrics.LEGACY_BASE_FORM_VERSION
+            path.write_text(__import__("json").dumps(legacy))
+            current = {"code": "code", "calendar": "calendarBench"}
+            population = copy.deepcopy(self.LADDERS)
+            population["a"]["max"]["tasks"]["calendarBench"] = 0.4
+            migrated, status = psychometrics.load_base_form(path, population, current)
+            self.assertTrue(status.startswith("migrated"))
+            self.assertEqual(migrated["version"], psychometrics.BASE_FORM_VERSION)
+            self.assertEqual(migrated["fields"], current)
+            self.assertEqual(migrated["observed"]["code"], legacy["observed"]["code"])
+            self.assertEqual(migrated["observed"]["calendar"], {"a": 0.4})
+            on_disk = __import__("json").loads(path.read_text())
+            self.assertEqual(on_disk, migrated)
+
+    def test_compatible_legacy_mapping_defers_migration_until_population_is_complete(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy = psychometrics.capture(self.LADDERS, {"code": "code"})
+            legacy["version"] = psychometrics.LEGACY_BASE_FORM_VERSION
+            path.write_text(__import__("json").dumps(legacy))
+            current = {"code": "code", "calendar": "calendarBench"}
+            before = path.read_bytes()
+            shortlist = {"a": copy.deepcopy(self.LADDERS["a"])}
+            shortlist["a"]["max"]["tasks"]["calendarBench"] = 0.4
+            deferred, status = psychometrics.load_base_form(
+                path, shortlist, current, complete=False
+            )
+            self.assertTrue(status.startswith("deferred"))
+            self.assertEqual(deferred, legacy)
+            self.assertEqual(path.read_bytes(), before)
+            population = {**shortlist, "b": {"max": {"tasks": {"calendarBench": 0.8}}}}
+            migrated, status = psychometrics.load_base_form(path, population, current, complete=True)
+            self.assertTrue(status.startswith("migrated"))
+            self.assertEqual(migrated["observed"]["calendar"], {"a": 0.4, "b": 0.8})
+            self.assertEqual(migrated["observed"]["code"], legacy["observed"]["code"])
+
+    def test_legacy_mapping_with_changed_field_is_rejected(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            legacy = psychometrics.capture(self.LADDERS, {"code": "code"})
+            legacy["version"] = psychometrics.LEGACY_BASE_FORM_VERSION
+            path.write_text(__import__("json").dumps(legacy))
+            rejected, status = psychometrics.load_base_form(
+                path, self.LADDERS, {"code": "different", "calendar": "calendarBench"},
+                complete=False,
+            )
+            self.assertEqual(rejected, {})
+            self.assertTrue(status.startswith("fields_mismatch"))
+
+    def test_unobserved_dimension_is_deferred_and_captured_later(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "base.json"
+            dimensions = {"code": "code", "calendar": "calendarBench"}
+            code_only = copy.deepcopy(self.LADDERS)
+            for entry in code_only["a"].values():
+                entry["tasks"].pop("calendarBench", None)
+            first, status = psychometrics.load_base_form(path, code_only, dimensions)
+            self.assertEqual(status, "captured")
+            self.assertNotIn("calendar", first["observed"])
+            later = copy.deepcopy(code_only)
+            later["a"]["max"]["tasks"]["calendarBench"] = 0.4
+            second, status = psychometrics.load_base_form(path, later, dimensions)
+            self.assertTrue(status.startswith("updated"))
+            self.assertEqual(second["observed"]["code"], first["observed"]["code"])
+            self.assertEqual(second["observed"]["calendar"], {"a": 0.4})
 
 
 class MultidimensionalTest(unittest.TestCase):
@@ -1367,7 +1439,7 @@ class GrowTest(unittest.TestCase):
 
 
 
-class RequiredRoleConstructsTest(unittest.TestCase):
+class VectorOnlyRequiredRoleConstructsTest(unittest.TestCase):
     """Tests for vector-only required construct rungs (PR #157)."""
 
     def test_vector_only_complete_rungs_enter_the_required_construct_program(self):
@@ -1754,6 +1826,100 @@ class PartialPriceAndGrowTaskOnlyReceiptTest(unittest.TestCase):
         self.assertNotIn("peer-above", models)
 
 
+class RequiredRoleConstructsTest(unittest.TestCase):
+    @staticmethod
+    def entry(code, agentic=None, *, price=1, **optional):
+        dims = {"code": code, **optional}
+        if agentic is not None:
+            dims["agentic"] = agentic
+        return {"index": code, "in": price, "out": price, "dims": dims}
+
+    def test_sparse_anchor_cannot_drop_a_required_construct(self):
+        roster = {
+            "sparse": {"max": self.entry(110, price=0.01)},
+            "top": {"max": self.entry(96, 95, multimodal=1)},
+            "primary": {"max": self.entry(90, 90)},
+            "runner": {"max": self.entry(80, 80)},
+            "budget": {"max": self.entry(70, 70, price=0.5)},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            chosen = assign.roles(roster, required_constructs=("code", "agentic"))
+        self.assertNotIn("sparse", {result[0] for result in chosen.values()})
+        self.assertIn("top", {result[0] for result in chosen.values()})
+        premium = solve.call_args.args[0]["premium"]
+        self.assertEqual(set(premium.floors), {"code", "agentic"})
+
+    def test_optional_scores_cannot_move_required_role_floors(self):
+        """Role anchors rank and floor only on the explicit construct contract."""
+        roster = {
+            "top": {"max": self.entry(96, 95, multimodal=1)},
+            "primary": {"max": self.entry(90, 90)},
+            "runner": {"max": self.entry(80, 80)},
+            "budget": {"max": self.entry(70, 70)},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            assign.roles(roster, required_constructs=("code", "agentic"))
+        floors = {
+            role: goal.floors for role, goal in solve.call_args.args[0].items()
+        }
+        self.assertEqual(floors["premium"], {"code": 96, "agentic": 95})
+        self.assertEqual(floors["primary"], {"code": 90, "agentic": 90})
+        self.assertEqual(floors["runner_up"], {"code": 80, "agentic": 80})
+        self.assertEqual(floors["budget"], {"code": 70, "agentic": 70})
+
+    def test_incomplete_rungs_cannot_set_the_resolution(self):
+        roster = {
+            "top": {"max": self.entry(96, 95), "low": self.entry(80, 80)},
+            "code-only": {"max": self.entry(110), "low": self.entry(109)},
+            "primary": {"max": self.entry(90, 90)},
+            "runner": {"max": self.entry(80, 80)},
+            "budget": {"max": self.entry(70, 70, price=0.5)},
+        }
+        with mock.patch.object(
+            assign.optimize, "choose_pool", wraps=assign.optimize.choose_pool
+        ) as solve:
+            assign.roles(roster, required_constructs=("code", "agentic"))
+        self.assertEqual(
+            solve.call_args.args[0]["premium"].floors, {"code": 80, "agentic": 80}
+        )
+
+    def test_missing_evidence_in_one_rung_fails_closed(self):
+        from auto_router_pool import aa
+
+        raw, _ = aa.parse_page(
+            '{"models":[{"slug":"raw","intelligenceIndex":95,'
+            '"frontierCode20":92,"terminalBench41":85,'
+            '"price1mInputTokens":1,"price1mOutputTokens":1}]}', "raw",
+        )
+        self.assertIn("tasks", raw["max"])
+        self.assertNotIn("dims", raw["max"])
+        roster = {
+            "raw": raw,
+            "split": {
+                "low": self.entry(95),
+                "high": {"index": 95, "in": 1, "out": 1, "dims": {"agentic": 95}},
+            },
+        }
+        with mock.patch.object(assign.optimize, "choose_pool") as solve:
+            with self.assertRaisesRegex(
+                assign.RoleAssignmentFailed,
+                "role_assignment_incomplete_constructs:agentic\\+code",
+            ):
+                assign.roles(roster, required_constructs=("code", "agentic"))
+            solve.assert_not_called()
+
+    def test_empty_or_aggregate_construct_contract_is_not_legacy(self):
+        for constructs in ((), ("intel",)):
+            with self.subTest(constructs=constructs), self.assertRaisesRegex(
+                assign.RoleAssignmentFailed, "role_assignment_invalid_constructs",
+            ):
+                assign.roles({}, required_constructs=constructs)
+
+
 class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
     RUNGS = {
         "fast": ladder(high=60.0),
@@ -1787,6 +1953,28 @@ class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
         assigned = assign.roles(self.RUNGS, previous=previous, sources=self.SOURCES)
         self.assertEqual(assigned["runner_up"][0], "fast")
         self.assert_borrower_retained(assigned)
+
+
+class EffortMixtureTest(unittest.TestCase):
+    VARIANTS = {
+        "low": {"index": 40.0, "in": 1.0, "out": 1.0},
+        "high": {"index": 60.0, "in": 1.0, "out": 9.0},
+    }
+
+    def test_floor_between_rungs_mixes_adjacent_rungs(self):
+        mixture = assign.effort_mixture(self.VARIANTS, 50.0)
+        self.assertEqual([effort for effort, _ in mixture], ["low", "high"])
+        weights = dict(mixture)
+        self.assertAlmostEqual(weights["low"], 0.5)
+        self.assertAlmostEqual(weights["high"], 0.5)
+
+    def test_floor_at_a_rung_uses_that_rung_alone(self):
+        self.assertEqual(
+            assign.effort_mixture(self.VARIANTS, 40.0), [("low", 1.0)]
+        )
+
+    def test_floor_above_every_rung_is_none(self):
+        self.assertIsNone(assign.effort_mixture(self.VARIANTS, 61.0))
 
 
 if __name__ == "__main__":

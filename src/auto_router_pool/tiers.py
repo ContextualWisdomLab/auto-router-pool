@@ -257,7 +257,7 @@ def _anchor_blocking(reasons) -> list[str]:
 
 def _record_advertised(constraints, router: str, tier: str, entries,
                        evidence) -> None:
-    """Name the members a published tier admitted on a model card alone.
+    """Report card- or directory-only evidence for tool-optional tier members.
 
     The pass runs over the final tier map, not only the floor-derived tiers:
     ``FRONTIER`` is placed by ``_top`` and media tiers are template lists, so a
@@ -932,6 +932,7 @@ TASK_DIMENSIONS = {
     "instruction": "ifbench",
     "multimodal": "mmmuPro",
     "operations": "itBenchSre",
+    "calendar": "calendarBench",
 }
 
 # Which constructs a tier is defined on. A tier's floor is the anchor rung's
@@ -944,7 +945,7 @@ TIER_DIMENSIONS = {
         T_SIMPLE: ("instruction",),
         T_CHAT: ("broad",),
         T_CODE: ("code", "agentic"),
-        T_OPS: ("code", "agentic", "knowledge"),
+        T_OPS: ("code", "agentic", "knowledge", "calendar"),
         FRONTIER: ("reasoning", "science", "agentic"),
         T_VISION: ("multimodal",),
     },
