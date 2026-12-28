@@ -4,6 +4,7 @@ import json
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import unittest
 from unittest import TestCase, mock
 
 from auto_router_pool import cli
@@ -61,3 +62,7 @@ class CLIProxyCommandTest(TestCase):
                         redirect_stdout(io.StringIO()):
                     code = cli.run(cli.parse_args(["--sync-cliproxy", "--cliproxy-model", "m"]))
                 self.assertEqual(code, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

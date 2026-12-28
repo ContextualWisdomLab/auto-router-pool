@@ -1,4 +1,5 @@
 """Malformed registry and health replies cannot become deployment evidence."""
+import unittest
 from unittest import TestCase, mock
 
 from auto_router_pool.client import (
@@ -84,3 +85,7 @@ class ClientBoundaryTest(TestCase):
         with mock.patch.object(gateway, "request", return_value={"error_status": 400}) as request:
             self.assertEqual(gateway.patch("/model/id/update", {}), {"error_status": 400})
             self.assertEqual(request.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

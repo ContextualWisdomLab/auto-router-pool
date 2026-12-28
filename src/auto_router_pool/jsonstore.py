@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import stat
 from pathlib import Path
 
 
@@ -23,16 +25,52 @@ def read(path: Path, default=None):
 
 
 def write_atomic(path: Path, data) -> bool:
-    """Replace ``path`` with ``data`` in one step; ``False`` if it could not."""
+    """Replace ``path`` atomically, reporting whether the write was confirmed.
+
+    On POSIX, sync the containing directory after replacing the file. If that
+    sync fails, return ``False`` even though the new file may already be
+    visible. Other platforms get atomic replacement but no directory-sync
+    guarantee. This does not sync newly created ancestors of the directory.
+    """
     path = Path(path)
-    temporary = path.with_name(path.name + ".tmp")
+    mode = None
     try:
-        temporary.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
-        os.replace(temporary, path)
+        info = path.stat()
+    except FileNotFoundError:
+        pass
     except OSError:
+        return False
+    else:
+        mode = stat.S_IMODE(info.st_mode)
+    for _ in range(10):
+        temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
         try:
-            temporary.unlink()
+            fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            break
+        except FileExistsError:
+            continue
         except OSError:
-            pass
+            return False
+    else:
+        return False
+    try:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                if mode is not None:
+                    os.chmod(temporary, mode)
+                json.dump(data, handle, indent=1, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+            if os.name == "posix":
+                directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except OSError:
         return False
     return True

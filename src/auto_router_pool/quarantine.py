@@ -39,6 +39,9 @@ from .pool import (
     input_window,
 )
 
+# Replica convergence budget shared with the apply readbacks (sums to ~31.5s).
+VERIFY_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0)
+
 MARKER = "auto_pool_quarantined"
 TRIAGE_MARKER = "auto_pool_triage_blocked"
 BUDGET_MARKER = "auto_pool_budget_blocked"
@@ -579,22 +582,38 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                 continue
             state, error = health(deployment)
             if state == "ok":
+                # A manual or quarantine-owned block is not this pass's to
+                # clear. Budget, triage and live-failure blocks coexist with
+                # the structure marker: only that marker is cleared below.
                 if (
                     row.get("model_name") in operator_bans
-                    or any(info.get(marker) for marker in block_owners)
+                    or any(info.get(marker) for marker in (
+                        MARKER, CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
+                    ))
                 ):
                     continue
                 if not info.get(STRUCTURE_MARKER):
                     continue
+                # A structural block can coexist with a budget, triage or
+                # live-failure block. Recovering the model id proves nothing
+                # about those, so the deployment stays blocked and only the
+                # structure marker is cleared.
+                still_blocked = any(info.get(marker) for marker in (
+                    MARKER, BUDGET_MARKER, TRIAGE_MARKER, LIVE_FAILURE_MARKER,
+                    CLIPROXY_MANUAL_BLOCK,
+                ))
                 if apply:
-                    unblock = client.post("/model/unblock", {"model_id": deployment})
-                    if unblock.get("error_status") is not None:
-                        actions.append({
-                            "model": name, "deployment": deployment,
-                            "action": "failed",
-                            "detail": f"unblock_{unblock['error_status']}",
-                        })
-                        continue
+                    if not still_blocked:
+                        unblock = client.post(
+                            "/model/unblock", {"model_id": deployment}
+                        )
+                        if unblock.get("error_status") is not None:
+                            actions.append({
+                                "model": name, "deployment": deployment,
+                                "action": "failed",
+                                "detail": f"unblock_{unblock['error_status']}",
+                            })
+                            continue
                     patch_result = client.patch(
                         f"/model/{deployment}/update",
                         {"model_info": {STRUCTURE_MARKER: False, BLOCKED_REASON_FIELD: ""}},
@@ -635,7 +654,7 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                             and (item.get("model_info") or {}).get("id") == deployment
                         ] if isinstance(read_rows, list) else []
                         verified = bool(matches) and all(
-                            model_info.get("blocked") is False
+                            bool(model_info.get("blocked")) is still_blocked
                             and model_info.get(STRUCTURE_MARKER) is False
                             and not model_info.get(BLOCKED_REASON_FIELD)
                             for model_info in matches
@@ -666,7 +685,7 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                         continue
                     info[STRUCTURE_MARKER] = False
                     info[BLOCKED_REASON_FIELD] = ""
-                    info["blocked"] = False
+                    info["blocked"] = still_blocked
                 else:
                     simulated_recoveries.add(str(deployment))
                 actions.append({"model": name, "deployment": deployment,
@@ -1172,9 +1191,52 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             continue
 
         # Narrow, never empty: the first live deployment is kept so a transient
-        # failure cannot take a whole group out of routing.
-        for row in live[1:]:
-            if any((member.get("model_info") or {}).get("id") in pending for member in group):
+        # failure cannot take a whole group out of routing. A group answer does
+        # not say which deployment failed, so when each deployment can be asked
+        # on its own, only one whose own health is not ``ok`` is narrowed; a
+        # healthy sibling is never blocked for another deployment's failure.
+        to_block = live[1:]
+        if health is not None:
+            states = health_many(
+                health, [(row.get("model_info") or {}).get("id") for row in live]
+            )
+            failing = [row for row, state in zip(live, states) if state != "ok"]
+            if not failing:
+                actions.append({
+                    "model": name, "action": "kept",
+                    "reason": f"{detail};deployments_healthy",
+                })
+                continue
+            to_block = failing if len(failing) < len(live) else live[1:]
+        # Blocking the last deployment that meets the context floor drops
+        # the group below the long-context routing bar even though a
+        # healthy deployment remains. Keep such a deployment out of the
+        # block set; the health-based separation above is unchanged.
+        survivors = [row for row in live if row not in to_block]
+        if survivors and input_window(survivors, name) < MIN_INPUT_TOKENS:
+            needed = max(
+                (
+                    row for row in to_block
+                    if type((row.get("model_info") or {}).get("max_input_tokens")) is int
+                    and (row.get("model_info") or {}).get("max_input_tokens") >= MIN_INPUT_TOKENS
+                ),
+                key=lambda row: (row.get("model_info") or {}).get("max_input_tokens") or 0,
+                default=None,
+            )
+            if needed is not None:
+                to_block = [row for row in to_block if row is not needed]
+                actions.append({
+                    "model": name,
+                    "deployment": (needed.get("model_info") or {}).get("id"),
+                    "action": "kept",
+                    "reason": f"{detail};last_context_floor_deployment",
+                })
+        for row in to_block:
+            # An uncertain block outcome earlier in this loop leaves a
+            # receipt pending; the live count is then unknown, so narrowing
+            # stops instead of blocking further siblings on a guess.
+            if any((member.get("model_info") or {}).get("id") in pending
+                   for member in group):
                 break
             info = row.get("model_info") or {}
             if not info.get("id"):
@@ -2673,6 +2735,14 @@ def cliproxy_catalog_ids(
         return None
 
 
+# Replicas reload an unblock on a timer (LiteLLM's
+# PROXY_CONFIG_RELOAD_INTERVAL_SECONDS is 30s), so the paused-verification
+# retries must outlast one reload cycle: a healthy unblock probed only inside
+# the first ~14s would be re-blocked while the block was already lifted. The
+# sum matches apply.VERIFY_DELAYS (~31.5s).
+CLIPROXY_PAUSE_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0)
+
+
 def cliproxy_recovery_sweep(
     client,
     rows: list[dict],
@@ -2690,14 +2760,21 @@ def cliproxy_recovery_sweep(
     reset_cooldowns=None,
     reset_min_interval: float = CLIPROXY_COOLDOWN_RESET_MIN_INTERVAL,
     direct_verify=None,
+    pause_delays: tuple[float, ...] = CLIPROXY_PAUSE_DELAYS,
+    sleep=time.sleep,
 ) -> list[dict]:
     """Report or safely release owned CLIProxy blocks one deployment at a time.
 
     Health and the no-cache request are both pinned to each deployment ID. A
     public model-group response, a shared health result, or a missing serving-ID
-    header is not recovery evidence. Writes are allowed only after both probes
-    pass; every unblock, marker update, and exact registry readback must pass
-    before the local row is changed. Independent health reads use bounded
+    header is not recovery evidence. LiteLLM refuses a pinned request to a
+    blocked deployment ("currently paused") without calling the upstream, so
+    after an ``ok`` health read the block is lifted provisionally, the pinned
+    request is sent, and any answer other than an exact serving-ID match
+    restores the block; markers are cleared only after that proof. A "paused"
+    answer is retried over ``pause_delays`` because replicas reload the unblock
+    on a timer. Every unblock, marker update, and exact registry readback must
+    pass before the local row is changed. Independent health reads use bounded
     parallelism; direct verification and every write remain ordered. Legacy cooldown/reset arguments are kept in
     the signature for callers but are intentionally ignored: this sweep never
     restarts CLIProxyAPI or clears its global cooldown state.
@@ -2723,11 +2800,16 @@ def cliproxy_recovery_sweep(
         info = row.get("model_info")
         if not isinstance(info, dict) or not isinstance(info.get("id"), str):
             continue
+        # A retired name is a redirect: ``/model/info`` repeats the target's
+        # deployment under every alias source, so a retired name never vetoes
+        # the deployment by id, even when its projection has stale markers.
+        if row.get("model_name") in retired_set:
+            continue
         if info.get(LIVE_FAILURE_MARKER) or info.get(CLIPROXY_MANUAL_BLOCK) or any(
             key.endswith("_blocked") and value
             and key not in {MARKER, TRIAGE_MARKER, BUDGET_MARKER}
             for key, value in info.items()
-        ) or row.get("model_name") in retired_set:
+        ):
             protected.add(info["id"])
     for row in rows:
         params = row.get("litellm_params") or {}
@@ -2792,7 +2874,66 @@ def cliproxy_recovery_sweep(
                 "reason": "identity_unproven",
             })
             continue
-        evidence = direct_verify(deployment)
+        if not apply:
+            # The gateway answers a pinned request to a blocked deployment with
+            # "currently paused" and never calls the upstream, so the identity
+            # proof can only be taken inside an applied, reversible unblock.
+            actions.append({
+                "model": row.get("model_name"),
+                "deployment": deployment,
+                "upstream": str((row.get("litellm_params") or {}).get("model") or ""),
+                "action": "would_probe",
+                "reason": "health_ok;pinned_probe_needs_unblock",
+            })
+            continue
+
+        # The unblock itself is inside the recovery boundary: a lost response
+        # or a raised transport error may still have lifted the block, and this
+        # sweep only releases a deployment it could pin-verify. Any uncertain
+        # outcome keeps the quarantine marker and tries to restore the block,
+        # so the deployment stays a sweep candidate instead of becoming an
+        # unverified, permanently unblocked route.
+        try:
+            unblock = client.post("/model/unblock", {"model_id": deployment})
+        except Exception as error:
+            unblock = {"error_status": f"unblock_error:{type(error).__name__}"}
+        if not isinstance(unblock, dict) or unblock.get("error_status") is not None:
+            unblock_status = unblock.get("error_status") if isinstance(unblock, dict) \
+                else f"malformed_response:{type(unblock).__name__}"
+            try:
+                rollback = client.post("/model/block", {"model_id": deployment})
+            except Exception as error:
+                rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
+            rollback_status = rollback.get("error_status") if isinstance(rollback, dict) \
+                else f"malformed_response:{type(rollback).__name__}"
+            rollback_detail = (
+                ";reblocked" if rollback_status is None
+                else f";reblock_{rollback_status}"
+            )
+            actions.append({
+                "model": row.get("model_name"), "deployment": deployment,
+                "action": "failed",
+                "detail": f"unblock_{unblock_status}{rollback_detail}",
+            })
+            continue
+        # The block is already lifted: from here on every failure -- including an
+        # exception from a truncated or non-JSON answer -- must restore it, or
+        # the deployment stays routable without an identity proof.
+        try:
+            evidence = direct_verify(deployment)
+            # Replicas reload the unblock on a timer; only the gateway's own
+            # "paused" refusal is retried, any upstream answer is final.
+            for delay in pause_delays:
+                if not (isinstance(evidence, dict)
+                        and evidence.get("reason") == "deployment_paused"):
+                    break
+                sleep(delay)
+                evidence = direct_verify(deployment)
+        except Exception as error:
+            evidence = {
+                "ok": False,
+                "reason": f"direct_verify_error:{type(error).__name__}",
+            }
         exact = (
             isinstance(evidence, dict)
             and evidence.get("ok") is True
@@ -2800,6 +2941,23 @@ def cliproxy_recovery_sweep(
         )
         if not exact:
             reason = evidence.get("reason") if isinstance(evidence, dict) else "identity_unproven"
+            # A malformed successful response raises inside Client, so the
+            # rollback post itself can raise; catching it keeps the re-block
+            # attempt inside the boundary instead of escaping the sweep with
+            # the deployment still unblocked.
+            try:
+                rollback = client.post("/model/block", {"model_id": deployment})
+            except Exception as error:
+                rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
+            if not isinstance(rollback, dict) or rollback.get("error_status") is not None:
+                rollback_status = rollback.get("error_status") if isinstance(rollback, dict) \
+                    else f"malformed_response:{type(rollback).__name__}"
+                actions.append({
+                    "model": row.get("model_name"), "deployment": deployment,
+                    "action": "failed",
+                    "detail": f"{reason};reblock_{rollback_status}",
+                })
+                continue
             actions.append({
                 "model": row.get("model_name"),
                 "deployment": deployment,
@@ -2807,68 +2965,78 @@ def cliproxy_recovery_sweep(
                 "reason": str(reason or "identity_unproven"),
             })
             continue
-        if not apply:
-            actions.append({
-                "model": row.get("model_name"),
-                "deployment": deployment,
-                "upstream": str((row.get("litellm_params") or {}).get("model") or ""),
-                "action": "would_unblock",
-                "reason": "exact_deployment_verified",
-            })
-            continue
-
-        unblock = client.post("/model/unblock", {"model_id": deployment})
-        if unblock.get("error_status") is not None:
-            actions.append({
-                "model": row.get("model_name"), "deployment": deployment,
-                "action": "failed", "detail": f"unblock_{unblock['error_status']}",
-            })
-            continue
         clear_fields = {
             marker: False
             for marker in (MARKER, TRIAGE_MARKER, BUDGET_MARKER)
             if info.get(marker)
         }
-        if clear_fields:
-            marker_patch = client.patch(
-                f"/model/{deployment}/update", {"model_info": clear_fields}
-            )
-            if marker_patch.get("error_status") is not None:
-                rollback = client.post("/model/block", {"model_id": deployment})
-                rollback_detail = (
-                    "reblocked" if rollback.get("error_status") is None
-                    else f"reblock_{rollback['error_status']}"
+        # ``/model/info`` decodes JSON too, so the marker write and readback get
+        # the same guarantee: an exception re-blocks instead of escaping.
+        failure = None
+        try:
+            if clear_fields:
+                marker_patch = client.patch(
+                    f"/model/{deployment}/update", {"model_info": clear_fields}
                 )
-                actions.append({
-                    "model": row.get("model_name"), "deployment": deployment,
-                    "action": "failed",
-                    "detail": f"metadata_{marker_patch['error_status']};{rollback_detail}",
-                })
-                continue
-        readback = client.get("/model/info")
-        live_rows = readback.get("data") if isinstance(readback, dict) else None
-        matches = [
-            item["model_info"] for item in live_rows if isinstance(item, dict)
-            and isinstance(item.get("model_info"), dict)
-            and item["model_info"].get("id") == deployment
-        ] if isinstance(live_rows, list) else []
-        # Alias projections repeat an ID. Every projection must agree on the
-        # cleared state; their count is not a count of physical deployments.
-        verified = bool(matches) and all(
-            live_info.get("blocked") is False
-            and all(live_info.get(marker) is False for marker in clear_fields)
-            for live_info in matches
-        )
-        if not verified:
-            rollback = client.post("/model/block", {"model_id": deployment})
+                if marker_patch.get("error_status") is not None:
+                    failure = f"metadata_{marker_patch['error_status']}"
+            if failure is None:
+                # Replicas reload configuration on a timer, so a readback right
+                # after the PATCH can still show the stale marker. Retry across
+                # one reload cycle (VERIFY_DELAYS, ~31.5s) before concluding a
+                # mismatch; re-block only when the deadline has passed.
+                verified = False
+                for delay in (None,) + VERIFY_DELAYS:
+                    if delay is not None:
+                        sleep(delay)
+                    readback = client.get("/model/info")
+                    live_rows = readback.get("data") if isinstance(readback, dict) else None
+                    matches = [
+                        item["model_info"] for item in live_rows if isinstance(item, dict)
+                        and isinstance(item.get("model_info"), dict)
+                        and item["model_info"].get("id") == deployment
+                    ] if isinstance(live_rows, list) else []
+                    # Alias projections repeat an ID. Every projection must agree on
+                    # the cleared state; their count is not a count of physical
+                    # deployments.
+                    verified = bool(matches) and all(
+                        live_info.get("blocked") is False
+                        and all(live_info.get(marker) is False for marker in clear_fields)
+                        for live_info in matches
+                    )
+                    if verified:
+                        break
+                if not verified:
+                    failure = "deployment_readback_mismatch"
+        except Exception as error:
+            failure = f"readback_error:{type(error).__name__}"
+        if failure is not None:
+            try:
+                rollback = client.post("/model/block", {"model_id": deployment})
+            except Exception as error:
+                rollback = {"error_status": f"reblock_error:{type(error).__name__}"}
+            if not isinstance(rollback, dict):
+                rollback = {"error_status": f"malformed_response:{type(rollback).__name__}"}
             rollback_detail = (
                 "reblocked" if rollback.get("error_status") is None
                 else f"reblock_{rollback['error_status']}"
             )
+            # The marker write may have landed before the readback failed; a
+            # re-blocked row without its marker is never a sweep candidate again.
+            if clear_fields:
+                try:
+                    restore = client.patch(
+                        f"/model/{deployment}/update",
+                        {"model_info": {marker: True for marker in clear_fields}},
+                    )
+                    if restore.get("error_status") is not None:
+                        rollback_detail += f";marker_restore_{restore['error_status']}"
+                except Exception as error:
+                    rollback_detail += f";marker_restore_error:{type(error).__name__}"
             actions.append({
                 "model": row.get("model_name"), "deployment": deployment,
                 "action": "failed",
-                "detail": f"deployment_readback_mismatch;{rollback_detail}",
+                "detail": f"{failure};{rollback_detail}",
             })
             continue
         info["blocked"] = False

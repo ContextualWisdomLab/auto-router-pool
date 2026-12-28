@@ -524,6 +524,11 @@ def _price_entry(prices, *keys) -> dict | None:
 
 
 REMOVED_FILE = "auto-pool-removed.json"
+PENDING_REMOVALS_FILE = "auto-pool-pending-removals.json"
+# Action details that mean a withdrawal could not be settled durably.
+_REMOVAL_FAILURES = frozenset({
+    "removal_intent_unconfirmed", "remove_readback_unavailable",
+})
 # How long a model the upstream answered 404 for is kept out of discovery. A
 # provider that stops serving a model usually restores it (or never does); one
 # day is long enough to stop the add/remove loop a discovery tick would run
@@ -640,6 +645,7 @@ def record_removed(
     reason: str,
     routes=None,
     now: datetime | None = None,
+    at: str | None = None,
 ) -> dict:
     """Add names to the removal ledger, keeping active per-route TTLs.
 
@@ -652,7 +658,7 @@ def record_removed(
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    stamp = moment.isoformat() if now is not None else utc_now()
+    stamp = at or (moment.isoformat() if now is not None else utc_now())
     routes = routes or {}
     for name in names:
         if not name:
@@ -674,13 +680,135 @@ def record_removed(
         for route in routes.get(name, ()):
             if route:
                 route_at[str(route)] = stamp
-        entry: dict = {"at": stamp, "reason": reason}
+        # An active window is never extended by re-recording the same name:
+        # the first stamp and reason stand, and only a newly withdrawn
+        # route earns its own route_at stamp.
+        active = _within_removed_ttl(previous.get("at"), moment) or bool(
+            _active_entry_routes(previous, moment)
+        ) if previous else False
+        entry: dict = {
+            "at": previous.get("at") if active and previous.get("at") else stamp,
+            "reason": previous.get("reason") if active and not routes.get(name)
+            else reason,
+        }
         if route_at:
             entry["routes"] = sorted(route_at)
             entry["route_at"] = dict(sorted(route_at.items()))
         ledger[key] = entry
-    jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger)
+    if not jsonstore.write_atomic(Path(home) / REMOVED_FILE, ledger):
+        raise OSError("removal ledger write unconfirmed; it may already be visible")
     return ledger
+
+
+def load_pending_removals(home: Path) -> dict[str, dict]:
+    """Read delete intents; an unreadable or malformed journal fails closed."""
+    path = Path(home) / PENDING_REMOVALS_FILE
+    if not path.exists():
+        return {}
+    data = jsonstore.read(path, None)
+    if not isinstance(data, dict) or any(
+        not isinstance(key, str) or not isinstance(value, dict)
+        or value.get("deployment") != key
+        or not isinstance(value.get("group"), str) or not value.get("group")
+        or not isinstance(value.get("reason"), str) or not value.get("reason")
+        or not isinstance(value.get("at"), str)
+        or value.get("phase") not in {"prepared", "deleting"}
+        for key, value in data.items()
+    ):
+        raise OSError("removal intent journal unreadable")
+    return data
+
+
+def prepare_removals(home: Path, entries: list[dict]) -> None:
+    """Durably save pending delete identities before sending any delete."""
+    pending = load_pending_removals(home)
+    ledger = load_removed(home)
+    for entry in entries:
+        identifier = entry.get("deployment")
+        if not isinstance(identifier, str) or not identifier or not entry.get("group"):
+            raise OSError("invalid removal intent")
+        previous = pending.get(identifier)
+        old = ledger.get(entry["group"])
+        if isinstance(previous, dict) and previous.get("at"):
+            at = previous["at"]
+        elif entry["group"] in active_removed(ledger) and isinstance(old, dict):
+            at = old["at"]
+        else:
+            at = utc_now()
+        pending[identifier] = {
+            "group": entry["group"], "deployment": identifier,
+            "reason": entry["reason"], "at": at, "phase": "prepared",
+            **({"route": entry["route"]} if entry.get("route") else {}),
+        }
+    if not jsonstore.write_atomic(Path(home) / PENDING_REMOVALS_FILE, pending):
+        raise OSError("removal intent write unconfirmed")
+
+
+def registry_ids(response) -> set[str] | None:
+    """Deployment IDs from a ``/model/info`` answer, or ``None`` when unusable.
+
+    An error status, a missing or empty list and a row without a string ID are
+    all "cannot tell", never "nothing is registered": absence is only evidence
+    when the registry answered completely.
+    """
+    rows = response.get("data") if isinstance(response, dict) else None
+    if (not isinstance(rows, list) or not rows
+            or response.get("error_status") is not None):
+        return None
+    ids = set()
+    for row in rows:
+        info = row.get("model_info") if isinstance(row, dict) else None
+        identifier = info.get("id") if isinstance(info, dict) else None
+        if not isinstance(identifier, str) or not identifier:
+            return None
+        ids.add(identifier)
+    return ids
+
+
+def reconcile_pending_removals(
+    client, home: Path, *, readback: dict | None = None,
+) -> list[dict]:
+    """Confirm pending IDs against the registry before recording any withdrawal.
+
+    A present ID is not a removal; an absent ID is recorded before the intent is
+    cleared. A bad read or either failed save leaves intents for the next run.
+    """
+    try:
+        pending = load_pending_removals(home)
+    except OSError:
+        return [{"error": "removal_intent_unreadable"}]
+    if not pending:
+        return []
+    ledger_path = Path(home) / REMOVED_FILE
+    if ledger_path.exists():
+        ledger = jsonstore.read(ledger_path, None)
+        if not isinstance(ledger, dict):
+            return [{"error": "removal_ledger_unreadable", "affected": list(pending.values())}]
+    affected = list(pending.values())
+    try:
+        response = readback if readback is not None else client.get("/model/info")
+    except (OSError, RuntimeError):
+        return [{"error": "removal_readback_unavailable", "affected": affected}]
+    present = registry_ids(response)
+    if present is None:
+        return [{"error": "removal_readback_unavailable", "affected": affected}]
+    confirmed = [item for item in affected if item["deployment"] not in present]
+    # If the cleanup write fails, retain live IDs so discovery can retry them;
+    # confirmed withdrawals are cleared once recorded on the next successful run.
+    remaining = {item["deployment"]: item for item in affected if item["deployment"] in present}
+    if confirmed:
+        try:
+            for item in confirmed:
+                record_removed(
+                    home, [item["group"]], item["reason"], at=item["at"],
+                    routes={item["group"]: [item["route"]]}
+                    if item.get("route") else None,
+                )
+        except OSError:
+            return [{"error": "removal_ledger_unconfirmed", "affected": confirmed}]
+    if not jsonstore.write_atomic(Path(home) / PENDING_REMOVALS_FILE, remaining):
+        return [{"error": "removal_intent_unconfirmed", "affected": affected}]
+    return []
 
 
 def active_removed(ledger: dict, now: datetime | None = None) -> set[str]:
@@ -978,7 +1106,7 @@ def plan(auth_ids, public: dict, rows: list[dict], prices: dict | None = None,
     return planned
 
 
-def apply_plan(client, planned) -> list[dict]:
+def apply_plan(client, planned, *, home: Path | None = None) -> list[dict]:
     """Write created and updated deployments; report every attempted action."""
     results = []
     created: list[str] = []
@@ -1005,8 +1133,45 @@ def apply_plan(client, planned) -> list[dict]:
             if status == 404:
                 record["removed"] = name
         results.append(record)
-    results.extend(probe_new_deployments(client, created))
+    if home is not None:
+        results.extend(_settle_update_404s(client, home, planned, results))
+    results.extend(probe_new_deployments(client, created, home=home))
     return results
+
+
+def _settle_update_404s(client, home: Path, planned, results: list[dict]) -> list[dict]:
+    """Record an update's 404 only when the registry confirms the ID is gone.
+
+    ``plan`` builds updates from rows it just read, so a 404 is usually a
+    replica that has not reloaded yet, not a withdrawn deployment: recording it
+    blindly would hide a live group for the whole window. A complete registry
+    read that no longer lists the ID is the evidence; a live ID is left alone.
+    """
+    flagged = {record["removed"] for record in results if record.get("removed")}
+    entries = [
+        {"group": body["model_name"], "deployment": body["model_info"]["id"],
+         "reason": "discovery_404"}
+        for action, body in planned
+        if action == "update" and body["model_name"] in flagged
+        and isinstance(body.get("model_info", {}).get("id"), str)
+    ]
+    if not entries:
+        return []
+    try:
+        readback = client.get("/model/info")
+    except (OSError, RuntimeError):
+        readback = None
+    present = registry_ids(readback)
+    if present is None:
+        return [{"error": "removal_readback_unavailable", "affected": entries}]
+    gone = [entry for entry in entries if entry["deployment"] not in present]
+    if not gone:
+        return []
+    try:
+        prepare_removals(home, gone)
+    except OSError:
+        return [{"error": "removal_ledger_unconfirmed", "affected": gone}]
+    return reconcile_pending_removals(client, home, readback=readback)
 
 
 def _deleted_readback(client, identifiers: set[str], verify_delays, sleep) -> set[str] | None:
@@ -1358,7 +1523,24 @@ def _store_non_chat(client, name: str, identifier: str, route: str | None) -> di
     return record
 
 
-def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]:
+def _never_probe(row: dict) -> bool:
+    """Whether a row must never be capability-probed.
+
+    Structural routers are not callable deployments. A known router label
+    is also never probed even without its configuration in this row: the
+    gateway answers its name as a strategy-router marker, and probing it
+    only manufactures a 400. (Limits still judge such a row structurally;
+    this is a probe-safety rule, not an identity claim.)
+    """
+    if limits.is_router(row):
+        return True
+    from .tiers import ROUTERS
+
+    return row.get("model_name") in ROUTERS
+
+
+def probe_new_deployments(client, names, limit: int | None = None, *,
+                          home: Path | None = None) -> list[dict]:
     """Measure a new deployment's effort rungs and endpoints, then store them.
 
     Discovery registers what the catalogue claims. The claims are often true of
@@ -1374,7 +1556,7 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     """
     results = []
     for name, row in _capability_rows(client, names, limit).items():
-        if not _well_formed(row) or limits.is_router(row):
+        if not _well_formed(row) or _never_probe(row):
             # A complexity router marker (auto_router/...) is not a callable
             # deployment, so probing it POSTs /v1/embeddings to a name
             # LiteLLM answers 400 for. Never probe one.
@@ -1384,7 +1566,52 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
             continue
         measured = _measure_capabilities(client, name, identifier)
         if measured.get("remove"):
-            results.append(remove_deployment(client, row, "discovery_404"))
+            entry = {"group": name, "deployment": str(identifier),
+                     "reason": "discovery_404"}
+            try:
+                if home is None:
+                    raise OSError("removal journal home is required")
+                prepare_removals(home, [entry])
+            except OSError:
+                results.append({"model": name, "action": "remove_failed",
+                                "detail": "removal_intent_unconfirmed",
+                                "affected": [{"group": name, "deployment": str(identifier)}]})
+                continue
+            removed = remove_deployment(client, row, "discovery_404")
+            if removed.get("action") == "removed":
+                try:
+                    readback = client.get("/model/info")
+                except (OSError, RuntimeError):
+                    readback = None
+                present = registry_ids(readback)
+                if present is None:
+                    # An unreadable registry leaves the intent for reconciliation.
+                    removed["detail"] = "remove_readback_unavailable"
+                    removed["affected"] = [{"group": name, "deployment": str(identifier)}]
+                elif str(identifier) in present:
+                    # A listed deployment is not a withdrawal, even if the
+                    # intent cleanup fails. Clear only this deployment's intent.
+                    removed["action"] = "remove_failed"
+                    try:
+                        pending = load_pending_removals(home)
+                        pending.pop(str(identifier), None)
+                        if not jsonstore.write_atomic(
+                            Path(home) / PENDING_REMOVALS_FILE, pending,
+                        ):
+                            raise OSError("removal intent clear unconfirmed")
+                    except OSError:
+                        removed["detail"] = "removal_intent_unconfirmed"
+                        removed["affected"] = [{
+                            "group": name, "deployment": str(identifier),
+                        }]
+                    else:
+                        removed = {"model": name, "action": "remove_failed",
+                                   "detail": "remove_readback_present"}
+                else:
+                    results.extend(reconcile_pending_removals(
+                        client, home, readback=readback,
+                    ))
+            results.append(removed)
             continue
         if "non_chat" in measured:
             # A fallback can answer even for a one-row group, so only a matching
@@ -1412,7 +1639,8 @@ PROBE_ROTATION_SECONDS = 1800
 
 
 def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
-                               rotation: int | None = None) -> list[dict]:
+                               rotation: int | None = None, *,
+                               home: Path | None = None) -> list[dict]:
     """Probe registered chat models that still have no capability answer.
 
     Catalogue enrichment fills most of these before the first write. What is
@@ -1429,7 +1657,7 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
     """
     pending = []
     for row in rows:
-        if not _well_formed(row) or limits.is_router(row):
+        if not _well_formed(row) or _never_probe(row):
             # A complexity router marker is not a callable deployment; probing
             # it POSTs /v1/embeddings to a name LiteLLM answers 400 for.
             continue
@@ -1449,7 +1677,9 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
         rotation = int(time.time() // PROBE_ROTATION_SECONDS)
     start = (rotation * limit) % len(pending)
     window = (pending[start:] + pending[:start])[:limit]
-    return probe_new_deployments(client, window, limit=limit)
+    if home is None:
+        return probe_new_deployments(client, window, limit=limit)
+    return probe_new_deployments(client, window, limit=limit, home=home)
 
 
 def batch_catalog(auth_ids, public: dict, prices: dict | None = None) -> dict:
@@ -1533,7 +1763,6 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
         batch_ids = {
             slug for slug, entry in public.items() if batch_endpoint(entry)
         }
-        planned = plan(batch_ids, public, rows, prices, banned=banned)
     except RuntimeError as error:
         category = str(error)
         if category in {"credential_unavailable", "credentials_unavailable",
@@ -1546,7 +1775,29 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
     except (OSError, ValueError, urllib.error.URLError):
         return {"source": "experientiallabs", "error": "catalogue_unavailable"}
 
+    try:
+        pending_names = {entry["group"] for entry in load_pending_removals(Path(home)).values()}
+        removed_names = active_removed(load_removed(Path(home))) | pending_names
+        planned = plan(batch_ids, public, rows, prices, removed=removed_names,
+                       banned=banned)
+    except (OSError, ValueError) as error:
+        return {"source": "experientiallabs", "error": "catalogue_plan_failed",
+                "detail": str(error)}
     changes = [(action, body) for action, body in planned if action != "unchanged"]
+    if apply:
+        pending_removal_errors = reconcile_pending_removals(client, Path(home))
+        if pending_removal_errors:
+            return {"source": "experientiallabs", "error": "removal_reconciliation_failed",
+                    "removal_errors": pending_removal_errors}
+        try:
+            pending_names = {entry["group"] for entry in load_pending_removals(Path(home)).values()}
+            removed_names = active_removed(load_removed(Path(home))) | pending_names
+            planned = plan(batch_ids, public, rows, prices, removed=removed_names,
+                           banned=banned)
+        except (OSError, ValueError) as error:
+            return {"source": "experientiallabs", "error": "catalogue_plan_failed",
+                    "detail": str(error)}
+        changes = [(action, body) for action, body in planned if action != "unchanged"]
     summary = {
         "source": "experientiallabs",
         "batch": len(batch_ids),
@@ -1556,7 +1807,7 @@ def sync_batch(client, rows: list[dict], home: Path, *, prices: dict | None = No
         "unchanged": sum(action == "unchanged" for action, _ in planned),
     }
     if apply:
-        summary["actions"] = apply_plan(client, changes)
+        summary["actions"] = apply_plan(client, changes, home=Path(home))
     else:
         summary["actions"] = [
             {"model": body["model_name"], "action": action}
@@ -1593,13 +1844,27 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         return {"source": "experientiallabs", "error": "stored_credential_discovery_failed"}
     except (OSError, ValueError, urllib.error.URLError):
         return {"source": "experientiallabs", "error": "catalogue_unavailable"}
+    try:
+        removed |= {
+            entry["group"] for entry in load_pending_removals(Path(home)).values()
+        }
+    except OSError:
+        return {"source": "experientiallabs", "error": "removal_journal_unreadable"}
+    if apply:
+        pending_removal_errors = reconcile_pending_removals(client, Path(home))
+        if pending_removal_errors:
+            return {"source": "experientiallabs", "error": "removal_reconciliation_failed",
+                    "removal_errors": pending_removal_errors}
     ambiguous: list[str] = []
     try:
+        pending_entries = load_pending_removals(Path(home))
+        removed = active_removed(load_removed(Path(home)))
+        removed |= {entry["group"] for entry in pending_entries.values()}
         planned = plan(
             set(auth_ids) | batch_ids, public, rows, prices, retired, removed,
             banned, strict=False, ambiguous=ambiguous,
         )
-    except ValueError as error:
+    except (OSError, ValueError) as error:
         detail = str(error)
         if detail == "registry ceiling would be exceeded":
             return {
@@ -1625,10 +1890,17 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         "removed_recently": sorted(removed),
     }
     if apply:
-        actions = apply_plan(client, changes)
+        actions = apply_plan(client, changes, home=Path(home))
+        if any(action.get("error") or action.get("detail") in _REMOVAL_FAILURES
+               for action in actions):
+            summary["error"] = "removal_reconciliation_failed"
         # Registered rows no catalogue could describe are asked directly, a
         # bounded number per run so one tick cannot probe the whole registry.
-        actions.extend(probe_missing_capabilities(client, rows))
+        missing_actions = probe_missing_capabilities(client, rows, home=Path(home))
+        actions.extend(missing_actions)
+        if any(action.get("error") or action.get("detail") in _REMOVAL_FAILURES
+               for action in missing_actions):
+            summary["error"] = "removal_reconciliation_failed"
         # Only a deletion after the upstream answered 404 is a withdrawal. An
         # update 404 (``removed`` key) means the gateway lost the row, not that
         # the upstream stopped serving it, so it stays out of the ledger: the
@@ -1643,7 +1915,10 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
             for item in gone_items:
                 if item.get("route"):
                     routes.setdefault(item["model"], []).append(item["route"])
-            record_removed(Path(home), gone, "discovery_404", routes=routes)
+            try:
+                record_removed(Path(home), gone, "discovery_404", routes=routes)
+            except OSError:
+                summary["error"] = "removal_ledger_unconfirmed"
         summary["removed"] = gone
         summary["actions"] = actions
     else:

@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from auto_router_pool import assign, optimize
 
@@ -330,6 +331,123 @@ class PoolTest(unittest.TestCase):
             {"primary": banned}, pins={"primary": "dead"}
         )
         self.assertEqual(picked, {"primary": "live"})
+
+    def test_provider_risk_breaks_a_cost_tie_toward_the_strong_provider(self):
+        # Two models cost the same and score the same. The weak provider (risk
+        # 0, e.g. a 5-hour usage cap) is chosen only when nothing strong clears
+        # the floor at the same price: the tie-break buys the strong one.
+        tied = goal(
+            names=["kimi", "sol"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[0.0, 1.0],
+        )
+        picked = optimize.choose_pool({"primary": tied})
+        self.assertEqual(picked, {"primary": "sol"})
+
+    def test_provider_risk_never_beats_a_cheaper_model(self):
+        # Risk is a tie-break, never a gate: the weak provider stays the answer
+        # when it is the cheapest way to clear the role.
+        priced = goal(
+            names=["kimi", "sol"], in_usd=[1.0, 4.0], out_usd=[1.0, 4.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[0.0, 1.0],
+        )
+        picked = optimize.choose_pool({"primary": priced})
+        self.assertEqual(picked, {"primary": "kimi"})
+
+    def test_provider_risk_tie_break_survives_distinctness_relaxation(self):
+        premium = goal(
+            names=["weak", "strong"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]}, risk=[0.0, 1.0],
+        )
+        shared = goal(names=["shared"], dims={"intel": [58.0]})
+        relaxed = []
+        picked = optimize.choose_pool(
+            {"premium": premium, "primary": shared, "runner_up": shared},
+            relaxed=relaxed,
+        )
+        self.assertEqual(relaxed, ["distinctness:runner_up"])
+        self.assertEqual(picked, {
+            "premium": "strong", "primary": "shared", "runner_up": "shared",
+        })
+
+    def test_capacity_relaxation_preserves_cost_before_risk(self):
+        for weak_cost, expected in ((1.0, "strong"), (0.5, "weak")):
+            with self.subTest(weak_cost=weak_cost):
+                premium = goal(
+                    names=["weak", "strong"],
+                    in_usd=[weak_cost, 1.0], out_usd=[weak_cost, 1.0],
+                    dims={"intel": [58.0, 58.0]}, risk=[0.0, 1.0],
+                    need={"rpm": 50.0}, rpm=[5.0, 5.0],
+                    evidence={"rpm": 3.0},
+                )
+                relaxed = []
+                picked = optimize.choose_pool({"premium": premium}, relaxed=relaxed)
+                self.assertEqual(relaxed, ["capacity:premium:rpm"])
+                self.assertEqual(picked, {"premium": expected})
+
+    def test_pin_and_ban_are_preserved_after_relaxation(self):
+        premium = goal(
+            names=["weak", "strong"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]}, risk=[0.0, 1.0],
+            need={"rpm": 50.0}, rpm=[5.0, 5.0],
+        )
+        relaxed = []
+        pinned = optimize.choose_pool(
+            {"premium": premium}, pins={"premium": "weak"}, relaxed=relaxed,
+        )
+        self.assertEqual(relaxed, ["capacity:premium:rpm"])
+        self.assertEqual(pinned, {"premium": "weak"})
+        premium.banned[0] = True
+        relaxed = []
+        admitted = optimize.choose_pool(
+            {"premium": premium}, pins={"premium": "weak"}, relaxed=relaxed,
+        )
+        self.assertEqual(relaxed, ["capacity:premium:rpm"])
+        self.assertEqual(admitted, {"premium": "strong"})
+
+    def test_a_missing_risk_reading_scores_strong(self):
+        # The weak third candidate forces the risk solve. Verify its objective
+        # assigns the missing and measured-strong candidates the same penalty,
+        # irrespective of the solver's choice between them or list order.
+        for names in (["new", "sol", "weak"], ["weak", "sol", "new"]):
+            target = goal(
+                names=names, in_usd=[1.0] * 3, out_usd=[1.0] * 3,
+                dims={"intel": [58.0] * 3},
+                risk=[{"new": None, "sol": 1.0, "weak": 0.0}[name]
+                      for name in names],
+            )
+            objectives = []
+            solver = optimize._solver()
+            self.assertIsNotNone(solver)
+            assert solver is not None
+            milp, bounds, constraint = solver
+
+            def capture(*args, **kwargs):
+                objectives.append(list(kwargs["c"]))
+                return milp(*args, **kwargs)
+
+            with mock.patch.object(optimize, "_solver", return_value=(capture, bounds, constraint)):
+                picked = optimize.choose_pool({"primary": target})
+            winner = picked["primary"] if picked else None
+            self.assertIsNotNone(winner)
+            self.assertIn(winner, {"new", "sol"})
+            self.assertEqual(len(objectives), 2)
+            self.assertEqual(
+                dict(zip(names, objectives[1])),
+                {"new": 0.0, "sol": 0.0, "weak": 1.0},
+            )
+
+    def test_unmeasured_risk_reading_beats_measured_weak_without_a_pin(self):
+        # ``None`` (unmeasured, scores strong) must win a cost tie against a
+        # measured weak provider (risk 0.0) with no pin forcing either answer.
+        unmeasured_vs_weak = goal(
+            names=["new", "kimi"], in_usd=[1.0, 1.0], out_usd=[1.0, 1.0],
+            dims={"intel": [58.0, 58.0]},
+            risk=[None, 0.0],
+        )
+        picked = optimize.choose_pool({"primary": unmeasured_vs_weak})
+        self.assertEqual(picked, {"primary": "new"})
 
     def test_the_exploration_slot_takes_an_unmeasured_candidate(self):
         # The measured model is cheaper and better scored, so it would win the

@@ -38,8 +38,10 @@ from . import (
 from .psychometrics import link, load_base_form, scale_report
 from .plandiff import price_source, role_feasibility, tier_diff
 from .calibrate import calibrate as calibrate_effort, measure_limits
-from .limits import apply_limits, usable_capacity
+from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
+from .limits import usable_capacity
 from . import policy
+from .limits import is_router
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
@@ -70,6 +72,7 @@ from .assign import (
     set_token_mix,
     traffic_mix,
     unreliable,
+    variant_witnesses,
 )
 from .catalog import sync as sync_catalog
 from .catalog import sync_batch
@@ -84,9 +87,9 @@ from .client import (
     probe_with_usage,
     verify_deployment,
 )
+from .catalog import reconcile_pending_removals
 from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
-from .limits import is_router
 from .limits import router_names as discover_router_names
 from .maintenance import (
     case_normalize_pass,
@@ -139,6 +142,7 @@ from .quarantine import (
     blocked_recovery_sweep,
     budget_sweep,
     cliproxy_model_owners,
+    CLIPROXY_PAUSE_DELAYS,
     cliproxy_recovery_sweep,
     decision_failure_stats_from_report,
     failure_stats_from_report,
@@ -217,16 +221,19 @@ def load_env(path: Path | None = None):
         os.environ.setdefault(name.strip(), value.strip())
 
 
-def filtered(names, prefix: str = "", suffixes=()) -> list[str]:
+def filtered(names, prefix: str = "", suffixes=(), exclude=()) -> list[str]:
     """Direct model ids, optionally narrowed by name prefix and suffix.
 
     Managed routers and internal advisory groups are never candidates, whichever
     catalogue they came from.
     """
+    from .tiers import ROUTERS
+
     allowed = tuple(suffixes)
+    excluded = set(exclude or ())
     found = []
     for name in names:
-        if not name or "/" in name or name in ROUTERS or name.startswith("__"):
+        if not name or name in ROUTERS or name in excluded or "/" in name or name.startswith("__"):
             continue
         if prefix and not name.startswith(prefix):
             continue
@@ -236,17 +243,34 @@ def filtered(names, prefix: str = "", suffixes=()) -> list[str]:
     return sorted(set(found))
 
 
-def discover(client: RegistryReader, prefix: str = "", suffixes=(), aliases=None) -> list[str]:
+# Catalogue-sync failures that mean a withdrawal could not be settled durably:
+# the run stops and keeps its retry marker rather than planning around them.
+REMOVAL_STOP_ERRORS = frozenset({
+    "removal_ledger_unconfirmed", "removal_reconciliation_failed",
+    "removal_journal_unreadable",
+})
+
+
+def discover(
+    client: RegistryReader,
+    prefix: str = "",
+    suffixes=(),
+    aliases=None,
+    router_names=None,
+) -> list[str]:
     """Catalogue model ids from an optional catalogue proxy."""
+    from .tiers import ROUTERS
+
     payload = client.get("/v1/models")
     redirected = set(aliases or ())
+    excluded = set(ROUTERS) if router_names is None else set(router_names)
     entries = payload.get("data")
     if not isinstance(entries, list):
         return []
     return filtered(
         [name for item in entries if isinstance(item, dict)
          if isinstance(name := item.get("id"), str) and name not in redirected],
-        prefix, suffixes,
+        prefix, suffixes, exclude=excluded,
     )
 
 
@@ -324,7 +348,7 @@ def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
     names = [
         row["model_name"]
         for row in rows
-        if "complexity_router_config" not in (row.get("litellm_params") or {})
+        if not is_router(row)
         and row["model_name"] not in redirected
     ]
     return filtered(names, prefix, suffixes)
@@ -583,13 +607,12 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     Ownership and fallback reconciliation must describe configuration that can
     really be served, never a proposed map the writer refused to publish.
     """
-    known_routers = discover_router_names(rows) | set(ROUTERS)
     configs = {
         row["model_name"]: (row.get("litellm_params") or {}).get("complexity_router_config") or {}
         for row in rows if is_router(row)
     }
     for change in changes:
-        if change.get("model_name") in known_routers and "config" in change:
+        if "config" in change and change.get("model_name") in configs:
             configs[change["model_name"]] = change["config"]
     effective = {}
     for router, config in configs.items():
@@ -758,6 +781,44 @@ def _parse_iso_timestamp(value) -> datetime | None:
     return parsed
 
 
+def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None) -> dict[str, float]:
+    """``{public group: 0.0}`` for every group a spend-log quota failure names.
+
+    A failure is attributed to the deployment that ran out (``model_id``) and
+    mapped to that deployment's public group through the registry, because a
+    request sent through a complexity router logs the router, not the provider,
+    as its ``model_group``. A router is never a candidate, so it never carries a
+    risk reading; a group with no quota failure carries none either.
+    """
+    from .limits import is_router
+
+    alias_names = set(aliases or ())
+    routers = {str(row.get("model_name")) for row in rows if is_router(row)}
+    by_deployment = calibration.get("quota_exhausted_deployments") or {}
+    groups_by_id: dict[str, set[str]] = {}
+    for row in rows:
+        group = str(row.get("model_name") or "")
+        identifier = str((row.get("model_info") or {}).get("id") or "")
+        if group and identifier and group not in routers and group not in alias_names:
+            groups_by_id.setdefault(identifier, set()).add(group)
+    risk = {
+        str(group): 0.0
+        for group, count in (calibration.get("quota_exhausted") or {}).items()
+        if count and str(group) not in routers and str(group) not in alias_names
+    }
+    unmapped = {}
+    for identifier, count in by_deployment.items():
+        if not count:
+            continue
+        groups = groups_by_id.get(str(identifier), set())
+        if not groups:
+            unmapped[str(identifier)] = count
+        for group in groups:
+            risk[group] = 0.0
+    calibration["quota_exhausted_unmapped"] = unmapped
+    return risk
+
+
 def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
     """Read the freshest persisted OAuth exhaustion observation across quota file and state.json."""
     obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
@@ -792,7 +853,7 @@ def save_state(
     *, classifier_demand_rpm: float | None = None,
     oauth_exhausted=None,
     oauth_exhausted_deployments=None,
-):
+) -> bool:
     """Atomically persist the validated fingerprint, scores and compiled role/tier map."""
     state = {
         "fingerprint": fingerprint_value,
@@ -823,7 +884,7 @@ def save_state(
         state["oauth_exhausted_deployments"] = sorted(set(oauth_exhausted_deployments))
     # A half-written state file reads as "no previous run", which would re-plan
     # from scratch and churn the roles it was keeping stable.
-    jsonstore.write_atomic(path, state)
+    return jsonstore.write_atomic(path, state)
 
 
 def merge_survivors(merged_constructs: dict) -> dict:
@@ -1411,6 +1472,7 @@ def _run_locked(args, settings: Settings) -> int:
                 cliproxy_key=settings.cpkey,
                 management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
                 direct_verify=lambda model_id: verify_deployment(litellm, model_id),
+                pause_delays=CLIPROXY_PAUSE_DELAYS,
                 apply=args.apply,
             )
         if args.sync_batch:
@@ -1564,6 +1626,11 @@ def _run_locked(args, settings: Settings) -> int:
         # the health data the run already collected.
         if rate_limit_unreadable:
             return 1
+        if any(
+            item.get("error") == "removal_ledger_unconfirmed"
+            for item in (output.get("tool_verification") or {}).get("remove_errors", [])
+        ):
+            return 1
         proxy_result = output.get("cliproxy_catalog")
         if isinstance(proxy_result, dict) and (
             proxy_result.get("errors") or proxy_result.get("error") or proxy_result.get("skipped")
@@ -1613,6 +1680,14 @@ def _run_locked(args, settings: Settings) -> int:
         group_aliases = retirements.derived_aliases(rows)
         aliases_source = "registry"
     clock.mark("aliases")
+
+    pending_removal_errors = (
+        reconcile_pending_removals(litellm, settings.home) if args.apply else []
+    )
+    if pending_removal_errors:
+        print(json.dumps({"result": "removal_reconciliation_failed",
+                          "removal_errors": pending_removal_errors}, ensure_ascii=False))
+        return 1
 
     if args.audit:
         # The audit is a receipt over every row, not a candidate shortlist. It
@@ -1742,7 +1817,7 @@ def _run_locked(args, settings: Settings) -> int:
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes
     # them measures the config rather than the pool.
-    managed_routers = discover_router_names(rows) | set(ROUTERS)
+    managed_routers = discover_router_names(rows)
     not_routed = managed_routers | set(group_aliases or ())
 
     # Registration metadata is a claim; the external price catalogue is the
@@ -1787,6 +1862,11 @@ def _run_locked(args, settings: Settings) -> int:
             litellm, catalog_rows, settings.home, prices=catalog, apply=args.apply,
             banned=banned_models
         )
+        if catalog_sync.get("error") in REMOVAL_STOP_ERRORS:
+            (settings.home / "auto-pool-replan-pending").touch()
+            print(json.dumps({"result": catalog_sync["error"],
+                              "catalog_sync": catalog_sync}, ensure_ascii=False))
+            return 1
         if args.apply and catalog_sync.get("actions"):
             rows = live_rows()  # the new groups are routable from here on
 
@@ -1916,6 +1996,7 @@ def _run_locked(args, settings: Settings) -> int:
             cliproxy_key=settings.cpkey,
             management_key=os.environ.get("CLIPROXY_MANAGEMENT_KEY", ""),
             direct_verify=lambda model_id: verify_deployment(litellm, model_id),
+            pause_delays=CLIPROXY_PAUSE_DELAYS,
             apply=args.apply,
         )
         if cliproxy_recovery and args.apply:
@@ -1924,7 +2005,7 @@ def _run_locked(args, settings: Settings) -> int:
 
         managed: set[str] = set()
         for row in rows:
-            if row["model_name"] not in ROUTERS:
+            if not is_router(row):
                 continue
             config = (row.get("litellm_params") or {}).get(
                 "complexity_router_config"
@@ -2011,8 +2092,14 @@ def _run_locked(args, settings: Settings) -> int:
     # explicit opt-in for setups that treat its /v1/models as authoritative.
     if args.catalogue_proxy and settings.cpkey:
         cliproxy = Client(settings.cliproxy_base, settings.cpkey, timeout=30)
+        from .tiers import ROUTERS
+
         names = discover(
-            cliproxy, args.prefix, csv(args.suffixes), aliases=group_aliases
+            cliproxy,
+            args.prefix,
+            csv(args.suffixes),
+            aliases=group_aliases,
+            router_names=discover_router_names(rows) | set(ROUTERS),
         )
         source = "cliproxy"
     else:
@@ -2041,8 +2128,10 @@ def _run_locked(args, settings: Settings) -> int:
     if not names:
         print(json.dumps({"error": "no models discovered"}))
         return 1
-    current_fp = fingerprint(rows, names)
+    current_fp = fingerprint(rows, names, aliases=group_aliases or ())
     quarantined: list[str] = []
+
+    router_names = discover_router_names(rows)
 
     state_path = settings.home / "auto-pool-state.json"
     cache_path = settings.home / "auto-pool-aa-cache.json"
@@ -2052,12 +2141,15 @@ def _run_locked(args, settings: Settings) -> int:
     # A leftover auto/auto-* edge is drift the fingerprint cannot see: it retries
     # a failed request outside the tier the router chose, so an applied tick
     # must remove it even when no model changed.
-    router_names = [
-        str(row.get("model_name") or "")
-        for row in rows
-        if isinstance(row, dict) and limits_is_router(row) and row.get("model_name")
-    ]
-    auto_fallbacks = auto_fallback_edges(litellm, routers=router_names) if args.apply else []
+    try:
+        auto_fallbacks = auto_fallback_edges(litellm, routers=router_names) if args.apply else []
+    except (ValueError, RuntimeError) as error:
+        pending_path.touch()
+        print(json.dumps({
+            "result": "fallbacks_failed" if args.watch else "rejected",
+            "error": str(error),
+        }))
+        return 1
     frozen_quality = None
     quality_floors = {}
     quality_report: dict = {"configured": False, "reason": "offline_evaluation_not_configured"}
@@ -2121,7 +2213,6 @@ def _run_locked(args, settings: Settings) -> int:
     alias_drift = bool(set(group_aliases) & set(selected_models(rows)))
     # A tier still naming ``lfm-3-1.7b-openrouter`` is drift the fingerprint
     # cannot see either: rebuild it under the canonical name (ADR 0008).
-    routing_suffix_drift = bool(suffix_drift(rows, managed_routers))
     case_drift = any(
         isinstance(row, dict)
         and not is_router(row)
@@ -2129,6 +2220,7 @@ def _run_locked(args, settings: Settings) -> int:
         and str(row.get("model_name") or "").lower() != str(row.get("model_name") or "")
         for row in rows
     )
+    routing_suffix_drift = bool(suffix_drift(rows, router_names))
     unhealthy_decisions = unhealthy_decision_groups(rows, failure_report)
     live_cooled_ids, cooldown_evidence = cooldown_lookup(rows)
     rate_limit_drift = rate_limit.plan_drift(
@@ -2147,9 +2239,9 @@ def _run_locked(args, settings: Settings) -> int:
         and cliproxy_rate_limit_heal.get("action") != "reset"
         and not auto_fallbacks
         and state.get("fingerprint") == current_fp
-        and not context_drift(rows, managed_routers)
+        and not context_drift(rows, router_names)
         and not classifier_drift(
-            rows, managed_routers, catalog,
+            rows, router_names, catalog,
             unhealthy_groups=unhealthy_decisions,
             cooled_ids=set(cooled_ids) | set(oauth_exhausted_ids),
             min_rpm=state.get("classifier_demand_rpm"),
@@ -2186,7 +2278,7 @@ def _run_locked(args, settings: Settings) -> int:
                 # rows read before the block records a catalogue that no longer
                 # exists, and the tier keeps naming the blocked group.
                 rows = models(litellm)
-                current_fp = fingerprint(rows, names)
+                current_fp = fingerprint(rows, names, aliases=group_aliases or ())
                 cooled_ids, cooldown_evidence = cooldown_lookup(rows)
                 unavailable = unavailable_chat(litellm, solvers, in_use=in_use)
         if (
@@ -2398,7 +2490,7 @@ def _run_locked(args, settings: Settings) -> int:
         # makes that true: the rows in hand were read before the probes triaged
         # anything.
         rows = models(litellm)
-        current_fp = fingerprint(rows, names)
+        current_fp = fingerprint(rows, names, aliases=group_aliases or ())
 
     # Tool evidence is a coefficient of the membership program: a group reaches
     # a tool-bearing tier only when every live deployment proves a round-trip,
@@ -2423,11 +2515,19 @@ def _run_locked(args, settings: Settings) -> int:
             # tick's routed groups.
             write_report=False,
         )
+        if any(
+            item.get("error") == "removal_ledger_unconfirmed"
+            for item in tool_evidence.get("remove_errors", [])
+        ):
+            pending_marker.touch()
+            print(json.dumps({"result": "removal_ledger_unconfirmed",
+                              "tool_evidence": tool_evidence}, ensure_ascii=False))
+            return 1
         if args.apply and (tool_evidence["written"] or tool_evidence["removed"]):
             # The contract below reads these rows; a written record the rows do
             # not carry yet would keep the group excluded for one more tick.
             rows = models(litellm)
-            current_fp = fingerprint(rows, names)
+            current_fp = fingerprint(rows, names, aliases=group_aliases or ())
         elif not args.apply:
             # Preview is read-only, but its role solve must still see this run's
             # verified probe results. Overlay only supported/unsupported records
@@ -2465,7 +2565,10 @@ def _run_locked(args, settings: Settings) -> int:
         and (model := (row.get("litellm_params") or {}).get("model"))
     })
     clock.mark("aa")
-    effort_calibration = calibrate_effort(litellm, models=upstream, db=True)
+    effort_calibration = calibrate_effort(
+        litellm, models=upstream, db=True,
+        router_names=discover_router_names(rows), aliases=group_aliases,
+    )
     set_reasoning_multipliers(
         effort_calibration["multipliers"],
         effort_calibration.get("effort_baseline"),
@@ -2481,7 +2584,7 @@ def _run_locked(args, settings: Settings) -> int:
         str(model)
         for row in rows
         if (model := (row.get("litellm_params") or {}).get("model"))
-        and not limits_is_router(row)
+        and not is_router(row)
     })
     limit_measurement = measure_limits(litellm, limit_upstream, db=True)
     measured_limits = limit_measurement["limits"]
@@ -2558,6 +2661,12 @@ def _run_locked(args, settings: Settings) -> int:
     # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
+    # Provider risk is measured, not written down: a group whose spend-log
+    # failures name a hard usage cap (a 5-hour quota) is the weak provider the
+    # role program buys only inside a cost tie, and the membership program
+    # keeps off the general routers entirely. A group with no such failure has
+    # no reading and is never punished for it.
+    provider_risk = provider_risk_from_quota(effort_calibration, rows, aliases=group_aliases)
     # Verified tool support is a 0/1 row of the role program, not a pre-filter:
     # a cheaper model that failed (or never ran) the round-trip cannot take a
     # tool-required role. ``None`` marks an unmeasured group so it is banned
@@ -2588,8 +2697,14 @@ def _run_locked(args, settings: Settings) -> int:
             gaps=role_gaps,
             # A group scored from another's ladder is the same evidence.
             sources=base_models,
+            # A name stem alone is not a shared identity: fold effort
+            # variants only when a canonical id or model card witnessed it.
+            # Alias rows repeat their target's deployment and carry no
+            # identity of their own, so they witness nothing.
+            witnesses=variant_witnesses(rows, aliases=group_aliases or ()),
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            provider_risk=provider_risk,
             unavailable=unavailable,
             anchors_out=role_anchors,
         )
@@ -2891,6 +3006,8 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            provider_risk=provider_risk,
+            risk_cap=0.0,
             retired_models=retired_models,
             replacements=replacements,
             previous_tiers=previous_tiers,
@@ -2942,6 +3059,8 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                provider_risk=provider_risk,
+                risk_cap=0.0,
                 retired_models=retired_models,
                 replacements=replacements,
                 previous_tiers=previous_tiers,
@@ -3019,29 +3138,28 @@ def _run_locked(args, settings: Settings) -> int:
             tier_map, units, tier_gaps,
             min_tiers=(
                 policy.current().min_tiers
-                if any(tier in TIER_CONTRACTS["auto"] for tier in tier_map)
+                if any(tier in TIER_CONTRACTS.get("auto", {}) for tier in tier_map)
                 else 1
             ),
             router=router,
         )
         for router, tier_map in router_map.items()
     }
-    # ``auto`` is the chat router even though it carries the media tiers. A
-    # measured plan that filled no text tier at all must not be written: the
-    # patch would replace every chat tier with an image or video generator, and
-    # the declared fallback tier would be one of them. The writer refuses it,
-    # and the reason is reported here rather than left as a silent no-op.
-    if not publishable("auto", router_map.get("auto", {}), unavailable):
-        tier_gaps.append({
-            "router": "auto",
-            "tier": None,
-            "kept": [],
-            "reason": (
-                "no text tier measured; a media-only auto map would send every "
-                "text request to a generator, so the last validated text tiers "
-                "stay live"
-            ),
-        })
+    # Every configured router must retain a live text tier, even if its task
+    # taxonomy also carries media tiers. A media-only map would send chat
+    # requests to a generator; report that refusal before the writer runs.
+    for router_name, tier_map in router_map.items():
+        if not publishable(router_name, tier_map, unavailable):
+            tier_gaps.append({
+                "router": router_name,
+                "tier": None,
+                "kept": [],
+                "reason": (
+                    "no text tier measured; a media-only router map would send every "
+                    "text request to a generator, so the last validated text tiers "
+                    "stay live"
+                ),
+            })
     # A deterministic comparison against the plan the previous tick compiled:
     # membership, rung and fallback-order changes, with no inference from the
     # candidate list. The first run has no predecessor and reports no change.
@@ -3343,7 +3461,10 @@ def _run_locked(args, settings: Settings) -> int:
             "target": _rounded(frontier["target"]),
             "band": _rounded(frontier["band"]),
             "spread": round(frontier["spread"], 2),
-            "efforts": dict(router_map.get("auto", {}).get(FRONTIER, ())),
+            "efforts": {
+                router: dict(tier_map[FRONTIER])
+                for router, tier_map in router_map.items() if FRONTIER in tier_map
+            },
         },
         "specialized": specialized,
         # The tool evidence the tiers were compiled from: how many of the routed
@@ -3593,12 +3714,17 @@ def _run_locked(args, settings: Settings) -> int:
     )
     if not changes and not (args.apply and pending):
         if not fallback_pending:
-            save_state(
+            saved = save_state(
                 state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
                 classifier_demand_rpm=min_classifier_rpm,
                 oauth_exhausted=oauth_exhausted_groups,
                 oauth_exhausted_deployments=oauth_exhausted_deployments,
             )
+            if not saved:
+                if args.apply:
+                    pending_path.touch()
+                print(json.dumps({**summary, "result": "state_write_failed"}, ensure_ascii=False))
+                return 1
             replan_path.unlink(missing_ok=True)
         if args.apply:
             rate_limit.clear_recovery_pending(settings.home)
@@ -3753,20 +3879,24 @@ def _run_locked(args, settings: Settings) -> int:
     if output.get("result") in ("limits_failed", "routing_failed", "fallbacks_failed"):
         pending_path.touch()
     else:
-        pending_path.unlink(missing_ok=True)
-        save_state(
+        saved = save_state(
             state_path, current_fp, hashes, pool=pool, tiers=effective_tiers,
             classifier_demand_rpm=min_classifier_rpm,
             oauth_exhausted=oauth_exhausted_groups,
             oauth_exhausted_deployments=oauth_exhausted_deployments,
         )
-        replan_path.unlink(missing_ok=True)
-        rate_limit.clear_recovery_pending(settings.home)
+        if saved:
+            pending_path.unlink(missing_ok=True)
+            replan_path.unlink(missing_ok=True)
+            rate_limit.clear_recovery_pending(settings.home)
+        else:
+            pending_path.touch()
+            output["result"] = "state_write_failed"
     if args.smoke:
         output["smoke"] = smoke(litellm)
     print(json.dumps(output, ensure_ascii=False))
     return 1 if output.get("result") in (
-        "limits_failed", "routing_failed", "fallbacks_failed",
+        "limits_failed", "routing_failed", "fallbacks_failed", "state_write_failed",
     ) else 0
 
 

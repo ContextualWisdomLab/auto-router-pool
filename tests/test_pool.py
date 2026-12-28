@@ -77,6 +77,46 @@ class FingerprintTest(unittest.TestCase):
             pool.fingerprint(self.rows(False), ["model-primary", "model-premium"]),
         )
 
+    def test_identity_evidence_change_invalidates_watch_fingerprint(self):
+        """A role fold rests on upstream routes and card metadata; a change to
+        either must re-plan the roles on the next watch tick."""
+        rows = [{"model_name": "base-high",
+                 "litellm_params": {"model": "anthropic/base-high"},
+                 "model_info": {}}]
+        previous = pool.fingerprint(rows, ["base-high"])
+        # Same upstream route under a different spelling: identity evidence.
+        rerouted = [{"model_name": "base-high",
+                     "litellm_params": {"model": "anthropic/base"},
+                     "model_info": {}}]
+        self.assertNotEqual(pool.fingerprint(rerouted, ["base-high"]), previous)
+        # Card metadata arriving later, on the same upstream route: identity
+        # evidence too -- the comparison must differ from `rerouted` only by
+        # the card, or the assertion would pass on the upstream change alone.
+        carded = [{"model_name": "base-high",
+                   "litellm_params": {"model": "anthropic/base"},
+                   "model_info": {"base_model": "anthropic/base"}}]
+        self.assertNotEqual(pool.fingerprint(carded, ["base-high"]),
+                            pool.fingerprint(rerouted, ["base-high"]))
+        self.assertEqual(
+            pool.fingerprint(carded, ["base-high"]),
+            pool.fingerprint([dict(c) for c in carded], ["base-high"]),
+        )
+
+    def test_alias_map_change_invalidates_watch_fingerprint(self):
+        """An alias added for a name already excluded from discovery does not
+        change names or row identity, but variant_witnesses depends on it --
+        the watch fast path must re-plan instead of keeping the stale plan."""
+        rows = [{"model_name": "base-high",
+                 "litellm_params": {"model": "anthropic/base-high"},
+                 "model_info": {}}]
+        self.assertNotEqual(
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+            pool.fingerprint(rows, ["base-high"]),
+        )
+        self.assertEqual(
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+            pool.fingerprint(rows, ["base-high"], aliases={"base-high:free": "base-high"}),
+        )
     def test_policy_change_changes_watch_fingerprint(self):
         from auto_router_pool.policy import Policy
 
@@ -579,10 +619,6 @@ class PickMicroTest(unittest.TestCase):
         self.assertEqual(pool.pick_micro({"ghost": {}, "empty": {"low": {}}}), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DefaultModelTest(unittest.TestCase):
     """The default path has no tier config, so it runs at the model's own effort."""
 
@@ -800,11 +836,11 @@ class ClassifierPickTest(unittest.TestCase):
     def test_classifier_demand_rpm_sums_router_groups_from_measured_limits(self):
         measured = {
             "auto": {"rpm": 367, "turns": 6979},
-            "auto-strix": {"rpm": 12, "turns": 100},
+            "auto-security": {"rpm": 12, "turns": 100},
             "gpt-6-luna": {"rpm": 200, "turns": 500},
         }
         self.assertEqual(
-            pool.classifier_demand_rpm(measured, {"auto", "auto-strix", "auto-advisor"}),
+            pool.classifier_demand_rpm(measured, {"auto", "auto-security", "auto-advisor"}),
             379.0,
         )
 
@@ -940,28 +976,28 @@ class ClassifierPickTest(unittest.TestCase):
     def test_classifier_target_routers_excludes_unmanaged_and_refused(self):
         from auto_router_pool import cli, tiers
         text_tier = next(iter(tiers.TIER_CONTRACTS["auto"]))
-        strix_tier = next(iter(tiers.TIER_CONTRACTS["auto-strix"]))
+        security_tier = next(iter(tiers.TIER_CONTRACTS["auto-security"]))
         advisor_tier = next(iter(tiers.TIER_CONTRACTS["auto-advisor"]))
         rows = [
             {"model_name": "auto", "litellm_params": {"complexity_router_config": {}}},
-            {"model_name": "auto-strix", "litellm_params": {"complexity_router_config": {}}},
+            {"model_name": "auto-security", "litellm_params": {"complexity_router_config": {}}},
             {"model_name": "smart-pool", "litellm_params": {"complexity_router_config": {}}},
         ]
         router_map = {
             "auto": {text_tier: [("m1", "low")]},
-            "auto-strix": {strix_tier: [("m1", "low")]},
+            "auto-security": {security_tier: [("m1", "low")]},
             "auto-advisor": {advisor_tier: [("m1", "low")]},
         }
         targets = cli.classifier_target_routers(
             rows,
             router_map,
-            task_anchor_gaps={"auto-strix": [strix_tier]},
-            task_ladders={"auto-strix": {}},
+            task_anchor_gaps={"auto-security": [security_tier]},
+            task_ladders={"auto-security": {}},
         )
         self.assertEqual(targets, ["auto"])
         measured = {
             "auto": {"rpm": 367, "turns": 1000},
-            "auto-strix": {"rpm": 90, "turns": 300},
+            "auto-security": {"rpm": 90, "turns": 300},
             "smart-pool": {"rpm": 4000, "turns": 9000},
         }
         self.assertEqual(pool.classifier_demand_rpm(measured, targets), 367.0)
@@ -1432,3 +1468,8 @@ class DecisionPriorityTest(unittest.TestCase):
             pool.decision_candidates([zero_priced], min_rpm=120.0),
             [],
         )
+
+
+
+if __name__ == "__main__":
+    unittest.main()

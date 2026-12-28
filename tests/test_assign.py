@@ -1,10 +1,11 @@
+import itertools
 import copy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import assign, cli, contracts, psychometrics, tiers
+from auto_router_pool import assign, cli, contracts, limits, psychometrics, tiers
 
 
 def setUpModule():
@@ -718,6 +719,55 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(required_assignment(chosen["runner_up"])[0], "sol")
         self.assertEqual(required_assignment(chosen["budget"])[0], "budget")
 
+    def test_unusable_proven_capacity_does_not_unbar_nonqualifying_models(self):
+        roster = {
+            "fresh": ladder(max=100.0),
+            "outcome-failure": ladder(max=90.0),
+            "too-expensive-rung": {
+                "max": {"index": 80.0, "in": 1, "out": 1},
+                "low": {"index": 55.0, "in": 0.1, "out": 0.1},
+            },
+            "capable": ladder(max=96.0),
+            "other": ladder(max=60.0),
+            "weak": ladder(max=30.0),
+        }
+        capacities = {
+            name: {"rpm": 100.0, "turns": 100}
+            for name in ("too-expensive-rung", "capable", "other", "weak")
+        }
+        capacities["capable"]["rpm"] = 80.0
+        capacities["fresh"] = {"rpm": 90.0, "turns": 100}
+        rates = {"outcome-failure": {"rate": 0.0, "samples": 100}}
+        gaps = []
+        captured = {}
+        choose = assign.optimize.choose_pool
+
+        from copy import copy
+
+        def capture(programs, *args, **kwargs):
+            captured.setdefault("seen", []).append({
+                role: copy(goal) for role, goal in programs.items()
+            })
+            captured.update(programs)
+            return choose(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            chosen = assign.roles(
+                roster, capacities=capacities, rates=rates,
+                previous={"premium": "capable", "primary": "other",
+                          "runner_up": "weak", "budget": "fresh"},
+                require_tools={"premium": True},
+                tools={name: int(name == "capable") for name in roster}, gaps=gaps,
+            )
+        self.assertEqual(required_assignment(chosen["premium"])[0], "capable")
+        snapshots = captured.get("seen", [])
+        self.assertTrue(snapshots)
+        initial = snapshots[0]["premium"]
+        for name in ("fresh", "outcome-failure", "too-expensive-rung"):
+            indices = [i for i, candidate in enumerate(initial.names) if candidate == name]
+            self.assertTrue(indices, name)
+            self.assertTrue(all(initial.banned[i] for i in indices), name)
+
     def test_unavailable_group_is_fixed_out_of_the_role_program(self):
         """A blocked/depleted group cannot set a floor or win a role."""
         chosen = assign.roles(self.ladders, unavailable={"astra"})
@@ -786,6 +836,166 @@ class RolesTest(unittest.TestCase):
         names = [required_assignment(chosen[role])[0] for role in ("premium", "primary", "runner_up", "budget")]
         self.assertEqual(len(names), len(set(names)))
 
+    def test_role_anchor_ranking_uses_only_capability_verified_family_members(self):
+        """A tool-unverified variant must not lower a tool role's floor.
+
+        The family representative is chosen before the capability check would
+        have removed it: if the representative is the only member in the
+        ranked list, a verified sibling disappears and the anchor -- and with
+        it the role floor -- drops to a weaker model. The representative and
+        anchor ranking are therefore computed per role from the members that
+        satisfy that role's capability conditions.
+        """
+        ladders = {
+            "base": ladder(max=60.0),
+            "base-high": ladder(max=60.0),
+            "other-a": ladder(max=50.0),
+            "other-b": ladder(max=40.0),
+        }
+        chosen = assign.roles(
+            ladders,
+            tools={"base": 1, "base-high": None, "other-a": 1, "other-b": 1},
+            require_tools={"premium": True},
+            witnesses={"base-high": "base"},
+        )
+        # With the incapable representative removed per role, the anchor is
+        # the verified base (60), not other-a (50): the premium floor must
+        # stay at 60 minus one measured resolution step, not fall to 50.
+        self.assertIsNotNone(chosen["premium"])
+
+        import auto_router_pool.optimize as optimize
+        goals = {}
+        capture = optimize.choose_pool
+
+        def record(programs, *args, **kwargs):
+            goals.update(programs)
+            return capture(programs, *args, **kwargs)
+
+        with mock.patch.object(optimize, "choose_pool", side_effect=record):
+            assign.roles(
+                ladders,
+                tools={"base": 1, "base-high": None, "other-a": 1, "other-b": 1},
+                require_tools={"premium": True},
+                witnesses={"base-high": "base"},
+            )
+        # Every single-rung ladder: resolution 0, so the floor is the anchor's
+        # own measurement. Without the fix the anchor falls to other-a (50).
+        self.assertGreater(goals["premium"].floors["intel"], 55.0)
+
+    def test_no_verified_anchor_keeps_the_capability_row_without_a_borrowed_floor(self):
+        for capability in ("tools", "reasoning"):
+            with self.subTest(capability=capability):
+                gaps = []
+                first = []
+                choose = assign.optimize.choose_pool
+
+                def capture(programs, *args, **kwargs):
+                    first.append(programs["premium"])
+                    return choose(programs, *args, **kwargs)
+
+                with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+                    plans = assign.roles(
+                        {"barred": ladder(max=90.0), "unknown": ladder(max=50.0)},
+                        gaps=gaps, **{capability: {"barred": 0},
+                                      "require_" + capability: {"premium": True}},
+                    )
+                self.assertEqual(first[0].floors, {})
+                self.assertTrue(getattr(first[0], "require_" + capability))
+                self.assertEqual(set(first[0].names), {"barred", "unknown"})
+                self.assertIsNotNone(plans["premium"])
+                relaxed = [gap.get("relaxed") for gap in gaps]
+                self.assertIn("anchor_unavailable:premium", relaxed)
+                self.assertIn("require_" + capability + ":premium", relaxed)
+
+    def test_budget_retry_uses_only_measured_incumbent_demand(self):
+        for turns in (limits.MIN_TURNS - 1, limits.MIN_TURNS):
+            with self.subTest(turns=turns):
+                attempts = []
+                choose = assign.optimize.choose_pool
+
+                def capture(programs, volumes, reserve, **kwargs):
+                    attempts.append((reserve, programs["budget"].need.copy()))
+                    return choose(programs, volumes, reserve, **kwargs)
+
+                with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+                    assign.roles(
+                        {"fresh": ladder(max=50.0), "live": ladder(max=60.0)},
+                        capacities={"past": {"turns": turns, "rpm": 12},
+                                    "live": {"turns": 50, "rpm": 15}},
+                        previous={"budget": "past"}, unavailable={"fresh"},
+                    )
+                self.assertEqual(attempts, [
+                    (("budget", {"fresh"}), {}),
+                    (None, {"rpm": 12} if turns >= limits.MIN_TURNS else {}),
+                ])
+
+    def test_a_borrower_shares_the_witnessed_family_of_its_source(self):
+        """clone borrows base-high's ladder, and base-high folds to base on
+        its witness; the shared family map must keep clone and base-high from
+        holding two roles at once, or one measurement serves two roles."""
+        ladders = {
+            "base": ladder(max=60.0),
+            "base-high": ladder(max=60.0),
+            "clone": ladder(max=60.0),
+            "other-a": ladder(max=50.0),
+            "other-b": ladder(max=40.0),
+            # A fourth independent family: with only three, choose_pool()
+            # would relax budget's distinctness and the assertion below would
+            # pass on the relaxation instead of the separation constraint.
+            "other-c": ladder(max=30.0),
+        }
+        sources = {"clone": "base-high"}
+        witnesses = {"base-high": "base"}
+        families = assign._identity_families(
+            ladders, sources, witnesses=witnesses,
+        )
+        self.assertEqual(families["clone"], families["base-high"])
+        chosen = assign.roles(
+            ladders, sources=sources, witnesses=witnesses,
+        )
+        self.assertIsNotNone(chosen["premium"])
+        self.assertIsNotNone(chosen["primary"])
+        premium = required_assignment(chosen["premium"])[0]
+        primary = required_assignment(chosen["primary"])[0]
+        self.assertNotEqual(premium, primary)
+        # Four independent families serve the four roles with no distinctness
+        # relaxation, so the check below proves the separation constraint
+        # itself, not a relaxation the thin roster forced.
+        self.assertEqual(
+            len({required_assignment(chosen[role])[0]
+                 for role in ("premium", "primary", "runner_up", "budget")
+                 if chosen[role]}),
+            4,
+        )
+        # The borrowed pair never splits across two roles.
+        held = {required_assignment(chosen[role])[0]
+                for role in ("premium", "primary", "runner_up", "budget")
+                if chosen[role]}
+        self.assertFalse({"clone", "base-high"} <= held)
+
+    def test_role_anchor_ranking_also_guards_reasoning_requirements(self):
+        ladders = {
+            "base": ladder(max=60.0),
+            "base-high": ladder(max=60.0),
+            "other-a": ladder(max=50.0),
+            "other-b": ladder(max=40.0),
+        }
+        goals = {}
+        capture = assign.optimize.choose_pool
+
+        def record(programs, *args, **kwargs):
+            goals.update(programs)
+            return capture(programs, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=record):
+            assign.roles(
+                ladders,
+                reasoning={"base": 1, "base-high": None, "other-a": 1, "other-b": 1},
+                require_reasoning={"premium": True},
+                witnesses={"base-high": "base"},
+            )
+        self.assertGreater(goals["premium"].floors["intel"], 55.0)
+
     def test_borrower_ladder_is_a_candidate_but_not_a_second_rank(self):
         source = {
             "max": {"index": 60.0, "in": 5, "out": 5},
@@ -833,11 +1043,100 @@ class RolesTest(unittest.TestCase):
         explicit = assign.roles(self.ladders, sources={name: name for name in self.ladders})
         self.assertEqual(explicit, expected)
 
+    def test_effort_variant_family_uses_base_group_when_both_are_measured(self):
+        from auto_router_pool import optimize
+
+        variants = optimize.Goal(
+            names=["claude-opus-5-5", "claude-opus-5-5-high", "other"],
+            in_usd=[1.0, 1.0, 5.0], out_usd=[1.0, 1.0, 5.0],
+            dims={"intel": [58.0, 58.0, 58.0]},
+        )
+        source = {"claude-opus-5-5-high": "anthropic/claude-opus-5-5-high"}
+        families = assign._identity_families(
+            variants.names, source,
+            witnesses={"claude-opus-5-5-high": "claude-opus-5-5"},
+        )
+        self.assertEqual(families["claude-opus-5-5-high"], "claude-opus-5-5")
+        chosen = optimize.choose_pool(
+            {"premium": variants, "primary": variants}, families=families,
+        )
+        self.assertIsNotNone(chosen)
+        assert chosen is not None
+        self.assertIn("other", chosen.values())
+        self.assertEqual(len(set(chosen.values())), 2)
+
+    def test_an_effort_variant_group_is_the_same_family_as_its_upstream(self):
+        """Live 2026-12-20: group claude-opus-5-5-high carried upstream
+        anthropic/claude-opus-5-5 with a base_model naming its own -high slug, so
+        premium and primary both resolved to one endpoint (rpm 2, tpm 582)."""
+        ladders = {"claude-opus-5-5": ladder(max=58.0, high=56.0),
+                   "claude-opus-5-5-high": ladder(max=58.0, high=56.0),
+                   "other": ladder(max=50.0)}
+        sources = {"claude-opus-5-5-high": "anthropic/claude-opus-5-5-high"}
+        families = assign._identity_families(
+            ladders, sources,
+            witnesses={"claude-opus-5-5-high": "claude-opus-5-5"},
+        )
+        kept = assign._distinct_sources(sorted(ladders), sources, families=families)
+        self.assertEqual(
+            len({"claude-opus-5-5", "claude-opus-5-5-high"} & set(kept)), 1, kept,
+        )
+        chosen = assign.roles(
+            ladders, sources=sources,
+            witnesses={"claude-opus-5-5-high": "claude-opus-5-5"},
+        )
+        # A three-model roster cannot fill four distinct roles: the solver
+        # reports which relaxation it needed rather than claiming four
+        # independent providers.
+        self.assertIsNotNone(chosen["premium"])
+        # The incident itself: premium and primary must not collapse onto the
+        # same endpoint, and primary must still be filled.
+        premium = required_assignment(chosen["premium"])[0]
+        primary = required_assignment(chosen["primary"])[0]
+        self.assertNotEqual(premium, primary)
+        self.assertIsNotNone(chosen["runner_up"])
+        self.assertIsNotNone(chosen["budget"])
+        self.assertEqual(
+            len({required_assignment(chosen[role])[0]
+                 for role in ("premium", "primary")}), 2,
+        )
+
+    def test_a_numbered_model_with_no_base_is_not_an_effort_clone(self):
+        names = ("claude-opus-5-5", "claude-opus-5-5-high", "solo-high")
+        families = assign._identity_families(
+            names,
+            witnesses={"claude-opus-5-5-high": "claude-opus-5-5"},
+        )
+        self.assertEqual(families["claude-opus-5-5-high"], "claude-opus-5-5")
+        self.assertEqual(families["solo-high"], "solo-high")
+
+    def test_an_unwitnessed_numbered_effort_suffix_stays_distinct(self):
+        """A real standalone model ending in an effort token is not cloned."""
+        families = assign._identity_families(["solo-high"])
+        self.assertEqual(families["solo-high"], "solo-high")
+
     def test_equivalent_benchmark_slug_is_an_own_measurement(self):
         """Provider namespaces and AA dot spelling do not imply borrowed quality."""
         candidates = {"provider/model-1.5": ladder(max=50)}
         solved = assign.roles(candidates, sources={"provider/model-1.5": "model-1-5"})
         self.assertTrue(all(value is not None for value in solved.values()))
+        # The mapping must be honoured as the model's own identity: its family
+        # is the normalized slug, not a borrowed source it would have to be
+        # de-duplicated against.
+        self.assertEqual(
+            assign._identity_families(
+                ["provider/model-1.5"], {"provider/model-1.5": "model-1-5"}
+            ),
+            {"provider/model-1.5": "model-1-5"},
+        )
+        # A wrongly borrowed mapping would exclude the only candidate from the
+        # ranking and leave every role None.
+        self.assertEqual(
+            assign._distinct_sources(
+                ["provider/model-1.5"], {"provider/model-1.5": "model-1-5"}
+            ),
+            ["provider/model-1.5"],
+        )
 
     def test_operational_tool_evidence_requires_verified_roundtrip(self):
         def row(name, status=None, verified=False, advertised=False):
@@ -1693,6 +1992,179 @@ class IndexlessTaskMembersTest(unittest.TestCase):
         self.assertEqual([m for m, _, _ in placed["entries"]], ["priced-indexed"])
 
 
+class ProviderRiskTest(unittest.TestCase):
+    """The provider-risk dimension of the membership and role programs.
+
+    A weak provider (thin abuse monitoring, a hard 5-hour usage cap) is kept
+    out of the general pool by a model-level row of the same LP, and the role
+    program buys it only when nothing strong ties on cost.
+    """
+
+    def setUp(self):
+        assign.set_reasoning_multipliers({})
+        assign.set_token_mix({"in": 24.0, "out": 6.0})
+
+    def test_members_excludes_a_capped_risk_model(self):
+        # Both models clear the floor at the same price; the weak provider is
+        # the row x[m] <= 0, so only the strong one is drawn.
+        ladders = {"kimi": SOL, "sol": SOL}
+        drawn = assign.members(
+            ladders, 50.0, risk={"kimi": 0.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual([name for name, _ in drawn], ["sol"])
+
+    def test_members_reports_the_risk_cap_rejection(self):
+        excluded = []
+        report = []
+        assign.members(
+            {"kimi": SOL}, 50.0, risk={"kimi": 0.0}, risk_cap=0.0,
+            excluded=excluded, report=report,
+        )
+        self.assertEqual(excluded, [{"model": "kimi", "reasons": ["provider_risk_cap"]}])
+        self.assertEqual(report[0]["reason"], "provider_risk_cap")
+
+    def test_members_keeps_a_model_with_no_risk_reading(self):
+        # Absence of a reading is not weakness: an unmeasured provider is never
+        # compiled out of the tier, it just carries no risk column.
+        drawn = assign.members(
+            {"kimi": SOL, "sol": SOL}, 50.0, risk={"sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual([name for name, _ in drawn], ["kimi", "sol"])
+
+    def test_place_excludes_a_risk_capped_model_from_the_frontier(self):
+        # The frontier tier backs every hard request, so a model that dies on
+        # its own quota there is a single point of failure.
+        placed = assign.place(
+            ["kimi", "sol"], {"kimi": ASTRA, "sol": ASTRA},
+            risk={"kimi": 0.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual(
+            [model for model, _, _ in placed["entries"]], ["sol"]
+        )
+        self.assertEqual(placed["skipped"], ["kimi"])
+
+    def test_grow_does_not_re_admit_a_risk_capped_model(self):
+        # Growth runs the same membership program, so the cap that kept the
+        # weak provider out of the initial admission holds during padding too.
+        grown = assign.grow(
+            {"frontier": [("sol", "max")]},
+            {"kimi": ASTRA, "sol": ASTRA},
+            band=3.0,
+            risk={"kimi": 0.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual([model for model, _ in grown["frontier"]], ["sol"])
+
+    def test_roles_uses_provider_risk_as_a_final_tie_break(self):
+        # The measured floor is 59 and all rungs cost 0.03 per run. With two
+        # models and four roles, only premium/primary must remain distinct.
+        # Enumerate the independent model-level feasible set instead of
+        # assuming which of two equally optimal roles holds the weak model.
+        ladders = {
+            "kimi": {"max": {"index": 60.0, "in": 1, "out": 1},
+                     "high": {"index": 59.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 1, "out": 1},
+                    "high": {"index": 59.0, "in": 1, "out": 1}},
+        }
+        roles = ("premium", "primary", "runner_up", "budget")
+        feasible = [
+            models for models in itertools.product(ladders, repeat=len(roles))
+            if models[0] != models[1]
+        ]
+        def objective(models):
+            return len(models) * 0.03, models.count("kimi")
+
+        optimum = min(map(objective, feasible))
+        self.assertEqual(len(feasible), 8)
+        self.assertEqual(optimum, (0.12, 1))
+        gaps = []
+        chosen = assign.roles(
+            ladders, provider_risk={"kimi": 0.0, "sol": 1.0}, gaps=gaps,
+        )
+        assignments = [required_assignment(chosen[role]) for role in roles]
+        models = tuple(value[0] for value in assignments)
+        self.assertIn(models, feasible)
+        self.assertEqual(objective(models), optimum)
+        actual_cost = sum(assign.cost(value[3], {"in": 24.0, "out": 6.0})
+                          for value in assignments)
+        self.assertAlmostEqual(actual_cost, optimum[0])
+        self.assertTrue(all(value[2] >= 59.0 for value in assignments))
+        for value in assignments:
+            self.assertIn(value[3]["effort"], ladders[value[0]])
+        self.assertIn("distinctness:runner_up", [gap.get("relaxed") for gap in gaps])
+
+    def test_a_risk_capped_model_does_not_set_the_frontier_floor(self):
+        # The capped model scores 90, far above ``strong``. Letting it set the
+        # floor (87) would empty a tier ``strong`` alone fills at floor 57.
+        ladders = {"weak": ladder(max=90.0), "strong": ladder(max=60.0)}
+        excluded = []
+        placed = assign.place(
+            ["weak", "strong"], ladders, band=3.0, excluded=excluded,
+            risk={"weak": 0.0, "strong": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual(placed["entries"], [("strong", "max", 60.0)])
+        self.assertEqual(placed["target"], 60.0)
+        self.assertIn({"model": "weak", "reasons": ["provider_risk_cap"]}, excluded)
+        self.assertIn({"model": "weak", "reasons": ["provider_risk_cap"]},
+                      placed["excluded"])
+        uncapped = assign.place(["weak", "strong"], ladders, band=3.0)
+        self.assertEqual(uncapped["entries"], [("weak", "max", 90.0)])
+
+    def test_grow_drops_an_existing_risk_capped_member(self):
+        # A member already in the tier (for example a micro reinsertion) is held
+        # to the same cap as a candidate added by growth, even at the limit.
+        ladders = {"weak": ladder(max=60.0), "strong": ladder(max=60.0)}
+        grown = assign.grow(
+            {"light": [("weak", "max")]}, ladders, limit=1, band=3.0,
+            risk={"weak": 0.0}, risk_cap=0.0,
+        )
+        self.assertNotIn("weak", [model for model, _ in grown["light"]])
+
+    def test_roles_keeps_weak_provider_when_strong_provider_is_unavailable(self):
+        ladders = {
+            "kimi": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 1, "out": 1}},
+        }
+        chosen = assign.roles(
+            ladders, provider_risk={"kimi": 0.0, "sol": 1.0},
+            unavailable={"sol"},
+        )
+        for role in ("premium", "primary", "runner_up", "budget"):
+            assignment = required_assignment(chosen[role])
+            self.assertEqual(assignment[0], "kimi")
+            self.assertGreaterEqual(assignment[2], 60.0)
+
+    def test_roles_keeps_a_weak_provider_when_it_is_cheaper(self):
+        # Risk never beats money: a weak provider that clears the floor for
+        # less is still in the pool -- the program buys the strong provider
+        # only inside a cost tie, never instead of a cheaper model.
+        ladders = {
+            "kimi": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 9, "out": 9}},
+        }
+        chosen = assign.roles(ladders, provider_risk={"kimi": 0.0, "sol": 1.0})
+        held = {value[0] for value in chosen.values() if value}
+        self.assertIn("kimi", held)
+        self.assertIn("sol", held)
+
+    def test_roles_leaves_unmeasured_risk_unpunished(self):
+        # A provider with no risk reading competes as strong: absence of
+        # evidence is not a weak provider. The unmeasured one wins the cost
+        # tie only as the pinned incumbent; a fresh tie is a free choice, and
+        # the program keeps whichever assignment is cheapest, which is both.
+        ladders = {
+            "new": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 1, "out": 1}},
+        }
+        chosen = assign.roles(
+            ladders, previous={"premium": "new"}, provider_risk={"sol": 1.0},
+        )
+        self.assertEqual(chosen["premium"][0], "new")
+        chosen = assign.roles(
+            ladders, previous={"premium": "sol"}, provider_risk={"sol": 1.0},
+        )
+        self.assertEqual(chosen["premium"][0], "sol")
+
+
 class ScheduleTest(unittest.TestCase):
     def test_every_level_is_covered_within_one_band(self):
         ladders = {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}
@@ -2015,6 +2487,242 @@ class BorrowedLadderCandidateRetentionTest(unittest.TestCase):
         self.assert_borrower_retained(assigned)
 
 
+class IdentityFamilyNormalizationTest(unittest.TestCase):
+    def test_effort_variant_folds_into_dotted_or_prefixed_base_name(self):
+        families = assign._identity_families(
+            ["openai/gpt-5.1", "openai/gpt-5.1-high"],
+            witnesses={"openai/gpt-5.1-high": "openai/gpt-5.1"},
+        )
+        self.assertEqual(families["openai/gpt-5.1"], "gpt-5-1")
+        self.assertEqual(families["openai/gpt-5.1-high"], "gpt-5-1")
+
+    def test_an_unwitnessed_effort_variant_stays_its_own_family(self):
+        """Two models differing by an effort token are not one model.
+
+        A shared name stem is not a shared identity: ``foo`` and ``foo-max``
+        with their own measurements stay separate unless a canonical id or
+        model card witnessed the relationship.
+        """
+        families = assign._identity_families(["foo", "foo-max"])
+        self.assertEqual(families["foo"], "foo")
+        self.assertEqual(families["foo-max"], "foo-max")
+
+    def test_a_witness_naming_a_different_group_does_not_fold(self):
+        families = assign._identity_families(
+            ["base", "base-high", "other"],
+            witnesses={"base-high": "other"},
+        )
+        self.assertEqual(families["base-high"], "base-high")
+
+    def test_a_fold_applies_to_every_group_sharing_the_score_source(self):
+        """One ladder is one family, whoever borrows it.
+
+        ``clone`` borrows ``base-high``'s ladder (sources name it), and
+        ``base-high`` folds into ``base`` on its witness. If the fold were
+        applied per name, clone would stay in family ``base-high`` while its
+        measurement moved to ``base`` -- two roles could then take the same
+        measurement.
+        """
+        families = assign._identity_families(
+            ["base", "base-high", "clone"],
+            sources={"clone": "base-high"},
+            witnesses={"base-high": "base"},
+        )
+        self.assertEqual(families["base-high"], "base")
+        self.assertEqual(families["clone"], "base")
+        self.assertEqual(families["clone"], families["base-high"])
+
+    def test_a_borrowed_source_takes_the_witnessed_family_of_its_owner(self):
+        """clone borrows tall-high's ladder; tall-high folds to tall on its
+        witness, so clone -- the same measurement -- folds with it. The fold
+        is decided per score source and applied to every name sharing it."""
+        families = assign._identity_families(
+            ["base", "base-high", "clone", "tall", "tall-high"],
+            sources={"clone": "tall-high"},
+            witnesses={"base-high": "base", "tall-high": "tall"},
+        )
+        self.assertEqual(families["tall-high"], "tall")
+        self.assertEqual(families["clone"], "tall")
+        self.assertEqual(families["base-high"], "base")
+
+    def test_two_witnesses_claiming_different_targets_do_not_split_one_source(self):
+        """Two witnesses claiming different targets for one source contradict
+        each other: the contradicting claim is rejected and the shared source
+        never splits into two families."""
+        # base-high folds source "base-high" to base on its witness; x-high
+        # borrows the same ladder but claims tall. tall is not the stem's
+        # claimed source, so x-high's claim is rejected, and x-high -- the
+        # same measurement -- still follows the source's one fold.
+        families = assign._identity_families(
+            ["base", "base-high", "tall", "x-high"],
+            sources={"x-high": "base-high"},
+            witnesses={"base-high": "base", "x-high": "tall"},
+        )
+        self.assertEqual(families["base-high"], "base")
+        self.assertEqual(families["x-high"], "base")
+        self.assertEqual(families["tall"], "tall")
+
+
+class BorrowedEffortFamilyTest(unittest.TestCase):
+    def test_effort_variant_of_borrowed_base_joins_borrowed_family(self):
+        families = assign._identity_families(
+            ["base", "base-high"],
+            {"base": "other"},
+            witnesses={"base-high": "base"},
+        )
+        self.assertEqual(families["base"], "other")
+        self.assertEqual(families["base-high"], "other")
+
+    def test_an_unwitnessed_variant_of_a_borrowed_base_stays_separate(self):
+        families = assign._identity_families(["base", "base-high"], {"base": "other"})
+        self.assertEqual(families["base"], "other")
+        self.assertEqual(families["base-high"], "base-high")
+
+
+class PrefixedBorrowedCloneEffortVariantTest(unittest.TestCase):
+    def test_effort_variant_of_prefixed_borrowed_clone_joins_original_family(self):
+        families = assign._identity_families(
+            ["orig", "provider/clone", "clone-high"],
+            sources={"provider/clone": "orig"},
+            witnesses={"clone-high": "provider/clone"},
+        )
+        self.assertEqual(families["orig"], "orig")
+        self.assertEqual(families["provider/clone"], "orig")
+        self.assertEqual(families["clone-high"], "orig")
+
+    def test_colliding_unborrowed_slug_wins_deterministically_for_effort_variant(self):
+        for roster in (
+            ["orig", "clone", "provider/clone", "clone-high"],
+            ["provider/clone", "clone-high", "orig", "clone"],
+        ):
+            families = assign._identity_families(
+                roster,
+                sources={"provider/clone": "orig"},
+                witnesses={"clone-high": "clone"},
+            )
+            self.assertEqual(families["clone"], "clone")
+            self.assertEqual(families["provider/clone"], "orig")
+            self.assertEqual(families["clone-high"], "clone")
+
+
+class VariantWitnessesTest(unittest.TestCase):
+    def row(self, name, upstream, base_model=None):
+        info = {"id": "d-" + name, "mode": "chat"}
+        if base_model is not None:
+            info["base_model"] = base_model
+        return {
+            "model_name": name,
+            "litellm_params": {"model": upstream},
+            "model_info": info,
+        }
+
+    def test_shared_upstream_route_witnesses_an_effort_variant(self):
+        rows = [
+            self.row("claude-opus-5-5", "anthropic/claude-opus-5-5"),
+            self.row("claude-opus-5-5-high", "anthropic/claude-opus-5-5"),
+        ]
+        self.assertEqual(
+            assign.variant_witnesses(rows),
+            {"claude-opus-5-5-high": "claude-opus-5-5"},
+        )
+
+    def test_exact_route_equality_only(self):
+        # Routes that differ only by an effort token do not witness each other:
+        # the witness requires exactly the same canonical upstream id.
+        rows = [
+            self.row("foo", "openai/foo"),
+            self.row("foo-max", "openai/foo-max"),
+        ]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
+    def test_card_metadata_witnesses_the_base(self):
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base-high", base_model="openai/base"),
+        ]
+        self.assertEqual(
+            assign.variant_witnesses(rows),
+            {"base-high": "base"},
+        )
+
+    def test_ambiguous_evidence_claims_nothing(self):
+        rows = [
+            self.row("base-a", "openai/base"),
+            self.row("base-b", "openai/base"),
+            self.row("base-high", "openai/base-high"),
+        ]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
+    def test_an_own_measurement_is_not_a_witness(self):
+        rows = [
+            self.row("foo", "openai/foo"),
+            self.row("foo-max", "openai/foo-max", base_model="openai/foo-max"),
+        ]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
+    def test_multiple_variants_each_witness_when_unambiguous(self):
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base"),
+            self.row("base-low", "openai/base"),
+        ]
+        self.assertEqual(
+            assign.variant_witnesses(rows),
+            {"base-high": "base", "base-low": "base"},
+        )
+
+    def test_row_without_model_name_is_ignored(self):
+        rows = [{"litellm_params": {"model": "openai/x"}, "model_info": {}}]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
+    def test_empty_rows_are_empty_witnesses(self):
+        self.assertEqual(assign.variant_witnesses([]), {})
+        self.assertEqual(assign.variant_witnesses(None), {})
+
+    def test_conflicting_card_evidence_within_a_group_witnesses_nothing(self):
+        # Two deployments of one group claiming different bases contradict
+        # each other; the group then attests no relationship at all.
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base-high", base_model="openai/base-high"),
+            self.row("base-high", "openai/base", base_model="openai/base"),
+        ]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
+    def test_a_card_naming_another_base_vetoes_a_shared_route(self):
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base", base_model="openai/different"),
+        ]
+        self.assertEqual(assign.variant_witnesses(rows), {})
+
+    def test_a_self_pointing_card_still_allows_the_shared_route_to_witness(self):
+        # A card naming only the variant's own slug (base_model=base-high on
+        # base-high) proves nothing by itself, but it must not block the exact
+        # shared upstream route from witnessing the relationship.
+        rows = [
+            self.row("base", "anthropic/base"),
+            self.row("base-high", "anthropic/base", base_model="anthropic/base-high"),
+        ]
+        self.assertEqual(
+            assign.variant_witnesses(rows),
+            {"base-high": "base"},
+        )
+
+    def test_alias_rows_witness_nothing(self):
+        """A group alias is a redirect that repeats its target's deployment;
+        mixing its evidence with the target's would aggregate two claims."""
+        rows = [
+            self.row("base", "openai/base"),
+            self.row("base-high", "openai/base"),
+            # The alias repeats base's row under another name.
+            self.row("base:free", "openai/base"),
+        ]
+        self.assertEqual(
+            assign.variant_witnesses(rows, aliases={"base:free": "base"}),
+            {"base-high": "base"},
+        )
+
 class EffortMixtureTest(unittest.TestCase):
     VARIANTS = {
         "low": {"index": 40.0, "in": 1.0, "out": 1.0},
@@ -2035,6 +2743,8 @@ class EffortMixtureTest(unittest.TestCase):
 
     def test_floor_above_every_rung_is_none(self):
         self.assertIsNone(assign.effort_mixture(self.VARIANTS, 61.0))
+
+
 
 
 if __name__ == "__main__":

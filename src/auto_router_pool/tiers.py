@@ -22,7 +22,7 @@ Precedence is fixed: output modality first, then media input, then code, then
 text shape, with ``대화·요약·번역·창작 텍스트`` as the default. A tier with no model
 is dropped instead of published empty, and the fallback tier is the catch-all.
 
-``auto-strix`` -- security work: static analysis, exploit reproduction, threat
+``auto-security`` -- security work: static analysis, exploit reproduction, threat
 modelling, incident response.
 ``auto-advisor`` -- model behaviour monitoring: drift, regressions, root cause,
 guardrail review.
@@ -54,16 +54,29 @@ from .assign import (
     place,
     relax_members,
     resolution as assign_resolution,
+    risk_capped,
 )
 from .catalog import strip_routing_suffix
 
-# ``auto-strix`` stays published for compatibility and carries the defense
-# pool: existing callers asked for security work, and the measured refusal
-# behaviour makes the defense reading the safe default.  The attack pool
-# is opt-in under its own label so no existing caller is silently moved
-# onto models selected for performing attack procedure.
-ROUTERS = ("auto", "auto-classify", "auto-strix", "auto-strix-attack",
-           "auto-strix-defense", "auto-advisor")
+# ``auto-security`` is the security router's current name. The legacy
+# ``auto-strix`` label stays published for compatibility and carries the
+# defense pool: existing callers asked for security work, and the measured
+# refusal behaviour makes the defense reading the safe default. The attack
+# pool is opt-in under its own label so no existing caller is silently
+# moved onto models selected for performing attack procedure.
+ROUTERS = ("auto", "auto-classify", "auto-security", "auto-strix",
+           "auto-strix-attack", "auto-strix-defense", "auto-advisor")
+
+# The routers that deliberately carry weak providers. A model whose
+# provider has thin abuse monitoring or a hard usage cap (a 5-hour quota)
+# is excluded from every other router's membership program (the row
+# ``x[m] <= 0``) and is weighed -- not banned -- inside these, so the same
+# model stays routable exactly where its risk is the price a role chose
+# to pay, under the current name and the legacy labels alike.
+SECURITY_ROUTER = "auto-security"
+SECURITY_ROUTERS = frozenset({
+    "auto-security", "auto-strix", "auto-strix-attack", "auto-strix-defense",
+})
 
 
 def __getattr__(name: str) -> int:
@@ -113,6 +126,12 @@ TIER_CONTRACTS = {
         "COMPLEX": contracts.text(tools=True),
         "REASONING": contracts.text(tools=True, reasoning=True),
     },
+    "auto-security": {
+        "SIMPLE": contracts.text(tools=True),
+        "MEDIUM": contracts.text(tools=True),
+        "COMPLEX": contracts.text(tools=True),
+        "REASONING": contracts.text(tools=True, reasoning=True),
+    },
     "auto-strix": {
         "SIMPLE": contracts.text(tools=True),
         "MEDIUM": contracts.text(tools=True),
@@ -158,8 +177,9 @@ def tier_contract(router: str, tier: str) -> dict | None:
     table = TIER_CONTRACTS.get(router)
     if table is not None:
         return table.get(tier)
-    if tier in TIER_CONTRACTS["auto"]:
-        return TIER_CONTRACTS["auto"][tier]
+    task_contracts = TIER_CONTRACTS.get("auto") or {}
+    if tier in task_contracts:
+        return task_contracts[tier]
     return SEVERITY_DEFAULT_CONTRACTS.get(tier)
 
 
@@ -295,6 +315,27 @@ def _record_advertised(constraints, router: str, tier: str, entries,
     })
 
 
+def _template_key(name: str, tier_map: dict) -> str | None:
+    """Which shipped template governs this router.
+
+    Named templates (``auto``, ``auto-classify``, ``auto-strix``,
+    ``auto-advisor``) resolve by identity even when a tier is withheld and
+    even when multiple templates share the same tier vocabulary. Only an
+    unknown operator label falls back to vocabulary matching, and never to
+    ``auto-classify`` (which has distinct order-pinning semantics).
+    """
+    if name in TIER_CONTRACTS:
+        return name
+    names = set(tier_map)
+    return next(
+        (key for key, table in TIER_CONTRACTS.items()
+         if key not in ("auto-classify", "auto-security", "auto-strix",
+                        "auto-strix-attack",
+                        "auto-strix-defense") and names == set(table)),
+        None,
+    )
+
+
 def _grow_admit(router: str, evidence, excluded=None, unavailable=()):
     """``admit(tier, model)`` for grow across contracts and availability."""
     if evidence is None and not unavailable:
@@ -388,6 +429,23 @@ AUTO_EXAMPLES = {
     T_VIDEO: "15초 제품 소개 영상을 생성 → " + T_VIDEO,
 }
 
+
+def _josa(word: str, consonant: str, vowel: str) -> str:
+    """``word`` plus the particle its final syllable takes (``을``/``를`` ...)."""
+    last = word[-1] if word else ""
+    if not ("가" <= last <= "힣"):
+        return word + vowel
+    final = (ord(last) - ord("가")) % 28
+    # ``(으)로`` keeps ``로`` after a final ㄹ (index 8).
+    if consonant == "으로" and final == 8:
+        return word + vowel
+    return word + (consonant if final else vowel)
+
+
+# Every task tier a classifier prompt can name. A published contract may only
+# name the tiers it publishes (``contract_errors``).
+TASK_TIERS = (T_SIMPLE, T_CHAT, T_CODE, T_OPS, FRONTIER, T_VISION, T_IMAGE, T_VIDEO)
+
 _PROMPT_HEAD = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
     "평가합니다. 다음 순서로 판정해 정확히 하나의 tier를 고릅니다. "
@@ -434,7 +492,16 @@ def classifier_prompt(published, fallback: str | None = None) -> str:
     order = " ".join(f"{index}. {step}." for index, step in enumerate(steps, 1))
     catch_all = ""
     if fallback in present:
-        catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
+        # A Hangul tier name takes the particle directly ("...텍스트로
+        # 분류합니다"); a Latin identifier needs the word "tier" so the
+        # particle is not glued to a bare id ("chat tier로 분류합니다").
+        if "가" <= fallback[-1:] <= "힣":
+            catch_all = (
+                " 어느 tier에도 확신이 없으면 "
+                f"{_josa(fallback, '으로', '로')} 분류합니다."
+            )
+        else:
+            catch_all = f" 어느 tier에도 확신이 없으면 {fallback} tier로 분류합니다."
     return (_PROMPT_HEAD + order + catch_all + _PROMPT_TAIL).strip()
 
 
@@ -550,7 +617,8 @@ def _compact(tier_map: dict) -> dict:
 def _top(roles, models_by_role, ladders, band, mix, free_models=(),
          gaps=None, router="auto", tier=FRONTIER, evidence=None, excluded=None,
          merged=None, unavailable=(), effort_support=None, capacity=None,
-         relaxations=None, floors=None, quality_floors=None):
+         relaxations=None, floors=None, quality_floors=None,
+         provider_risk=None, risk_cap: float = 0.0):
     """Top tier: equal-score placement, widened only by a reported relaxation.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -607,12 +675,17 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
         models, ladders, band, mix, free_models, dimensions=asked,
         admit=_admits(router, tier, evidence, excluded, unavailable),
         effort_support=effort_support, quality_floors=quality_floors,
+        risk=provider_risk, risk_cap=risk_cap,
     )
     # Roles may share a model, so the placement can name it more than once;
     # the tier is short when it has fewer *distinct* members than the policy.
     kept = list(dict.fromkeys(
         (model, effort) for model, effort, _ in placed["entries"]
     ))
+    if excluded is not None:
+        excluded.extend({"router": router, "tier": tier, **item}
+                        for item in placed["excluded"]
+                        if "provider_risk_cap" in item["reasons"])
     want = policy.current().tier_min_members
     if len(kept) < want:
         kept = _relax_top(
@@ -620,6 +693,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
             evidence=evidence, unavailable=unavailable, effort_support=effort_support,
             capacity=capacity, relaxations=relaxations, kept=kept, floors=floors,
             quality_floors=quality_floors,
+            provider_risk=provider_risk, risk_cap=risk_cap,
         )
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
         gap = {
@@ -647,7 +721,8 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
 
 def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
                evidence, unavailable, effort_support, capacity, relaxations,
-               kept, floors=None, quality_floors=None):
+               kept, floors=None, quality_floors=None,
+               provider_risk=None, risk_cap: float = 0.0):
     """Widen a short frontier placement with the elastic membership program.
 
     The floor is the placement's own, taken over the same candidates the
@@ -669,6 +744,9 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
     rungs = []
     blocked_reasons = set()
     for model in models:
+        if risk_capped(model, provider_risk, risk_cap):
+            blocked_reasons.add("provider_risk_cap")
+            continue
         reasons = admit(model) if admit is not None else []
         if reasons:
             if "availability_zero" in reasons:
@@ -727,6 +805,7 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
             floors, None, floor if asked else floor["intel"], inclusive=True,
         ),
         hard=quality_floors, free_models=free_models,
+        risk=provider_risk, risk_cap=risk_cap,
     )
     widened = relaxation["members"]
     final = (
@@ -873,7 +952,8 @@ def redundant(
 def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
               gaps=None, router="auto", evidence=None, excluded=None,
               merged=None, unavailable=(), effort_support=None, capacity=None,
-              relaxations=None, floors=None, quality_floors=None):
+              relaxations=None, floors=None, quality_floors=None,
+              provider_risk=None, risk_cap: float = 0.0):
     """Compile the frontier tier from premium, primary and runner-up roles with admission evidence."""
     return _top(
         ("premium", "primary", "runner_up"),
@@ -881,6 +961,7 @@ def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
         ladders, band, None, free_models, gaps, router, FRONTIER,
         evidence, excluded, merged, unavailable, effort_support,
         capacity, relaxations, floors, quality_floors,
+        provider_risk, risk_cap,
     )
 
 
@@ -894,6 +975,10 @@ TIER_FLOORS = {
     "auto-classify": {
         "SIMPLE": "budget", "MEDIUM": "budget",
         "COMPLEX": "primary", "REASONING": "premium",
+    },
+    "auto-security": {
+        "SIMPLE": "budget", "MEDIUM": "primary",
+        "COMPLEX": "premium", "REASONING": "premium",
     },
     "auto-strix": {
         "SIMPLE": "budget", "MEDIUM": "primary",
@@ -955,6 +1040,12 @@ TIER_DIMENSIONS = {
     "auto-classify": {
         "SIMPLE": ("instruction",),
         "MEDIUM": ("broad",),
+        "COMPLEX": ("code", "agentic"),
+        "REASONING": ("reasoning", "science"),
+    },
+    "auto-security": {
+        "SIMPLE": ("code",),
+        "MEDIUM": ("agentic",),
         "COMPLEX": ("code", "agentic"),
         "REASONING": ("reasoning", "science"),
     },
@@ -1324,7 +1415,8 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   mix, allow, micro=(), free_models=(), caps=None,
                   gaps=None, evidence=None, anchors=None,
                   constraints=None, merged=None, unavailable=(), quality_floors=None,
-                  effort_support=None, capacity=None, relaxations=None) -> dict:
+                  effort_support=None, capacity=None, relaxations=None,
+                  provider_risk=None, risk_cap: float = 0.0) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -1332,8 +1424,19 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     would name models no measured inequality admitted, which is exactly the
     fake membership this pool must not route on. The taxonomy is the union of
     the tiers the roster supports, not a constant list.
+
+    ``provider_risk``/``risk_cap`` compile the provider-risk dimension into
+    every tier's membership program except the security router's own: on the
+    general routers a weak provider (thin abuse monitoring or a hard usage cap
+    such as a 5-hour quota) takes the model-level row ``x[m] <= 0``, so one
+    exhausted quota cannot darken every tier of ``auto`` at once; the security
+    router's program runs without the row, so the same model stays routable
+    there -- that is the one role whose LP chose it deliberately.
     """
     plan = TIER_FLOORS.get(name, {})
+    # The security tier keeps weak providers reachable: its LP weighs risk in
+    # the objective instead of banning the column.
+    tier_risk = None if name in SECURITY_ROUTERS else provider_risk
     out = {}
     for tier, entries in tier_map.items():
         rejected: list[dict] = []
@@ -1512,6 +1615,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
             effort_support=effort_support,
+            risk=tier_risk, risk_cap=risk_cap,
         )
         relaxation = None
         if len(picked) < policy.current().tier_min_members:
@@ -1530,6 +1634,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     _cut_floor_below(floors, role, floor), slack,
                 ),
                 hard=quality_floors, free_models=free_models,
+                risk=tier_risk, risk_cap=risk_cap,
             )
             if len(relaxation["members"]) > len(picked):
                 picked = _order_like_members(relaxation["members"], ladders, mix, free_models)
@@ -1616,7 +1721,13 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     # complex or reasoning tiers by the unmeasured-candidate report.
     light = T_SIMPLE if T_SIMPLE in out else "SIMPLE"
     if micro and light in out:
-        chosen = [model for model in micro if model not in dict(out[light])]
+        # The provider-risk cap applies to a micro insertion exactly as it does
+        # to the program's own members; the security router is exempt.
+        chosen = [
+            model for model in micro
+            if model not in dict(out[light])
+            and not risk_capped(model, tier_risk, risk_cap)
+        ]
         out[light] = [(model, "low") for model in chosen] + out[light]
     return out
 
@@ -1640,6 +1751,8 @@ def auto_tiers(
     relaxations=None,
     floors=None,
     quality_floors=None,
+    provider_risk=None,
+    risk_cap: float = 0.0,
 ):
     """Build compact custom auto-tier seeds from role models, light models and media groups."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
@@ -1654,6 +1767,7 @@ def auto_tiers(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
             evidence, None, merged, unavailable, effort_support,
             capacity, relaxations, floors, quality_floors,
+            provider_risk, risk_cap,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -1674,7 +1788,7 @@ def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micr
     })
 
 
-def strix_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
+def security_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
     """Security work: no tier may be so cheap that it cannot read code.
 
     A scan that misses a hardcoded secret is worse than no scan, so even the light
@@ -1688,6 +1802,11 @@ def strix_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=(
         "COMPLEX": [(primary, "high"), (premium, "high"), (runner_up, "high")],
         "REASONING": [(premium, "xhigh"), (primary, "high"), (runner_up, "high")],
     })
+
+
+def strix_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
+    """Legacy ``auto-strix`` seed: the security template under its old name."""
+    return security_tiers(primary, premium, budget, runner_up, micro)
 
 
 def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
@@ -1757,7 +1876,7 @@ def publishable(router: str, tier_map: dict, unavailable=()) -> bool:
 
     Every managed router is a chat router. ``auto`` also carries image and video
     tiers, but the catch-all slot ``y[t]`` still has to be a text-contract tier
-    with members. A focus router (auto-classify, auto-strix, auto-advisor)
+    with members. A focus router (auto-classify, auto-security, auto-advisor)
     whose every text tier is empty or cooled down would otherwise publish
     ``tiers: {}``. With no live text tier the program has no solution for that
     slot, and the router keeps its last validated text tiers rather than
@@ -1827,20 +1946,64 @@ def contract(tier_map: dict, definitions: dict, examples: dict,
     }
 
 
-def policies(maps: dict, unavailable=()) -> dict:
+def contract_errors(config: dict) -> list[str]:
+    """Every way a router config's classifier contract disagrees with its tiers.
+
+    ``tiers``, ``tier_model_configs``, ``tier_definitions``, ``fallback_tier``,
+    the examples and the prompt must describe the same published tiers. An
+    empty list means consistent; anything else must stop the apply.
+    """
+    tiers = config.get("tiers") or {}
+    published = set(tiers)
+    errors: list[str] = []
+    definitions = config.get("tier_definitions")
+    if definitions is not None:
+        defined = [str(item.get("name")) for item in definitions if isinstance(item, dict)]
+        missing = sorted(published - set(defined))
+        extra = sorted(set(defined) - published)
+        if missing:
+            errors.append(f"tiers_without_definition:{'|'.join(missing)}")
+        if extra:
+            errors.append(f"definitions_without_tier:{'|'.join(extra)}")
+    configs = config.get("tier_model_configs")
+    if configs is not None:
+        for tier in sorted(set(configs) - published):
+            errors.append(f"model_configs_without_tier:{tier}")
+        for tier in sorted(set(configs) & published):
+            configured = [
+                member_name(entry) for entry in configs.get(tier) or []
+            ]
+            if configured != [member_name(entry) for entry in tiers.get(tier) or []]:
+                errors.append(f"model_configs_disagree:{tier}")
+    fallback = config.get("fallback_tier")
+    if fallback is not None and fallback not in published:
+        errors.append(f"fallback_tier_unpublished:{fallback}")
+    for key in ("classification_prompt", "classification_examples"):
+        text = config.get(key)
+        if not isinstance(text, str):
+            continue
+        named = sorted(tier for tier in TASK_TIERS if tier in text and tier not in published)
+        if named:
+            errors.append(f"{key}_names_unpublished:{'|'.join(named)}")
+    return errors
+
+
+def policies(maps: dict, unavailable=(), declared: dict | None = None) -> dict:
     """Per-router settings written in the same patch as the tiers.
 
     A router gets the custom tier contract when its map uses the task taxonomy,
     whatever label the operator chose for that router. Routers using a shipped
     severity template keep that template and receive only the routing policy.
-    Router names are labels, not built-in gateway behaviour.
+    Router names are labels, not built-in gateway behaviour. ``declared`` maps a
+    router to the catch-all tier its caller chose; it is kept while eligible.
     """
     task_tiers = set(AUTO_DEFINITIONS)
     out = {}
     for name, tier_map in maps.items():
         if task_tiers & set(tier_map or {}):
             out[name] = contract(
-                tier_map, AUTO_DEFINITIONS, AUTO_EXAMPLES, T_CHAT,
+                tier_map, AUTO_DEFINITIONS, AUTO_EXAMPLES,
+                (declared or {}).get(name) or T_CHAT,
                 unavailable=unavailable,
             )
         else:
@@ -1891,6 +2054,8 @@ def routers(
     previous_tiers=None,
     capacity=None,
     relaxations=None,
+    provider_risk=None,
+    risk_cap: float = 0.0,
 ):
     """Map router name -> tier spec.
 
@@ -1899,6 +2064,17 @@ def routers(
     keeps that padding from shrinking a tier's declared window, and
     ``specialized`` supplies the image/video generators that only their own tiers
     may route to. A tier nothing measured supports is withheld, never templated.
+
+    ``provider_risk`` maps a model to its provider-risk score: 0 means a weak
+    provider (thin abuse monitoring or a hard usage cap such as a 5-hour
+    quota), 1 means strong. It enters the membership and placement programs as
+    a directional constraint rather than a pre-filter: on the general routers
+    (``auto``, ``auto-classify``, ``auto-advisor``) a model at or below
+    ``risk_cap`` takes the row ``x[m] <= 0``, so a pool-wide outage like Kimi's
+    5-hour quota exhaustion cannot take every tier down with it; the security
+    router keeps its own membership program, which weighs the weak provider in
+    its objective instead of excluding it, so the model is still reachable --
+    just only where its risk is the price a role deliberately pays.
     """
     media = {name for names in (specialized or {}).values() for name in names}
 
@@ -1929,9 +2105,10 @@ def routers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
             specialized, free_models, gaps, evidence, merged, unavailable, effort_support,
             capacity, relaxations, (task_floors or {}).get("auto", floors),
-            quality_floors,
+            quality_floors, provider_risk, risk_cap,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
+        "auto-security": security_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix-attack": strix_tiers(primary, premium, budget, runner_up, micro),
         "auto-strix-defense": strix_tiers(primary, premium, budget, runner_up, micro),
@@ -1960,6 +2137,10 @@ def routers(
                 constraints=constraints,
                 unavailable=unavailable,
                 effort_support=effort_support,
+                # The security router weighs weak providers instead of banning
+                # them; every other router compiles the row x[m] <= 0.
+                risk=None if name in SECURITY_ROUTERS else provider_risk,
+                risk_cap=risk_cap,
                 tier_dimensions={
                     tier: _canonical(dims, merged)
                     for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
@@ -2017,7 +2198,7 @@ def routers(
             name: derived_tiers(
                 name, tier_map, score_map(name), task_floors.get(name, floors) or {},
                 mix, allow, micro,
-                () if name == "auto-classify" else free_models,
+                () if _template_key(name, tier_map) == "auto-classify" else free_models,
                 caps=task_caps.get(name, caps),
                 gaps=gaps,
                 evidence=evidence,
@@ -2029,6 +2210,8 @@ def routers(
                 effort_support=effort_support,
                 capacity=capacity,
                 relaxations=relaxations,
+                provider_risk=provider_risk,
+                risk_cap=risk_cap,
             )
             for name, tier_map in maps.items()
         }
@@ -2038,10 +2221,10 @@ def routers(
         maps = {
             name: _cheap_first(
                 tier_map, mix, score_map(name),
-                () if name == "auto-classify" else free_models,
+                () if _template_key(name, tier_map) == "auto-classify" else free_models,
                 prices, measured, scored_via,
             )
-            if name != "auto-classify" else tier_map
+            if _template_key(name, tier_map) != "auto-classify" else tier_map
             for name, tier_map in maps.items()
         }
     if exploration:
@@ -2267,6 +2450,11 @@ def build(
         for model, effort in entries:
             public = strip_routing_suffix(model)
             if not public or public in seen:
+                # A routing suffix is never published: the tier is written
+                # under the canonical group name, so ``nim-openrouter``
+                # reaches LiteLLM as ``nim`` (ADR 0008). De-duplicate by
+                # the canonical name so one deployment is not listed twice
+                # under two registered spellings.
                 continue
             if model in supports:
                 allowed = supports[model]

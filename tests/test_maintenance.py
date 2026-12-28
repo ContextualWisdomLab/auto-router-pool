@@ -31,6 +31,8 @@ class FakeClient:
 
 
 def row(name, identifier, **params):
+    if name in {"auto", "auto-classify", "auto-strix", "auto-advisor"}:
+        params.setdefault("complexity_router_config", {"tiers": {}})
     return {
         "model_name": name,
         "litellm_params": params,
@@ -515,10 +517,6 @@ class RouterCooldownTest(unittest.TestCase):
         self.assertEqual([call for call in client.calls if call[0] == "PATCH"], [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CooldownCapTest(unittest.TestCase):
     """Capping must not overwrite a cooldown the gateway wrote meanwhile."""
 
@@ -952,13 +950,18 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertEqual(
             set(changes[0]["fields"]),
             {"rpm", "tpm", "max_tokens", "supports_function_calling",
-             "tool_calling_advertised", "supports_function_calling_source"},
+             "tool_calling_advertised", "supports_function_calling_source",
+             "supported_endpoints"},
         )
         sent = client.calls[0][2]["model_info"]
         self.assertEqual(sent["rpm"], 90)
         self.assertEqual(sent["tpm"], 9000)
         self.assertEqual(sent["max_tokens"], 64000)
         self.assertFalse(sent["supports_function_calling"])
+        self.assertEqual(
+            sent["supported_endpoints"],
+            ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+        )
         self.assertEqual(sent["tool_calling_advertised"]["status"], "unknown")
         self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
 
@@ -970,6 +973,9 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         capped_member = row("capped", "m1", model="openai/capped")
         capped_member["model_info"].update({"rpm": 90, "tpm": 9000})
         uncapped_member = row("uncapped", "m2", model="openai/uncapped")
+        uncapped_router["model_info"]["supported_endpoints"] = list(
+            maintenance.ROUTER_SUPPORTED_ENDPOINTS
+        )
 
         client = FakeClient()
         self.assertEqual(
@@ -984,7 +990,10 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
             "auto", "r2", model="auto_router/complexity_router",
             complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
         )
-        legacy_router["model_info"].update({"rpm": 200, "tpm": 20000})
+        legacy_router["model_info"].update({
+            "rpm": 200, "tpm": 20000,
+            "supported_endpoints": list(maintenance.ROUTER_SUPPORTED_ENDPOINTS),
+        })
 
         class PatchClient(FakeClient):
             def patch(self, path, body):
@@ -1018,3 +1027,63 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertEqual(legacy_router["model_info"]["rpm"], 500)
         self.assertEqual(legacy_router["model_info"]["tpm"], 80000)
+
+    def test_router_metadata_publishes_full_router_endpoint_range(self):
+        # Every published auto router answers chat, Responses and Messages,
+        # so a chat-only (or missing, or foreign) supported_endpoints list
+        # under-reports the router and clients filtering by endpoint hide
+        # it from the other two surfaces. Members keep their own list.
+        names = [
+            "auto", "auto-classify", "auto-strix", "auto-advisor",
+            "auto-strix-attack", "auto-strix-defense",
+        ]
+        rows = [row("member", "m1", model="openai/member")]
+        rows[0]["model_info"]["supported_endpoints"] = ["/v1/chat/completions"]
+        for index, name in enumerate(names):
+            router = row(
+                name, f"r{index}", model="auto_router/complexity_router",
+                complexity_router_config={
+                    "tiers": {"T": ["member"]}, "default_model": "member",
+                },
+            )
+            if name == "auto-advisor":
+                pass  # missing entirely: still published, not left unknown
+            elif name == "auto-strix-defense":
+                router["model_info"]["supported_endpoints"] = ["/v1/embeddings"]
+            else:
+                router["model_info"]["supported_endpoints"] = [
+                    "/v1/chat/completions"
+                ]
+            rows.append(router)
+
+        class Client(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                identifier = path.split("/")[2]
+                for item in rows:
+                    if item["model_info"]["id"] == identifier:
+                        item["model_info"].update(body["model_info"])
+                return {}
+
+        client = Client()
+        changes = maintenance.router_metadata_pass(client, rows, apply=True)
+        self.assertEqual([change["model"] for change in changes], names)
+        for change in changes:
+            self.assertEqual(change["fields"], ["supported_endpoints"])
+        self.assertEqual(len(client.calls), len(names))
+        for _, _, body in client.calls:
+            self.assertEqual(
+                body["model_info"]["supported_endpoints"],
+                ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
+            )
+        self.assertEqual(
+            rows[0]["model_info"]["supported_endpoints"],
+            ["/v1/chat/completions"],
+        )
+        # Idempotent: a router already publishing the full range is left
+        # alone, so the tick does not patch it every run.
+        self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
