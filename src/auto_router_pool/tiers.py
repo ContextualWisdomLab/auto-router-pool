@@ -761,7 +761,8 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
             if any(reason != "availability_zero" for reason in reasons):
                 blocked_reasons.add("contract")
             continue
-        for rung in _rungs((ladders or {}).get(model) or {}):
+        for rung in _rungs((ladders or {}).get(model) or {},
+                           allow_indexless=dimensions != ["intel"]):
             scores = _scores(rung)
             if not all(name in scores for name in dimensions):
                 continue
@@ -1740,6 +1741,78 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         ]
         out[light] = [(model, "low") for model in chosen] + out[light]
     return out
+
+
+def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
+                       evidence=None, gaps=None) -> dict:
+    """Publish a partial plan for tiers the measurements could not fill.
+
+    A tier whose construct floor cannot be certified this tick used to be
+    withheld, and when every tier was withheld the previous live map stayed
+    in place without a report saying so. On 2026-12-28 that previous map was
+    one weak model on every tier. The partial plan instead fills a missing
+    text tier from the role assignment the program did solve: the tier takes
+    its role model at the rung the program chose, with the next role as its
+    fallback, provided both are available and satisfy the tier contract.
+    Every filled tier is reported in ``gaps`` as a partial fill, so the
+    published map never claims a construct floor it did not measure. Media
+    tiers are not filled from chat roles. A tier with no admissible role
+    model stays missing.
+    """
+    unavailable = set(unavailable or ())
+    role_order = ("budget", "runner_up", "primary", "premium")
+    filled_map = {}
+    for router, tier_map in (router_map or {}).items():
+        tier_map = dict(tier_map or {})
+        plan = dict(TIER_FLOORS.get(router, {}))
+        if router == "auto":
+            plan[FRONTIER] = "premium"
+        for tier, role in plan.items():
+            if tier in tier_map and tier_map[tier]:
+                continue
+            if is_media(router, tier):
+                continue
+            admit = _admits(router, tier, evidence, None, unavailable)
+            start = role_order.index(role) if role in role_order else 0
+            # The tier role first, then stronger roles as fallbacks. A weaker
+            # role is used only when no stronger role was filled, which is
+            # the partial case this function exists for.
+            order = list(role_order[start:]) + list(reversed(role_order[:start]))
+            entries = []
+            for candidate_role in order:
+                value = (assigned or {}).get(candidate_role)
+                if not value:
+                    continue
+                model = value[0]
+                if model in unavailable or model in dict(entries):
+                    continue
+                if admit is not None and admit(model):
+                    continue
+                rung = value[3] if len(value) > 3 else None
+                effort = rung.get("effort") if isinstance(rung, dict) else None
+                entries.append((model, effort or "medium"))
+                if len(entries) >= 2:
+                    break
+            if len(entries) < 2:
+                # A tier is a fallback list. One member is the single point
+                # of failure the redundancy rule withholds, partial or not.
+                continue
+            tier_map[tier] = entries
+            if gaps is not None:
+                gaps.append({
+                    "router": router,
+                    "tier": tier,
+                    "role": role,
+                    "kept": [model for model, _ in entries],
+                    "relaxed": "partial_tier_fill",
+                    "reason": (
+                        "the construct floor could not be certified this "
+                        "tick; the tier is filled from the solved role "
+                        "assignment and reported as a partial plan"
+                    ),
+                })
+        filled_map[router] = tier_map
+    return filled_map
 
 
 def auto_tiers(
