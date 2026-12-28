@@ -19,7 +19,7 @@ class TierDiffTest(unittest.TestCase):
                 ],
                 "chat": [("same", "low")],
             },
-            "auto-strix": {"SIMPLE": [("gone", "low")]},
+            "auto-security": {"SIMPLE": [("gone", "low")]},
         }
         after = {
             "auto": {
@@ -42,7 +42,7 @@ class TierDiffTest(unittest.TestCase):
             {"added": [], "removed": ["same"], "changed": [], "reordered": False},
         )
         self.assertEqual(
-            diff["routers"]["auto-strix"]["SIMPLE"]["removed"], ["gone"]
+            diff["routers"]["auto-security"]["SIMPLE"]["removed"], ["gone"]
         )
         # Deterministic: the same inputs serialise identically.
         self.assertEqual(diff, plandiff.tier_diff(before, after))

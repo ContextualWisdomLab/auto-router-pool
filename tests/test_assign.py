@@ -1,3 +1,4 @@
+import itertools
 import copy
 import unittest
 from pathlib import Path
@@ -1990,6 +1991,179 @@ class IndexlessTaskMembersTest(unittest.TestCase):
         self.assertEqual([m for m, _, _ in placed["entries"]], ["priced-indexed"])
 
 
+class ProviderRiskTest(unittest.TestCase):
+    """The provider-risk dimension of the membership and role programs.
+
+    A weak provider (thin abuse monitoring, a hard 5-hour usage cap) is kept
+    out of the general pool by a model-level row of the same LP, and the role
+    program buys it only when nothing strong ties on cost.
+    """
+
+    def setUp(self):
+        assign.set_reasoning_multipliers({})
+        assign.set_token_mix({"in": 24.0, "out": 6.0})
+
+    def test_members_excludes_a_capped_risk_model(self):
+        # Both models clear the floor at the same price; the weak provider is
+        # the row x[m] <= 0, so only the strong one is drawn.
+        ladders = {"kimi": SOL, "sol": SOL}
+        drawn = assign.members(
+            ladders, 50.0, risk={"kimi": 0.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual([name for name, _ in drawn], ["sol"])
+
+    def test_members_reports_the_risk_cap_rejection(self):
+        excluded = []
+        report = []
+        assign.members(
+            {"kimi": SOL}, 50.0, risk={"kimi": 0.0}, risk_cap=0.0,
+            excluded=excluded, report=report,
+        )
+        self.assertEqual(excluded, [{"model": "kimi", "reasons": ["provider_risk_cap"]}])
+        self.assertEqual(report[0]["reason"], "provider_risk_cap")
+
+    def test_members_keeps_a_model_with_no_risk_reading(self):
+        # Absence of a reading is not weakness: an unmeasured provider is never
+        # compiled out of the tier, it just carries no risk column.
+        drawn = assign.members(
+            {"kimi": SOL, "sol": SOL}, 50.0, risk={"sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual([name for name, _ in drawn], ["kimi", "sol"])
+
+    def test_place_excludes_a_risk_capped_model_from_the_frontier(self):
+        # The frontier tier backs every hard request, so a model that dies on
+        # its own quota there is a single point of failure.
+        placed = assign.place(
+            ["kimi", "sol"], {"kimi": ASTRA, "sol": ASTRA},
+            risk={"kimi": 0.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual(
+            [model for model, _, _ in placed["entries"]], ["sol"]
+        )
+        self.assertEqual(placed["skipped"], ["kimi"])
+
+    def test_grow_does_not_re_admit_a_risk_capped_model(self):
+        # Growth runs the same membership program, so the cap that kept the
+        # weak provider out of the initial admission holds during padding too.
+        grown = assign.grow(
+            {"frontier": [("sol", "max")]},
+            {"kimi": ASTRA, "sol": ASTRA},
+            band=3.0,
+            risk={"kimi": 0.0, "sol": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual([model for model, _ in grown["frontier"]], ["sol"])
+
+    def test_roles_uses_provider_risk_as_a_final_tie_break(self):
+        # The measured floor is 59 and all rungs cost 0.03 per run. With two
+        # models and four roles, only premium/primary must remain distinct.
+        # Enumerate the independent model-level feasible set instead of
+        # assuming which of two equally optimal roles holds the weak model.
+        ladders = {
+            "kimi": {"max": {"index": 60.0, "in": 1, "out": 1},
+                     "high": {"index": 59.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 1, "out": 1},
+                    "high": {"index": 59.0, "in": 1, "out": 1}},
+        }
+        roles = ("premium", "primary", "runner_up", "budget")
+        feasible = [
+            models for models in itertools.product(ladders, repeat=len(roles))
+            if models[0] != models[1]
+        ]
+        def objective(models):
+            return len(models) * 0.03, models.count("kimi")
+
+        optimum = min(map(objective, feasible))
+        self.assertEqual(len(feasible), 8)
+        self.assertEqual(optimum, (0.12, 1))
+        gaps = []
+        chosen = assign.roles(
+            ladders, provider_risk={"kimi": 0.0, "sol": 1.0}, gaps=gaps,
+        )
+        assignments = [required_assignment(chosen[role]) for role in roles]
+        models = tuple(value[0] for value in assignments)
+        self.assertIn(models, feasible)
+        self.assertEqual(objective(models), optimum)
+        actual_cost = sum(assign.cost(value[3], {"in": 24.0, "out": 6.0})
+                          for value in assignments)
+        self.assertAlmostEqual(actual_cost, optimum[0])
+        self.assertTrue(all(value[2] >= 59.0 for value in assignments))
+        for value in assignments:
+            self.assertIn(value[3]["effort"], ladders[value[0]])
+        self.assertIn("distinctness:runner_up", [gap.get("relaxed") for gap in gaps])
+
+    def test_a_risk_capped_model_does_not_set_the_frontier_floor(self):
+        # The capped model scores 90, far above ``strong``. Letting it set the
+        # floor (87) would empty a tier ``strong`` alone fills at floor 57.
+        ladders = {"weak": ladder(max=90.0), "strong": ladder(max=60.0)}
+        excluded = []
+        placed = assign.place(
+            ["weak", "strong"], ladders, band=3.0, excluded=excluded,
+            risk={"weak": 0.0, "strong": 1.0}, risk_cap=0.0,
+        )
+        self.assertEqual(placed["entries"], [("strong", "max", 60.0)])
+        self.assertEqual(placed["target"], 60.0)
+        self.assertIn({"model": "weak", "reasons": ["provider_risk_cap"]}, excluded)
+        self.assertIn({"model": "weak", "reasons": ["provider_risk_cap"]},
+                      placed["excluded"])
+        uncapped = assign.place(["weak", "strong"], ladders, band=3.0)
+        self.assertEqual(uncapped["entries"], [("weak", "max", 90.0)])
+
+    def test_grow_drops_an_existing_risk_capped_member(self):
+        # A member already in the tier (for example a micro reinsertion) is held
+        # to the same cap as a candidate added by growth, even at the limit.
+        ladders = {"weak": ladder(max=60.0), "strong": ladder(max=60.0)}
+        grown = assign.grow(
+            {"light": [("weak", "max")]}, ladders, limit=1, band=3.0,
+            risk={"weak": 0.0}, risk_cap=0.0,
+        )
+        self.assertNotIn("weak", [model for model, _ in grown["light"]])
+
+    def test_roles_keeps_weak_provider_when_strong_provider_is_unavailable(self):
+        ladders = {
+            "kimi": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 1, "out": 1}},
+        }
+        chosen = assign.roles(
+            ladders, provider_risk={"kimi": 0.0, "sol": 1.0},
+            unavailable={"sol"},
+        )
+        for role in ("premium", "primary", "runner_up", "budget"):
+            assignment = required_assignment(chosen[role])
+            self.assertEqual(assignment[0], "kimi")
+            self.assertGreaterEqual(assignment[2], 60.0)
+
+    def test_roles_keeps_a_weak_provider_when_it_is_cheaper(self):
+        # Risk never beats money: a weak provider that clears the floor for
+        # less is still in the pool -- the program buys the strong provider
+        # only inside a cost tie, never instead of a cheaper model.
+        ladders = {
+            "kimi": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 9, "out": 9}},
+        }
+        chosen = assign.roles(ladders, provider_risk={"kimi": 0.0, "sol": 1.0})
+        held = {value[0] for value in chosen.values() if value}
+        self.assertIn("kimi", held)
+        self.assertIn("sol", held)
+
+    def test_roles_leaves_unmeasured_risk_unpunished(self):
+        # A provider with no risk reading competes as strong: absence of
+        # evidence is not a weak provider. The unmeasured one wins the cost
+        # tie only as the pinned incumbent; a fresh tie is a free choice, and
+        # the program keeps whichever assignment is cheapest, which is both.
+        ladders = {
+            "new": {"max": {"index": 60.0, "in": 1, "out": 1}},
+            "sol": {"max": {"index": 60.0, "in": 1, "out": 1}},
+        }
+        chosen = assign.roles(
+            ladders, previous={"premium": "new"}, provider_risk={"sol": 1.0},
+        )
+        self.assertEqual(chosen["premium"][0], "new")
+        chosen = assign.roles(
+            ladders, previous={"premium": "sol"}, provider_risk={"sol": 1.0},
+        )
+        self.assertEqual(chosen["premium"][0], "sol")
+
+
 class ScheduleTest(unittest.TestCase):
     def test_every_level_is_covered_within_one_band(self):
         ladders = {"astra": ASTRA, "sol": SOL, "old": OLD_SOL}
@@ -2568,6 +2742,7 @@ class EffortMixtureTest(unittest.TestCase):
 
     def test_floor_above_every_rung_is_none(self):
         self.assertIsNone(assign.effort_mixture(self.VARIANTS, 61.0))
+
 
 
 

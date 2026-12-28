@@ -780,6 +780,44 @@ def _parse_iso_timestamp(value) -> datetime | None:
     return parsed
 
 
+def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None) -> dict[str, float]:
+    """``{public group: 0.0}`` for every group a spend-log quota failure names.
+
+    A failure is attributed to the deployment that ran out (``model_id``) and
+    mapped to that deployment's public group through the registry, because a
+    request sent through a complexity router logs the router, not the provider,
+    as its ``model_group``. A router is never a candidate, so it never carries a
+    risk reading; a group with no quota failure carries none either.
+    """
+    from .limits import is_router
+
+    alias_names = set(aliases or ())
+    routers = {str(row.get("model_name")) for row in rows if is_router(row)}
+    by_deployment = calibration.get("quota_exhausted_deployments") or {}
+    groups_by_id: dict[str, set[str]] = {}
+    for row in rows:
+        group = str(row.get("model_name") or "")
+        identifier = str((row.get("model_info") or {}).get("id") or "")
+        if group and identifier and group not in routers and group not in alias_names:
+            groups_by_id.setdefault(identifier, set()).add(group)
+    risk = {
+        str(group): 0.0
+        for group, count in (calibration.get("quota_exhausted") or {}).items()
+        if count and str(group) not in routers and str(group) not in alias_names
+    }
+    unmapped = {}
+    for identifier, count in by_deployment.items():
+        if not count:
+            continue
+        groups = groups_by_id.get(str(identifier), set())
+        if not groups:
+            unmapped[str(identifier)] = count
+        for group in groups:
+            risk[group] = 0.0
+    calibration["quota_exhausted_unmapped"] = unmapped
+    return risk
+
+
 def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
     """Read the freshest persisted OAuth exhaustion observation across quota file and state.json."""
     obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
@@ -2526,7 +2564,10 @@ def _run_locked(args, settings: Settings) -> int:
         and (model := (row.get("litellm_params") or {}).get("model"))
     })
     clock.mark("aa")
-    effort_calibration = calibrate_effort(litellm, models=upstream, db=True)
+    effort_calibration = calibrate_effort(
+        litellm, models=upstream, db=True,
+        router_names=discover_router_names(rows), aliases=group_aliases,
+    )
     set_reasoning_multipliers(
         effort_calibration["multipliers"],
         effort_calibration.get("effort_baseline"),
@@ -2619,6 +2660,12 @@ def _run_locked(args, settings: Settings) -> int:
     # no quality point is traded for a price by being optimised afterwards.
     rates = effort_calibration.get("groups") or {}
     log_error = effort_calibration.get("error")
+    # Provider risk is measured, not written down: a group whose spend-log
+    # failures name a hard usage cap (a 5-hour quota) is the weak provider the
+    # role program buys only inside a cost tie, and the membership program
+    # keeps off the general routers entirely. A group with no such failure has
+    # no reading and is never punished for it.
+    provider_risk = provider_risk_from_quota(effort_calibration, rows, aliases=group_aliases)
     # Verified tool support is a 0/1 row of the role program, not a pre-filter:
     # a cheaper model that failed (or never ran) the round-trip cannot take a
     # tool-required role. ``None`` marks an unmeasured group so it is banned
@@ -2655,6 +2702,7 @@ def _run_locked(args, settings: Settings) -> int:
             witnesses=variant_witnesses(rows, aliases=group_aliases or ()),
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            provider_risk=provider_risk,
             unavailable=unavailable,
         )
     except RuntimeError as error:
@@ -2940,6 +2988,8 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            provider_risk=provider_risk,
+            risk_cap=0.0,
             retired_models=retired_models,
             replacements=replacements,
             previous_tiers=previous_tiers,
@@ -2991,6 +3041,8 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                provider_risk=provider_risk,
+                risk_cap=0.0,
                 retired_models=retired_models,
                 replacements=replacements,
                 previous_tiers=previous_tiers,

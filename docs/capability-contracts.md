@@ -33,8 +33,8 @@ until that inventory exists.
 | `auto-classify` | `SIMPLE`, `MEDIUM` | `/v1/chat/completions` | text | not required | not required |
 | `auto-classify` | `COMPLEX` | `/v1/chat/completions` | text | **required** | not required |
 | `auto-classify` | `REASONING` | `/v1/chat/completions` | text | **required** | **required** |
-| `auto-strix` | `SIMPLE`, `MEDIUM`, `COMPLEX` | `/v1/chat/completions` | text | **required** | not required |
-| `auto-strix` | `REASONING` | `/v1/chat/completions` | text | **required** | **required** |
+| `auto-security` | `SIMPLE`, `MEDIUM`, `COMPLEX` | `/v1/chat/completions` | text | **required** | not required |
+| `auto-security` | `REASONING` | `/v1/chat/completions` | text | **required** | **required** |
 | `auto-advisor` | `SIMPLE` | `/v1/chat/completions` | text | not required | not required |
 | `auto-advisor` | `MEDIUM` | `/v1/chat/completions` | text | **required** | not required |
 | `auto-advisor` | `COMPLEX`, `REASONING` | `/v1/chat/completions` | text | **required** | **required** |
