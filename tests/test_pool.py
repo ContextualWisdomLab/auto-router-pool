@@ -415,7 +415,7 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
         self.assertEqual(picked, "solid")
 
-    def test_an_unreachable_floor_relaxes_to_highest_serving(self):
+    def test_an_unreachable_floor_relaxes_to_cheapest_sufficient(self):
         tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
         picked, note = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
         self.assertEqual(picked, "tiny")
@@ -476,13 +476,28 @@ class ClassifierPickTest(unittest.TestCase):
             ), "cheap"
         )
 
-    def test_nothing_above_the_floor_relaxes_to_highest_serving(self):
+    def test_unreachable_floor_relaxes_to_cheapest_sufficient(self):
+        # Serving rungs sit below the floor, but the cheap model proves
+        # the floor at its best rung. The frontier model must not win
+        # merely for the highest serving index.
+        cheap = {"low": {"index": 25.0, "in": 0.1, "out": 0.1},
+                 "max": {"index": 53.8, "in": 0.2, "out": 0.2}}
+        frontier = {"low": {"index": 45.0, "in": 8.0, "out": 40.0},
+                    "max": {"index": 61.5, "in": 8.0, "out": 40.0}}
+        model, note = pool.select_classifier(
+            [], {"cheap": cheap, "frontier": frontier}, 53.8,
+        )
+        self.assertEqual(model, "cheap")
+        self.assertEqual(note["relaxed_constraint"], "quality_floor")
+        self.assertEqual(note["quality_floor"], 53.8)
+
+    def test_nothing_proving_the_floor_relaxes_to_cheapest(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
         higher = {"low": {"index": 20.0, "in": 1.0, "out": 1.0}}
         model, note = pool.select_classifier(
             [], {"low": low, "higher": higher}, 30.0,
         )
-        self.assertEqual(model, "higher")
+        self.assertEqual(model, "low")
         self.assertEqual(note["relaxed_constraint"], "quality_floor")
         self.assertEqual(note["quality_floor"], 30.0)
 

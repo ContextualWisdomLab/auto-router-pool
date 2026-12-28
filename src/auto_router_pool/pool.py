@@ -1085,12 +1085,17 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
 
 
 def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
-                           floor=None, preferred=(), vision=()):
+                           floor=None, preferred=(), vision=(),
+                           capability=False):
     """Solve serving selection with cost-first, explicit MILP tie objectives.
 
     The programme minimises measured run cost, then applies ordered secondary
     objectives supplied by the caller. The solver pins each optimum exactly;
-    no price epsilon or score-as-price substitution is used.
+    no price epsilon or score-as-price substitution is used. With
+    ``capability``, each quality dimension is judged at the model's best
+    rung while cost stays at the serving rung: the floor is the budget
+    role's best-rung index, so a model can prove it at its best rung even
+    when its serving rung sits below it.
     """
     records = []
     unavailable_names = set(unavailable or ())
@@ -1106,7 +1111,20 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
         missing = False
         rung_dims = rung.get("dims") or {}
         for dimension in requested:
-            value = rung.get("index") if dimension == "index" else rung_dims.get(dimension)
+            if capability:
+                measured = [
+                    variant.get("index") if dimension == "index"
+                    else (variant.get("dims") or {}).get(dimension)
+                    for variant in (variants or {}).values()
+                ]
+                measured = [
+                    float(item) for item in measured
+                    if isinstance(item, (int, float))
+                    and not isinstance(item, bool) and math.isfinite(float(item))
+                ]
+                value = max(measured) if measured else None
+            else:
+                value = rung.get("index") if dimension == "index" else rung_dims.get(dimension)
             if not isinstance(value, (int, float)) or isinstance(value, bool) \
                     or not math.isfinite(float(value)):
                 missing = True
@@ -1176,8 +1194,12 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     if solved is None and floor is not None:
         # Same unreachable-floor case as the classifier: retaining an
         # incumbent default whose deployments are all blocked refuses every
-        # router, so relax deliberately to the highest serving index.
-        solved = _highest_serving(rows, candidates, unavailable)
+        # router, so relax deliberately to the cheapest model whose best
+        # rung still proves the floor. Never the highest index.
+        solved = _cheapest_sufficient(
+            rows, candidates, unavailable, floor, quality_floors,
+            preferred=preferred,
+        )
         if solved is not None:
             name, (rung, effort, _basis) = solved
             return name, {"basis": "relaxed_quality_floor", "effort": effort,
@@ -1283,9 +1305,13 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             # The budget floor itself is unreachable at serving effort (every
             # cheap group blocked, the survivors' floor rungs below it).
             # Refusing every router leaves the stale live config serving, so
-            # relax the quality floor deliberately: the highest serving index
-            # still available classifies until a cheap group returns.
-            relaxed = _highest_serving(rows, candidates, unavailable)
+            # relax the quality floor deliberately: the cheapest model
+            # whose best rung still proves the floor classifies until a
+            # cheap group returns. Never the highest index.
+            relaxed = _cheapest_sufficient(
+                rows, candidates, unavailable, floor, quality_floors,
+                vision=vision,
+            )
             if relaxed is not None:
                 model = relaxed[0]
                 cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
@@ -1314,7 +1340,10 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
     )
     if solved is None and floor is not None:
-        solved = _highest_serving(rows, candidates, unavailable)
+        solved = _cheapest_sufficient(
+            rows, candidates, unavailable, floor, quality_floors,
+            vision=vision,
+        )
         if solved is not None:
             model = solved[0]
             cap = (
@@ -1343,19 +1372,29 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     }
 
 
-def _highest_serving(rows, candidates, unavailable):
-    """Available candidate with the highest serving-rung index, or ``None``."""
-    banned = set(unavailable or ())
-    best = None
-    for name, variants in (candidates or {}).items():
-        if name in banned:
-            continue
-        rung, effort, basis = serving_rung(rows, name, variants)
-        if rung is None:
-            continue
-        if best is None or rung["index"] > best[1][0]["index"]:
-            best = (name, (rung, effort, basis))
-    return best
+def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
+                         quality_floors=None, preferred=(), vision=()):
+    """Cheapest available candidate whose best rung proves the floor.
+
+    Relaxing an unreachable floor to the highest serving index put the
+    frontier model on every classification and every default-path
+    request. The relaxed programme instead keeps the floor as a
+    capability constraint judged at each model's best rung and still
+    minimises serving cost, so the cheapest sufficient model serves.
+    When no available model proves the floor at any rung, the floor is
+    dropped deliberately and the cheapest available model serves: the
+    slot must not stay empty, and cost still comes first.
+    """
+    solved = _solve_serving_quality(
+        rows, candidates, unavailable, quality_floors, floor=floor,
+        preferred=preferred, vision=vision, capability=True,
+    )
+    if solved is not None:
+        return solved
+    return _solve_serving_quality(
+        rows, candidates, unavailable, None, preferred=preferred,
+        vision=vision,
+    )
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],
