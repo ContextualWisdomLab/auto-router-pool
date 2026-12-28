@@ -779,6 +779,92 @@ class ToolAttributionTest(unittest.TestCase):
         catalog.probe_new_deployments(gateway, ["new"])
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
 
+VALID_TOOL_CALL = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{
+    "id": "call-1", "type": "function",
+    "function": {"name": client.TOOL_PROBE_NAME,
+                 "arguments": json.dumps({"nonce": client.TOOL_PROBE_NONCE})},
+}]}}]}
+ANSWERED = {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+BLANK = {"choices": [{"message": {"role": "assistant", "content": " "}}]}
+DEP1 = {"x-litellm-model-id": "dep-1"}
+DEP2 = {"x-litellm-model-id": "dep-2"}
+
+
+class Deployment:
+    """A chat deployment whose first turn is ``first``.
+
+    ``follow_up`` answers the request that carries the tool result, so each
+    test chooses how the round trip ends.
+    """
+
+    def __init__(self, follow_up, first=(VALID_TOOL_CALL, DEP1)):
+        self.follow_up = follow_up
+        self.first = first
+
+    def post_with_headers(self, path, body, timeout=None):
+        if any(message.get("role") == "tool" for message in body["messages"]):
+            return self.follow_up
+        return self.first
+
+
+class ToolFollowUpTest(unittest.TestCase):
+    """A valid first call proves support; the follow-up only diagnoses (ADR 0003)."""
+
+    def measure_gateway(self, gateway):
+        with mock.patch.object(client, "probe_with_usage", return_value=(True, "ok", None)), \
+                mock.patch.object(client, "effort_probe", return_value={"levels": [], "complete": True}), \
+                mock.patch.object(client, "supported_endpoints", return_value=[]):
+            return catalog._measure_capabilities(gateway, "m", "dep-1")
+
+    def measure(self, follow_up):
+        return self.measure_gateway(Deployment(follow_up))
+
+    def test_a_failed_follow_up_is_stored_with_its_diagnosis(self):
+        # The stored record carries the same diagnosis tool_verify writes.
+        stored = self.measure(({"error_status": 429, "error_body": {}}, {}))["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertFalse(stored["roundtrip"])
+        self.assertEqual(stored["followup"], client.failure_cause(429, {}))
+
+    def test_an_empty_follow_up_is_stored_with_its_diagnosis(self):
+        stored = self.measure((BLANK, DEP1))["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertFalse(stored["roundtrip"])
+        self.assertEqual(stored["followup"], "empty_final_answer")
+
+    def test_an_empty_follow_up_from_another_deployment_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((BLANK, DEP2)))
+
+    def test_a_completed_round_trip_without_a_served_header_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((ANSWERED, {})))
+
+    def test_a_round_trip_answered_by_another_deployment_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((ANSWERED, DEP2)))
+
+    def test_a_refused_tool_call_is_stored_as_a_verified_negative(self):
+        refused = Deployment(None, first=({"error_status": 400, "error_body": {}}, DEP1))
+        stored = self.measure_gateway(refused)["tool_calling"]
+        self.assertEqual(stored["status"], "unsupported")
+        self.assertTrue(stored["verified"])
+
+    def test_a_failed_follow_up_keeps_the_first_turn_attributed(self):
+        self.assertTrue(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_completed_round_trip_must_name_the_target(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": True, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_failed_follow_up_answered_elsewhere_is_not_attributed(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": "other-id"},
+            "new-id",
+        ))
+
 
 class ProbeWindowTest(unittest.TestCase):
     def rows(self, count):
