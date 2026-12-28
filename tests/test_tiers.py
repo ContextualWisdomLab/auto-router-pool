@@ -59,10 +59,33 @@ class RedundancyTest(unittest.TestCase):
             "primary": {"code": 70.0, "agentic": 75.0,
                         "multimodal": 50.0},
             "premium": {"code": 80.0, "agentic": 85.0,
-                        "knowledge": 60.0, "reasoning": 80.0,
-                        "science": 70.0},
+                        "knowledge": 60.0, "calendar": 55.0,
+                        "reasoning": 80.0, "science": 70.0},
         }
         self.assertEqual(tiers.task_anchor_gaps("auto", floors), [])
+
+    def test_missing_calendar_scores_withhold_operations_without_weakening_its_floor(self):
+        shared = {"code": 80.0, "agentic": 80.0, "knowledge": 80.0}
+        full = {**shared, "calendar": 0.0}
+        task = {name: {"max": {"index": 80.0, "in": 1, "out": 1, "dims": dims}}
+                for name, dims in (("measured", full), ("missing", shared))}
+        gaps, receipts = [], []
+
+        def solve(floor):
+            return tiers.routers(
+                "missing", "measured", "missing", "measured", (), ladders=task,
+                task_ladders={"auto": task}, task_floors={"auto": {"premium": floor}},
+                gaps=gaps, constraints=receipts,
+            )["auto"]
+
+        self.assertEqual(solve(full)[tiers.T_OPS], [("measured", "max")])
+        receipt = next(r for r in receipts if r.get("tier") == tiers.T_OPS)
+        rejected = next(r for r in receipt["members"] if r["model"] == "missing")
+        self.assertEqual(rejected["missing"], ["calendar"])
+        self.assertNotIn(tiers.T_OPS, solve(shared))
+        gap = next(g for g in gaps if g.get("tier") == tiers.T_OPS)
+        self.assertEqual(gap["missing_evidence"], ["calendar"])
+        self.assertEqual(gap["kept"], [])
 
     def test_partial_task_anchors_keep_complete_tiers_and_withhold_incomplete_ones(self):
         aggregate = {
@@ -514,6 +537,31 @@ class RoutersTest(unittest.TestCase):
         self.assertEqual(
             routers["auto-strix"]["REASONING"][0], ("premium", "xhigh")
         )
+
+
+class RequiredScoreTest(unittest.TestCase):
+    def test_partial_score_does_not_publish_strix_complex(self):
+        ladder_with_code = {name: {"high": {
+            "index": 80, "in": 1, "out": 1, "dims": {"code": 80},
+        }} for name in ("primary", "premium", "budget", "runner-up")}
+        gaps = []
+        built = tiers.routers(
+            "primary", "premium", "budget", "runner-up",
+            ladders=ladder_with_code,
+            floors={"budget": 40, "primary": 60, "premium": 70},
+            task_ladders={"auto-strix": ladder_with_code},
+            task_floors={"auto-strix": {
+                "budget": {"code": 40}, "primary": {"code": 60},
+                "premium": {"code": 70},
+            }},
+            gaps=gaps,
+        )
+        self.assertNotIn("COMPLEX", built["auto-strix"])
+        self.assertTrue(any(
+            gap.get("router") == "auto-strix" and gap.get("tier") == "COMPLEX"
+            and gap.get("missing_evidence") == ["agentic"]
+            for gap in gaps
+        ))
 
 
 class MediaTierTest(unittest.TestCase):

@@ -18,6 +18,8 @@ from .apply import VERIFY_DELAYS
 from .cli import Settings
 from .client import Client, deployment_health, models
 from .limits import is_router
+from . import operator_bans
+from .operator_bans import MARKER
 from .pool import MIN_INPUT_TOKENS, row_kind
 
 MAX_TERMINAL_PROBES = 12
@@ -69,13 +71,20 @@ def group_kinds(rows: list[dict], catalog: dict | None = None) -> dict[str, str]
     image model cannot pull the group back into the chat graph. ``catalog`` is
     the same reference the tier planner used, so both writers classify alike.
     """
-    kinds: dict[str, str] = {}
+    families: dict[str, set[str]] = {}
+    blocked_families: dict[str, set[str]] = {}
     for row in rows:
-        name = row["model_name"]
-        kind = row_kind(row, catalog)
-        if kinds.get(name, "chat") == "chat":
-            kinds[name] = kind
-    return kinds
+        target = blocked_families if (row.get("model_info") or {}).get("blocked") else families
+        target.setdefault(row["model_name"], set()).add(row_kind(row, catalog))
+    for name, kinds in blocked_families.items():
+        families.setdefault(name, kinds)
+    # Chat and responses deployments both answer a text turn, so a group holding
+    # only those two is one text group, not an unresolved family.
+    return {
+        name: next(iter(kinds)) if len(kinds) == 1
+        else "chat" if kinds == {"chat", "responses"} else "mixed"
+        for name, kinds in families.items()
+    }
 
 
 def usable(name: str, facts: dict, kind: str = "chat") -> bool:
@@ -132,7 +141,9 @@ def tier_handoffs(rows: list[dict], catalog: dict | None = None) -> dict[str, li
             # mis-built tier from creating a chat-to-image handoff anyway.
             families: dict[str, list[str]] = {}
             for entry in order:
-                families.setdefault(kinds.get(entry, "chat"), []).append(entry)
+                kind = kinds.get(entry, "chat")
+                if kind != "mixed":
+                    families.setdefault(kind, []).append(entry)
             for same_kind in families.values():
                 if len(same_kind) < 2:
                     continue
@@ -202,19 +213,82 @@ def cliproxy_cooling_groups(
     now_ts = time.time() if now is None else float(now)
     cooling_ids: set[str] = set()
     cooling_upstreams: set[str] = set()
+    def _index_ids(home_dir: Path) -> set[str]:
+        index_path = home_dir / "cliproxy-rate-limit-episode-index.json"
+        if not index_path.exists():
+            return set()
+        try:
+            index_payload = json.loads(index_path.read_text())
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(index_payload, dict):
+            return set()
+        raw = index_payload.get("deployments")
+        if not isinstance(raw, list):
+            return set()
+        return {item for item in raw if isinstance(item, str) and item}
+
     seen_paths: set[Path] = set()
     for home in homes:
         if home is None:
             continue
-        path = Path(home) / "cliproxy-rate-limit-state.json"
-        if path in seen_paths or not path.exists():
+        home_dir = Path(home)
+        v2_path = home_dir / "cliproxy-rate-limit-episodes-v2.json"
+        v1_path = home_dir / "cliproxy-rate-limit-state.json"
+        path = v2_path if v2_path.exists() else (v1_path if v1_path.exists() else None)
+        if path is None:
+            # A failed first v2 write can leave only the ID inventory behind.
+            cooling_ids.update(_index_ids(home_dir))
+            continue
+        if path in seen_paths:
             continue
         seen_paths.add(path)
         try:
             payload = json.loads(path.read_text())
         except (OSError, ValueError):
+            # A readable v1 can still describe past episodes when v2 is torn;
+            # otherwise preserve the v2 ID inventory so terminal selection fails
+            # closed rather than dropping active cooldown holds.
+            if path == v2_path:
+                cooling_ids.update(_index_ids(home_dir))
+            if path == v2_path and v1_path.exists() and v1_path not in seen_paths:
+                path = v1_path
+                seen_paths.add(path)
+                try:
+                    payload = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    continue
+            else:
+                continue
+        if not isinstance(payload, dict):
+            if path == v2_path:
+                cooling_ids.update(_index_ids(home_dir))
             continue
-        entries = payload.get("models") if isinstance(payload, dict) else None
+        entries = payload.get("deployments")
+        if isinstance(entries, dict):
+            # v2: any persisted rate-limit episode keeps that deployment in the
+            # cooling set until a probe verifies recovery and clears it;
+            # next_probe_at is only a retry schedule, never proof of recovery.
+            for identifier, entry in entries.items():
+                if not isinstance(entry, dict):
+                    continue
+                state = entry.get("state")
+                availability_held = entry.get("availability_held") is True
+                if availability_held or state in {
+                    "cooling", "not_recovering",
+                    "budget_exhausted", "upstream_error", "unmeasured",
+                }:
+                    if isinstance(identifier, str) and identifier:
+                        cooling_ids.add(identifier)
+                        cooling_upstreams.add(str(entry.get("upstream") or ""))
+            continue
+        if path == v2_path:
+            # A v2 document without a deployments map is as unreadable as a
+            # torn one; a valid empty map above never consults the inventory.
+            cooling_ids.update(_index_ids(home_dir))
+            continue
+        # v1 compatibility while a deployment may still be running old code.
+        entries = payload.get("models")
         if not isinstance(entries, dict):
             continue
         for upstream, entry in entries.items():
@@ -268,6 +342,7 @@ def choose_terminal(
     kind: str = "chat",
     catalog: dict | None = None,
     cooling: AbstractSet[str] = frozenset(),
+    banned: AbstractSet[str] = frozenset(),
 ) -> tuple[str | None, dict]:
     """Pick the last-resort model of one family, with the facts behind it."""
     facts = group_facts(rows)
@@ -282,6 +357,7 @@ def choose_terminal(
             kinds.get(name, "chat") == kind
             and usable(name, facts, kind)
             and name not in solvers
+            and name not in banned
             and name not in routers
             and not name.startswith("__")
         )
@@ -345,6 +421,8 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
     deprioritized = set(cooling or ())
     for source in sorted(sources):
         kind = kinds.get(source, "chat")
+        if kind == "mixed":
+            continue
         terminal = terminals.get(kind)
         if not terminal or terminal == source:
             continue
@@ -402,8 +480,10 @@ def sanitize(
     incumbent: str | None = None,
     *,
     cooling: AbstractSet[str] = frozenset(),
+    banned: AbstractSet[str] = frozenset(),
 ) -> dict:
-    """Return fallbacks with dead targets removed, one family per chain."""
+    """Return fallbacks with dead or operator-banned targets removed, one family per chain."""
+    banned = frozenset(banned or ())
     facts = group_facts(rows)
     kinds = group_kinds(rows, prices)
     aliases = alias_names(settings)
@@ -446,7 +526,7 @@ def sanitize(
     deprioritized = set(cooling or ())
     terminal, fact = choose_terminal(
         rows, prices, tier_members(rows) | aliases, incumbent,
-        catalog=prices, cooling=deprioritized,
+        catalog=prices, cooling=deprioritized, banned=banned,
     )
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
@@ -468,22 +548,22 @@ def sanitize(
     handoff_sources = set(handoffs)
     families = {kinds.get(source, "chat")
                 for source in tier_members(rows) | set(edges)}
-    for kind in sorted(families - {"chat"}):
+    for kind in sorted(families - {"chat", "mixed"}):
         chosen, _ = choose_terminal(
             rows, prices, handoff_sources | aliases, kind=kind,
-            catalog=prices, cooling=deprioritized,
+            catalog=prices, cooling=deprioritized, banned=banned,
         )
         if not chosen:
             chosen, _ = choose_terminal(
                 rows, prices, aliases, kind=kind,
-                catalog=prices, cooling=deprioritized,
+                catalog=prices, cooling=deprioritized, banned=banned,
             )
         if chosen:
             terminals[kind] = chosen
 
     wanted_chains = required(
         terminals, rows, prices, frozenset(edges),
-        catalog=prices, exclude=frozenset(aliases), cooling=deprioritized,
+        catalog=prices, exclude=frozenset(aliases) | banned, cooling=deprioritized,
     )
     # Every deployed chat group must have a way out when its own deployments
     # cool down, even if no router tier names it today. A group that exists in
@@ -496,6 +576,7 @@ def sanitize(
         if fact["total"] > 0
         and kinds.get(name, "chat") == "chat"
         and name not in aliases
+        and name not in banned
         and name not in routers
         and not name.startswith("__")
     }
@@ -532,6 +613,7 @@ def sanitize(
                 and name != terminal
                 and name not in existing_sources
                 and name not in missing_sources
+                and name not in banned
                 and name not in routers
                 and not name.startswith("__")
             ),
@@ -545,8 +627,8 @@ def sanitize(
         # another family do not linger.
         filtered = [
             target for target in wanted
-            if usable(target, facts, kind) and kinds.get(target, "chat") == kind
-            and target != source
+            if (usable(target, facts, kind) and target not in banned
+                and kinds.get(target, "chat") == kind and target != source)
         ]
         if not filtered and source not in terminals.values():
             filtered = [terminals[kind]] if kind in terminals else []
@@ -570,6 +652,11 @@ def sanitize(
 
     for source, targets in list(edges.items()):
         kind = kinds.get(source, "chat")
+        if kind == "mixed":
+            changes.append({"source": source, "before": targets, "after": [],
+                            "reason": "unresolved_family"})
+            del edges[source]
+            continue
         fallback = terminals.get(kind)
         if source in terminals.values():
             # A terminal ends its family's graph. Clearing its chain is a real
@@ -582,9 +669,9 @@ def sanitize(
             continue
         healthy = [
             target for target in targets
-            if usable(target, facts, kind) and target != source
-            and kinds.get(target, "chat") == kind
-            and target not in aliases
+            if (usable(target, facts, kind) and target not in banned
+                and target != source and kinds.get(target, "chat") == kind
+                and target not in aliases)
         ]
         if targets and not healthy:
             new = [fallback] if fallback else []
@@ -636,7 +723,15 @@ def seed_unblock(
         row = id_to_row.get(deployment_id)
         if not row or row["model_name"] != model_name:
             continue
-        if not (row.get("model_info") or {}).get("blocked"):
+        # A route registered under another public name but a banned upstream id.
+        if banned and operator_bans.matching([row], banned):
+            continue
+        info = row.get("model_info") or {}
+        if not info.get("blocked"):
+            continue
+        # A stored operator marker is durable; omission from the current ban
+        # list is not an explicit unban request.
+        if info.get(MARKER):
             continue
         if any(not (r.get("model_info") or {}).get("blocked")
                for r in rows if r["model_name"] == model_name):
@@ -694,6 +789,7 @@ def _probe_live_terminal(
     *,
     health=deployment_health,
     max_probes: int = MAX_TERMINAL_PROBES,
+    banned: AbstractSet[str] = frozenset(),
 ) -> tuple[dict, list[str]]:
     """Verify the selected chat terminal answers ``ok``; skip unhealthy candidates.
 
@@ -703,7 +799,7 @@ def _probe_live_terminal(
     initial non-cooling plan if every probed candidate fails.
     """
     unhealthy: list[str] = []
-    initial = sanitize(rows, current_values, prices, cooling=cooling)
+    initial = sanitize(rows, current_values, prices, cooling=cooling, banned=banned)
     result = initial
     by_name: dict[str, list[str]] = {}
     for row in rows:
@@ -725,7 +821,7 @@ def _probe_live_terminal(
         unhealthy.append(candidate)
         result = sanitize(
             rows, current_values, prices,
-            cooling=set(cooling) | set(unhealthy),
+            cooling=set(cooling) | set(unhealthy), banned=banned,
         )
     return initial, unhealthy
 
@@ -790,7 +886,7 @@ def main(argv=None) -> int:
     )
     cooling = cooling_groups(rows, cooling_ids) | cliproxy_cooling_groups(rows, state_homes)
     result, unhealthy_skipped = _probe_live_terminal(
-        client, rows, current_values, prices, cooling
+        client, rows, current_values, prices, cooling, banned=frozenset(banned)
     )
     report = {
         "terminal": result["terminal"],

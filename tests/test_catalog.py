@@ -948,6 +948,92 @@ class ToolAttributionTest(unittest.TestCase):
         catalog.probe_new_deployments(gateway, ["new"])
         self.assertNotIn("tool_calling", getattr(gateway, "patched", {}).get("model_info", {}))
 
+VALID_TOOL_CALL = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{
+    "id": "call-1", "type": "function",
+    "function": {"name": client.TOOL_PROBE_NAME,
+                 "arguments": json.dumps({"nonce": client.TOOL_PROBE_NONCE})},
+}]}}]}
+ANSWERED = {"choices": [{"message": {"role": "assistant", "content": "done"}}]}
+BLANK = {"choices": [{"message": {"role": "assistant", "content": " "}}]}
+DEP1 = {"x-litellm-model-id": "dep-1"}
+DEP2 = {"x-litellm-model-id": "dep-2"}
+
+
+class Deployment:
+    """A chat deployment whose first turn is ``first``.
+
+    ``follow_up`` answers the request that carries the tool result, so each
+    test chooses how the round trip ends.
+    """
+
+    def __init__(self, follow_up, first=(VALID_TOOL_CALL, DEP1)):
+        self.follow_up = follow_up
+        self.first = first
+
+    def post_with_headers(self, path, body, timeout=None):
+        if any(message.get("role") == "tool" for message in body["messages"]):
+            return self.follow_up
+        return self.first
+
+
+class ToolFollowUpTest(unittest.TestCase):
+    """A valid first call proves support; the follow-up only diagnoses (ADR 0003)."""
+
+    def measure_gateway(self, gateway):
+        with mock.patch.object(client, "probe_chat_refusal", return_value=(True, "ok", None, "dep-1")), \
+                mock.patch.object(client, "effort_probe", return_value={"levels": [], "complete": True}), \
+                mock.patch.object(client, "supported_endpoints", return_value=[]):
+            return catalog._measure_capabilities(gateway, "m", "dep-1")
+
+    def measure(self, follow_up):
+        return self.measure_gateway(Deployment(follow_up))
+
+    def test_a_failed_follow_up_is_stored_with_its_diagnosis(self):
+        # The stored record carries the same diagnosis tool_verify writes.
+        stored = self.measure(({"error_status": 429, "error_body": {}}, {}))["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertFalse(stored["roundtrip"])
+        self.assertEqual(stored["followup"], client.failure_cause(429, {}))
+
+    def test_an_empty_follow_up_is_stored_with_its_diagnosis(self):
+        stored = self.measure((BLANK, DEP1))["tool_calling"]
+        self.assertEqual(stored["status"], "supported")
+        self.assertFalse(stored["roundtrip"])
+        self.assertEqual(stored["followup"], "empty_final_answer")
+
+    def test_an_empty_follow_up_from_another_deployment_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((BLANK, DEP2)))
+
+    def test_a_completed_round_trip_without_a_served_header_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((ANSWERED, {})))
+
+    def test_a_round_trip_answered_by_another_deployment_is_not_stored(self):
+        self.assertNotIn("tool_calling", self.measure((ANSWERED, DEP2)))
+
+    def test_a_refused_tool_call_is_stored_as_a_verified_negative(self):
+        refused = Deployment(None, first=({"error_status": 400, "error_body": {}}, DEP1))
+        stored = self.measure_gateway(refused)["tool_calling"]
+        self.assertEqual(stored["status"], "unsupported")
+        self.assertTrue(stored["verified"])
+
+    def test_a_failed_follow_up_keeps_the_first_turn_attributed(self):
+        self.assertTrue(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_completed_round_trip_must_name_the_target(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": True, "final_served": None},
+            "new-id",
+        ))
+
+    def test_a_failed_follow_up_answered_elsewhere_is_not_attributed(self):
+        self.assertFalse(catalog._attributed(
+            {"served": "new-id", "fallbacks": "0", "roundtrip": False, "final_served": "other-id"},
+            "new-id",
+        ))
+
 
 class ProbeWindowTest(unittest.TestCase):
     def rows(self, count):
@@ -1156,6 +1242,102 @@ class PurgeRemovedEndpointIdentityTest(unittest.TestCase):
                 "model_info": {"id": "dep"},
             }),
         )
+class RouterMarkerProbeTest(unittest.TestCase):
+    """A strategy-router marker is not a callable model, so it is never probed.
+
+    The gateway answers ``400 strategy router marker, not a callable model`` for
+    ``model=auto`` on ``/v1/embeddings``. A router row has ``mode=chat`` and no
+    capability keys, so ``capabilities.missing`` reported it every hour and the
+    endpoint probe POSTed its name each time.
+    """
+
+    ROUTER_ROWS = {
+        "label": {"model_name": "auto", "litellm_params": {}},
+        # A non-default label is recognised by its configuration, not its name.
+        "marker": {"model_name": "smart-pool",
+                   "litellm_params": {"model": "auto_router/complexity_router"}},
+        "config": {"model_name": "smart-pool",
+                   "litellm_params": {"complexity_router_config": {"tiers": {}}}},
+    }
+
+    def row(self, name, identifier, **params):
+        return {"model_name": name, "litellm_params": params,
+                "model_info": {"id": identifier, "mode": "chat"}}
+
+    def gateway(self, rows):
+        class Gateway(FakeClient):
+            def get(self, path, timeout=None):
+                self.calls.append(("GET", path, None))
+                return {"data": rows}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/embeddings":
+                    return {"error_status": 400}
+                return {"model": body["model"]}
+
+        return Gateway()
+
+    def posted_models(self, gateway):
+        return [call[2]["model"] for call in gateway.calls if call[0] == "POST"]
+
+    def test_a_router_row_is_never_probed_by_either_entry_point(self):
+        for label, router in self.ROUTER_ROWS.items():
+            with self.subTest(router=label):
+                marker = {**router, "model_info": {"id": "id-router", "mode": "chat"}}
+                gateway = self.gateway([marker])
+                self.assertEqual(
+                    catalog.probe_missing_capabilities(
+                        gateway, [marker], rotation=0), [])
+                self.assertEqual(
+                    catalog.probe_new_deployments(
+                        gateway, [marker["model_name"]]), [])
+                self.assertEqual(self.posted_models(gateway), [])
+                self.assertEqual(
+                    [call for call in gateway.calls if call[0] == "PATCH"], [])
+
+    def test_a_real_chat_deployment_beside_a_router_is_still_probed(self):
+        real = self.row("real", "id-real", model="openai/real")
+        for label, router in self.ROUTER_ROWS.items():
+            with self.subTest(router=label):
+                marker = {**router, "model_info": {"id": "id-router", "mode": "chat"}}
+                rows = [marker, real]
+                gateway = self.gateway(rows)
+                records = catalog.probe_missing_capabilities(
+                    gateway, rows, rotation=0)
+                self.assertEqual([record["model"] for record in records], ["real"])
+                posted = set(self.posted_models(gateway))
+                self.assertEqual(posted, {"real"})
+                self.assertNotIn(marker["model_name"], posted)
+                self.assertIn("/v1/embeddings", [
+                    call[1] for call in gateway.calls
+                    if call[0] == "POST" and call[2]["model"] == "real"
+                ])
+
+
+    def test_a_malformed_row_does_not_stop_probing_the_rows_after_it(self):
+        # A registry row whose parameter fields are truthy but not objects
+        # must be skipped, not raise and abort the probe for every later row.
+        real = self.row("real", "id-real", model="openai/real")
+        malformed = [
+            {"model_name": "bad-params", "litellm_params": "openai/bad",
+             "model_info": {"id": "id-bad-params", "mode": "chat"}},
+            {"model_name": "bad-info", "litellm_params": {"model": "openai/bad"},
+             "model_info": ["mode", "chat"]},
+        ]
+        router = {**self.ROUTER_ROWS["marker"],
+                  "model_info": {"id": "id-router", "mode": "chat"}}
+        rows = [*malformed, router, real]
+        gateway = self.gateway(rows)
+        records = catalog.probe_missing_capabilities(gateway, rows, rotation=0)
+        self.assertEqual([record["model"] for record in records], ["real"])
+        self.assertEqual(set(self.posted_models(gateway)), {"real"})
+
+        gateway = self.gateway(rows)
+        records = catalog.probe_new_deployments(
+            gateway, [row["model_name"] for row in rows])
+        self.assertEqual([record["model"] for record in records], ["real"])
+        self.assertEqual(set(self.posted_models(gateway)), {"real"})
 
 
 if __name__ == "__main__":

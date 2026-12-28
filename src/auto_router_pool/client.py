@@ -79,8 +79,15 @@ class Client:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as response:
-                payload = json.loads(response.read())
                 seen = {name.lower(): value for name, value in response.headers.items()}
+                try:
+                    payload = json.loads(response.read())
+                except (TypeError, ValueError):
+                    # Keep serving identity even when a successful response is
+                    # not JSON; pinned probes must fail closed on attribution,
+                    # not lose the evidence that was independently observed.
+                    return {"error_status": "malformed_response",
+                            "error_body": "invalid_json"}, seen
                 return payload, seen
         except urllib.error.HTTPError as error:
             try:
@@ -376,6 +383,24 @@ def not_a_chat_model(result: dict) -> bool:
     return any(phrase in text for phrase in NOT_CHAT_PHRASES)
 
 
+NOT_CHAT_ROUTE = re.compile(r"does not serve chat\.?\s+post\s+(/v1/[a-z0-9_/-]+)")
+NON_CHAT_ROUTES = {"/v1/audio/transcriptions"}
+
+
+def not_chat_route(result: dict) -> str | None:
+    """The endpoint the provider names when it refuses chat for this model.
+
+    The answer ``This model does not serve chat. POST /v1/audio/transcriptions``
+    is the upstream's own statement of the route, so the registry can record that
+    route rather than a guess. Only a 400/404/422 that carries the phrase counts.
+    """
+    if not not_a_chat_model(result):
+        return None
+    match = NOT_CHAT_ROUTE.search(error_message(result.get("error_body")))
+    route = match.group(1) if match else None
+    return route if route in NON_CHAT_ROUTES else None
+
+
 def deployment_health_detail(
     client: HealthReader, model_id: str, timeout: float = 25
 ) -> tuple[str, str]:
@@ -625,6 +650,39 @@ def usage_free(usage: dict | None) -> bool | None:
     # the gateway had nothing to bill. This gateway is not passthrough, so a
     # completed call with no cost is a free call.
     return True
+
+
+def probe_chat_refusal(client: ProbeWriter, model: str) -> tuple[bool, str, str | None, str | None]:
+    """Probe ``/v1/chat/completions`` and return ``(ok, reason, non_chat_route, served_id)``.
+
+    Uses ``post_with_headers`` when available so multi-deployment groups can
+    attribute a non-chat refusal to the exact serving deployment ID.
+    """
+    body = {
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+        "cache": dict(NO_CACHE),
+    }
+    headers: dict = {}
+    if hasattr(client, "post_with_headers"):
+        result, raw_headers = client.post_with_headers(
+            "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
+        )
+        if isinstance(raw_headers, dict):
+            headers = {str(k).lower(): v for k, v in raw_headers.items()}
+    else:
+        result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
+    served_id = headers.get("x-litellm-model-id") or None
+    status = result.get("error_status") if isinstance(result, dict) else None
+    if status is not None:
+        if not_a_chat_model(result):
+            return False, "not_chat", not_chat_route(result), served_id
+        return False, f"unavailable_{status}", None, served_id
+    served = result.get("model") if isinstance(result, dict) else None
+    if served and served != model:
+        return False, f"fallback_{served}", None, served_id
+    return True, "ok", None, served_id
 
 
 def probe_with_usage(client: ProbeWriter, model: str):
@@ -895,7 +953,7 @@ def _better_unknown(current, candidate):
 
 
 def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROBE_NONCE,
-                         methods=None):
+                         methods=None, *, expected_deployment=None):
     """Prove this deployment accepts tools and can emit a valid call.
 
     One method is not evidence about an adapter. A provider can reject a named
@@ -916,6 +974,14 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
     ``scaledown/toolcall``; for every other model the follow-up is attempted and
     recorded as ``roundtrip``/``followup``, but a failed or empty follow-up
     keeps the record ``supported`` and does not revoke the proof. A 429/5xx is ``unknown`` with a cause, never a zero.
+
+    A deployment-pinned probe requires a matching serving ID on the first
+    response, and rejects a follow-up served by a different deployment as
+    ``deployment_mismatch``. A follow-up with no serving ID does not hide the
+    answer. ``followup`` stays the outcome cause, and ``serving_id_missing``
+    records the gap beside it, on a completed round trip and on an error, a
+    malformed body or an empty answer. Group-level probes can still run
+    without that binding.
 
     The returned record is what ``model_info.tool_calling`` stores, so a later
     solve can read activation evidence instead of an advertised flag.
@@ -944,11 +1010,21 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
             client, "/v1/chat/completions", body, timeout=PROBE_TIMEOUT,
         )
         if not isinstance(first, dict):
-            first, first_headers = {}, {}
+            # Body shape is untrusted, but headers independently identify the
+            # deployment and must survive malformed payloads.
+            first = {}
+            first_headers = first_headers if isinstance(first_headers, dict) else {}
         served = {"served": first_headers.get("x-litellm-model-id"),
                   "fallbacks": first_headers.get("x-litellm-attempted-fallbacks"),
                   "retries": first_headers.get("x-litellm-attempted-retries")}
         status = first.get("error_status")
+        if expected_deployment is not None and (
+            (served["served"] and served["served"] != expected_deployment)
+            or (not served["served"] and (status is None or status in (400, 404, 422)))
+        ):
+            return {"status": "unknown", "verified": False,
+                    "reason": "deployment_mismatch" if served["served"] else "deployment_id_missing",
+                    "attempts": tried + [method]}
         if status is not None:
             tried.append(method)
             if budget_exceeded(error_message(first.get("error_body"))):
@@ -1102,10 +1178,24 @@ def probe_tool_roundtrip(client: ProbeWriter, model: str, nonce: str = TOOL_PROB
             timeout=PROBE_TIMEOUT,
         )
         if not isinstance(second, dict):
-            second, second_headers = {}, {}
+            # Preserve serving identity so a pinned follow-up mismatch still
+            # fails closed even when its body is not an object.
+            second = {}
+            second_headers = second_headers if isinstance(second_headers, dict) else {}
         result.setdefault("final_served",
                           second_headers.get("x-litellm-model-id"))
         sstatus = second.get("error_status")
+        # A mismatched follow-up is evidence about a different deployment, so
+        # it cannot confirm this pin. A missing serving ID never does that:
+        # the first turn already verified, and serving_id_missing records the
+        # gap beside the follow-up's own outcome.
+        if expected_deployment is not None and result["final_served"] \
+                and result["final_served"] != expected_deployment:
+            return {"status": "unknown", "verified": False,
+                    "reason": "deployment_mismatch",
+                    "attempts": tried + [method]}
+        if expected_deployment is not None and not result["final_served"]:
+            result["serving_id_missing"] = True
         if sstatus is not None:
             result["roundtrip"] = False
             result["followup"] = failure_cause(sstatus, second.get("error_body"))
