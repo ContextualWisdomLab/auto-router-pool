@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from auto_router_pool import quarantine, rate_limit
 
@@ -2585,6 +2586,27 @@ class VerifyDeploymentsTest(unittest.TestCase):
         self.assertTrue(rows[0]["model_info"]["blocked"])
         self.assertEqual(client.calls, [])
 
+    def test_recovery_readback_retries_until_replicas_converge(self):
+        """A stale sibling replica must not re-block a healthy deployment."""
+        rows = [self._structure_row(
+            "gpt-6-astra", "dep-1", blocked=True,
+            markers={quarantine.STRUCTURE_MARKER: True})]
+        client = FakeClient()
+        client.base = "http://gateway"
+        stale = {"data": [{"model_name": "gpt-6-astra", "model_info": {
+            "id": "dep-1", "blocked": True, quarantine.STRUCTURE_MARKER: True}}]}
+        fresh = {"data": [{"model_name": "gpt-6-astra", "model_info": {
+            "id": "dep-1", "blocked": False, quarantine.STRUCTURE_MARKER: False}}]}
+        reads = iter([stale, stale, fresh])
+        client.get = lambda path, timeout=None: next(reads)
+        with mock.patch.object(quarantine.time, "sleep") as sleep:
+            actions = quarantine.verify_deployments(
+                client, rows, ["gpt-6-astra"], lambda mid: ("ok", None),
+                apply=True, operator_bans=set())
+        self.assertEqual(actions[0]["action"], "cleared")
+        self.assertEqual(sleep.call_count, 2)
+        self.assertNotIn(("POST", "/model/block", {"model_id": "dep-1"}), client.calls)
+
     def test_healthy_deployment_without_manual_markers_is_unblocked(self):
         """Healthy deployment with structure marker and no manual block is unblocked."""
         rows = [
@@ -2595,6 +2617,12 @@ class VerifyDeploymentsTest(unittest.TestCase):
             ),
         ]
         client = FakeClient()
+        # The gateway reads back the cleared row, as a converged replica would.
+        client.get = lambda path: {"data": [{
+            "model_name": "gpt-6-astra",
+            "model_info": {"id": "dep-1", "blocked": False,
+                           quarantine.STRUCTURE_MARKER: False},
+        }]}
         actions = quarantine.verify_deployments(
             client, rows, ["gpt-6-astra"],
             lambda mid: ("ok", None),

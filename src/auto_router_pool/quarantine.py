@@ -19,19 +19,25 @@ import math
 import os
 from pathlib import Path
 from types import MappingProxyType
-from typing import AbstractSet
 import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Set as AbstractSet
 from datetime import datetime, timedelta, timezone
 
 from . import jsonstore
 from .apply import VERIFY_DELAYS
 from .extra_catalogs import litellm_container, retired_names
 from .limits import is_router
-from .pool import MIN_INPUT_TOKENS, batch_models, card_declares_free, decision_models, input_window
+from .pool import (
+    MIN_INPUT_TOKENS,
+    batch_models,
+    card_declares_free,
+    decision_models,
+    input_window,
+)
 
 MARKER = "auto_pool_quarantined"
 TRIAGE_MARKER = "auto_pool_triage_blocked"
@@ -59,6 +65,9 @@ CLASSIFIER_RATE_LIMIT_MIN_RATE = 0.50
 # still releasing the guard soon after traffic stops.
 IN_USE_WINDOW_MINUTES = 5
 
+
+# Same convergence window as apply.VERIFY_DELAYS (one replica reload cycle).
+READBACK_DELAYS = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0)
 
 def health_many(health, model_ids, workers: int = 8) -> list:
     """Call ``health`` for many deployments at once, preserving order.
@@ -472,9 +481,34 @@ def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False
 
 
 STRUCTURE_MARKER = "auto_pool_structure_blocked"
+BLOCKED_REASON_FIELD = "blocked_reason"
+
+
+# A 400 from LiteLLM's own model-block mechanism is not a structural withdrawal:
+# the deployment is blocked by the gateway, not rejected by the upstream. Such a
+# 400 does not fill blocked_reason and keeps existing behaviour.
+MODEL_BLOCK_400_MESSAGES = frozenset({
+    "model is blocked",
+    "deployment is blocked",
+})
+
+
+def _is_model_block_400(error: str) -> bool:
+    """Recognize LiteLLM's exact own-block diagnostic, never an ID substring.
+
+    ``deployment_health_detail`` returns LiteLLM's diagnostic text but not the
+    HTTP status. Only complete, known gateway messages are exempted; a phrase
+    embedded in an upstream error or model name is not enough.
+    """
+    return (error or "").strip().lower() in MODEL_BLOCK_400_MESSAGES
+
 
 # An upstream that refuses the *model id itself* is not a flaky deployment: the
 # same call will fail the same way forever, and no retry or cooldown will help.
+# Provider-credential 503s (auth_unavailable / no auth available) are NOT listed:
+# a credential can recover, so they stay transient. Only an upstream answer that
+# says the account no longer serves the model ("no longer available for your
+# account") is permanent.
 STRUCTURE_ERRORS = (
     "unexpected model name format",
     "model not found",
@@ -489,8 +523,14 @@ STRUCTURE_ERRORS = (
 
 
 def structure_error(error: str) -> bool:
-    """Whether an upstream answer says the model id itself is unusable."""
-    text = (error or "").lower()
+    """Whether an upstream answer says the model id itself is unusable.
+
+    Exact LiteLLM own-block diagnostics are not structural. Other text is
+    matched case-insensitively against the upstream permanent-rejection list.
+    """
+    text = (error or "").strip().lower()
+    if _is_model_block_400(text):
+        return False
     return any(marker in text for marker in STRUCTURE_ERRORS)
 
 
@@ -507,6 +547,10 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
     deployment comes back from, and blocking it would turn a wait into lost
     capacity. A group's last usable deployment is never blocked, so the tier
     keeps naming a group that exists.
+
+    Structural verdicts fill ``blocked_reason`` on the deployment row so a later
+    planner keeps the model out of registration, pools and fallback candidates,
+    and the row records why it left routing.
     """
     actions: list[dict] = []
     managed = set(names)
@@ -515,6 +559,13 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
         if row.get("model_name") in managed:
             grouped.setdefault(row["model_name"], []).append(row)
 
+    simulated_blocks: set[str] = set()
+    simulated_recoveries: set[str] = set()
+    retry_delays = iter(READBACK_DELAYS)
+    block_owners = (
+        MARKER, TRIAGE_MARKER, BUDGET_MARKER, LIVE_FAILURE_MARKER,
+        CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
+    )
     for name in sorted(grouped):
         if in_use is not None and name in in_use:
             # It answered real traffic this window, so a probe cannot call it
@@ -528,30 +579,114 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                 continue
             state, error = health(deployment)
             if state == "ok":
-                if (info.get(MARKER) or info.get(CLIPROXY_MANUAL_BLOCK)
-                        or row.get("model_name") in operator_bans):
+                if (
+                    row.get("model_name") in operator_bans
+                    or any(info.get(marker) for marker in block_owners)
+                ):
                     continue
                 if not info.get(STRUCTURE_MARKER):
                     continue
                 if apply:
-                    client.post("/model/unblock", {"model_id": deployment})
-                    client.patch(
+                    unblock = client.post("/model/unblock", {"model_id": deployment})
+                    if unblock.get("error_status") is not None:
+                        actions.append({
+                            "model": name, "deployment": deployment,
+                            "action": "failed",
+                            "detail": f"unblock_{unblock['error_status']}",
+                        })
+                        continue
+                    patch_result = client.patch(
                         f"/model/{deployment}/update",
-                        {"model_info": {STRUCTURE_MARKER: False}},
+                        {"model_info": {STRUCTURE_MARKER: False, BLOCKED_REASON_FIELD: ""}},
                     )
+                    if patch_result.get("error_status") is not None:
+                        rollback = client.post("/model/block", {"model_id": deployment})
+                        rollback_error = rollback.get("error_status")
+                        actions.append({
+                            "model": name, "deployment": deployment,
+                            "action": "failed",
+                            "detail": f"metadata_{patch_result['error_status']};" + (
+                                "block_rolled_back" if rollback_error is None
+                                else f"rollback_{rollback_error}"
+                            ),
+                        })
+                        continue
+                    # Replicas reload on a timer, so a readback that lands on a
+                    # sibling can still show the old row. Retry on real HTTP
+                    # clients before treating it as a failed clear.
+                    delays = (
+                        READBACK_DELAYS
+                        if isinstance(getattr(client, "base", None), str)
+                        else ()
+                    )
+                    verified = False
+                    for attempt in range(len(delays) + 1):
+                        readback = (
+                            (client.get("/model/info", timeout=5) if delays else client.get("/model/info"))
+                            if callable(getattr(client, "get", None))
+                            else {"error_status": "readback_unavailable"}
+                        )
+                        read_rows = readback.get("data") if isinstance(readback, dict) else None
+                        if isinstance(readback, dict) and readback.get("error_status") is not None:
+                            read_rows = None
+                        matches = [
+                            (item.get("model_info") or {}) for item in read_rows or []
+                            if isinstance(item, dict)
+                            and (item.get("model_info") or {}).get("id") == deployment
+                        ] if isinstance(read_rows, list) else []
+                        verified = bool(matches) and all(
+                            model_info.get("blocked") is False
+                            and model_info.get(STRUCTURE_MARKER) is False
+                            and not model_info.get(BLOCKED_REASON_FIELD)
+                            for model_info in matches
+                        )
+                        if verified or attempt >= len(delays):
+                            break
+                        delay = next(retry_delays, None)
+                        if delay is None:
+                            break
+                        time.sleep(delay)
+                    if not verified:
+                        rollback = client.post("/model/block", {"model_id": deployment})
+                        rollback_error = rollback.get("error_status")
+                        restored = client.patch(
+                            f"/model/{deployment}/update",
+                            {"model_info": {STRUCTURE_MARKER: True,
+                                            BLOCKED_REASON_FIELD: info.get(BLOCKED_REASON_FIELD) or ""}},
+                        )
+                        restore_error = restored.get("error_status")
+                        actions.append({
+                            "model": name, "deployment": deployment,
+                            "action": "failed",
+                            "detail": "deployment_readback_mismatch;" + (
+                                "block_rolled_back" if rollback_error is None
+                                else f"rollback_{rollback_error}"
+                            ) + (f";metadata_restore_{restore_error}" if restore_error is not None else ""),
+                        })
+                        continue
                     info[STRUCTURE_MARKER] = False
-                    info["blocked"] = bool(info.get(MARKER))
+                    info[BLOCKED_REASON_FIELD] = ""
+                    info["blocked"] = False
+                else:
+                    simulated_recoveries.add(str(deployment))
                 actions.append({"model": name, "deployment": deployment,
                                 "action": "cleared", "reason": "structure_recovered"})
                 continue
             if state != "unhealthy" or not structure_error(error):
                 continue
-            if info.get(STRUCTURE_MARKER):
+            if (
+                info.get("blocked")
+                or row.get("model_name") in operator_bans
+                or any(info.get(marker) for marker in block_owners)
+                or info.get(STRUCTURE_MARKER)
+            ):
                 continue
             others = [
                 other for other in group
                 if other is not row
-                and not (other.get("model_info") or {}).get("blocked")
+                and (not (other.get("model_info") or {}).get("blocked")
+                     or str((other.get("model_info") or {}).get("id") or "") in simulated_recoveries)
+                and str((other.get("model_info") or {}).get("id") or "") not in simulated_blocks
             ]
             if not others:
                 actions.append({"model": name, "deployment": deployment,
@@ -564,14 +699,39 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                                     "action": "failed",
                                     "detail": f"block_{result['error_status']}"})
                     continue
-                client.patch(
+                patch = {
+                    STRUCTURE_MARKER: True,
+                    BLOCKED_REASON_FIELD: "upstream_model_rejected: " + (error or "")[:160],
+                }
+                patch_result = client.patch(
                     f"/model/{deployment}/update",
-                    {"model_info": {STRUCTURE_MARKER: True}},
+                    {"model_info": patch},
                 )
-                # A preview leaves the row alone: the flags are the gateway's
-                # state, and only a written block may claim them.
+                if patch_result.get("error_status") is not None:
+                    if patch_result["error_status"] == "unreachable":
+                        # The write may have landed. Do not release the block
+                        # while its ownership metadata has an unknown state.
+                        info["blocked"] = True
+                        actions.append({"model": name, "deployment": deployment,
+                                        "action": "failed", "detail": "metadata_write_uncertain"})
+                        continue
+                    rollback = client.post("/model/unblock", {"model_id": deployment})
+                    rollback_error = rollback.get("error_status")
+                    if rollback_error is not None:
+                        info["blocked"] = True
+                    actions.append({
+                        "model": name, "deployment": deployment,
+                        "action": "failed",
+                        "detail": f"metadata_{patch_result['error_status']};" + (
+                            "block_rolled_back" if rollback_error is None
+                            else f"rollback_{rollback_error}"
+                        ),
+                    })
+                    continue
                 info["blocked"] = True
                 info[STRUCTURE_MARKER] = True
+                info[BLOCKED_REASON_FIELD] = patch[BLOCKED_REASON_FIELD]
+            simulated_blocks.add(str(deployment))
             actions.append({
                 "model": name, "deployment": deployment,
                 "action": "blocked", "reason": "upstream_model_rejected",
@@ -1376,7 +1536,8 @@ def recent_traffic(
     cutoff = current - timedelta(minutes=window_minutes)
     entries = None
     if use_db:
-        from .spend_logs import fetch, recent as recent_rows
+        from .spend_logs import fetch
+        from .spend_logs import recent as recent_rows
 
         rows = fetch(days=1, limit=2000, mode="traffic")
         if rows is not None:
@@ -2275,13 +2436,12 @@ def oauth_exhausted_deployment_ids(
             if dep_id in previous:
                 exhausted.add(dep_id)
             continue
+        # Do not declare brand-new provider exhaustion while another eligible
+        # account for that provider failed its probe and may still be open.
         if _upstream_quota_available(
             upstream, owner, quotas, now_dt=now_dt, model_scoped=True
-        ) is None:
-            # Do not declare brand-new provider exhaustion while another eligible
-            # account for that provider failed its probe and may still be open.
-            if not _has_unverified_account(owner) or dep_id in previous:
-                exhausted.add(dep_id)
+        ) is None and (not _has_unverified_account(owner) or dep_id in previous):
+            exhausted.add(dep_id)
     return exhausted
 
 
