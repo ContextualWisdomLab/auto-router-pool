@@ -1,4 +1,3 @@
-from copy import deepcopy
 import io
 import json
 import os
@@ -6,11 +5,13 @@ import time
 import unittest
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import ClassVar
 from unittest import mock
 
-from auto_router_pool import cli, client, maintenance, psychometrics
+from auto_router_pool import assign, cli, client, maintenance, psychometrics
 
 
 class FakeClient:
@@ -905,9 +906,7 @@ class RefreshTest(unittest.TestCase):
                     "completion_tokens": 120,
                     "total_tokens": 1020 + turn,
                     "status": "success",
-                    "startTime": "2026-12-01T00:%02d:%02dZ" % (
-                        turn // 8, (turn % 8) * 7
-                    ),
+                    "startTime": f"2026-12-01T00:{turn // 8:02d}:{(turn % 8) * 7:02d}Z",
                 }
                 for turn in range(24)
             ]}
@@ -1617,6 +1616,96 @@ class RefreshTest(unittest.TestCase):
             result = cli.run(cli.parse_args(["--prefix", "pool-", *flags]))
         return result, json.loads(out.getvalue())
 
+    def test_refresh_enriches_retirements_and_replaces_before_contract_filtering(self):
+        retired = "retired-model"
+        successor = "pool-successor"
+        self.rows.append({"model_name": successor, "model_info": {
+            "id": successor, "max_input_tokens": 400000, "mode": "chat",
+            "tool_calling": {"status": "supported", "verified": True,
+                             "method": "tool_roundtrip"},
+            "output_modalities": ["text"], "supported_endpoints": ["/v1/chat/completions"],
+            "reasoning_effort_levels": ["low", "medium", "high", "xhigh", "max"],
+        }})
+        self.rows.append({"model_name": retired, "model_info": {
+            "id": retired, "max_input_tokens": 400000, "mode": "chat",
+            "tool_calling": {"status": "supported", "verified": True,
+                             "method": "tool_roundtrip"},
+            "output_modalities": ["text"], "supported_endpoints": ["/v1/chat/completions"],
+            "reasoning_effort_levels": ["low", "medium", "high", "xhigh", "max"],
+        }})
+        report = {"expired": [{"model": retired, "replacement": successor}],
+                  "scheduled": [], "deprecated": []}
+        self.home.joinpath("model-retirements.json").write_text(json.dumps({
+            "models": {retired: {"model": retired, "retires_at": "2020-01-01",
+                                 "replacement": successor}}
+        }))
+        cli.save_state(
+            self.state_path, "previous", {},
+            tiers={"auto": {cli.T_CODE: [(retired, "max")]}},
+        )
+        # The tier's floor is a measured construct vector, so the fixture needs
+        # a captured base form and task-bearing AA rows: aggregate scores alone
+        # cannot certify the code tier.
+        from auto_router_pool.psychometrics import capture
+        fields = dict(cli.TASK_DIMENSIONS)
+        scores = {"pool-primary": 60.0, "pool-budget": 30.0, retired: 30.0, successor: 60.0}
+
+        def with_tasks(name, *args, **kwargs):
+            score = scores.get(name, 30.0)
+            return {"max": {"index": score, "in": 1.0, "out": 2.0,
+                            "tasks": {field: score for field in fields.values()}}}, None
+
+        population = {name: {"max": {"index": score, "in": 1.0, "out": 2.0,
+                                     "tasks": {f: score for f in fields.values()}}}
+                      for name, score in scores.items()}
+        population.update({
+            name: {"max": {"tasks": {f: score for f in fields.values()}}}
+            for name, score in (("reference-a", 45.0), ("reference-b", 75.0))
+        })
+        (self.home / "auto-pool-score-base-form.json").write_text(
+            json.dumps(capture(population, fields)))
+        mock.patch.object(cli.aa, "get_variants", side_effect=with_tasks).start()
+        self.addCleanup(mock.patch.stopall)
+        original_routers = cli.routers
+        observed = {}
+
+        def retirements_attached(value, rows, names):
+            value["expired"][0]["replacement_registered"] = True
+
+        def inspect_plan(*args, **kwargs):
+            observed["unavailable"] = set(kwargs.get("unavailable", ()))
+            observed["evidence"] = kwargs.get("evidence")
+            observed["floors"] = kwargs.get("floors")
+            observed["task_floors"] = kwargs.get("task_floors")
+            return original_routers(*args, **kwargs)
+
+        with mock.patch.object(cli.retirements, "report", return_value=report), \
+             mock.patch.object(cli.retirements, "retired_now", return_value={retired}), \
+             mock.patch.object(cli.retirements, "attach_replacements", side_effect=retirements_attached) as attach, \
+             mock.patch.object(cli, "routers", side_effect=inspect_plan), \
+             mock.patch.object(cli, "roles", wraps=cli.roles):
+            code, output = self.refresh("--apply")
+        self.assertEqual(code, 0, output)
+        attach.assert_called_once()
+        self.assertNotIn(retired, observed["unavailable"])
+        self.assertTrue(observed["floors"])
+        plan = output["retirement_replacements"]
+        if not any(item["action"] in ("replaced", "already_member")
+                   and item["successor"] == successor for item in plan):
+            print("replacement receipts:", plan)
+            print("role floors:", observed.get("floors"))
+            print("task floors:", observed.get("task_floors"))
+        self.assertTrue(any(item["action"] in ("replaced", "already_member")
+                            and item["successor"] == successor for item in plan))
+        self.assertNotIn(retired, [item["model"] for item in
+                                   output["tiers"]["auto"][cli.T_CODE]])
+        self.assertIn(successor, [item["model"] for item in
+                                  output["tiers"]["auto"][cli.T_CODE]])
+        self.assertTrue(any(
+            item.get("reason") == "retirement_replacement"
+            for item in output["tier_gaps"]
+        ) is False)
+
     def test_an_in_place_cache_upgrade_is_reported_apart_from_refetches(self):
         """A schema upgrade costs no fetch, so it is not counted as a refetch."""
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
@@ -1812,7 +1901,86 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(output["result"], "routing_plan_infeasible")
         self.assertEqual(self.patch_count, 0)
+        self.assertIn("router:auto-advisor:no_text_tier", output["constraints"])
         self.assertEqual(self.state_path.read_bytes(), before)
+
+    def test_an_unsolvable_role_program_names_its_constraints(self):
+        """The log carried a bare solver code, so no one could say what failed."""
+        gap = {"program": "roles", "relaxed": "infeasible",
+               "barred": {"budget": {"candidates": 4, "admissible": 0, "unavailable": 4}},
+               "attempted": ["quality_floors:budget"]}
+
+        def fail(*args, gaps=None, **kwargs):
+            gaps.append(gap)
+            raise assign.RoleAssignmentFailed("role_assignment_no_solution:budget")
+
+        with mock.patch.object(cli, "roles", side_effect=fail):
+            code, output = self.refresh()
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertEqual(output["constraints"], [
+            "solver:role_assignment_no_solution:budget",
+            "role:budget:no_admissible_candidate(0/4 models admissible;unavailable=4)",
+            "relaxation_failed:quality_floors:budget",
+        ])
+
+    def test_role_gaps_are_included_for_frontier_solver_failure(self):
+        gap = {"program": "roles", "relaxed": "capacity:budget:tpm"}
+        with mock.patch.object(cli, "place", side_effect=RuntimeError("membership_solver_failed:frontier")), \
+                mock.patch.object(cli, "roles", side_effect=lambda *a, gaps=None, **k: (
+                    gaps.append(gap), {"premium": ("p", None, 40.0, {"index": 40}),
+                                       "primary": ("q", None, 30.0, {"index": 30}),
+                                       "runner_up": ("r", None, 20.0, {"index": 20}),
+                                       "budget": ("b", None, 10.0, {"index": 10})}
+                )[1]):
+            code, output = self.refresh()
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertIn("relaxed:capacity:budget:tpm", output["constraints"])
+
+    def test_role_gaps_are_included_for_frontier_membership_solver_failure(self):
+        gap = {"program": "roles", "relaxed": "capacity:runner_up:rpm"}
+        with mock.patch.object(cli, "place", side_effect=RuntimeError("membership_solver_failed:place")), \
+                mock.patch.object(cli, "roles", side_effect=lambda *a, gaps=None, **k: (
+                    gaps.append(gap), {"premium": ("p", None, 40.0, {"index": 40}),
+                                       "primary": ("q", None, 30.0, {"index": 30}),
+                                       "runner_up": ("r", None, 20.0, {"index": 20}),
+                                       "budget": ("b", None, 10.0, {"index": 10})}
+                )[1]):
+            code, output = self.refresh()
+        self.assertEqual((code, output["result"]), (1, "routing_plan_infeasible"))
+        self.assertIn("relaxed:capacity:runner_up:rpm", output["constraints"])
+
+    def test_role_gap_with_admissible_candidate_is_not_called_unadmissible(self):
+        constraints = cli.infeasible_constraints(role_gaps=[{
+            "relaxed": "infeasible",
+            "barred": {"primary": {"candidates": 4, "admissible": 2,
+                                    "unavailable": 2}},
+        }])
+        self.assertEqual(constraints, [
+            "role:primary:no_feasible_assignment(2/4 models admissible;unavailable=2)"
+        ])
+
+    def test_role_gap_with_no_admissible_candidate_keeps_specific_reason(self):
+        constraints = cli.infeasible_constraints(role_gaps=[{
+            "relaxed": "infeasible",
+            "barred": {"premium": {"candidates": 4, "admissible": 0,
+                                    "unavailable": 4}},
+        }])
+        self.assertEqual(constraints, [
+            "role:premium:no_admissible_candidate(0/4 models admissible;unavailable=4)"
+        ])
+
+    def test_infeasible_constraints_helper_is_total_over_odd_input(self):
+        self.assertEqual(cli.infeasible_constraints(), [])
+        self.assertEqual(
+            cli.infeasible_constraints({"auto": {"reason": "default_violates_hard_rows",
+                                                 "violations": ["no_deployment_evidence"]}}),
+            ["router:auto:default_violates_hard_rows:no_deployment_evidence"],
+        )
+        self.assertEqual(cli.infeasible_constraints({
+            "auto": {"reason": "incomplete_task_evidence", "tiers": [
+                {"tier": "SIMPLE", "role": "primary", "missing": ["code"]}
+            ]}
+        }), ["router:auto:incomplete_task_evidence:tier=SIMPLE:role=primary:missing=code"])
 
     def test_refused_plan_cannot_be_verified_as_successful_live_routing(self):
         """A healthy incumbent is not evidence that the proposed program solved."""
@@ -2350,6 +2518,7 @@ class RefreshTest(unittest.TestCase):
         import json
         import tempfile
         from pathlib import Path
+
         from auto_router_pool import operator_bans
 
         # Create rows with a deployment
@@ -2871,7 +3040,7 @@ class RefreshTest(unittest.TestCase):
             return real_redundant(tier_map, units, gaps, min_tiers=min_tiers, router=router)
 
         with mock.patch.object(cli, "routers", return_value=measured),                 mock.patch.object(cli, "redundant", side_effect=spy):
-            code, output = self.refresh("--apply")
+            code, _output = self.refresh("--apply")
 
         self.assertEqual(code, 0)
         self.assertIn(tiers_mod.MIN_TIERS, seen_min_tiers)

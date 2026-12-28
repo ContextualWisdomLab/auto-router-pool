@@ -778,6 +778,19 @@ class RolesTest(unittest.TestCase):
         self.assertIsNotNone(chosen["runner_up"])
         self.assertIsNotNone(chosen["budget"])
 
+    def test_an_empty_roster_names_who_barred_each_role(self):
+        """Live: every scored model was unavailable and the record said only
+        ``admission_or_capability`` for all four roles."""
+        gaps: list[dict] = []
+        with self.assertRaises(assign.RoleAssignmentFailed):
+            assign.roles(self.ladders, unavailable=set(self.ladders), gaps=gaps)
+        final = [gap for gap in gaps if gap.get("relaxed") == "infeasible"][0]
+        for role in ("premium", "primary", "runner_up", "budget"):
+            barred = final["barred"][role]
+            self.assertEqual(barred["admissible"], 0)
+            self.assertGreater(barred["unavailable"], 0)
+        self.assertIn("quality_floors:premium", final["attempted"])
+
     def test_provider_effort_support_is_a_role_program_constraint(self):
         """The role solver keeps unsupported measured rungs but cannot choose them."""
         support = {name: {"max"} for name in self.ladders}
@@ -1345,6 +1358,27 @@ class RolesTest(unittest.TestCase):
         full = {name: {"tpm": 1000, "rpm": 10, "turns": 40} for name in roster}
         self.assertIn(required_assignment(assign.roles(roster, capacities=full)["budget"])[0], roster)
 
+    def test_infeasible_diagnostics_keep_relaxations_from_failed_attempts(self):
+        roster = {
+            "top": ladder(max=60.0), "mid": ladder(max=55.0),
+            "low": ladder(max=50.0),
+        }
+        calls = []
+        def failed(*args, relaxed=None, **kwargs):
+            calls.append(kwargs.get("reserve"))
+            relaxed.extend(["capacity:budget:tpm"] if len(calls) == 1 else [])
+            return None
+        gaps: list[dict] = []
+        assign.set_token_mix({"in": 10.0, "out": 2.0})
+        try:
+            with mock.patch.object(assign.optimize, "choose_pool", side_effect=failed):
+                with self.assertRaises(assign.RoleAssignmentFailed):
+                    assign.roles(roster, capacities={"top": {"tpm": 100, "rpm": 2, "turns": 10}}, gaps=gaps)
+        finally:
+            assign.set_token_mix({"in": 24.0, "out": 6.0})
+        final = next(gap for gap in gaps if gap.get("relaxed") == "infeasible")
+        self.assertIn("capacity:budget:tpm", final["attempted"])
+        self.assertIn("exploration", final["attempted"])
     def test_uncounted_capacity_is_reserved_for_exploration_not_a_proven_floor(self):
         roster = {
             "top": ladder(max=60.0, high=60.0),
@@ -1739,6 +1773,31 @@ class GrowTest(unittest.TestCase):
 
 class VectorOnlyRequiredRoleConstructsTest(unittest.TestCase):
     """Tests for vector-only required construct rungs (PR #157)."""
+
+    def test_infeasible_diagnostics_count_missing_floor_coordinates_as_inadmissible(self):
+        roster = {
+            "top": {"max": {"index": 60, "in": 1, "out": 1,
+                             "dims": {"code": 99, "agentic": 99}}},
+            "partial": {"max": {"index": 50, "in": 1, "out": 1,
+                                 "dims": {"code": 80}}},
+            "third": {"max": {"index": 40, "in": 1, "out": 1,
+                               "dims": {"code": 60, "agentic": 60}}},
+        }
+        gaps: list[dict] = []
+        assign.set_token_mix({"in": 10.0, "out": 2.0})
+        try:
+            with mock.patch.object(assign.optimize, "choose_pool", return_value=None):
+                with self.assertRaises(assign.RoleAssignmentFailed):
+                    assign.roles(roster, gaps=gaps)
+        finally:
+            assign.set_token_mix({"in": 24.0, "out": 6.0})
+        final = [gap for gap in gaps if gap.get("relaxed") == "infeasible"][0]
+        self.assertEqual(final["barred"]["premium"]["models"], 3)
+        self.assertEqual(final["barred"]["premium"]["rungs"], 3)
+        self.assertEqual(final["barred"]["premium"]["admissible"], 3)
+        self.assertEqual(final["barred"]["premium"]["banned"], 0)
+        self.assertIn("models", final["barred"]["premium"])
+        self.assertIn("rungs", final["barred"]["premium"])
 
     def test_vector_only_complete_rungs_enter_the_required_construct_program(self):
         roster = {

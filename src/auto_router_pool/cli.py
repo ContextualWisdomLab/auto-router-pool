@@ -15,31 +15,28 @@ import json
 import os
 import sys
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AbstractSet
 
-from . import aa
-from . import contracts
-from . import coverage
-from . import jsonstore
-from . import retirements
-from . import tool_sources
-from . import tool_verify
-from . import parameter_sources
-from . import operator_bans
-from . import quality_evidence
-from . import refusal
-from .assign import (
-    efficiency, place, unreliable,
-    require_role_optimizer, resolution, roles, schedule,
-    set_reasoning_multipliers, set_token_mix, traffic_mix,
-    variant_witnesses,
+from . import (
+    aa,
+    contracts,
+    coverage,
+    jsonstore,
+    operator_bans,
+    parameter_sources,
+    quality_evidence,
+    rate_limit,
+    refusal,
+    retirements,
+    tool_sources,
+    tool_verify,
+    tuning,
 )
 from .psychometrics import link, load_base_form, scale_report
 from .plandiff import price_source, role_feasibility, tier_diff
-from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
 from .limits import usable_capacity
@@ -48,19 +45,36 @@ from .limits import is_router
 from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
+    DECISION_CLASSIFIER,
     auto_fallback_edges,
     backup,
     classifier_drift,
-    context_drift,
-    suffix_drift,
     clear_auto_fallback,
+    context_drift,
+    effort_supports,
     ensure_tier_fallbacks,
     plan,
     routing_check,
     smoke,
+    suffix_drift,
     tier_integrity,
     validate,
 )
+from .assign import (
+    efficiency,
+    place,
+    require_role_optimizer,
+    resolution,
+    roles,
+    schedule,
+    set_reasoning_multipliers,
+    set_token_mix,
+    traffic_mix,
+    unreliable,
+    variant_witnesses,
+)
+from .catalog import sync as sync_catalog
+from .catalog import sync_batch
 from .client import (
     Client,
     RegistryReader,
@@ -72,79 +86,75 @@ from .client import (
     probe_with_usage,
     verify_deployment,
 )
-from .apply import DECISION_CLASSIFIER, effort_supports
 from .catalog import reconcile_pending_removals
-from .catalog import sync as sync_catalog
-from .catalog import sync_batch
 from .dedupe import run as dedupe_run
 from .extra_catalogs import sync_all as sync_provider_catalogs
 from .limits import router_names as discover_router_names
 from .maintenance import (
-    chat_only_transport_pass,
     case_normalize_pass,
+    chat_only_transport_pass,
     context_sync_pass,
+    cooldown_lookup,
     effort_suffix_pass,
+    exempt_router_cooldowns,
     health_report,
     price_sync_pass,
     prompt_cache_drop_pass,
     provider_prefix_pass,
     rename_numeric_suffix_groups,
-    routing_suffix_pass,
-    router_metadata_pass,
-    exempt_router_cooldowns,
     repair_cooldowns,
-    cooldown_lookup,
+    router_metadata_pass,
+    routing_suffix_pass,
 )
 from .modality_benchmarks import load as load_modality_benchmarks
 from .pool import (
     MIN_INPUT_TOKENS,
+    batch_models,
     changed_scores,
     chat_capable,
-    fingerprint,
-    flaky_deployments,
-    group_state,
-    input_window,
-    classifier_demand_rpm,
-    select_classifier,
-    pick_default,
-    pick_micro,
-    live_units,
-    unavailable_groups,
-    score_hashes,
-    stable_deployments,
-    batch_models,
     classifier_candidates,
+    classifier_demand_rpm,
     decision_candidates,
     decision_catalog,
     decision_models,
-    media_plan,
-    mode_report,
-    single_unit_groups,
     declared_free_models,
+    fingerprint,
+    flaky_deployments,
     free_gaps,
     free_models,
+    group_state,
+    input_window,
+    live_units,
+    media_plan,
+    mode_report,
+    pick_default,
+    pick_micro,
+    score_hashes,
+    select_classifier,
+    single_unit_groups,
+    stable_deployments,
+    unavailable_groups,
 )
-from . import rate_limit
 from .quarantine import (
     CLIPROXY_CREDENTIAL,
-    blocked_recovery_sweep,
     TRIAGE_MARKER,
+    blocked_recovery_sweep,
     budget_sweep,
     cliproxy_model_owners,
     CLIPROXY_PAUSE_DELAYS,
     cliproxy_recovery_sweep,
+    decision_failure_stats_from_report,
+    failure_stats_from_report,
     heal_stuck_cliproxy_cooldowns,
-    oauth_exhausted_deployment_ids,
-    probe_cliproxy_oauth_quotas,
     health_many,
     in_use_models,
-    decision_failure_stats_from_report,
     live_failure_sweep,
-    spend_failure_report,
-    failure_stats_from_report,
-    unhealthy_decision_groups,
+    oauth_exhausted_deployment_ids,
+    probe_cliproxy_oauth_quotas,
     recent_routes,
     recent_traffic,
+    spend_failure_report,
+    unhealthy_decision_groups,
     verify_deployments,
 )
 from .quarantine import sweep as quarantine_sweep
@@ -738,7 +748,7 @@ def cliproxy_oauth_exhausted_ids(
     try:
         quotas = probe_cliproxy_oauth_quotas(settings.home)
         owners = cliproxy_model_owners(settings.cliproxy_base, settings.cpkey)
-    except Exception:
+    except Exception:  # noqa: BLE001 - any probe failure means "not observed"
         if probe_status is not None:
             probe_status["observed"] = False
         return retained | blocked_retained
@@ -883,7 +893,7 @@ def csv(value) -> tuple[str, ...]:
     return tuple(part.strip() for part in (value or "").split(",") if part.strip())
 
 
-def required_env(settings: "Settings") -> list[str]:
+def required_env(settings: Settings) -> list[str]:
     """Only the LiteLLM admin key is mandatory; a catalogue proxy is optional."""
     return [name for name, value in (("LITELLM_MASTER_KEY", settings.key),) if not value]
 
@@ -1179,6 +1189,76 @@ def parse_args(argv=None):
         help="read candidate ids from CLIProxyAPI instead of LiteLLM's registered models",
     )
     return parser.parse_args(argv)
+
+
+def _format_refused_tier(tier, value) -> str:
+    """Render task evidence gaps as stable tier/role/construct fields."""
+    if isinstance(value, dict):
+        role = value.get("role")
+        missing = value.get("missing") or []
+        fields = [f"tier={tier}"]
+        if role:
+            fields.append(f"role={role}")
+        if missing:
+            fields.append("missing=" + "+".join(str(item) for item in missing))
+        return ":".join(fields)
+    return f"tier={tier}:{value}"
+
+
+def infeasible_constraints(refused: dict | None = None, role_gaps=None, error=None) -> list[str]:
+    """Name every constraint behind a ``routing_plan_infeasible`` record.
+
+    The record used to carry only the refusal map (or a bare solver error), so a
+    reader of the log could not say which row of the program had failed. Each
+    entry is ``<scope>:<constraint>[:<detail>]`` so it can be grepped and counted.
+    """
+    names: list[str] = []
+    if error:
+        names.append(f"solver:{error}")
+    for gap in role_gaps or ():
+        if not isinstance(gap, dict):
+            continue
+        if gap.get("relaxed") == "infeasible":
+            for role, why in sorted((gap.get("barred") or {}).items()):
+                admissible = why.get("admissible", 0)
+                models = why.get("models", why.get("candidates", 0))
+                causes = ",".join(
+                    f"{key}={value}" for key, value in sorted(why.items())
+                    if key not in ("models", "candidates", "admissible") and value
+                ) or "none_barred"
+                if admissible == 0:
+                    names.append(
+                        f"role:{role}:no_admissible_candidate"
+                        f"({admissible}/{models} models admissible;{causes})"
+                    )
+                else:
+                    names.append(
+                        f"role:{role}:no_feasible_assignment"
+                        f"({admissible}/{models} models admissible;{causes})"
+                    )
+            for note in gap.get("attempted") or ():
+                names.append(f"relaxation_failed:{note}")
+        elif gap.get("relaxed"):
+            names.append(f"relaxed:{gap['relaxed']}")
+    for router, why in sorted((refused or {}).items()):
+        detail_items = list(why.get("violations") or []) if isinstance(why, dict) else []
+        if isinstance(why, dict):
+            tiers = why.get("tiers")
+            if isinstance(tiers, dict):
+                detail_items.extend(
+                    _format_refused_tier(tier, value)
+                    for tier, value in sorted(tiers.items())
+                )
+            elif isinstance(tiers, (list, tuple)):
+                for item in tiers:
+                    if isinstance(item, dict) and item.get("tier"):
+                        detail_items.append(_format_refused_tier(item["tier"], item))
+                    else:
+                        detail_items.append(f"tier={item}")
+        detail = ",".join(str(item) for item in detail_items)
+        reason = why.get("reason") if isinstance(why, dict) else str(why)
+        names.append(f"router:{router}:{reason}" + (f":{detail}" if detail else ""))
+    return names
 
 
 def run(args) -> int:
@@ -1605,6 +1685,8 @@ def _run_locked(args, settings: Settings) -> int:
     try:
         retired_models = retirements.retired_now(settings.home)
         retirement_report = retirements.report(settings.home)
+        retirements.attach_replacements(retirement_report, rows, retired_models)
+        replacements = retirements.retirement_replacements(retirement_report)
     except (OSError, ValueError) as error:
         # Reading the ledger failed, which is not the same as "nothing is
         # retired": the undated legacy list may name models that must stay
@@ -2489,7 +2571,15 @@ def _run_locked(args, settings: Settings) -> int:
     cooled_ids = cooled_ids | rate_limit.unavailable_ids(cliproxy_rate_limit)
     effective_cooled = set(cooled_ids) | set(oauth_exhausted_ids)
     units = live_units(rows, effective_cooled)
-    unavailable = unavailable_groups(rows, effective_cooled)
+    live_groups = {str(row.get("model_name")) for row in rows if row.get("model_name")}
+    # P9: exclude actively removed groups from unavailable only when no
+    # surviving registry deployment remains for that group.
+    removed_unavailable = set(removed_models) - live_groups
+    unavailable = (
+        unavailable_groups(rows, effective_cooled)
+        | (set(retired_models) - set(replacements))
+        | removed_unavailable
+    )
     clock.mark("effort")
 
     # Link the measured population before any role is solved. Routing eligibility
@@ -2574,6 +2664,7 @@ def _run_locked(args, settings: Settings) -> int:
         print(json.dumps({
             "result": "routing_plan_infeasible",
             "error": str(error), "status": status, "role_gaps": role_gaps,
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
         }, ensure_ascii=False))
         return 1
     pool = {
@@ -2634,7 +2725,10 @@ def _run_locked(args, settings: Settings) -> int:
         if not str(error).startswith("membership_solver_failed:"):
             raise
         replan_path.touch()
-        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}, ensure_ascii=False))
+        print(json.dumps({
+            "result": "routing_plan_infeasible", "error": str(error),
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
+        }, ensure_ascii=False))
         return 1
     # Fewest score-equal tiers that cover every measured level of this roster.
     # This scalar schedule is descriptive only. Its published AA index must
@@ -2846,6 +2940,9 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            retired_models=retired_models,
+            replacements=replacements,
+            previous_tiers=previous_tiers,
             capacity=member_capacity,
             relaxations=tier_relaxations,
         )
@@ -2894,6 +2991,9 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                retired_models=retired_models,
+                replacements=replacements,
+                previous_tiers=previous_tiers,
                 capacity=member_capacity,
                 relaxations=fallback_relaxations,
             )
@@ -2946,8 +3046,18 @@ def _run_locked(args, settings: Settings) -> int:
         if not str(error).startswith("membership_solver_failed:"):
             raise
         replan_path.touch()
-        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}, ensure_ascii=False))
+        print(json.dumps({
+            "result": "routing_plan_infeasible", "error": str(error),
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
+        }, ensure_ascii=False))
         return 1
+    # Successor replacement is solved inside tiers.routers before its capability
+    # and availability membership compiler, using the enriched report above.
+    retirement_replacement_receipts = [
+        row for item in tier_constraints
+        if item.get("program") == "retirement_replacement"
+        for row in item.get("receipts") or ()
+    ]
     # A tier is only a fallback list when something can answer after its first
     # choice: a member, or another deployment of that member. One model on one
     # deployment is a single point of failure, and `auto` has no separate
@@ -3330,6 +3440,14 @@ def _run_locked(args, settings: Settings) -> int:
         "router_metadata": router_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
+        "retirement_replacements": retirement_replacement_receipts,
+        "tiers": {
+            router: {
+                tier: [{"model": model, "effort": effort} for model, effort in entries]
+                for tier, entries in tier_map.items()
+            }
+            for router, tier_map in router_map.items()
+        },
         "purge_removed": purge_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
@@ -3471,7 +3589,10 @@ def _run_locked(args, settings: Settings) -> int:
 
     if refused_routers:
         replan_path.touch()
-        print(json.dumps({**summary, "result": "routing_plan_infeasible"}, ensure_ascii=False))
+        print(json.dumps({
+            **summary, "result": "routing_plan_infeasible",
+            "constraints": infeasible_constraints(refused_routers, role_gaps),
+        }, ensure_ascii=False))
         return 1
 
     if args.verify:
@@ -3598,6 +3719,7 @@ def _run_locked(args, settings: Settings) -> int:
                     replan_path.touch()
                     print(json.dumps({
                         **output, "changed": 0, "result": "routing_plan_infeasible",
+                        "constraints": infeasible_constraints(refused_routers, role_gaps),
                     }, ensure_ascii=False))
                     return 1
                 effective_tiers = effective_router_map(effective_rows, changes)
