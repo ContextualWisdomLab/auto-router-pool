@@ -95,6 +95,14 @@ class Goal:
     # Explicit reasoning-capability bit from deployment metadata; None is unknown.
     reasoning: list = field(default_factory=list)
     require_reasoning: bool = False
+    # Effort ordinal per candidate (minimal lowest). Only a lexicographic
+    # tie-break inside the minimum-cost set: when the spend log has not
+    # measured a reasoning multiplier, every rung of a model prices the same,
+    # and without this column the solver returns an arbitrary rung -- in
+    # production the highest one, which then sets every tier floor at the
+    # peak index. A lower rung that clears the same floor at the same
+    # measured cost is never the worse buy.
+    efforts: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         """Pad every column to the candidate count.
@@ -108,7 +116,7 @@ class Goal:
         """
         size = len(self.names)
         for name in ("in_usd", "reason_usd", "out_usd", "tpm", "rpm",
-                     "in_tokens", "out_tokens"):
+                     "in_tokens", "out_tokens", "efforts"):
             values = [float(value) for value in getattr(self, name)]
             if len(values) < size:
                 values.extend([0.0] * (size - len(values)))
@@ -564,10 +572,10 @@ def choose_pool(goals: dict, volumes: dict | None = None,
                 row[position] = 1.0
             constrain(row, 1.0, 1.0)
 
-    def solve(active_rows, active_lows, active_highs):
-        """Solve the active MILP constraints with the unchanged cost objective."""
+    def solve(active_rows, active_lows, active_highs, objective=None):
+        """Solve the active MILP constraints; cost unless a stage says else."""
         result = milp(
-            c=cost,
+            c=cost if objective is None else objective,
             constraints=LinearConstraint(
                 np.array(active_rows),
                 cast(Any, np.asarray(active_lows, dtype=float)),
@@ -627,6 +635,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     # when it is part of a minimum-cost assignment; a cheaper pool wins. Applied
     # as a pre-filter instead, incumbency shrinks a role's candidate list before
     # the program runs, which can leave two roles no choice but to share a model.
+    final_rows, final_lows, final_highs = without(dropped)
     if pins:
         best = float(result.fun)
         base = without(dropped)
@@ -662,6 +671,35 @@ def choose_pool(goals: dict, volumes: dict | None = None,
             pinned_rows = pinned_rows + [row]
             pinned_lows = pinned_lows + [1.0]
             pinned_highs = pinned_highs + [1.0]
+        final_rows, final_lows, final_highs = pinned_rows, pinned_lows, pinned_highs
+
+    # Lexicographic effort stage: money is fixed at its optimum (a row, not
+    # an epsilon), then the pool buys the least reasoning that still clears
+    # every floor. Without it, equal-priced rungs -- the normal case while
+    # the effort multiplier is unmeasured -- resolve to whichever rung the
+    # solver happens to return, and the live pool published max for
+    # every role and tier.
+    effort_cost = np.asarray(
+        [
+            volume[role] * float(goals[role].efforts[index] or 0.0)
+            for role, index in pairs
+        ],
+        dtype=float,
+    )
+    if effort_cost.any():
+        rows_at_optimum = [list(row) for row in final_rows]
+        lows_at_optimum = list(final_lows)
+        highs_at_optimum = list(final_highs)
+        if not pins:
+            rows_at_optimum.append([float(value) for value in cost])
+            lows_at_optimum.append(float("-inf"))
+            highs_at_optimum.append(float(result.fun) + 1e-9)
+        trial = solve(
+            rows_at_optimum, lows_at_optimum, highs_at_optimum,
+            objective=effort_cost,
+        )
+        if trial is not None:
+            result = trial
 
     picked = {}
     for position, (role, index) in enumerate(pairs):

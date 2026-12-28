@@ -59,6 +59,7 @@ from .apply import (
     validate,
 )
 from .assign import (
+    anchor_scores,
     efficiency,
     place,
     require_role_optimizer,
@@ -2574,6 +2575,7 @@ def _run_locked(args, settings: Settings) -> int:
             print(json.dumps({"error": str(error), "result": "quality_evidence_refused"}))
             return 1
     try:
+        role_anchors: dict = {}
         assigned = roles(
             candidates, previous=previous_pool, rates=rates,
             # A proven TPM/RPM is a floor of the role program: the endpoint must
@@ -2589,6 +2591,7 @@ def _run_locked(args, settings: Settings) -> int:
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
             unavailable=unavailable,
+            anchors_out=role_anchors,
         )
     except RuntimeError as error:
         # An infeasible program is a result, not a reason to hand-pick: the
@@ -2747,14 +2750,29 @@ def _run_locked(args, settings: Settings) -> int:
         }
         if not scaled:
             continue
-        # Independent tasks may have different winners. The task anchor is the
-        # full-population optimum, not whichever cheap model held a pool role.
-        anchors = {
-            role: {name: measured_task_anchors[name]["score"]
-                   for name in dimensions if name in measured_task_anchors}
-            for role in ("budget", "primary", "premium")
-        }
-        caps, anchor_models = {}, {}
+        # A tier's floor is its role anchor's measured vector: budget is
+        # the weakest measured model, primary the next, so their tiers buy
+        # the cheapest rung near that level. Only premium keeps the
+        # full-population optimum -- the top level is never relaxed. Giving
+        # every role the peak vector (the previous code) made the budget
+        # tier a frontier tier: one member, at ``max``, on every router.
+        anchors = {}
+        anchor_models = {}
+        for role in ("budget", "primary", "premium"):
+            if role == "premium":
+                anchors[role] = {
+                    name: measured_task_anchors[name]["score"]
+                    for name in dimensions if name in measured_task_anchors
+                }
+                continue
+            model = role_anchors.get(role)
+            vector = anchor_scores(scaled, model) if model else None
+            if vector:
+                anchors[role] = {
+                    name: vector[name] for name in dimensions if name in vector
+                }
+                anchor_models[role] = model
+        caps = {}
         missing_anchors = missing_task_anchor_dimensions(
             router_name, anchors, merged_survivors
         )
