@@ -811,7 +811,7 @@ class ToolFollowUpTest(unittest.TestCase):
     """A valid first call proves support; the follow-up only diagnoses (ADR 0003)."""
 
     def measure_gateway(self, gateway):
-        with mock.patch.object(client, "probe_with_usage", return_value=(True, "ok", None)), \
+        with mock.patch.object(client, "probe_chat_refusal", return_value=(True, "ok", None, "dep-1")), \
                 mock.patch.object(client, "effort_probe", return_value={"levels": [], "complete": True}), \
                 mock.patch.object(client, "supported_endpoints", return_value=[]):
             return catalog._measure_capabilities(gateway, "m", "dep-1")
