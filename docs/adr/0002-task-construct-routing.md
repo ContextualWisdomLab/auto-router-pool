@@ -61,6 +61,13 @@ finite vector is an explicit infeasibility rather than a fallback to an
 aggregate score. Callers without a contract retain the all-measured-dimensions
 behavior until their workload taxonomy supplies the required set; their legacy
 rung extraction continues to require an aggregate index.
+A contract rung whose input or output price is missing, non-finite or
+negative is unmeasured rather than free: it stays out of the program and of the
+population that derives floors, is reported as `unmeasured: price`, and a
+contract with no priced complete rung fails as
+`role_assignment_unpriced_constructs`. An explicit `0` remains a free route.
+Explicit `quality_floors` outside the contract remain constraints on each
+rung's measured coordinates without affecting anchors or derived floors.
 
 Inventory the work that arrives at the router. Store a versioned task-to-
 construct mapping with criteria, examples and ambiguous cases. Categories must
