@@ -2,6 +2,7 @@ from copy import deepcopy
 import io
 import json
 import os
+import time
 import unittest
 from collections import Counter
 from contextlib import ExitStack, redirect_stdout
@@ -833,6 +834,7 @@ class RefreshTest(unittest.TestCase):
     def setUp(self):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
+        self.aa_get_variants = cli.aa.get_variants
         self.home = Path(contexts.enter_context(TemporaryDirectory()))
         # A routable pool states its operation and carries the tool evidence the
         # capability probe writes; a row with neither is unverified, and the
@@ -1116,6 +1118,20 @@ class RefreshTest(unittest.TestCase):
         )["observed"]["code"]
         self.assertEqual(sorted(observed.values()), [50.0, 75.0])
 
+    def test_reference_population_counts_a_base_model_benchmark_once(self):
+        # ``edge-chat`` borrows ``base-chat``'s AA ladder; the cached row and
+        # the candidate are one benchmark observation, not two.
+        cache = {"base-chat": {"variants": {"max": {"tasks": {"frontierCode20": 75}}}}}
+        candidates = {
+            "edge-chat": {"max": {"tasks": {"frontierCode20": 75}}},
+            "other": {"max": {"tasks": {"frontierCode20": 50}}},
+        }
+        with mock.patch.object(cli.aa, "resolved_slug", side_effect=lambda slug: slug):
+            population = cli.reference_population(
+                cache, candidates, base_models={"edge-chat": "base-chat"}
+            )
+        self.assertEqual(sorted(population), ["base-chat", "other"])
+
     def test_same_model_alias_does_not_move_other_candidates_scores(self):
         candidates = {
             "gpt-4.1": {"max": {"tasks": {"frontierCode20": 75}}},
@@ -1160,17 +1176,17 @@ class RefreshTest(unittest.TestCase):
         # AA read, not from the shortlist this tick can route, so it may hold a
         # model the routing filters would drop.
         (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
-            "pool-primary": {"variants": {"max": {
+            "pool-primary": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 80, "in": 1, "out": 3,
                 "tasks": {"frontierCode20": 80.0,
                               "terminalBench41": 80.0},
             }}},
-            "pool-budget": {"variants": {"max": {
+            "pool-budget": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 40, "in": 0.1, "out": 0.2,
                 "tasks": {"frontierCode20": 40.0,
                               "terminalBench41": 40.0},
             }}},
-            "pool-blocked": {"variants": {"max": {
+            "pool-blocked": {"schema": cli.aa.CACHE_SCHEMA, "variants": {"max": {
                 "index": 70, "in": 1, "out": 3,
                 "tasks": {"frontierCode20": 70.0,
                               "terminalBench41": 70.0},
@@ -1257,6 +1273,25 @@ class RefreshTest(unittest.TestCase):
         self.assertTrue(
             output["score_link"]["auto"]["base_form"].startswith("deferred")
         )
+
+    def test_refresh_cannot_freeze_calendar_from_a_shortlist(self):
+        path = self.home / "auto-pool-score-base-form.json"
+        fields = dict(cli.TASK_DIMENSIONS)
+        del fields["calendar"]
+        path.write_text(json.dumps({"version": 1, "fields": fields,
+                                    "observed": {"code": {"pool-primary": 50.0}}}))
+        before = path.read_bytes()
+
+        def measured(name, *args, **kwargs):
+            variants, error = self.variants(name)
+            variants["max"]["tasks"] = {"calendarBench": 0.75}
+            return variants, error
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["score_link"]["auto"]["base_form"].startswith("deferred"))
+        self.assertEqual(path.read_bytes(), before)
 
     def test_frozen_quality_is_attached_before_role_program(self):
         """The role solver receives separate pinned metrics, not a judge average."""
@@ -1347,6 +1382,62 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, output.get("result")), (1, "aa_unparseable"))
         self.assertEqual(cache_file.read_text(), before)
 
+    def test_a_confirmed_withdrawal_is_not_a_live_candidate(self):
+        """A reachable upstream cannot turn an AA 404 into its old benchmark score."""
+        cache = {"pool-primary": {
+            "schema": cli.aa.CACHE_SCHEMA, "fetched": time.time(),
+            "absent_schema": cli.aa.CACHE_SCHEMA, "absent_fetched": time.time(),
+            "absent_base": cli.aa.site_root(cli.aa.DEFAULT_BASE),
+            "variants": {"max": {"index": 99.0, "in": 1.0, "out": 2.0}},
+        }}
+        variants, error = self.aa_get_variants("pool-primary", cache, fetch=lambda _: self.fail("not due"))
+        self.assertEqual((variants, error), ({}, "no_aa_entry"))
+        self.assertEqual(cli.reference_population(cache, {}), {"pool-primary": cache["pool-primary"]["variants"]})
+
+    def test_unscored_renamed_page_does_not_enter_refresh_candidates(self):
+        """A reachable alias must not route on an unscored target's old score."""
+        import urllib.error
+        from email.message import Message
+
+        alias, canonical = "pool-primary", "provider-pool-primary"
+        old = {"max": {"index": 99.0, "in": 1.0, "out": 2.0}}
+        (self.home / "auto-pool-aa-cache.json").write_text(json.dumps({
+            alias: {"schema": cli.aa.CACHE_SCHEMA, "fetched": 0,
+                    "resolved_slug": canonical, "variants": old},
+        }))
+
+        def fetch(url):
+            if url.endswith("/" + alias):
+                raise urllib.error.HTTPError(url, 404, "gone", Message(), io.BytesIO())
+            if url.endswith("/sitemap.xml"):
+                return f"<urlset><url><loc>{cli.aa.DEFAULT_BASE}{canonical}</loc></url></urlset>"
+            payload = json.dumps([{"slug": canonical}]).replace('"', '\\"')
+            return f'<html><script>self.x={{"initialModels":{payload}}}</script></html>'
+
+        def measured(name, cache, **kwargs):
+            if name not in (alias, canonical):
+                return self.variants(name, cache, **kwargs)
+            kwargs["fetch"] = fetch
+            return self.aa_get_variants(name, cache, **kwargs)
+
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh("--refresh-scores")
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+        self.assertFalse(any(alias in tier["entries"]
+                             for tier in output["tier_plan"]["assignments"]))
+        self.assertEqual(code, 0)
+        saved = json.loads((self.home / "auto-pool-aa-cache.json").read_text())
+        self.assertEqual(saved[alias]["variants"], old)
+        self.assertIn("unscored_at", saved[alias])
+        with mock.patch.object(cli.aa, "get_variants", side_effect=measured), \
+                mock.patch.dict(cli.aa._index_cache, {}, clear=True):
+            code, output = self.refresh()
+        self.assertEqual(code, 0)
+        self.assertEqual(output["status"][alias], "aa_unscored")
+        self.assertEqual(output["tier_plan"]["candidates"], 1)
+
     def test_a_cached_aa_redirect_is_one_model_in_the_reference_population(self):
         cache = {"brand-2-sol": {"variants": {"max": {"index": 1}},
                                  "resolved_to": "creator-brand-2-sol"},
@@ -1358,14 +1449,15 @@ class RefreshTest(unittest.TestCase):
 
     def test_a_stale_redirect_copy_never_outranks_its_target(self):
         """Registered key first: ``setdefault`` adopted the copy's 57.3 over the target's 61.0."""
-        cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
-                                 "resolved_to": "creator-brand-2-sol"},
-                 "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
-        with mock.patch.dict(cli.aa._resolved, {}, clear=True):
-            cli.aa.remember_resolutions(cache)
-            population = cli.reference_population(
-                cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
-        self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+        for marker in ("resolved_to", "resolved_slug"):
+            cache = {"brand-2-sol": {"variants": {"max": {"index": 57.3}},
+                                     marker: "creator-brand-2-sol"},
+                     "creator-brand-2-sol": {"variants": {"max": {"index": 61.0}}}}
+            with self.subTest(marker=marker), mock.patch.dict(cli.aa._resolved, {}, clear=True):
+                cli.aa.remember_resolutions(cache)
+                population = cli.reference_population(
+                    cache, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
+                self.assertEqual(population, {"creator-brand-2-sol": {"max": {"index": 61.0}}})
 
     def test_refused_router_keeps_live_fallbacks_and_ownership(self):
         """An unapplied proposed map must never claim or prune live handoffs."""
@@ -1645,6 +1737,129 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual((code, report["result"]), (1, "routing_failed"))
         self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
 
+    def test_apply_recovers_receipt_even_with_an_empty_plan(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }], attempted=1)
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        with mock.patch.object(cli, "plan", return_value=[]), \
+                mock.patch.object(cli, "routing_check", return_value={"ok": True}):
+            code, _ = self.refresh()
+            self.assertEqual(code, 0)
+            self.assertEqual(self.patch_count, 0)
+            self.assertEqual(receipt_path.read_bytes(), original_receipt)
+            self.assertTrue(pending_path.exists())
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["changed"]), (0, 0))
+        self.assertEqual(self.patch_count, 1)
+        self.assertEqual(self.router["model_info"]["max_input_tokens"], 400000)
+        self.assertFalse(receipt_path.exists())
+        self.assertFalse(pending_path.exists())
+
+    def test_malformed_receipts_reject_before_planning(self):
+        receipt = self.home / "auto-pool-apply-recovery.json"
+        for value in ([], None, {}, {"schema": 1, "changes": []},
+                      {"schema": 1, "changes": [{}]},
+                      {"schema": 1, "changes": [{"id": "auto"}]},
+                      {"schema": 2, "changes": []}):
+            with self.subTest(value=value), mock.patch.object(cli, "plan") as plan:
+                receipt.write_text(json.dumps(value))
+                code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "rejected"))
+                self.assertIn("invalid recovery receipt", report["error"])
+                plan.assert_not_called()
+                self.assertEqual(self.patch_count, 0)
+                self.assertEqual(json.loads(receipt.read_text()), value)
+
+    def test_legacy_receipt_fails_closed_without_a_progress_boundary(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        old = {"schema": 1, "changes": [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }]}
+        receipt_path.write_text(json.dumps(old))
+        self.router["model_info"]["max_input_tokens"] = 123
+        with mock.patch.object(cli, "plan") as plan:
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertIn("legacy recovery receipt", report["error"])
+        self.assertEqual(self.patch_count, 0)
+        self.assertEqual(json.loads(receipt_path.read_text()), old)
+        plan.assert_not_called()
+
+    def test_failed_receipt_recovery_preserves_pending_marker_and_aborts(self):
+        receipt_path = self.home / "auto-pool-apply-recovery.json"
+        pending_path = self.home / "auto-pool-fallback-pending"
+        from auto_router_pool import apply
+        apply._receipt_write(receipt_path, [{
+            "id": "auto", "model_name": "auto",
+            "model_info": {"max_input_tokens": 123},
+            "previous_model_info": dict(self.router["model_info"]),
+        }], attempted=1)
+        self.router["model_info"]["max_input_tokens"] = 123
+        pending_path.touch()
+        original_receipt = receipt_path.read_bytes()
+        cli.save_state(self.state_path, "old-fingerprint", {})
+        original_state = self.state_path.read_bytes()
+        with mock.patch.object(self, "patch", return_value={"error_status": 503}) as patch, \
+                mock.patch.object(cli, "plan", return_value=[]) as plan:
+            code, report = self.refresh("--apply", "--watch")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertEqual(report["error"], "recovery_incomplete: auto")
+        patch.assert_called_once()
+        plan.assert_not_called()
+        self.assertEqual(receipt_path.read_bytes(), original_receipt)
+        self.assertTrue(pending_path.exists())
+        self.assertEqual(self.state_path.read_bytes(), original_state)
+        self.assertEqual(self.fallbacks, [{"auto": ["old"]}, {"other": ["keep"]}])
+
+    def test_local_io_failure_before_writes_is_rejected(self):
+        with mock.patch.object(cli, "backup", side_effect=OSError("disk full")):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "rejected")
+        self.assertEqual(self.patch_count, 0)
+
+    def test_local_io_failure_after_a_write_is_not_reported_as_rejected(self):
+        def write_then_fail(*args, **kwargs):
+            self.patch_count += 1
+            raise OSError("receipt cleanup failed")
+        with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+            code, report = self.refresh("--apply")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["result"], "apply_incomplete")
+        self.assertIn("receipt cleanup failed", report["error"])
+        self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_runtime_failure_after_a_write_is_not_reported_as_rejected(self):
+        for error in (RuntimeError("forward patch failed; rollback_incomplete: auto"),
+                      ValueError("registry unavailable")):
+            with self.subTest(error=str(error)):
+                self.patch_count = 0
+
+                def write_then_fail(*args, **kwargs):
+                    self.patch_count += 1
+                    raise error
+                with mock.patch.object(cli, "apply_changes", side_effect=write_then_fail):
+                    code, report = self.refresh("--apply")
+                self.assertEqual((code, report["result"]), (1, "apply_incomplete"))
+                self.assertIn(str(error), report["error"])
+                self.assertTrue((self.home / "auto-pool-fallback-pending").exists())
+
+    def test_runtime_failure_before_any_write_is_rejected(self):
+        with mock.patch.object(cli, "validate", side_effect=RuntimeError("plan invalid")):
+            code, report = self.refresh("--apply")
+        self.assertEqual((code, report["result"]), (1, "rejected"))
+        self.assertEqual(self.patch_count, 0)
+
     def test_watch_retries_failed_fallback_without_repatching_routers(self):
         for name in ("other", "keep"):
             self.rows.append({"model_name": name, "model_info": {
@@ -1652,13 +1867,17 @@ class RefreshTest(unittest.TestCase):
             }})
         cli.save_state(self.state_path, cli.fingerprint(self.rows, cli.catalogue(self.rows)), {})
         original_state = self.state_path.read_text()
-        for path, flags in (("/router/settings", ()), ("/config/update", ("--watch",))):
+        # An unreadable fallback graph stops the tick before the router PATCH,
+        # so that tick is a plain rejection; a fallback write that fails after
+        # the routers were patched leaves the tick incomplete, not rejected.
+        for path, flags, result in (("/router/settings", (), "rejected"),
+                                    ("/config/update", ("--watch",), "apply_incomplete")):
             with self.subTest(path=path):
                 self.fallback_error_at = path
                 code, output = self.refresh("--apply", *flags)
-                self.assertEqual((code, output["result"]), (1, "rejected"))
-                # An unreadable graph now stops the tick before the router PATCH.
+                self.assertEqual((code, output["result"]), (1, result))
                 self.assertEqual(self.patch_count, 0 if path == "/router/settings" else 1)
+
                 self.assertEqual(self.fallbacks[0], {"auto": ["old"]})
                 self.assertEqual(self.state_path.read_text(), original_state)
         self.assertEqual(self.refresh("--watch")[1]["result"], "unchanged")
@@ -1870,6 +2089,148 @@ class RefreshTest(unittest.TestCase):
         self.assertNotIn(stale, json.dumps(self.fallbacks))
         self.assertIn({"other": ["keep"]}, self.fallbacks)
         self.assertTrue(output["tier_fallbacks"]["pruned"])
+
+    def test_watch_plans_a_full_refresh_when_a_managed_default_is_retired(self):
+        # A default outside the prefix, retired by the legacy list, must force
+        # a full re-plan on watch: skipping on fingerprint match would keep a
+        # model no request may reach serving as the router default.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        self.assertNotEqual(cfg.get("default_model"), "legacy-default")
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        # A watch run must not take the "no catalogue change" exit while a
+        # managed router's default is retired.
+        self.assertNotEqual(output.get("skipped"), "no catalogue change")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        # Once replaced, the drift is gone: the next watch tick skips again
+        # instead of re-planning on every tick.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_apply_rewrites_a_retired_default_without_other_changes(self):
+        # apply.plan had no params_changed for a default-only change, so a
+        # retired default stayed live on a normal --apply refresh too. The first
+        # apply publishes the tiers, so only the default differs afterwards.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get(
+                "default_model"), "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get(
+                "complexity_router_default_model"), "legacy-default")
+
+    def test_a_retired_default_is_replaced_when_no_candidate_meets_the_default_contract(self):
+        # With no candidate meeting the default program, the slot was
+        # infeasible and plan() retained the live default even when it was
+        # retired; the watcher then re-planned on every tick. The slot's program
+        # is relaxed instead, and every dropped constraint is reported.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        solve = cli.pick_default
+
+        def floored_infeasible(*args, **kwargs):
+            if kwargs.get("floor") is not None:
+                return "", {"basis": "infeasible", "effort": None, "index": None}
+            return solve(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "pick_default", side_effect=floored_infeasible))
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual(code, 0)
+        self.assertGreater(self.patch_count, 0)
+        note = output["default_model"]
+        self.assertIn(note["model"], ("pool-primary", "pool-budget"))
+        # The budget index floor is the last quality constraint dropped, and
+        # its drop is reported on its own.
+        self.assertEqual(note["relaxed"], ["quality_floors", "index_floor"])
+        self.assertEqual(note["replaces"], ["legacy-default"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_config"]["default_model"],
+            note["model"])
+        self.assertEqual(
+            self.router["litellm_params"]["complexity_router_default_model"], note["model"])
+        # The retirement drift is gone, so the next tick takes the fast path.
+        self.patch_count = 0
+        code, output = self.refresh("--apply", "--watch")
+        self.assertEqual((code, output.get("skipped")), (0, "no catalogue change"))
+        self.assertEqual(self.patch_count, 0)
+
+    def test_router_defaults_follow_the_router_structure_not_its_label(self):
+        def router(name):
+            return {"model_name": name, "litellm_params": {
+                "complexity_router_config": {"tiers": {}},
+                "complexity_router_default_model": "old"}}
+
+        plain = {"model_name": "pool-primary", "litellm_params": {
+            "complexity_router_default_model": "not-a-router"}}
+        for label in ("auto", "smart-pool"):
+            with self.subTest(label=label):
+                self.assertEqual(cli.router_defaults([router(label), plain]), {"old"})
+
+    def test_the_rpm_replan_still_replaces_a_retired_default(self):
+        # A written RPM limit re-selects the LLM classifier and re-plans. That
+        # second plan() call had no retirement set, so a router whose only
+        # difference was its retired default planned no change and kept it.
+        code, _ = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        cfg = self.router["litellm_params"]["complexity_router_config"]
+        cfg["default_model"] = "legacy-default"
+        self.router["litellm_params"]["complexity_router_default_model"] = "legacy-default"
+        (self.home / "retired-commercial-models.json").write_text(
+            json.dumps(["legacy-default"])
+        )
+        calls = []
+        real_plan = cli.plan
+
+        def recording_plan(*args, **kwargs):
+            calls.append(kwargs.get("retired"))
+            return real_plan(*args, **kwargs)
+
+        self.enterContext(mock.patch.object(cli, "plan", side_effect=recording_plan))
+        self.enterContext(mock.patch.object(cli, "apply_limits", return_value={
+            "written": [{"id": "pool-budget", "fields": {"rpm": 1000}}],
+        }))
+        code, output = self.refresh("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(output["classifier"]["type"], "llm")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls, [{"legacy-default"}, {"legacy-default"}])
+        self.assertNotEqual(
+            self.router["litellm_params"]["complexity_router_config"].get("default_model"),
+            "legacy-default")
+        self.assertNotEqual(
+            self.router["litellm_params"].get("complexity_router_default_model"),
+            "legacy-default")
 
     def test_watch_fast_path_persists_and_reuses_classifier_demand_rpm(self):
         self.rows.append({

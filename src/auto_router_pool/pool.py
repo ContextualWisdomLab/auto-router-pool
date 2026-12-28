@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 
+from . import capabilities
 from . import optimize
 from .assign import cost, split_cost
 
@@ -140,26 +141,32 @@ def chat_capable(rows: list[dict], name: str, catalog: dict | None = None) -> bo
     group = [row for row in rows if row["model_name"] == name]
     if not group:
         return False
-    for row in group:
+    # LiteLLM selects a deployment inside the group after the router selects
+    # its name. One compatible sibling cannot make a mixed group safe for
+    # text, and a deployment with an explicit non-chat endpoint in the same
+    # group can still receive a tier request, so keep that group out of chat
+    # tiers altogether. Blocked siblings cannot receive traffic and are
+    # ignored.
+    active = [row for row in group if not (row.get("model_info") or {}).get("blocked")]
+    if not active:
+        return False
+    if any(not capabilities.chat_admitted(row.get("model_info")) for row in active):
+        return False
+    for row in active:
         info = row.get("model_info") or {}
         mode = str(info.get("mode") or "chat").lower()
-        if mode not in CHAT_MODES:
-            continue
-        if is_batch(row) or is_decision(row):
-            continue
-        # A generator or transcriber is told apart by its modality even when its
-        # mode still says chat.
+        if mode not in CHAT_MODES or is_batch(row) or is_decision(row):
+            return False
         if _specialized_kind(row, catalog):
-            continue
+            return False
         entry = catalog_entry(
             str((row.get("litellm_params") or {}).get("model") or ""), catalog
         )
         if isinstance(entry, dict):
             upstream = str(entry.get("mode") or "").lower()
             if upstream and upstream not in CHAT_MODES:
-                continue
-        return True
-    return False
+                return False
+    return True
 
 
 def flaky_deployments(samples: dict[str, list[str]]) -> list[str]:
@@ -476,7 +483,12 @@ def row_kind(row: dict, catalog: dict | None = None) -> str:
         str(endpoint).lower()
         for endpoint in (entry or {}).get("supported_endpoints") or []
     ]
-    if mode == "search" or any("/search" in endpoint for endpoint in endpoints):
+    # Like ``is_decision``: a chat model may also expose ``/v1/search``, and
+    # ``chat_capable`` admits it as text. Only a search-only surface is search.
+    if mode == "search" or (
+        any("/search" in endpoint for endpoint in endpoints)
+        and not any("chat/completions" in endpoint for endpoint in endpoints)
+    ):
         return "search"
     if mode.startswith("embedding"):
         return "embedding"
@@ -789,6 +801,24 @@ def decision_models(rows: list[dict]) -> list[str]:
     )
 
 
+def _agreed_price(rank: list[dict], field: str) -> float | int | None:
+    """The numeric ``field`` every row states identically, else None.
+
+    Compared by equality, not hashing: a malformed catalogue value such as a
+    list is a disagreement, not a crash.
+    """
+    value = rank[0].get(field)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return value if all(entry.get(field) == value for entry in rank) else None
+
+
+def _price_uncontested(rank: list[dict], field: str) -> bool:
+    """Whether no row can dispute ``field``: nobody states it, or all agree."""
+    values = [entry.get(field) for entry in rank]
+    return all(v is None for v in values) or _agreed_price(rank, field) is not None
+
+
 def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     """The external catalogue's row for a deployment's upstream model string.
 
@@ -800,15 +830,80 @@ def catalog_entry(upstream: str, catalog: dict | None) -> dict | None:
     """
     if not catalog or not upstream:
         return None
-    for key in (upstream, upstream.removesuffix(":free")):
+    stripped = upstream.removesuffix(":free")
+    for key in (upstream, stripped):
         if key in catalog:
             return catalog[key]
     # A route may be registered under a provider prefix the catalogue spells
     # differently (``openai/gpt-x`` vs ``gpt-x``): match on the model tail.
-    tail = upstream.removesuffix(":free").split("/")[-1]
+    # Provider identity still bounds the fallback: ``provider/foo`` may use a
+    # bare ``foo`` row, but never ``other/foo`` -- the same tail under another
+    # provider can be a different model with a different modality.
+    provider, _, tail = stripped.rpartition("/")
+    # The provider is the last path segment: ``openrouter/openai/gpt-x`` is
+    # served by ``openai``, so it may use OpenAI's catalogue row.
+    provider = provider.rsplit("/", 1)[-1]
+    # Evidence ranks by how much of the identity it shares: the provider's own
+    # row, then a bare key (no provider to contradict, the historical
+    # single-provider catalogue shape), then -- for a bare upstream -- a single
+    # provider-qualified row. Insertion order never decides between ranks.
+    same_provider, bare_key, bare_upstream = [], [], []
     for key, entry in catalog.items():
-        if key.split("/")[-1] == tail:
-            return entry
+        # A null or otherwise non-mapping row is no evidence about any model;
+        # the catalogue is loaded from JSON without validating its entries.
+        if not isinstance(entry, dict):
+            continue
+        key_provider, _, key_tail = key.rpartition("/")
+        if key_tail != tail:
+            continue
+        if not key_provider:
+            bare_key.append(entry)
+        elif not provider:
+            bare_upstream.append(entry)
+        elif key_provider.rsplit("/", 1)[-1] == provider:
+            same_provider.append(entry)
+    for rank in (same_provider, bare_key, bare_upstream):
+        if not rank:
+            continue
+        # Rows that disagree on mode are a genuine ambiguity: returning the
+        # first would classify one model by another's row, so catalogue order
+        # would decide the answer.
+        modes = {str(entry.get("mode") or "").lower() for entry in rank}
+        if len(modes) != 1:
+            return None
+        # Rows that share a mode but list different endpoints keep their mode
+        # evidence (a video row must still stay out of text tiers); only the
+        # endpoint list is not a single trusted verdict, so it is dropped.
+        mode = modes.pop()
+        endpoints = {
+            frozenset(str(e).lower() for e in entry.get("supported_endpoints") or ())
+            for entry in rank
+        }
+        price_in, price_out = (
+            _agreed_price(rank, field)
+            for field in ("input_cost_per_token", "output_cost_per_token")
+        )
+        uncontested_in = _price_uncontested(rank, "input_cost_per_token")
+        uncontested_out = _price_uncontested(rank, "output_cost_per_token")
+        if len(endpoints) == 1 and uncontested_in and uncontested_out:
+            # Endpoints agree and no row can dispute either price, so nothing
+            # is disputed and ``rank[0]`` carries no price a different row
+            # order would have hidden. Returning it verbatim keeps assertIs
+            # identity for single-entry ranks and leaves agreed rows alone.
+            return rank[0]
+        merged: dict = {"mode": mode}
+        # A token price is kept only when every row states the same one. If the
+        # rows disagree the price is unmeasured: taking ``rank[0]``'s would let
+        # catalogue order decide it again. The output price rides on the input
+        # price, because ``model_price`` reads a lone output price as the input.
+        if price_in is not None:
+            merged["input_cost_per_token"] = price_in
+        if price_out is not None and (
+            price_in is not None
+            or all(entry.get("input_cost_per_token") is None for entry in rank)
+        ):
+            merged["output_cost_per_token"] = price_out
+        return merged
     return None
 
 
@@ -1108,12 +1203,17 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
 
 
 def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
-                           floor=None, preferred=(), vision=()):
+                           floor=None, preferred=(), vision=(),
+                           capability=False):
     """Solve serving selection with cost-first, explicit MILP tie objectives.
 
     The programme minimises measured run cost, then applies ordered secondary
     objectives supplied by the caller. The solver pins each optimum exactly;
-    no price epsilon or score-as-price substitution is used.
+    no price epsilon or score-as-price substitution is used. With
+    ``capability``, each quality dimension is judged at the model's best
+    rung while cost stays at the serving rung: the floor is the budget
+    role's best-rung index, so a model can prove it at its best rung even
+    when its serving rung sits below it.
     """
     records = []
     unavailable_names = set(unavailable or ())
@@ -1129,7 +1229,20 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
         missing = False
         rung_dims = rung.get("dims") or {}
         for dimension in requested:
-            value = rung.get("index") if dimension == "index" else rung_dims.get(dimension)
+            if capability:
+                measured = [
+                    variant.get("index") if dimension == "index"
+                    else (variant.get("dims") or {}).get(dimension)
+                    for variant in (variants or {}).values()
+                ]
+                measured = [
+                    float(item) for item in measured
+                    if isinstance(item, (int, float))
+                    and not isinstance(item, bool) and math.isfinite(float(item))
+                ]
+                value = max(measured) if measured else None
+            else:
+                value = rung.get("index") if dimension == "index" else rung_dims.get(dimension)
             if not isinstance(value, (int, float)) or isinstance(value, bool) \
                     or not math.isfinite(float(value)):
                 missing = True
@@ -1196,6 +1309,20 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
         rows, candidates, unavailable, quality_floors, floor=floor,
         preferred=preferred,
     )
+    if solved is None and floor is not None:
+        # Same unreachable-floor case as the classifier: retaining an
+        # incumbent default whose deployments are all blocked refuses every
+        # router, so relax deliberately to the cheapest model whose best
+        # rung still proves the floor. Never the highest index.
+        solved = _cheapest_sufficient(
+            rows, candidates, unavailable, floor, quality_floors,
+            preferred=preferred,
+        )
+        if solved is not None:
+            name, (rung, effort, _basis) = solved
+            return name, {"basis": "relaxed_quality_floor", "effort": effort,
+                          "index": round(rung.get("index"), 1),
+                          "quality_floor": round(float(floor), 2)}
     if solved is None:
         return "", {"basis": "infeasible", "effort": None, "index": None}
     name, (rung, effort, basis) = solved
@@ -1292,6 +1419,28 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         relaxed = _solve_serving_quality(
             rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
         )
+        if relaxed is None and floor is not None:
+            # The budget floor itself is unreachable at serving effort (every
+            # cheap group blocked, the survivors' floor rungs below it).
+            # Refusing every router leaves the stale live config serving, so
+            # relax the quality floor deliberately: the cheapest model
+            # whose best rung still proves the floor classifies until a
+            # cheap group returns. Never the highest index.
+            relaxed = _cheapest_sufficient(
+                rows, candidates, unavailable, floor, quality_floors,
+                vision=vision,
+            )
+            if relaxed is not None:
+                model = relaxed[0]
+                cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+                return model, {
+                    "required_rpm": round(demand, 2),
+                    "capacity_rpm": None if cap is None else round(cap, 2),
+                    "capacity_status": "relaxed",
+                    "capacity_relaxed": True,
+                    "relaxed_constraint": "quality_floor",
+                    "quality_floor": round(float(floor), 2),
+                }
         model = None if relaxed is None else relaxed[0]
         cap = (
             None
@@ -1308,6 +1457,25 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
     )
+    if solved is None and floor is not None:
+        solved = _cheapest_sufficient(
+            rows, candidates, unavailable, floor, quality_floors,
+            vision=vision,
+        )
+        if solved is not None:
+            model = solved[0]
+            cap = (
+                None if not rows
+                else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
+            )
+            return model, {
+                "required_rpm": round(demand, 2),
+                "capacity_rpm": None if cap is None else round(cap, 2),
+                "capacity_status": "relaxed",
+                "capacity_relaxed": True,
+                "relaxed_constraint": "quality_floor",
+                "quality_floor": round(float(floor), 2),
+            }
     model = None if solved is None else solved[0]
     cap = (
         None
@@ -1320,6 +1488,31 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         "capacity_status": "infeasible" if model is None else "unconstrained",
         "capacity_relaxed": False,
     }
+
+
+def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
+                         quality_floors=None, preferred=(), vision=()):
+    """Cheapest available candidate whose best rung proves the floor.
+
+    Relaxing an unreachable floor to the highest serving index put the
+    frontier model on every classification and every default-path
+    request. The relaxed programme instead keeps the floor as a
+    capability constraint judged at each model's best rung and still
+    minimises serving cost, so the cheapest sufficient model serves.
+    When no available model proves the floor at any rung, the floor is
+    dropped deliberately and the cheapest available model serves: the
+    slot must not stay empty, and cost still comes first.
+    """
+    solved = _solve_serving_quality(
+        rows, candidates, unavailable, quality_floors, floor=floor,
+        preferred=preferred, vision=vision, capability=True,
+    )
+    if solved is not None:
+        return solved
+    return _solve_serving_quality(
+        rows, candidates, unavailable, None, preferred=preferred,
+        vision=vision,
+    )
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],

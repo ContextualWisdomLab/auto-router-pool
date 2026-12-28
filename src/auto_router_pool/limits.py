@@ -359,7 +359,17 @@ def is_router(row: dict) -> bool:
     its members and writing it back as a provider limit would cap the router at
     its own busiest minute for reasons the provider never stated.
     """
+    from .tiers import ROUTERS
+
+    if not isinstance(row, dict):
+        return False
     params = row.get("litellm_params") or {}
+    if not isinstance(params, dict):
+        # A malformed parameter field carries no router configuration to
+        # judge structurally; only then does a known router label decide.
+        # A well-formed deployment that merely shares a router name is a
+        # deployment (ADR 0018: detect router rows structurally).
+        return row.get("model_name") in ROUTERS
     model = str(params.get("model") or "")
     return (
         isinstance(params.get("complexity_router_config"), dict)

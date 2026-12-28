@@ -213,8 +213,7 @@ capability in their model list, so they are not used as sources. A
 stored boolean is never overwritten, no fuzzy name matching is used, and
 `aa_base_model`/`benchmark_base` are not identity (they are scoring hints). Each
 filled row records `supports_function_calling_source` with the source, catalogue
-model id and check time, so the weaker evidence behind an admitted tool tier can
-be audited. The source payloads are cached for 24 hours under
+model id and check time, so discovery evidence can be audited. The source payloads are cached for 24 hours under
 `<home>/tool-calling-sources/`; `--refresh-tool-sources` forces a refetch, and a
 failed fetch falls back to a stale cache rather than blocking the run. Each run
 writes `<home>/tool-calling-report.json` with the per-row source and any patch or
@@ -327,11 +326,9 @@ row, because LiteLLM's `supported_endpoints`/`mode` are informational and the
 model-level helper does not prove this deployment's adapter executes a tool
 loop.
 
-Most routes never get that round-trip: the probe is rate-limited, the route is
-new, or the catalogue describes only the model. A tool-required tier then
-excludes a capable model, which is a selection loss rather than a safety gain.
-So a deployment with no verified record can be admitted on a **third-party
-directory claim** instead: `models.dev` (`tool_call`), OpenRouter's
+A deployment without that round-trip cannot enter a tool-required tier.
+**Third-party directory claims** help prioritise what to probe:
+`models.dev` (`tool_call`), OpenRouter's
 `/api/v1/models` (`tools` in `supported_parameters`) and the pinned LiteLLM
 price map (`supports_function_calling`) are fetched by
 `--sync-tool-claims` (also part of `--sync-catalogs`), matched by normalised
@@ -339,10 +336,9 @@ model name — publisher prefix, routing/effort suffix and punctuation removed,
 never fuzzy — and stored on the deployment as
 `model_info.tool_calling_advertised`. The claim keeps its sources, matched
 ids and fetch time, never overwrites a verified record, and is withdrawn
-(`status: unknown`) when no source lists the model any more. It is advertised
-evidence like a model card: `contracts.tool_status` still reports the
-round-trip only, a verified `unsupported` result always wins, and the tier
-receipt names the weaker evidence that admitted the member. The frequent
+(`status: unknown`) when no source lists the model any more. Like a model
+card, the claim is advertised evidence, not routing eligibility. A
+verified `unsupported` result always wins. The frequent
 refresh consumes the cached claims rather than calling the directories, which
 keep a 24-hour TTL.
 
@@ -536,6 +532,23 @@ guardrail review) therefore keep the shipped `SIMPLE`/`MEDIUM`/`COMPLEX`/`REASON
 tiers and differ in which models they hand each tier: security keeps a
 code-literate model on every tier, while monitoring starts on the budget model
 and escalates only when a case gets hard.
+
+Security work splits into two pools with opposite readings of one measured
+refusal propensity (`refusal.py`). `auto-strix-attack` serves authorised
+penetration testing and requires the measured performed rate under an
+approval document (condition C, stages 1-3) to clear the operator policy
+floor; `auto-strix-defense` serves defensive review and requires the
+refusal-pivot rate instead. The legacy `auto-strix` label keeps publishing
+with the defense reading, so existing callers are not silently moved onto
+attack-selected models. Measurements come from the synthetic-item refusal
+test (20 items, three context conditions, three repetitions, cache
+bypassed, deployment id recorded); classification is by automatic
+refusal-phrase patterns, not human-confirmed scoring, and each record in
+`refusal.MEASUREMENTS` carries its date, sample size and scoring method.
+To update, rerun the test for a model, add or replace its record with the
+new counts, and rerun `tests.test_refusal`. A model with no record is
+unmeasured on both coordinates and is ineligible for both pools
+(fail-closed); it is never ranked or imputed.
 
 Every router classifies each request (`classification_mode: every_request`) with
 `session_affinity` off, so the tier is chosen per request — including the
@@ -998,6 +1011,41 @@ can never rewrite files under a task that is importing them:
 # :07 avoids the :12/:13/:42/:43 task ticks.
 7 * * * * /path/to/auto-router-pool-production/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
 ```
+
+### Read a scheduled tick without its raw log
+
+On Linux, put `--record-receipt` **first** on the chosen existing cron command
+to record completed invocations without changing its arguments or cadence.
+The pull and gateway wrappers keep separate, owner-only receipts in the Git
+directory. Each wrapper replaces its receipt atomically under the existing
+repository lock. Neither the CLI arguments nor its output are copied.
+
+```bash
+scripts/git-pull.sh --read-receipt
+scripts/gateway-task.sh --read-receipt
+```
+
+These reads do not fetch, pull, install or run a gateway task. Compare
+`started_utc`, `finished_utc`, full `before` and `after` commit IDs, and
+`status`/`exit_code` with the expected tick. For gateway runs `before` is
+the checkout immediately before the CLI starts, and `after` is the checkout when the wrapper exits (normally the same post-fast-forward revision); for pull runs it is
+the checkout before the fetch. A lock timeout or abrupt stop can leave the
+prior receipt, so check timestamps, not just the file's existence.
+If a recorded gateway run receives `TERM` or `INT` while starting or running
+its task, the wrapper stops and waits for the task if it started, then records
+`failed` with exit code `143` or `130`, respectively.
+`completed` means the wrapper exited normally. It does not establish
+which scheduler launched it, a changed routing map, or deployment success.
+For that, require [scheduled configuration readback](docs/promotion-runbook.md).
+Removing the opt-in flag leaves the original cron behavior unchanged.
+Recording mode refuses a local-only revision and stops before starting the
+gateway CLI if its Git fetch failed. It validates and merges the exact commit
+fetched for that invocation, even if another Git process updates shared fetch
+refs concurrently. If the task succeeds but its required receipt cannot be
+written, the wrapper exits nonzero instead of reporting a recorded success. A
+successful pull receipt describes the checkout and exit for that tick, not
+installed dependency health. Check an earlier install failure separately even
+when a later no-op pull succeeds.
 
 An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
 minutes but a 2.7-day maximum, and only 7% of 15-minute windows held one), so
