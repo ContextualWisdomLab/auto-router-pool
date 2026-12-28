@@ -69,6 +69,10 @@ Applied consistently:
   highest.
 - `pool.pick_classifier` picks the cheapest model above the same floor for the
   LLM judge, because classification runs on every request.
+- When that floor is unreachable at serving effort, the classifier and the
+  default relax to the cheapest model whose best rung still proves the floor,
+  and to the cheapest available model when none proves it. Relaxing to the
+  highest index is prohibited (ADR 0022).
 - `pool.pick_micro` maximises quality per run cost for light tiers.
 
 Rules that follow:
