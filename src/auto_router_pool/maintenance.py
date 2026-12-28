@@ -315,6 +315,21 @@ def router_member_names(row: dict) -> list[str]:
     return list(dict.fromkeys(members))
 
 
+# A complexity router is answered by LiteLLM itself, not by one upstream
+# deployment, so it serves every text surface the gateway translates to a
+# tier member: OpenAI chat, OpenAI Responses and Anthropic Messages all
+# return 200 for the published auto routers. Publishing only
+# ``/v1/chat/completions`` (the value a chat-mode registration starts with)
+# under-reports that range, and a client that filters models by
+# ``supported_endpoints`` then hides the router from its Responses and
+# Messages pickers even though both routes work.
+ROUTER_SUPPORTED_ENDPOINTS = [
+    "/v1/chat/completions",
+    "/v1/responses",
+    "/v1/messages",
+]
+
+
 def router_metadata_pass(
     client,
     rows: list[dict],
@@ -327,7 +342,11 @@ def router_metadata_pass(
     fields and measured traffic rates describe some other row. LiteLLM's update
     endpoint merges ``model_info`` and ignores null deletion, so foreign fields
     are overwritten with neutral values instead of removed: no tool support, an
-    unknown tool claim with a router reason, and no parameter list.
+    unknown tool claim with a router reason, and no parameter list. The one
+    capability a router does own is its endpoint surface, so
+    ``supported_endpoints`` is published as the full text range in
+    ``ROUTER_SUPPORTED_ENDPOINTS`` instead of the chat-only list a
+    registration starts with.
 
     An uncapped router (``rpm``/``tpm`` unset) is never given a ceiling here —
     stamping a member's stated limit onto a router that also dispatches to
@@ -379,6 +398,9 @@ def router_metadata_pass(
             if field in info and info.get(field) != value:
                 clean[field] = value
                 changed_fields.append(field)
+        if info.get("supported_endpoints") != ROUTER_SUPPORTED_ENDPOINTS:
+            clean["supported_endpoints"] = list(ROUTER_SUPPORTED_ENDPOINTS)
+            changed_fields.append("supported_endpoints")
         router_name = str(row.get("model_name") or "")
         measured_map = limits or {}
         for field in ("rpm", "tpm"):
