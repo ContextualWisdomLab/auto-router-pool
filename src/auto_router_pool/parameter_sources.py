@@ -10,7 +10,7 @@ import time
 import urllib.request
 import urllib.parse
 
-from . import catalog, jsonstore
+from . import capabilities, catalog, jsonstore
 
 DEFAULT_URL = "https://openrouter.ai/api/v1/models"
 MODELS_DEV_URL = "https://models.dev/api.json"
@@ -324,12 +324,18 @@ def enrich(client, rows: list[dict], home, *, apply: bool = False, refresh_sourc
                         "provider": item["provider"], "fetched_at": item["fetched_at"],
                     },
                 }
-                levels = []
+                stated = []
                 for option in item.get("reasoning_options") or []:
                     if isinstance(option, dict) and option.get("type") == "effort":
-                        levels.extend(option.get("values") or [])
+                        stated.extend(option.get("values") or [])
+                # Only rungs on the known ladder are stored, in ladder
+                # order; an unknown spelling is not evidence a deployment
+                # accepts that effort.
+                levels = [
+                    rung for rung in capabilities.EFFORT_ORDER if rung in stated
+                ]
                 if levels and "reasoning_effort_levels" not in info:
-                    patch["reasoning_effort_levels"] = list(dict.fromkeys(levels))
+                    patch["reasoning_effort_levels"] = levels
                 identifier = info.get("id")
                 allowed = catalog.reasoning_effort_allowed(
                     params, {**info, **patch}

@@ -22,8 +22,13 @@ AUDIO_TRANSCRIPTIONS = "/v1/audio/transcriptions"
 # Effort rungs in the order the router spells them, and the per-rung capability
 # flag LiteLLM's price map uses. ``medium`` and ``high`` are the rungs every
 # reasoning model accepts when it accepts any, so they have no flag of their own.
-EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+# ``none`` is a real rung only where a deployment proves it: Anthropic
+# deployments accept ``minimal`` and still reject ``none``, so the two are
+# never interchangeable and ``none`` is never inferred from a ladder that
+# merely starts at ``minimal``.
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 EFFORT_FLAGS = {
+    "none": "supports_none_reasoning_effort",
     "minimal": "supports_minimal_reasoning_effort",
     "low": "supports_low_reasoning_effort",
     "xhigh": "supports_xhigh_reasoning_effort",

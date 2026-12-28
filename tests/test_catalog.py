@@ -545,7 +545,9 @@ class ApplyTest(unittest.TestCase):
                 self.calls.append(("POST", path, body))
                 if path == "/v1/embeddings":
                     return {"error_status": 400}
-                if body.get("reasoning_effort") == "xhigh":
+                # ``none`` is probed too and, like a sonnet deployment,
+                # this one rejects it while accepting ``minimal``.
+                if body.get("reasoning_effort") in ("none", "xhigh"):
                     return {"error_status": 400}
                 return {"model": "new"}
 

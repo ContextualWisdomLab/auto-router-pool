@@ -574,7 +574,7 @@ class ClassifierTest(unittest.TestCase):
 
         self.assertEqual(apply.classifier_drift(rows), [])
 
-    def test_reasoning_llm_classifier_gets_reasoning_effort_none_and_drift_check(self):
+    def test_reasoning_llm_classifier_gets_lowest_proven_effort_and_drift_check(self):
         reasoning_model = model("budget", 400000)
         reasoning_model["model_info"]["supports_reasoning"] = True
         reasoning_model["model_info"]["reasoning_effort_levels"] = [
@@ -585,7 +585,7 @@ class ClassifierTest(unittest.TestCase):
             model("small", 400000),
             reasoning_model,
         ]
-        self.assertEqual(apply.classifier_reasoning_effort(rows, "budget"), "none")
+        self.assertEqual(apply.classifier_reasoning_effort(rows, "budget"), "minimal")
         self.assertEqual(apply.classifier_drift(rows), ["auto"])
         changes = apply.plan(
             rows,
@@ -596,9 +596,9 @@ class ClassifierTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertEqual(
             changes[0]["config"]["classifier_llm_config"]["reasoning_effort"],
-            "none",
+            "minimal",
         )
-        rows[0]["litellm_params"]["complexity_router_config"]["classifier_llm_config"]["reasoning_effort"] = "none"
+        rows[0]["litellm_params"]["complexity_router_config"]["classifier_llm_config"]["reasoning_effort"] = "minimal"
         self.assertEqual(apply.classifier_drift(rows), [])
         self.assertEqual(
             apply.plan(
@@ -673,6 +673,55 @@ class ClassifierTest(unittest.TestCase):
         luna["model_info"]["supports_none_reasoning_effort"] = True
         luna["model_info"]["reasoning_effort_levels"] = ["medium", "high", "xhigh", "max"]
         self.assertEqual(apply.classifier_reasoning_effort([luna], "luna"), "none")
+
+
+    def test_none_is_never_inferred_from_a_minimal_ladder_or_absence(self):
+        # The reported failure: a sonnet group whose blocked deployments
+        # declare minimal..max (default medium) while the live deployment
+        # declares no ladder. ``none`` is supported by no deployment, so
+        # the classifier takes the adjacent proven rung, ``minimal``.
+        blocked = model("sonnet", 1000000, blocked=True)
+        blocked["model_info"].update(
+            supports_reasoning=True,
+            reasoning_effort_levels=["minimal", "low", "medium", "high", "xhigh", "max"],
+            default_reasoning_effort="medium",
+        )
+        live = model("sonnet", 1000000)
+        live["model_info"].update(supports_reasoning=True, default_reasoning_effort="medium")
+        rows = [blocked, live]
+        self.assertEqual(
+            apply.effort_supports(rows)["sonnet"],
+            {"minimal", "low", "medium", "high", "xhigh", "max"},
+        )
+        self.assertEqual(apply.classifier_reasoning_effort(rows, "sonnet"), "minimal")
+        self.assertTrue(apply._forbids_reasoning_effort_value(rows, "sonnet", "none"))
+        self.assertFalse(apply._forbids_reasoning_effort_value(rows, "sonnet", "minimal"))
+
+        # A group that declares ``none`` on every deployment keeps it.
+        mistral = model("mistral", 400000)
+        mistral["model_info"].update(
+            supports_reasoning=True, reasoning_effort_levels=["none", "high"])
+        self.assertEqual(apply.classifier_reasoning_effort([mistral], "mistral"), "none")
+
+        # No declaration anywhere proves nothing: omit the parameter so the
+        # deployment default applies, and strip a stale assumed ``none``.
+        bare = model("bare", 400000)
+        bare["model_info"]["supports_reasoning"] = True
+        self.assertIsNone(apply.classifier_reasoning_effort([bare], "bare"))
+        self.assertTrue(apply._forbids_reasoning_effort_value([bare], "bare", "none"))
+
+        # An explicit false flag on one deployment vetoes the rung for the
+        # whole group even when a ladder lists it.
+        vetoed = model("vetoed", 400000)
+        vetoed["model_info"].update(
+            supports_reasoning=True,
+            reasoning_effort_levels=["none", "minimal", "low"],
+            supports_none_reasoning_effort=False,
+        )
+        self.assertEqual(
+            apply.effort_supports([vetoed])["vetoed"], {"minimal", "low"})
+        self.assertEqual(
+            apply.classifier_reasoning_effort([vetoed], "vetoed"), "minimal")
 
     def test_verify_drift_catches_stale_classifier_reasoning_effort_readback(self):
         reasoning_model = model("budget", 400000)

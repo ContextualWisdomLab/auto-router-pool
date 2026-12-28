@@ -108,6 +108,63 @@ class CodexCatalogTest(unittest.TestCase):
             cc.codex_catalog(models(), {"models": []})
 
 
+class ValidatedLevelsTest(unittest.TestCase):
+    def catalog_row(self, name, info, existing_levels):
+        models = {name: {"name": name, "context": None, "output": None,
+                         "reasoning": True, "input_price": None,
+                         "output_price": None, "description": "", **info}}
+        existing = {"models": [dict(TEMPLATE),
+                               {"slug": name, "supported_reasoning_levels": existing_levels,
+                                "default_reasoning_level": "low"}]}
+        catalog = cc.codex_catalog(models, existing)
+        return next(row for row in catalog["models"] if row["slug"] == name)
+
+    def test_unsupported_none_and_low_are_excluded_for_sonnet_ladder(self):
+        levels = [{"effort": effort} for effort in
+                  ("none", "low", "medium", "high", "xhigh", "max", "ultra")]
+        row = self.catalog_row(
+            "claude-sonnet-5-6",
+            {"efforts": ["minimal", "low", "medium", "high", "xhigh", "max"],
+             "default_effort": "medium"},
+            levels)
+        efforts = [level["effort"] for level in row["supported_reasoning_levels"]]
+        self.assertEqual(
+            efforts, ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+        self.assertNotIn("none", efforts)
+
+    def test_none_that_is_the_default_is_labelled_default(self):
+        row = self.catalog_row(
+            "mistral",
+            {"efforts": ["none", "high"], "default_effort": "none"},
+            [{"effort": "low"}, {"effort": "high"}])
+        levels = {level["effort"]: level for level in row["supported_reasoning_levels"]}
+        self.assertEqual(sorted(levels), ["high", "none"])
+        self.assertIn("Default", levels["none"]["description"])
+        self.assertEqual(row["default_reasoning_level"], "none")
+
+    def test_unknown_support_never_publishes_none(self):
+        row = self.catalog_row(
+            "mystery", {"efforts": None, "default_effort": None},
+            [{"effort": "none"}, {"effort": "low"}])
+        efforts = [level["effort"] for level in row["supported_reasoning_levels"]]
+        self.assertEqual(efforts, ["low"])
+        self.assertEqual(row["default_reasoning_level"], "low")
+
+    def test_deployment_efforts_intersect_every_deployment(self):
+        rows = [
+            {"model_name": "sonnet", "model_info": {
+                "blocked": True, "supports_reasoning": True,
+                "reasoning_effort_levels": ["minimal", "low", "medium", "high"],
+                "default_reasoning_effort": "medium"}},
+            {"model_name": "sonnet", "model_info": {
+                "supports_reasoning": True, "default_reasoning_effort": "medium"}},
+            {"model_name": "bare", "model_info": {"supports_reasoning": True}},
+        ]
+        found = cc.deployment_efforts(rows)
+        self.assertEqual(found["sonnet"], (["minimal", "low", "medium", "high"], "medium"))
+        self.assertEqual(found["bare"], (None, None))
+
+
 class PlanSyncTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

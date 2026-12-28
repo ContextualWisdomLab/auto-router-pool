@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .capabilities import EFFORT_FLAGS
 from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
 from .pool import CHAT_MODES, decision_classifier, row_kind
@@ -57,45 +58,69 @@ def _canonical_entries(entries: list[tuple[str, str | None]]) -> list[tuple[str,
     return list(published.items())
 
 
-def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
-    """Effort rungs each model group declares across its deployments.
+def _deployment_efforts(info: dict) -> set[str] | None:
+    """Effort rungs one deployment declares, or ``None`` when it declares none.
 
-    A model that only accepts low/high/max must not be sent the tier's medium or
-    xhigh effort. Deployments without the metadata are left unconstrained, so a
-    catalogue that does not declare a ladder keeps its previous behaviour.
     An explicit declaration that names no effort at all is different from no
-    declaration: it means the provider does not accept reasoning_effort on this
-    deployment, so every solved rung is unsafe for it.
+    declaration: it means the provider does not accept reasoning_effort on
+    this deployment, so every solved rung is unsafe for it.
     """
-    found: dict[str, set[str] | None] = {}
+    if info.get("supports_reasoning") is False:
+        return set()
+    params = info.get("supported_openai_params")
+    if isinstance(params, list) and params and "reasoning_effort" not in {
+        str(item) for item in params
+    }:
+        # Explicit negative provider evidence: this deployment rejects the
+        # parameter entirely, whatever ladder a catalogue copied onto it.
+        # An empty set is not "unconstrained". An absent or empty params
+        # list is "no declaration", not negative evidence, so it stays
+        # unconstrained.
+        return set()
+    levels = info.get("reasoning_effort_levels")
+    if isinstance(levels, list):
+        # An explicit empty list is measured negative evidence, not absence.
+        return {
+            str(level) for level in levels if isinstance(level, str) and level
+        }
+    return None
+
+
+def effort_supports(rows: list[dict]) -> dict[str, set[str] | None]:
+    """Effort rungs every deployment of each model group supports.
+
+    A model that only accepts low/high/max must not be sent the tier's medium
+    or xhigh effort, and a group whose deployments declare minimal..max must
+    not be sent ``none``: support is the intersection across the whole
+    group, blocked deployments included, because a blocked deployment is
+    only cooling down and the request it later serves carries the same
+    published effort. A per-rung ``supports_*_reasoning_effort=False`` flag
+    on any deployment vetoes that rung; the flag set on every deployment
+    proves a rung a catalogue ladder omitted. Deployments without the
+    metadata are left unconstrained, so a catalogue that does not declare a
+    ladder keeps its previous behaviour.
+    """
+    groups: dict[str, list[dict]] = {}
     for row in rows:
-        info = row.get("model_info") or {}
-        levels = info.get("reasoning_effort_levels")
-        params = info.get("supported_openai_params")
-        if isinstance(levels, list):
-            # An explicit empty list is measured negative evidence, not absence.
-            values = {
-                str(level)
-                for level in levels
-                if isinstance(level, str) and level
-            }
-        elif isinstance(params, list) and params and "reasoning_effort" not in {
-            str(item) for item in params
-        }:
-            # Explicit negative provider evidence: this deployment rejects the
-            # parameter entirely. An empty set is not "unconstrained".
-            # An absent or empty params list is "no declaration", not negative
-            # evidence, so it stays unconstrained.
-            values = set()
-        else:
+        if not isinstance(row, dict) or not isinstance(row.get("model_name"), str):
             continue
-        name = row["model_name"]
-        previous = found.get(name)
-        if previous is not None:
-            found[name] = previous & values
-        else:
-            found[name] = values
-    return dict(found)
+        groups.setdefault(row["model_name"], []).append(row.get("model_info") or {})
+    found: dict[str, set[str] | None] = {}
+    for name, infos in groups.items():
+        declared: set[str] | None = None
+        for info in infos:
+            values = _deployment_efforts(info)
+            if values is not None:
+                declared = values if declared is None else declared & values
+        if declared is None:
+            continue
+        for rung, flag in EFFORT_FLAGS.items():
+            if any(info.get(flag) is False for info in infos):
+                declared.discard(rung)
+            elif declared and all(info.get(flag) is True for info in infos):
+                declared.add(rung)
+        found[name] = declared
+    return found
 
 
 def _live_model_infos(rows: list[dict], model: str) -> list[dict]:
@@ -139,81 +164,65 @@ def _rejects_reasoning_effort(rows: list[dict], model: str) -> bool:
 
 
 def _forbids_reasoning_effort_value(rows: list[dict], model: str, value) -> bool:
-    """True when a live deployment of ``model`` explicitly forbids ``value``."""
+    """True when ``value`` is not proven supported by every deployment."""
+    if not isinstance(value, str) or not value:
+        return False
     if _rejects_reasoning_effort(rows, model):
         return True
-    infos = _live_model_infos(rows, model)
-    if not infos or not isinstance(value, str) or not value:
+    supported = effort_supports(rows).get(model)
+    if supported is not None:
+        return value not in supported
+    infos = [
+        (row.get("model_info") or {})
+        for row in rows
+        if isinstance(row, dict) and row.get("model_name") == model
+    ]
+    if not infos:
         return False
-    declared = _declared_effort_levels(infos)
-    if value == "none":
-        if any(info.get("supports_none_reasoning_effort") is False for info in infos):
-            return True
-        if (
-            declared is not None
-            and "none" not in declared
-            and "minimal" not in declared
-            and not all(info.get("supports_none_reasoning_effort") is True for info in infos)
-        ):
-            return True
-        return False
-    if value == "minimal":
-        if any(info.get("supports_minimal_reasoning_effort") is False for info in infos):
-            return True
-        if declared is not None and "minimal" not in declared:
-            return True
-        return False
-    if declared is not None and value not in declared:
+    flag = EFFORT_FLAGS.get(value)
+    if flag and any(info.get(flag) is False for info in infos):
         return True
+    # With no declared ladder, ``none``/``minimal`` are only safe when every
+    # deployment explicitly proves them; absence of a declaration is not
+    # proof, and a stale assumed ``none`` must be stripped.
+    if value in ("none", "minimal"):
+        return not all(info.get(flag) is True for info in infos)
     return False
 
 
 def classifier_reasoning_effort(rows: list[dict], model: str) -> str | None:
-    """Lowest supported reasoning effort for an LLM classifier model, or ``None``.
+    """Lowest proven reasoning effort for an LLM classifier model, or ``None``.
 
     Reasoning-capable classifiers can spend their entire short classification
     token budget in reasoning tokens and emit an empty answer unless reasoning
-    is explicitly disabled. Only live (unblocked) deployments of ``model`` are
-    inspected: if no deployment declares reasoning capability, or any live
-    deployment explicitly rejects ``reasoning_effort``, ``None`` is returned so
-    non-reasoning models never receive an invalid parameter.
-
-    Because capability probing (``client.REASONING_LEVELS``) starts at
-    ``"minimal"`` and never probes ``"none"``, ``"none"`` is selected when no
-    deployment sets ``supports_none_reasoning_effort=False`` and either
-    ``reasoning_effort_levels`` is absent, contains ``"none"`` or
-    ``"minimal"``, or every live deployment explicitly declares
-    ``supports_none_reasoning_effort=True``.
+    is explicitly turned down, so the classifier is pinned to the cheapest
+    rung every deployment of the group proves it accepts: ``none`` where the
+    group declares or explicitly flags it, otherwise the adjacent ``minimal``
+    rung. ``none`` is never inferred from a ladder that starts at
+    ``minimal`` -- Anthropic deployments accept ``minimal`` and reject
+    ``none`` -- and never from a missing declaration. When neither rung is
+    proven, ``None`` omits the parameter and the deployment's own default
+    applies, rather than publishing an effort it may reject.
     """
-    infos = _live_model_infos(rows, model)
+    supported = effort_supports(rows).get(model)
+    if supported is not None:
+        for rung in ("none", "minimal"):
+            if rung in supported:
+                return rung
+        return None
+    infos = [
+        (row.get("model_info") or {})
+        for row in rows
+        if isinstance(row, dict) and row.get("model_name") == model
+    ]
     if not infos or _rejects_reasoning_effort(rows, model):
         return None
-    is_reasoning = any(
-        info.get("supports_reasoning") is True
-        or (
-            isinstance(info.get("reasoning_effort_levels"), list)
-            and len(info["reasoning_effort_levels"]) > 0
-        )
-        for info in infos
-    )
-    if not is_reasoning:
+    if not any(info.get("supports_reasoning") is True for info in infos):
         return None
-    declared_levels = _declared_effort_levels(infos)
-    if (
-        all(info.get("supports_none_reasoning_effort") is not False for info in infos)
-        and (
-            declared_levels is None
-            or "none" in declared_levels
-            or "minimal" in declared_levels
-            or all(info.get("supports_none_reasoning_effort") is True for info in infos)
-        )
-    ):
-        return "none"
-    if (
-        all(info.get("supports_minimal_reasoning_effort") is not False for info in infos)
-        and (declared_levels is None or "minimal" in declared_levels)
-    ):
-        return "minimal"
+    for rung in ("none", "minimal"):
+        flag = EFFORT_FLAGS[rung]
+        if all(info.get(flag) is True for info in infos):
+            return rung
     return None
 
 

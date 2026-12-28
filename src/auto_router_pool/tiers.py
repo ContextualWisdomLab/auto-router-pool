@@ -2408,13 +2408,14 @@ def clamp_effort(effort: str | None, allowed) -> str | None:
         return None
     if effort in allowed:
         return effort
-    try:
-        position = EFFORT_ORDER.index(effort)
-    except ValueError:
-        return effort
+    if effort not in EFFORT_ORDER:
+        # An effort outside the known ladder cannot be proven supported by
+        # this deployment, so it is not published at all.
+        return None
+    position = EFFORT_ORDER.index(effort)
     known = [name for name in allowed if name in EFFORT_ORDER]
     if not known:
-        return effort
+        return None
     return min(
         known,
         key=lambda name: (abs(EFFORT_ORDER.index(name) - position), -EFFORT_ORDER.index(name)),
