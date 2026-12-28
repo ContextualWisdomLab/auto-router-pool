@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 
+from . import capabilities
 from . import optimize
 from .assign import cost, split_cost
 
@@ -118,9 +119,15 @@ def chat_capable(rows: list[dict], name: str, catalog: dict | None = None) -> bo
     if not group:
         return False
     # LiteLLM selects a deployment inside the group after the router selects
-    # its name. One compatible sibling cannot make a mixed group safe for text.
+    # its name. One compatible sibling cannot make a mixed group safe for
+    # text, and a deployment with an explicit non-chat endpoint in the same
+    # group can still receive a tier request, so keep that group out of chat
+    # tiers altogether. Blocked siblings cannot receive traffic and are
+    # ignored.
     active = [row for row in group if not (row.get("model_info") or {}).get("blocked")]
     if not active:
+        return False
+    if any(not capabilities.chat_admitted(row.get("model_info")) for row in active):
         return False
     for row in active:
         info = row.get("model_info") or {}
