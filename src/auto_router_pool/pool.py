@@ -1173,6 +1173,16 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
         rows, candidates, unavailable, quality_floors, floor=floor,
         preferred=preferred,
     )
+    if solved is None and floor is not None:
+        # Same unreachable-floor case as the classifier: retaining an
+        # incumbent default whose deployments are all blocked refuses every
+        # router, so relax deliberately to the highest serving index.
+        solved = _highest_serving(rows, candidates, unavailable)
+        if solved is not None:
+            name, (rung, effort, _basis) = solved
+            return name, {"basis": "relaxed_quality_floor", "effort": effort,
+                          "index": round(rung.get("index"), 1),
+                          "quality_floor": round(float(floor), 2)}
     if solved is None:
         return "", {"basis": "infeasible", "effort": None, "index": None}
     name, (rung, effort, basis) = solved
