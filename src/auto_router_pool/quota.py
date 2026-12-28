@@ -1,0 +1,105 @@
+"""Remaining subscription quota as a dimension of every allocation program.
+
+A subscription model is not free and it is not priced by the token: it is
+priced by the share of a fixed window one run consumes. The pool therefore
+receives, per quota-governed model, a measured reading
+
+    remaining   fraction of the window still unused, in [0, 1]
+    reset_at    epoch seconds when the window refills
+    window      length of the window in seconds
+
+and compiles it into a scarcity multiplier on the model's run cost:
+
+    pace        = (time to reset / window) / remaining
+    scarcity    = max(1, pace)
+
+``time to reset / window`` is the share of the window that would still be
+unused if consumption had been spread evenly; dividing by what actually
+remains compares the sustainable burn rate (``remaining / time to reset``)
+with the window's average rate (``1 / window``). ``pace > 1`` means the
+quota is being spent faster than the remaining period allows, so every run
+is charged ``pace`` times its list price and the programs conserve the model
+starting now, not when it hits zero. As ``remaining -> 0`` the multiplier
+grows without bound, which is the allocation cap: a nearly spent model wins
+only where nothing else clears the floor. A surplus (``pace < 1``) never
+discounts below list price, so cheapest-sufficient is preserved.
+
+A governed model with no measurement is never assumed unlimited. It is
+charged the largest measured scarcity in the pool; when nothing in the pool
+is measured it is ineligible (``None``), because an unmeasured quota passing
+as unlimited is exactly how a subscription gets spent blind. A model absent
+from the map is not quota-governed at all (metered API pricing already
+charges it) and keeps multiplier 1.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class QuotaReading:
+    """One measured quota window: remaining fraction, reset, window length."""
+
+    remaining: float
+    reset_at: float | None = None
+    window: float | None = None
+
+
+def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | None:
+    """Pace-adjusted cost multiplier for one reading; ``None`` is unmeasured.
+
+    A reading whose reset already passed is stale, not a full window: the
+    probe must re-measure before the model is charged as plentiful.
+    """
+    if reading is None:
+        return None
+    remaining = reading.remaining
+    if not isinstance(remaining, (int, float)) or isinstance(remaining, bool):
+        return None
+    remaining = float(remaining)
+    if not math.isfinite(remaining) or remaining < 0.0 or remaining > 1.0:
+        return None
+    if remaining == 0.0:
+        return math.inf
+    moment = time.time() if now is None else float(now)
+    if reading.reset_at is not None and reading.window:
+        horizon = float(reading.reset_at) - moment
+        if horizon <= 0:
+            return None
+        pace = (horizon / float(reading.window)) / remaining
+    else:
+        # No clock: the remaining share alone bounds the pace from below.
+        pace = 1.0 / remaining
+    return max(1.0, pace)
+
+
+def scarcity_map(readings: dict, now: float | None = None) -> dict:
+    """``{model: multiplier | None}`` for every quota-governed model.
+
+    Unmeasured governed models inherit the largest measured scarcity; with
+    no measured model at all they stay ``None`` (ineligible), never 1.
+    An infinite scarcity (measured zero remaining) stays infinite here and
+    is compiled to a ban by the programs, since an infinite coefficient is
+    not a linear program.
+    """
+    measured = {}
+    for name, reading in (readings or {}).items():
+        value = scarcity(reading, now=now)
+        if value is not None:
+            measured[name] = value
+    return compile_scarcity(measured, (readings or {}).keys())
+
+
+def compile_scarcity(measured: dict, governed) -> dict:
+    """Apply the unmeasured rule to already-compiled multipliers.
+
+    ``measured`` maps a governed model to its scarcity; every name in
+    ``governed`` appears in the result, unmeasured ones at the largest
+    measured scarcity, or ``None`` when nothing was measured.
+    """
+    finite = [value for value in measured.values() if math.isfinite(value)]
+    fallback = max(finite) if finite else None
+    return {name: measured.get(name, fallback) for name in governed}

@@ -754,6 +754,8 @@ def cliproxy_oauth_exhausted_ids(
             probe_status["observed"] = False
         return retained | blocked_retained
     if probe_status is not None:
+        probe_status["quotas"] = quotas
+        probe_status["owners"] = owners
         codex_checked = int(((quotas or {}).get("codex") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
         claude_checked = int(((quotas or {}).get("claude") or {}).get("checked") or 0) if isinstance(quotas, dict) else 0
         probe_status["observed"] = bool(owners) and (codex_checked > 0 or claude_checked > 0)
@@ -763,6 +765,90 @@ def cliproxy_oauth_exhausted_ids(
         )
         | blocked_retained
     )
+
+
+
+def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None) -> dict:
+    """``{group: scarcity | None}`` for quota-governed CLIProxy groups.
+
+    The reading is the live OAuth probe's remaining share and reset clock
+    (``quota.QuotaReading``), compiled by ``quota.scarcity_map`` into the
+    pace multiplier every allocation program charges. A group is governed
+    when a live CLIProxy deployment's upstream owner is a subscription
+    provider (OpenAI/Anthropic OAuth). The best account governs -- the
+    proxy can serve from any credential -- and within an account the
+    tightest window governs. A provider with accounts the probe could not
+    read yields ``None`` (unmeasured, never unlimited); a provider with no
+    account at all governs nothing.
+    """
+    from .limits import is_router
+    from .quota import QuotaReading, compile_scarcity, scarcity
+    from .quarantine import _claude_window_applies
+
+    if not isinstance(quotas, dict) or not isinstance(owners, dict):
+        return {}
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    alias_names = set(aliases or ())
+    routers = {str(row.get("model_name")) for row in rows if is_router(row)}
+    governed: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        group = str(row.get("model_name") or "")
+        params = row.get("litellm_params") or {}
+        if (not group or group in routers or group in alias_names
+                or params.get("litellm_credential_name") != credential):
+            continue
+        upstream = str(params.get("model") or "").split("/", 1)[-1]
+        owner = owners.get(upstream)
+        if upstream and "/" not in upstream and owner in ("openai", "anthropic"):
+            governed[group] = (owner, upstream)
+    measured: dict[str, float] = {}
+    governed_names = []
+    for group, (owner, upstream) in governed.items():
+        section = quotas.get("codex" if owner == "openai" else "claude") or {}
+        accounts = [a for a in section.get("accounts") or () if isinstance(a, dict)]
+        if owner == "openai" and (section.get("paid_present")
+                                  or int(section.get("unverified_paid") or 0) > 0):
+            accounts = [a for a in accounts
+                        if str(a.get("plan_type") or "").lower() not in ("", "free")]
+        if not accounts:
+            if int(section.get("checked") or 0) or int(section.get("unverified") or 0):
+                governed_names.append(group)
+            continue
+        governed_names.append(group)
+        best = None
+        for account in accounts:
+            windows = account.get("windows") or {}
+            values = []
+            for key, window in windows.items():
+                if not isinstance(window, dict):
+                    continue
+                if owner == "anthropic":
+                    if not _claude_window_applies(key, upstream):
+                        continue
+                    used = window.get("utilization")
+                    reset = _parse_iso_timestamp(window.get("resets_at"))
+                    length = 5 * 3600 if "five_hour" in key else 7 * 86400
+                    reading = QuotaReading(
+                        remaining=1.0 - float(used) / 100.0,
+                        reset_at=reset.timestamp() if reset else None,
+                        window=float(length),
+                    ) if isinstance(used, (int, float)) else None
+                else:
+                    used = window.get("used_percent")
+                    reading = QuotaReading(
+                        remaining=1.0 - float(used) / 100.0,
+                        reset_at=window.get("reset_at"),
+                        window=window.get("limit_window_seconds"),
+                    ) if isinstance(used, (int, float)) else None
+                value = scarcity(reading, now=now)
+                if value is not None:
+                    values.append(value)
+            if values:
+                tightest = max(values)
+                best = tightest if best is None else min(best, tightest)
+        if best is not None:
+            measured[group] = best
+    return compile_scarcity(measured, governed_names)
 
 
 OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
@@ -2667,6 +2753,8 @@ def _run_locked(args, settings: Settings) -> int:
     # keeps off the general routers entirely. A group with no such failure has
     # no reading and is never punished for it.
     provider_risk = provider_risk_from_quota(effort_calibration, rows, aliases=group_aliases)
+    quota = quota_scarcity(rows, oauth_probe_status.get('quotas'),
+                           oauth_probe_status.get('owners'), aliases=group_aliases)
     # Verified tool support is a 0/1 row of the role program, not a pre-filter:
     # a cheaper model that failed (or never ran) the round-trip cannot take a
     # tool-required role. ``None`` marks an unmeasured group so it is banned
@@ -2705,6 +2793,7 @@ def _run_locked(args, settings: Settings) -> int:
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
             provider_risk=provider_risk,
+            quota=quota,
             unavailable=unavailable,
             anchors_out=role_anchors,
         )
@@ -2757,7 +2846,8 @@ def _run_locked(args, settings: Settings) -> int:
         status.update(micro_status)
     else:
         micro = pick_micro(
-            candidates, [premium[0], primary[0], budget[0], runner_up]
+            candidates, [premium[0], primary[0], budget[0], runner_up],
+            quota=quota,
         )
     # A group whose deployments cost nothing leads its model group, so the
     # router tries it before any paid sibling of the same score. The probe's
@@ -3008,6 +3098,7 @@ def _run_locked(args, settings: Settings) -> int:
             effort_support=effort_supports(rows),
             provider_risk=provider_risk,
             risk_cap=0.0,
+            quota=quota,
             retired_models=retired_models,
             replacements=replacements,
             previous_tiers=previous_tiers,
@@ -3061,6 +3152,7 @@ def _run_locked(args, settings: Settings) -> int:
                 effort_support=effort_supports(rows),
                 provider_risk=provider_risk,
                 risk_cap=0.0,
+                quota=quota,
                 retired_models=retired_models,
                 replacements=replacements,
                 previous_tiers=previous_tiers,
@@ -3234,6 +3326,7 @@ def _run_locked(args, settings: Settings) -> int:
         default, default_note = pick_default(
             rows, default_candidates, default_preference,
             floor=budget[2], unavailable=unavailable, quality_floors=quality_floors,
+            quota=quota,
         )
         if not default:
             default = None
@@ -3277,7 +3370,8 @@ def _run_locked(args, settings: Settings) -> int:
             relaxed.append(constraint)
             population = default_population(contract)
             name, note = (pick_default(rows, population, default_preference,
-                                       floor=index_floor, unavailable=unavailable)
+                                       floor=index_floor, unavailable=unavailable,
+                                       quota=quota)
                           if population else ("", {}))
             if name:
                 default = name
@@ -3357,6 +3451,7 @@ def _run_locked(args, settings: Settings) -> int:
             quality_floors=quality_floors,
             min_rpm=min_classifier_rpm,
             cooled_ids=effective_cooled,
+            quota=quota,
         )
         classifier = {
             "type": "llm",
@@ -3630,6 +3725,14 @@ def _run_locked(args, settings: Settings) -> int:
         # Constraints the role program had to relax: the roster could not meet
         # every separation or capacity floor it asked for.
         "role_gaps": role_gaps,
+        # Remaining-quota scarcity charged to each governed group this tick:
+        # 1.0 spends at a sustainable pace, larger conserves, null is
+        # unmeasured and was charged the pool maximum (or barred).
+        "quota_scarcity": {
+            name: (None if value is None else round(value, 4)
+                   if value != float("inf") else "exhausted")
+            for name, value in sorted(quota.items())
+        },
         # Deterministic receipts: the plan diff against the previous compiled
         # tick, per-role slack and feasibility, each tier's admission reasons,
         # and the authority behind every price in the plan.
@@ -3770,6 +3873,7 @@ def _run_locked(args, settings: Settings) -> int:
                     quality_floors=quality_floors,
                     min_rpm=min_classifier_rpm,
                     cooled_ids=effective_cooled,
+                    quota=quota,
                 )
                 classifier = {
                     "type": "llm",

@@ -876,6 +876,7 @@ def roles(ladders: dict, previous: dict | None = None,
           quality_floors: dict | None = None,
           effort_support: dict | None = None,
           provider_risk: dict | None = None,
+          quota: dict | None = None,
           unavailable=(),
           *, required_constructs: tuple[str, ...] | None = None,
           witnesses: dict | None = None,
@@ -1270,6 +1271,9 @@ def roles(ladders: dict, previous: dict | None = None,
                 else float((provider_risk or {})[name])
                 for name, _ in candidates
             ],
+            "quota": [
+                quota_multiplier(name, quota) for name, _ in candidates
+            ],
             "reasoning": [
                 None if (reasoning or {}).get(name) is None
                 else float((reasoning or {})[name])
@@ -1518,11 +1522,24 @@ def risk_capped(name, risk, risk_cap) -> bool:
     return reading is not None and reading <= risk_cap
 
 
+def quota_multiplier(name, quota):
+    """Scarcity multiplier for ``name``; 1.0 ungoverned, ``None`` unmeasured."""
+    if not quota or name not in quota:
+        return 1.0
+    return quota[name]
+
+
+def quota_banned(name, quota) -> bool:
+    """Whether quota keeps ``name`` out: unmeasured, or measured zero left."""
+    value = quota_multiplier(name, quota)
+    return value is None or value == float("inf")
+
+
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
             effort_support=None, allow_indexless: bool | None = None,
-            risk=None, risk_cap: float = 0.0) -> list[tuple]:
+            risk=None, risk_cap: float = 0.0, quota=None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -1612,6 +1629,20 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     "model": name,
                     "admitted": False,
                     "reason": "provider_risk_cap",
+                })
+            continue
+        if quota_banned(name, quota):
+            # A governed model with no quota measurement, or measured zero
+            # remaining, is not admitted on the assumption of plenty.
+            reason = ("quota_unmeasured" if quota_multiplier(name, quota) is None
+                      else "quota_exhausted")
+            if excluded is not None:
+                excluded.append({"model": name, "reasons": [reason]})
+            if report is not None:
+                report.append({
+                    "model": name,
+                    "admitted": False,
+                    "reason": reason,
                 })
             continue
         eligible = []
@@ -1717,6 +1748,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
             out_usd=[price[1] for price in prices],
             reason_usd=[price[2] for price in prices],
             dims=dimensions, floors=floors,
+            quota=[quota_multiplier(name, quota) for _ in rungs],
             banned=[
                 (supported is not None and rung["effort"] not in supported)
                 or (
@@ -1754,8 +1786,12 @@ def members(ladders: dict, floor, mix=None, allow=None,
         drawn.append((name, chosen))
     drawn.sort(
         key=lambda item: (
-            0 if item[0] in free_models else 1,
-            run_cost(item[1], mix),
+            # A quota-governed model draining faster than its reset period
+            # allows is not free, however it is billed: scarcity charges it
+            # in the fallback order, so traffic reaches it last.
+            0 if item[0] in free_models
+            and quota_multiplier(item[0], quota) == 1.0 else 1,
+            run_cost(item[1], mix) * (quota_multiplier(item[0], quota) or 1.0),
             effort_ordinal(item[1]["effort"]),
             item[0],
         )
@@ -1768,7 +1804,7 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                   unavailable=(), effort_support=None, want: int = 1,
                   capacity=None, scale=None, fixed=(), limit=None,
                   hard=None, free_models=(), risk=None,
-                  risk_cap: float = 0.0) -> dict:
+                  risk_cap: float = 0.0, quota=None) -> dict:
     """``members`` widened by the smallest reported relaxation, when it is short.
 
     The columns and their bans are exactly those of ``members``: a model the
@@ -1809,6 +1845,12 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                 # Provider risk is a safety row like availability: a weak
                 # provider never re-enters through a floor relaxation.
                 model_ban = "provider_risk_cap"
+            elif quota_banned(name, quota):
+                # Unmeasured or exhausted quota is likewise never relaxed
+                # back in: widening a tier must not spend a blind quota.
+                model_ban = ("quota_unmeasured"
+                             if quota_multiplier(name, quota) is None
+                             else "quota_exhausted")
             elif admit is not None and admit(name):
                 model_ban = "contract"
             supported = (effort_support or {}).get(name)
@@ -1832,7 +1874,7 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                     ban = "price_cap"
                 out.append(optimize.Rung(
                     model=name, effort=rung["effort"], scores=_scores(rung),
-                    cost=run_cost(rung, mix),
+                    cost=run_cost(rung, mix) * (quota_multiplier(name, quota) or 1.0),
                     capacity=tuple(capacity.get(name) or (0.0, 0.0)),
                     banned=ban,
                 ))
@@ -1894,7 +1936,7 @@ def _within_caps(rung: dict, caps) -> bool:
 def place(models, ladders: dict, band=None, mix=None,
           free_models=(), dimensions=None, admit=None, excluded=None,
           effort_support=None, risk=None, risk_cap: float = 0.0,
-          quality_floors=None) -> dict:
+          quality_floors=None, quota=None) -> dict:
     """Frontier placement as a vector program with the roster's own floor.
 
     The tier's floor is the best measured coordinate minus one measured
@@ -1950,6 +1992,11 @@ def place(models, ladders: dict, band=None, mix=None,
         if risk_capped(model, risk, risk_cap):
             reasons.append("provider_risk_cap")
             risk_skipped.append(model)
+        if quota_banned(model, quota):
+            reasons.append("quota_unmeasured"
+                           if quota_multiplier(model, quota) is None
+                           else "quota_exhausted")
+            risk_skipped.append(model)
         if reasons:
             rejection = {"model": model, "reasons": reasons}
             blocked.append(rejection)
@@ -1993,6 +2040,7 @@ def place(models, ladders: dict, band=None, mix=None,
         # A model the tier will refuse on provider risk must not set the
         # frontier floor, or it empties a tier it was never allowed to join.
         and not risk_capped(model, risk, risk_cap)
+        and not quota_banned(model, quota)
         and clears(rung)
     ]
     if not candidates:
@@ -2013,7 +2061,7 @@ def place(models, ladders: dict, band=None, mix=None,
         free_models=free_models,
         effort_support=effort_support,
         allow_indexless=False,
-        risk=risk, risk_cap=risk_cap,
+        risk=risk, risk_cap=risk_cap, quota=quota,
     ))
     chosen = {
         model: next(rung for rung in rungs[model] if rung["effort"] == effort)
@@ -2067,6 +2115,7 @@ def grow(
     effort_support=None,
     tier_dimensions: dict | None = None,
     quality_floors: dict | None = None,
+    quota=None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -2098,6 +2147,7 @@ def grow(
         kept = [
             (model, effort) for model, effort in kept
             if not risk_capped(model, risk, risk_cap)
+            and not quota_banned(model, quota)
         ]
         if per_tier_admit is not None or unavailable or effort_support:
             kept = [
@@ -2194,7 +2244,7 @@ def grow(
             caps=cap,
             effort_support=effort_support,
             unavailable=unavailable,
-            risk=risk, risk_cap=risk_cap,
+            risk=risk, risk_cap=risk_cap, quota=quota,
             admit=(
                 (lambda model, t=tier: per_tier_admit(t, model))
                 if per_tier_admit else None

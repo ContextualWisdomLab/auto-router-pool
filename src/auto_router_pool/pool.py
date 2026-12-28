@@ -1209,7 +1209,7 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
 
 def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
                            floor=None, preferred=(), vision=(),
-                           capability=False):
+                           capability=False, quota=None):
     """Solve serving selection with cost-first, explicit MILP tie objectives.
 
     The programme minimises measured run cost, then applies ordered secondary
@@ -1271,6 +1271,7 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
         out_usd=[value[1] for value in costs],
         reason_usd=[value[2] for value in costs],
         dims=dims, floors=floors, banned=banned,
+        quota=[(quota or {}).get(name, 1.0) if quota else 1.0 for name in names],
     )
     chosen = optimize.choose(primary)
     if chosen is None:
@@ -1291,7 +1292,8 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
 
 
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
-                 floor: float | None = None, unavailable=(), quality_floors=None) -> tuple:
+                 floor: float | None = None, unavailable=(), quality_floors=None,
+                 quota=None) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
@@ -1316,7 +1318,7 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     unavailable = frozenset(unavailable or ())
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor,
-        preferred=preferred,
+        preferred=preferred, quota=quota,
     )
     if solved is None and floor is not None:
         # Same unreachable-floor case as the classifier: retaining an
@@ -1325,7 +1327,7 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
         # rung still proves the floor. Never the highest index.
         solved = _cheapest_sufficient(
             rows, candidates, unavailable, floor, quality_floors,
-            preferred=preferred,
+            preferred=preferred, quota=quota,
         )
         if solved is not None:
             name, (rung, effort, _basis) = solved
@@ -1404,7 +1406,7 @@ def _classifier_blocker(rows, candidates, unavailable, vision) -> str:
 def select_classifier(rows: list[dict], candidates: dict[str, dict],
                       floor: float | None = None, unavailable=(), quality_floors=None,
                       min_rpm: float | None = None,
-                      cooled_ids=()) -> tuple[str | None, dict]:
+                      cooled_ids=(), quota=None) -> tuple[str | None, dict]:
     """Select the cheapest viable classifier and report capacity-constraint status.
 
     Classification runs on every request with ``disable_fallbacks=True``, so a
@@ -1442,7 +1444,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             if cap is not None and cap < demand:
                 capacity_banned.add(name)
         solved = _solve_serving_quality(
-            rows, candidates, capacity_banned, quality_floors, floor=floor, vision=vision,
+            rows, candidates, capacity_banned, quality_floors, floor=floor, vision=vision, quota=quota,
         )
         if solved is not None:
             model = solved[0]
@@ -1454,7 +1456,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                 "capacity_relaxed": False,
             }
         relaxed = _solve_serving_quality(
-            rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+            rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota,
         )
         if relaxed is None and floor is not None:
             # The budget floor itself is unreachable at serving effort (every
@@ -1465,7 +1467,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             # cheap group returns. Never the highest index.
             relaxed = _cheapest_sufficient(
                 rows, candidates, unavailable, floor, quality_floors,
-                vision=vision,
+                vision=vision, quota=quota,
             )
             if relaxed is not None:
                 model = relaxed[0]
@@ -1497,12 +1499,12 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             "relaxed_constraint": "min_rpm",
         }
     solved = _solve_serving_quality(
-        rows, candidates, unavailable, quality_floors, floor=floor, vision=vision,
+        rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota,
     )
     if solved is None and floor is not None:
         solved = _cheapest_sufficient(
             rows, candidates, unavailable, floor, quality_floors,
-            vision=vision,
+            vision=vision, quota=quota,
         )
         if solved is not None:
             model = solved[0]
@@ -1539,7 +1541,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
 
 
 def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
-                         quality_floors=None, preferred=(), vision=()):
+                         quality_floors=None, preferred=(), vision=(), quota=None):
     """Cheapest available candidate whose best rung proves the floor.
 
     Relaxing an unreachable floor to the highest serving index put the
@@ -1553,28 +1555,29 @@ def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
     """
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor,
-        preferred=preferred, vision=vision, capability=True,
+        preferred=preferred, vision=vision, capability=True, quota=quota,
     )
     if solved is not None:
         return solved
     return _solve_serving_quality(
         rows, candidates, unavailable, None, preferred=preferred,
-        vision=vision,
+        vision=vision, quota=quota,
     )
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],
                     floor: float | None = None, unavailable=(), quality_floors=None,
-                    min_rpm: float | None = None, cooled_ids=()) -> str | None:
+                    min_rpm: float | None = None, cooled_ids=(), quota=None) -> str | None:
     """Cheapest model that can still read the classifier rubric and sustain demand."""
     model, _ = select_classifier(
         rows, candidates, floor=floor, unavailable=unavailable,
         quality_floors=quality_floors, min_rpm=min_rpm, cooled_ids=cooled_ids,
+        quota=quota,
     )
     return model
 
 
-def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: str = "low"):
+def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: str = "low", quota=None):
     """Cheapest remaining candidates, so light tiers need no supplied list.
 
     A light tier exists to be cheap and fast, so the small models are the ones
@@ -1591,6 +1594,9 @@ def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: st
         if not result:
             continue
         index, _, entry = result
-        priced.append((name, cost(entry), index))
+        scarcity = (quota or {}).get(name, 1.0) if quota else 1.0
+        if scarcity is None or scarcity == float('inf'):
+            continue
+        priced.append((name, cost(entry) * scarcity, index))
     priced.sort(key=lambda item: (item[1], -item[2]))
     return [name for name, _, _ in priced[:limit]]

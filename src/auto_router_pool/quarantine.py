@@ -2110,6 +2110,19 @@ def probe_codex_oauth_quota(
             if has_limit_reached
             else (float(used_percent) >= 100.0 if has_used_percent else not allowed)
         )
+        windows = {}
+        for key in ("primary_window", "secondary_window"):
+            window = rate_limit.get(key)
+            if not isinstance(window, dict):
+                continue
+            used = window.get("used_percent")
+            if not isinstance(used, (int, float)) or isinstance(used, bool):
+                continue
+            windows[key] = {
+                "used_percent": float(used),
+                "reset_at": window.get("reset_at"),
+                "limit_window_seconds": window.get("limit_window_seconds"),
+            }
         accounts.append({
             "file": path.name,
             "plan_type": plan_type,
@@ -2117,6 +2130,7 @@ def probe_codex_oauth_quota(
             "limit_reached": limit_reached,
             "used_percent": used_percent if has_used_percent else None,
             "reset_at": primary.get("reset_at"),
+            "windows": windows,
             "model_usage": model_usage,
         })
     return {
