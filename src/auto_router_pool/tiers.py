@@ -54,6 +54,8 @@ from .assign import (
     place,
     relax_members,
     resolution as assign_resolution,
+    quota_banned,
+    quota_multiplier,
     risk_capped,
 )
 from .catalog import strip_routing_suffix
@@ -618,7 +620,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
          gaps=None, router="auto", tier=FRONTIER, evidence=None, excluded=None,
          merged=None, unavailable=(), effort_support=None, capacity=None,
          relaxations=None, floors=None, quality_floors=None,
-         provider_risk=None, risk_cap: float = 0.0):
+         provider_risk=None, risk_cap: float = 0.0, quota=None):
     """Top tier: equal-score placement, widened only by a reported relaxation.
 
     The entries are fallbacks for the same request, so a model that cannot sit
@@ -675,7 +677,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
         models, ladders, band, mix, free_models, dimensions=asked,
         admit=_admits(router, tier, evidence, excluded, unavailable),
         effort_support=effort_support, quality_floors=quality_floors,
-        risk=provider_risk, risk_cap=risk_cap,
+        risk=provider_risk, risk_cap=risk_cap, quota=quota,
     )
     # Roles may share a model, so the placement can name it more than once;
     # the tier is short when it has fewer *distinct* members than the policy.
@@ -693,7 +695,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
             evidence=evidence, unavailable=unavailable, effort_support=effort_support,
             capacity=capacity, relaxations=relaxations, kept=kept, floors=floors,
             quality_floors=quality_floors,
-            provider_risk=provider_risk, risk_cap=risk_cap,
+            provider_risk=provider_risk, risk_cap=risk_cap, quota=quota,
         )
     if gaps is not None and (not kept or placed["skipped"] or placed["unrated"]):
         gap = {
@@ -722,7 +724,7 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
 def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
                evidence, unavailable, effort_support, capacity, relaxations,
                kept, floors=None, quality_floors=None,
-               provider_risk=None, risk_cap: float = 0.0):
+               provider_risk=None, risk_cap: float = 0.0, quota=None):
     """Widen a short frontier placement with the elastic membership program.
 
     The floor is the placement's own, taken over the same candidates the
@@ -746,6 +748,11 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
     for model in models:
         if risk_capped(model, provider_risk, risk_cap):
             blocked_reasons.add("provider_risk_cap")
+            continue
+        if quota_banned(model, quota):
+            blocked_reasons.add("quota_unmeasured"
+                                if quota_multiplier(model, quota) is None
+                                else "quota_exhausted")
             continue
         reasons = admit(model) if admit is not None else []
         if reasons:
@@ -805,11 +812,11 @@ def _relax_top(models, ladders, band, mix, free_models, asked, router, tier,
             floors, None, floor if asked else floor["intel"], inclusive=True,
         ),
         hard=quality_floors, free_models=free_models,
-        risk=provider_risk, risk_cap=risk_cap,
+        risk=provider_risk, risk_cap=risk_cap, quota=quota,
     )
     widened = relaxation["members"]
     final = (
-        _order_like_members(widened, ladders, mix, free_models)
+        _order_like_members(widened, ladders, mix, free_models, quota)
         if len(widened) > len(kept) else kept
     )
     if relaxations is not None and (
@@ -953,7 +960,7 @@ def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
               gaps=None, router="auto", evidence=None, excluded=None,
               merged=None, unavailable=(), effort_support=None, capacity=None,
               relaxations=None, floors=None, quality_floors=None,
-              provider_risk=None, risk_cap: float = 0.0):
+              provider_risk=None, risk_cap: float = 0.0, quota=None):
     """Compile the frontier tier from premium, primary and runner-up roles with admission evidence."""
     return _top(
         ("premium", "primary", "runner_up"),
@@ -961,7 +968,7 @@ def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
         ladders, band, None, free_models, gaps, router, FRONTIER,
         evidence, excluded, merged, unavailable, effort_support,
         capacity, relaxations, floors, quality_floors,
-        provider_risk, risk_cap,
+        provider_risk, risk_cap, quota,
     )
 
 
@@ -1390,7 +1397,7 @@ def _relaxable(limit: dict, slack) -> dict:
     }
 
 
-def _order_like_members(entries, ladders: dict, mix, free_models=()) -> list:
+def _order_like_members(entries, ladders: dict, mix, free_models=(), quota=None) -> list:
     """Order relaxed members by the same measured cost keys as strict members.
 
     A task-vector tier admits rungs with no aggregate index (``members`` reads
@@ -1406,7 +1413,9 @@ def _order_like_members(entries, ladders: dict, mix, free_models=()) -> list:
                                        allow_indexless=True)
                      if r["effort"] == effort), None)
         price = run_cost(rung, mix) if rung is not None else float("inf")
-        return (0 if model in free_models else 1, price, _effort_rank(effort), model)
+        scarcity = quota_multiplier(model, quota) or float("inf")
+        return (0 if model in free_models and scarcity == 1.0 else 1,
+                price * scarcity, _effort_rank(effort), model)
 
     return sorted(entries, key=key)
 
@@ -1416,7 +1425,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                   gaps=None, evidence=None, anchors=None,
                   constraints=None, merged=None, unavailable=(), quality_floors=None,
                   effort_support=None, capacity=None, relaxations=None,
-                  provider_risk=None, risk_cap: float = 0.0) -> dict:
+                  provider_risk=None, risk_cap: float = 0.0, quota=None) -> dict:
     """Replace a template's model list with the roster's measured members.
 
     There is no template to fall back to. A tier the measurements cannot fill
@@ -1615,7 +1624,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
             effort_support=effort_support,
-            risk=tier_risk, risk_cap=risk_cap,
+            risk=tier_risk, risk_cap=risk_cap, quota=quota,
         )
         relaxation = None
         if len(picked) < policy.current().tier_min_members:
@@ -1634,10 +1643,10 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     _cut_floor_below(floors, role, floor), slack,
                 ),
                 hard=quality_floors, free_models=free_models,
-                risk=tier_risk, risk_cap=risk_cap,
+                risk=tier_risk, risk_cap=risk_cap, quota=quota,
             )
             if len(relaxation["members"]) > len(picked):
-                picked = _order_like_members(relaxation["members"], ladders, mix, free_models)
+                picked = _order_like_members(relaxation["members"], ladders, mix, free_models, quota)
                 selected = dict(picked)
                 for index, strict in enumerate(receipt):
                     model = strict["model"]
@@ -1727,6 +1736,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             model for model in micro
             if model not in dict(out[light])
             and not risk_capped(model, tier_risk, risk_cap)
+            and not quota_banned(model, quota)
         ]
         out[light] = [(model, "low") for model in chosen] + out[light]
     return out
@@ -1753,6 +1763,7 @@ def auto_tiers(
     quality_floors=None,
     provider_risk=None,
     risk_cap: float = 0.0,
+    quota=None,
 ):
     """Build compact custom auto-tier seeds from role models, light models and media groups."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
@@ -1767,7 +1778,7 @@ def auto_tiers(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
             evidence, None, merged, unavailable, effort_support,
             capacity, relaxations, floors, quality_floors,
-            provider_risk, risk_cap,
+            provider_risk, risk_cap, quota,
         ),
         T_VISION: [(primary, "medium"), (premium, "medium")],
         # Media generators answer no chat probe and declare no input window, so
@@ -2056,6 +2067,7 @@ def routers(
     relaxations=None,
     provider_risk=None,
     risk_cap: float = 0.0,
+    quota=None,
 ):
     """Map router name -> tier spec.
 
@@ -2105,7 +2117,7 @@ def routers(
             primary, premium, budget, runner_up, micro, score_map("auto"), band,
             specialized, free_models, gaps, evidence, merged, unavailable, effort_support,
             capacity, relaxations, (task_floors or {}).get("auto", floors),
-            quality_floors, provider_risk, risk_cap,
+            quality_floors, provider_risk, risk_cap, quota,
         ),
         "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
         "auto-security": security_tiers(primary, premium, budget, runner_up, micro),
@@ -2140,7 +2152,7 @@ def routers(
                 # The security router weighs weak providers instead of banning
                 # them; every other router compiles the row x[m] <= 0.
                 risk=None if name in SECURITY_ROUTERS else provider_risk,
-                risk_cap=risk_cap,
+                risk_cap=risk_cap, quota=quota,
                 tier_dimensions={
                     tier: _canonical(dims, merged)
                     for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
@@ -2211,7 +2223,7 @@ def routers(
                 capacity=capacity,
                 relaxations=relaxations,
                 provider_risk=provider_risk,
-                risk_cap=risk_cap,
+                risk_cap=risk_cap, quota=quota,
             )
             for name, tier_map in maps.items()
         }
@@ -2222,7 +2234,7 @@ def routers(
             name: _cheap_first(
                 tier_map, mix, score_map(name),
                 () if _template_key(name, tier_map) == "auto-classify" else free_models,
-                prices, measured, scored_via,
+                prices, measured, scored_via, quota,
             )
             if _template_key(name, tier_map) != "auto-classify" else tier_map
             for name, tier_map in maps.items()
@@ -2345,7 +2357,7 @@ def _run_cost(model, effort, ladders, prices, measured, scored_via, mix):
 
 
 def _cheap_first(tier_map: dict, mix, ladders: dict, free_models=(),
-                 prices=None, measured=None, scored_via=None) -> dict:
+                 prices=None, measured=None, scored_via=None, quota=None) -> dict:
     """Order each tier's fallbacks cheapest-first.
 
     A tier is a fallback list, so its order is a price decision: LiteLLM tries
@@ -2384,7 +2396,9 @@ def _cheap_first(tier_map: dict, mix, ladders: dict, free_models=(),
             cost = _run_cost(
                 model, effort, ladders, prices, measured, scored_via, mix
             )
-            return (0 if model in free_models else 1, cost)
+            scarcity = quota_multiplier(model, quota) or float("inf")
+            return (0 if model in free_models and scarcity == 1.0 else 1,
+                    cost * scarcity)
 
         ordered[tier] = sorted(entries, key=rank)
     return ordered

@@ -21,6 +21,7 @@ Everything that is *not* money is a constraint, all at once:
     sum_c tpm[c] * x[r, c] >= need[r, "tpm"]         capacity the role proved it used
     sum_c rpm[c] * x[r, c] >= need[r, "rpm"]
     x[r, c] = 0                                      measured-failing / unmeasured candidates
+    objective coefficient *= quota scarcity[c]       remaining-quota pace dimension
     sum_{c in reserve} x[role, c] = 1                exploration slot
 
 The quality floor is a *vector*: one row per construct, each a separate
@@ -101,6 +102,12 @@ class Goal:
     # everywhere and weak providers only where nothing else qualifies, which is
     # how a weak model lands in the security tier instead of the general pool.
     risk: list = field(default_factory=list)
+    # Remaining-quota scarcity multiplier per candidate (quota.scarcity):
+    # 1.0 is a model no quota governs or one spending at a sustainable pace,
+    # larger values charge a quota that is draining faster than the period
+    # until reset allows, and ``None`` is a quota-governed model with no
+    # measurement, which is ineligible rather than assumed unlimited.
+    quota: list = field(default_factory=list)
     # Effort ordinal per candidate (minimal lowest). Only a lexicographic
     # tie-break inside the minimum-cost set: when the spend log has not
     # measured a reasoning multiplier, every rung of a model prices the same,
@@ -149,6 +156,22 @@ class Goal:
         self.tools = tools
         reasoning, reasoning_missing = self._optional(self.reasoning)
         self.reasoning = reasoning
+        quota, quota_missing = self._optional(self.quota)
+        # An explicitly supplied column governs: a missing entry inside it
+        # is an unmeasured quota (ineligible), while no column at all means
+        # no candidate is quota-governed. An infinite scarcity is a measured
+        # zero remaining; both compile to the bound x = 0.
+        if self.quota:
+            self.quota = [
+                None if missed else value
+                for value, missed in zip(quota, quota_missing)
+            ]
+            self.banned = [
+                was or value is None or value == float('inf')
+                for was, value in zip(self.banned, self.quota)
+            ]
+        else:
+            self.quota = [1.0] * size
         risk, risk_missing = self._optional(self.risk)
         # A missing risk reading is not a measured weak provider: keep it as
         # None so choose_pool scores it strong (penalty 0.0) instead of
@@ -202,6 +225,21 @@ class Goal:
         return [
             self.in_usd[index] + self.reason_usd[index] + self.out_usd[index]
             for index in range(len(self.names))
+        ]
+
+    def objective(self) -> list[float]:
+        """Quota-adjusted expected USD: the coefficient programs minimise.
+
+        Money stays the unit; a draining quota multiplies its model's bill
+        by the pace scarcity, so conservation is bought inside the same
+        program instead of by removing the model from a candidate list.
+        """
+        return [
+            # None/infinite scarcity is the bound x = 0; its coefficient is
+            # irrelevant and must stay finite for the solver.
+            price * multiplier
+            if multiplier is not None and multiplier != float("inf") else 0.0
+            for price, multiplier in zip(self.expected(), self.quota)
         ]
 
     def expected(self) -> list[float]:
@@ -297,7 +335,7 @@ def choose(
     rows, lows, highs, upper = _constraints(goal, floors)
     if not any(upper):
         return None
-    primary = np.asarray(goal.expected(), dtype=float)
+    primary = np.asarray(goal.objective(), dtype=float)
     requested = [np.asarray(vector, dtype=float) for vector in (objectives or [])]
     if any(vector.shape != primary.shape or not np.isfinite(vector).all() for vector in requested):
         raise ValueError("objectives must be finite vectors matching the candidates")
@@ -491,7 +529,7 @@ def choose_pool(goals: dict, volumes: dict | None = None,
     }
     cost = np.asarray(
         [
-            volume[role] * goals[role].expected()[index]
+            volume[role] * goals[role].objective()[index]
             for role, index in pairs
         ],
         dtype=float,

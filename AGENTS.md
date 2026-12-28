@@ -944,3 +944,17 @@ closed. Receipts tied at the earliest instant are verified only if all prove the
 plan; otherwise the cause is reported as the full set, or `equal_earliest_conflict`
 when they disagree, and no single receipt is selected. Do not invent a run id or
 sequence tiebreak the receipt contract does not carry.
+
+## Remaining quota is a dimension, not a post-exhaustion signal (ADR 0025)
+
+- Every allocation program (roles, tier membership and fallback order,
+  classifier, default, micro) charges a quota-governed model
+  `expected USD * scarcity`, where `scarcity = max(1, (time to reset /
+  window) / remaining)` from the live OAuth probe (`quota.py`,
+  `cli.quota_scarcity`). Pace above 1 conserves starting now; measured
+  zero is `x = 0`; a surplus never discounts below list price.
+- A governed model with no measurement is charged the pool maximum
+  scarcity, or barred when nothing is measured (`quota_unmeasured`).
+  Never treat missing quota as unlimited, and never add a model-name or
+  price literal to do quota work: the reading is measured per tick and
+  reported as `quota_scarcity`.
