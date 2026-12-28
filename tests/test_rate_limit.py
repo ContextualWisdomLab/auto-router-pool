@@ -439,6 +439,29 @@ class StateTest(unittest.TestCase):
                 self.assertTrue(rate_limit.save_state(path, {}, 0.0))
                 self.assertTrue((path).exists())
 
+    def test_v2_directory_sync_failure_is_not_reported_as_saved(self):
+        import errno
+        import os
+
+        if os.name != "posix":
+            self.skipTest("directory sync is only attempted on POSIX")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / rate_limit.STATE_FILE
+            real_sync = os.fsync
+            directory_calls = []
+
+            def sync(fd):
+                if os.path.samestat(os.fstat(fd), path.parent.stat()):
+                    directory_calls.append(fd)
+                    raise OSError(errno.EIO, "directory sync failed")
+                real_sync(fd)
+
+            with mock.patch.object(rate_limit.jsonstore.os, "fsync", side_effect=sync):
+                self.assertFalse(rate_limit.save_state(path, {}, 10.0))
+            self.assertGreaterEqual(len(directory_calls), 1)
+            self.assertEqual(json.loads(path.read_text())["version"], rate_limit.STATE_VERSION)
+            self.assertTrue((path.parent / "cliproxy-rate-limit-episode-index.json").exists())
+
     def test_v2_write_failure_is_never_reported_as_saved(self):
         """The authoritative v2 file, not the ID index, decides save success."""
         from unittest.mock import patch

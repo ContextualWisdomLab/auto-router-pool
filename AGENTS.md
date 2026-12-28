@@ -69,7 +69,14 @@ Applied consistently:
   highest.
 - `pool.pick_classifier` picks the cheapest model above the same floor for the
   LLM judge, because classification runs on every request.
+- When that floor is unreachable at serving effort, the classifier and the
+  default relax to the cheapest model whose best rung still proves the floor,
+  and to the cheapest available model when none proves it. Relaxing to the
+  highest index is prohibited (ADR 0022).
 - `pool.pick_micro` maximises quality per run cost for light tiers.
+- Effort rungs are coarse and provider-declared. A floor between measured
+  rungs is met by an effort mixture (`assign.effort_mixture`), never by
+  interpolating an unmeasured rung's index (ADR 0023).
 
 Rules that follow:
 
@@ -543,6 +550,15 @@ deployments). Updating those fixtures brought `python -m unittest discover -s
 tests -q` to **1,348/1,348 passing** in ~41 seconds with zero live container
 calls.
 
+## Automate EOL model replacement (ADR 0021)
+
+Item 23 "Automate EOL model replacement"의 done-means를 달성한다:
+
+1. `src/auto_router_pool/quarantine.py`: 400(모델 블록 조건 제외)/404/503 구조적 오류를 감지해 배포 행에 `blocked_reason`을 채우고, 해당 모델을 등록·풀·폴백 후보에서 배제한다. LiteLLM model block 조건의 400은 `blocked_reason`을 채우지 않고 기존 동작을 유지한다(SOUL #2 예외).
+2. `src/auto_router_pool/retirements.py`: `retirement_replacements()`가 은퇴 공지의 `replacement` 또는 `suggested_replacement`로부터 은퇴 모델→후계자 맵을 구성한다.
+3. `src/auto_router_pool/cli.py`: `removed_models`를 `unavailable` 집합에 추가해 LP 역할 할당과 tiers 계산에서 배제한다. tiers 완성 이후 은퇴 모델이 포함된 tier 입력을 floor-clearing 후계자로 교체한다(TIER_FLOORS/TIER_DIMENSIONS로 floor 확인).
+4. `docs/adr/0021-automate-eol-model-replacement.md`: ADR 작성. `tests/test_structure_quarantine.py`, `tests/test_retirements.py`, `tests/test_tiers.py`에 회귀·속성 테스트 추가. 전체 pytest suite 통과, ruff 클린.
+
 ## Keep Kompress disabled on hosts without `[ml]` or AVX2
 
 `agent-gateway-headroom:0.43.1` installs `headroom-ai[proxy]==0.43.1` (no
@@ -741,6 +757,36 @@ deployments unblock in the same tick; `reset_cliproxy_cooldowns` also injects
 `XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user restart`
 works under cron/headless shells.
 
+## Workstream A: recover capacity without alias or label artifacts
+
+- A CLIProxy deployment cannot prove a direct pinned request while LiteLLM
+  marks it blocked: the gateway answers `currently paused` before calling the
+  upstream. A recovery sweep must health-check first, provisionally unblock,
+  retry only the replica-reload `paused` response, require the exact serving-ID
+  and a nonempty answer, then clear ownership markers after readback. Any other
+  failure re-blocks it. Alias rows can repeat a target's deployment ID, so a
+  retired redirect name must not protect the target by ID.
+- A group-level probe does not identify which deployment failed. If the group
+  answer fails, ask every live deployment separately and block only the
+  deployments that fail; if they all answer, preserve them. Keep one when all
+  fail, so a transient group answer never empties a route.
+- `classification_prompt`, `tier_definitions`, `classification_examples`,
+  `fallback_tier`, `tiers`, and `tier_model_configs` describe one compiled map.
+  Build prompt sentences from the published tier list and reject any mismatch
+  before the first gateway PATCH.
+- Generated public model names never gain a numeric collision counter. On a
+  collision, preserve the full upstream identity in an escaped qualifier; if
+  that identity is itself occupied, refuse the ambiguous create. Keep provider
+  suffixes out of public identity and keep already-owned public names stable.
+- A router label is an operator choice, not a gateway built-in. Detect router
+  rows from their complexity-router configuration or `auto_router/` route, and
+  derive watched/excluded router names from those rows. Do not infer managed
+  routers from an `auto*` prefix when registry evidence is available.
+- An effort-suffixed group (`-high`, `-low`, `-medium`, `-xhigh`, `-max`,
+  `-minimal`) is the same role family as its measured base group only when that
+  base group exists in the same roster. Apply that identity in both the ranked
+  source de-duplication and the role LP; a standalone model whose name ends in
+  one of those tokens remains distinct.
 ## Watch unblocked CLIProxyAPI deployments and Claude OAuth quotas too
 
 Checking only `blocked=True` rows misses stale CLIProxyAPI cooldowns as soon as
@@ -768,8 +814,108 @@ answers at once. It is marked `upgraded_from` and owes one refetch for the rows
 the old parser dropped, paid `aa.UPGRADE_REFETCH_PER_TICK` pages per tick,
 oldest first: a schema bump that refetches every page in one tick is an AA fetch
 storm.
+
+## Workstream B: a short tier widens by a reported relaxation, bounded below
+
+A tier shorter than `policy.tier_min_members` is no longer withheld outright.
+`assign.relax_members` restates the tier as one elastic MILP
+(`optimize.relax_membership`) and gives way in a fixed, reported order: the
+score cell's ceiling first, then the tier's price-per-index cap (cost policy),
+then the quality floor. Every relaxation lands in the plan's
+`tier_relaxations` with its amount; a shortfall nothing can close is
+`unrelaxable` and names the safety rule that caused it.
+
+- **Safety rows are never relaxed.** Contract rejection, `availability_zero`,
+  unsupported effort, a missing measurement and an operator `quality_floors`
+  value are banned columns. A member the strict program admitted is `fixed`
+  and keeps its rung.
+- **A floor relaxes only down to the next measured anchor below it.**
+  `tiers._cut_floor_below` gives a bound of zero when no anchor is below (the
+  budget tier is the pool's bottom). An unbounded slack admitted a 40-point
+  model into a 90-point tier in the first draft. The frontier counts an anchor
+  *equal* to its floor as the tier beneath (`inclusive=True`): on a two-model
+  roster the premium anchor equals the frontier floor, and the strict-below
+  rule let the budget model fall through into the frontier.
+- **The strict cell is unchanged.** The draft also moved every tier's ceiling
+  to the next stronger anchor, which widened tiers that were not short and
+  reported nothing. The ceiling stays `floor + _score_spread`; only a short
+  tier widens, and only through the relaxation report.
+- **Thresholds live in `policy.py`.** `$AUTO_POOL_POLICY` names a JSON file;
+  unknown keys and invalid values raise `PolicyError` with the field name.
+  `tests/test_policy.py` parses `assign`, `tiers` and `optimize` and fails on a
+  numeric threshold literal (module constant, `band=`-style keyword or default,
+  or comparison). Binary rounding (`> 0.5`) and the MILP status code are the
+  only allowed literals.
+- **A deployment's rate may sit on `litellm_params`.** LiteLLM enforces
+  `rpm`/`tpm` from either `model_info` or `litellm_params`. Reading only
+  `model_info` reported 0 RPM for the live tier members, whose only RPM
+  (nemotron, 20 and 40) is on `litellm_params`. `limits.usable_capacity` reads
+  both, counts one shared allowance (same credential or endpoint plus the same
+  upstream model) once, and names blocked and unmeasured deployments by id.
+  The plan reports the figure per router `before` (live map) and `after`
+  (planned map).
+- **A widened tier gets the normal managed handoff.** With two members,
+  `ensure_tier_fallbacks` adds its leaf-group handoff between them; the `auto`
+  router itself still carries no group-level fallback.
+- **Temperature is never a tier setting.** A deployment inherits it from a
+  sibling only through `extra_catalogs.INHERIT_PARAM_FIELDS` and declares
+  support through `supported_openai_params`. `tiers.build` emits only
+  `reasoning_effort` and `allowed_openai_params`, and a test pins that.
+
 ## GitHub CLI check polling
 
 - Do not run `gh run watch` or `gh pr checks --watch` concurrently across agents, shells, or repositories. If a long-running watcher is necessary, serialize it: only one active watcher for the shared GitHub account.
 - Prefer spaced one-shot `gh pr checks` calls, or `gh run list` followed by `gh run view <id>` for one run's detail. `gh run view` reports a single workflow run, not the PR's whole check matrix: a single run's success must never be reported as the PR passing all checks. Coordinate polling ownership, avoid tight retry loops, and never report an in-progress check as passed.
 - Concurrent watcher traffic can trigger GitHub HTTP 403/secondary rate limits. Stop duplicate watchers, respect `Retry-After` or rate-limit reset and back off before retrying; distinguish rate limiting from authorization failure. Do not log out, rotate credentials, or re-authenticate merely because a poll returned 403.
+
+## A withdrawn route is purged even when it is still registered (ADR 0020)
+
+A pinned tool probe that answers 400 with a body naming a missing model
+(`client.MODEL_GONE_MARKERS`: `unknown provider for model`, `model_not_found`,
+`does not exist`, ...) is a withdrawal like a 404: `tool_verify._missing`
+confirms it with a second pinned probe, deletes, reads back and writes the
+removal ledger. LiteLLM's own `400 ... no healthy deployments for this model`
+(`client.LITELLM_BLOCK_CONDITION`) is router state, never a tool verdict and
+never a deletion. The ledger now stores the withdrawn `litellm_params.model`
+routes per group, and every refresh runs `catalog.purge_removed` before
+discovery: it deletes only rows whose route the ledger recorded (a sibling on
+another route survives), reports legacy name-only entries as `unverified`,
+never touches a router, and keeps the ledger entry. The plan output carries
+`purge_removed`.
+
+## Workstream D: Headroom balance across hosts (ADR 0019)
+
+- Headroom is the `headroom-ai` compression proxy behind the LiteLLM
+  `headroom-compression` guardrail. It is reached through the Traefik `headroom`
+  entrypoint, and the Traefik file's `headroom` service is the only inventory of
+  instances. Add or remove a host by editing that list through
+  `--headroom-servers`, not by hand and not in code.
+- `--headroom-servers ... --apply` refuses an added server that does not answer
+  `/health` as healthy and ready. It backs the file up beside itself, rewrites
+  only the server lines, and reads the list back. A removed server is never
+  checked.
+- `--headroom-check` reports health of each instance and of the entrypoint, the
+  split measured from the Traefik access log, and a `server_without_traffic`
+  problem when a listed instance gets no requests while a sibling has at least
+  20. Judge balance from this report, not from the server list.
+- `/v1/retrieve` is loopback-only in Headroom 0.43.1 and no proxy token is set, so
+  CCR retrieval does not reach any instance through Traefik. Do not report a
+  retrieval failure as a balancer fault until that is fixed.
+- The `retry` middleware is for transport failures only. It is safe here because
+  `/v1/compress` is a pure function of its body.
+- Never put a host address or a secret in the repository or in the compose
+  definition for this service. The remote container's environment holds
+  `HEADROOM_*` settings only, with no API key.
+
+## A scheduled readback is judged as a set of exact instants (ADR 0017)
+
+`promotion.scheduled_receipt` is a function of the receipts, never of their
+order or of the Python version. `promoted_at` and every scheduled `started_at`
+must carry a UTC offset; `validate_plan` rejects an unreadable `promoted_at`
+before `promote` touches anything. Instants are compared exactly, with the
+fraction parsed as a rational, because `datetime.fromisoformat` truncates past
+microseconds on 3.11+ and refuses them on 3.10. A malformed scheduled row fails
+closed. Receipts tied at the earliest instant are verified only if all prove the
+plan; otherwise the cause is reported as the full set, or `equal_earliest_conflict`
+when they disagree, and no single receipt is selected. Do not invent a run id or
+sequence tiebreak the receipt contract does not carry.

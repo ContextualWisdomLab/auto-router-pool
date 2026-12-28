@@ -31,6 +31,8 @@ class FakeClient:
 
 
 def row(name, identifier, **params):
+    if name in {"auto", "auto-classify", "auto-strix", "auto-advisor"}:
+        params.setdefault("complexity_router_config", {"tiers": {}})
     return {
         "model_name": name,
         "litellm_params": params,
@@ -513,10 +515,6 @@ class RouterCooldownTest(unittest.TestCase):
         )
         self.assertEqual(result["would_change"], ["r1"])
         self.assertEqual([call for call in client.calls if call[0] == "PATCH"], [])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class CooldownCapTest(unittest.TestCase):
@@ -1018,3 +1016,7 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertEqual(len(changes), 1)
         self.assertEqual(legacy_router["model_info"]["rpm"], 500)
         self.assertEqual(legacy_router["model_info"]["tpm"], 80000)
+
+
+if __name__ == "__main__":
+    unittest.main()

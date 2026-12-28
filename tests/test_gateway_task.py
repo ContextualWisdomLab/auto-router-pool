@@ -4,9 +4,9 @@ a real clone and a stubbed python interpreter.
 What is under test is the lock scoping rule:
 
 * the repository lock guards only the fast git sync (fetch + fast-forward),
-  never the long python task;
-* the lock is released before ``exec`` so fd 9 never survives into the python
-  process;
+  never the long unrecorded Python task;
+* for unrecorded runs, the lock is released before ``exec`` so fd 9 never
+  survives into the Python process;
 * a lock wait that fails reports the real holder (PID and command line) from
   /proc/locks instead of blaming "the checkout is being pulled".
 
@@ -97,9 +97,10 @@ class GatewayTaskTest(unittest.TestCase):
         )
 
     def test_long_task_releases_the_lock_so_sibling_enters_immediately(self):
-        # (a) The repository lock guards only the fast git sync. A holder that
-        # then runs a long python task releases the lock first, so a sibling
-        # entering its git-sync section is not starved for the full 120 s wait.
+        """An unrecorded long CLI leaves the repository lock free for siblings."""
+        # The repository lock guards only the fast git sync. A holder that then
+        # runs a long Python task releases the lock first, so a sibling entering
+        # its git-sync section is not starved for the full 120 s wait.
         self.set_stub("sleep 6")
         holder = self.start_wrapper()
         # Wait for the holder to pass the git sync, release the lock and enter
@@ -205,16 +206,15 @@ class GatewayTaskTest(unittest.TestCase):
         state_file = self.work / "state.json"
         self.set_stub(
             "python3 -c '"
-            "import json,os;"
-            "p=os.environ[\"STATE_FILE\"];"
-            "doc={\"fingerprint\":\"x\",\"pid\":os.getpid()};"
-            "open(p+\".tmp\",\"w\").write(json.dumps(doc));"
-            "os.replace(p+\".tmp\",p);"
-            "print(\"wrote\",p);"
+            "import os;"
+            "from auto_router_pool.jsonstore import write_atomic;"
+            'doc={"fingerprint":"x","pid":os.getpid()};'
+            'raise SystemExit(not write_atomic(os.environ["STATE_FILE"], doc))'
             "'"
         )
-        r1 = self.start_wrapper(extra_env={"STATE_FILE": str(state_file)})
-        r2 = self.start_wrapper(extra_env={"STATE_FILE": str(state_file)})
+        env = {"STATE_FILE": str(state_file), "PYTHONPATH": str(SCRIPT.parents[1] / "src")}
+        r1 = self.start_wrapper(extra_env=env)
+        r2 = self.start_wrapper(extra_env=env)
         out1, err1 = r1.communicate(timeout=30)
         out2, err2 = r2.communicate(timeout=30)
         self.assertEqual(r1.returncode, 0, out1 + err1)
@@ -222,7 +222,7 @@ class GatewayTaskTest(unittest.TestCase):
         state = json.loads(state_file.read_text())
         self.assertIn("fingerprint", state)
         self.assertIn("pid", state)
-        self.assertFalse((self.work / "state.json.tmp").exists())
+        self.assertEqual(list(self.work.glob("state.json*.tmp")), [])
 
 
 if __name__ == "__main__":

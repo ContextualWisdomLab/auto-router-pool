@@ -190,10 +190,19 @@ class RouterRowTest(unittest.TestCase):
         # throttle routing for a reason no provider stated.
         self.assertEqual(limits.unknown([self.router()]), {})
 
-    def test_a_known_router_name_is_skipped_even_without_config(self):
+    def test_a_name_without_router_config_is_not_a_router(self):
         row = {"model_name": "auto", "litellm_params": {},
                "model_info": {"id": "router-id"}}
-        self.assertEqual(limits.unknown([row]), {})
+        self.assertEqual(limits.unknown([row]), {"auto": [row]})
+
+    def test_a_malformed_parameter_field_is_read_without_raising(self):
+        # A truthy non-dict litellm_params has no router configuration; only
+        # the name can still identify a router.
+        plain = {"model_name": "m", "litellm_params": "openai/m"}
+        label = {"model_name": "auto", "litellm_params": ["auto_router/x"]}
+        self.assertFalse(limits.is_router(plain))
+        self.assertTrue(limits.is_router(label))
+        self.assertFalse(limits.is_router("auto"))
 
 
 class ApplyTest(unittest.TestCase):
@@ -204,6 +213,21 @@ class ApplyTest(unittest.TestCase):
         def patch(self, path, body):
             self.patches.append((path, body))
             return {"ok": True}
+
+    def test_only_structural_routers_skip_stated_limit_raises(self):
+        configured = row("custom", "config-id", rpm=2)
+        configured["litellm_params"] = {"complexity_router_config": {"tiers": {}}}
+        routed = row("other", "route-id", rpm=2)
+        routed["litellm_params"] = {"model": "auto_router/other"}
+        leaf = row("auto", "leaf-id", rpm=2)
+        leaf["litellm_params"] = {"model": "openai/leaf"}
+        client = self.Client()
+        limits.apply_limits(
+            client, [configured, routed, leaf],
+            {name: {"rpm": 30, "turns": 100} for name in ("custom", "other", "auto")},
+            apply=True, measured_wins=True,
+        )
+        self.assertEqual([path for path, _ in client.patches], ["/model/leaf-id/update"])
 
     def test_a_preview_writes_nothing(self):
         client = self.Client()
@@ -264,6 +288,37 @@ class ApplyTest(unittest.TestCase):
         )
         self.assertEqual(client.patches, [])
         self.assertEqual(report["would_write"], [])
+
+    def test_uncounted_sample_is_not_proven_or_written(self):
+        client = self.Client()
+        rows = [row('a', 'id-1', rpm=1, tpm=5)]
+        fact = {'rpm': 10, 'tpm': 1200}
+        self.assertFalse(limits.capacity_measured(fact))
+        figure = limits.usable_capacity(rows, ['a'], measured={'a': fact})
+        self.assertEqual((figure['rpm'], figure['tpm']), (1, 5))
+        report = limits.apply_limits(client, rows, {'a': fact}, measured_wins=True)
+        self.assertEqual(report['would_write'], [])
+        self.assertEqual(client.patches, [])
+
+    def test_capacity_sample_gate_covers_bounds_and_invalid_counts(self):
+        threshold = limits.MIN_TURNS
+        for count, admitted in (
+            (None, False), (False, False), (float('nan'), False),
+            (float('inf'), False), (threshold - 1, False),
+            (threshold, True), (threshold + 1, True),
+        ):
+            with self.subTest(count=count):
+                fact = {'rpm': 10, 'turns': count}
+                self.assertEqual(limits.capacity_measured(fact), admitted)
+                report = limits.apply_limits(
+                    self.Client(), [row('a', 'id-1', rpm=1)], {'a': fact},
+                    measured_wins=True,
+                )
+                self.assertEqual(bool(report['would_write']), admitted)
+                figure = limits.usable_capacity(
+                    [row('a', 'id-1', rpm=1)], ['a'], measured={'a': fact},
+                )
+                self.assertEqual(figure['rpm'], 10 if admitted else 1)
 
     def test_a_thin_sample_is_not_written(self):
         # Three turns say the endpoint was called, not how fast it can go.

@@ -17,6 +17,7 @@ CHAT = "/v1/chat/completions"
 EMBEDDINGS = "/v1/embeddings"
 IMAGES = "/v1/images/generations"
 VIDEOS = "/v1/videos/generations"
+AUDIO_TRANSCRIPTIONS = "/v1/audio/transcriptions"
 
 # Effort rungs in the order the router spells them, and the per-rung capability
 # flag LiteLLM's price map uses. ``medium`` and ``high`` are the rungs every
@@ -37,6 +38,7 @@ MODE_ENDPOINTS = {
     "image": (IMAGES,),
     "video_generation": (VIDEOS,),
     "video": (VIDEOS,),
+    "audio_transcription": (AUDIO_TRANSCRIPTIONS,),
 }
 
 
@@ -52,9 +54,22 @@ def _strings(value) -> list[str]:
 def _endpoints(source: dict) -> list[str]:
     """Endpoints a catalogue row names, keeping only the ones this router uses."""
     stated = [item for item in _strings(source.get("supported_endpoints"))]
-    known = (CHAT, EMBEDDINGS, IMAGES, VIDEOS)
-    found = [item for item in stated if item in known]
+    known = (CHAT, "/v1/responses", EMBEDDINGS, IMAGES, VIDEOS, AUDIO_TRANSCRIPTIONS)
+    # A media-mode row (image, video, embedding, transcription) that also names
+    # the Responses route is still that media deployment: keeping the chat route
+    # would chat-admit it and drop the endpoint its mode implies.
+    implied = MODE_ENDPOINTS.get(str(source.get("mode") or "").lower(), ())
+    media = bool(implied) and CHAT not in implied
+    found = [
+        item for item in stated
+        if item in known and not (media and item == "/v1/responses")
+    ]
     if found:
+        # Consumers look chat rows up by the chat route, so a chat-mode row that
+        # names only the Responses route keeps the route its mode implies.
+        if (CHAT not in found and "/v1/responses" in found
+                and str(source.get("mode") or "").lower() == "chat"):
+            return [CHAT, *found]
         return found
     mode = str(source.get("mode") or "").lower()
     if mode in MODE_ENDPOINTS:
@@ -90,6 +105,30 @@ def _efforts(source: dict) -> list[str]:
         if source.get(flag) is True:
             rungs.append(rung)
     return [rung for rung in EFFORT_ORDER if rung in rungs]
+
+
+def mode_for_endpoint(endpoint: str) -> str | None:
+    """The registered mode implied by one supported API endpoint."""
+    for mode, endpoints in MODE_ENDPOINTS.items():
+        if endpoint in endpoints:
+            return mode
+    return None
+
+
+def chat_admitted(info: dict | None) -> bool:
+    """Whether a registered row may receive a chat turn at all.
+
+    A row that declares its endpoints and names no chat route (``chat/completions``
+    or ``responses``) is a transcription, speech or media deployment whatever its
+    ``mode`` says: the provider answers ``does not serve chat`` on every turn. A row
+    with no declared endpoints is not proof either way and stays admitted, so the
+    probe can still measure it.
+    """
+    stated = (info or {}).get("supported_endpoints")
+    if not isinstance(stated, list) or not stated:
+        return True
+    declared = {str(item).lower() for item in stated}
+    return CHAT in declared or "/v1/responses" in declared
 
 
 def from_catalogues(entry: dict | None, price_entry: dict | None = None) -> dict:

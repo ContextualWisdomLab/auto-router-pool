@@ -8,9 +8,12 @@ from auto_router_pool import live
 
 def row(name, blocked=False, window=500000, mode=None):
     info = {"blocked": blocked, "max_input_tokens": window}
+    params = {}
     if mode:
         info["mode"] = mode
-    return {"model_name": name, "model_info": info}
+    if name in {"auto", "auto-classify"}:
+        params["complexity_router_config"] = {"tiers": {}}
+    return {"model_name": name, "model_info": info, "litellm_params": params}
 
 
 def router(solvers, tier="SIMPLE"):
@@ -277,6 +280,27 @@ class SanitizeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             live.sanitize(rows, {"fallbacks": [{"gpt-6.2-sol": ["grok-4.7"]}]}, PRICES)
 
+    def test_bans_are_excluded_from_terminals_and_fallback_targets(self):
+        rows = [
+            router(["gpt-6.2-sol"]),
+            row("gpt-6.2-sol"),
+            row("gemini-3.8-flash"),
+            row("claude-sonnet-5-5"),
+            row("banned-terminal"),
+            row("banned-neighbor"),
+        ]
+        settings = {"fallbacks": [
+            {"gpt-6.2-sol": ["banned-neighbor", "claude-sonnet-5-5"]},
+        ]}
+        result = live.sanitize(
+            rows, settings, PRICES,
+            banned={"banned-terminal", "banned-neighbor"},
+        )
+        graph = live.edges_from(result["fallbacks"])
+        self.assertNotIn("banned-terminal", result["terminals"].values())
+        self.assertNotIn("banned-neighbor", graph["gpt-6.2-sol"])
+        self.assertNotIn(result["terminal"], {"banned-terminal", "banned-neighbor"})
+
 
 class CrossFamilyTest(unittest.TestCase):
     """A fallback may not change the API family it was written for."""
@@ -289,6 +313,34 @@ class CrossFamilyTest(unittest.TestCase):
             row("img-a", window=0, mode="image_generation"),
             row("img-b", window=0, mode="image_generation"),
         ]
+
+    def test_a_mixed_deployment_group_is_not_a_text_fallback(self):
+        rows = [router(["chat", "mixed"]), row("chat"), row("mixed"),
+                row("mixed", mode="video_generation")]
+        self.assertEqual(live.group_kinds(rows)["mixed"], "mixed")
+        self.assertEqual(live.tier_handoffs(rows), {})
+
+    def test_chat_and_responses_groups_keep_their_tier_handoff(self):
+        # Both deployments answer a text turn, so the group is text and the
+        # A -> B failover is kept (in either deployment order); a live video
+        # sibling still makes the group unresolved.
+        for order in (("chat", "responses"), ("responses", "chat")):
+            rows = [router(["a", "b"])]
+            for name in ("a", "b"):
+                rows += [row(name, mode=mode) for mode in order]
+            self.assertEqual(live.group_kinds(rows)["a"], "chat")
+            self.assertEqual(live.tier_handoffs(rows), {"a": ["b"]})
+        rows = [router(["a", "b"]), row("a"), row("a", mode="responses"),
+                row("a", mode="video_generation"), row("b")]
+        self.assertEqual(live.group_kinds(rows)["a"], "mixed")
+        self.assertEqual(live.tier_handoffs(rows), {})
+
+    def test_fully_blocked_video_group_preserves_video_family(self):
+        rows = [
+            row("vid-only", window=0, mode="video_generation", blocked=True),
+            row("chat-live"),
+        ]
+        self.assertEqual(live.group_kinds(rows)["vid-only"], "video")
 
     def test_a_mixed_tier_never_bridges_families(self):
         tiers = {"model_name": "auto", "model_info": {},
@@ -521,6 +573,55 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertEqual(probed, ["g1", "m1"])
         self.assertEqual(skipped, ["gpt-6-luna"])
         self.assertEqual(result["terminal"], "gemini-3.8-flash")
+
+
+class SeedUnblockTest(unittest.TestCase):
+    def test_manual_block_marker_survives_missing_ban_list(self):
+        deployment = row("alpha", blocked=True)
+        deployment["model_info"]["id"] = "a"
+        deployment["model_info"]["auto_pool_manual_block"] = True
+
+        class Client:
+            def post(self, *args):
+                raise AssertionError("manual block must not be cleared")
+
+        self.assertEqual(
+            live.seed_unblock(Client(), [deployment], {"alpha": "a"}, apply=True), []
+        )
+
+    def test_a_banned_seed_stays_blocked_and_its_neighbour_recovers(self):
+        rows = []
+        for name in ("alpha", "alpha-extra"):
+            deployment = row(name, blocked=True)
+            deployment["model_info"]["id"] = name
+            rows.append(deployment)
+        calls = []
+
+        class Client:
+            def post(self, path, body):
+                calls.append(path)
+                return {}
+
+        unblocked = live.seed_unblock(
+            Client(), rows, {"alpha": "alpha", "alpha-extra": "alpha-extra"},
+            banned={"alpha"}, apply=True,
+        )
+        self.assertEqual(unblocked, ["alpha-extra"])
+        self.assertEqual(calls, ["/model/alpha-extra/update"])
+
+    def test_a_seed_whose_upstream_identity_is_banned_stays_blocked(self):
+        deployment = row("alpha", blocked=True)
+        deployment["model_info"]["id"] = "a"
+        deployment["model_info"]["lmstudio_model_id"] = "org/foo"
+
+        class Client:
+            def post(self, *args):
+                raise AssertionError("an upstream-banned seed must not be unblocked")
+
+        self.assertEqual(
+            live.seed_unblock(Client(), [deployment], {"alpha": "a"}, banned={"foo"}, apply=True),
+            [],
+        )
 
 
 if __name__ == "__main__":

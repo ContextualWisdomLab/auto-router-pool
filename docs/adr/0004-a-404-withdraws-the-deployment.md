@@ -46,5 +46,16 @@ says the model might answer later; a 404 says this route does not exist.
 - A model that is temporarily 404 at the gateway (for example a bad route that
   an operator is about to fix) is removed after two probes; the removal ledger
   is the audit trail and the row can be re-registered deliberately.
-- The tool pass is the only place that performs this removal; discovery keeps
-  its own `remove_deployment` path for models it has just created.
+- Discovery uses a separate delete path for deployments it has just created.
+
+## Addendum — Discovery delete reports
+
+The gateway can accept a discovery delete while a replica still lists the
+same deployment. Counting that deployment as removed gives a false withdrawal
+report, including when the attempt to clear its pending removal fails.
+
+If the registry still lists the exact deployment, report the removal as
+unconfirmed before attempting to clear only that deployment's pending entry.
+If the save cannot be confirmed, report the affected deployment for
+reconciliation. Do not count it as removed or record a withdrawal from that
+read. Other pending entries stay in place.

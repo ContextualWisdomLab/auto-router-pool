@@ -18,14 +18,20 @@ import math
 from datetime import datetime, timezone
 from typing import Any, cast
 
-WINDOW_SECONDS = 60
-# A single busy minute can be a burst on a quiet group; three minutes of traffic
-# is the smallest sample that says the rate is repeatable.
-MIN_MINUTES = 3
+from . import policy
+
 SUCCESS = ("success", "successful")
-# A rate is only written when the sample can carry it: below this many turns the
-# reading is evidence of use, not of capacity.
-MIN_TURNS = 20
+
+
+def __getattr__(name: str) -> int:
+    """Keep the public limit names in sync with the current tick's policy."""
+    fields = {
+        "WINDOW_SECONDS": "capacity_bucket_seconds",
+        "MIN_MINUTES": "capacity_min_minutes", "MIN_TURNS": "capacity_min_turns",
+    }
+    if name not in fields:
+        raise AttributeError(name)
+    return getattr(policy.current(), fields[name])
 
 
 def _epoch(entry: dict) -> float | None:
@@ -79,7 +85,7 @@ def _windows() -> tuple[int, ...]:
     longer windows are what a provider actually enforces when it counts a minute
     of tokens, so the same rows are read at every length and every alignment.
     """
-    return (60, 120, 300)
+    return policy.current().capacity_windows_seconds
 
 
 def _session(entry: dict) -> str:
@@ -198,7 +204,7 @@ def _capacity(times: list[float], tokens: list[float]) -> tuple[int, int] | None
     return tpm, rpm
 
 
-def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, dict]:
+def _observed(entries, key, window_seconds: int | None, min_minutes: int | None) -> dict[str, dict]:
     """Capacity per ``key(entry)`` as the optimum of a small program.
 
     The measure is demand, so it is a lower bound on supply and must be read as
@@ -227,6 +233,10 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
     falling across a bucket boundary cannot lower the bound, which is why
     passing a different ``window_seconds`` cannot change the measured rate.
     """
+    if window_seconds is None:
+        window_seconds = policy.current().capacity_bucket_seconds
+    if min_minutes is None:
+        min_minutes = policy.current().capacity_min_minutes
     grouped: dict[str, list[tuple]] = {}
     for entry in entries or ():
         if str(entry.get("status") or "").lower() not in SUCCESS:
@@ -305,8 +315,8 @@ def _observed(entries, key, window_seconds: int, min_minutes: int) -> dict[str, 
     return limits
 
 
-def observed_limits(entries, window_seconds: int = WINDOW_SECONDS,
-                    min_minutes: int = MIN_MINUTES) -> dict[str, dict]:
+def observed_limits(entries, window_seconds: int | None = None,
+                    min_minutes: int | None = None) -> dict[str, dict]:
     """``{model_group: {"rpm": n, "tpm": n, "minutes": n}}`` from real traffic.
 
     A group's figure is the sum over its deployments, so it describes the group
@@ -317,8 +327,8 @@ def observed_limits(entries, window_seconds: int = WINDOW_SECONDS,
                      window_seconds, min_minutes)
 
 
-def observed_deployment_limits(entries, window_seconds: int = WINDOW_SECONDS,
-                               min_minutes: int = MIN_MINUTES) -> dict[str, dict]:
+def observed_deployment_limits(entries, window_seconds: int | None = None,
+                               min_minutes: int | None = None) -> dict[str, dict]:
     """The same measurement keyed by deployment id.
 
     Spend rows name the deployment that served the call, so a group with two
@@ -361,11 +371,18 @@ def is_router(row: dict) -> bool:
     """
     from .tiers import ROUTERS
 
+    if not isinstance(row, dict):
+        return False
     params = row.get("litellm_params") or {}
+    if not isinstance(params, dict):
+        # A malformed parameter field carries no router configuration to
+        # judge structurally; only then does a known router label decide.
+        # A well-formed deployment that merely shares a router name is a
+        # deployment (ADR 0018: detect router rows structurally).
+        return row.get("model_name") in ROUTERS
     model = str(params.get("model") or "")
     return (
-        row.get("model_name") in ROUTERS
-        or isinstance(params.get("complexity_router_config"), dict)
+        isinstance(params.get("complexity_router_config"), dict)
         or model.startswith("auto_router/")
     )
 
@@ -376,6 +393,156 @@ def router_names(rows) -> set[str]:
         str(row["model_name"])
         for row in (rows or ())
         if isinstance(row, dict) and is_router(row) and row.get("model_name")
+    }
+
+
+def _allowance_key(row: dict) -> tuple[str, str]:
+    """Which provider allowance a deployment draws on.
+
+    Two deployments that send the same upstream model through the same
+    credential (or, without a named credential, the same endpoint) share one
+    key-level rate limit, so their stated rates are the same allowance written
+    twice, not two allowances. Different credentials or different upstream
+    models are separate allowances. If neither identifier exists, do not
+    deduplicate unrelated deployments of the same upstream model.
+    """
+    params = row.get("litellm_params") or {}
+    credential = str(
+        params.get("litellm_credential_name") or params.get("api_base") or ""
+    )
+    if not credential:
+        identity = (row.get("model_info") or {}).get("id")
+        if identity:
+            return "", str(identity)
+    return credential, str(params.get("model") or row.get("model_name") or "")
+
+
+def capacity_measured(fact) -> bool:
+    """Require a finite sample count before treating logged throughput as capacity."""
+    if not isinstance(fact, dict) or not (fact.get("tpm") or fact.get("rpm")):
+        return False
+    turns = fact.get("turns")
+    return (
+        type(turns) in (int, float) and math.isfinite(turns)
+        and turns >= policy.current().capacity_min_turns
+    )
+
+
+def _rate(value) -> float:
+    """A rate must be finite and positive to prove any capacity."""
+    if type(value) in (int, float) and math.isfinite(value) and value > 0:
+        return float(value)
+    return 0.0
+
+
+def _group_residual(bounds: list[tuple[set, float]]) -> float:
+    """Minimum extra capacity proving all residual group readings simultaneously.
+
+    Minimise sum(x[k]) over nonnegative integer allowance increments subject
+    to sum(x[k] for k in group) >= residual[group]. Independent groups add
+    directly. Shared keys require a joint solve, not a sum of overlapping logs.
+    """
+    if not bounds:
+        return 0.0
+    keys = sorted(set().union(*(group for group, _ in bounds)))
+    if len(keys) == sum(len(group) for group, _ in bounds):
+        return sum(amount for _, amount in bounds)
+    from .optimize import _solver
+
+    solver = _solver()
+    if solver is None:
+        raise RuntimeError("capacity_solver_failed:shared_allowances")
+    milp, _, LinearConstraint = solver
+    result = milp(
+        c=[1.0] * len(keys), integrality=1,
+        constraints=LinearConstraint(
+            [[int(key in group) for key in keys] for group, _ in bounds],
+            [amount for _, amount in bounds], math.inf,
+        ),
+    )
+    if not result.success or result.fun is None:
+        raise RuntimeError("capacity_solver_failed:shared_allowances")
+    return round(result.fun)
+
+
+def usable_capacity(rows, groups, headroom: float | None = None, *,
+                    measured: dict | None = None, deployments: dict | None = None) -> dict:
+    """Total RPM and TPM a router can plan on over the groups it dispatches to.
+
+    Each live allowance contributes its largest proven rate once. For an
+    individual deployment take the smaller positive ceiling from model_info
+    and litellm_params, raised only by its own measured lower bound. An
+    all-live group's measured throughput is also a lower bound on the *sum*
+    of its allowances; never copy that total to siblings or transfer a blocked
+    deployment's throughput to a survivor. A group measurement alone cannot
+    identify which of several allowances served the traffic, so their individual
+    rows remain unmeasured. These figures never set registry limits.
+    ``headroom`` (``policy.capacity_headroom``) scales the total and rounds
+    down, because a planning figure above a proven rate is a self-inflicted 429.
+    """
+    headroom = policy.current().capacity_headroom if headroom is None else float(headroom)
+    wanted = set(groups or ())
+    best: dict[tuple[str, str], dict[str, float]] = {}
+    unmeasured: list[str] = []
+    blocked: list[str] = []
+    held_groups = set()
+    by_group: dict[str, set[tuple[str, str]]] = {}
+    live = []
+    for row in rows or ():
+        if not isinstance(row, dict) or row.get("model_name") not in wanted or is_router(row):
+            continue
+        name = row["model_name"]
+        info = row.get("model_info") or {}
+        params = row.get("litellm_params") or {}
+        identity = str(info.get("id") or name)
+        if info.get("blocked") or params.get("blocked"):
+            blocked.append(identity)
+            held_groups.add(name)
+            continue
+        key = _allowance_key(row)
+        by_group.setdefault(name, set()).add(key)
+        live.append((name, identity, key, info, params))
+
+    groups_measured = {
+        name: fact for name in by_group if name not in held_groups
+        and capacity_measured(fact := (measured or {}).get(name))
+    }
+    for name, identity, key, info, params in live:
+        own = (deployments or {}).get(identity, {}) if info.get("id") else {}
+        if not capacity_measured(own):
+            own = {}
+        group = groups_measured.get(name, {}) if len(by_group[name]) == 1 else {}
+        rated = False
+        for field in ("rpm", "tpm"):
+            stated = (_rate(info.get(field)), _rate(params.get(field)))
+            rate = max(
+                min((value for value in stated if value), default=0.0),
+                _rate(own.get(field)), _rate(group.get(field)),
+            )
+            if rate:
+                rated = True
+                slot = best.setdefault(key, {"rpm": 0.0, "tpm": 0.0})
+                slot[field] = max(slot[field], rate)
+        if not rated:
+            unmeasured.append(identity)
+
+    total = {}
+    for field in ("rpm", "tpm"):
+        residuals = []
+        for name, fact in groups_measured.items():
+            keys = by_group[name]
+            known = sum(best.get(key, {}).get(field, 0.0) for key in keys)
+            observed = _rate(fact.get(field))
+            if observed > known:
+                residuals.append((keys, observed - known))
+        total[field] = sum(slot[field] for slot in best.values()) + _group_residual(residuals)
+    return {
+        "rpm": int(math.floor(total["rpm"] * headroom)),
+        "tpm": int(math.floor(total["tpm"] * headroom)),
+        "allowances": len(best),
+        "blocked": sorted(blocked),
+        "unmeasured": sorted(unmeasured),
+        "headroom": headroom,
     }
 
 
@@ -456,10 +623,9 @@ def apply_limits(client, rows, limits: dict, apply: bool = False,
                 # from a group-level split without per-deployment evidence.
                 continue
             fields, previous = {}, {}
-            turns = source.get("turns")
-            # A rate read from one or two requests says the endpoint was called,
-            # not how fast it can go.
-            if not isinstance(turns, (int, float)) or turns < MIN_TURNS:
+            # A rate without a finite, sufficiently large sample is evidence of
+            # use, not of capacity. Apply the same gate as the role and tier solves.
+            if not capacity_measured(source):
                 continue
             for field in ("rpm", "tpm"):
                 measured = source.get(field)

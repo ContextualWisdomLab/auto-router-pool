@@ -182,3 +182,7 @@ class StoredCredentialDiscoveryTest(unittest.TestCase):
             discover_model_ids("credential", BASE, runner=runner)
 
         self.assertNotIn("secret upstream response", str(runner.call_args))
+
+
+if __name__ == "__main__":
+    unittest.main()

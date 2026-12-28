@@ -25,6 +25,7 @@ import urllib.request
 
 from . import catalog
 from . import client as client_mod
+from . import operator_bans
 from . import pricing
 from . import retirements
 
@@ -246,7 +247,15 @@ def retired_names(home: Path) -> set[str]:
     return retirements.retired_now(home)
 
 
-def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = None):
+def _model_banned(banned, upstream, public=None):
+    """Match the upstream id, its public tail, or the actual allocated name."""
+    if not banned:
+        return False
+    return (operator_bans.upstream_banned(banned, upstream) or public in banned
+            or (public and catalog.strip_routing_suffix(public) in banned))
+
+
+def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = None, banned=None):
     """Price-verified public bases, and everything rejected with a reason."""
     if not isinstance(prices, dict):
         raise ValueError("expected a pricing dictionary")
@@ -265,6 +274,9 @@ def cursor_matches(catalog_payload, prices: dict, retired: set[str] | None = Non
     for row in rows_from(catalog_payload):
         upstream = row["id"]
         public = upstream.removeprefix("cursor-")
+        if _model_banned(banned, upstream, public):
+            audit.append({"upstream": upstream, "reason": "banned"})
+            continue
         if public in retired:
             audit.append({"upstream": upstream, "reason": "retired non-current commercial model"})
             continue
@@ -562,7 +574,7 @@ def cursor_retirement(catalog_payload, existing, state, api, save, evidence=None
 
 
 def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
-                     evidence=None) -> dict:
+                     evidence=None, banned=None) -> dict:
     """Reconcile bridge models using only the gateway's saved credential."""
     from .stored_credentials import discover_model_ids
 
@@ -578,7 +590,7 @@ def sync_cursor_chat(client, home: Path, rows: list[dict], apply: bool = False,
                                      container=litellm_container())
     catalog_payload = {"data": [{"id": identifier} for identifier in identifiers]}
     prices = request(PRICE_URL)
-    approved, audit = cursor_matches(catalog_payload, prices, retired_names(home))
+    approved, audit = cursor_matches(catalog_payload, prices, retired_names(home), banned=banned)
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "discovered": len(rows_from(catalog_payload)),
@@ -690,7 +702,7 @@ def anthropic_catalog() -> list[dict]:
     return models
 
 
-def plan_anthropic(models, existing, prices, retired):
+def plan_anthropic(models, existing, prices, retired, banned=None):
     """Plan active official routes while preserving manual deployments and enforcing ownership caps."""
     if not isinstance(existing, list):
         raise ValueError("invalid registry or registry exceeds its ceiling")
@@ -707,7 +719,7 @@ def plan_anthropic(models, existing, prices, retired):
         if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError("invalid or duplicate Anthropic model id")
         seen.add(identifier)
-        if model.get("lifecycle") != "active" or identifier in retired:
+        if model.get("lifecycle") != "active" or identifier in retired or _model_banned(banned, identifier):
             continue
         limits = {}
         for source, target in (("max_input_tokens", "max_input_tokens"), ("max_tokens", "max_output_tokens")):
@@ -775,7 +787,7 @@ def plan_anthropic(models, existing, prices, retired):
     return planned
 
 
-def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False) -> dict:
+def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bool = False, banned=None) -> dict:
     """Record lifecycle notices, preview official routes and optionally create or update them."""
     models = anthropic_catalog()
     # The official list carries ``lifecycle`` and ``deprecated_at``: the notice
@@ -793,7 +805,7 @@ def sync_anthropic(client, home: Path, rows: list[dict], prices: dict, apply: bo
         }])
     except (OSError, ValueError) as error:
         notices = {"error": str(error)[:160]}
-    planned = plan_anthropic(models, rows, prices, retired_names(home))
+    planned = plan_anthropic(models, rows, prices, retired_names(home), banned=banned)
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "catalog_models": len(models),
@@ -1057,12 +1069,13 @@ def cliproxy_sibling_info(existing, public_model=None):
 
 def plan_cliproxy_route(
     existing, upstream, *, api_base=None, credentials=None, public_model=None,
-    provider_override=None,
+    provider_override=None, banned=None,
 ):
     """Plan an operator-configured route only when its credential is verified.
 
     LiteLLM's saved credential is the identity authority. Transport and provider
     must be bound by explicit operator configuration or trusted existing data.
+    An operator-banned upstream or public name plans nothing (``"banned"``).
     """
     if not isinstance(existing, list) or len(existing) > CLIPROXY_ROUTE_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
@@ -1073,6 +1086,8 @@ def plan_cliproxy_route(
     )
     if not public_model:
         raise ValueError("CLIProxyAPI public model is not configured")
+    if upstream is not None and _model_banned(banned, upstream, public_model):
+        return "banned", None
     credential_rows = [
         item for item in credentials or ()
         if isinstance(item, dict)
@@ -1192,7 +1207,7 @@ def plan_cliproxy_route(
     return ("unchanged" if same_route and same_info else "update"), body
 
 
-def sync_cliproxy_route(client, home: Path, rows: list[dict], apply: bool = False) -> dict:
+def sync_cliproxy_route(client, home: Path, rows: list[dict], apply: bool = False, banned=None) -> dict:
     """Sync the operator-configured route through its stored credential."""
     public_model, upstreams, base, provider = _cliproxy_settings()
     if not public_model or not upstreams:
@@ -1233,7 +1248,7 @@ def sync_cliproxy_route(client, home: Path, rows: list[dict], apply: bool = Fals
     upstream = choose_cliproxy_upstream(found, upstreams)
     action, body = plan_cliproxy_route(
         rows, upstream, api_base=base, credentials=credentials,
-        public_model=public_model, provider_override=provider,
+        public_model=public_model, provider_override=provider, banned=banned,
     )
     if action == CLIPROXY_CREDENTIAL_UNAVAILABLE:
         return {"skipped": "credential_missing_or_ambiguous"}
@@ -1474,6 +1489,35 @@ def lmstudio_public_name(upstream_id: str, colliding_tails: set[str]) -> str:
     return tail
 
 
+def _identity_name(upstream_id: str, occupied: set[str], namespace: str) -> str:
+    """Escape the full upstream id when a public tail is already occupied.
+
+    Only ASCII lowercase and digits are kept verbatim: an uppercase letter is
+    escaped too, so the generated name survives a later lowercase
+    normalization (``case_normalize_pass``) without two distinct upstream ids
+    merging into one group.
+    """
+    encoded = "".join(
+        char if char in "abcdefghijklmnopqrstuvwxyz0123456789" else f"_{ord(char):x}_"
+        for char in upstream_id
+    )
+    candidate = f"{namespace}-{encoded}"
+    if candidate in occupied or catalog.strip_routing_suffix(candidate) != candidate:
+        raise ValueError(f"{namespace} public identity collision for {upstream_id}")
+    return candidate
+
+
+def lmstudio_identity_name(upstream_id: str, occupied: set[str]) -> str:
+    """A collision-free name from the upstream id, not a numeric counter.
+
+    Escaping each non-alphanumeric character preserves the entire model id and
+    cannot collide with another upstream path whose slashless spelling happens
+    to match. The prefix names the local transport, not a model provider; it
+    is present only when the plain and slashless names are already occupied.
+    """
+    return _identity_name(upstream_id, occupied, "lmstudio")
+
+
 def lmstudio_mode(model: dict) -> str | None:
     """The serving mode LM Studio advertises, when it can be trusted.
 
@@ -1501,7 +1545,7 @@ def lmstudio_mode(model: dict) -> str | None:
 
 def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
                   prices: dict | None = None,
-                  credential: str = LMSTUDIO_CREDENTIAL) -> list[tuple[str, dict]]:
+                  credential: str = LMSTUDIO_CREDENTIAL, banned=None) -> list[tuple[str, dict]]:
     """Plan deployments for advertised models whose serving mode can be determined."""
     if not isinstance(existing, list) or len(existing) > LMSTUDIO_MAX:
         raise ValueError("invalid registry or registry exceeds its ceiling")
@@ -1607,8 +1651,14 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             continue
         is_embedding = mode == "embedding"
 
+        if _model_banned(banned, upstream_id, previous["model_name"] if previous else None):
+            continue
         if previous:
-            public = catalog.strip_routing_suffix(previous["model_name"])
+            # Keep the registration's existing public name: re-stripping it
+            # through strip_routing_suffix would turn 'lmstudio-nim' back into
+            # 'lmstudio' and drift every re-plan of this model away from the
+            # name the registry already owns.
+            public = previous["model_name"]
         else:
             if "lm_studio/" + upstream_id in manual_routes:
                 continue
@@ -1632,15 +1682,27 @@ def plan_lmstudio(models: list[dict], existing: list[dict], api_base: str,
             collision = collision or bool(manual)
             public = preferred
             # The plain tail may deliberately join another provider's group.
-            # Never append a numeric counter (-2/-3): disambiguate colliding
-            # upstream paths with ``__`` (matching credential auto-sync) and
-            # an operation qualifier only if a mode conflict remains.
             if collision or (occupants and preferred != upstream_id.rsplit("/", 1)[-1]):
-                public = catalog.strip_routing_suffix(upstream_id.replace("/", "-"))
-                if public in by_name or public in allocated:
-                    public = catalog.strip_routing_suffix(upstream_id.replace("/", "__"))
-                if public in by_name or public in allocated:
-                    public = f"{public}-{mode.replace('_', '-')}"
+                if "/" in upstream_id:
+                    public = upstream_id.replace("/", "-")
+                    if catalog.strip_routing_suffix(public) != public:
+                        public = upstream_id.replace("/", "__")
+                else:
+                    public = "lmstudio__" + upstream_id
+                # A qualifier can still end in a provider suffix (org__foo-nim).
+                # Escape the full identity rather than publish a different group.
+                if (public in by_name or public in allocated
+                        or catalog.strip_routing_suffix(public) != public):
+                    try:
+                        public = _identity_name(
+                            upstream_id, set(by_name) | allocated, "lmstudio"
+                        )
+                    except ValueError as error:
+                        planned.append(("error", {"model_name": preferred,
+                                                  "detail": str(error)}))
+                        continue
+            if _model_banned(banned, upstream_id, public):
+                continue
             allocated.add(public)
         same = by_name.get(public, [])
 
@@ -1743,15 +1805,15 @@ def lmstudio_credentials() -> tuple[str, ...]:
 
 
 def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = None,
-                  apply: bool = False, credential: str | None = None) -> dict:
+                  apply: bool = False, credential: str | None = None, banned=None) -> dict:
     """Sync every configured LM Studio credential (one endpoint per credential)."""
     if credential:
-        return _sync_lmstudio(client, home, rows, prices, apply, credential)
+        return _sync_lmstudio(client, home, rows, prices, apply, credential, banned=banned)
     names = lmstudio_credentials()
     reports: dict[str, dict] = {}
     for name in names:
         try:
-            reports[name] = _sync_lmstudio(client, home, rows, prices, apply, name)
+            reports[name] = _sync_lmstudio(client, home, rows, prices, apply, name, banned=banned)
         except (OSError, RuntimeError, ValueError) as error:
             if len(names) == 1:
                 raise
@@ -1775,10 +1837,10 @@ def sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None = No
 
 
 def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
-                   apply: bool, credential: str) -> dict:
+                   apply: bool, credential: str, banned=None) -> dict:
     """Discover models on one LM Studio endpoint and register missing ones."""
     api_base, models = lmstudio_catalog(credential=credential)
-    planned = plan_lmstudio(models, rows, api_base, prices=prices, credential=credential)
+    planned = plan_lmstudio(models, rows, api_base, prices=prices, credential=credential, banned=banned)
     report = {
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "api_base": api_base,
@@ -1791,13 +1853,27 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         "models": [body["model_name"] for _, body in planned],
         "deleted": [body for action, body in planned if action == "delete"],
     }
+    # A plan-stage name collision refuses one model before anything is written,
+    # so the caller must see it whether or not this run applies; the apply loop
+    # below adds only failures that happened while writing.
+    failures: list[dict] = [
+        # The isolated refusal of one ambiguous model, planned above.
+        {
+            "action": "create", "model": (body or {}).get("model_name"),
+            "detail": str((body or {}).get("detail") or "identity_collision"),
+        }
+        for action, body in planned
+        if action == "error"
+    ]
     atomic(home / "lmstudio-sync-preview.json", [{"action": action, **body} for action, body in planned])
     if apply:
         created = updated = deleted = 0
         # One refused route must not keep the endpoint's other models out of the
         # registry: collect the failures and carry on with the independent ones.
-        failures: list[dict] = []
         for action, body in planned:
+            if action == "error":
+                # Already recorded above, before anything was written.
+                continue
             if action == "delete":
                 result = client.post("/model/delete", {"id": body["deployment"]})
                 status = result.get("error_status")
@@ -1830,8 +1906,8 @@ def _sync_lmstudio(client, home: Path, rows: list[dict], prices: dict | None,
         report["created"] = created
         report["updated"] = updated
         report["deleted_count"] = deleted
-        if failures:
-            report["failed"] = failures
+    if failures:
+        report["failed"] = failures
     atomic(home / "lmstudio-sync-report.json", report)
     return report
 
@@ -2533,6 +2609,7 @@ def plan_credential_models(
     prices: dict | None = None,
     retired: set[str] | None = None,
     skip_ids: set[str] | None = None,
+    banned: set[str] | None = None,
     max_per_credential: int = CREDENTIAL_PER_CAP,
 ) -> list[tuple[str, dict]]:
     """Plan LiteLLM deployments for eligible models discovered on a credential."""
@@ -2541,6 +2618,7 @@ def plan_credential_models(
     prices = prices or {}
     retired = retired or set()
     skip_ids = skip_ids or set()
+    banned = banned or set()
     prefix, custom_provider, effective_base = credential_transport(provider, api_base)
 
     all_ids = {
@@ -2578,16 +2656,15 @@ def plan_credential_models(
         mode = str(model.get("mode") or "chat").lower()
         if not credential_model_eligible(uid, mode, retired, all_ids, provider=provider):
             continue
-        if uid in manual_ids:
+        tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
+        if uid in manual_ids or uid in banned or tail in banned:
             continue
         seen_ids.add(uid)
-        tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
         tail_stems.setdefault(tail, set()).add(uid.split(":", 1)[0])
         candidates.append({**model, "id": uid, "mode": mode})
 
-    # Prefer chat models ahead of embeddings, sorted deterministically, bounded by cap.
+    # Prefer chat models ahead of embeddings, sorted deterministically.
     candidates.sort(key=lambda item: (0 if item["mode"] == "chat" else 1, item["id"]))
-    candidates = candidates[:max_per_credential]
     # Different vendors sharing a tail need a vendor-prefixed group; a paid
     # route and its own ``:free``/tagged variants are one tail, one group.
     colliding_tails = {t for t, stems in tail_stems.items() if len(stems) > 1}
@@ -2640,7 +2717,13 @@ def plan_credential_models(
     planned_orders: dict[str, int] = {}
     allocated: dict[str, str] = {}
     creates = 0
+    # A banned public name is only known after disambiguation, so the cap is
+    # counted here and a banned model hands its slot to the next candidate.
+    slots = max_per_credential
     for model in candidates:
+        if slots <= 0:
+            break
+        slots -= 1
         uid = model["id"]
         mode = model["mode"]
         tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
@@ -2652,6 +2735,9 @@ def plan_credential_models(
             raise ValueError(f"ambiguous auto-synced route for {credential}/{uid}")
         previous = owned[0] if owned else None
         if previous:
+            if previous["model_name"] in banned:
+                slots += 1
+                continue
             public = catalog.strip_routing_suffix(previous["model_name"])
         else:
             if any(
@@ -2677,6 +2763,11 @@ def plan_credential_models(
                 if not qualified or (qualified in by_name and qualified not in owned_names):
                     continue
                 public = qualified
+        # The ban applies to the final public name, after any disambiguation.
+        if public in banned:
+            slots += 1
+            continue
+        if not previous:
             allocated[public] = stem_id
         same = by_name.get(public, [])
 
@@ -2782,9 +2873,11 @@ def sync_unused_credentials(
     probe=None,
     discover=None,
     now: float | None = None,
+    banned: set[str] | None = None,
 ) -> dict:
     """Discover and register usable models for unused LiteLLM credentials."""
     prices = prices or {}
+    banned = banned or set()
     now_ts = time.time() if now is None else float(now)
     creds_resp = client.get("/credentials")
     if creds_resp.get("error_status") is not None:
@@ -2874,7 +2967,7 @@ def sync_unused_credentials(
         try:
             planned = plan_credential_models(
                 cred_name, provider, api_base, models, working_rows,
-                prices=prices, retired=retired, skip_ids=set(),
+                prices=prices, retired=retired, skip_ids=set(), banned=banned,
             )
         except ValueError as exc:
             per_credential[cred_name] = {"provider": provider, "error": str(exc)}
@@ -3030,7 +3123,7 @@ def _openrouter_credential(rows: list[dict]) -> str | None:
 
 
 def plan_openrouter_stealth(payload, rows: list[dict],
-                            today: str | None = None) -> list[tuple[str, dict | None]]:
+                            today: str | None = None, banned=None) -> list[tuple[str, dict | None]]:
     """Plan add/update/remove for OpenRouter's anonymous model listings.
 
     Stealth models are ordinary OpenRouter chat routes under the ``stealth/``
@@ -3070,12 +3163,14 @@ def plan_openrouter_stealth(payload, rows: list[dict],
     actions: list[tuple[str, dict | None]] = []
     taken = {str(row.get("model_name")) for row in rows}
     for mid, model in sorted(stealth.items()):
+        previous = owned.get(mid)
+        if _model_banned(banned, mid, previous.get("model_name") if previous else None):
+            continue
         info, costs = _stealth_card(model)
         expiry = info.get(STEALTH_EXPIRY_FIELD)
         # ``expiration_date`` is the date *after which* the listing may be
         # removed, so it is still callable on that date.
         expired = isinstance(expiry, str) and expiry and expiry < today
-        previous = owned.get(mid)
         if expired:
             if previous is not None:
                 actions.append(("remove", previous))
@@ -3083,10 +3178,24 @@ def plan_openrouter_stealth(payload, rows: list[dict],
         if previous is None:
             tail = str(mid).rsplit("/", 1)[-1]
             public = catalog.strip_routing_suffix(tail)
-            base, number = public, 2
-            while public in taken:
-                public = f"{base}-{number}"
-                number += 1
+            # A ban on the plain tail holds even when an existing group has
+            # taken that spelling and the model would get a qualified name.
+            if _model_banned(banned, mid, public):
+                continue
+            if public in taken:
+                # The existing group owns its public spelling. A new stealth
+                # deployment uses the full upstream id, not a counter or a
+                # provider suffix that would make the same model appear scored.
+                # One ambiguous model is refused, not the whole catalogue: the
+                # other models' plans and the withdrawals still apply.
+                try:
+                    public = _identity_name(mid, taken, "stealth")
+                except ValueError as error:
+                    actions.append(("error", {"model_name": tail,
+                                              "detail": str(error)}))
+                    continue
+            if _model_banned(banned, mid, public):
+                continue
             taken.add(public)
             create_params = {
                 "model": f"openrouter/{mid}",
@@ -3125,7 +3234,7 @@ def plan_openrouter_stealth(payload, rows: list[dict],
             params = allowed
             changed = True
         actions.append(("update" if changed else "unchanged",
-                        {"model_name": catalog.strip_routing_suffix(str(previous.get("model_name") or "")),
+                        {"model_name": str(previous.get("model_name") or ""),
                          "litellm_params": params, "model_info": merged}
                         if changed else None))
     for mid, row in sorted(owned.items()):
@@ -3183,10 +3292,10 @@ def _stealth_card(model: dict) -> tuple[dict, dict]:
 
 def sync_openrouter_stealth(client, home: Path, rows: list[dict],
                             apply: bool = False, fetch=None,
-                            now: str | None = None) -> dict:
+                            now: str | None = None, banned=None) -> dict:
     """Follow OpenRouter's stealth listings: add, refresh the card, remove."""
     payload = (fetch or request)(OPENROUTER_MODELS_URL)
-    actions = plan_openrouter_stealth(payload, rows, today=now)
+    actions = plan_openrouter_stealth(payload, rows, today=now, banned=banned)
     counts = {name: sum(1 for action, _ in actions if action == name)
               for name in ("create", "update", "unchanged", "remove")}
     report = {
@@ -3196,6 +3305,19 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         "created": 0, "updated": 0, "removed": 0,
         "errors": [],
     }
+    # A plan-stage identity collision refuses one model before anything is
+    # written, so the caller must see the refusal and its cause whether or not
+    # this run applies; the apply loop below adds only failures that happened
+    # while writing.
+    for action, body in actions:
+        if action == "error":
+            # One model whose public identity cannot be built must not abort
+            # the rest of the plan: the refusal is recorded and the other
+            # creates, updates and withdrawals still run.
+            report["errors"].append({
+                "action": "create", "model": (body or {}).get("model_name"),
+                "error": str((body or {}).get("detail") or "identity_collision"),
+            })
     if not apply:
         report["preview"] = [
             {"action": action,
@@ -3207,7 +3329,9 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
         atomic(home / "openrouter-stealth-report.json", report)
         return report
     for action, body in actions:
-        if action == "unchanged":
+        if action == "unchanged" or action == "error":
+            # Plan errors are already recorded above, before anything was
+            # written.
             continue
         if body is None:
             raise ValueError("catalogue action has no deployment payload")
@@ -3255,9 +3379,10 @@ def sync_openrouter_stealth(client, home: Path, rows: list[dict],
 
 
 def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
-             apply: bool = False) -> dict:
+             apply: bool = False, banned: set[str] | None = None) -> dict:
     """Run every provider catalogue, keeping one failure from hiding the rest."""
     prices = prices or {}
+    banned = banned or set()
 
     def stealth_sync():
         # A preceding LM Studio sync can register a name that this planner would
@@ -3269,7 +3394,7 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
             current = response.get("data")
             if response.get("error_status") is not None or not isinstance(current, list):
                 raise RuntimeError("could not refresh registry before stealth sync")
-        return sync_openrouter_stealth(client, home, current, apply)
+        return sync_openrouter_stealth(client, home, current, apply, banned=banned)
 
     def sync_general():
         """Refresh registry rows before reconciling credentials not owned by dedicated syncs."""
@@ -3280,17 +3405,19 @@ def sync_all(client, home: Path, rows: list[dict], prices: dict | None = None,
             current_rows = response.get("data")
             if response.get("error_status") is not None or not isinstance(current_rows, list):
                 raise RuntimeError("could not refresh registry before credential sync")
-        return sync_unused_credentials(client, home, current_rows, prices, apply)
+        return sync_unused_credentials(client, home, current_rows, prices, apply=apply, banned=banned)
 
     from .cliproxy_catalog import sync as sync_cliproxy_catalog
 
     output = {}
     for name, call in (
         ("cursor_cloud", lambda: sync_cursor_cloud(client, home)),
-        ("cursor_chat", lambda: sync_cursor_chat(client, home, rows, apply)),
-        ("anthropic", lambda: sync_anthropic(client, home, rows, prices, apply)),
+        ("cursor_chat", lambda: sync_cursor_chat(client, home, rows, apply, banned=banned)),
+        ("anthropic", lambda: sync_anthropic(client, home, rows, prices, apply, banned=banned)),
+        # The CLIProxyAPI catalogue reads the operator ban file itself and
+        # fails closed when it cannot.
         ("cliproxy_catalog", lambda: sync_cliproxy_catalog(client, home, rows, apply=apply)),
-        ("lmstudio", lambda: sync_lmstudio(client, home, rows, prices, apply)),
+        ("lmstudio", lambda: sync_lmstudio(client, home, rows, prices, apply, banned=banned)),
         ("openrouter_stealth", stealth_sync),
         ("unused_credentials", sync_general),
     ):

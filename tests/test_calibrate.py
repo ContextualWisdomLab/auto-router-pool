@@ -473,7 +473,8 @@ class DbProjectionTest(unittest.TestCase):
         self.assertNotIn("LIMIT", quota)
         self.assertEqual(params, [7, ["%quota will reset%"], ["up-a"]])
 
+
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
