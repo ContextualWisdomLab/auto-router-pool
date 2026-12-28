@@ -415,11 +415,12 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
         self.assertEqual(picked, "solid")
 
-    def test_an_unreachable_floor_is_infeasible(self):
+    def test_an_unreachable_floor_relaxes_to_highest_serving(self):
         tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
         picked, note = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
-        self.assertEqual(picked, "")
-        self.assertEqual(note["basis"], "infeasible")
+        self.assertEqual(picked, "tiny")
+        self.assertEqual(note["basis"], "relaxed_quality_floor")
+        self.assertEqual(note["quality_floor"], 30.0)
 
     def test_separate_quality_floors_keep_a_cheaper_qualifying_model(self):
         cheap = {"low": {"index": 40.0, "dims": {"suitability": 0.8,
