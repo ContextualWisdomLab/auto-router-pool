@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from .capabilities import CHAT, EMBEDDINGS, IMAGES, VIDEOS
 
-CONTRACT_VERSION = 2
+CONTRACT_VERSION = 3
 
 TEXT = "text"
 IMAGE = "image"

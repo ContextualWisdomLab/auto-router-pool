@@ -8,6 +8,8 @@ a capability.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from auto_router_pool import audit
@@ -26,16 +28,24 @@ def row(name, identifier=None, **info):
 class FakeGateway:
     """A gateway that answers exactly the pins a test names."""
 
-    def __init__(self, answers, headers=None):
+    def __init__(self, answers, headers=None, *, followups=None):
+        """Configure responses by deployment, with optional follow-up overrides."""
         self.answers = answers
         self.headers = headers or {}
+        self.followups = followups or {}
         self.calls = []
 
     def post(self, path, body, timeout=None):
         return self._answer(path, body)
 
     def post_with_headers(self, path, body, timeout=None):
-        return self._answer(path, body), self.headers.get(body.get("model"), {})
+        """Return a body and headers, using a follow-up override when configured."""
+        payload = self._answer(path, body)
+        model = body.get("model")
+        if body.get("tools") and len(body.get("messages") or []) > 1:
+            if model in self.followups:
+                return self.followups[model]
+        return payload, self.headers.get(model, {})
 
     def _answer(self, path, body):
         self.calls.append((path, body.get("model")))
@@ -117,12 +127,49 @@ class RecordTest(unittest.TestCase):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_receipt_records_pinned_tool_followup(self):
+        """Emit tool follow-up diagnostics without changing the verified verdict."""
+        path = "/v1/chat/completions"
+        final = {"choices": [{"message": {"content": "done"}}]}
+        matching = {"x-litellm-model-id": "dep-a"}
+        cases = (
+            ("headerless success", final, {}, {
+                "status": "supported", "reason": "ok", "roundtrip": True,
+                "serving_id_missing": True,
+            }),
+            ("matching identity", final, matching, {
+                "status": "supported", "reason": "ok", "roundtrip": True,
+            }),
+            ("mismatched identity", final, {"x-litellm-model-id": "dep-b"}, {
+                "status": "unknown", "reason": "deployment_mismatch",
+            }),
+            ("headerless error", {"error_status": 400}, {}, {
+                "status": "supported", "reason": "ok", "roundtrip": False,
+                "followup": "http_400", "serving_id_missing": True,
+            }),
+        )
+        for scenario, payload, headers, expected in cases:
+            with self.subTest(scenario=scenario), TemporaryDirectory() as home:
+                gateway = FakeGateway(
+                    {("dep-a", path): final}, headers={"dep-a": matching},
+                    followups={"dep-a": (payload, headers)},
+                )
+                receipt = audit.run([row("alpha", "dep-a")], gateway)
+                report = audit.load(audit.write(receipt, Path(home) / "audit.json"))
+                tools = next(cell for cell in report["cells"]
+                             if cell["dimension"] == "tools")
+                self.assertEqual(gateway.calls, [(path, "dep-a")] * 3)
+                self.assertEqual(tools, {
+                    "deployment": audit.fingerprint("dep-a"),
+                    "operation": path, "dimension": "tools", **expected,
+                })
+
     def test_tools_need_a_verified_roundtrip(self):
         gateway = FakeGateway({
             ("dep-a", "/v1/chat/completions"): {
                 "model": "gpt-x", "choices": [{"message": {"content": "ok"}}],
             },
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         receipt = audit.run([row("alpha", "dep-a")], gateway)
         statuses = {
             (cell["operation"], cell["dimension"]): cell["status"]
@@ -143,7 +190,9 @@ class ProbeTest(unittest.TestCase):
             return {"error_status": 429}
 
         gateway.post = answer
-        gateway.post_with_headers = lambda path, body, timeout=None: (answer(path, body), {})
+        gateway.post_with_headers = lambda path, body, timeout=None: (
+            answer(path, body), {"x-litellm-model-id": "dep-no"}
+        )
         receipt = audit.run([row("beta", "dep-no")], gateway)
         statuses = {
             (cell["operation"], cell["dimension"]): (cell["status"], cell["reason"])
@@ -214,7 +263,7 @@ class ProbeTest(unittest.TestCase):
             ("dep-a", "/v1/chat/completions"): {
                 "choices": [{"message": {"content": "ok"}}],
             },
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         receipt = audit.run([row("alpha", "dep-a"), row("beta", "dep-b")],
                             gateway, limit=1)
         self.assertEqual(receipt["totals"]["registered_rows"], 2)
@@ -237,7 +286,7 @@ class EvidenceTest(unittest.TestCase):
             ("dep-a", "/v1/chat/completions"): {
                 "choices": [{"message": {"content": "ok"}}],
             },
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         receipt = audit.run([row("alpha", "dep-a", supports_function_calling=True)],
                             gateway)
         evidence = audit.evidence(receipt)
@@ -250,7 +299,7 @@ class EvidenceTest(unittest.TestCase):
             },
             ("dep-b", "/v1/chat/completions"): {"error_status": 429},
             ("dep-b", "tools"): {"error_status": 429},
-        })
+        }, headers={"dep-a": {"x-litellm-model-id": "dep-a"}})
         rows = [
             row("alpha", "dep-a"),
             row("beta", "dep-b", supports_function_calling=True),
@@ -276,3 +325,58 @@ class CliTest(unittest.TestCase):
         args = parse_args(["--audit-receipt", "receipt.json"])
         self.assertEqual(str(args.audit_receipt), "receipt.json")
         self.assertTrue(parse_args(["--audit"]).audit)
+
+
+class AuditVisionEvidenceTest(unittest.TestCase):
+    def test_audit_evidence_preserves_vision_support_for_contract_checks(self):
+        row = {
+            "model_name": "vision-model",
+            "litellm_params": {"model": "openai/vision-model"},
+            "model_info": {
+                "id": "dep-v",
+                "mode": "chat",
+                "supports_vision": True,
+                "tool_calling": {"status": "supported", "verified": True},
+            },
+        }
+        from auto_router_pool import contracts
+
+        receipt = audit.run([row])
+        evidence = audit.evidence(receipt)
+        self.assertTrue(evidence["vision-model"]["deployments"][0]["vision"])
+        contract = contracts.text(tools=True, vision=True)
+        self.assertEqual(contracts.verdict(contract, evidence["vision-model"]), [])
+
+    def test_audit_evidence_rejects_a_row_without_vision_and_reads_modalities(self):
+        from auto_router_pool import contracts
+
+        def chat_row(name, deployment, **info):
+            return {
+                "model_name": name,
+                "litellm_params": {"model": "openai/" + name},
+                "model_info": {
+                    "id": deployment,
+                    "mode": "chat",
+                    "tool_calling": {"status": "supported", "verified": True},
+                    **info,
+                },
+            }
+
+        rows = [
+            chat_row("text-only", "dep-t"),
+            chat_row("image-input", "dep-i", input_modalities=["text", "image"]),
+        ]
+        evidence = audit.evidence(audit.run(rows))
+        contract = contracts.text(tools=True, vision=True)
+
+        blind = evidence["text-only"]
+        self.assertIs(blind["deployments"][0]["vision"], False)
+        reasons = contracts.verdict(contract, blind)
+        self.assertEqual(
+            [r for r in reasons if r.startswith("vision_unsupported:")],
+            ["vision_unsupported:%s" % blind["deployments"][0]["deployment"]],
+        )
+
+        seeing = evidence["image-input"]
+        self.assertIs(seeing["deployments"][0]["vision"], True)
+        self.assertEqual(contracts.verdict(contract, seeing), [])
