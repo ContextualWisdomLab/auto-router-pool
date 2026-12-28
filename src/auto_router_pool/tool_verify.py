@@ -116,7 +116,7 @@ def _answer(probe, client, item: dict) -> dict:
         result["cause"] = str(cause)[:60]
     # A supported verdict can still carry the follow-up's diagnosis; dropping
     # it here hid why a round-trip was incomplete.
-    for key in ("roundtrip", "followup"):
+    for key in ("roundtrip", "followup", "serving_id_missing"):
         if key in answer:
             result[key] = answer[key]
     return result
@@ -143,7 +143,7 @@ def _patches(answers: list[dict], checked_at: str) -> list[dict]:
             "reason": entry["reason"],
             "checked_at": checked_at,
         }
-        for key in ("roundtrip", "followup"):
+        for key in ("roundtrip", "followup", "serving_id_missing"):
             if key in entry:
                 record[key] = entry[key]
         patches.append({
@@ -171,13 +171,27 @@ def _write(client, patch: dict) -> bool:
     return True
 
 
-def _readback(client, patches: list[dict], errors: list[dict]) -> None:
-    """Mark each patch verified only when the registry now says so."""
+def _readback(client, patches: list[dict], errors: list[dict],
+              diagnostic_errors: list[dict]) -> None:
+    """Verify verdicts and diagnostics independently against the registry."""
     after = client.get("/model/info")
     if not isinstance(after, dict) or after.get("error_status") is not None:
         errors.append({"error": "readback_failed"})
         for patch in patches:
             patch["stored"] = False
+            expected = patch["model_info"]["tool_calling"]
+            fields = [
+                key for key in ("roundtrip", "followup", "serving_id_missing")
+                if key in expected
+            ]
+            if fields:
+                patch["diagnostics_stored"] = False
+                diagnostic_errors.append({
+                    "group": patch["group"],
+                    "deployment": patch["deployment"],
+                    "error": "diagnostic_readback_failed",
+                    "fields": fields,
+                })
         return
     by_id = {
         str((row.get("model_info") or {}).get("id")): row
@@ -185,6 +199,7 @@ def _readback(client, patches: list[dict], errors: list[dict]) -> None:
     }
     for patch in patches:
         row = by_id.get(str(patch["deployment"]))
+        expected = patch["model_info"]["tool_calling"]
         record = ((row or {}).get("model_info") or {}).get("tool_calling") or {}
         stored = (
             record.get("status") == patch["status"]
@@ -197,6 +212,25 @@ def _readback(client, patches: list[dict], errors: list[dict]) -> None:
                 "deployment": patch["deployment"],
                 "error": "readback_missing",
             })
+        diagnostics = {
+            key: value for key, value in expected.items()
+            if key in ("roundtrip", "followup", "serving_id_missing")
+        }
+        diagnostics_stored = all(
+            record.get(key) == value for key, value in diagnostics.items()
+        )
+        if diagnostics:
+            patch["diagnostics_stored"] = diagnostics_stored
+            if not diagnostics_stored:
+                diagnostic_errors.append({
+                    "group": patch["group"],
+                    "deployment": patch["deployment"],
+                    "error": "diagnostic_readback_missing",
+                    "fields": [
+                        key for key, value in diagnostics.items()
+                        if record.get(key) != value
+                    ],
+                })
 
 
 def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = False,
@@ -367,12 +401,21 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
 
     gone = {entry["deployment"] for entry in removed}
     errors: list[dict] = []
+    diagnostic_errors: list[dict] = []
     patches = _patches(answers, checked_at)
     if apply and patches:
         patches = [patch for patch in patches if _write(client, patch)]
         if patches:
-            _readback(client, patches, errors)
+            _readback(client, patches, errors, diagnostic_errors)
     written = sum(1 for patch in patches if patch.get("stored"))
+    diagnostics_written = sum(
+        1 for patch in patches
+        if patch.get("diagnostics_stored") is True
+    )
+    diagnostics_expected = sum(
+        1 for patch in patches
+        if "diagnostics_stored" in patch
+    )
 
     supported = sum(1 for answer in answers
                     if answer["status"] == contracts.SUPPORTED)
@@ -403,6 +446,9 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         "probe_unsupported": unsupported,
         "probe_unknown": len(unresolved),
         "written": written,
+        "diagnostics_expected": diagnostics_expected,
+        "diagnostics_written": diagnostics_written,
+        "diagnostic_errors": diagnostic_errors,
         "not_probed_this_run": not_probed,
         "unverified_with_claim": with_claim,
         "missing_tool_info": len(no_info),
