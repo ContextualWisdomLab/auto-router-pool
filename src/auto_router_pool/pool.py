@@ -5,8 +5,7 @@ import hashlib
 import json
 import math
 
-from . import capabilities
-from . import optimize
+from . import capabilities, optimize, policy
 from .assign import cost, split_cost
 
 ROUTING_POLICY_VERSION = 2
@@ -22,7 +21,11 @@ def fingerprint(rows: list[dict], names: list[str], aliases=()) -> str:
     plan until the next full refresh. The resolved alias map is hashed as
     well: an alias added for a name that filtering already excludes changes
     variant_witnesses without touching names or blocked flags, and the watch
-    tick must re-plan rather than keep the stale role plan.
+    tick must re-plan rather than keep the stale role plan. Policy values are
+    part of the identity too: changing a structural threshold such as
+    ``tier_min_members`` alone must change the digest so watch replans
+    without waiting on a catalogue change. Structural values are normalized
+    to primitives first so a floating-point value round-trips exactly.
     """
     blocked = sorted(
         (row["model_name"], bool((row.get("model_info") or {}).get("blocked")))
@@ -38,10 +41,12 @@ def fingerprint(rows: list[dict], names: list[str], aliases=()) -> str:
         )
         for row in rows
     )
-    payload = json.dumps([
-        ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked,
-        identity, sorted(set(aliases or ())),
-    ]).encode()
+    payload = json.dumps(
+        [ROUTING_POLICY_VERSION, MIN_INPUT_TOKENS, sorted(names), blocked,
+         identity, sorted(set(aliases or ())),
+         list(policy.current().as_dict().items())],
+        sort_keys=True,
+    ).encode()
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -1305,6 +1310,10 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     cooldown or with no live deployment is fixed at x = 0 and is never chosen;
     if no candidate remains, the slot is infeasible.
     """
+    # ``unavailable`` may be a one-shot iterator and is read by both the
+    # strict solve and the relaxed solve; freeze it once so the relaxed
+    # solve cannot admit a group the strict solve barred.
+    unavailable = frozenset(unavailable or ())
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor,
         preferred=preferred,
@@ -1377,6 +1386,21 @@ def classifier_demand_rpm(measured_limits: dict | None, router_names) -> float:
     return total
 
 
+def _classifier_blocker(rows, candidates, unavailable, vision) -> str:
+    """Name the constraint that left the classifier program with no answer.
+
+    Re-solves with the quality floors lifted and only availability kept: if
+    that is feasible the quality floor was the blocker, otherwise nothing
+    admissible remained (every candidate unavailable, unscored or
+    unmeasured). Since ADR 0022 an unreachable index floor is relaxed to
+    the cheapest sufficient model, so ``quality_floor`` now surfaces only
+    when no index floor was given and the dimension floors alone are
+    unsatisfiable.
+    """
+    lifted = _solve_serving_quality(rows, candidates, unavailable, None, vision=vision)
+    return "quality_floor" if lifted is not None else "availability"
+
+
 def select_classifier(rows: list[dict], candidates: dict[str, dict],
                       floor: float | None = None, unavailable=(), quality_floors=None,
                       min_rpm: float | None = None,
@@ -1392,7 +1416,20 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     constraint and reports ``capacity_relaxed=True`` along with ``required_rpm``
     and the relaxed constraint name so callers can distinguish a demand-safe
     choice from a relaxed fallback. Vision is a tie-break, not a requirement.
+
+    An unreachable index floor is relaxed deliberately to the cheapest
+    sufficient model (ADR 0022) and reported as
+    ``relaxed_constraint="quality_floor"``. When no model is chosen at all
+    nothing was relaxed: the note carries ``capacity_status="infeasible"``,
+    ``capacity_relaxed=False``, no ``relaxed_constraint``, and
+    ``infeasible_constraint`` naming the true blocker (``quality_floor``
+    or ``availability``). ``relaxed_constraint="min_rpm"`` is reported only
+    when a model was actually chosen by dropping ``min_rpm``.
     """
+    # ``unavailable`` may be a one-shot iterator and is read by several
+    # solves (capacity-barred, relaxed, blocker); freeze it once so none
+    # sees it drained and admits a barred group.
+    unavailable = frozenset(unavailable or ())
     vision = {
         row["model_name"] for row in rows or []
         if (row.get("model_info") or {}).get("supports_vision")
@@ -1441,16 +1478,21 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                     "relaxed_constraint": "quality_floor",
                     "quality_floor": round(float(floor), 2),
                 }
-        model = None if relaxed is None else relaxed[0]
-        cap = (
-            None
-            if model is None
-            else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
-        )
+        if relaxed is None:
+            return None, {
+                "required_rpm": round(demand, 2),
+                "capacity_rpm": None,
+                "capacity_status": "infeasible",
+                "capacity_relaxed": False,
+                "infeasible_constraint": _classifier_blocker(
+                    rows, candidates, unavailable, vision),
+            }
+        model = relaxed[0]
+        cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
         return model, {
             "required_rpm": round(demand, 2),
             "capacity_rpm": None if cap is None else round(cap, 2),
-            "capacity_status": "infeasible" if model is None else "relaxed",
+            "capacity_status": "relaxed",
             "capacity_relaxed": True,
             "relaxed_constraint": "min_rpm",
         }
@@ -1482,11 +1524,17 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         if (model is None or not rows)
         else group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
     )
+    blocker = (
+        {"infeasible_constraint": _classifier_blocker(
+            rows, candidates, unavailable, vision)}
+        if model is None else {}
+    )
     return model, {
         "required_rpm": round(demand, 2),
         "capacity_rpm": None if cap is None else round(cap, 2),
         "capacity_status": "infeasible" if model is None else "unconstrained",
         "capacity_relaxed": False,
+        **blocker,
     }
 
 

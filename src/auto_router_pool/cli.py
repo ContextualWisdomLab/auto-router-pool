@@ -42,7 +42,10 @@ from .plandiff import price_source, role_feasibility, tier_diff
 from . import tuning
 from .calibrate import calibrate as calibrate_effort, measure_limits
 from .limits import MIN_MINUTES, MIN_TURNS, WINDOW_SECONDS, apply_limits
+from .limits import usable_capacity
+from . import policy
 from .limits import is_router
+from .limits import is_router as limits_is_router
 from .apply import apply as apply_changes
 from .apply import (
     auto_fallback_edges,
@@ -147,9 +150,10 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, MIN_TIERS, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
+    FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
     T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
-    enforced_contract, policies, publishable, redundant, routers, survivor,
+    enforced_contract, member_name, policies, publishable, redundant, routers,
+    survivor,
     task_anchor_gaps as missing_task_anchor_dimensions,
 )
 
@@ -612,6 +616,89 @@ def effective_router_map(rows: list[dict], changes: list[dict]) -> dict:
     return effective
 
 
+def router_members(tier_maps: dict) -> dict[str, set]:
+    """``{router: member groups}`` across every tier of each router map."""
+    return {
+        router: {
+            name for entries in (tier_map or {}).values()
+            for name in (member_name(entry) for entry in entries or ()) if name
+        }
+        for router, tier_map in (tier_maps or {}).items()
+    }
+
+
+def group_capacity(
+    rows: list[dict], names, measured_limits: dict | None = None,
+    deployment_limits: dict | None = None,
+) -> dict[str, tuple[float, float]]:
+    """``{group: (rpm, tpm)}`` each group can plan on, for relaxation ranking.
+
+    The rows are indexed by group once, so the cost is one pass over the
+    registry however many candidates the roster carries. Spend-log measurements
+    fill missing stated limits and raise stale ones without capping unmeasured
+    routes at a quiet-hour lower bound.
+    """
+    wanted = set(names or ())
+    by_group: dict[str, list[dict]] = {}
+    for row in rows or ():
+        if isinstance(row, dict) and row.get("model_name") in wanted:
+            by_group.setdefault(row["model_name"], []).append(row)
+    out = {}
+    for name in sorted(wanted):
+        figure = usable_capacity(
+            by_group.get(name, ()), [name],
+            measured=measured_limits, deployments=deployment_limits,
+        )
+        out[name] = (float(figure["rpm"]), float(figure["tpm"]))
+    return out
+
+
+def unavailable_rows(rows: list[dict], cooled_ids) -> list[dict]:
+    """``rows`` with every cooled or quota-exhausted deployment marked blocked.
+
+    A deployment in Redis cooldown or behind an exhausted OAuth quota cannot
+    serve this tick even though its registry row is unblocked, so its stated
+    rate must not count as usable capacity. Rows are copied, never mutated.
+    """
+    cooled = {str(item) for item in cooled_ids or ()}
+    if not cooled:
+        return list(rows or ())
+    out = []
+    for row in rows or ():
+        ident = str(((row or {}).get("model_info") or {}).get("id") or "")
+        if ident and ident in cooled:
+            row = {**row, "model_info": {**(row.get("model_info") or {}), "blocked": True}}
+        out.append(row)
+    return out
+
+
+def capacity_report(
+    rows: list[dict], before: dict, after: dict, measured_limits: dict | None = None,
+    deployment_limits: dict | None = None,
+) -> dict:
+    """Usable RPM/TPM per router over the live and the planned tier members.
+
+    ``before`` is the tier map the registry serves now and ``after`` the map
+    this plan would publish. Both figures include the same spend-log evidence
+    and blocked state, so only the membership differs.
+    """
+    old = router_members(before)
+    new = router_members(after)
+    report = {}
+    for router in sorted(set(old) | set(new)):
+        report[router] = {
+            "before": usable_capacity(
+                rows, old.get(router, ()),
+                measured=measured_limits, deployments=deployment_limits,
+            ),
+            "after": usable_capacity(
+                rows, new.get(router, ()),
+                measured=measured_limits, deployments=deployment_limits,
+            ),
+        }
+    return report
+
+
 def cliproxy_oauth_exhausted_ids(
     rows: list[dict],
     settings: Settings,
@@ -671,6 +758,7 @@ OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
 
 
 def _parse_iso_timestamp(value) -> datetime | None:
+    """An aware ``datetime`` from ISO text (UTC when naive), else ``None``."""
     if not isinstance(value, str) or not value.strip():
         return None
     try:
@@ -1096,6 +1184,20 @@ def parse_args(argv=None):
 def run(args) -> int:
     """Execute a locked controller tick, refusing unverified or infeasible router writes."""
     settings = Settings.from_env(args.env_file)
+    try:
+        configured = policy.load()
+    except policy.PolicyError as error:
+        print(json.dumps({"error": "policy_unloaded", "detail": str(error)}, ensure_ascii=False))
+        return 2
+    token = policy.active.set(configured)
+    try:
+        return _run_configured(args, settings)
+    finally:
+        policy.active.reset(token)
+
+
+def _run_configured(args, settings: Settings) -> int:
+    """Dispatch a command only after its environment and policy are valid."""
     if args.home:
         settings.home = args.home
     if args.micro is not None:
@@ -1478,6 +1580,7 @@ def _run_locked(args, settings: Settings) -> int:
         return 0 if receipt["totals"]["accounted"] else 1
 
     audit_applied = 0
+    audit_tool_records: dict[str, dict] = {}
     if args.audit_receipt:
         # A receipt is only evidence for the deployments it measured; applying
         # it writes verified tool records into these rows, which is what the
@@ -1485,7 +1588,17 @@ def _run_locked(args, settings: Settings) -> int:
         from .audit import apply as audit_apply
         from .audit import load as audit_load
 
-        rows, audit_applied = audit_apply(rows, audit_load(args.audit_receipt))
+        receipt = audit_load(args.audit_receipt)
+        rows, audit_applied = audit_apply(rows, receipt)
+        audit_tool_records = {
+            str(identifier): info["tool_calling"]
+            for row in rows
+            if (identifier := (row.get("model_info") or {}).get("id"))
+            and isinstance((info := row.get("model_info")), dict)
+            and isinstance(info.get("tool_calling"), dict)
+            and info["tool_calling"].get("verified") is True
+            and info["tool_calling"].get("method") == "deployment_audit"
+        }
 
     # A retirement notice is a date, not a probe: a model past its date must not
     # be re-planned or routed, while one still before its date keeps serving.
@@ -1503,11 +1616,82 @@ def _run_locked(args, settings: Settings) -> int:
     # It may still be registered in the pool (a prior run added it before the
     # 404), so detect it here and keep it out of discovery and routing, the
     # same way a retired model is handled.
+    from . import catalog as _catalog
     try:
-        from . import catalog as _catalog
         removed_models = _catalog.active_removed(_catalog.load_removed(settings.home))
     except (OSError, ValueError):
         removed_models = set()
+
+    # SOUL item 3: a ledgered model that is still registered in the pool keeps
+    # being routed even though the upstream already withdrew it. Delete those
+    # rows before discovery and planning so they can never be selected again.
+    purge_report = None
+    confirmed_purge_ids: set[str] = set()
+
+    def live_rows() -> list[dict]:
+        rows = models(litellm)
+        rows = [
+            row for row in rows
+            if str((row.get("model_info") or {}).get("id") or "")
+            not in confirmed_purge_ids
+        ] if confirmed_purge_ids else rows
+        for row in rows:
+            identifier = str((row.get("model_info") or {}).get("id") or "")
+            tool_record = audit_tool_records.get(identifier)
+            if tool_record:
+                info = dict(row.get("model_info") or {})
+                info["tool_calling"] = dict(tool_record)
+                row["model_info"] = info
+        return rows
+
+    if removed_models:
+        purge_report = _catalog.purge_removed(
+            litellm, rows, settings.home, apply=args.apply,
+        )
+        if args.apply and purge_report.get("removed"):
+            # Re-read after deletions so the rest of this run plans against the
+            # registry as it now is. A confirmed deletion stays excluded from the
+            # rest of this run whether /model/info re-reads or not: a replica
+            # can still list the deleted row right after its own readback, and
+            # that row must not be planned or routed again this tick.
+            deleted_ids = {
+                str(item.get("deployment"))
+                for item in purge_report.get("removed") or []
+                if item.get("deployment")
+            }
+            confirmed_purge_ids.update(deleted_ids)
+            fresh = litellm.get("/model/info")
+            fresh_rows = fresh.get("data") if isinstance(fresh, dict) else None
+            if (
+                isinstance(fresh, dict)
+                and fresh.get("error_status") is None
+                and isinstance(fresh_rows, list)
+            ):
+                fresh = [
+                    row for row in fresh_rows
+                    if isinstance(row, dict)
+                    and str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
+                ]
+                # Overlay only receipt-proven tool records on fresh registry
+                # rows; the snapshot must not replace concurrently changed data.
+                for row in fresh:
+                    identifier = str((row.get("model_info") or {}).get("id") or "")
+                    tool_record = audit_tool_records.get(identifier)
+                    if tool_record:
+                        info = dict(row.get("model_info") or {})
+                        info["tool_calling"] = dict(tool_record)
+                        row["model_info"] = info
+                rows = fresh
+            else:
+                rows = [
+                    row for row in rows
+                    if str((row.get("model_info") or {}).get("id") or "") not in deleted_ids
+                ]
+            try:
+                removed_models = _catalog.active_removed(
+                    _catalog.load_removed(settings.home))
+            except (OSError, ValueError):
+                removed_models = set()
 
     # Routers and their aliases are configuration, not capacity: they hold no
     # deployment of their own, so a coverage or availability count that includes
@@ -1545,10 +1729,10 @@ def _run_locked(args, settings: Settings) -> int:
             litellm, rows, apply=args.apply, aliases=alias_names,
         )
         if args.apply and any(change.get("action") == "updated" for change in case_changes):
-            rows = models(litellm)
+            rows = live_rows()
         router_changes = router_metadata_pass(litellm, rows, apply=args.apply)
         if args.apply and any(change.get("action") == "updated" for change in router_changes):
-            rows = models(litellm)
+            rows = live_rows()
         catalog_rows = [
             row for row in rows
             if row.get("model_name") not in alias_names
@@ -1563,7 +1747,7 @@ def _run_locked(args, settings: Settings) -> int:
                               "catalog_sync": catalog_sync}, ensure_ascii=False))
             return 1
         if args.apply and catalog_sync.get("actions"):
-            rows = models(litellm)  # the new groups are routable from here on
+            rows = live_rows()  # the new groups are routable from here on
 
     # Guests are models the operator can use that no catalogue sync carries: a
     # free upstream router, a decision endpoint, a preview alias. They are
@@ -1576,7 +1760,7 @@ def _run_locked(args, settings: Settings) -> int:
         guests = [guest for guest in guests if guest.get("model_name") not in banned_models]
         if args.apply:
             guest_results = ensure_guests(litellm, guests, rows)
-            rows = models(litellm)  # the new groups are routable from here on
+            rows = live_rows()  # the new groups are routable from here on
         else:
             guest_results = [
                 {
@@ -2621,6 +2805,21 @@ def _run_locked(args, settings: Settings) -> int:
         names, candidates, set(scored), stealth, free, rows, catalog,
     )
     task_tier_gaps: list[dict] = []
+    # Every relaxation a short tier needed to keep a fallback list, with its
+    # amount, and the proven capacity the relaxation ranks candidates by.
+    tier_relaxations: list[dict] = []
+    fallback_relaxations: list[dict] = []
+    capacity_rows = unavailable_rows(rows, effective_cooled)
+    try:
+        member_capacity = group_capacity(
+            capacity_rows, candidates, measured_limits, deployment_limits,
+        )
+    except RuntimeError as error:
+        if not str(error).startswith("capacity_solver_failed:"):
+            raise
+        replan_path.touch()
+        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}))
+        return 1
     try:
         router_map = routers(
             primary[0], premium[0], budget[0], runner_up, micro,
@@ -2647,6 +2846,8 @@ def _run_locked(args, settings: Settings) -> int:
             unavailable=unavailable,
             quality_floors=quality_floors,
             effort_support=effort_supports(rows),
+            capacity=member_capacity,
+            relaxations=tier_relaxations,
         )
         # A partial task-scale link can certify some dimensions but leave a
         # required construct unmeasured (for example an anchor inversion).
@@ -2665,7 +2866,8 @@ def _run_locked(args, settings: Settings) -> int:
                 if missing:
                     task_relaxed[router_name] = missing
         if task_relaxed:
-            tier_gaps.extend(task_tier_gaps)
+            # Keep the failed attempt's diagnostics, not its membership decisions.
+            tier_constraints, contract_excluded = [], []
             fallback_gaps: list[dict] = []
             router_map = routers(
                 primary[0], premium[0], budget[0], runner_up, micro,
@@ -2692,8 +2894,29 @@ def _run_locked(args, settings: Settings) -> int:
                 unavailable=unavailable,
                 quality_floors=quality_floors,
                 effort_support=effort_supports(rows),
+                capacity=member_capacity,
+                relaxations=fallback_relaxations,
             )
-            tier_gaps.extend(fallback_gaps)
+            for scale_name, gaps, relaxations in (
+                ("task", task_tier_gaps, tier_relaxations),
+                ("aggregate", fallback_gaps, fallback_relaxations),
+            ):
+                for item in gaps + relaxations:
+                    # The first solve can mix linked task ladders and aggregate
+                    # ladders. Keep its actual per-router scale even when the
+                    # entire attempt was superseded by the aggregate solve. A
+                    # router present in task_ladders is solved on that scale
+                    # even if its ladder is empty (tiers.score_map never
+                    # substitutes aggregate scores for it).
+                    router = item.get("router")
+                    item["scale"] = (
+                        "task" if scale_name == "task"
+                        and (router is None or router in task_ladders)
+                        else "aggregate"
+                    )
+                    item["discarded"] = scale_name == "task"
+                tier_gaps.extend(gaps)
+            tier_relaxations.extend(fallback_relaxations)
             for router_name, missing in task_relaxed.items():
                 tier_gaps.append({
                     "router": router_name,
@@ -2711,6 +2934,13 @@ def _run_locked(args, settings: Settings) -> int:
                 if name not in task_relaxed
             }
         else:
+            for item in tier_relaxations:
+                # Only routers with a task ladder solve on that scale. Other
+                # routers in the same call continue on the aggregate ladder.
+                item["scale"] = (
+                    "task" if item.get("router") in task_ladders else "aggregate"
+                )
+                item["discarded"] = False
             tier_gaps.extend(task_tier_gaps)
     except RuntimeError as error:
         if not str(error).startswith("membership_solver_failed:"):
@@ -2727,7 +2957,7 @@ def _run_locked(args, settings: Settings) -> int:
         router: redundant(
             tier_map, units, tier_gaps,
             min_tiers=(
-                MIN_TIERS
+                policy.current().min_tiers
                 if any(tier in TIER_CONTRACTS.get("auto", {}) for tier in tier_map)
                 else 1
             ),
@@ -2995,6 +3225,17 @@ def _run_locked(args, settings: Settings) -> int:
     )
     effective_tiers = effective_router_map(rows, changes)
     clock.mark("plan")
+    try:
+        capacity = capacity_report(
+            capacity_rows, effective_router_map(rows, []), effective_tiers,
+            measured_limits=measured_limits, deployment_limits=deployment_limits,
+        )
+    except RuntimeError as error:
+        if not str(error).startswith("capacity_solver_failed:"):
+            raise
+        replan_path.touch()
+        print(json.dumps({"result": "routing_plan_infeasible", "error": str(error)}))
+        return 1
     summary = {
         "catalogue": source,
         "quality_evidence": quality_report,
@@ -3055,8 +3296,8 @@ def _run_locked(args, settings: Settings) -> int:
                 key: tool_evidence[key]
                 for key in (
                     "probed", "probe_supported", "probe_unsupported",
-                    "probe_unknown", "written", "removed", "unresolved",
-                    "coverage",
+                    "probe_unknown", "written", "removed", "remove_errors",
+                    "unresolved", "coverage",
                 )
             } if tool_evidence is not None else None
         ),
@@ -3089,6 +3330,7 @@ def _run_locked(args, settings: Settings) -> int:
         "router_metadata": router_changes,
         "tool_claims": tool_claim_report,
         "retirements": retirement_report,
+        "purge_removed": purge_report,
         "default_model": {"model": default, **default_note},
         "classifier": classifier,
         # How each media tier was decided: the measured quality floor it applied
@@ -3176,15 +3418,22 @@ def _run_locked(args, settings: Settings) -> int:
         # written. They are measurement conditions, not score bands, and they
         # are published rather than left as hidden constants.
         "limits_measurement": {
-            "min_turns": MIN_TURNS,
-            "min_minutes": MIN_MINUTES,
-            "window_seconds": WINDOW_SECONDS,
+            "min_turns": policy.current().capacity_min_turns,
+            "min_minutes": policy.current().capacity_min_minutes,
+            "window_seconds": policy.current().capacity_bucket_seconds,
             "groups": len(measured_limits),
         },
         "aliases": {"source": aliases_source, "count": len(group_aliases)},
         # Tiers that could not be derived from the roster and still carry their
         # template list, with the floor nothing met.
         "tier_gaps": tier_gaps,
+        # The smallest relaxation each short tier took instead of being
+        # withheld, and the usable RPM/TPM before and after this plan.
+        "tier_relaxations": tier_relaxations,
+        # ``after`` is the map that would actually be served: the serialized
+        # plan plus every router the plan leaves untouched.
+        "capacity": capacity,
+        "policy": policy.current().as_dict(),
         "capability_contracts": {
             "version": contracts.CONTRACT_VERSION,
             "excluded": contract_excluded,

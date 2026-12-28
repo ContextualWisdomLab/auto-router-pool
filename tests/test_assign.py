@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from auto_router_pool import assign, cli, contracts, psychometrics, tiers
+from auto_router_pool import assign, cli, contracts, limits, psychometrics, tiers
 
 
 def setUpModule():
@@ -893,7 +893,7 @@ class RolesTest(unittest.TestCase):
                 self.assertIn("require_" + capability + ":premium", relaxed)
 
     def test_budget_retry_uses_only_measured_incumbent_demand(self):
-        for turns in (assign.MIN_TURNS - 1, assign.MIN_TURNS):
+        for turns in (limits.MIN_TURNS - 1, limits.MIN_TURNS):
             with self.subTest(turns=turns):
                 attempts = []
                 choose = assign.optimize.choose_pool
@@ -911,7 +911,7 @@ class RolesTest(unittest.TestCase):
                     )
                 self.assertEqual(attempts, [
                     (("budget", {"fresh"}), {}),
-                    (None, {"rpm": 12} if turns >= assign.MIN_TURNS else {}),
+                    (None, {"rpm": 12} if turns >= limits.MIN_TURNS else {}),
                 ])
 
     def test_a_borrower_shares_the_witnessed_family_of_its_source(self):
@@ -1336,14 +1336,37 @@ class RolesTest(unittest.TestCase):
             # would stay unmeasured forever.
             "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
         }
-        measured = {name: {"tpm": 1000, "rpm": 10}
+        measured = {name: {"tpm": 1000, "rpm": 10, "turns": 40}
                     for name in ("top", "mid", "other")}
         exploring = assign.roles(roster, capacities=measured)
         self.assertEqual(required_assignment(exploring["budget"])[0], "unknown")
         # Once the log has measured every candidate the slot is empty, so the
         # ordinary program decides it instead of the rotation.
-        full = {name: {"tpm": 1000, "rpm": 10} for name in roster}
+        full = {name: {"tpm": 1000, "rpm": 10, "turns": 40} for name in roster}
         self.assertIn(required_assignment(assign.roles(roster, capacities=full)["budget"])[0], roster)
+
+    def test_uncounted_capacity_is_reserved_for_exploration_not_a_proven_floor(self):
+        roster = {
+            "top": ladder(max=60.0, high=60.0),
+            "mid": ladder(max=57.0, high=57.0),
+            "other": ladder(max=55.5, high=55.5),
+            "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
+        }
+        facts = {name: {"tpm": 1000, "rpm": 10, "turns": 40}
+                 for name in ("top", "mid", "other")}
+        facts["unknown"] = {"tpm": 1000, "rpm": 10}
+        goals = {}
+        solve = assign.optimize.choose_pool
+
+        def capture(candidate_goals, *args, **kwargs):
+            goals.update(candidate_goals)
+            return solve(candidate_goals, *args, **kwargs)
+
+        with mock.patch.object(assign.optimize, "choose_pool", side_effect=capture):
+            chosen = assign.roles(roster, previous={"budget": "unknown"}, capacities=facts)
+        self.assertEqual(required_assignment(chosen["budget"])[0], "unknown")
+        self.assertFalse(goals["budget"].need)
+        self.assertFalse(assign._capacity_measured(facts["unknown"]))
 
     def test_a_role_with_proven_traffic_needs_a_model_whose_capacity_was_measured(self):
         # The incumbent proved 30 RPM and no candidate can meet it, so the
@@ -1413,7 +1436,7 @@ class RolesTest(unittest.TestCase):
             "other": ladder(max=55.5, high=55.5),
             "unknown": {"high": {"index": 55.2, "in": 0.2, "out": 0.2}},
         }
-        measured = {name: {"tpm": 1000, "rpm": 10}
+        measured = {name: {"tpm": 1000, "rpm": 10, "turns": 40}
                     for name in ("top", "mid", "other")}
         chosen = assign.roles(
             roster, previous={"budget": "other"}, capacities=measured
