@@ -13,8 +13,8 @@ from pathlib import Path
 from .catalog import is_anthropic_provider, strip_routing_suffix
 from .limits import is_router, router_names as discover_router_names
 from .pool import CHAT_MODES, decision_classifier, row_kind
-from . import contracts
-from .tiers import MIN_TIER_DEFINITIONS, ROUTERS, T_IMAGE, T_VIDEO, build, publishable
+from . import contracts, policy
+from .tiers import ROUTERS, T_IMAGE, T_VIDEO, build, publishable
 
 CLASSIFIER_TIMEOUT_MS = 30_000
 DECISION_CLASSIFIER = "oss_classifier"
@@ -542,7 +542,7 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                             default=current, violations=broken)
                 continue
         definitions = (extras or {}).get(name, {}).get("tier_definitions")
-        if definitions is not None and len(definitions) < MIN_TIER_DEFINITIONS:
+        if definitions is not None and len(definitions) < policy.current().min_tier_definitions:
             # The engine rejects a custom definition list shorter than this, and
             # a router whose callers all send text must not be padded with a tier
             # that cannot serve them. The live map is kept, and the gap reported.
