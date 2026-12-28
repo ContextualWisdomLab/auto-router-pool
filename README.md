@@ -508,10 +508,12 @@ cannot answer a text request at all.
 | `최고난도 추론·심층 연구·복잡한 장기 작업` | no known path, long verification, competing hypotheses |
 | `이미지·화면 해석·화면 조작` | image or screen *input*, text answer |
 
-The image-output and video-output tiers are not in this list: `auto` is reached
-through chat completions or responses, and a request that arrives there can only
-be answered with text (see `docs/capability-contracts.md`). Their generators are
-reported in `specialized`.
+The image-output and video-output tiers are not in this list: the configured
+task router is reached through chat completions or responses, and a request
+that arrives there can only be answered with text (see
+`docs/capability-contracts.md`). Their generators are reported in
+`specialized`. The router's label is operator-chosen; `auto` is only the
+shipped example name, not a gateway built-in.
 
 Precedence is fixed so nearly every request lands in exactly one tier: media
 input with a text answer, then code/tools, then text shape,
@@ -1129,12 +1131,15 @@ closed when nothing qualifies.
 The "no state write" rule is the important one: saving the fingerprint while a
 model failed to parse would hide that model forever.
 
-Every file this package owns -- `auto-pool-state.json`, the removal ledger, the
-score caches -- is written through `jsonstore.write_atomic`: a temporary file
-beside the target, then a rename. An interrupted write therefore leaves the
-previous document intact. A half-written state file would read as "no previous
-run" (re-planning the roles it was keeping stable), and a half-written removal
-ledger would read as "nothing was removed" (restarting the add/remove loop).
+The refresh state, removal ledger and score caches use atomic file replacement:
+readers see the old document or the complete new one. The temporary file is
+synced before replacement; on POSIX, the containing directory is also synced
+afterward. A reported write failure after replacement means the new document may
+already be visible, but persistence was not confirmed. Other platforms, newly
+created parent directories, and filesystems without directory syncing do not
+have a confirmed directory-durability guarantee. A half-written state file would
+otherwise read as "no previous run" and could re-plan stable roles; a damaged
+removal ledger could restart the add/remove loop.
 
 ## Install
 

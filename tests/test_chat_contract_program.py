@@ -350,10 +350,6 @@ class UnavailableCapacityTest(unittest.TestCase):
         self.assertEqual(tiers.redundant(plan, units={"gpt-6-luna": 0}), {})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ClassifierPromptPropertyTest(unittest.TestCase):
     """The prompt may name only tiers the router publishes (2026-12-20 audit).
 
@@ -387,3 +383,7 @@ class ClassifierPromptPropertyTest(unittest.TestCase):
                                tiers.T_OPS: [("o", "high")]})["classification_prompt"]
         self.assertIn(tiers.T_OPS, prompt)
         self.assertNotIn(tiers.FRONTIER, prompt)
+
+
+if __name__ == "__main__":
+    unittest.main()
