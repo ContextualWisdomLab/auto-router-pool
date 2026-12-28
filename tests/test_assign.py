@@ -655,9 +655,10 @@ class FrontierTest(unittest.TestCase):
             ladders={"astra": ASTRA, "sol": SOL, "old": OLD_SOL}, band=3.0,
         )
         frontier = routers["auto"]["최고난도 추론·심층 연구·복잡한 장기 작업"]
-        # With no measured effort cost every rung of a model has the same price,
-        # so the strongest rung of the one frontier-quality model is the answer.
-        self.assertEqual(frontier, [("astra", "max")])
+        # With no measured effort cost every rung of a model has the same
+        # price, so the tier buys the least reasoning that still sits in
+        # the frontier cell -- ``high`` clears the floor, ``max`` is waste.
+        self.assertEqual(frontier, [("astra", "high")])
 
     def test_routers_pad_every_tier_when_ladders_are_known(self):
         routers = tiers.routers(
@@ -1678,7 +1679,7 @@ class GrowTest(unittest.TestCase):
         # here, so the cheapest rung that fits the cell).
         self.assertEqual(
             grown["frontier"],
-            [("old", "max"), ("astra", "medium"), ("sol", "max")],
+            [("old", "max"), ("astra", "medium"), ("sol", "high")],
         )
 
     def test_tier_width_comes_from_the_roster(self):
@@ -1688,11 +1689,11 @@ class GrowTest(unittest.TestCase):
         grown = assign.grow({"frontier": [("old", "max")]}, ladders, band=3.0)
         self.assertEqual(
             grown["frontier"],
-            [("old", "max"), ("anchor", "max"), ("astra", "medium"), ("sol", "max")],
+            [("old", "max"), ("astra", "medium"), ("sol", "high"), ("anchor", "max")],
         )
         self.assertEqual(
             grown["frontier"],
-            [("old", "max"), ("anchor", "max"), ("astra", "medium"), ("sol", "max")],
+            [("old", "max"), ("astra", "medium"), ("sol", "high"), ("anchor", "max")],
         )
 
     def test_models_below_the_tier_score_are_not_added(self):
@@ -2748,3 +2749,49 @@ class EffortMixtureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EffortFloorTest(unittest.TestCase):
+    """A tier buys the cheapest rung near its floor, never ``max`` by default."""
+
+    def setUp(self):
+        # No measured reasoning multiplier: every rung prices the same,
+        # which is exactly the live state that published ``max`` everywhere.
+        assign.set_reasoning_multipliers({})
+        self.addCleanup(assign.set_reasoning_multipliers, {})
+
+    def ladders(self):
+        def priced(base, pin, pout):
+            return {
+                effort: {"index": base + 3 * i, "in": pin, "out": pout}
+                for i, effort in enumerate(("low", "medium", "high", "xhigh", "max"))
+            }
+        return {
+            "frontier": priced(50, 10, 50),
+            "mid": priced(44, 5, 25),
+            "cheap": priced(38, 1, 5),
+            "weak": priced(30, 0.5, 2),
+        }
+
+    def test_members_take_the_least_effort_rung_that_clears_the_floor(self):
+        picked = dict(assign.members(self.ladders(), 39.0))
+        self.assertEqual(picked["weak"], "xhigh")
+        self.assertEqual(picked["cheap"], "medium")
+        self.assertEqual(picked["mid"], "low")
+        self.assertEqual(picked["frontier"], "low")
+        self.assertNotIn("max", picked.values())
+
+    def test_roles_serve_the_least_effort_at_minimum_cost(self):
+        anchors = {}
+        plans = assign.roles(self.ladders(), anchors_out=anchors)
+        # Each role floor is its anchor peak minus one measured step (3),
+        # so the serving rung is the anchor's xhigh, not its max.
+        for role in ("premium", "primary", "runner_up", "budget"):
+            self.assertEqual(required_assignment(plans[role])[3]["effort"], "xhigh")
+        self.assertEqual(anchors["budget"], "weak")
+        self.assertEqual(anchors["premium"], "frontier")
+
+    def test_anchor_scores_are_the_role_level_not_the_population_peak(self):
+        ladders = self.ladders()
+        self.assertEqual(assign.anchor_scores(ladders, "weak"), {"intel": 42})
+        self.assertIsNone(assign.anchor_scores(ladders, "absent"))

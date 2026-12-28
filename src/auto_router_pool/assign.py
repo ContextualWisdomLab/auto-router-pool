@@ -38,6 +38,7 @@ import math
 from math import isfinite
 
 from . import optimize
+from .capabilities import EFFORT_ORDER
 from .limits import capacity_measured as _capacity_measured
 
 
@@ -345,6 +346,23 @@ def _effort_rank(effort: str) -> float:
     return float(REASONING_MULTIPLIER.get(effort, 1.0))
 
 
+def effort_ordinal(effort: str) -> float:
+    """Position of a rung on the effort ladder, for equal-cost tie-breaks.
+
+    Measured cost already prices a rung when the spend log measured its
+    reasoning multiplier. When it has not, every rung of a model costs the
+    same in the program, and the tie must still not resolve to max: the
+    lower rung clears the same floor with less reasoning, so it is the
+    cheaper buy the measurement cannot yet price. An unlisted rung (a
+    provider mode such as persistent) sorts above the named ladder --
+    it is never the cheap default. This ordinal only ever breaks a cost
+    tie; it never trades a quality point for a price.
+    """
+    if effort in EFFORT_ORDER:
+        return float(EFFORT_ORDER.index(effort))
+    return float(len(EFFORT_ORDER))
+
+
 def _cell_entries(models, rungs: dict, target, band, mix=None):
     """``(model, effort, index)`` for every model with a rung inside the cell.
 
@@ -374,8 +392,8 @@ def _cell_entries(models, rungs: dict, target, band, mix=None):
             here,
             key=lambda item: (
                 run_cost(item, mix),
+                effort_ordinal(item["effort"]),
                 -min(_scores(item).values()),
-                _effort_rank(item["effort"]),
             ),
         )
         out.append((model, rung["effort"], rung["index"]))
@@ -558,6 +576,21 @@ def _anchor_rung(rungs: list[dict], peak: dict) -> dict:
             -_effort_rank(rung["effort"]),
         ),
     )
+
+
+def anchor_scores(ladders: dict, model: str) -> dict | None:
+    """The anchor model's representative measurement vector, or ``None``.
+
+    The same rung ``roles`` derives a role floor from: the complete rung
+    with the strongest weakest construct. A tier floor for a role is this
+    vector -- the level that role's anchor actually measured -- never the
+    population peak, which is the premium level and would force every
+    tier, budget included, onto the frontier model at its highest rung.
+    """
+    rungs = _rungs((ladders or {}).get(model) or {}, allow_indexless=True)
+    if not rungs:
+        return None
+    return dict(_scores(_anchor_rung(rungs, _peak(rungs))))
 
 
 def measured_mix(figures, keys=("in_per_turn", "out_per_turn")) -> dict | None:
@@ -845,7 +878,8 @@ def roles(ladders: dict, previous: dict | None = None,
           provider_risk: dict | None = None,
           unavailable=(),
           *, required_constructs: tuple[str, ...] | None = None,
-          witnesses: dict | None = None) -> dict[str, tuple | None]:
+          witnesses: dict | None = None,
+          anchors_out: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -1049,6 +1083,8 @@ def roles(ladders: dict, previous: dict | None = None,
         anchor_vector = {}
         if role_ranked:
             anchor = role_ranked[min(rank, len(role_ranked) - 1)]
+            if anchors_out is not None:
+                anchors_out[role] = anchor
             anchor_vector = _scores(_anchor_rung(rungs[anchor], peaks[anchor]))
         elif gaps is not None:
             # Keep the capability constraints in the LP for explicit relaxation.
@@ -1193,6 +1229,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 split_cost(rung, mix)[1] for _, rung in candidates
             ],
             "success": [_rate(rates, name) for name, _ in candidates],
+            "efforts": [effort_ordinal(rung["effort"]) for _, rung in candidates],
             "dims": {
                 dimension: [_scores(rung).get(dimension, 0.0) for _, rung in candidates]
                 for dimension in floors
@@ -1692,9 +1729,9 @@ def members(ladders: dict, floor, mix=None, allow=None,
             ],
         )
         picked = optimize.choose(goal, objectives=[
+            [effort_ordinal(rung["effort"]) for rung in rungs],
             *[[-_scores(rung).get(dimension, 0.0) for rung in rungs]
               for dimension in sorted(asked)],
-            [_effort_rank(rung["effort"]) for rung in rungs],
         ])
         if picked is None:
             raise RuntimeError(f"membership_solver_failed:{name}")
@@ -1719,7 +1756,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
         key=lambda item: (
             0 if item[0] in free_models else 1,
             run_cost(item[1], mix),
-            _effort_rank(item[1]["effort"]),
+            effort_ordinal(item[1]["effort"]),
             item[0],
         )
     )

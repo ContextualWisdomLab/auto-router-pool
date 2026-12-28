@@ -181,6 +181,37 @@ class ChooseTest(unittest.TestCase):
 class PoolTest(unittest.TestCase):
     """The whole pool, priced by total expected spend instead of one role."""
 
+    def test_equal_cost_rungs_resolve_to_the_least_effort(self):
+        # While the effort multiplier is unmeasured every rung of a model
+        # prices the same; the pool must still not publish ``max`` for a
+        # floor ``low`` already clears.
+        candidates = goal(
+            names=["m", "m", "m"],
+            in_usd=[1.0, 1.0, 1.0], out_usd=[1.0, 1.0, 1.0],
+            dims={"intel": [40.0, 50.0, 60.0]},
+            floors={"intel": 39.0},
+            efforts=[5.0, 3.0, 1.0],
+        )
+        self.assertEqual(
+            optimize.choose_pool({"budget": candidates}, detail=True),
+            {"budget": 2},
+        )
+
+    def test_effort_never_buys_below_the_floor_or_above_the_optimum(self):
+        # A cheaper low rung below the floor stays out, and a dearer low
+        # rung does not beat a cheaper high one: money first, effort second.
+        candidates = goal(
+            names=["a", "b", "c"],
+            in_usd=[0.1, 1.0, 5.0], out_usd=[0.1, 1.0, 5.0],
+            dims={"intel": [10.0, 50.0, 50.0]},
+            floors={"intel": 39.0},
+            efforts=[1.0, 5.0, 1.0],
+        )
+        self.assertEqual(
+            optimize.choose_pool({"budget": candidates}, detail=True),
+            {"budget": 1},
+        )
+
     def test_pool_reasoning_row_selects_cheapest_qualified_model(self):
         candidates = goal(
             names=["unsupported", "qualified"],
