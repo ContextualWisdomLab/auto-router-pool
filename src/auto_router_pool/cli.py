@@ -30,6 +30,7 @@ from . import tool_verify
 from . import parameter_sources
 from . import operator_bans
 from . import quality_evidence
+from . import refusal
 from .assign import (
     efficiency, place, unreliable,
     require_role_optimizer, resolution, roles, schedule,
@@ -2399,6 +2400,12 @@ def _run_locked(args, settings: Settings) -> int:
         # incomplete. derived_tiers checks each tier against its own construct
         # vector and withholds only the tiers whose anchor lacks a required
         # dimension; it must not silently switch those tiers to aggregate AA.
+        # Refusal coordinates are local measurements, not AA evals: attach
+        # them to the security routers' ladders so the membership program
+        # constrains attack and defense tiers on the measured direction.
+        # Unmeasured models gain no coordinate and stay ineligible there.
+        if router_name.startswith("auto-strix"):
+            scaled = refusal.attach(scaled)
         task_ladders[router_name] = scaled
         task_floors[router_name] = anchors
         task_caps[router_name] = caps
