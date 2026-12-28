@@ -1042,20 +1042,37 @@ def infeasible_constraints(refused: dict | None = None, role_gaps=None, error=No
             continue
         if gap.get("relaxed") == "infeasible":
             for role, why in sorted((gap.get("barred") or {}).items()):
+                admissible = why.get("admissible", 0)
+                candidates = why.get("candidates", 0)
                 causes = ",".join(
                     f"{key}={value}" for key, value in sorted(why.items())
                     if key not in ("candidates", "admissible") and value
                 ) or "none_barred"
-                names.append(
-                    f"role:{role}:no_admissible_candidate"
-                    f"({why.get('admissible', 0)}/{why.get('candidates', 0)} admissible;{causes})"
-                )
+                if admissible == 0:
+                    names.append(
+                        f"role:{role}:no_admissible_candidate"
+                        f"({admissible}/{candidates} admissible;{causes})"
+                    )
+                else:
+                    names.append(
+                        f"role:{role}:no_feasible_assignment"
+                        f"({admissible}/{candidates} admissible;{causes})"
+                    )
             for note in gap.get("attempted") or ():
                 names.append(f"relaxation_failed:{note}")
         elif gap.get("relaxed"):
             names.append(f"relaxed:{gap['relaxed']}")
     for router, why in sorted((refused or {}).items()):
-        detail = ",".join(why.get("violations") or []) if isinstance(why, dict) else ""
+        detail_items = list(why.get("violations") or []) if isinstance(why, dict) else []
+        if isinstance(why, dict):
+            tiers = why.get("tiers")
+            if isinstance(tiers, dict):
+                detail_items.extend(
+                    f"tier={tier}:{value}" for tier, value in sorted(tiers.items())
+                )
+            elif isinstance(tiers, (list, tuple)):
+                detail_items.extend(f"tier={tier}" for tier in tiers)
+        detail = ",".join(str(item) for item in detail_items)
         reason = why.get("reason") if isinstance(why, dict) else str(why)
         names.append(f"router:{router}:{reason}" + (f":{detail}" if detail else ""))
     return names
@@ -2324,7 +2341,7 @@ def _run_locked(args, settings: Settings) -> int:
         replan_path.touch()
         print(json.dumps({
             "result": "routing_plan_infeasible", "error": str(error),
-            "constraints": infeasible_constraints(None, None, str(error)),
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
         }, ensure_ascii=False))
         return 1
     # Fewest score-equal tiers that cover every measured level of this roster.
@@ -2584,7 +2601,7 @@ def _run_locked(args, settings: Settings) -> int:
         replan_path.touch()
         print(json.dumps({
             "result": "routing_plan_infeasible", "error": str(error),
-            "constraints": infeasible_constraints(None, None, str(error)),
+            "constraints": infeasible_constraints(None, role_gaps, str(error)),
         }, ensure_ascii=False))
         return 1
     # A tier is only a fallback list when something can answer after its first

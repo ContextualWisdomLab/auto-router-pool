@@ -1360,6 +1360,23 @@ class GrowTest(unittest.TestCase):
 class RequiredRoleConstructsTest(unittest.TestCase):
     """Tests for vector-only required construct rungs (PR #157)."""
 
+    def test_infeasible_diagnostics_count_missing_floor_coordinates_as_inadmissible(self):
+        roster = {
+            "top": {"max": {"index": 60, "in": 1, "out": 1,
+                             "dims": {"code": 99, "agentic": 99}}},
+            "partial": {"max": {"index": 50, "in": 1, "out": 1,
+                                 "dims": {"code": 80}}},
+            "third": {"max": {"index": 40, "in": 1, "out": 1,
+                               "dims": {"code": 60, "agentic": 60}}},
+        }
+        gaps: list[dict] = []
+        with mock.patch.object(assign.optimize, "choose_pool", return_value=None):
+            with self.assertRaises(assign.RoleAssignmentFailed):
+                assign.roles(roster, gaps=gaps)
+        final = [gap for gap in gaps if gap.get("relaxed") == "infeasible"][0]
+        self.assertEqual(final["barred"]["premium"]["missing_floor"], 1)
+        self.assertEqual(final["barred"]["premium"]["admissible"], 2)
+
     def test_vector_only_complete_rungs_enter_the_required_construct_program(self):
         roster = {
             'top': {'max': {'in': 8, 'out': 8, 'dims': {'code': 96, 'agentic': 95}}},

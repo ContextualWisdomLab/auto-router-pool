@@ -979,6 +979,7 @@ def roles(ladders: dict, previous: dict | None = None,
             for name, rung in candidates
         ]
         reasons: dict[str, int] = {}
+        missing_floor = 0
         for name, rung in candidates:
             for label, hit in (
                 ("excluded", name in excluded),
@@ -990,8 +991,14 @@ def roles(ladders: dict, previous: dict | None = None,
             ):
                 if hit:
                     reasons[label] = reasons.get(label, 0) + 1
+            if any(dimension not in _scores(rung) for dimension in floors):
+                missing_floor += 1
         reasons["candidates"] = len(candidates)
-        reasons["admissible"] = sum(1 for flag in base_banned if not flag)
+        reasons["missing_floor"] = missing_floor
+        reasons["admissible"] = sum(
+            1 for (name, rung), flag in zip(candidates, base_banned)
+            if not flag and not any(dimension not in _scores(rung) for dimension in floors)
+        )
         ban_reasons[role] = reasons
         spec = {
             "names": [name for name, _ in candidates],
