@@ -26,6 +26,7 @@ import urllib.request
 
 from . import capabilities
 from . import jsonstore
+from . import limits
 from . import retirements
 from . import stored_credentials
 
@@ -914,6 +915,18 @@ def _capability_rows(client, names, limit: int | None) -> dict:
     return by_name
 
 
+def _well_formed(row) -> bool:
+    """Whether a registry row's parameter fields are objects, as the probes need.
+
+    A row whose ``litellm_params`` or ``model_info`` is truthy but not a dict
+    cannot be read; it is skipped so it never aborts the probe for later rows.
+    """
+    return isinstance(row, dict) and all(
+        isinstance(row.get(field) or {}, dict)
+        for field in ("litellm_params", "model_info")
+    )
+
+
 def _chat_identifier(row: dict) -> str | None:
     """The deployment id to patch, when this row is a chat model worth probing.
 
@@ -936,6 +949,13 @@ def _attributed(record: dict, identifier: str) -> bool:
     cannot be pinned to the row is ``unknown`` and is not stored; the next tick
     asks again because ``capabilities.missing`` still reports the key.
 
+    A refused first call has no follow-up, so the first call alone names the row.
+    A follow-up that failed or came back empty is not a completed round trip,
+    so the first call is the evidence there too, unless ``final_served`` names a
+    sibling deployment: a follow-up answered elsewhere is rejected, not
+    attributed, even when the first call named the row. A completed round trip
+    is evidence only when its answer names the row.
+
     A client that cannot report headers (the lite fixtures) yields no ``served``
     value, which is unattributed, never assumed.
     """
@@ -946,9 +966,11 @@ def _attributed(record: dict, identifier: str) -> bool:
     if not served or str(served) != str(identifier):
         return False
     final = record.get("final_served")
-    if final and str(final) != str(identifier):
+    if final is not None and str(final) != str(identifier):
         return False
-    return True
+    if "roundtrip" not in record:
+        return True
+    return record["roundtrip"] is False or bool(final)
 
 
 def _measure_capabilities(client, name: str, identifier: str) -> dict:
@@ -986,6 +1008,10 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
             "method": tool.get("method"),
             "reason": tool.get("reason"),
         }
+        # The follow-up's outcome is kept beside the verdict, as tool_verify does.
+        for key in ("roundtrip", "followup"):
+            if key in tool:
+                measured["tool_calling"][key] = tool[key]
     elif tool.get("verified"):
         # The round-trip finished somewhere else in the group; that says
         # nothing about this deployment.
@@ -1063,6 +1089,11 @@ def probe_new_deployments(client, names, limit: int | None = None) -> list[dict]
     """
     results = []
     for name, row in _capability_rows(client, names, limit).items():
+        if not _well_formed(row) or limits.is_router(row):
+            # A complexity router marker (auto_router/...) is not a callable
+            # deployment, so probing it POSTs /v1/embeddings to a name
+            # LiteLLM answers 400 for. Never probe one.
+            continue
         identifier = _chat_identifier(row)
         if not identifier:
             continue
@@ -1113,6 +1144,10 @@ def probe_missing_capabilities(client, rows: list[dict], limit: int = 10,
     """
     pending = []
     for row in rows:
+        if not _well_formed(row) or limits.is_router(row):
+            # A complexity router marker is not a callable deployment; probing
+            # it POSTs /v1/embeddings to a name LiteLLM answers 400 for.
+            continue
         model_info = row.get("model_info") or {}
         if model_info.get("mode") != "chat" or model_info.get("blocked"):
             continue

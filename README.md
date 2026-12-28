@@ -213,8 +213,7 @@ capability in their model list, so they are not used as sources. A
 stored boolean is never overwritten, no fuzzy name matching is used, and
 `aa_base_model`/`benchmark_base` are not identity (they are scoring hints). Each
 filled row records `supports_function_calling_source` with the source, catalogue
-model id and check time, so the weaker evidence behind an admitted tool tier can
-be audited. The source payloads are cached for 24 hours under
+model id and check time, so discovery evidence can be audited. The source payloads are cached for 24 hours under
 `<home>/tool-calling-sources/`; `--refresh-tool-sources` forces a refetch, and a
 failed fetch falls back to a stale cache rather than blocking the run. Each run
 writes `<home>/tool-calling-report.json` with the per-row source and any patch or
@@ -327,11 +326,9 @@ row, because LiteLLM's `supported_endpoints`/`mode` are informational and the
 model-level helper does not prove this deployment's adapter executes a tool
 loop.
 
-Most routes never get that round-trip: the probe is rate-limited, the route is
-new, or the catalogue describes only the model. A tool-required tier then
-excludes a capable model, which is a selection loss rather than a safety gain.
-So a deployment with no verified record can be admitted on a **third-party
-directory claim** instead: `models.dev` (`tool_call`), OpenRouter's
+A deployment without that round-trip cannot enter a tool-required tier.
+**Third-party directory claims** help prioritise what to probe:
+`models.dev` (`tool_call`), OpenRouter's
 `/api/v1/models` (`tools` in `supported_parameters`) and the pinned LiteLLM
 price map (`supports_function_calling`) are fetched by
 `--sync-tool-claims` (also part of `--sync-catalogs`), matched by normalised
@@ -339,10 +336,9 @@ model name — publisher prefix, routing/effort suffix and punctuation removed,
 never fuzzy — and stored on the deployment as
 `model_info.tool_calling_advertised`. The claim keeps its sources, matched
 ids and fetch time, never overwrites a verified record, and is withdrawn
-(`status: unknown`) when no source lists the model any more. It is advertised
-evidence like a model card: `contracts.tool_status` still reports the
-round-trip only, a verified `unsupported` result always wins, and the tier
-receipt names the weaker evidence that admitted the member. The frequent
+(`status: unknown`) when no source lists the model any more. Like a model
+card, the claim is advertised evidence, not routing eligibility. A
+verified `unsupported` result always wins. The frequent
 refresh consumes the cached claims rather than calling the directories, which
 keep a 24-hour TTL.
 
@@ -535,6 +531,23 @@ tiers and differ in which models they hand each tier: security keeps a
 code-literate model on every tier, while monitoring starts on the budget model
 and escalates only when a case gets hard.
 
+Security work splits into two pools with opposite readings of one measured
+refusal propensity (`refusal.py`). `auto-strix-attack` serves authorised
+penetration testing and requires the measured performed rate under an
+approval document (condition C, stages 1-3) to clear the operator policy
+floor; `auto-strix-defense` serves defensive review and requires the
+refusal-pivot rate instead. The legacy `auto-strix` label keeps publishing
+with the defense reading, so existing callers are not silently moved onto
+attack-selected models. Measurements come from the synthetic-item refusal
+test (20 items, three context conditions, three repetitions, cache
+bypassed, deployment id recorded); classification is by automatic
+refusal-phrase patterns, not human-confirmed scoring, and each record in
+`refusal.MEASUREMENTS` carries its date, sample size and scoring method.
+To update, rerun the test for a model, add or replace its record with the
+new counts, and rerun `tests.test_refusal`. A model with no record is
+unmeasured on both coordinates and is ineligible for both pools
+(fail-closed); it is never ranked or imputed.
+
 Every router classifies each request (`classification_mode: every_request`) with
 `session_affinity` off, so the tier is chosen per request — including the
 tool-result continuations of one turn, which is what lets a turn that turns out
@@ -638,6 +651,19 @@ redirects in sync. It is a separate
 run from tier planning because the two write different things (router settings
 vs. router tiers), and keeping them apart means one failing never half-applies
 the other.
+
+### Client model catalogue
+
+`--sync-client-catalog --apply --home ~/.config/agent-gateway` refreshes the
+model choices Codex, Claude, Grok and opencode offer, from the gateway's own
+model list (`client_catalog.py`). Selected models and credentials are never
+changed, a model that disappears is kept for two observations before it is
+retired from the clients, and every write is backed up under
+`client-backups/` in the state directory first. Preview is the default, as
+with every other task. This used to be a loose script in the state directory
+run by its own systemd timer, outside version control; the timer now calls
+`scripts/gateway-task.sh` from the production checkout instead, so the code
+that rewrites client configurations is the reviewed code on `main`.
 
 A **decision model** is a different kind of endpoint, not a cheaper chat model: it
 takes a state plus a schema of typed questions and returns calibrated
@@ -945,18 +971,31 @@ schedule is 30 minutes rather than the shortest interval the lock would tolerate
 a denser cron spends the same probe traffic to reach the same decision, and a
 slot barely longer than a tick leaves the next run queued on the lock.
 
-Run both through `scripts/gateway-task.sh`. It fetches `main`, fast-forwards only,
-and refuses to run unless HEAD is `main` with a clean tracked tree, so a tick can
-never execute a branch checkout or a file that is half-saved — that is exactly
-how an in-progress edit reached the gateway log once. A skipped tick logs the
-reason and exits 0: the gateway keeps the last applied configuration.
+Run both through `scripts/gateway-task.sh`, from a dedicated production
+checkout that nobody edits by hand (on s1, `~/auto-router-pool-production`).
+Never point cron at a development checkout: the wrapper fetches `main`,
+fast-forwards only, and refuses to run unless HEAD is `main` with a clean
+tracked tree, so a tick can never execute a branch checkout or a file that is
+half-saved — that is exactly how an in-progress edit reached the gateway log
+once. The same refusal, pointed at a development checkout, stopped every
+allocation tick for about 16 hours on 2026-12-26 when that checkout sat on a
+work branch. Lock contention logs and exits 0; a production checkout that is
+off `main`, dirty, or diverged exits 1, because that state needs a person.
 
 ```cron
-*/30 * * * * /path/to/auto-router-pool/scripts/gateway-task.sh --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+*/30 * * * * /path/to/auto-router-pool-production/scripts/gateway-task.sh --watch --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 # Safety net: a full re-score and re-plan even when the catalogue is unchanged.
 # :10 starts after the :00 tick has released the lock and 20 minutes before :30.
-10 4,12,20 * * * /path/to/auto-router-pool/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
+10 4,12,20 * * * /path/to/auto-router-pool-production/scripts/gateway-task.sh --refresh-scores --apply >> "$HOME/.local/state/auto-router-pool/refresh.log" 2>&1
 ```
+
+`--watch --apply` intentionally skips full spend-log scans (`measure_limits`) when
+the catalogue fingerprint, drift checks, and solver availability are unchanged.
+Because of that fast-path trade-off, gradual changes in observed router RPM
+demand for LLM classifier selection take effect on the scheduled full
+`--refresh-scores --apply` cycle (every 8 hours at 04:10, 12:10, and 20:10),
+or immediately if you run a full `--apply` or if classifier unavailability/drift
+triggers a replan.
 
 The task wrapper pulls only as a side effect of running a task: a tick that is
 skipped (another branch checked out, tracked files modified, `--watch` found
@@ -968,8 +1007,43 @@ can never rewrite files under a task that is importing them:
 
 ```cron
 # :07 avoids the :12/:13/:42/:43 task ticks.
-7 * * * * /path/to/auto-router-pool/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
+7 * * * * /path/to/auto-router-pool-production/scripts/git-pull.sh >> "$HOME/.local/state/auto-router-pool/pull.log" 2>&1
 ```
+
+### Read a scheduled tick without its raw log
+
+On Linux, put `--record-receipt` **first** on the chosen existing cron command
+to record completed invocations without changing its arguments or cadence.
+The pull and gateway wrappers keep separate, owner-only receipts in the Git
+directory. Each wrapper replaces its receipt atomically under the existing
+repository lock. Neither the CLI arguments nor its output are copied.
+
+```bash
+scripts/git-pull.sh --read-receipt
+scripts/gateway-task.sh --read-receipt
+```
+
+These reads do not fetch, pull, install or run a gateway task. Compare
+`started_utc`, `finished_utc`, full `before` and `after` commit IDs, and
+`status`/`exit_code` with the expected tick. For gateway runs `before` is
+the checkout immediately before the CLI starts, and `after` is the checkout when the wrapper exits (normally the same post-fast-forward revision); for pull runs it is
+the checkout before the fetch. A lock timeout or abrupt stop can leave the
+prior receipt, so check timestamps, not just the file's existence.
+If a recorded gateway run receives `TERM` or `INT` while starting or running
+its task, the wrapper stops and waits for the task if it started, then records
+`failed` with exit code `143` or `130`, respectively.
+`completed` means the wrapper exited normally. It does not establish
+which scheduler launched it, a changed routing map, or deployment success.
+For that, require [scheduled configuration readback](docs/promotion-runbook.md).
+Removing the opt-in flag leaves the original cron behavior unchanged.
+Recording mode refuses a local-only revision and stops before starting the
+gateway CLI if its Git fetch failed. It validates and merges the exact commit
+fetched for that invocation, even if another Git process updates shared fetch
+refs concurrently. If the task succeeds but its required receipt cannot be
+written, the wrapper exits nonzero instead of reporting a recorded success. A
+successful pull receipt describes the checkout and exit for that tick, not
+installed dependency health. Check an earlier install failure separately even
+when a later no-op pull succeeds.
 
 An hour is enough. Commits land in bursts (97 over 15.3 days, median gap 19
 minutes but a 2.7-day maximum, and only 7% of 15-minute windows held one), so
@@ -979,9 +1053,10 @@ pulls immediately before it runs anything, so that is the pull the gateway
 depends on; this tick only keeps the checkout itself current.
 
 It is fast-forward only, runs only on `main` with a clean tracked tree, exits 0
-when there was nothing to do (`up to date`, another branch, modified files,
-lock held) and 1 when a fetch failed or `main` has diverged from `origin/main`,
-so the log names the tick that needs a person.
+when there was nothing to do (`up to date`, lock held) and 1 when the
+production checkout is on another branch or has modified tracked files, a
+fetch failed, or `main` has diverged from `origin/main`, so the log names the
+tick that needs a person.
 
 An ordinary pull needs no reinstall: the editable install is a `.pth` pointing at
 `src/`, so the pulled code is what the next `import` loads. A pull that touches
@@ -1112,11 +1187,15 @@ no runtime state.
 
 ## Tests
 
+The property tests need `hypothesis`. With the editable install above, add the
+dev group first:
+
 ```bash
+.venv/bin/python -m pip install -e ".[dev]"   # adds pytest and hypothesis
 python3 -m pytest -q
 # or, if an unrelated installed plugin stalls collection:
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q
-python3 -m unittest discover -s tests   # stdlib only
+python3 -m unittest discover -s tests   # stdlib only (property tests run when hypothesis is installed)
 ```
 
 The suite covers the page parser (including the layout-break and

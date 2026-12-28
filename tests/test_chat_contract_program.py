@@ -28,7 +28,7 @@ TEXT_PLAN = {tiers.T_CODE: [("coder", "low")], tiers.T_VIDEO: [("video", None)]}
 
 def contract_for(tier_map):
     return tiers.contract(tier_map, tiers.AUTO_DEFINITIONS, tiers.AUTO_EXAMPLES,
-                          tiers.AUTO_PROMPT, tiers.T_CHAT)
+                          tiers.T_CHAT)
 
 
 class CatchAllSlotTest(unittest.TestCase):
@@ -116,6 +116,42 @@ class DefaultSlotTest(unittest.TestCase):
             self.assertTrue(
                 any(v.startswith("output_mismatch") for v in refused[0]["violations"]),
                 default)
+
+    def test_catalog_video_registered_as_chat_is_not_a_retained_default(self):
+        rows = self.rows("catalog-video")
+        catalog_video = model("catalog-video", 500000, mode="chat")
+        catalog_video["litellm_params"]["model"] = "provider/video-upstream"
+        rows.append(catalog_video)
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": TEXT_PLAN}, None, refused=refused,
+            catalog={"video-upstream": {"mode": "video_generation"}},
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(refused[0]["reason"], "default_violates_hard_rows")
+        self.assertTrue(
+            any(v.startswith("output_mismatch") and ":video" in v
+                for v in refused[0]["violations"]),
+            refused[0]["violations"],
+        )
+
+    def test_another_provider_same_tail_video_row_is_not_incumbent_evidence(self):
+        # ``other/video-upstream`` being video_generation says nothing about
+        # the default's own ``provider/video-upstream``; the plan keeps the
+        # text incumbent instead of refusing it on another provider's row.
+        rows = self.rows("text-default")
+        rows[-1]["model_name"] = "unrelated-image"  # image-as-chat row renamed away
+        text_default = model("text-default", 500000)
+        text_default["litellm_params"]["model"] = "provider/video-upstream"
+        rows.append(text_default)
+        refused = []
+        changes = apply.plan(
+            rows, {"auto": TEXT_PLAN}, None, refused=refused,
+            catalog={"other/video-upstream": {"mode": "video_generation"}},
+        )
+        self.assertEqual(refused, [])
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["config"]["default_model"], "text-default")
 
     def test_live_incumbent_is_retained(self):
         refused = []
@@ -279,3 +315,38 @@ class UnavailableCapacityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClassifierPromptPropertyTest(unittest.TestCase):
+    """The prompt may name only tiers the router publishes (2026-12-20 audit).
+
+    LiteLLM constrains the classifier's structured output to the published
+    labels, so a prompt that names a withheld tier sends the request to the
+    fallback instead of the tier it asked for. Every subset is checked, not a
+    sample: the taxonomy has eight tiers, so there are 255 non-empty maps.
+    """
+
+    def test_every_subset_of_published_tiers_names_only_published_tiers(self):
+        import itertools
+
+        names = list(tiers.AUTO_DEFINITIONS)
+        for size in range(1, len(names) + 1):
+            for subset in itertools.combinations(names, size):
+                tier_map = {tier: [("m", "medium")] for tier in subset}
+                prompt = contract_for(tier_map)["classification_prompt"]
+                for tier in names:
+                    if tier in prompt:
+                        self.assertIn(tier, subset, (subset, tier))
+
+    def test_complex_code_degrades_to_the_code_tier_when_ops_is_withheld(self):
+        prompt = contract_for({tiers.T_CODE: [("c", "medium")],
+                               tiers.T_CHAT: [("t", "medium")]})["classification_prompt"]
+        self.assertIn(tiers.T_CODE, prompt)
+        self.assertNotIn(tiers.T_OPS, prompt)
+        self.assertNotIn(tiers.FRONTIER, prompt)
+
+    def test_hardest_text_degrades_to_the_strongest_published_text_tier(self):
+        prompt = contract_for({tiers.T_CHAT: [("t", "medium")],
+                               tiers.T_OPS: [("o", "high")]})["classification_prompt"]
+        self.assertIn(tiers.T_OPS, prompt)
+        self.assertNotIn(tiers.FRONTIER, prompt)

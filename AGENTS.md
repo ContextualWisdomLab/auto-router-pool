@@ -69,7 +69,14 @@ Applied consistently:
   highest.
 - `pool.pick_classifier` picks the cheapest model above the same floor for the
   LLM judge, because classification runs on every request.
+- When that floor is unreachable at serving effort, the classifier and the
+  default relax to the cheapest model whose best rung still proves the floor,
+  and to the cheapest available model when none proves it. Relaxing to the
+  highest index is prohibited (ADR 0022).
 - `pool.pick_micro` maximises quality per run cost for light tiers.
+- Effort rungs are coarse and provider-declared. A floor between measured
+  rungs is met by an effort mixture (`assign.effort_mixture`), never by
+  interpolating an unmeasured rung's index (ADR 0023).
 
 Rules that follow:
 
@@ -375,11 +382,15 @@ decision is structural.
 
 ## Live refresh needs the patched checkout and verification of /model/info
 
-Edits in a workspace copy do not affect `~/auto-router-pool` or its cron job.
-`scripts/gateway-task.sh` also skips a checkout with tracked modifications, so
-an uncommitted fix is never picked up by cron. Apply the change to the live
-checkout, run maintenance and refresh with the live `.venv`, and read the live
-`auto` row from `/model/info` to prove it changed. A full refresh takes many
+Cron runs from the dedicated production checkout
+`~/auto-router-pool-production`, never from the development checkout
+`~/auto-router-pool`. Edits in a workspace copy or in the development
+checkout do not affect cron, and the development checkout may sit on any
+branch. `scripts/gateway-task.sh` refuses a production checkout with tracked
+modifications, so an uncommitted fix is never picked up by cron. Merge the
+change, let the production checkout fast-forward to it, run maintenance and
+refresh there with its `.venv`, and read the live `auto` row from
+`/model/info` to prove it changed. A full refresh takes many
 minutes and maintenance can exceed a short command timeout; run long steps in
 background, check exit status, and never treat an interrupted partial write as
 a completed apply.
@@ -421,10 +432,13 @@ focused tests. Graph output under `/tmp` is evidence only; do not commit it.
 ## Ship and keep the cron checkout clean
 
 A fix is unfinished until it is committed, pushed, opened as a reviewed PR and
-merged. `scripts/gateway-task.sh` skips a checkout with uncommitted tracked
-changes, so a dirty live checkout silently stops the scheduled refresh from
-using the fix; commit and merge the change, then verify the live row after the
-next applied refresh or maintenance run.
+merged. Cron runs only from the dedicated production checkout
+`~/auto-router-pool-production`, which nobody edits by hand and which stays
+on `main`; `scripts/gateway-task.sh` fails loudly if that checkout is off
+`main` or dirty. Never point cron back at the development checkout: on
+2026-12-26 a work-branch checkout there stopped every allocation tick for
+about 16 hours. Commit and merge the change, then verify the live row after
+the next applied refresh or maintenance run from the production checkout.
 
 ## Headroom load is balanced across hosts through Traefik
 
@@ -566,17 +580,19 @@ same-mode deployment into the existing canonical group (`merged=True`, matching
 `case_normalize_pass` and `rename_numeric_suffix_groups`) and skips only a
 router collision or an incompatible `mode`.
 
-## Retry multi-replica `/model/info` readback before rolling back router updates
+## Retry multi-replica `/model/info` and `/router/settings` readbacks
 
 LiteLLM runs three replicas behind Traefik with
 `PROXY_CONFIG_RELOAD_INTERVAL_SECONDS = 30`. `apply.apply()` previously ignored
 `client.patch` error responses and performed a single immediate `GET /model/info`
 readback, so a readback landing on a sibling replica before DB reload triggered
 false rollbacks (`verification failed; rolled back`) on consecutive live
-refreshes (`07:56:34Z` and `08:24:50Z`). `apply.apply()` now checks every PATCH
-response immediately, retries readback across `VERIFY_DELAYS` (31.5s total) on
-real HTTP clients until convergence, and reports the exact drifted router and
-field (`<router>:<field>`) if drift persists.
+refreshes (`07:56:34Z` and `08:24:50Z`). The same single-readback race also
+affected `/config/update` -> `/router/settings` in `apply.ensure_tier_fallbacks`
+(`fallbacks_failed`) and `live._verify_readback` (`--live-fallbacks --apply`).
+All three now check write errors immediately and retry readback across
+`apply.VERIFY_DELAYS` (31.5s total) on real HTTP clients until replicas
+converge, reporting exact `<router>:<field>` drift if failure persists.
 
 ## Pick real chat canaries and fall through on inconclusive `unhealthy` in `budget_sweep`
 
@@ -601,3 +617,190 @@ Removed remaining hardcoded `ROUTERS` / `startswith("auto")` checks from
 (`_eligible_live_models`). All now classify complexity routers structurally via
 `limits.is_router(row)` (which checks `complexity_router_config` and
 `auto_router/` in addition to known labels).
+
+## Never wipe `auto_router/*` deployments before DB awaits in LiteLLM `clear_cache()`
+
+LiteLLM v1.108.3's `model_management_endpoints.clear_cache()` deleted every
+`auto_router/*` deployment (`auto`, `auto-classify`, `auto-strix`,
+`auto-advisor`) and popped its strategy registries *before* awaiting PostgreSQL
+inside `proxy_config.add_deployment_locked()`. Because `add_deployment_locked`
+takes 1-3 seconds across DB fetches for 1,100+ models, every single
+`/model/block`, `/model/unblock`, or `PATCH /model/{id}/update` created a 1-3s
+data-plane blackout where concurrent `model=auto` requests hit
+`Router._common_checks_available_deployment` and failed with `400 You passed in
+model=auto. There are no healthy deployments for this model` (46 hits during a
+single `budget_sweep` run). `Router.upsert_deployment` already calls
+`_unregister_pre_routing_strategy_for_deployment` and `add_deployment`
+synchronously with zero awaits when a router row actually changes.
+`~/.config/agent-gateway/db_settings_bootstrap.py` now patches `clear_cache` on
+both `model_management_endpoints` and `model_access_group_management_endpoints`
+at worker startup so `clear_cache` delegates directly to
+`add_deployment_locked` without pre-wiping `auto_router/*` deployments.
+
+## Discover routers via `limits.router_names` everywhere and keep tests warning-free
+
+Remaining `in ROUTERS` / `not in ROUTERS` checks in `apply.py`
+(`tier_fallback_targets`, `ensure_tier_fallbacks`, `routing_check`,
+`tier_integrity`), `cli.py` (`selected_models`, `effective_router_map`,
+`_run_locked`), and `maintenance.py` (`case_normalize_pass`) now discover
+complexity routers structurally via `limits.is_router` / `limits.router_names`
+so an operator-named router such as `smart-pool` is verified and reconciled
+identically to `auto`. Closing caught `urllib.error.HTTPError` responses in
+`aa.py` (both `get_decision_scores` and `get_variants`) prevents unclosed HTTP
+file handles and eliminates all four Python 3.14 `ResourceWarning: Implicitly
+cleaning up <HTTPError>` messages so the full test suite runs warning-free.
+
+## Workstream C: a CLIProxyAPI rate limit that should have cleared but did not
+
+`rate_limit.cliproxy_rate_limit_watch` (ADR 0021) tracks one episode per
+CLIProxyAPI deployment in `cliproxy-rate-limit-episodes-v2.json` (schema v2, key
+`deployments`): when the limit started, the earliest announced reset, the reset
+source (`reset_seconds`, `retry-after` or `reset_time`), a redacted last
+upstream error, the newest probes and `probe_count`. A deployment is
+`not_recovering` when its announced reset plus `grace_seconds` has passed while
+the latest probe is still a rate limit, or when no reset was ever announced and
+the episode outlived `unannounced_bound_seconds`. Once a rate limit is observed,
+`availability_held` remains true through intervening 402/credit, 5xx and
+unmeasured probes; none is reclassified as rate-limit-not-recovering, but none
+releases routing eligibility until an `ok` probe clears the episode. A 402/credit
+answer is `budget_exhausted`, a 5xx is `upstream_error`; a `hosted_vllm` "Too Many Requests" is an ordinary throttle
+outside the `cliproxyapi-shared` credential and is never tracked.
+
+Rules:
+
+- Scope is CLIProxyAPI rows that are blocked or in a LiteLLM cooldown, plus any
+  row with an episode. Other credentials are never probed and never tracked.
+- The watcher never writes to the registry. Not-recovering deployments are
+  compiled as unavailable by the plan (`unavailable_ids` unioned with Redis
+  cooldown ids), so their groups leave the tiers until one probe answers; they
+  are never deleted and the recovery sweeps restore them on their own evidence.
+  A successful episode clear writes `auto-pool-replan-pending` so a maintenance
+  run cannot consume the recovery signal before a successful plan publication.
+  `plan_drift` includes Redis cooldown IDs, and the v2-aware `live.py` terminal
+  fallback picker honors active episodes too.
+- Every bound comes from `RateLimitPolicy` with documented environment
+  overrides (`AUTO_POOL_RATE_LIMIT_{GRACE,UNANNOUNCED,BACKOFF_BASE,
+  BACKOFF_MAX,PROBE_HISTORY}`); defaults reuse existing policy constants. Probe
+  timestamps use the injected clock at response receipt, not the start of a
+  sequential probe batch.
+  Backoff doubles from the base to the cap and never delays the detection
+  deadline. A preview writes nothing.
+- The v2 state file is the only episode memory and survives restarts; a legacy v1
+  file (ADR 0016, per-upstream) is read for migration but never overwritten, so
+  rollback cannot destroy v2 history. An unreadable existing v2 file is reported
+  and fails closed rather than becoming an empty state. The watcher,
+  `--health-report` (read-only snapshot) and the `--watch` no-change line all
+  read the same file, so one schema change must keep all three working.
+- Absence of evidence is not evidence of absence. An empty `/model/info` read
+  (`rows == []`, what `models()` returns on an unreadable registry) is an
+  outage: the watcher keeps every saved episode, reports them unprobed with
+  `registry_read_empty`, and writes nothing — an empty read must never delete
+  episodes as `deployment_gone`, or the next tick would re-admit every throttled
+  group without one answering probe. A migrated v1 episode carries the neutral
+  `cooldown` scope, never an inferred `blocked`: the v1 record does not say how
+  the deployment was held, and claiming blocked would end the episode on the
+  first unblocked row without a probe.
+- A recovery a sweep verified in this tick outranks the watcher's earlier
+  verdict. The sweeps run after the watcher, so `cli.py` collects their
+  `unblocked` actions and `rate_limit.reconcile_recovered` drops those
+  deployments from the report (recording `recovery_sweep_unblocked` in
+  `cleared`) before `unavailable_ids` and `plan_drift` run; `plan_drift`
+  counts them as returning groups. Conversely, a healthy run's exclusion
+  lists are its own measurements: `rate_limit.overlay_stored` falls back to
+  the persisted lists only when the episode save (or read) failed, so a
+  preview's fresh `not_recovering` verdict reaches the plan instead of being
+  replaced by the stale saved list.
+
+## Never generate `-2`/`-3` counters in `plan_lmstudio`, and verify live terminal fallback health
+
+`extra_catalogs.plan_lmstudio` was the last remaining path that appended numeric
+counter suffixes (`-2`/`-3`) on collision; it now disambiguates with `__`
+upstream qualification (matching `plan_credential_models`) and an operation
+qualifier only if needed, and `maintenance.rename_numeric_suffix_groups` also
+covers `lmstudio_sync` rows. Separately, `SpendLogs` showed 145/172 (84%) live
+errors hitting terminal fallbacks (`claude-fable-5-1` in a 14,661s Redis
+cooldown and `gpt-6-luna` in a 49,093s cooldown) while `cursor-chat-bridge`
+unblocked rows returned `auth_unavailable`. `live.py` (`--live-fallbacks`) now
+deprioritizes groups whose unblocked deployments are all in Redis cooldown
+(`maintenance.cooldown_lookup`) or active `cliproxy-rate-limit-state.json`
+cooldowns, and `_probe_live_terminal` verifies the chosen chat terminal answers
+`ok` (bounded to 12 probes) before rewriting 400+ fallback chains.
+
+## Verify upstream Codex OAuth quota against CLIProxyAPI's cached cooldowns
+
+CLIProxyAPI caches long `usage_limit_reached` cooldowns in RAM until the
+originally reported `resets_at` timestamp (for example, `codex-5f6144b0` hit a
+93h limit on 2026-12-18 with `resets_at=2026-12-22T17:51:36+09:00`). When
+OpenAI resets the quota early (`chatgpt.com/backend-api/wham/usage` already
+returned `allowed=true`, `limit_reached=false`, `used_percent=1%` since
+2026-12-20 07:18 KST), CLIProxyAPI's local timer still ticks down smoothly
+(`remaining=46h6m`), so timer-only checks report `stuck=false` and every Codex
+model stays dark behind synthetic local 429s. `quarantine.probe_codex_oauth_quota`
+and `quarantine.cliproxy_model_owners` now cross-check cooling native `openai`
+Codex models against live `wham/usage` (requiring a paid account to be open
+whenever paid credentials exist so an open free account cannot false-positive
+on paid-only models) and flag `upstream_quota_already_reset`. Kept separate
+from the pure detector, `quarantine.heal_stuck_cliproxy_cooldowns` resets
+CLIProxyAPI once on `--apply` (throttled by `last_reset_at` in
+`cliproxy-rate-limit-state.json`, which `cliproxy_rate_limit_watch` preserves)
+before `blocked_recovery_sweep` and `cliproxy_recovery_sweep` so recovered
+deployments unblock in the same tick; `reset_cliproxy_cooldowns` also injects
+`XDG_RUNTIME_DIR` / `DBUS_SESSION_BUS_ADDRESS` so `systemctl --user restart`
+works under cron/headless shells.
+
+## Watch unblocked CLIProxyAPI deployments and Claude OAuth quotas too
+
+Checking only `blocked=True` rows misses stale CLIProxyAPI cooldowns as soon as
+deployments are unblocked: LiteLLM routes around them via Redis cooldown while
+their DB `blocked` flag stays `false`. `quarantine.cliproxy_rate_limit_watch`
+now watches blocked rows, LiteLLM Redis-cooling deployments (`cooldown_lookup`),
+already-tracked cooling upstreams, and one unblocked chat canary per native
+OAuth owner (`openai`/`anthropic`), and `probe_cliproxy_oauth_quotas` verifies
+both Codex (`chatgpt.com/backend-api/wham/usage`) and Claude
+(`api.anthropic.com/api/oauth/usage`). When `heal_stuck_cliproxy_cooldowns`
+resets CLIProxyAPI, `--maintenance --apply` touches `auto-pool-replan-pending`
+and `--watch` bypasses its fingerprint skip so recovered models re-enter the
+pool automatically on the very next tick. Cron runs from the dedicated
+production checkout `~/auto-router-pool-production` on `main`, so the
+development checkout's branch can never stop a tick.
+
+## A published field name is matched by case, not spelling (ADR 0020 addendum)
+
+AA renamed `frontierCode20` to `frontiercode20` without changing the eval, and
+the exact-key `TASK_FIELDS` lookup measured `code` 0/73 on every tick, so every
+tier that needs `code` was withheld. `aa._task_scores` matches exact case first,
+then any case, and stores the canonical name. A cache-shape change that the
+cached `numeric` can already answer is upgraded in place (`aa._upgrade`) and
+answers at once. It is marked `upgraded_from` and owes one refetch for the rows
+the old parser dropped, paid `aa.UPGRADE_REFETCH_PER_TICK` pages per tick,
+oldest first: a schema bump that refetches every page in one tick is an AA fetch
+storm.
+## GitHub CLI check polling
+
+- Do not run `gh run watch` or `gh pr checks --watch` concurrently across agents, shells, or repositories. If a long-running watcher is necessary, serialize it: only one active watcher for the shared GitHub account.
+- Prefer spaced one-shot `gh pr checks` calls, or `gh run list` followed by `gh run view <id>` for one run's detail. `gh run view` reports a single workflow run, not the PR's whole check matrix: a single run's success must never be reported as the PR passing all checks. Coordinate polling ownership, avoid tight retry loops, and never report an in-progress check as passed.
+- Concurrent watcher traffic can trigger GitHub HTTP 403/secondary rate limits. Stop duplicate watchers, respect `Retry-After` or rate-limit reset and back off before retrying; distinguish rate limiting from authorization failure. Do not log out, rotate credentials, or re-authenticate merely because a poll returned 403.
+
+## Workstream D: Headroom balance across hosts (ADR 0019)
+
+- Headroom is the `headroom-ai` compression proxy behind the LiteLLM
+  `headroom-compression` guardrail. It is reached through the Traefik `headroom`
+  entrypoint, and the Traefik file's `headroom` service is the only inventory of
+  instances. Add or remove a host by editing that list through
+  `--headroom-servers`, not by hand and not in code.
+- `--headroom-servers ... --apply` refuses an added server that does not answer
+  `/health` as healthy and ready. It backs the file up beside itself, rewrites
+  only the server lines, and reads the list back. A removed server is never
+  checked.
+- `--headroom-check` reports health of each instance and of the entrypoint, the
+  split measured from the Traefik access log, and a `server_without_traffic`
+  problem when a listed instance gets no requests while a sibling has at least
+  20. Judge balance from this report, not from the server list.
+- `/v1/retrieve` is loopback-only in Headroom 0.43.1 and no proxy token is set, so
+  CCR retrieval does not reach any instance through Traefik. Do not report a
+  retrieval failure as a balancer fault until that is fixed.
+- The `retry` middleware is for transport failures only. It is safe here because
+  `/v1/compress` is a pure function of its body.
+- Never put a host address or a secret in the repository or in the compose
+  definition for this service. The remote container's environment holds
+  `HEADROOM_*` settings only, with no API key.

@@ -706,6 +706,112 @@ class SupportedParametersTest(unittest.TestCase):
             self.assertEqual(model_info["supports_reasoning"], True)
             self.assertEqual(model_info["supported_parameters"], ["tools"])
 
+    def test_a_failed_fetch_serves_only_a_readable_cache_from_the_same_source(self):
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "x", "supported_parameters": ["tools"]}]}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            same = parameter_sources.refresh(home, url="https://a.test/models",
+                                             fetcher=offline, now=10**9)
+            self.assertTrue(same["stale"])
+            self.assertEqual(same["models"], 1)
+            other = parameter_sources.refresh(home, url="https://b.test/models",
+                                              fetcher=offline, now=100)
+            self.assertFalse(other["cached"])
+            self.assertEqual(other["models"], 0)
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.refresh(home, url="https://a.test/models",
+                                                   fetcher=offline, now=100)
+            self.assertFalse(unreadable["cached"])
+
+    def test_enrich_applies_only_a_cache_that_refresh_would_accept(self):
+        # refresh() and enrich() must agree on cache validity: a cache from
+        # another source, or one with an unreadable stamp, is not evidence.
+        from auto_router_pool import parameter_sources
+
+        def offline(_):
+            raise OSError("offline")
+
+        good = {"models": [{"id": "openai/gpt-6", "supported_parameters": ["tools"]}]}
+        reasoning = {"openai": {"models": {"gpt-6": {"reasoning": True}}}}
+        rows = [row("gpt-6", "route-id", model="openai/gpt-6")]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            parameter_sources.refresh(home, url="https://a.test/models",
+                                      fetcher=lambda _: good, now=100)
+            other = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                             url="https://b.test/models",
+                                             fetcher=offline, now=100)
+            self.assertEqual(other["changes"], [])
+            path = home / parameter_sources.CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            unreadable = parameter_sources.enrich(FakeClient(), rows, home, apply=True,
+                                                  url="https://a.test/models",
+                                                  fetcher=offline, now=100)
+            self.assertEqual(unreadable["changes"], [])
+
+            parameter_sources.refresh(
+                home, url=parameter_sources.MODELS_DEV_URL, fetcher=lambda _: reasoning,
+                now=100, name=parameter_sources.REASONING_CACHE_NAME,
+                parser=parameter_sources.parse_reasoning,
+            )
+            path = home / parameter_sources.REASONING_CACHE_NAME
+            cache = json.loads(path.read_text())
+            path.write_text(json.dumps({**cache, "fetched_at": "invalid"}))
+            stale_reasoning = parameter_sources.enrich(
+                FakeClient(), rows, home, apply=True, url="https://a.test/models",
+                fetcher=offline, now=100,
+            )
+            self.assertEqual(stale_reasoning["changes"], [])
+
+    def test_a_non_object_provider_models_value_is_an_unsupported_shape(self):
+        from auto_router_pool import parameter_sources
+        payload = {"a": {"models": ["x"]},
+                   "b": {"models": {"m": {"tool_call": True}}}}
+        with self.assertRaisesRegex(ValueError, "unsupported_source_shape"):
+            parameter_sources.parse(payload, source="s", fetched_at="now")
+
+    def test_a_failed_reasoning_patch_still_backfills_parameters(self):
+        from auto_router_pool import parameter_sources
+
+        class RefusingReasoning(FakeClient):
+            def __init__(self):
+                super().__init__(info=[{"model_info": {"id": "route-id"}}])
+
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                if "supports_reasoning" in body["model_info"]:
+                    return {"error_status": 500}
+                self.info[0]["model_info"].update(body["model_info"])
+                return {}
+
+        payloads = {
+            parameter_sources.DEFAULT_URL: {"data": [{"id": "openai/gpt-6",
+                "supported_parameters": ["tools"]}]},
+            parameter_sources.MODELS_DEV_URL: {"openai": {"models": {"gpt-6": {
+                "reasoning": True}}}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            client = RefusingReasoning()
+            report = parameter_sources.enrich(
+                client, [row("gpt-6", "route-id", model="openrouter/openai/gpt-6")],
+                Path(directory), apply=True, now=100,
+                fetcher=lambda source: payloads[source],
+            )
+        actions = [change["action"] for change in report["changes"]]
+        self.assertEqual(actions, ["failed_reasoning", "updated"])
+        self.assertEqual(client.info[0]["model_info"]["supported_parameters"], ["tools"])
+        self.assertEqual(report["readback"], {"route-id": True})
+
     def test_malformed_source_fails_closed_and_expiry_refetches(self):
         from auto_router_pool import parameter_sources
         with tempfile.TemporaryDirectory() as directory:
@@ -855,3 +961,60 @@ class CaseNormalizeAndRouterMetadataTest(unittest.TestCase):
         self.assertFalse(sent["supports_function_calling"])
         self.assertEqual(sent["tool_calling_advertised"]["status"], "unknown")
         self.assertEqual(maintenance.router_metadata_pass(client, rows), [])
+
+    def test_router_metadata_never_caps_uncapped_router_or_lowers_legacy_ceiling(self):
+        uncapped_router = row(
+            "auto", "r1", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        capped_member = row("capped", "m1", model="openai/capped")
+        capped_member["model_info"].update({"rpm": 90, "tpm": 9000})
+        uncapped_member = row("uncapped", "m2", model="openai/uncapped")
+
+        client = FakeClient()
+        self.assertEqual(
+            maintenance.router_metadata_pass(client, [capped_member, uncapped_member, uncapped_router], apply=True),
+            [],
+        )
+        self.assertEqual(client.calls, [])
+
+        # A legacy-capped router is raised by measured throughput of uncapped members
+        # and is never lowered when a member carries a smaller stated ceiling.
+        legacy_router = row(
+            "auto", "r2", model="auto_router/complexity_router",
+            complexity_router_config={"tiers": {"T": ["capped", "uncapped"]}, "default_model": "uncapped"},
+        )
+        legacy_router["model_info"].update({"rpm": 200, "tpm": 20000})
+
+        class PatchClient(FakeClient):
+            def patch(self, path, body):
+                self.calls.append(("PATCH", path, body))
+                legacy_router["model_info"].update(body["model_info"])
+                return {}
+
+        pclient = PatchClient()
+        # Member cap (90/9000) is lower than legacy router (200/20000): must not lower.
+        self.assertEqual(
+            maintenance.router_metadata_pass(pclient, [capped_member, uncapped_member, legacy_router], apply=True),
+            [],
+        )
+        # A thin sample (turns < MIN_TURNS) must not raise the legacy router ceiling.
+        self.assertEqual(
+            maintenance.router_metadata_pass(
+                pclient,
+                [capped_member, uncapped_member, legacy_router],
+                apply=True,
+                limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 3}},
+            ),
+            [],
+        )
+        # Observed throughput with >= MIN_TURNS on uncapped member (500/80000) raises legacy router monotonically.
+        changes = maintenance.router_metadata_pass(
+            pclient,
+            [capped_member, uncapped_member, legacy_router],
+            apply=True,
+            limits={"uncapped": {"rpm": 500, "tpm": 80000, "turns": 100}},
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(legacy_router["model_info"]["rpm"], 500)
+        self.assertEqual(legacy_router["model_info"]["tpm"], 80000)

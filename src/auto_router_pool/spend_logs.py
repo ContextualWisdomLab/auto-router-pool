@@ -33,7 +33,9 @@ columns = (
     'completion_tokens, "startTime" AS start_time, model, model_id, '
     'model_group, metadata, status, litellm_call_id'
 )
-if mode in ("limits", "traffic"):
+# ``reliability`` counts every request in the window, so it reads no
+# metadata column either: failed rows never carry one.
+if mode in ("limits", "traffic", "reliability"):
     columns = (
         'request_id, call_type, spend, total_tokens, prompt_tokens, '
         'completion_tokens, "startTime" AS start_time, model, model_id, '
