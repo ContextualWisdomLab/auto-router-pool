@@ -1088,9 +1088,9 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
                            floor=None, preferred=(), vision=(), relaxed=None):
     """Minimize cost at the requested serving index, then break ties by quality.
 
-    If the roster floor is unreachable and relaxation is allowed, maximize the
-    attainable index subject to the same hard bounds and operator floors. Pin
-    that index and solve for cost again. Never relax an operator coordinate.
+    Try the roster floor at serving effort, then at the model's best measured
+    index, then without the roster floor. Minimize serving cost at each stage;
+    operator floors always apply to the serving rung.
     """
     records = []
     unavailable_names = set(unavailable or ())
@@ -1109,8 +1109,11 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
             if isinstance(value, (int, float)) and not isinstance(value, bool) \
                 and math.isfinite(float(value)):
                 values[dimension] = float(value)
-        missing = "index" not in values or not requested.keys() <= values.keys()
-        records.append((name, rung, effort, basis, values, missing))
+        missing = not requested.keys() <= values.keys() or "index" not in values
+        best_index = max((float(score) for variant in variants.values()
+                          if isinstance(score := variant.get("index"), (int, float))
+                          and not isinstance(score, bool) and math.isfinite(score)), default=0.0)
+        records.append((name, rung, effort, basis, values, missing, best_index))
     if not records:
         return None
     names = [item[0] for item in records]
@@ -1125,7 +1128,8 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
         in_usd=[value[0] for value in costs],
         out_usd=[value[1] for value in costs],
         reason_usd=[value[2] for value in costs],
-        dims=dims, floors=requested, banned=banned,
+        dims={**dims, "best_index": [item[6] for item in records]},
+        floors=requested, banned=banned,
     )
     by_index = [-item[4].get("index", 0.0) for item in records]
     objectives = [by_index]
@@ -1136,20 +1140,18 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
         objectives.append([float(order.get(name, len(order))) for name in names])
     chosen = optimize.choose(primary, objectives=objectives)
     if chosen is None and floor is not None and relaxed is not None:
-        # With a constant cost the first tie objective maximizes index. Only
-        # the roster floor is omitted; missing measurements remain barred.
-        reach = optimize.Goal(names=names, dims=dims, floors=dict(quality_floors or {}), banned=banned)
-        best = optimize.choose(reach, objectives=[by_index])
-        if best is not None and -by_index[best] < floor:
-            level = -by_index[best]
-            chosen = optimize.choose(primary, {**requested, "index": level}, objectives=objectives)
+        operator = dict(quality_floors or {})
+        for floors, basis in (({**operator, "best_index": floor}, "best_rung"),
+                              (operator, "dropped")):
+            chosen = optimize.choose(primary, floors, objectives=objectives)
             if chosen is not None:
                 relaxed.append({"constraint": "index_floor", "requested": round(floor, 4),
-                                "applied": round(level, 4)})
+                                "applied": round(floor, 4) if basis == "best_rung" else None,
+                                "basis": basis})
+                break
     if chosen is None:
         return None
-    name, rung, effort, basis, _, _ = records[chosen]
-    return name, (rung, effort, basis)
+    return names[chosen], records[chosen][1:4]
 
 
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
@@ -1168,9 +1170,9 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     written into the policy. Choosing by index instead turns every request the
     classifier cannot place into the most expensive call in the pool; the
     default must be good enough, not the frontier. Ties break towards the higher
-    index, then towards the caller's preference order. An unreachable roster
-    floor is lowered explicitly and reported, unless ``relax=False``. Neither
-    an unavailable model nor one missing operator evidence can fill the slot.
+    index, then towards the caller's preference order. If the serving floor
+    is unreachable, try the same floor at the model's best rung before dropping
+    it, unless ``relax=False``. Availability and operator floors never relax.
     """
     relaxed: list | None = [] if relax else None
     barred = set(unavailable or ()) | unavailable_groups(rows)

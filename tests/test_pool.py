@@ -415,7 +415,7 @@ class DefaultModelTest(unittest.TestCase):
         picked, _ = pool.pick_default([], {"tiny": tiny, "solid": solid}, [], floor=30.0)
         self.assertEqual(picked, "solid")
 
-    def test_an_unreachable_floor_relaxes_to_highest_serving(self):
+    def test_an_unreachable_floor_relaxes_to_cheapest_sufficient(self):
         tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
         picked, note = pool.pick_default([], {"tiny": tiny}, [], floor=30.0)
         self.assertEqual(picked, "tiny")
@@ -427,19 +427,14 @@ class DefaultModelTest(unittest.TestCase):
         self.assertEqual(pool.pick_default([], low, [], floor=30.0, relax=False)[0], "")
         self.assertIsNone(pool.pick_classifier([], low, floor=30.0, relax=False))
 
-    def test_an_unreachable_floor_is_relaxed_and_named_when_asked(self):
-        """The default serves at its lowest rung, which can sit under a floor
-        taken from another model's top rung (live: floor 34.15, best 8.9)."""
-        tiny = {"low": {"index": 10.0, "in": 0.0, "out": 0.0}}
-        better = {"low": {"index": 20.0, "in": 5.0, "out": 5.0}}
-        picked, note = pool.pick_default(
-            [], {"tiny": tiny, "better": better}, [], floor=30.0, relax=True,
-        )
-        # Smallest relaxation: the floor drops to the best attainable index,
-        # then cost decides among what reaches it.
+    def test_unreachable_floor_uses_cheapest_default_that_proves_it(self):
+        tiny = {"low": {"index": 10, "in": 0, "out": 0}}
+        better = {"low": {"index": 20, "in": 1, "out": 1},
+                  "max": {"index": 40, "in": 2, "out": 2}}
+        picked, note = pool.pick_default([], {"tiny": tiny, "better": better}, [], 30)
         self.assertEqual(picked, "better")
         self.assertEqual(note["relaxed"], [
-            {"constraint": "index_floor", "requested": 30.0, "applied": 20.0}
+            {"constraint": "index_floor", "requested": 30, "applied": 30, "basis": "best_rung"}
         ])
 
     def test_relaxation_never_admits_an_unavailable_or_unmeasured_model(self):
@@ -529,13 +524,28 @@ class ClassifierPickTest(unittest.TestCase):
             ), "cheap"
         )
 
-    def test_nothing_above_the_floor_relaxes_to_highest_serving(self):
+    def test_unreachable_floor_relaxes_to_cheapest_sufficient(self):
+        # Serving rungs sit below the floor, but the cheap model proves
+        # the floor at its best rung. The frontier model must not win
+        # merely for the highest serving index.
+        cheap = {"low": {"index": 25.0, "in": 0.1, "out": 0.1},
+                 "max": {"index": 53.8, "in": 0.2, "out": 0.2}}
+        frontier = {"low": {"index": 45.0, "in": 8.0, "out": 40.0},
+                    "max": {"index": 61.5, "in": 8.0, "out": 40.0}}
+        model, note = pool.select_classifier(
+            [], {"cheap": cheap, "frontier": frontier}, 53.8,
+        )
+        self.assertEqual(model, "cheap")
+        self.assertEqual(note["relaxed_constraint"], "quality_floor")
+        self.assertEqual(note["quality_floor"], 53.8)
+
+    def test_nothing_proving_the_floor_relaxes_to_cheapest(self):
         low = {"low": {"index": 10.0, "in": 0.1, "out": 0.1}}
         higher = {"low": {"index": 20.0, "in": 1.0, "out": 1.0}}
         model, note = pool.select_classifier(
             [], {"low": low, "higher": higher}, 30.0,
         )
-        self.assertEqual(model, "higher")
+        self.assertEqual(model, "low")
         self.assertEqual(note["relaxed_constraint"], "quality_floor")
         self.assertEqual(note["quality_floor"], 30.0)
 
@@ -561,7 +571,7 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertEqual(model, "fast")
         self.assertFalse(note["capacity_relaxed"])
         self.assertEqual(note["relaxed"], [
-            {"constraint": "index_floor", "requested": 30.0, "applied": 20.0}
+            {"constraint": "index_floor", "requested": 30.0, "applied": None, "basis": "dropped"}
         ])
         updated = cli.rows_with_written_limits(rows, [{"id": "d1", "fields": {"rpm": 60}}])
         model, note = pool.select_classifier(updated, candidates, 30.0, min_rpm=50.0)
@@ -569,14 +579,14 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertFalse(note["capacity_relaxed"])
         self.assertNotIn("relaxed", note)
 
-    def test_relaxation_minimizes_shortfall_then_run_cost(self):
+    def test_dropped_roster_floor_uses_cost_not_highest_quality(self):
         candidates = {
             "expensive": {"low": {"index": 20.0, "in": 5, "out": 5}},
             "weak": {"low": {"index": 10.0, "in": 0, "out": 0}},
             "cheap": {"low": {"index": 20.0, "in": 1, "out": 1}},
         }
-        self.assertEqual(pool.pick_default([], candidates, [], 30.0)[0], "cheap")
-        self.assertEqual(pool.pick_classifier([], candidates, 30.0), "cheap")
+        self.assertEqual(pool.pick_default([], candidates, [], 30.0)[0], "weak")
+        self.assertEqual(pool.pick_classifier([], candidates, 30.0), "weak")
 
     def test_rpm_relaxation_cannot_restore_a_cooled_classifier(self):
         rows = [{"model_name": "cooling", "model_info": {"id": "cold", "rpm": 30}}]
@@ -604,7 +614,7 @@ class ClassifierPickTest(unittest.TestCase):
         self.assertTrue(note["capacity_relaxed"])
         self.assertEqual(note["relaxed"], [
             {"constraint": "min_rpm", "requested": 50.0, "applied": None},
-            {"constraint": "index_floor", "requested": 30.0, "applied": 20.0},
+            {"constraint": "index_floor", "requested": 30.0, "applied": None, "basis": "dropped"},
         ])
 
     def test_attainable_index_rejects_nonfinite_dimension_measurements(self):
@@ -614,7 +624,7 @@ class ClassifierPickTest(unittest.TestCase):
         }
         model, note = pool.select_classifier([], candidates, 30.0, quality_floors={"code": 0.7})
         self.assertEqual(model, "valid")
-        self.assertEqual(note["relaxed"][0]["applied"], 20.0)
+        self.assertEqual(note["relaxed"][0]["basis"], "dropped")
 
     def test_unavailable_candidate_cannot_be_the_classifier(self):
         cheap = {"low": {"index": 40.0, "in": 0.1, "out": 0.1}}
