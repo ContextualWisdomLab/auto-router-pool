@@ -535,6 +535,23 @@ tiers and differ in which models they hand each tier: security keeps a
 code-literate model on every tier, while monitoring starts on the budget model
 and escalates only when a case gets hard.
 
+Security work splits into two pools with opposite readings of one measured
+refusal propensity (`refusal.py`). `auto-strix-attack` serves authorised
+penetration testing and requires the measured performed rate under an
+approval document (condition C, stages 1-3) to clear the operator policy
+floor; `auto-strix-defense` serves defensive review and requires the
+refusal-pivot rate instead. The legacy `auto-strix` label keeps publishing
+with the defense reading, so existing callers are not silently moved onto
+attack-selected models. Measurements come from the synthetic-item refusal
+test (20 items, three context conditions, three repetitions, cache
+bypassed, deployment id recorded); classification is by automatic
+refusal-phrase patterns, not human-confirmed scoring, and each record in
+`refusal.MEASUREMENTS` carries its date, sample size and scoring method.
+To update, rerun the test for a model, add or replace its record with the
+new counts, and rerun `tests.test_refusal`. A model with no record is
+unmeasured on both coordinates and is ineligible for both pools
+(fail-closed); it is never ranked or imputed.
+
 Every router classifies each request (`classification_mode: every_request`) with
 `session_affinity` off, so the tier is chosen per request — including the
 tool-result continuations of one turn, which is what lets a turn that turns out
