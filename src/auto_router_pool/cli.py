@@ -1018,6 +1018,32 @@ def parse_args(argv=None):
         "--seed-file", type=Path, default=None,
         help='JSON {"group": "deployment-id"} to unblock for --live-fallbacks',
     )
+    parser.add_argument(
+        "--headroom-check", action="store_true",
+        help="health of every Headroom instance in the Traefik service, the entrypoint and the traffic split",
+    )
+    parser.add_argument(
+        "--headroom-servers", default=None,
+        help="comma separated server URLs for the Headroom service; --apply writes them (rollback: the "
+             "check's rollback_servers)",
+    )
+    parser.add_argument(
+        "--traefik-dynamic", default=None,
+        help="Traefik dynamic file that lists the Headroom servers (env HEADROOM_TRAEFIK_DYNAMIC)",
+    )
+    parser.add_argument("--headroom-service", default="headroom", help="Traefik service and entrypoint name")
+    parser.add_argument(
+        "--headroom-entrypoint", default=None,
+        help="balancer URL (env HEADROOM_ENTRYPOINT; default: the entrypoint in the sibling traefik.yml)",
+    )
+    parser.add_argument(
+        "--headroom-access-log", default=None,
+        help="Traefik access log ('-' for stdin) to measure the per-instance split",
+    )
+    parser.add_argument(
+        "--headroom-settle", type=float, default=5.0,
+        help="seconds to wait for Traefik to reload after --headroom-servers --apply",
+    )
     parser.add_argument("--env-file", type=Path, default=None, help="file with KEY=VALUE secrets")
     parser.add_argument("--home", type=Path, default=None, help="state, cache and backup directory")
     parser.add_argument("--prefix", default="", help="only models whose id starts with this")
@@ -1038,6 +1064,18 @@ def run(args) -> int:
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom runs in its own branch below and returns, so any other job
+        # flag on the same command line would be dropped without a word. Name it
+        # and refuse instead; ``--apply`` is the only flag that belongs to both.
+        other_jobs = sorted(
+            name for name, value in vars(args).items()
+            if value is True and name not in ("apply", "headroom_check")
+        )
+        if other_jobs:
+            print(json.dumps({"error": "headroom_cannot_combine_with_other_jobs", "flags": other_jobs}))
+            return 1
+
     if args.sync_client_catalog:
         # The client catalogue sync ships in this package
         # (``client_catalog.py``). It used to be a loose script under
@@ -1051,6 +1089,29 @@ def run(args) -> int:
         if args.home:
             argv += ["--home", str(args.home)]
         return client_catalog_main(argv)
+
+    if args.headroom_check or args.headroom_servers is not None:
+        # Headroom needs neither the LiteLLM master key nor the solver: the
+        # balance lives in Traefik. Read-only check/preview stay non-blocking;
+        # --apply holds auto-pool-refresh.lock so two runs cannot rewrite the
+        # Traefik config at the same time.
+        from . import headroom
+
+        if args.headroom_servers is not None and args.apply:
+            # Match the refresh path: hold auto-pool-refresh.lock so two runs
+            # cannot rewrite the Traefik config at the same time, non-blocking
+            # so an apply in flight simply skips this tick instead of hanging.
+            settings.home.mkdir(parents=True, exist_ok=True)
+            lock_path = settings.home / "auto-pool-refresh.lock"
+            lock_path.touch()
+            with lock_path.open("r") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    print(json.dumps({"skipped": "locked", "job": "headroom_servers"}))
+                    return 0
+                return headroom.run(args)
+        return headroom.run(args)
     if args.live_fallbacks:
         # The fallback sanitizer ships in this package (``live.py``). Running it
         # through this flag leaves the host nothing to schedule but one script,
