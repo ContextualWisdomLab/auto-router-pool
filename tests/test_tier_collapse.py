@@ -90,6 +90,18 @@ class ConstructMeasuredRolesTest(unittest.TestCase):
             gaps,
         )
 
+    def test_unpriced_model_holds_no_role(self):
+        # At zero cost an unpriced construct model would win every role
+        # its vector reaches. No measured price is banned, not free.
+        plans = assign.roles({
+            **roster(),
+            "unpriced": {"high": {"index": None, "in": None, "out": None,
+                                  "dims": {"instruction": 95.0,
+                                           "reasoning": 90.0}}},
+        })
+        models = {value[0] for value in plans.values() if value}
+        self.assertNotIn("unpriced", models)
+
     def test_members_reports_missing_aggregate_not_unrated(self):
         report = []
         picked = assign.members(
@@ -159,6 +171,39 @@ class ClassifierInstructionFloorTest(unittest.TestCase):
         self.assertEqual(model, "instructed")
         self.assertFalse(note["capacity_relaxed"])
 
+    def test_unpriced_model_is_not_the_cheapest_classifier(self):
+        # Live on 2026-12-29 k-exaone had an instruction measurement and
+        # no price anywhere, so it priced at zero and beat every priced
+        # model that proved the floor. No price is infeasible, not free.
+        candidates = {
+            "unpriced": {"high": {"index": None, "in": None, "out": None,
+                                  "dims": {"instruction": 70.0}}},
+            "priced": construct(60.0, price=0.5),
+        }
+        model, _note = pool.select_classifier(
+            self.rows("unpriced", "priced"), candidates, None,
+            instruction_floor=50.0, min_rpm=10.0,
+        )
+        self.assertEqual(model, "priced")
+        default, _note = pool.pick_default(
+            self.rows("unpriced", "priced"), candidates, [],
+            instruction_floor=50.0,
+        )
+        self.assertEqual(default, "priced")
+
+    def test_measured_free_model_may_classify_unpriced(self):
+        candidates = {
+            "free": {"high": {"index": None, "in": None, "out": None,
+                              "dims": {"instruction": 70.0}}},
+            "priced": construct(60.0, price=0.5),
+        }
+        model, _note = pool.select_classifier(
+            self.rows("free", "priced"), candidates, None,
+            instruction_floor=50.0, min_rpm=10.0,
+            free_models={"free"},
+        )
+        self.assertEqual(model, "free")
+
     def test_capacity_relaxation_is_reported(self):
         candidates = {"instructed": construct(70.0, price=1.0)}
         rows = [{"model_name": "instructed",
@@ -199,6 +244,36 @@ class PartialTierFillTest(unittest.TestCase):
         )
         for media in tiers.MEDIA_TIERS:
             self.assertNotIn(media, filled["auto"])
+
+    def test_missing_tier_fills_beside_publishable_tiers(self):
+        # Live on 2026-12-29 auto published four tiers with the code and
+        # complex-coding tiers absent and auto-classify published three
+        # with COMPLEX absent: the caller only filled routers below the
+        # minimum tier count. A missing defined tier fills beside the
+        # measured tiers, which stay as measured.
+        gaps = []
+        measured = {
+            "auto-classify": {
+                "SIMPLE": [("tiny", "low")],
+                "MEDIUM": [("tiny", "medium")],
+                "REASONING": [("strong", "high")],
+            },
+        }
+        filled = tiers.fill_missing_tiers(
+            measured, self.assigned(), gaps=gaps,
+        )
+        self.assertEqual(
+            filled["auto-classify"]["SIMPLE"], [("tiny", "low")])
+        self.assertIn("COMPLEX", filled["auto-classify"])
+        self.assertEqual(
+            [model for model, _effort in filled["auto-classify"]["COMPLEX"]],
+            ["mid", "strong"],
+        )
+        self.assertTrue(any(
+            item["tier"] == "COMPLEX"
+            and item["relaxed"] == "partial_tier_fill"
+            for item in gaps
+        ))
 
     def test_unavailable_role_model_is_not_used(self):
         filled = tiers.fill_missing_tiers(

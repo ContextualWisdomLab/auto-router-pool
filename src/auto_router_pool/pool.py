@@ -1218,9 +1218,19 @@ def live_units(rows: list[dict], cooled_ids=()) -> dict[str, int]:
     return units
 
 
+def _priced_rung(rung: dict) -> bool:
+    """Whether both token prices of a rung were measured."""
+    return all(
+        isinstance(rung.get(key), (int, float))
+        and not isinstance(rung.get(key), bool)
+        and math.isfinite(float(rung[key]))
+        for key in ("in", "out")
+    )
+
+
 def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
                            floor=None, preferred=(), vision=(),
-                           capability=False, quota=None):
+                           capability=False, quota=None, free_models=()):
     """Solve serving selection with cost-first, explicit MILP tie objectives.
 
     The programme minimises measured run cost, then applies ordered secondary
@@ -1230,6 +1240,12 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
     rung while cost stays at the serving rung: the floor is the budget
     role's best-rung index, so a model can prove it at its best rung even
     when its serving rung sits below it.
+
+    A serving rung with no measured price is banned, not free: pricing it
+    at zero made an unpriced model the cheapest classifier and default on
+    2026-12-29, ahead of every priced model that proved the same floor.
+    A model the caller measured as free is the exception, on the same
+    terms as tier membership.
     """
     records = []
     unavailable_names = set(unavailable or ())
@@ -1270,7 +1286,12 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
     names = [item[0] for item in records]
     rungs = [(item[1], item[2], item[3]) for item in records]
     costs = [split_cost(item[1]) for item in records]
-    banned = [item[5] or item[0] in unavailable_names for item in records]
+    free = set(free_models or ())
+    banned = [
+        item[5] or item[0] in unavailable_names
+        or (item[0] not in free and not _priced_rung(item[1]))
+        for item in records
+    ]
     dims = {
         dimension: [item[4].get(dimension, 0.0) for item in records]
         for dimension in requested
@@ -1304,7 +1325,8 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
 
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
                  floor: float | None = None, unavailable=(), quality_floors=None,
-                 quota=None, instruction_floor: float | None = None) -> tuple:
+                 quota=None, instruction_floor: float | None = None,
+                 free_models=()) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
@@ -1342,7 +1364,7 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
         }
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor,
-        preferred=preferred, quota=quota,
+        preferred=preferred, quota=quota, free_models=free_models,
     )
     if solved is None and (floor is not None or instruction_floor is not None):
         # Same unreachable-floor case as the classifier: retaining an
@@ -1353,6 +1375,7 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
             rows, candidates, unavailable, floor, quality_floors,
             preferred=preferred, quota=quota,
             hard_quality_floors=hard_quality_floors,
+            free_models=free_models,
         )
         if solved is not None:
             name, (rung, effort, _basis) = solved
@@ -1418,7 +1441,8 @@ def classifier_demand_rpm(measured_limits: dict | None, router_names) -> float:
     return total
 
 
-def _classifier_blocker(rows, candidates, unavailable, vision) -> str:
+def _classifier_blocker(rows, candidates, unavailable, vision,
+                        free_models=()) -> str:
     """Name the constraint that left the classifier program with no answer.
 
     Re-solves with the quality floors lifted and only availability kept: if
@@ -1429,7 +1453,10 @@ def _classifier_blocker(rows, candidates, unavailable, vision) -> str:
     when no index floor was given and the dimension floors alone are
     unsatisfiable.
     """
-    lifted = _solve_serving_quality(rows, candidates, unavailable, None, vision=vision)
+    lifted = _solve_serving_quality(
+        rows, candidates, unavailable, None, vision=vision,
+        free_models=free_models,
+    )
     return "quality_floor" if lifted is not None else "availability"
 
 
@@ -1437,7 +1464,8 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                       floor: float | None = None, unavailable=(), quality_floors=None,
                       min_rpm: float | None = None,
                       cooled_ids=(), quota=None,
-                      instruction_floor: float | None = None) -> tuple[str | None, dict]:
+                      instruction_floor: float | None = None,
+                      free_models=()) -> tuple[str | None, dict]:
     """Select the cheapest viable classifier and report capacity-constraint status.
 
     The classifier reads a rubric and follows it, so its quality floor is
@@ -1496,7 +1524,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             if cap is not None and cap < demand:
                 capacity_banned.add(name)
         solved = _solve_serving_quality(
-            rows, candidates, capacity_banned, quality_floors, floor=floor, vision=vision, quota=quota,
+            rows, candidates, capacity_banned, quality_floors, floor=floor, vision=vision, quota=quota, free_models=free_models,
         )
         if solved is not None:
             model = solved[0]
@@ -1508,7 +1536,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                 "capacity_relaxed": False,
             }
         relaxed = _solve_serving_quality(
-            rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota,
+            rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota, free_models=free_models,
         )
         if relaxed is None and (floor is not None or instruction_floor is not None):
             # The budget floor itself is unreachable at serving effort (every
@@ -1521,6 +1549,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                 rows, candidates, unavailable, floor, quality_floors,
                 vision=vision, quota=quota,
                 hard_quality_floors=hard_quality_floors,
+                free_models=free_models,
             )
             if relaxed is not None:
                 model = relaxed[0]
@@ -1540,7 +1569,8 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                 "capacity_status": "infeasible",
                 "capacity_relaxed": False,
                 "infeasible_constraint": _classifier_blocker(
-                    rows, candidates, unavailable, vision),
+                    rows, candidates, unavailable, vision,
+                    free_models=free_models),
             }
         model = relaxed[0]
         cap = group_rpm_capacity(rows, model, cooled_ids=cooled_ids)
@@ -1552,13 +1582,14 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             "relaxed_constraint": "min_rpm",
         }
     solved = _solve_serving_quality(
-        rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota,
+        rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota, free_models=free_models,
     )
     if solved is None and (floor is not None or instruction_floor is not None):
         solved = _cheapest_sufficient(
             rows, candidates, unavailable, floor, quality_floors,
             vision=vision, quota=quota,
             hard_quality_floors=hard_quality_floors,
+            free_models=free_models,
         )
         if solved is not None:
             model = solved[0]
@@ -1582,7 +1613,8 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     )
     blocker = (
         {"infeasible_constraint": _classifier_blocker(
-            rows, candidates, unavailable, vision)}
+            rows, candidates, unavailable, vision,
+            free_models=free_models)}
         if model is None else {}
     )
     return model, {
@@ -1596,7 +1628,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
 
 def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
                          quality_floors=None, preferred=(), vision=(), quota=None,
-                         hard_quality_floors=None):
+                         hard_quality_floors=None, free_models=()):
     """Cheapest available candidate whose best rung proves the floor.
 
     Relaxing an unreachable floor to the highest serving index put the
@@ -1611,23 +1643,26 @@ def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor,
         preferred=preferred, vision=vision, capability=True, quota=quota,
+        free_models=free_models,
     )
     if solved is not None:
         return solved
     return _solve_serving_quality(
         rows, candidates, unavailable, hard_quality_floors or None,
         preferred=preferred, vision=vision, quota=quota,
+        free_models=free_models,
     )
 
 
 def pick_classifier(rows: list[dict], candidates: dict[str, dict],
                     floor: float | None = None, unavailable=(), quality_floors=None,
-                    min_rpm: float | None = None, cooled_ids=(), quota=None) -> str | None:
+                    min_rpm: float | None = None, cooled_ids=(), quota=None,
+                    free_models=()) -> str | None:
     """Cheapest model that can still read the classifier rubric and sustain demand."""
     model, _ = select_classifier(
         rows, candidates, floor=floor, unavailable=unavailable,
         quality_floors=quality_floors, min_rpm=min_rpm, cooled_ids=cooled_ids,
-        quota=quota,
+        quota=quota, free_models=free_models,
     )
     return model
 

@@ -126,3 +126,35 @@ construct-measured models filling distinct roles, tier distinction under
 quota exhaustion, full-population anchor ranks on a thin roster, free
 quota scarcity, classifier selection on the instruction floor, and
 partial tier publication.
+
+## Amendment, 2026-12-29: the fill is not gated on publishability
+
+The first production tick under this ADR published a partial plan with
+defined tiers still missing. `auto` published four tiers with the code
+and complex-coding tiers absent, `auto-classify` published three with
+COMPLEX absent, and `auto-security` published three with COMPLEX absent,
+while `auto-advisor` and the strix routers filled every tier. The tier
+gaps named the cause per tier: the anchor had not measured a required
+construct (`code` for the code and COMPLEX tiers, `code`, `knowledge`
+and `calendar` for complex coding), so the construct scale withheld the
+tier, and the aggregate scale could not fill it either because the role
+models are construct-measured without an aggregate index.
+
+The partial fill existed but the caller gated it on the router
+publishing fewer than the minimum tier count. A router with enough
+measured tiers to publish kept its withheld tiers withheld. That gate
+contradicts the decision above, which fills a text tier neither scale
+could fill. The fill now runs for every router in the plan. It still
+requires two admissible role models, so a tier withheld as a single
+point of failure is not resurrected with one member, and media tiers
+are still never filled from chat roles.
+
+The same tick chose an unpriced model as classifier and default. It had
+an instruction measurement, so it proved the instruction floor, and it
+had no price anywhere, so the serving program priced it at zero and it
+beat every priced model that proved the same floor. No price is
+infeasible, not free, on the same terms as tier membership: a serving
+rung with no measured price is banned in classifier and default
+selection unless the caller measured the model as free, and a rung with
+no measured price is banned in the role program. A free model enters a
+role only with a measured zero price.
