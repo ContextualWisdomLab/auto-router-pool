@@ -2420,3 +2420,64 @@ class BannedProviderRegistrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperatorGroupCredentialSyncTest(unittest.TestCase):
+    """Discovery must not invent a second name on an operator credential."""
+
+    def _existing(self):
+        manual = {
+            "model_name": "k-exaone_v2.5",
+            "litellm_params": {
+                "model": "openai/k-exaone_v2.5",
+                "litellm_credential_name": "exaone2",
+            },
+            "model_info": {"id": "dep-manual", "mode": "chat", "is_free": True},
+        }
+        sibling = {
+            "model_name": "k-exaone_v2.5",
+            "litellm_params": {
+                "model": "openai/k-exaone_v2.5",
+                "litellm_credential_name": "exaone1",
+                "order": 2,
+            },
+            "model_info": {
+                "id": "dep-sibling", "mode": "chat", "is_free": True,
+                "credential_auto_sync": "credential-auto-sync-v1",
+                "credential_auto_sync_source": "exaone1",
+                "credential_auto_sync_model_id": "k-exaone_v2.5",
+            },
+        }
+        return [manual, sibling]
+
+    def test_unregistered_name_is_not_created_on_operator_credential(self):
+        # The upstream catalogue lists only k-exaone; the operator registered
+        # k-exaone_v2.5. Creating the catalogue name is refused on both the
+        # manual credential and the auto-synced sibling credential.
+        for credential in ("exaone1", "exaone2"):
+            planned = extra.plan_credential_models(
+                credential, "OpenAI", "https://api.exaone.ai/v1",
+                [{"id": "k-exaone", "mode": "chat"}], self._existing(),
+            )
+            self.assertEqual(planned, [], credential)
+
+    def test_operator_group_sibling_expansion_still_creates(self):
+        planned = extra.plan_credential_models(
+            "exaone3", "OpenAI", "https://api.exaone.ai/v1",
+            [{"id": "k-exaone_v2.5", "mode": "chat"}], self._existing(),
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])
+        body = planned[0][1]
+        self.assertEqual(body["model_name"], "k-exaone_v2.5")
+        # Declared free is an explicit zero price, not a missing price.
+        self.assertEqual(body["litellm_params"]["input_cost_per_token"], 0.0)
+        self.assertEqual(body["litellm_params"]["output_cost_per_token"], 0.0)
+        self.assertEqual(body["model_info"]["input_cost_per_token"], 0.0)
+        self.assertEqual(body["model_info"]["output_cost_per_token"], 0.0)
+
+    def test_unused_credential_discovery_still_creates(self):
+        planned = extra.plan_credential_models(
+            "fresh", "OpenAI", "https://example.test/v1",
+            [{"id": "some-model", "mode": "chat"}], self._existing(),
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])

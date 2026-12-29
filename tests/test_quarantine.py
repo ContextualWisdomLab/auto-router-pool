@@ -4106,3 +4106,91 @@ class ObserveQuarantineOwnershipMarkersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class OperatorGroupGuardTest(unittest.TestCase):
+    """A pause automation wrote must be liftable after the group leaves
+    the managed set, and recovery-only groups are never newly paused."""
+
+    def _rows(self):
+        def row(name, dep, credential, **info):
+            return {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "litellm_credential_name": credential,
+                },
+                "model_info": {
+                    "id": dep, "mode": "chat", "is_free": True,
+                    "max_input_tokens": 524288, **info,
+                },
+            }
+        return [
+            row("k-exaone_v2.5", "dep-manual", "exaone2"),
+            row(
+                "k-exaone_v2.5", "dep-sibling", "exaone1", blocked=True,
+                auto_pool_quarantined=True,
+                credential_auto_sync="credential-auto-sync-v1",
+            ),
+            row(
+                "k-exaone", "dep-shadow-1", "exaone1",
+                credential_auto_sync="credential-auto-sync-v1",
+            ),
+            row(
+                "k-exaone", "dep-shadow-2", "exaone2",
+                credential_auto_sync="credential-auto-sync-v1",
+            ),
+        ]
+
+    def test_quarantined_unmanaged_group_recovers(self):
+        rows = self._rows()
+        client = GatewayClient(rows)
+        actions = quarantine.sweep(
+            client, rows, {"k-exaone"},
+            lambda name: (name == "k-exaone_v2.5", "probe"),
+            apply=True, health=lambda dep: "unhealthy",
+        )
+        blocked = {a["deployment"] for a in actions if a["action"] == "blocked"}
+        self.assertNotIn("dep-manual", blocked)
+        self.assertNotIn("dep-sibling", blocked)
+        unblocked = {a["deployment"] for a in actions if a["action"] == "unblocked"}
+        self.assertIn("dep-sibling", unblocked)
+        stored = {r["model_info"]["id"]: r["model_info"] for r in client.rows}
+        self.assertFalse(stored["dep-sibling"].get("blocked"))
+        self.assertFalse(stored["dep-manual"].get("blocked"))
+
+    def test_recovery_only_group_probe_failure_blocks_nothing(self):
+        rows = self._rows()
+        client = GatewayClient(rows)
+        actions = quarantine.sweep(
+            client, rows, set(),
+            lambda name: (False, "probe_failed"),
+            apply=True, health=lambda dep: "unhealthy",
+        )
+        self.assertEqual(
+            [a for a in actions if a["action"] == "blocked"], []
+        )
+        self.assertFalse(any(
+            call[1] == "/model/block" for call in client.calls
+        ))
+
+    def test_same_credential_deployments_are_judged_separately(self):
+        # exaone1 serves the operator group and the shadow group. Declared
+        # free rows are probed per deployment: one deployment's budget
+        # verdict must not pause its credential sibling, and both can be on.
+        rows = self._rows()
+        for row in rows:
+            row["model_info"].pop("blocked", None)
+            row["model_info"].pop("auto_pool_quarantined", None)
+        client = GatewayClient(rows)
+        actions = quarantine.budget_sweep(
+            client, rows,
+            lambda dep: "ok" if dep in ("dep-manual", "dep-sibling")
+            else "budget_exceeded",
+            apply=True,
+        )
+        blocked = {a["deployment"] for a in actions if a["action"] == "blocked"}
+        self.assertNotIn("dep-manual", blocked)
+        self.assertNotIn("dep-sibling", blocked)
+        self.assertEqual(quarantine._billing_class(rows[0]), "free")
