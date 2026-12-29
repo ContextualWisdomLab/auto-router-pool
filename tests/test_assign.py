@@ -2810,6 +2810,44 @@ class EffortMixtureTest(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+class MembersMixtureTest(unittest.TestCase):
+    VARIANTS = {
+        'm': {
+            'low': {'index': 40.0, 'in': 1.0, 'out': 1.0},
+            'high': {'index': 60.0, 'in': 1.0, 'out': 9.0},
+        }
+    }
+
+    def test_floor_none_skips_mixture_recording(self):
+        # CodeRabbit: floor=None must skip mixture calculation to preserve
+        # existing behaviour (float(None) raises).
+        mixtures: dict = {}
+        kept = assign.members(self.VARIANTS, None, mixtures=mixtures)
+        self.assertEqual(kept, [('m', 'low')])
+        self.assertEqual(mixtures, {})
+
+    def test_below_floor_rung_included_in_mixture(self):
+        # Graphify: below-floor measured rungs must be passed to
+        # _mixture_over so the receipt records an adjacent-rung mix.
+        mixtures: dict = {}
+        kept = assign.members(self.VARIANTS, 50.0, mixtures=mixtures)
+        self.assertEqual(kept, [('m', 'high')])
+        mixture = mixtures['m']
+        efforts = [effort for effort, _ in mixture]
+        self.assertEqual(efforts, ['low', 'high'])
+        weights = dict(mixture)
+        self.assertAlmostEqual(weights['low'], 0.5)
+        self.assertAlmostEqual(weights['high'], 0.5)
+
+    def test_below_floor_rung_single_at_weight_one_when_floor_on_rung(self):
+        mixtures: dict = {}
+        kept = assign.members(self.VARIANTS, 60.0, mixtures=mixtures)
+        self.assertEqual(kept, [('m', 'high')])
+        self.assertEqual(mixtures['m'], [('high', 1.0)])
+
+
+
+
 
 class EffortFloorTest(unittest.TestCase):
     """A tier buys the cheapest rung near its floor, never ``max`` by default."""
