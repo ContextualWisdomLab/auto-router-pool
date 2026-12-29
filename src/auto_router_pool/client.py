@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -42,6 +43,15 @@ class ProbeWriter(Protocol):
 # stall a scheduled refresh. Long enough for a slow reasoning first token.
 PROBE_TIMEOUT = 30
 
+# A group probe goes through LiteLLM's own retry and fallback horizon, which
+# measured 50-67 s before a fallback answer or a 429 verdict arrived
+# (2026-12-29: of 28 groups recorded unreachable at 30 s, 14 resolved by
+# 75 s and the other 14 were still silent at 120 s). Cutting at 30 s records
+# those verdicts as transport failures. 75 s is the knee: past it nothing
+# else resolved. Deployment-pinned capability probes keep PROBE_TIMEOUT,
+# because they run sequentially per deployment.
+GROUP_PROBE_TIMEOUT = 75
+
 # A probe must reach the deployment. LiteLLM answers a repeated "ping" from its
 # own response cache without calling upstream, which looks like a healthy model
 # and hides a dead one, so every probe opts out of caching explicitly.
@@ -49,6 +59,34 @@ NO_CACHE = {"no-cache": True, "no-store": True}
 
 # LiteLLM's refusal for a request routed to a blocked deployment.
 PAUSED_PHRASE = "currently paused"
+
+
+def transport_error_kind(error: BaseException) -> str:
+    """Name the transport failure behind an ``unreachable`` error_status.
+
+    ``timeout`` covers a socket timeout in either phase; urllib does not
+    report which phase expired. Against the local gateway a connect timeout
+    is not a realistic reading, so in practice this is a read timeout: the
+    connection succeeded and no answer arrived inside the budget.
+    """
+    reason = getattr(error, "reason", error)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(reason, ConnectionRefusedError):
+        return "connect_refused"
+    if isinstance(reason, socket.gaierror):
+        return "dns_failure"
+    if isinstance(reason, ConnectionResetError):
+        return "connect_reset"
+    return "transport"
+
+
+def unavailable_reason(result: dict) -> str:
+    """Probe failure reason naming a timeout as a timeout, not unreachable."""
+    status = result.get("error_status")
+    if status == "unreachable" and result.get("error_kind") == "timeout":
+        return "unavailable_timeout"
+    return f"unavailable_{status}"
 
 
 class Client:
@@ -99,9 +137,16 @@ class Client:
                 body = None
             seen = {name.lower(): value for name, value in (error.headers or {}).items()}
             return {"error_status": error.code, "error_body": body}, seen
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
             # A hung deployment must be a data point, not a crashed run.
-            return {"error_status": "unreachable"}, {}
+            # Keep the historical error_status for callers that branch on it,
+            # but record what actually happened: a refused connection fails
+            # at once, while a read timeout means the gateway accepted the
+            # request and the answer was still outstanding when the budget
+            # ran out. Calling the second "unreachable" hides slow upstreams
+            # behind a network-failure label.
+            return {"error_status": "unreachable",
+                    "error_kind": transport_error_kind(error)}, {}
 
     def get(self, path: str, timeout: float | None = None):
         """Read a gateway path using the optional per-request timeout."""
@@ -765,7 +810,7 @@ def probe_chat_refusal(client: ProbeWriter, model: str) -> tuple[bool, str, str 
     if status is not None:
         if not_a_chat_model(result):
             return False, "not_chat", not_chat_route(result), served_id
-        return False, f"unavailable_{status}", None, served_id
+        return False, unavailable_reason(result), None, served_id
     served = result.get("model") if isinstance(result, dict) else None
     if served and served != model:
         return False, f"fallback_{served}", None, served_id
@@ -788,13 +833,13 @@ def probe_with_usage(client: ProbeWriter, model: str):
             "messages": [{"role": "user", "content": "ping"}],
             "cache": dict(NO_CACHE),
         },
-        timeout=PROBE_TIMEOUT,
+        timeout=GROUP_PROBE_TIMEOUT,
     )
     status = result.get("error_status")
     if status is not None:
         if not_a_chat_model(result):
             return False, "not_chat", None
-        return False, f"unavailable_{status}", None
+        return False, unavailable_reason(result), None
     served = result.get("model")
     if served and served != model:
         # A fallback answer proves only that the fallback is alive.
