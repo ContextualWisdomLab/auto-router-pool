@@ -524,6 +524,12 @@ class ClassifierTest(unittest.TestCase):
             "model": model_name,
             "timeout_ms": timeout,
         }
+        row["litellm_params"]["complexity_router_config"][
+            "classifier_context_window_size"
+        ] = apply.CLASSIFIER_CONTEXT_WINDOW_SIZE
+        row["litellm_params"]["complexity_router_config"][
+            "classifier_context_budget_chars"
+        ] = apply.CLASSIFIER_CONTEXT_BUDGET_CHARS
         return row
 
     def test_plan_pins_classifier_to_budget(self):
@@ -1789,6 +1795,10 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": "small", "timeout_ms": apply.CLASSIFIER_TIMEOUT_MS,
         }
+        row["litellm_params"]["complexity_router_config"].update({
+            "classifier_context_window_size": apply.CLASSIFIER_CONTEXT_WINDOW_SIZE,
+            "classifier_context_budget_chars": apply.CLASSIFIER_CONTEXT_BUDGET_CHARS,
+        })
         return row
 
     def decision(self, blocked=False):

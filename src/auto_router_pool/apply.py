@@ -25,6 +25,15 @@ DECISION_CLASSIFIER = "oss_classifier"
 # A decision model answers in one forward pass, but it may be cold or hosted far
 # away; the LLM judge's 30s floor is the right order of magnitude for both.
 DECISION_CLASSIFIER_TIMEOUT_MS = 30_000
+# How much of the conversation the classifier may read before it picks a
+# tier. Three messages and 8,000 characters truncate the task definition
+# out of tool-result continuations, so a short "continue" after a long
+# investigation classifies on its own length. Twelve messages and 32,000
+# characters keep the defining instruction and the latest evidence in
+# view; the classifier is the cheapest sufficient model, so the input
+# cost of reading them is bounded by its price, not the tier model's.
+CLASSIFIER_CONTEXT_WINDOW_SIZE = 12
+CLASSIFIER_CONTEXT_BUDGET_CHARS = 32_000
 
 
 def _refuse(refused, router: str, reason: str, **fields) -> None:
@@ -430,6 +439,10 @@ def classifier_drift(
                 or _blocked(rows, model)
                 or model not in models
                 or (llm_cfg.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                or (config.get("classifier_context_window_size") or 0)
+                < CLASSIFIER_CONTEXT_WINDOW_SIZE
+                or (config.get("classifier_context_budget_chars") or 0)
+                < CLASSIFIER_CONTEXT_BUDGET_CHARS
                 or effort_stale
                 # A usable decision model is the cheaper, more direct classifier,
                 # so staying on the chat judge is drift too.
@@ -666,6 +679,21 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             # when the same config has no tier_definitions. A router label is not
             # a built-in router; the structure of its config decides the fallback.
             config.pop("fallback_tier", None)
+        context_changed = classifier is not None and (
+            (config.get("classifier_context_window_size") or 0)
+            < CLASSIFIER_CONTEXT_WINDOW_SIZE
+            or (config.get("classifier_context_budget_chars") or 0)
+            < CLASSIFIER_CONTEXT_BUDGET_CHARS
+        )
+        if context_changed:
+            config["classifier_context_window_size"] = max(
+                int(config.get("classifier_context_window_size") or 0),
+                CLASSIFIER_CONTEXT_WINDOW_SIZE,
+            )
+            config["classifier_context_budget_chars"] = max(
+                int(config.get("classifier_context_budget_chars") or 0),
+                CLASSIFIER_CONTEXT_BUDGET_CHARS,
+            )
         contract_changed = any(config.get(key) != value for key, value in contract.items())
         previous_config = row["litellm_params"]["complexity_router_config"]
         previous_compaction = previous_config.get("context_compaction")
@@ -673,6 +701,7 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs
             or contract_changed
+            or context_changed
             or config.get("context_compaction") != previous_compaction
             # A retired or removed default is not an incumbent: the admissible
             # default replaces it even when nothing else about the router moved.

@@ -22,10 +22,24 @@ class ScarcityTest(unittest.TestCase):
         self.assertEqual(scarcity(reading, now=NOW), 1.0)
 
     def test_burning_faster_than_the_period_conserves_now(self):
-        # 4% left with 6.6 of 7 days to reset: pace is ~23.7x, so the model
-        # is charged as if each run cost 23.7 runs.
+        # 4% left with 6.6 of 7 days to reset: 96% was spent in 0.37 days,
+        # a measured burn more than 400x the rate the remaining share
+        # allows, so the model is charged at that overshoot, not at the
+        # calendar pace of ~23.7x.
         reading = QuotaReading(remaining=0.04, reset_at=NOW + 6.63 * 86400, window=WEEK)
-        self.assertAlmostEqual(scarcity(reading, now=NOW), 23.7, places=1)
+        self.assertGreater(scarcity(reading, now=NOW), 400.0)
+
+    def test_fresh_window_drain_prices_the_measured_burn(self):
+        # 2026-12-29: 68% used 87 minutes into a seven-day window. Pace
+        # alone is ~3.1x; the measured burn is >200x the allowed rate.
+        reading = QuotaReading(
+            remaining=0.32, reset_at=NOW + WEEK - 87 * 60, window=WEEK)
+        self.assertGreater(scarcity(reading, now=NOW), 200.0)
+
+    def test_even_burn_is_not_penalised(self):
+        # Half used at the halfway point: measured burn equals allowed.
+        reading = QuotaReading(remaining=0.5, reset_at=NOW + WEEK / 2, window=WEEK)
+        self.assertEqual(scarcity(reading, now=NOW), 1.0)
 
     def test_same_remaining_near_reset_is_cheap(self):
         # The same 4% one hour before reset is surplus, not scarcity.

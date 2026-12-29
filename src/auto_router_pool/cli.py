@@ -162,8 +162,8 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
-    T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
+    FRONTIER, FRONTIER_LOW, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
+    T_CODE, T_CODE_LOW, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
     enforced_contract, fill_missing_tiers, member_name, policies, publishable,
     redundant, routers,
     survivor,
@@ -3021,28 +3021,49 @@ def _run_locked(args, settings: Settings) -> int:
         }
         if not scaled:
             continue
-        # A tier's floor is its role anchor's measured vector: budget is
-        # the weakest measured model, primary the next, so their tiers buy
-        # the cheapest rung near that level. Only premium keeps the
-        # full-population optimum -- the top level is never relaxed. Giving
-        # every role the peak vector (the previous code) made the budget
-        # tier a frontier tier: one member, at ``max``, on every router.
+        # A tier's floor is its role anchor's measured vector at the
+        # tier's effort band: budget is the weakest measured model,
+        # primary the next, so their tiers buy the cheapest rung near
+        # that level. Premium anchors at its high rung, not at the
+        # population peak: the peak vector is assembled from different
+        # models' best coordinates and only a max-effort rung could
+        # clear it, which made every premium tier an over-reasoning
+        # tier. The frontier tier itself is placed at the best measured
+        # coordinate by ``place`` and is never relaxed.
         anchors = {}
         anchor_models = {}
         for role in ("budget", "primary", "premium"):
-            if role == "premium":
-                anchors[role] = {
-                    name: measured_task_anchors[name]["score"]
-                    for name in dimensions if name in measured_task_anchors
-                }
-                continue
-            model = role_anchors.get(role)
-            vector = anchor_scores(scaled, model) if model else None
+            model = role_anchors.get(role) or (
+                premium[0] if role == "premium" else None)
+            vector = anchor_scores(
+                scaled, model,
+                effort_cap="high" if role == "premium" else "medium",
+            ) if model else None
             if vector:
                 anchors[role] = {
                     name: vector[name] for name in dimensions if name in vector
                 }
                 anchor_models[role] = model
+            elif role == "premium":
+                anchors[role] = {
+                    name: measured_task_anchors[name]["score"]
+                    for name in dimensions if name in measured_task_anchors
+                }
+        # Subdivided low-effort tiers anchor on the same role model
+        # measured at low effort, so an advanced model at ``low`` sets a
+        # floor its own low rung clears.
+        if router_name == "auto":
+            for tier, role in ((T_CODE_LOW, "primary"),
+                               (FRONTIER_LOW, "premium")):
+                model = anchor_models.get(role)
+                vector = anchor_scores(
+                    scaled, model, effort_cap="low") if model else None
+                if vector:
+                    anchors[tier] = {
+                        name: vector[name] for name in dimensions
+                        if name in vector
+                    }
+                    anchor_models[tier] = model
         caps = {}
         missing_anchors = missing_task_anchor_dimensions(
             router_name, anchors, merged_survivors

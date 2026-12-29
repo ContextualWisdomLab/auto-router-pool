@@ -96,8 +96,10 @@ def __getattr__(name: str) -> int:
 T_SIMPLE = "명시 정보 추출·단순 분류·고정 규칙 처리"
 T_CHAT = "대화·요약·번역·창작 텍스트"
 T_CODE = "코드·데이터·도구 사용"
+T_CODE_LOW = "코드 작업 낮은 노력"
 T_OPS = "복잡한 코딩·시스템 설계·기업 지식 업무"
 FRONTIER = "최고난도 추론·심층 연구·복잡한 장기 작업"
+FRONTIER_LOW = "최고난도 추론 낮은 노력"
 T_VISION = "이미지·화면 해석·화면 조작"
 T_IMAGE = "이미지 생성·편집"
 T_VIDEO = "비디오 생성·편집"
@@ -114,8 +116,10 @@ TIER_CONTRACTS = {
         T_SIMPLE: contracts.text(),
         T_CHAT: contracts.text(),
         T_CODE: contracts.text(tools=True),
+        T_CODE_LOW: contracts.text(tools=True),
         T_OPS: contracts.text(tools=True),
         FRONTIER: contracts.text(tools=True, reasoning=True),
+        FRONTIER_LOW: contracts.text(tools=True, reasoning=True),
         # An image or screen input still answers with text, but every member
         # must also prove that it accepts multimodal input.
         T_VISION: contracts.text(vision=True),
@@ -366,8 +370,10 @@ AUTO = {
     T_SIMPLE: "simple",
     T_CHAT: "chat",
     T_CODE: "code",
+    T_CODE_LOW: "code_low",
     T_OPS: "ops",
     FRONTIER: "frontier",
+    FRONTIER_LOW: "frontier_low",
     T_VISION: "vision",
     T_IMAGE: "image",
     T_VIDEO: "video",
@@ -385,10 +391,18 @@ AUTO_DEFINITIONS = {
         "문장 구성과 정확성에 있고, 외부 조사나 여러 시스템의 변경이 필요하지 않을 때 "
         "배정합니다. 다른 tier의 완료 조건에 해당하지 않는 요청의 기본 tier입니다."
     ),
+    T_CODE_LOW: (
+        "코드·데이터·도구 작업 중 절차가 이미 정해져 있어 낮은 노력으로 끝나는 작업입니다. "
+        "원인이 확정된 국소 버그 수정, 정의된 지표의 SQL 집계, 비용 파악을 위한 SQL 디버깅, "
+        "정해진 절차의 도구 실행처럼 정답을 실행 결과로 바로 확인할 수 있을 때 배정합니다. "
+        "범위가 넓어 판단이 필요하면 코드 tier로, 여러 시스템의 관계를 판단해야 하면 복잡한 "
+        "코딩 tier로 보냅니다."
+    ),
     T_CODE: (
         "코드·데이터·도구를 다루되 범위가 하나의 변경·하나의 쿼리·정해진 절차에 머무는 "
         "작업입니다. 로컬 코드 수정, 표준적인 정제·집계, 일반적인 SQL, 절차가 정해진 도구 "
-        "실행처럼 결과를 직접 확인할 수 있을 때 배정합니다. 여러 구성 요소의 설계를 바꾸거나 "
+        "실행처럼 결과를 직접 확인할 수 있을 때 배정합니다. GitHub PR이나 이슈의 내용을 "
+        "파악해 영향 범위를 정리하는 작업도 여기입니다. 여러 구성 요소의 설계를 바꾸거나 "
         "원인을 장기간 추적해야 하면 복잡한 코딩 tier로 보냅니다."
     ),
     T_OPS: (
@@ -397,11 +411,21 @@ AUTO_DEFINITIONS = {
         "함께 검토해 설계·구현·원인 분석·의사결정을 수행할 때 배정합니다. 새로운 이론이나 "
         "해결 전략 자체를 찾아야 하면 최상위 tier로 보냅니다."
     ),
+    FRONTIER_LOW: (
+        "고급 추론이 필요하지만 낮은 노력으로 시작할 수 있는 작업입니다. 침해 사고 조사의 "
+        "초기 범위 확정처럼 경쟁 가설을 세워 증거로 가려야 하나, 아직 가설이 좁혀지지 않아 "
+        "긴 추론 사슬보다 정확한 가설 설정이 먼저인 경우입니다. 절차가 정해진 실행은 코드 "
+        "tier로, 가설이 좁혀져 정밀한 검증이 필요해지면 최고난도 tier로 보냅니다."
+    ),
     FRONTIER: (
-        "해결 경로가 명확하지 않거나, 범위는 정해졌어도 긴 추론 사슬과 정밀한 검증이 필요한 "
-        "작업입니다. 여러 분야의 근거를 연결하고 경쟁 가설을 검토하며 전략을 수정하는 개방형 "
-        "연구, 까다로운 수학·논리·알고리즘 정당성 검토, 기존 결론의 반례·누락·모순 검토를 "
-        "포함합니다. 입력이 길거나 도구 호출이 많다는 이유만으로 선택하지 않습니다."
+        "다음 중 둘 이상이 성립할 때만 배정합니다. 알려진 절차가 없어 경쟁 가설을 증거로 "
+        "가려야 한다, 정확성 증명이나 반례 탐색 자체가 산출물이다, 서로 충돌하는 근거를 "
+        "연결해 결론을 바꿔야 한다, 중간 결과에 따라 계획을 수정하는 장기 작업이다. "
+        "침해 사고에서 침해 범위가 확정되지 않은 채 증거가 서로 어긋나는 조사, 까다로운 "
+        "수학·논리·알고리즘 정당성 검토, 기존 결론의 반례·누락·모순 검토가 여기입니다. "
+        "절차가 정해진 대규모 실행, 재현 가능한 장애의 원인 추적, 기준이 정해진 코드 "
+        "리뷰, 충돌 없는 자료 요약은 최고난도가 아닙니다. 입력이 길거나 도구 호출이 "
+        "많다는 이유만으로 선택하지 않습니다."
     ),
     T_VISION: (
         "입력에 이미지·화면·문서가 포함되어 그 내용과 배치를 이해하거나 화면 상태에 맞춰 "
@@ -423,9 +447,11 @@ AUTO_DEFINITIONS = {
 AUTO_EXAMPLES = {
     T_SIMPLE: "주문서에서 명시된 주문번호·금액·날짜를 추출 → " + T_SIMPLE,
     T_CHAT: "주어진 회의록을 3문장으로 요약하거나 영문 안내문을 한국어로 번역 → " + T_CHAT,
-    T_CODE: "정의된 지표의 SQL 집계를 작성하거나 원인이 확정된 국소 버그 수정 → " + T_CODE,
+    T_CODE_LOW: "비용 파악을 위한 SQL 디버깅이나 원인이 확정된 국소 버그 수정 → " + T_CODE_LOW,
+    T_CODE: "GitHub PR 이슈를 파악해 영향 범위를 정리하거나 정의된 지표의 SQL 집계 작성 → " + T_CODE,
     T_OPS: "여러 서비스의 인증·권한·데이터 흐름을 검토해 장애 원인과 변경 영향 분석 → " + T_OPS,
-    FRONTIER: "상충하는 근거를 조사하고 경쟁 가설을 검증하며 전략을 수정 → " + FRONTIER,
+    FRONTIER_LOW: "침해 사고 조사의 초기 가설 설정과 범위 확정 → " + FRONTIER_LOW,
+    FRONTIER: "침해 범위가 확정되지 않고 증거가 어긋나는 침해 사고 조사, 상충하는 근거를 조사하고 경쟁 가설을 검증하며 전략을 수정 → " + FRONTIER,
     T_VISION: "스크린샷의 레이아웃을 비교하거나 화면 지시에 따라 입력 폼을 조작 → " + T_VISION,
     T_IMAGE: "제품 사진을 배경이 투명한 광고 이미지로 편집 → " + T_IMAGE,
     T_VIDEO: "15초 제품 소개 영상을 생성 → " + T_VIDEO,
@@ -446,7 +472,7 @@ def _josa(word: str, consonant: str, vowel: str) -> str:
 
 # Every task tier a classifier prompt can name. A published contract may only
 # name the tiers it publishes (``contract_errors``).
-TASK_TIERS = (T_SIMPLE, T_CHAT, T_CODE, T_OPS, FRONTIER, T_VISION, T_IMAGE, T_VIDEO)
+TASK_TIERS = (T_SIMPLE, T_CHAT, T_CODE_LOW, T_CODE, T_OPS, FRONTIER_LOW, FRONTIER, T_VISION, T_IMAGE, T_VIDEO)
 
 _PROMPT_HEAD = (
     "현재 요청이 실제로 수행해야 하는 작업과, 이를 정확히 완료하는 데 남은 판단의 난도를 "
@@ -476,16 +502,25 @@ def classifier_prompt(published, fallback: str | None = None) -> str:
     steps = []
     if T_VISION in present:
         steps.append(f"입력의 이미지·화면 해석이나 화면 조작이 완료 조건이면 {T_VISION}")
-    if T_CODE in present and T_OPS in present:
-        steps.append(f"코드·데이터·도구 작업이면 범위에 따라 {T_CODE} 또는 {T_OPS}")
-    elif T_CODE in present or T_OPS in present:
-        steps.append(f"코드·데이터·도구 작업이면 {T_CODE if T_CODE in present else T_OPS}")
+    code_tiers = [tier for tier in (T_CODE_LOW, T_CODE, T_OPS) if tier in present]
+    if code_tiers:
+        steps.append(
+            f"코드·데이터·도구 작업이면 절차가 정해졌으면 {code_tiers[0]}, "
+            f"범위 판단이 필요하면 {' 또는 '.join(code_tiers[1:]) or code_tiers[0]} 중에서 고릅니다"
+            if len(code_tiers) > 1 else
+            f"코드·데이터·도구 작업이면 {code_tiers[0]}"
+        )
     light = [tier for tier in (T_SIMPLE, T_CHAT) if tier in present]
     hard = next((tier for tier in (FRONTIER, T_OPS, T_CODE) if tier in present), None)
     if light and hard:
-        steps.append(
-            f"나머지 텍스트는 {' 또는 '.join(light)} 중에서 고르고, "
+        frontier_note = (
+            f"경쟁 가설을 증거로 가려야 하거나 증명과 반례 탐색이 산출물이면 "
+            f"{FRONTIER_LOW if FRONTIER_LOW in present else hard} 또는 {hard} tier로 보냅니다"
+            if FRONTIER in present else
             f"검증 부담이 크면 {hard} tier로 보냅니다"
+        )
+        steps.append(
+            f"나머지 텍스트는 {' 또는 '.join(light)} 중에서 고르고, {frontier_note}"
         )
     elif light:
         steps.append(f"나머지 텍스트는 {' 또는 '.join(light)} 중에서 고릅니다")
@@ -977,8 +1012,9 @@ def _frontier(premium, primary, runner_up, ladders, band, free_models=(),
 # every model that reaches that floor, never a hand-written model list.
 TIER_FLOORS = {
     "auto": {
-        T_SIMPLE: "budget", T_CHAT: "budget", T_CODE: "primary",
-        T_OPS: "premium", T_VISION: "primary",
+        T_SIMPLE: "budget", T_CHAT: "budget", T_CODE_LOW: "primary",
+        T_CODE: "primary", T_OPS: "premium", FRONTIER_LOW: "premium",
+        T_VISION: "primary",
     },
     "auto-classify": {
         "SIMPLE": "budget", "MEDIUM": "budget",
@@ -1040,8 +1076,10 @@ TIER_DIMENSIONS = {
     "auto": {
         T_SIMPLE: ("instruction",),
         T_CHAT: ("broad",),
+        T_CODE_LOW: ("code", "agentic"),
         T_CODE: ("code", "agentic"),
         T_OPS: ("code", "agentic", "knowledge", "calendar"),
+        FRONTIER_LOW: ("reasoning", "science", "agentic"),
         FRONTIER: ("reasoning", "science", "agentic"),
         T_VISION: ("multimodal",),
     },
@@ -1086,6 +1124,50 @@ TIER_DIMENSIONS = {
         "REASONING": ("reasoning", "operations"),
     },
 }
+
+
+# The effort band each tier publishes. A tier is a task kind at an effort
+# level: the classifier picks the band, and no member may answer above it.
+# An advanced model whose low rung clears the floor enters at low; its high
+# rung is a different tier's answer and is never published in a low band,
+# however well it measures. Without the band every tier converged on the
+# anchor's peak rung and easy requests were answered at high effort.
+TIER_EFFORT_CAPS = {
+    "auto": {
+        T_SIMPLE: "low", T_CHAT: "medium", T_CODE_LOW: "low",
+        T_CODE: "medium", T_OPS: "high", FRONTIER_LOW: "low",
+        FRONTIER: "max", T_VISION: "medium",
+    },
+    "auto-classify": {
+        "SIMPLE": "low", "MEDIUM": "medium", "COMPLEX": "high",
+        "REASONING": "max",
+    },
+    "auto-security": {
+        "SIMPLE": "medium", "MEDIUM": "medium", "COMPLEX": "high",
+        "REASONING": "xhigh",
+    },
+    "auto-strix": {
+        "SIMPLE": "medium", "MEDIUM": "medium", "COMPLEX": "high",
+        "REASONING": "xhigh",
+    },
+    "auto-strix-attack": {
+        "SIMPLE": "medium", "MEDIUM": "medium", "COMPLEX": "high",
+        "REASONING": "xhigh",
+    },
+    "auto-strix-defense": {
+        "SIMPLE": "medium", "MEDIUM": "medium", "COMPLEX": "high",
+        "REASONING": "xhigh",
+    },
+    "auto-advisor": {
+        "SIMPLE": "low", "MEDIUM": "medium", "COMPLEX": "medium",
+        "REASONING": "high",
+    },
+}
+
+
+def effort_cap(router: str, tier: str) -> str | None:
+    """The highest effort ``tier`` of ``router`` may publish, or ``None``."""
+    return (TIER_EFFORT_CAPS.get(router) or {}).get(tier)
 
 
 def add_exploration(router: str, tier_map: dict, models, constraints=None) -> dict:
@@ -1456,7 +1538,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             # placement, not a floor. Neither has a template to reuse.
             out[tier] = entries
             continue
-        if role not in (floors or {}):
+        if role not in (floors or {}) and tier not in (floors or {}):
             # A floored tier with no anchor measurement has no floor. Publishing
             # the template would name models nothing measured admitted.
             if gaps is not None:
@@ -1470,7 +1552,9 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                     "reason": "the anchor role has no measured ladder",
                 })
             continue
-        floor = floors.get(role)
+        # A subdivided tier carries its own floor: the anchor measured at
+        # the tier's effort band, not the role's peak vector.
+        floor = (floors or {}).get(tier, floors.get(role))
         if floor is None:
             continue
         # The floor is the anchor role's measured rung. If that model cannot
@@ -1482,7 +1566,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
         # floor and every candidate -- the anchor included -- is judged against
         # the tool contract in ``members(admit=...)``.
         contract = enforced_contract(name, tier)
-        anchor = (anchors or {}).get(role)
+        anchor = (anchors or {}).get(tier) or (anchors or {}).get(role)
         anchor_contract: list[str] = []
         if anchor and contract is not None and evidence is not None:
             reasons = contracts.verdict(contract, evidence.get(anchor))
@@ -1626,6 +1710,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             report=receipt,
             effort_support=effort_support,
             risk=tier_risk, risk_cap=risk_cap, quota=quota,
+            effort_cap=effort_cap(name, tier),
         )
         relaxation = None
         if len(picked) < policy.current().tier_min_members:
@@ -1645,6 +1730,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 ),
                 hard=quality_floors, free_models=free_models,
                 risk=tier_risk, risk_cap=risk_cap, quota=quota,
+                effort_cap=effort_cap(name, tier),
             )
             if len(relaxation["members"]) > len(picked):
                 picked = _order_like_members(relaxation["members"], ladders, mix, free_models, quota)
@@ -1796,6 +1882,17 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                     continue
                 rung = value[3] if len(value) > 3 else None
                 effort = rung.get("effort") if isinstance(rung, dict) else None
+                cap = effort_cap(router, tier)
+                if cap is not None and (
+                    effort is None
+                    or EFFORT_ORDER.index(effort) > EFFORT_ORDER.index(cap)
+                    if effort in EFFORT_ORDER and cap in EFFORT_ORDER else False
+                ):
+                    # A partial fill answers at the tier's effort band, not
+                    # at the role program's peak rung: filling a low band
+                    # with max effort is the over-reasoning the band exists
+                    # to prevent.
+                    effort = cap
                 entries.append((model, effort or "medium"))
                 if len(entries) >= 2:
                     break
@@ -1851,8 +1948,10 @@ def auto_tiers(
         T_SIMPLE: [
             (budget, "medium"), (micro[0], "low"), (micro[1], "low"), (primary, "low")],
         T_CHAT: [(budget, "high"), (primary, "medium"), (premium, "medium")],
+        T_CODE_LOW: [(primary, "low"), (premium, "low"), (runner_up, "low")],
         T_CODE: [(primary, "medium"), (runner_up, "medium"), (premium, "medium")],
         T_OPS: [(primary, "high"), (premium, "high"), (runner_up, "high")],
+        FRONTIER_LOW: [(premium, "low"), (primary, "low"), (runner_up, "low")],
         FRONTIER: _frontier(
             premium, primary, runner_up, ladders, band, free_models, gaps, "auto",
             evidence, None, merged, unavailable, effort_support,
@@ -2237,6 +2336,7 @@ def routers(
                     for tier, dims in TIER_DIMENSIONS.get(name, {}).items()
                 },
                 quality_floors=quality_floors,
+                effort_caps=TIER_EFFORT_CAPS.get(name),
             )
             for name, tier_map in maps.items()
         }
