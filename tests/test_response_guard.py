@@ -91,6 +91,7 @@ class InstallTest(unittest.TestCase):
             text = advisor.read_text()
             self.assertIn(response_guard.BEGIN, text)
             self.assertIn("class ResponseGuard", text)
+            compile(text, "advisor_boundary.py", "exec")
             self.assertEqual(client.names[-1], response_guard.CALLBACK_NAME)
             second = response_guard.ensure_response_guard(client, home, apply=True)
             self.assertFalse(second["written"])
