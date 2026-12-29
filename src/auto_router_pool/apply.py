@@ -859,10 +859,20 @@ def validate(client, changes: list[dict]):
     for change in changes:
         if "config" not in change:
             continue
-        result = client.post(
-            "/auto_router/validate_complexity_router_config",
-            {"complexity_router_config": change["config"]},
-        )
+        result = {}
+        for attempt in range(4):
+            result = client.post(
+                "/auto_router/validate_complexity_router_config",
+                {"complexity_router_config": change["config"]},
+            )
+            status = result.get("error_status")
+            # A 5xx from the validation endpoint is gateway overload, not
+            # a verdict on the config: on 2026-12-29 a 502 discarded a
+            # whole tick's plan after twenty minutes of probing.
+            if not (isinstance(status, int) and status >= 500):
+                break
+            if attempt < 3:
+                time.sleep(5 * (attempt + 1))
         if result.get("valid") is not True:
             detail = (
                 result.get("error") or result.get("detail")
