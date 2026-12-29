@@ -1787,6 +1787,31 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             # plan; the final pass in ``routers`` covers placed tiers too.
             _record_advertised(constraints, name, tier, picked, evidence)
         if picked:
+            cap = effort_cap(name, tier)
+            if cap is not None:
+                # A model measured only above the band cleared the floor
+                # at that rung; publishing it above the band would answer
+                # a low-band request at high effort. It serves at the
+                # band when the provider accepts that effort, and the
+                # receipt records the cap.
+                capped = []
+                for model, effort in picked:
+                    supported = (effort_support or {}).get(model)
+                    if (
+                        effort in EFFORT_ORDER and cap in EFFORT_ORDER
+                        and EFFORT_ORDER.index(effort) > EFFORT_ORDER.index(cap)
+                        and (supported is None or cap in supported)
+                    ):
+                        capped.append((model, cap))
+                        if constraints is not None:
+                            for item in constraints:
+                                if item.get("router") == name and item.get("tier") == tier:
+                                    item.setdefault("effort_capped", []).append(
+                                        {"model": model, "measured": effort,
+                                         "published": cap})
+                    else:
+                        capped.append((model, effort))
+                picked = capped
             out[tier] = picked
             continue
         if gaps is not None:

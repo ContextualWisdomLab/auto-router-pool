@@ -112,3 +112,38 @@ class ClassifierBoundaryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BlockedClassifierTest(unittest.TestCase):
+    def test_all_blocked_group_is_never_classifier_or_default(self):
+        from auto_router_pool import pool
+        rows = [
+            {"model_name": "blocked-cheap",
+             "model_info": {"blocked": True, "mode": "chat"},
+             "litellm_params": {}},
+            {"model_name": "live",
+             "model_info": {"blocked": False, "mode": "chat"},
+             "litellm_params": {}},
+        ]
+        candidates = {
+            "blocked-cheap": {"low": rung(50.0, 0.01, {"instruction": 50.0})},
+            "live": {"low": rung(50.0, 1.0, {"instruction": 50.0})},
+        }
+        model, _ = pool.select_classifier(
+            rows, candidates, instruction_floor=10.0)
+        self.assertEqual(model, "live")
+        name, _ = pool.pick_default(
+            rows, candidates, [], instruction_floor=10.0)
+        self.assertEqual(name, "live")
+
+    def test_sole_high_rung_publishes_at_the_band(self):
+        ladders = {
+            "only-high": {"high": rung(60.0, 1.0, {"code": 50.0, "agentic": 50.0})},
+            "peer": {"high": rung(60.0, 2.0, {"code": 50.0, "agentic": 50.0})},
+        }
+        result = tiers.derived_tiers(
+            "auto", {tiers.T_CODE_LOW: [("only-high", "high")]}, ladders,
+            {"primary": {"code": 40.0, "agentic": 40.0}}, None,
+            lambda *_: True)
+        self.assertTrue(all(
+            effort == "low" for _, effort in result[tiers.T_CODE_LOW]))
