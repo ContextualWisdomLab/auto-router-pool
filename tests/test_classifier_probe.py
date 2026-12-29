@@ -31,6 +31,9 @@ class RubricProbeTest(unittest.TestCase):
         self.assertEqual(
             client.bodies[0]["response_format"]["type"], "json_schema")
         self.assertEqual(client.bodies[0]["max_tokens"], 1024)
+        # Comparable context to the live classifier's 32,000-character
+        # window: a one-line probe proves a rung production cannot use.
+        self.assertGreater(len(client.bodies[0]["messages"][1]["content"]), 4000)
         self.assertEqual(effort, "minimal")
 
     def test_blocked_group_fails(self):
