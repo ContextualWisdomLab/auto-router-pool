@@ -575,6 +575,9 @@ def probe_decision_choice(client: ProbeWriter, model: str):
     return False, last
 
 
+# Stricter than the published classifier timeout: a group that needs most
+# of the budget for one rubric question will time out under real load.
+CLASSIFIER_PROBE_TIMEOUT = 15
 CLASSIFIER_RUBRIC_TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
 
 
@@ -620,7 +623,7 @@ def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None 
         }
         if rung:
             body["reasoning_effort"] = rung
-        result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
+        result = client.post("/v1/chat/completions", body, timeout=CLASSIFIER_PROBE_TIMEOUT)
         status = result.get("error_status")
         if status is not None:
             last = f"unavailable_{status}"
@@ -633,7 +636,25 @@ def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None 
         if choices and isinstance(choices[0], dict):
             content = str((choices[0].get("message") or {}).get("content") or "")
         if any(tier in content.upper() for tier in CLASSIFIER_RUBRIC_TIERS):
-            return True, "ok", rung
+            # One success is not proof: a group that answers once and then
+            # times out under load was published on 2026-12-29 and every
+            # auto request timed out. Confirm at the same rung.
+            confirm = client.post(
+                "/v1/chat/completions", body, timeout=CLASSIFIER_PROBE_TIMEOUT
+            )
+            if confirm.get("error_status") is not None:
+                last = f"unavailable_{confirm.get('error_status')}"
+                continue
+            choices = confirm.get("choices") or []
+            content = ""
+            if choices and isinstance(choices[0], dict):
+                content = str(
+                    (choices[0].get("message") or {}).get("content") or ""
+                )
+            if any(tier in content.upper() for tier in CLASSIFIER_RUBRIC_TIERS):
+                return True, "ok", rung
+            last = "no_tier_named"
+            continue
         last = "no_tier_named"
     return False, last, None
 
