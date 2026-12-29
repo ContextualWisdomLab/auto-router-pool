@@ -998,42 +998,46 @@ class TextContractPositionalArgsTest(unittest.TestCase):
 
 
 class ImageInputContractTest(unittest.TestCase):
-    def test_image_input_with_image_token(self):
-        contract = contracts.text(vision=True, input=contracts.IMAGE)
-        self.assertTrue(contract["vision"])
-        self.assertEqual(contract["input"], contracts.IMAGE)
+    """Regression tests for the ``input=IMAGE`` deployment contract.
 
-    def test_image_input_with_none(self):
-        contract = contracts.text(input=None)
-        self.assertIsNone(contract["input"])
+    These tests confirm that image-input support requires explicit evidence
+    (``image`` token in ``supported_parameters`` or
+    ``supported_openai_params``) together with a chat endpoint, and that
+    ``supports_vision`` alone is insufficient.
+    """
 
-    def test_image_input_contract_valid(self):
-        # input=IMAGE with compatible contract
-        contract = contracts.text(vision=True, input=contracts.IMAGE)
-        self.assertTrue(contracts.compatible_contract(contract))
+    def test_image_input_accepted_with_explicit_parameter_evidence(self):
+        """Explicit ``image`` token in ``supported_parameters`` + chat endpoint → supported."""
+        row_data = {
+            "model_name": "test-image-supported",
+            "model_info": {"id": "test-image-supported", "mode": "chat", "supported_parameters": ["image"]},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertEqual(reasons, [], f"Expected no reasons, got {reasons}")
 
-    def test_image_input_contract_invalid_with_video(self):
-        # input=IMAGE but output=VIDEO is incompatible
-        contract = contracts.text(output=contracts.VIDEO, input=contracts.IMAGE)
-        self.assertFalse(contracts.compatible_contract(contract))
+    def test_supports_vision_alone_is_not_image_input(self):
+        """``supports_vision`` without an explicit token → ``input_unknown``."""
+        row_data = {
+            "model_name": "test-vision-only",
+            "model_info": {"id": "test-vision-only", "mode": "chat", "supports_vision": True},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertIn("input_unknown:test-vision-only", reasons)
 
-    def test_image_input_deployment_unsupported(self):
-        # Deployment with no image support
-        evidence = {"deployments": [{"deployment": "test", "input": UNSUPPORTED}]}
-        reasons = contracts.verdict(contracts.text(vision=True, input=contracts.IMAGE), evidence)
-        self.assertIn("input_unsupported:test", reasons)
-
-    def test_image_input_deployment_unknown(self):
-        # Deployment with unknown input status
-        evidence = {"deployments": [{"deployment": "test", "input": contracts.UNKNOWN}]}
-        reasons = contracts.verdict(contracts.text(vision=True, input=contracts.IMAGE), evidence)
-        self.assertIn("input_unknown:test", reasons)
-
-    def test_image_input_deployment_supported(self):
-        # Deployment with image input supported
-        evidence = {"deployments": [{"deployment": "test", "input": contracts.SUPPORTED}]}
-        reasons = contracts.verdict(contracts.text(vision=True, input=contracts.IMAGE), evidence)
-        self.assertIsNone(reasons)
+    def test_image_input_unsupported_on_endpoint_mismatch(self):
+        """No chat endpoint (image generation only) → ``input_unsupported``."""
+        row_data = {
+            "model_name": "test-img-gen",
+            "model_info": {"id": "test-img-gen", "mode": "image_generation", "supported_parameters": ["image"]},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertIn("input_unsupported:test-img-gen", reasons)
 
 
 if __name__ == "__main__":

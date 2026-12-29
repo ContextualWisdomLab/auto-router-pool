@@ -312,6 +312,7 @@ def deployment(row: dict) -> dict:
             }
             if claim is not None else None
         ),
+        "input": _input_status(info),
         "tool_evidence": (
             SUPPORTED if tools == SUPPORTED
             else UNSUPPORTED if tools == UNSUPPORTED
