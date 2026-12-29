@@ -817,5 +817,48 @@ class TextContractPositionalArgsTest(unittest.TestCase):
         self.assertFalse(contract["vision"])
 
 
+class ImageInputContractTest(unittest.TestCase):
+    """Regression tests for the ``input=IMAGE`` deployment contract.
+
+    These tests confirm that image-input support requires explicit evidence
+    (``image`` token in ``supported_parameters`` or
+    ``supported_openai_params``) together with a chat endpoint, and that
+    ``supports_vision`` alone is insufficient.
+    """
+
+    def test_image_input_accepted_with_explicit_parameter_evidence(self):
+        """Explicit ``image`` token in ``supported_parameters`` + chat endpoint → supported."""
+        row_data = {
+            "model_name": "test-image-supported",
+            "model_info": {"id": "test-image-supported", "mode": "chat", "supported_parameters": ["image"]},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertEqual(reasons, [], f"Expected no reasons, got {reasons}")
+
+    def test_supports_vision_alone_is_not_image_input(self):
+        """``supports_vision`` without an explicit token → ``input_unknown``."""
+        row_data = {
+            "model_name": "test-vision-only",
+            "model_info": {"id": "test-vision-only", "mode": "chat", "supports_vision": True},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertIn("input_unknown:test-vision-only", reasons)
+
+    def test_image_input_unsupported_on_endpoint_mismatch(self):
+        """No chat endpoint (image generation only) → ``input_unsupported``."""
+        row_data = {
+            "model_name": "test-img-gen",
+            "model_info": {"id": "test-img-gen", "mode": "image_generation", "supported_parameters": ["image"]},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertIn("input_unsupported:test-img-gen", reasons)
+
+
 if __name__ == "__main__":
     unittest.main()
