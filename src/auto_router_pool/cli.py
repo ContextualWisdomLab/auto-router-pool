@@ -25,6 +25,7 @@ from . import (
     contracts,
     coverage,
     jsonstore,
+    linking,
     operator_bans,
     parameter_sources,
     quality_evidence,
@@ -2778,6 +2779,34 @@ def _run_locked(args, settings: Settings) -> int:
         settings.home / "auto-pool-score-base-form.json", population,
         dict(TASK_DIMENSIONS), complete=False,
     )
+    # External benchmark evidence, equipercentile-linked (linking.py, ADR
+    # 0029): a probe-healthy group AA never measured still competes in the
+    # task tiers on its linked dimension percentiles. Direct AA measurement
+    # wins -- attach_linked_dimensions never touches a model already in the
+    # ladder -- and an unpriced group stays out.
+    linked_evidence = linking.load_external_evidence(
+        settings.home / linking.EVIDENCE_FILENAME,
+        linking.aa_reference(cache),
+    )
+    linked_evidence = {
+        name: entries for name, entries in linked_evidence.items()
+        if name in scored and name not in candidates
+    }
+    linked_prices: dict[str, tuple] = {}
+    if linked_evidence:
+        for row in rows:
+            name = row.get("model_name")
+            if name not in linked_evidence:
+                continue
+            info = row.get("model_info") or {}
+            pin, pout = (info.get("input_cost_per_token"),
+                         info.get("output_cost_per_token"))
+            if not (isinstance(pin, (int, float))
+                    and isinstance(pout, (int, float))):
+                continue
+            price = (float(pin) * 1e6, float(pout) * 1e6)
+            if name not in linked_prices or sum(price) < sum(linked_prices[name]):
+                linked_prices[name] = price
     merged_survivors = merge_survivors(merged_constructs)
     role_dimensions = {name: field for name, field in TASK_DIMENSIONS.items()
                        if name in distinct_dimensions}
@@ -3040,6 +3069,9 @@ def _run_locked(args, settings: Settings) -> int:
         scaled = link(candidates, usable, base_form, population) if usable else {}
         if scaled and frozen_quality is not None:
             scaled, _ = quality_evidence.attach(scaled, rows, frozen_quality)
+        if scaled and linked_evidence:
+            scaled = linking.attach_linked_dimensions(
+                scaled, linked_evidence, linked_prices)
         score_link[router_name] = {
             "dimensions": sorted(dimensions),
             "comparable": sorted(usable),

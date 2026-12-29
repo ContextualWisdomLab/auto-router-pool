@@ -105,3 +105,27 @@ Terminal eligibility therefore also requires measured instruction and
 reasoning constructs (`linking.TERMINAL_CONSTRUCTS`), direct or linked.
 Coding/agentic-only models remain eligible where those constructs are the
 requirement, never as the general chat resort or a non-member chat hop.
+
+## Addendum 2026-12-29: whole-board ingestion and planner competition
+
+The remaining scope above is applied. Whole leaderboards are ingested at
+once: `boards` holds each distribution once and entries reference it by
+`board_ref`. Boards read 2026-12-29 KST: SWE-bench Verified Vals AI run
+(76 models, third-party), Terminal-Bench 2.0 main run (36, third-party)
+plus maker-reported rows read against the main distribution, GPQA Diamond
+Vals AI run (98, third-party) plus maker-reported rows read against the
+maker-reported distribution (57), HLE maker-reported (43), IFBench core
+lane (58, per-row reporter) and the Artificial Analysis IFBench lane
+(150, third-party). The evidence file carries 230 entries for 100 pool
+groups with no AA score; the other no-AA chat groups had no row on these
+boards and remain unmeasured, not estimated.
+
+Planner ingestion: a probe-healthy group with no AA ladder now enters the
+task ladders at medium effort with its conservative (minimum across
+reporters) linked percentile per construct dimension and its gateway
+price, labelled linked. Medium is claimed because boards rarely state the
+effort behind a score; a linked rung never enters a low band on an
+unstated effort. Direct AA measurement wins: a model already in the
+ladder is untouched. An unpriced group stays out. Coding-tier admission
+of a linked rung is proven in `tests/test_linking.py` through the same
+membership program (`assign.members`) that admits direct rungs.
