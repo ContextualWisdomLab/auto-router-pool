@@ -1,0 +1,32 @@
+{
+  "comment": "External benchmark evidence for equipercentile linking (linking.py, ADR 0029). Copy to <home>/auto-pool-benchmark-evidence.json. Board is the full score distribution the score was read against; reporter distinguishes maker-reported from third-party measured values.",
+  "entries": [
+    {
+      "model": "laguna-xs-2.1",
+      "benchmark": "swe-bench-verified",
+      "score": 70.9,
+      "reporter": "maker",
+      "source": "https://huggingface.co/poolside/Laguna-XS-2.1-INT4",
+      "dual_measured": 2,
+      "board": [96.0, 95.5, 95.0, 93.9, 88.6, 85.2, 83.5, 80.6, 79.3, 78.7, 78.7, 77.6, 77.3, 77.2, 76.9, 76.7, 76.7, 76.7, 76.0, 75.7, 75.6, 75.4, 75.2, 74.8, 74.2, 73.8, 73.8, 73.5, 73.3, 72.9, 72.1, 71.3, 70.7, 68.0, 66.6, 64.7, 62.3, 61.0, 57.9, 57.6, 48.5, 31.0]
+    },
+    {
+      "model": "laguna-xs-2.1",
+      "benchmark": "terminal-bench-2.0",
+      "score": 37.5,
+      "reporter": "maker",
+      "source": "https://huggingface.co/poolside/Laguna-XS-2.1-INT4",
+      "dual_measured": 2,
+      "board": [84.7, 80.2, 78.4, 76.4, 66.5, 64.9, 63.1, 61.6, 60.4, 57.8, 57.3, 53.4, 52.4, 49.6, 47.6, 46.5, 45.1, 43.2, 42.7, 39.6, 38.0, 36.6, 35.7, 35.5, 34.8, 33.4, 32.6, 30.0, 27.8, 24.6, 24.5, 21.8, 18.7, 17.1, 9.2, 3.4]
+    },
+    {
+      "model": "laguna-xs-2.1",
+      "benchmark": "terminal-bench-2.0",
+      "score": 26.7,
+      "reporter": "third_party",
+      "source": "https://kilo.ai/models/poolside-laguna-xs-2-1",
+      "dual_measured": 2,
+      "board": [84.7, 80.2, 78.4, 76.4, 66.5, 64.9, 63.1, 61.6, 60.4, 57.8, 57.3, 53.4, 52.4, 49.6, 47.6, 46.5, 45.1, 43.2, 42.7, 39.6, 38.0, 36.6, 35.7, 35.5, 34.8, 33.4, 32.6, 30.0, 27.8, 24.6, 24.5, 21.8, 18.7, 17.1, 9.2, 3.4]
+    }
+  ]
+}

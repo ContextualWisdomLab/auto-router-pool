@@ -4,6 +4,16 @@ The resort is never hardcoded: it is the cheapest model from a family the auto
 tiers do not already use, with an unblocked deployment and a window above the
 128k pool floor. An incumbent keeps the role while it still qualifies, so a
 harmless price change cannot churn the graph. No inference is performed.
+
+A chat resort must also be *measured*: the caller supplies the set of groups
+with Artificial Analysis construct evidence (instruction, reasoning and
+science among them), and a group outside that set may be neither the chat
+terminal nor a non-member hop in a chat chain. Coding-only benchmark
+evidence, however strong, does not qualify a model as the general resort,
+because the resort must answer whatever request reaches it (ADR 0029). When
+no measured candidate exists the write is refused, fail-closed, rather than
+ending every chain on an unmeasured model. Media families keep their own
+eligibility: AA constructs are text constructs.
 """
 from __future__ import annotations
 
@@ -12,7 +22,7 @@ import json
 import time
 from collections import Counter
 from pathlib import Path
-from typing import AbstractSet
+from typing import AbstractSet, Mapping
 
 from .apply import VERIFY_DELAYS
 from .cli import Settings
@@ -334,6 +344,24 @@ def cliproxy_cooling_groups(
     }
 
 
+def _evidence_ok(measured, name: str, floor: float | None = None) -> bool:
+    """Whether name carries concept evidence, optionally above a floor.
+
+    measured is either a set of evidenced groups or a mapping of group
+    to its AA-scale value (direct index or equipercentile-linked, see
+    linking). None is no evidence supplied and qualifies nobody.
+    A floor judges the value numerically: a coding-only model whose linked
+    value sits below the pool median is not the general resort, while the
+    same model may still compete where its construct is the requirement.
+    """
+    if measured is None or name not in measured:
+        return False
+    if floor is None:
+        return True
+    value = measured.get(name) if isinstance(measured, Mapping) else None
+    return isinstance(value, (int, float)) and value >= floor
+
+
 def choose_terminal(
     rows: list[dict],
     prices: dict,
@@ -343,8 +371,19 @@ def choose_terminal(
     catalog: dict | None = None,
     cooling: AbstractSet[str] = frozenset(),
     banned: AbstractSet[str] = frozenset(),
+    measured=None,
+    quality_floor: float | None = None,
 ) -> tuple[str | None, dict]:
-    """Pick the last-resort model of one family, with the facts behind it."""
+    """Pick the last-resort model of one family, with the facts behind it.
+
+    measured names the groups with AA construct evidence. For chat it is
+    a hard qualification, not a ranking term: an unmeasured group is never
+    chosen, and measured=None (no evidence supplied) qualifies nobody,
+    so a caller that cannot read the evidence fails closed instead of
+    silently reverting to price-only selection. Media kinds are exempt;
+    their eligibility is governed by modality benchmarks, not AA text
+    constructs.
+    """
     facts = group_facts(rows)
     kinds = group_kinds(rows, catalog)
     routers = _router_names(rows)
@@ -355,6 +394,7 @@ def choose_terminal(
         """Require a live non-router group of the requested family outside the solver set."""
         return (
             kinds.get(name, "chat") == kind
+            and (kind != "chat" or _evidence_ok(measured, name, quality_floor))
             and usable(name, facts, kind)
             and name not in solvers
             and name not in banned
@@ -390,7 +430,8 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
              extra: frozenset = frozenset(),
              catalog: dict | None = None,
              exclude: frozenset = frozenset(),
-             cooling: AbstractSet[str] = frozenset()) -> dict[str, list[str]]:
+             cooling: AbstractSet[str] = frozenset(),
+             measured=None) -> dict[str, list[str]]:
     """Chains the pool has to carry, derived from the roster instead of a list.
 
     ``terminals`` maps an API family to its last-resort group. A chain exists
@@ -448,6 +489,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
             (
                 name for name, fact in facts.items()
                 if kinds.get(name, "chat") == kind
+                and (kind != "chat" or _evidence_ok(measured, name))
                 and usable(name, facts, kind)
                 and name != terminal
                 and name not in skip
@@ -481,8 +523,16 @@ def sanitize(
     *,
     cooling: AbstractSet[str] = frozenset(),
     banned: AbstractSet[str] = frozenset(),
+    measured=None,
+    quality_floor: float | None = None,
 ) -> dict:
-    """Return fallbacks with dead or operator-banned targets removed, one family per chain."""
+    """Return fallbacks with dead or operator-banned targets removed, one family per chain.
+
+    Chat chains may end only on a measured terminal and may hop only
+    through measured non-member groups (see choose_terminal). Tier
+    handoffs to later members of the source tier are exempt: the planner
+    already measured those members for the tier itself.
+    """
     banned = frozenset(banned or ())
     facts = group_facts(rows)
     kinds = group_kinds(rows, prices)
@@ -527,6 +577,7 @@ def sanitize(
     terminal, fact = choose_terminal(
         rows, prices, tier_members(rows) | aliases, incumbent,
         catalog=prices, cooling=deprioritized, banned=banned,
+        measured=measured, quality_floor=quality_floor,
     )
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
@@ -552,11 +603,13 @@ def sanitize(
         chosen, _ = choose_terminal(
             rows, prices, handoff_sources | aliases, kind=kind,
             catalog=prices, cooling=deprioritized, banned=banned,
+            measured=measured,
         )
         if not chosen:
             chosen, _ = choose_terminal(
                 rows, prices, aliases, kind=kind,
                 catalog=prices, cooling=deprioritized, banned=banned,
+                measured=measured,
             )
         if chosen:
             terminals[kind] = chosen
@@ -564,6 +617,7 @@ def sanitize(
     wanted_chains = required(
         terminals, rows, prices, frozenset(edges),
         catalog=prices, exclude=frozenset(aliases) | banned, cooling=deprioritized,
+        measured=measured,
     )
     # Every deployed chat group must have a way out when its own deployments
     # cool down, even if no router tier names it today. A group that exists in
@@ -609,6 +663,7 @@ def sanitize(
             (
                 name for name, fact in facts.items()
                 if kinds.get(name, "chat") == "chat"
+                and _evidence_ok(measured, name)
                 and usable(name, facts, "chat")
                 and name != terminal
                 and name not in existing_sources
@@ -667,11 +722,14 @@ def sanitize(
                                 "reason": "terminal_chain_cleared"})
                 edges[source] = []
             continue
+        members = tier_members(rows)
         healthy = [
             target for target in targets
             if (usable(target, facts, kind) and target not in banned
                 and target != source and kinds.get(target, "chat") == kind
-                and target not in aliases)
+                and target not in aliases
+                and (kind != "chat" or target in members
+                     or _evidence_ok(measured, target)))
         ]
         if targets and not healthy:
             new = [fallback] if fallback else []
@@ -790,6 +848,8 @@ def _probe_live_terminal(
     health=deployment_health,
     max_probes: int = MAX_TERMINAL_PROBES,
     banned: AbstractSet[str] = frozenset(),
+    measured=None,
+    quality_floor: float | None = None,
 ) -> tuple[dict, list[str]]:
     """Verify the selected chat terminal answers ``ok``; skip unhealthy candidates.
 
@@ -799,7 +859,8 @@ def _probe_live_terminal(
     initial non-cooling plan if every probed candidate fails.
     """
     unhealthy: list[str] = []
-    initial = sanitize(rows, current_values, prices, cooling=cooling, banned=banned)
+    initial = sanitize(rows, current_values, prices, cooling=cooling, banned=banned,
+                       measured=measured, quality_floor=quality_floor)
     result = initial
     by_name: dict[str, list[str]] = {}
     for row in rows:
@@ -822,6 +883,7 @@ def _probe_live_terminal(
         result = sanitize(
             rows, current_values, prices,
             cooling=set(cooling) | set(unhealthy), banned=banned,
+            measured=measured, quality_floor=quality_floor,
         )
     return initial, unhealthy
 
@@ -885,8 +947,44 @@ def main(argv=None) -> int:
         args.prices.parent if args.prices else None,
     )
     cooling = cooling_groups(rows, cooling_ids) | cliproxy_cooling_groups(rows, state_homes)
+    # Concept evidence for terminal eligibility: direct AA measurements
+    # plus equipercentile-linked external benchmarks (linking.py, ADR 0029).
+    # An unreadable cache is no evidence, and no evidence fails closed in
+    # choose_terminal rather than reverting to price-only selection.
+    from . import linking
+
+    try:
+        aa_cache = json.loads(
+            (settings.home / "auto-pool-aa-cache.json").read_text())
+        if not isinstance(aa_cache, dict):
+            aa_cache = {}
+    except (OSError, ValueError):
+        aa_cache = {}
+    base_models = {}
+    try:
+        loaded = json.loads(
+            (settings.home / "auto-pool-base-models.json").read_text())
+        if isinstance(loaded, dict):
+            base_models = {str(k): str(v) for k, v in loaded.items()}
+    except (OSError, ValueError):
+        pass
+    reference = linking.aa_reference(aa_cache)
+    evidence = linking.merge_evidence(
+        linking.aa_evidence(rows, aa_cache, base_models),
+        linking.load_external_evidence(
+            settings.home / linking.EVIDENCE_FILENAME, reference),
+    )
+    measured = {name: record["value"] for name, record in evidence.items()}
+    # First quartile of the AA reference distribution: the resort may be
+    # cheap, but it may not sit in the bottom quartile of measured models.
+    # The median was tried first and left no healthy candidate once
+    # cooling groups were excluded (2026-12-29 preview).
+    quality_floor = (
+        reference[round(0.25 * (len(reference) - 1))] if reference else None
+    )
     result, unhealthy_skipped = _probe_live_terminal(
-        client, rows, current_values, prices, cooling, banned=frozenset(banned)
+        client, rows, current_values, prices, cooling, banned=frozenset(banned),
+        measured=measured, quality_floor=quality_floor,
     )
     report = {
         "terminal": result["terminal"],
@@ -897,6 +995,13 @@ def main(argv=None) -> int:
         "cooling_groups": sorted(cooling),
         "terminal_unhealthy_skipped": unhealthy_skipped,
         "seeded": seeded,
+        "evidence_groups": len(evidence),
+        "quality_floor": quality_floor,
+        "terminal_value": measured.get(result["terminal"]),
+        "terminal_constructs": sorted(
+            evidence.get(result["terminal"], {}).get("constructs", [])),
+        "terminal_linked": bool(
+            evidence.get(result["terminal"], {}).get("linked")),
     }
     if not args.apply or not result["changes"]:
         print(json.dumps({"applied": False, "changed": len(result["changes"]), **report}))
