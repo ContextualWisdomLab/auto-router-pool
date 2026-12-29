@@ -573,7 +573,7 @@ class CooldownCapTest(unittest.TestCase):
         "model_info": {"id": "dep-a", "cooldown_time": maintenance.COOLDOWN_CAP},
     }
 
-    def run_cap(self, current_value):
+    def run_cap(self, current_value, cap_only=False):
         seen = []
 
         def fake_redis(*args, config=None, **kwargs):
@@ -589,9 +589,11 @@ class CooldownCapTest(unittest.TestCase):
         with mock.patch.object(maintenance, "redis_config", return_value={}), \
                 mock.patch.object(maintenance, "redis_command", side_effect=fake_redis), \
                 mock.patch.object(maintenance, "_probe_fixture",
-                                  return_value={"passed": True}):
+                                  return_value={"passed": True}) as probe:
+            self.probe = probe
             report = maintenance.repair_cooldowns(
-                FakeClient(), [self.ROW], Path(tempfile.mkdtemp()), apply=True
+                FakeClient(), [self.ROW], Path(tempfile.mkdtemp()), apply=True,
+                cap_only=cap_only,
             )
         return report, seen
 
@@ -610,6 +612,15 @@ class CooldownCapTest(unittest.TestCase):
             report["capped"][0].get("skipped"), "cooldown_changed_during_cap"
         )
         self.assertNotIn("capped_to", report["capped"][0])
+
+    def test_cap_only_caps_without_probing(self):
+        # The five-minute cadence must not spend quota on recovery probes;
+        # it only shortens TTLs an upstream Retry-After rewrote.
+        report, _ = self.run_cap(
+            current_value='{"cooldown_time": 86400}', cap_only=True)
+        self.probe.assert_not_called()
+        self.assertEqual(report["capped"][0]["capped_to"], maintenance.COOLDOWN_CAP)
+
 
 class SupportedParametersTest(unittest.TestCase):
     def test_exact_match_precedes_normalized_suffix_and_provider_values(self):

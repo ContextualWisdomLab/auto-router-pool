@@ -1146,7 +1146,8 @@ def exempt_router_cooldowns(client, rows: list[dict], home: Path,
     }
 
 
-def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) -> dict:
+def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False,
+                     cap_only: bool = False) -> dict:
     """Cap every deployment cooldown, and clear a pooled one only after two real answers.
 
     The cap used to cover only bridge (pooled) deployments, on the theory that
@@ -1233,7 +1234,11 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
     # The names come from the roster: a pooled deployment this host owns is the
     # only cooldown that is ours to clear, and naming models here would go stale
     # the next time the pool changes.
-    for name in sorted({row["model_name"] for row in pooled_selected.values()}):
+    # cap_only skips the probe-clear below: an upstream Retry-After can
+    # rewrite a capped TTL back to minutes within one 30-minute cadence
+    # (k-exaone_v2.5 back to 215s on 2026-12-29), so the TTL cap runs on a
+    # five-minute cadence while probing stays at thirty.
+    for name in sorted({row["model_name"] for row in pooled_selected.values()}) if not cap_only else []:
         candidates = [row for row in pooled_selected.values() if row["model_name"] == name]
         if not candidates:
             continue

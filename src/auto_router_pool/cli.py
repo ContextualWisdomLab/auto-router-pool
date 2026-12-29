@@ -1307,6 +1307,10 @@ def parse_args(argv=None):
         help="cap pooled cooldowns, clear only proven recoveries, and exit",
     )
     parser.add_argument(
+        "--cooldown-cap-only", action="store_true",
+        help="with --repair-cooldowns, only cap cooldown TTLs; skip recovery probes",
+    )
+    parser.add_argument(
         "--health-report", action="store_true",
         help="write a bounded health report for every deployment and exit",
     )
@@ -1702,7 +1706,8 @@ def _run_locked(args, settings: Settings) -> int:
                 (settings.home / "auto-pool-replan-pending").touch()
         if args.repair_cooldowns:
             output["cooldowns"] = repair_cooldowns(
-                litellm, rows, settings.home, apply=args.apply
+                litellm, rows, settings.home, apply=args.apply,
+                cap_only=args.cooldown_cap_only,
             )
             # A cooled router is not a cooled upstream: it is the name the client
             # asks for, so its cooldown takes the whole pool out of service.
