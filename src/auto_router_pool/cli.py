@@ -3321,9 +3321,12 @@ def _run_locked(args, settings: Settings) -> int:
     # deployment is a single point of failure, and `auto` has no separate
     # fallback group by design, so such a tier is withheld and its requests land
     # on the router's declared fallback tier.
-    router_map = {
-        router: redundant(
-            tier_map, units, tier_gaps,
+    redundancy_withheld = set()
+    redundant_map = {}
+    for router, tier_map in router_map.items():
+        router_gaps: list[dict] = []
+        redundant_map[router] = redundant(
+            tier_map, units, router_gaps,
             min_tiers=(
                 policy.current().min_tiers
                 if any(tier in TIER_CONTRACTS.get("auto", {}) for tier in tier_map)
@@ -3331,29 +3334,28 @@ def _run_locked(args, settings: Settings) -> int:
             ),
             router=router,
         )
-        for router, tier_map in router_map.items()
-    }
-    # Publish a partial plan for a router neither scale could fill enough
-    # to publish, from the solved role assignment, instead of keeping the
-    # previous live map. A router that already publishes enough measured
-    # tiers keeps its withheld tiers withheld: the redundancy rule withheld
-    # them on purpose. The fill is reported per tier in tier_gaps.
-    needy = {
-        name: tier_map for name, tier_map in router_map.items()
-        if not publishable(name, tier_map, unavailable)
-        or len([
-            tier for tier in tier_map
-            if tier in TIER_CONTRACTS.get(name, {})
-        ]) < policy.current().min_tiers
-    }
-    if needy:
-        router_map = {
-            **router_map,
-            **fill_missing_tiers(
-                needy, assigned, unavailable=unavailable,
-                evidence=capability_evidence, gaps=tier_gaps,
-            ),
-        }
+        for gap in router_gaps:
+            if gap.get("withheld") and gap.get("tier") not in (None, "*"):
+                redundancy_withheld.add((router, gap["tier"]))
+        tier_gaps.extend(router_gaps)
+    router_map = redundant_map
+    # Publish a partial plan for every tier neither scale could fill, from
+    # the solved role assignment, instead of keeping the previous live map
+    # for that tier. Gating the fill on the router publishing fewer than
+    # min_tiers measured tiers left a router with enough tiers to
+    # publish but a missing defined tier: on 2026-12-29 auto published
+    # four tiers with the code and complex-coding tiers absent, and
+    # auto-classify published three with COMPLEX absent, while the
+    # routers below the gate filled every tier. ADR 0026 fills a text tier
+    # neither scale could fill; the fill still requires two admissible
+    # role models, and a tier a scale did fill but the redundancy rule
+    # withheld as a single point of failure stays withheld. The fill is
+    # reported per tier in tier_gaps.
+    router_map = fill_missing_tiers(
+        router_map, assigned, unavailable=unavailable,
+        evidence=capability_evidence, gaps=tier_gaps,
+        withheld=redundancy_withheld,
+    )
     # Every configured router must retain a live text tier, even if its task
     # taxonomy also carries media tiers. A media-only map would send chat
     # requests to a generator; report that refusal before the writer runs.
@@ -3470,6 +3472,7 @@ def _run_locked(args, settings: Settings) -> int:
             floor=budget_index_floor, unavailable=unavailable,
             quality_floors=quality_floors,
             quota=quota, instruction_floor=instruction_floor,
+            free_models=free,
         )
         if not default:
             default = None
@@ -3514,7 +3517,7 @@ def _run_locked(args, settings: Settings) -> int:
             population = default_population(contract)
             name, note = (pick_default(rows, population, default_preference,
                                        floor=index_floor, unavailable=unavailable,
-                                       quota=quota)
+                                       quota=quota, free_models=free)
                           if population else ("", {}))
             if name:
                 default = name
@@ -3595,7 +3598,7 @@ def _run_locked(args, settings: Settings) -> int:
             instruction_floor=instruction_floor,
             min_rpm=min_classifier_rpm,
             cooled_ids=effective_cooled,
-            quota=quota,
+            quota=quota, free_models=free,
         )
         classifier = {
             "type": "llm",
@@ -4035,7 +4038,7 @@ def _run_locked(args, settings: Settings) -> int:
                     instruction_floor=instruction_floor,
                     min_rpm=min_classifier_rpm,
                     cooled_ids=effective_cooled,
-                    quota=quota,
+                    quota=quota, free_models=free,
                 )
                 classifier = {
                     "type": "llm",
