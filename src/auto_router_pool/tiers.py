@@ -1744,7 +1744,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
 
 
 def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
-                       evidence=None, gaps=None) -> dict:
+                       evidence=None, gaps=None, withheld=()) -> dict:
     """Publish a partial plan for tiers the measurements could not fill.
 
     A tier whose construct floor cannot be certified this tick used to be
@@ -1757,9 +1757,13 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
     Every filled tier is reported in ``gaps`` as a partial fill, so the
     published map never claims a construct floor it did not measure. Media
     tiers are not filled from chat roles. A tier with no admissible role
-    model stays missing.
+    model stays missing. A tier in ``withheld`` stays missing too: a scale
+    did fill it and the redundancy rule withheld it as a single point of
+    failure, so resurrecting it with a weaker role fallback would publish
+    a measured claim the measurements did not make.
     """
     unavailable = set(unavailable or ())
+    withheld = set(withheld or ())
     role_order = ("budget", "runner_up", "primary", "premium")
     filled_map = {}
     for router, tier_map in (router_map or {}).items():
@@ -1768,6 +1772,8 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
         if router == "auto":
             plan[FRONTIER] = "premium"
         for tier, role in plan.items():
+            if (router, tier) in withheld:
+                continue
             if tier in tier_map and tier_map[tier]:
                 continue
             if is_media(router, tier):

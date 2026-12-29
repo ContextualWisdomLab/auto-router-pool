@@ -275,6 +275,19 @@ class PartialTierFillTest(unittest.TestCase):
             for item in gaps
         ))
 
+    def test_redundancy_withheld_tier_stays_withheld(self):
+        # A scale filled COMPLEX and the redundancy rule withheld it as a
+        # single point of failure. The partial fill must not resurrect it
+        # with a weaker role fallback; it fills only tiers neither scale
+        # could fill.
+        filled = tiers.fill_missing_tiers(
+            {"auto-classify": {"SIMPLE": [("tiny", "low")]}},
+            self.assigned(),
+            withheld={("auto-classify", "COMPLEX")},
+        )
+        self.assertNotIn("COMPLEX", filled["auto-classify"])
+        self.assertIn("REASONING", filled["auto-classify"])
+
     def test_unavailable_role_model_is_not_used(self):
         filled = tiers.fill_missing_tiers(
             {"auto": {}}, self.assigned(), unavailable={"strong", "mid"},

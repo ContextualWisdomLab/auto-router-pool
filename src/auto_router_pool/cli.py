@@ -3321,9 +3321,12 @@ def _run_locked(args, settings: Settings) -> int:
     # deployment is a single point of failure, and `auto` has no separate
     # fallback group by design, so such a tier is withheld and its requests land
     # on the router's declared fallback tier.
-    router_map = {
-        router: redundant(
-            tier_map, units, tier_gaps,
+    redundancy_withheld = set()
+    redundant_map = {}
+    for router, tier_map in router_map.items():
+        router_gaps: list[dict] = []
+        redundant_map[router] = redundant(
+            tier_map, units, router_gaps,
             min_tiers=(
                 policy.current().min_tiers
                 if any(tier in TIER_CONTRACTS.get("auto", {}) for tier in tier_map)
@@ -3331,8 +3334,11 @@ def _run_locked(args, settings: Settings) -> int:
             ),
             router=router,
         )
-        for router, tier_map in router_map.items()
-    }
+        for gap in router_gaps:
+            if gap.get("withheld") and gap.get("tier") not in (None, "*"):
+                redundancy_withheld.add((router, gap["tier"]))
+        tier_gaps.extend(router_gaps)
+    router_map = redundant_map
     # Publish a partial plan for every tier neither scale could fill, from
     # the solved role assignment, instead of keeping the previous live map
     # for that tier. Gating the fill on the router publishing fewer than
@@ -3342,12 +3348,13 @@ def _run_locked(args, settings: Settings) -> int:
     # auto-classify published three with COMPLEX absent, while the
     # routers below the gate filled every tier. ADR 0026 fills a text tier
     # neither scale could fill; the fill still requires two admissible
-    # role models, so a tier the redundancy rule withheld for a single
-    # point of failure is not resurrected with one member. The fill is
+    # role models, and a tier a scale did fill but the redundancy rule
+    # withheld as a single point of failure stays withheld. The fill is
     # reported per tier in tier_gaps.
     router_map = fill_missing_tiers(
         router_map, assigned, unavailable=unavailable,
         evidence=capability_evidence, gaps=tier_gaps,
+        withheld=redundancy_withheld,
     )
     # Every configured router must retain a live text tier, even if its task
     # taxonomy also carries media tiers. A media-only map would send chat

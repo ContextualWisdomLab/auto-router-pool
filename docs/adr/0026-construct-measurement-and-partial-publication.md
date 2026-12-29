@@ -145,9 +145,11 @@ publishing fewer than the minimum tier count. A router with enough
 measured tiers to publish kept its withheld tiers withheld. That gate
 contradicts the decision above, which fills a text tier neither scale
 could fill. The fill now runs for every router in the plan. It still
-requires two admissible role models, so a tier withheld as a single
-point of failure is not resurrected with one member, and media tiers
-are still never filled from chat roles.
+requires two admissible role models, media tiers are still never
+filled from chat roles, and a tier a scale did fill but the redundancy
+rule withheld as a single point of failure stays withheld: the fill is
+for tiers neither scale could fill, not a way around the redundancy
+rule.
 
 The same tick chose an unpriced model as classifier and default. It had
 an instruction measurement, so it proved the instruction floor, and it
