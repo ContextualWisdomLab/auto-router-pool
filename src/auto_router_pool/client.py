@@ -48,8 +48,11 @@ PROBE_TIMEOUT = 30
 # (2026-12-29: of 28 groups recorded unreachable at 30 s, 14 resolved by
 # 75 s and the other 14 were still silent at 120 s). Cutting at 30 s records
 # those verdicts as transport failures. 75 s is the knee: past it nothing
-# else resolved. Deployment-pinned capability probes keep PROBE_TIMEOUT,
-# because they run sequentially per deployment.
+# else resolved. A changepoint check (ADR 0030) confirms it: pooled over
+# two 28-group re-probes, the determination-intensity changepoint is 75 s
+# (bootstrap 55% at 75 s, 42% at 90 s), and 18 of 19 groups that ever
+# determined did so by 75 s. Deployment-pinned capability probes keep
+# PROBE_TIMEOUT, because they run sequentially per deployment.
 GROUP_PROBE_TIMEOUT = 75
 
 # A probe must reach the deployment. LiteLLM answers a repeated "ping" from its
