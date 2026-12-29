@@ -1,0 +1,75 @@
+import unittest
+from unittest.mock import patch
+
+from auto_router_pool.cli import probed_classifier
+from auto_router_pool.client import probe_classifier_rubric
+
+
+class ScriptedClient:
+    def __init__(self, replies):
+        self.replies = replies
+        self.bodies = []
+
+    def post(self, path, body, timeout=None):
+        self.bodies.append(body)
+        return self.replies[body["model"]]
+
+
+def answer(model, content):
+    return {"model": model, "choices": [{"message": {"content": content}}]}
+
+
+class RubricProbeTest(unittest.TestCase):
+    def test_a_tier_name_proves_classification(self):
+        client = ScriptedClient({"cheap": answer("cheap", "SIMPLE")})
+        ok, reason = probe_classifier_rubric(client, "cheap", "minimal")
+        self.assertTrue(ok)
+        self.assertEqual(client.bodies[0]["reasoning_effort"], "minimal")
+
+    def test_blocked_group_fails(self):
+        client = ScriptedClient({"cheap": {"error_status": 403}})
+        ok, reason = probe_classifier_rubric(client, "cheap")
+        self.assertFalse(ok)
+        self.assertIn("403", reason)
+
+    def test_empty_reply_names_no_tier(self):
+        client = ScriptedClient({"cheap": answer("cheap", "")})
+        ok, reason = probe_classifier_rubric(client, "cheap")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "no_tier_named")
+
+    def test_fallback_answer_proves_only_the_fallback(self):
+        client = ScriptedClient({"cheap": answer("other", "SIMPLE")})
+        ok, reason = probe_classifier_rubric(client, "cheap")
+        self.assertFalse(ok)
+        self.assertIn("fallback", reason)
+
+
+class ProbedSelectionTest(unittest.TestCase):
+    def test_failed_group_is_banned_and_reselected(self):
+        picks = iter(["blocked-cheap", "working"])
+        banned_seen = []
+
+        def fake_select(rows, candidates, floor, unavailable=(), **kwargs):
+            banned_seen.append(set(unavailable))
+            return next(picks), {"capacity_status": "unbounded"}
+
+        client = ScriptedClient({
+            "blocked-cheap": {"error_status": 403},
+            "working": answer("working", "SIMPLE"),
+        })
+        status = {}
+        with patch("auto_router_pool.cli.select_classifier", fake_select), patch(
+            "auto_router_pool.cli.classifier_reasoning_effort", return_value="minimal"
+        ):
+            model, note = probed_classifier(
+                client, [], {}, None, unavailable=(), status=status
+            )
+        self.assertEqual(model, "working")
+        self.assertIn("blocked-cheap", banned_seen[1])
+        self.assertEqual(status["blocked-cheap"], "classifier_unavailable_403")
+        self.assertEqual(len(note["probe_attempts"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

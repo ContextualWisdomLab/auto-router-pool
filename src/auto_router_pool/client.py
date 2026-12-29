@@ -575,6 +575,53 @@ def probe_decision_choice(client: ProbeWriter, model: str):
     return False, last
 
 
+CLASSIFIER_RUBRIC_TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
+
+
+def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None = None):
+    """Whether a group answers a real classification rubric in time.
+
+    The LLM classifier runs on every router request with fallbacks disabled,
+    so a group that is blocked, rate limited, too slow for the classifier
+    timeout, or unable to return a tier name silently disables tiering:
+    every request falls back instead of being classified. Metadata and the
+    quality solve cannot see any of that, so the selected group is asked
+    the same shape of question the router asks, at the effort it will be
+    published with, and only a reply naming a tier proves it can classify.
+    """
+    body = {
+        "model": model,
+        "max_tokens": 256,
+        "messages": [
+            {"role": "system", "content": (
+                "Classify the request into exactly one tier. "
+                "Reply with the tier name only. Tiers: "
+                + ", ".join(CLASSIFIER_RUBRIC_TIERS) + "."
+            )},
+            {"role": "user", "content": (
+                "Extract the order number from this text: order 12345"
+            )},
+        ],
+        "cache": dict(NO_CACHE),
+    }
+    if effort:
+        body["reasoning_effort"] = effort
+    result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
+    status = result.get("error_status")
+    if status is not None:
+        return False, f"unavailable_{status}"
+    served = result.get("model")
+    if served and served != model:
+        return False, f"fallback_{served}"
+    choices = result.get("choices") or []
+    content = ""
+    if choices and isinstance(choices[0], dict):
+        content = str((choices[0].get("message") or {}).get("content") or "")
+    named = [tier for tier in CLASSIFIER_RUBRIC_TIERS if tier in content.upper()]
+    if not named:
+        return False, "no_tier_named"
+    return True, "ok"
+
 def probe_decision(client: ProbeWriter, model: str):
     """Whether a decision endpoint serves this model.
 
