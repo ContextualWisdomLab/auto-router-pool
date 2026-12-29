@@ -1647,6 +1647,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 ),
                 hard=quality_floors, free_models=free_models,
                 risk=tier_risk, risk_cap=risk_cap, quota=quota,
+                mixtures=tier_mixtures,
             )
             if len(relaxation["members"]) > len(picked):
                 picked = _order_like_members(relaxation["members"], ladders, mix, free_models, quota)

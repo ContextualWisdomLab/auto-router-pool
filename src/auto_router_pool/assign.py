@@ -1994,7 +1994,8 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                   unavailable=(), effort_support=None, want: int = 1,
                   capacity=None, scale=None, fixed=(), limit=None,
                   hard=None, free_models=(), risk=None,
-                  risk_cap: float = 0.0, quota=None) -> dict:
+                  risk_cap: float = 0.0, quota=None,
+                  mixtures: dict | None = None) -> dict:
     """``members`` widened by the smallest reported relaxation, when it is short.
 
     The columns and their bans are exactly those of ``members``: a model the
@@ -2113,6 +2114,37 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
             })
             uncapped["status"] = optimize.membership_status(uncapped)
             report = uncapped
+    # Record effort mixtures for models admitted by relaxation that the strict
+    # members() pass did not already cover, mirroring members() so the tier's
+    # effort_mixtures receipt is complete for every kept member.
+    if mixtures is not None and not isinstance(floor, dict) and floor is not None:
+        for name, _rung in report.get("members", []):
+            if name in fixed or name in mixtures:
+                continue
+            variants = ladders.get(name)
+            if not variants:
+                continue
+            supported = (effort_support or {}).get(name)
+            eligible = []
+            for r in _rungs(variants or {}, allow_indexless=indexless_ok):
+                if supported is not None and r["effort"] not in supported:
+                    continue
+                if not r.get("price_measured", True) and name not in free_set:
+                    continue
+                scores = _scores(r)
+                absent = [d for d in asked if d not in scores]
+                if absent:
+                    continue
+                if top is not None and any(
+                    d in scores and scores[d] > top[d] for d in top
+                ):
+                    continue
+                if caps and not _within_caps(r, caps):
+                    continue
+                eligible.append(r)
+            mixture = _mixture_over(eligible, float(floor), mix)
+            if mixture is not None:
+                mixtures[name] = mixture
     return report
 
 

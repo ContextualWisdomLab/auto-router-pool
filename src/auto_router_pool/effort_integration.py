@@ -13,21 +13,28 @@ def dispatch_params(consumer, tier, model, params, *, override=False, hard_allow
 
     ``hard_allowed`` is the caller's measured per-request hard-floor proof, not
     the expected mixture floor: an expectation cannot prove a per-request bound.
+
+    A caller override dispatches only the caller's explicit effort: that effort
+    alone is validated against ``supported`` and ``hard_allowed``. An unused
+    mixture rung falling outside ``hard_allowed`` must not reject a valid
+    override, because the override never dispatches it.
     """
     result = dict(params)
     weights = consumer.mixtures.get(tier, {}).get(model)
     supported = consumer.supported.get(model, set())
-    if not weights or any(e not in supported or e not in hard_allowed for e, w in weights if w > 0):
+    if not weights:
         raise UnsupportedEffort(f"uncertified effort dispatch: {tier}/{model}")
     if override:
         effort = result.get("reasoning_effort")
         if effort not in supported or effort not in hard_allowed:
             raise UnsupportedEffort(f"caller effort violates hard floor: {tier}/{model}")
-    else:
-        effort = consumer.select_effort(tier, model)
-        if effort is None:
-            raise UnsupportedEffort(f"missing supported mixture: {tier}/{model}")
-        result["reasoning_effort"] = effort
+        return result
+    if any(e not in supported or e not in hard_allowed for e, w in weights if w > 0):
+        raise UnsupportedEffort(f"uncertified effort dispatch: {tier}/{model}")
+    effort = consumer.select_effort(tier, model)
+    if effort is None:
+        raise UnsupportedEffort(f"missing supported mixture: {tier}/{model}")
+    result["reasoning_effort"] = effort
     return result
 
 
@@ -50,11 +57,13 @@ def native_strategy(consumer, hard_allowed):
             if tier is None:
                 raise UnsupportedEffort("native decision has no certified tier")
             params = dict(response.litellm_params or {})
-            if "reasoning_effort" in request_kwargs:
+            # An explicit None is "not specified": fall back to the certified
+            # mixture instead of rejecting the request on a null override.
+            if request_kwargs.get("reasoning_effort") is not None:
                 params["reasoning_effort"] = request_kwargs["reasoning_effort"]
             return response.model_copy(update={"litellm_params": dispatch_params(
                 consumer, tier, response.model, params,
-                override="reasoning_effort" in request_kwargs,
+                override=request_kwargs.get("reasoning_effort") is not None,
                 hard_allowed=hard_allowed(tier, response.model),
             )})
 
