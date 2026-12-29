@@ -1928,8 +1928,31 @@ def members(ladders: dict, floor, mix=None, allow=None,
         # that samples discrete effort at the provider boundary. It never
         # changes which model is admitted or which single rung is published.
         mixture: list[tuple] | None = None
-        if not isinstance(floor, dict):
-            mixture = _mixture_over(eligible, float(floor), mix)
+        if not isinstance(floor, dict) and floor is not None:
+            # Include below-floor measured rungs so _mixture_over can mix
+            # adjacent rungs around the floor instead of only using rungs
+            # already above the floor (single-rung at weight 1).
+            mixture_eligible = []
+            for rung in rungs:
+                if supported is not None and rung["effort"] not in supported:
+                    continue
+                if not rung.get("price_measured", True) and name not in free_set:
+                    continue
+                scores = _scores(rung)
+                absent = [dimension for dimension in asked if dimension not in scores]
+                if absent:
+                    continue
+                # Below-floor shortfall: include for mixture calculation;
+                # the floor constraint is enforced by _mixture_over.
+                if ceil is not None and any(
+                    dimension in scores and scores[dimension] > ceil[dimension]
+                    for dimension in ceil
+                ):
+                    continue
+                if caps and not _within_caps(rung, caps):
+                    continue
+                mixture_eligible.append(rung)
+            mixture = _mixture_over(mixture_eligible, float(floor), mix)
             if mixtures is not None and mixture is not None:
                 mixtures[name] = mixture
         if report is not None:
