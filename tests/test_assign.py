@@ -2744,6 +2744,58 @@ class EffortMixtureTest(unittest.TestCase):
     def test_floor_above_every_rung_is_none(self):
         self.assertIsNone(assign.effort_mixture(self.VARIANTS, 61.0))
 
+    def test_three_rungs_nonuniform_weights(self):
+        variants = {
+            "low": {"index": 40.0, "in": 1.0, "out": 1.0},
+            "medium": {"index": 55.0, "in": 1.0, "out": 2.0},
+            "high": {"index": 80.0, "in": 1.0, "out": 9.0},
+        }
+        # Floor 70 is between medium (55) and high (80): mix must reach it.
+        mixture = assign.effort_mixture(variants, 70.0)
+        self.assertEqual([e for e, _ in mixture], ["medium", "high"])
+        weights = dict(mixture)
+        self.assertAlmostEqual(weights["medium"], (80.0 - 70.0) / (80.0 - 55.0))
+        self.assertAlmostEqual(weights["high"], (70.0 - 55.0) / (80.0 - 55.0))
+
+    def test_near_floor_just_above_lower_rung(self):
+        variants = {
+            "low": {"index": 40.0, "in": 1.0, "out": 1.0},
+            "high": {"index": 60.0, "in": 1.0, "out": 9.0},
+        }
+        mixture = assign.effort_mixture(variants, 41.0)
+        self.assertEqual([e for e, _ in mixture], ["low", "high"])
+        weights = dict(mixture)
+        self.assertGreater(weights["low"], 0.9)
+        self.assertAlmostEqual(weights["low"] + weights["high"], 1.0)
+
+    def test_single_rung_clearing_floor_has_weight_one(self):
+        variants = {
+            "low": {"index": 40.0, "in": 1.0, "out": 1.0},
+            "high": {"index": 60.0, "in": 1.0, "out": 9.0},
+        }
+        # Floor exactly on a rung: that rung alone, weight 1.
+        self.assertEqual(assign.effort_mixture(variants, 40.0), [("low", 1.0)])
+        self.assertEqual(assign.effort_mixture(variants, 60.0), [("high", 1.0)])
+
+    def test_rung_without_index_is_excluded(self):
+        variants = {
+            "low": {"index": 40.0, "in": 1.0, "out": 1.0},
+            "unrated": {"in": 1.0, "out": 1.0},  # no index: not measurable
+            "high": {"index": 60.0, "in": 1.0, "out": 9.0},
+        }
+        self.assertEqual(
+            assign.effort_mixture(variants, 60.0), [("high", 1.0)]
+        )
+        self.assertIsNone(assign.effort_mixture(variants, 61.0))
+
+    def test_rungs_out_of_order_are_sorted_by_index(self):
+        variants = {
+            "high": {"index": 60.0, "in": 1.0, "out": 9.0},
+            "low": {"index": 40.0, "in": 1.0, "out": 1.0},
+        }
+        mixture = assign.effort_mixture(variants, 50.0)
+        self.assertEqual([e for e, _ in mixture], ["low", "high"])
+
 
 
 

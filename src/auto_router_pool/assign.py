@@ -499,7 +499,7 @@ def run_cost(rung: dict, mix=None) -> float:
     return sum(split_cost(rung, mix))
 
 
-def effort_mixture(variants: dict, floor: float, mix=None) -> list[tuple] | None:
+def _mixture_over(rungs: list[dict], floor: float, mix=None) -> list[tuple] | None:
     """Cheapest effort mixture whose expected index reaches ``floor``.
 
     Provider effort rungs are coarse (low, medium, high, xhigh, max) and
@@ -515,8 +515,10 @@ def effort_mixture(variants: dict, floor: float, mix=None) -> list[tuple] | None
     The optimum uses at most two rungs. Returns ``[(effort, weight)]``
     sorted by index, or ``None`` when no rung reaches the floor. A
     single rung at weight 1 is returned when it is already cheapest.
+
+    ``rungs`` is the already-normalised rung list (``index``-sorted); the
+    public ``effort_mixture`` accepts a model's ``variants`` mapping instead.
     """
-    rungs = _rungs(variants)
     if not rungs or rungs[-1]["index"] < floor:
         return None
     best = None
@@ -540,6 +542,26 @@ def effort_mixture(variants: dict, floor: float, mix=None) -> list[tuple] | None
         if best is None or candidate[0] < best[0]:
             best = candidate
     return None if best is None else best[1]
+
+
+def effort_mixture(variants: dict, floor: float, mix=None) -> list[tuple] | None:
+    """Cheapest effort mixture whose expected index reaches ``floor``.
+
+    Provider effort rungs are coarse (low, medium, high, xhigh, max) and
+    only measured rungs exist, so a tier floor usually falls between two
+    rungs and the next rung up overshoots it at full price. Routing a
+    share of requests at each adjacent rung makes the expected index a
+    continuous variable without inventing an unmeasured rung:
+
+        minimise   sum(w[r] * run_cost[r])
+        s.t.       sum(w[r] * index[r]) >= floor
+                   sum(w[r]) = 1,  w[r] >= 0
+
+    The optimum uses at most two rungs. Returns ``[(effort, weight)]``
+    sorted by index, or ``None`` when no rung reaches the floor. A
+    single rung at weight 1 is returned when it is already cheapest.
+    """
+    return _mixture_over(_rungs(variants or {}), floor, mix)
 
 
 def _peak(rungs: list[dict]) -> dict:
@@ -1539,6 +1561,7 @@ def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
             effort_support=None, allow_indexless: bool | None = None,
+            mixtures: dict | None = None,
             risk=None, risk_cap: float = 0.0, quota=None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
@@ -1768,9 +1791,20 @@ def members(ladders: dict, floor, mix=None, allow=None,
         if picked is None:
             raise RuntimeError(f"membership_solver_failed:{name}")
         chosen = rungs[picked]
+        # The cheapest admitted rung is what the wire format can publish
+        # (tier_model_configs carries one effort per model). The effort
+        # mixture is the intended per-request distribution over the model's
+        # measurable rungs; it is recorded as evidence for an opt-in consumer
+        # that samples discrete effort at the provider boundary. It never
+        # changes which model is admitted or which single rung is published.
+        mixture: list[tuple] | None = None
+        if not isinstance(floor, dict):
+            mixture = _mixture_over(eligible, float(floor), mix)
+            if mixtures is not None and mixture is not None:
+                mixtures[name] = mixture
         if report is not None:
             scores = _scores(chosen)
-            report.append({
+            entry: dict = {
                 "model": name,
                 "admitted": True,
                 "effort": chosen["effort"],
@@ -1782,7 +1816,10 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     for dimension in asked
                 },
                 "price_usd": round(run_cost(chosen, mix), 10),
-            })
+            }
+            if mixture is not None:
+                entry["effort_mixture"] = mixture
+            report.append(entry)
         drawn.append((name, chosen))
     drawn.sort(
         key=lambda item: (

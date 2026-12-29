@@ -1614,6 +1614,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 floor[metric] = threshold if existing is None else max(existing, threshold)
                 slack[metric] = 0.0
         receipt: list[dict] = []
+        tier_mixtures: dict[str, list[tuple]] = {}
         picked = members(
             ladders, floor, mix,
             allow=lambda model, tier=tier: allow(tier, model),
@@ -1624,8 +1625,17 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             admit=_admits(name, tier, evidence, rejected, unavailable),
             report=receipt,
             effort_support=effort_support,
+            mixtures=tier_mixtures,
             risk=tier_risk, risk_cap=risk_cap, quota=quota,
         )
+        if tier_mixtures and constraints is not None:
+            constraints.append({
+                "router": name,
+                "tier": tier,
+                "program": "effort_mixture",
+                "models": tier_mixtures,
+                "evidence_limit": "scalar_index_floor_only",
+            })
         relaxation = None
         if len(picked) < policy.current().tier_min_members:
             scale = (

@@ -84,7 +84,16 @@ Applied consistently:
 - `pool.pick_micro` maximises quality per run cost for light tiers.
 - Effort rungs are coarse and provider-declared. A floor between measured
   rungs is met by an effort mixture (`assign.effort_mixture`), never by
-  interpolating an unmeasured rung's index (ADR 0023).
+  interpolating an unmeasured rung's index (ADR 0023). The mixture computes
+  the intended per-request distribution, but it is advisory evidence only:
+  the installed LiteLLM cannot represent effort weights in
+  `tier_model_configs` (no weight field, duplicate model names collapse to the
+  first entry, uniform model choice), so tier publication still ships one
+  `reasoning_effort` per model per tier and no weights go upstream. An opt-in
+  consumer adapter (`auto_router_pool.effort_consumer`) samples a supported
+  discrete effort per request from the recorded mixture; it is not wired into
+  any running installation until the request path or LiteLLM supports it
+  (ADR 0026). Previous single-effort behavior is preserved unchanged.
 
 Rules that follow:
 
