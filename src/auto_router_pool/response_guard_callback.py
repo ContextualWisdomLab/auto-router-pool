@@ -23,8 +23,6 @@ a tool call, reasoning, or another visible part has been yielded, the
 stream is committed and passes through unchanged.
 """
 
-from __future__ import annotations
-
 import logging as _rg_logging
 
 _RG_LOG = _rg_logging.getLogger("auto_router_pool.response_guard")
