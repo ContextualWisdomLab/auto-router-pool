@@ -273,7 +273,7 @@ class RoutersTest(unittest.TestCase):
     def test_expected_tier_counts(self):
         # Media tiers are absent until a deployment of that modality exists,
         # and the frontier tier is withheld without a measurement to place.
-        self.assertEqual(len(self.routers["auto"]), 5)
+        self.assertEqual(len(self.routers["auto"]), 7)
         self.assertEqual(len(self.routers["auto-classify"]), 4)
         self.assertEqual(len(self.routers["auto-security"]), 4)
         self.assertEqual(len(self.routers["auto-advisor"]), 4)
@@ -458,12 +458,12 @@ class RoutersTest(unittest.TestCase):
         # so the tier admits it; "far" is a full step and a half below, which the
         # roster does resolve, so it stays out. Nothing here is a constant.
         ladders = {
-            "p": ladder(low=54.7, high=54.9),
-            "m": ladder(low=59.8, high=60.0),
-            "b": ladder(low=30.0, high=30.2),
-            "r": ladder(low=48.0, high=48.2),
-            "near": ladder(low=54.6, high=54.8),
-            "far": ladder(low=54.4, high=54.6),
+            "p": ladder(low=54.7, medium=54.9),
+            "m": ladder(low=59.8, medium=60.0),
+            "b": ladder(low=30.0, medium=30.2),
+            "r": ladder(low=48.0, medium=48.2),
+            "near": ladder(low=54.6, medium=54.8),
+            "far": ladder(low=54.4, medium=54.6),
         }
         routers = tiers.routers(
             "p", "m", "b", "r", (), ladders=ladders, band=0.2,

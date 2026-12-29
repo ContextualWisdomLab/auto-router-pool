@@ -578,7 +578,7 @@ def _anchor_rung(rungs: list[dict], peak: dict) -> dict:
     )
 
 
-def anchor_scores(ladders: dict, model: str) -> dict | None:
+def anchor_scores(ladders: dict, model: str, effort_cap: str | None = None) -> dict | None:
     """The anchor model's representative measurement vector, or ``None``.
 
     The same rung ``roles`` derives a role floor from: the complete rung
@@ -586,8 +586,19 @@ def anchor_scores(ladders: dict, model: str) -> dict | None:
     vector -- the level that role's anchor actually measured -- never the
     population peak, which is the premium level and would force every
     tier, budget included, onto the frontier model at its highest rung.
+
+    ``effort_cap`` restricts the representative rung to that effort or
+    below, so a low-effort tier's floor is what the anchor measured at low
+    effort: an advanced model at ``low`` sets a floor its own low rung
+    clears, instead of a peak floor only its high rung can reach.
     """
     rungs = _rungs((ladders or {}).get(model) or {}, allow_indexless=True)
+    if effort_cap is not None:
+        cap = effort_ordinal(effort_cap)
+        in_band = [rung for rung in rungs if effort_ordinal(rung["effort"]) <= cap]
+        # A model measured only above the band anchors on its sole
+        # evidence rather than vanishing from the floor program.
+        rungs = in_band or rungs
     if not rungs:
         return None
     return dict(_scores(_anchor_rung(rungs, _peak(rungs))))
@@ -1666,7 +1677,8 @@ def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
             effort_support=None, allow_indexless: bool | None = None,
-            risk=None, risk_cap: float = 0.0, quota=None) -> list[tuple]:
+            risk=None, risk_cap: float = 0.0, quota=None,
+            effort_cap: str | None = None) -> list[tuple]:
     """The tier's membership as the feasible set of a vector program.
 
     ``floor`` is the anchor rung's measurement vector: one coordinate per
@@ -1778,12 +1790,29 @@ def members(ladders: dict, floor, mix=None, allow=None,
         eligible = []
         supported = (effort_support or {}).get(name)
         unsupported = False
+        over_cap = False
+        # The band binds a model that measured a rung inside it: that
+        # model answers at the band's effort or not at all. A model
+        # measured only above the band has no lower evidence to publish,
+        # so its sole rung remains its measured answer.
+        band_measured = effort_cap is not None and any(
+            effort_ordinal(rung["effort"]) <= effort_ordinal(effort_cap)
+            and (supported is None or rung["effort"] in supported)
+            for rung in rungs
+        )
         missing: set[str] = set()
         below: dict[str, dict[str, float]] = {}
         capped = False
         for rung in rungs:
             if supported is not None and rung["effort"] not in supported:
                 unsupported = True
+                continue
+            if (band_measured
+                    and effort_ordinal(rung["effort"]) > effort_ordinal(effort_cap)):
+                # The tier is an effort band: a rung above the band is a
+                # different tier's answer, however well it measures. An
+                # advanced model enters at the band's effort or not at all.
+                over_cap = True
                 continue
             if (
                 not rung.get("price_measured", True)
@@ -1832,6 +1861,8 @@ def members(ladders: dict, floor, mix=None, allow=None,
                     reason = "below_floor"
                 elif missing:
                     reason = "missing_measure"
+                elif over_cap:
+                    reason = "effort_cap"
                 elif capped:
                     reason = "price_cap"
                 elif unsupported:
@@ -1881,6 +1912,8 @@ def members(ladders: dict, floor, mix=None, allow=None,
             quota=[quota_multiplier(name, quota) for _ in rungs],
             banned=[
                 (supported is not None and rung["effort"] not in supported)
+                or (band_measured
+                    and effort_ordinal(rung["effort"]) > effort_ordinal(effort_cap))
                 or (
                     not rung.get("price_measured", True)
                     and name not in free_set
@@ -1934,7 +1967,8 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                   unavailable=(), effort_support=None, want: int = 1,
                   capacity=None, scale=None, fixed=(), limit=None,
                   hard=None, free_models=(), risk=None,
-                  risk_cap: float = 0.0, quota=None) -> dict:
+                  risk_cap: float = 0.0, quota=None,
+                  effort_cap: str | None = None) -> dict:
     """``members`` widened by the smallest reported relaxation, when it is short.
 
     The columns and their bans are exactly those of ``members``: a model the
@@ -1985,11 +2019,24 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                 model_ban = "contract"
             supported = (effort_support or {}).get(name)
             free = name in free_set
-            for rung in _rungs(variants or {}, allow_indexless=indexless_ok):
+            model_rungs = _rungs(variants or {}, allow_indexless=indexless_ok)
+            band_measured = effort_cap is not None and any(
+                effort_ordinal(rung["effort"]) <= effort_ordinal(effort_cap)
+                and (supported is None or rung["effort"] in supported)
+                for rung in model_rungs
+            )
+            for rung in model_rungs:
                 ban = model_ban
                 index = rung.get("index") or 0
                 if ban is None and supported is not None and rung["effort"] not in supported:
                     ban = "unsupported_effort"
+                if ban is None and band_measured and (
+                    effort_ordinal(rung["effort"]) > effort_ordinal(effort_cap)
+                ):
+                    # The effort band is a safety row: widening a short tier
+                    # must not re-admit the over-reasoning rung the band
+                    # exists to keep out.
+                    ban = "effort_cap"
                 if ban is None and not rung.get("price_measured", True) and not free:
                     ban = "missing_measure"
                 if ban is None:
@@ -2255,6 +2302,7 @@ def grow(
     tier_dimensions: dict | None = None,
     quality_floors: dict | None = None,
     quota=None,
+    effort_caps: dict | None = None,
 ) -> dict:
     """Tier sizes as the solution of the same program, not a chosen number.
 
@@ -2283,6 +2331,17 @@ def grow(
     per_tier_admit = admit
     for tier, entries in tier_map.items():
         kept = [(model, effort) for model, effort in entries if model]
+        tier_cap = (effort_caps or {}).get(tier)
+        if tier_cap is not None:
+            kept = [
+                (model, effort) for model, effort in kept
+                if effort is None
+                or effort_ordinal(effort) <= effort_ordinal(tier_cap)
+                or not any(
+                    effort_ordinal(rung["effort"]) <= effort_ordinal(tier_cap)
+                    for rung in all_rungs.get(model) or []
+                )
+            ]
         kept = [
             (model, effort) for model, effort in kept
             if not risk_capped(model, risk, risk_cap)
@@ -2384,6 +2443,7 @@ def grow(
             effort_support=effort_support,
             unavailable=unavailable,
             risk=risk, risk_cap=risk_cap, quota=quota,
+            effort_cap=tier_cap,
             admit=(
                 (lambda model, t=tier: per_tier_admit(t, model))
                 if per_tier_admit else None
