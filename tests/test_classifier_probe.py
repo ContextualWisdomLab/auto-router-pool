@@ -86,5 +86,19 @@ class EffortLadderTest(unittest.TestCase):
         self.assertEqual(effort, "none")
 
 
+class ConfirmProbeTest(unittest.TestCase):
+    def test_one_success_then_timeout_is_not_proof(self):
+        class FlakyClient:
+            def __init__(self):
+                self.calls = 0
+            def post(self, path, body, timeout=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return answer(body["model"], "SIMPLE")
+                return {"error_status": "unreachable"}
+        ok, reason, effort = probe_classifier_rubric(FlakyClient(), "cheap", "minimal")
+        self.assertFalse(ok)
+
+
 if __name__ == "__main__":
     unittest.main()
