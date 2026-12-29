@@ -1538,7 +1538,16 @@ def _run_configured(args, settings: Settings) -> int:
         return 1
 
     settings.home.mkdir(parents=True, exist_ok=True)
-    lock_path = settings.home / "auto-pool-refresh.lock"
+    # The cap-only cooldown pass only shortens Redis TTLs; it must not
+    # queue behind a 27-minute watch tick on the refresh lock, or the
+    # five-minute cadence never runs (every run skipped locked on
+    # 2026-12-29). It takes its own lock; the compare-and-set in the cap
+    # makes a concurrent watch tick safe.
+    lock_path = settings.home / (
+        "auto-pool-cooldown-cap.lock"
+        if args.repair_cooldowns and args.cooldown_cap_only
+        else "auto-pool-refresh.lock"
+    )
     lock_path.touch()
     with lock_path.open("r") as handle:
         try:
