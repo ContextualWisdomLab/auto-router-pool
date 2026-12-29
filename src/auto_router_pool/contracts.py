@@ -90,7 +90,7 @@ ADVERTISED = "advertised"
 
 def text(tools: bool = False, operation: str = CHAT,
          version: int = CONTRACT_VERSION, reasoning: bool = False,
-         vision: bool = False) -> dict:
+         vision: bool = False, input: str | None = None) -> dict:
     """A text-output contract with optional capability requirements."""
     return {
         "version": version,
@@ -100,6 +100,7 @@ def text(tools: bool = False, operation: str = CHAT,
         "tools": TOOLS_REQUIRED if tools else TOOLS_NOT_REQUIRED,
         "vision": vision,
         "reasoning": reasoning,
+        "input": input,
     }
 
 
@@ -124,6 +125,7 @@ def compatible_contract(contract: dict | None) -> bool:
         and contract.get("output") in OP_OUTPUT.values()
         and contract.get("tools") in (TOOLS_REQUIRED, TOOLS_NOT_REQUIRED)
         and isinstance(contract.get("reasoning", False), bool)
+        and contract.get("input") in (None, IMAGE)
     )
 
 
@@ -177,6 +179,28 @@ def tool_status(info: dict) -> str:
         status = str(record.get("status") or "").strip().lower()
         if status in (SUPPORTED, UNSUPPORTED) and record.get("verified") is True:
             return status
+    return UNKNOWN
+
+
+def _input_status(info: dict) -> str:
+    """Image-input support: explicit parameter evidence plus a chat endpoint.
+
+    ``supports_vision`` alone is not sufficient proof; an explicit ``image``
+    token in ``supported_parameters`` or ``supported_openai_params`` is
+    required, and only alongside a chat endpoint. Endpoint mismatch is
+    unsupported; a chat endpoint without the explicit token is unknown.
+    """
+    if CHAT not in _endpoints(info):
+        return UNSUPPORTED
+    parameters: set[str] = set()
+    for key in ("supported_parameters", "supported_openai_params"):
+        stated = info.get(key)
+        if isinstance(stated, (list, tuple, set)):
+            parameters.update(
+                str(item).strip().lower() for item in stated if item
+            )
+    if "image" in parameters:
+        return SUPPORTED
     return UNKNOWN
 
 
@@ -362,6 +386,12 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier)
             )
+        if contract.get("input") == IMAGE:
+            item_input = item.get("input")
+            if item_input == UNSUPPORTED:
+                reasons.append(f"input_unsupported:{identifier}")
+            elif item_input == UNKNOWN:
+                reasons.append(f"input_unknown:{identifier}")
         if (
             contract["tools"] == TOOLS_REQUIRED
             and item.get("tools") != SUPPORTED

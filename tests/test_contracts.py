@@ -997,5 +997,44 @@ class TextContractPositionalArgsTest(unittest.TestCase):
         self.assertFalse(contract["vision"])
 
 
+class ImageInputContractTest(unittest.TestCase):
+    def test_image_input_with_image_token(self):
+        contract = contracts.text(vision=True, input=contracts.IMAGE)
+        self.assertTrue(contract["vision"])
+        self.assertEqual(contract["input"], contracts.IMAGE)
+
+    def test_image_input_with_none(self):
+        contract = contracts.text(input=None)
+        self.assertIsNone(contract["input"])
+
+    def test_image_input_contract_valid(self):
+        # input=IMAGE with compatible contract
+        contract = contracts.text(vision=True, input=contracts.IMAGE)
+        self.assertTrue(contracts.compatible_contract(contract))
+
+    def test_image_input_contract_invalid_with_video(self):
+        # input=IMAGE but output=VIDEO is incompatible
+        contract = contracts.text(output=contracts.VIDEO, input=contracts.IMAGE)
+        self.assertFalse(contracts.compatible_contract(contract))
+
+    def test_image_input_deployment_unsupported(self):
+        # Deployment with no image support
+        evidence = {"deployments": [{"deployment": "test", "input": UNSUPPORTED}]}
+        reasons = contracts.verdict(contracts.text(vision=True, input=contracts.IMAGE), evidence)
+        self.assertIn("input_unsupported:test", reasons)
+
+    def test_image_input_deployment_unknown(self):
+        # Deployment with unknown input status
+        evidence = {"deployments": [{"deployment": "test", "input": contracts.UNKNOWN}]}
+        reasons = contracts.verdict(contracts.text(vision=True, input=contracts.IMAGE), evidence)
+        self.assertIn("input_unknown:test", reasons)
+
+    def test_image_input_deployment_supported(self):
+        # Deployment with image input supported
+        evidence = {"deployments": [{"deployment": "test", "input": contracts.SUPPORTED}]}
+        reasons = contracts.verdict(contracts.text(vision=True, input=contracts.IMAGE), evidence)
+        self.assertIsNone(reasons)
+
+
 if __name__ == "__main__":
     unittest.main()
