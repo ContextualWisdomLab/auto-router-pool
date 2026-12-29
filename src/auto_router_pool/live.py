@@ -953,26 +953,30 @@ def main(argv=None) -> int:
     # choose_terminal rather than reverting to price-only selection.
     from . import linking
 
-    try:
-        aa_cache = json.loads(
-            (settings.home / "auto-pool-aa-cache.json").read_text())
-        if not isinstance(aa_cache, dict):
-            aa_cache = {}
-    except (OSError, ValueError):
-        aa_cache = {}
-    base_models = {}
-    try:
-        loaded = json.loads(
-            (settings.home / "auto-pool-base-models.json").read_text())
-        if isinstance(loaded, dict):
-            base_models = {str(k): str(v) for k, v in loaded.items()}
-    except (OSError, ValueError):
-        pass
+    # The live-fallbacks cron passes no --home, so settings.home can be the
+    # stale default state directory while the refresh tick maintains the
+    # cache beside the env and price files. Read evidence from the first
+    # state home that actually holds it, in the same order cooling uses.
+    def _read_state(filename):
+        for home in state_homes:
+            if home is None:
+                continue
+            try:
+                payload = json.loads((Path(home) / filename).read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                return payload, Path(home)
+        return {}, settings.home
+
+    aa_cache, evidence_home = _read_state("auto-pool-aa-cache.json")
+    loaded, _ = _read_state("auto-pool-base-models.json")
+    base_models = {str(k): str(v) for k, v in loaded.items()}
     reference = linking.aa_reference(aa_cache)
     evidence = linking.merge_evidence(
         linking.aa_evidence(rows, aa_cache, base_models),
         linking.load_external_evidence(
-            settings.home / linking.EVIDENCE_FILENAME, reference),
+            evidence_home / linking.EVIDENCE_FILENAME, reference),
     )
     measured = {name: record["value"] for name, record in evidence.items()}
     # First quartile of the AA reference distribution: the resort may be
