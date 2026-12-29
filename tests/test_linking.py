@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from auto_router_pool import linking
+from auto_router_pool import assign, linking
 
 
 class EquipercentileTest(unittest.TestCase):
@@ -64,3 +64,75 @@ class TerminalEvidenceTest(unittest.TestCase):
         }
         self.assertEqual(linking.terminal_evidence(evidence),
                          {"general": 40.0})
+
+
+class BoardReferenceTest(unittest.TestCase):
+    def test_board_ref_resolves_and_unknown_ref_is_refused(self):
+        board = [float(i) for i in range(0, 101, 10)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps({
+                "boards": {"swe-vals": board},
+                "entries": [
+                    {"model": "x", "benchmark": "swe-bench-verified",
+                     "score": 80, "reporter": "third_party",
+                     "board_ref": "swe-vals"},
+                    {"model": "y", "benchmark": "swe-bench-verified",
+                     "score": 80, "reporter": "third_party",
+                     "board_ref": "missing"},
+                ]}))
+            linked = linking.load_external_evidence(
+                path, [float(i) for i in range(0, 61, 6)])
+        self.assertEqual(sorted(linked), ["x"])
+        self.assertAlmostEqual(linked["x"][0]["percentile"], 8.5 / 11)
+
+
+class LinkedDimensionsTest(unittest.TestCase):
+    def _linked(self):
+        board = [float(i) for i in range(0, 101, 10)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps({"entries": [
+                # Maker coding claim above the third-party measurement:
+                # the conservative percentile is the operational one.
+                {"model": "linked-coder", "benchmark": "swe-bench-verified",
+                 "score": 90, "reporter": "maker", "board": board},
+                {"model": "linked-coder", "benchmark": "swe-bench-verified",
+                 "score": 70, "reporter": "third_party", "board": board},
+                {"model": "linked-coder", "benchmark": "terminal-bench-2.0",
+                 "score": 80, "reporter": "third_party", "board": board},
+                {"model": "unpriced", "benchmark": "swe-bench-verified",
+                 "score": 90, "reporter": "third_party", "board": board},
+            ]}))
+            return linking.load_external_evidence(
+                path, [float(i) for i in range(0, 61, 6)])
+
+    def test_conservative_percentile_per_dimension(self):
+        dims = linking.linked_dimensions(self._linked())
+        self.assertAlmostEqual(dims["linked-coder"]["code"], 7.5 / 11)
+        self.assertAlmostEqual(dims["linked-coder"]["agentic"], 8.5 / 11)
+
+    def test_linked_model_competes_in_coding_tier(self):
+        # The coding tier floor is a (code, agentic) vector; the linked
+        # model clears it on linked percentiles and is admitted by the same
+        # membership program that admits direct AA rungs.
+        scaled = {"direct": {"medium": {
+            "index": 40.0, "in": 1.0, "out": 2.0,
+            "dims": {"code": 0.6, "agentic": 0.6}}}}
+        attached = linking.attach_linked_dimensions(
+            scaled, self._linked(),
+            {"linked-coder": (0.1, 0.2), "unpriced": (0.0, 0.0)})
+        self.assertIn("linked-coder", attached)
+        self.assertNotIn("unpriced", attached)
+        chosen = assign.members(
+            attached, {"code": 0.65, "agentic": 0.65},
+            mix={"in": 24.0, "out": 6.0}, effort_cap="medium")
+        self.assertEqual([name for name, _ in chosen], ["linked-coder"])
+
+    def test_direct_measurement_wins(self):
+        scaled = {"linked-coder": {"medium": {
+            "index": 40.0, "in": 1.0, "out": 2.0,
+            "dims": {"code": 0.6, "agentic": 0.6}}}}
+        attached = linking.attach_linked_dimensions(
+            scaled, self._linked(), {"linked-coder": (0.1, 0.2)})
+        self.assertEqual(attached["linked-coder"], scaled["linked-coder"])

@@ -202,8 +202,9 @@ def aa_evidence(rows: list[dict], cache: dict,
 def load_external_evidence(path: Path, reference: list[float]) -> dict[str, list[dict]]:
     """Linked evidence per model name from the benchmark evidence file.
 
-    File shape: {"entries": [{model, benchmark, score, reporter, source,
-    board: [scores...], dual_measured: n}]}. Entries whose benchmark has
+    File shape: {"boards": {ref: [scores...]}, "entries": [{model,
+    benchmark, score, reporter, source, board_ref or board: [scores...],
+    dual_measured: n}]}. Entries whose benchmark has
     no declared construct, or whose board cannot support a link, are
     refused rather than approximated.
     """
@@ -214,12 +215,21 @@ def load_external_evidence(path: Path, reference: list[float]) -> dict[str, list
     entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         return {}
+    # A whole leaderboard is ingested once: boards holds each distribution
+    # and entries reference it by board_ref, so collecting a board for every
+    # pool model on it does not repeat the distribution per entry. An inline
+    # board on the entry still works and wins over the reference.
+    boards = payload.get("boards") if isinstance(payload, dict) else None
+    boards = boards if isinstance(boards, dict) else {}
     linked: dict[str, list[dict]] = {}
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         model, benchmark = entry.get("model"), entry.get("benchmark")
-        score, board = entry.get("score"), entry.get("board")
+        score = entry.get("score")
+        board = entry.get("board")
+        if not isinstance(board, list):
+            board = boards.get(entry.get("board_ref"))
         if not isinstance(model, str) or benchmark not in CONSTRUCTS:
             continue
         if not isinstance(score, (int, float)) or not isinstance(board, list):
@@ -266,6 +276,85 @@ def merge_evidence(direct: dict[str, dict],
             record["value"] = min(entry["linked_value"] for entry in entries)
             record["linked"] = True
     return merged
+
+
+# Construct -> tier dimension name (tiers.TASK_DIMENSIONS). The planner's
+# task ladders carry equated percentiles per dimension; a linked external
+# benchmark enters the same ladder at its board percentile, which is the
+# equipercentile coordinate itself. Coding is the one construct whose
+# dimension name differs.
+CONSTRUCT_DIMENSIONS = {
+    "coding": "code",
+    "agentic": "agentic",
+    "science": "science",
+    "reasoning": "reasoning",
+    "instruction": "instruction",
+}
+
+# A linked rung's effort. External boards rarely state the effort behind a
+# score and usually run the model hard, so the rung claims medium: it
+# competes in the medium-capped coding tier, never in a low band on the
+# strength of an unstated effort.
+LINKED_EFFORT = "medium"
+
+
+def linked_dimensions(linked: dict[str, list[dict]]) -> dict[str, dict[str, float]]:
+    """Conservative linked percentile per model and tier dimension.
+
+    The minimum percentile across every entry for the construct, maker and
+    third-party alike, so a maker number cannot outvote a third-party
+    measurement of the same construct.
+    """
+    dimensions: dict[str, dict[str, float]] = {}
+    for model, entries in (linked or {}).items():
+        for entry in entries:
+            dimension = CONSTRUCT_DIMENSIONS.get(entry.get("construct"))
+            percentile = entry.get("percentile")
+            if dimension is None or not isinstance(percentile, (int, float)):
+                continue
+            current = dimensions.setdefault(model, {})
+            if dimension not in current or percentile < current[dimension]:
+                current[dimension] = float(percentile)
+    return dimensions
+
+
+def attach_linked_dimensions(scaled: dict, linked: dict[str, list[dict]],
+                             prices: dict[str, tuple]) -> dict:
+    """Task ladders with linked-evidence models admitted to compete.
+
+    A model AA never measured has no rung in ``scaled`` and cannot enter any
+    tier, however strong its external benchmarks are. This adds one rung per
+    such model at LINKED_EFFORT carrying its linked dimension percentiles
+    and its gateway price, labelled linked. Direct measurement wins: a
+    model already in the ladder is untouched, and a model with no known
+    price stays out -- an unpriced rung is banned, not free. ``prices`` maps
+    model name to (input, output) USD per million tokens.
+    """
+    dimensions = linked_dimensions(linked)
+    if not dimensions:
+        return scaled
+    result = dict(scaled or {})
+    for model, dims in dimensions.items():
+        if model in result or not dims:
+            continue
+        price = (prices or {}).get(model)
+        if not price:
+            continue
+        price_in, price_out = price
+        if not (isinstance(price_in, (int, float))
+                and isinstance(price_out, (int, float))
+                and math.isfinite(price_in) and math.isfinite(price_out)
+                and price_in >= 0 and price_out >= 0
+                and (price_in > 0 or price_out > 0)):
+            continue
+        result[model] = {LINKED_EFFORT: {
+            "index": None,
+            "in": float(price_in),
+            "out": float(price_out),
+            "dims": dict(dims),
+            "linked": True,
+        }}
+    return result
 
 
 # Constructs a general chat resort must be measured on. The resort answers
