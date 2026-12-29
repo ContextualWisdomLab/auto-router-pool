@@ -958,16 +958,23 @@ def main(argv=None) -> int:
     # cache beside the env and price files. Read evidence from the first
     # state home that actually holds it, in the same order cooling uses.
     def _read_state(filename):
+        # Freshest copy wins: a stale cache in the default home must not
+        # shadow the refresh-maintained one beside the env/price files.
+        best = None
         for home in state_homes:
             if home is None:
                 continue
+            path = Path(home) / filename
             try:
-                payload = json.loads((Path(home) / filename).read_text())
+                payload = json.loads(path.read_text())
+                stamp = path.stat().st_mtime
             except (OSError, ValueError):
                 continue
-            if isinstance(payload, dict):
-                return payload, Path(home)
-        return {}, settings.home
+            if isinstance(payload, dict) and (best is None or stamp > best[0]):
+                best = (stamp, payload, Path(home))
+        if best is None:
+            return {}, settings.home
+        return best[1], best[2]
 
     aa_cache, evidence_home = _read_state("auto-pool-aa-cache.json")
     loaded, _ = _read_state("auto-pool-base-models.json")
