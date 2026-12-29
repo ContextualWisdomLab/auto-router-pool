@@ -136,3 +136,25 @@ class LinkedDimensionsTest(unittest.TestCase):
         attached = linking.attach_linked_dimensions(
             scaled, self._linked(), {"linked-coder": (0.1, 0.2)})
         self.assertEqual(attached["linked-coder"], scaled["linked-coder"])
+
+
+class FixedReferencePopulationTest(unittest.TestCase):
+    def test_pinned_reference_wins_over_live_cache(self):
+        board = [float(i) for i in range(0, 101, 10)]
+        pinned = [float(i) for i in range(0, 61, 6)]
+        live = [100.0 + float(i) for i in range(0, 61, 6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps({
+                "reference_population": {"values": pinned},
+                "entries": [{"model": "x", "benchmark": "gpqa",
+                             "score": 50, "reporter": "third_party",
+                             "board": board}]}))
+            linked = linking.load_external_evidence(path, live)
+        self.assertAlmostEqual(linked["x"][0]["linked_value"], 30.0)
+        self.assertEqual(linked["x"][0]["reference_size"], len(pinned))
+
+    def test_malformed_pin_falls_back_to_live_reference(self):
+        self.assertIsNone(linking.pinned_reference(
+            {"reference_population": {"values": [1.0, "x", 2.0, 3.0, 4.0, 5.0]}}))
+        self.assertIsNone(linking.pinned_reference({}))

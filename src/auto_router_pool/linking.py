@@ -10,6 +10,17 @@ score was read against.
 Linking is equipercentile and nothing else: the score percentile inside its
 board distribution is mapped to the same percentile of the AA reference
 distribution (model-level maximum Intelligence Index over the score cache).
+
+The reference population is fixed. The evidence file pins the reference
+distribution captured when the boards were collected
+(``reference_population``), and linking uses that pinned population, not
+whatever the score cache holds this tick. Adding a model to the cache or a
+benchmark to the evidence file therefore cannot move an existing linked
+value: a new benchmark is expressed on the fixed reference, the reference
+is never re-estimated around it. This is the fixed-reference-population
+principle only. It is not fixed-item parameter calibration: the raw data
+are published scores, not item responses, so there are no item parameters
+to fix or estimate, which is why equipercentile linking is the operation.
 No score is rescaled by a fitted line and no construct is averaged with
 another. A linked value is labelled linked, with its board size and
 reporter, so it is never confused with a direct AA measurement. When the
@@ -199,6 +210,23 @@ def aa_evidence(rows: list[dict], cache: dict,
     return evidence
 
 
+def pinned_reference(payload: dict) -> list[float] | None:
+    """The fixed reference population pinned in the evidence file, if any.
+
+    A pinned population is a non-trivial finite distribution. Anything else
+    is not a pin and the caller falls back to the live reference, so a
+    malformed pin cannot silently become the scale.
+    """
+    pin = payload.get("reference_population") if isinstance(payload, dict) else None
+    values = pin.get("values") if isinstance(pin, dict) else None
+    if not isinstance(values, list):
+        return None
+    cleaned = sorted(float(item) for item in values
+                     if isinstance(item, (int, float))
+                     and not isinstance(item, bool) and math.isfinite(item))
+    return cleaned if len(cleaned) >= 5 and len(cleaned) == len(values) else None
+
+
 def load_external_evidence(path: Path, reference: list[float]) -> dict[str, list[dict]]:
     """Linked evidence per model name from the benchmark evidence file.
 
@@ -219,6 +247,9 @@ def load_external_evidence(path: Path, reference: list[float]) -> dict[str, list
     # and entries reference it by board_ref, so collecting a board for every
     # pool model on it does not repeat the distribution per entry. An inline
     # board on the entry still works and wins over the reference.
+    # Fixed reference population: the pinned distribution wins over the
+    # live cache reference, so cache growth cannot move linked values.
+    reference = pinned_reference(payload) or reference
     boards = payload.get("boards") if isinstance(payload, dict) else None
     boards = boards if isinstance(boards, dict) else {}
     linked: dict[str, list[dict]] = {}
