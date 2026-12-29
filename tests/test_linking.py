@@ -50,3 +50,17 @@ class EquipercentileTest(unittest.TestCase):
             {e["reporter"] for e in record["linked_entries"]},
             {"maker", "third_party"})
         self.assertLess(record["value"], 30.0)
+
+
+class TerminalEvidenceTest(unittest.TestCase):
+    def test_coding_agentic_only_model_is_not_terminal_eligible(self):
+        evidence = {
+            "laguna-xs-2.1": {"value": 27.56,
+                              "constructs": {"coding", "agentic"}},
+            "general": {"value": 40.0,
+                        "constructs": {"instruction", "reasoning", "coding"}},
+            "instruction-only": {"value": 40.0,
+                                 "constructs": {"instruction"}},
+        }
+        self.assertEqual(linking.terminal_evidence(evidence),
+                         {"general": 40.0})

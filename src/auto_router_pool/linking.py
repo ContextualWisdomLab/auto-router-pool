@@ -266,3 +266,30 @@ def merge_evidence(direct: dict[str, dict],
             record["value"] = min(entry["linked_value"] for entry in entries)
             record["linked"] = True
     return merged
+
+
+# Constructs a general chat resort must be measured on. The resort answers
+# whatever reaches it, including long-context agent reports that require
+# following the submission format (instruction) and checking quantities
+# such as rate-limit remaining/reset values (reasoning). Coding or agentic
+# evidence alone does not certify that: on 2026-12-29 15:03 KST the resort
+# laguna-xs-2.1 (coding/agentic evidence only) declared a CI failure caused
+# by GitHub rate limiting while remaining was 3635, and converted reset
+# epoch 1798465914 to the wrong day. See ADR 0029.
+TERMINAL_CONSTRUCTS = frozenset({"instruction", "reasoning"})
+
+
+def terminal_evidence(evidence: dict[str, dict]) -> dict[str, float | None]:
+    """Evidence values for groups eligible as the general chat resort.
+
+    A group qualifies only when its measured constructs cover
+    TERMINAL_CONSTRUCTS, by direct AA measurement or equipercentile-linked
+    external benchmarks. Other groups keep their evidence for construct
+    competition but are absent here, so terminal selection cannot pick
+    them on price.
+    """
+    return {
+        name: record.get("value")
+        for name, record in evidence.items()
+        if TERMINAL_CONSTRUCTS <= set(record.get("constructs") or ())
+    }

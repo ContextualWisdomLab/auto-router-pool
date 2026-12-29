@@ -6,8 +6,8 @@ tiers do not already use, with an unblocked deployment and a window above the
 harmless price change cannot churn the graph. No inference is performed.
 
 A chat resort must also be *measured*: the caller supplies the set of groups
-with Artificial Analysis construct evidence (instruction, reasoning and
-science among them), and a group outside that set may be neither the chat
+with instruction and reasoning construct evidence (direct AA or
+equipercentile-linked), and a group outside that set may be neither the chat
 terminal nor a non-member hop in a chat chain. Coding-only benchmark
 evidence, however strong, does not qualify a model as the general resort,
 because the resort must answer whatever request reaches it (ADR 0029). When
@@ -985,7 +985,10 @@ def main(argv=None) -> int:
         linking.load_external_evidence(
             evidence_home / linking.EVIDENCE_FILENAME, reference),
     )
-    measured = {name: record["value"] for name, record in evidence.items()}
+    # Only groups measured on instruction and reasoning may end a chat
+    # chain (linking.TERMINAL_CONSTRUCTS); coding/agentic-only evidence
+    # keeps competing where those constructs are the requirement.
+    measured = linking.terminal_evidence(evidence)
     # First quartile of the AA reference distribution: the resort may be
     # cheap, but it may not sit in the bottom quartile of measured models.
     # The median was tried first and left no healthy candidate once

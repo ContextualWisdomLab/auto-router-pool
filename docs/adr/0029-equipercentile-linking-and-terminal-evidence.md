@@ -84,3 +84,24 @@ slug and its task benchmarks, plus the three Laguna external entries
 above. Remaining: external entries for other pool models without AA
 scores, and planner ingestion of linked coding values into tier
 competition (tiers.py), which is separate from terminal eligibility.
+
+## Addendum 2026-12-29 15:03 KST incident
+
+The same resort produced another false submission after this ADR was
+written. Infradoctor's final report at 15:03:07 KST declared PR #3205 CI
+failure caused by GitHub API rate limiting while the quoted response had
+`remaining: 3635`, and converted reset epoch 1798465914 to
+2026-12-29 05:58:34 KST instead of 2026-12-28 22:51:54 KST. The Hermes
+session record (MacBook Air state.db, assistant message at 15:03:06 KST,
+API call #175, 124,405 input tokens) and the LiteLLM spend log row for
+that call id agree: the responding model was
+`hosted_vllm/poolside/laguna-xs-2.1` in group `laguna-xs-2.1`, reached
+through `auto`. The failure is instruction and reasoning at long context,
+constructs this model has no measurement for; its coding and agentic
+linked value (27.56) also sat only 0.32 below the quartile floor (27.88),
+so the floor alone is a fragile guard.
+
+Terminal eligibility therefore also requires measured instruction and
+reasoning constructs (`linking.TERMINAL_CONSTRUCTS`), direct or linked.
+Coding/agentic-only models remain eligible where those constructs are the
+requirement, never as the general chat resort or a non-member chat hop.
