@@ -643,7 +643,7 @@ def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None 
                 "/v1/chat/completions", body, timeout=CLASSIFIER_PROBE_TIMEOUT
             )
             if confirm.get("error_status") is not None:
-                last = f"unavailable_{confirm.get(error_status)}"
+                last = f"unavailable_{confirm.get('error_status')}"
                 continue
             choices = confirm.get("choices") or []
             content = ""
