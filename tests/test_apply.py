@@ -523,6 +523,7 @@ class ClassifierTest(unittest.TestCase):
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": model_name,
             "timeout_ms": timeout,
+            "max_output_tokens": apply.CLASSIFIER_MAX_OUTPUT_TOKENS,
         }
         row["litellm_params"]["complexity_router_config"][
             "classifier_context_window_size"
@@ -539,6 +540,8 @@ class ClassifierTest(unittest.TestCase):
         classifier = changes[0]["config"]["classifier_llm_config"]
         self.assertEqual(classifier["model"], "budget")
         self.assertEqual(classifier["timeout_ms"], apply.CLASSIFIER_TIMEOUT_MS)
+        self.assertEqual(
+            classifier["max_output_tokens"], apply.CLASSIFIER_MAX_OUTPUT_TOKENS)
 
     def test_pinned_classifier_is_unchanged(self):
         rows = [self.row_with_classifier("budget", apply.CLASSIFIER_TIMEOUT_MS),
@@ -1794,6 +1797,7 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         row = router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": "small", "timeout_ms": apply.CLASSIFIER_TIMEOUT_MS,
+            "max_output_tokens": apply.CLASSIFIER_MAX_OUTPUT_TOKENS,
         }
         row["litellm_params"]["complexity_router_config"].update({
             "classifier_context_window_size": apply.CLASSIFIER_CONTEXT_WINDOW_SIZE,

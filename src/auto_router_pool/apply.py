@@ -21,6 +21,11 @@ from .tiers import (
 )
 
 CLASSIFIER_TIMEOUT_MS = 30_000
+# Output ceiling published with the LLM classifier. Reasoning classifiers
+# spend this budget thinking before the verdict; unset, the deployment
+# default applies and a schema-shaped call can end empty. The rubric probe
+# mirrors this ceiling (client.CLASSIFIER_MAX_OUTPUT_TOKENS).
+CLASSIFIER_MAX_OUTPUT_TOKENS = 1024
 DECISION_CLASSIFIER = "oss_classifier"
 # A decision model answers in one forward pass, but it may be cold or hosted far
 # away; the LLM judge's 30s floor is the right order of magnitude for both.
@@ -445,6 +450,8 @@ def classifier_drift(
                 or _blocked(rows, model)
                 or model not in models
                 or (llm_cfg.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                or (llm_cfg.get("max_output_tokens") or 0)
+                < CLASSIFIER_MAX_OUTPUT_TOKENS
                 or (config.get("classifier_context_window_size") or 0)
                 < CLASSIFIER_CONTEXT_WINDOW_SIZE
                 or (config.get("classifier_context_budget_chars") or 0)
@@ -739,6 +746,8 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                 )
                 classifier_changed = (
                     (current.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                    or (current.get("max_output_tokens") or 0)
+                    < CLASSIFIER_MAX_OUTPUT_TOKENS
                     or effort_changed
                 )
         cap = context_cap(rows, tiers)
@@ -793,6 +802,10 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     current["model"] = classifier["model"]
                     current["timeout_ms"] = max(
                         int(current.get("timeout_ms") or 0), CLASSIFIER_TIMEOUT_MS
+                    )
+                    current["max_output_tokens"] = max(
+                        int(current.get("max_output_tokens") or 0),
+                        CLASSIFIER_MAX_OUTPUT_TOKENS,
                     )
                     desired_effort = classifier.get(
                         "effort",
@@ -953,6 +966,10 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
                         or expected_llm.get("reasoning_effort") != actual_llm.get("reasoning_effort")
                     ):
                         drift.append(f"{name}:classifier_reasoning_effort")
+                    if (actual_llm.get("max_output_tokens") or 0) < (
+                        expected_llm.get("max_output_tokens") or 0
+                    ):
+                        drift.append(f"{name}:classifier_max_output_tokens")
         if "model_info" in change:
             actual = got.get("model_info") or {}
             for field, value in change["model_info"].items():

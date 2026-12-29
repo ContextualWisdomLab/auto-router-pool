@@ -25,6 +25,12 @@ class RubricProbeTest(unittest.TestCase):
         ok, reason, effort = probe_classifier_rubric(client, "cheap", "minimal")
         self.assertTrue(ok)
         self.assertEqual(client.bodies[0]["reasoning_effort"], "minimal")
+        # The probe mirrors the published classifier call: a json_schema
+        # response_format and the published output ceiling. A plain rubric
+        # passed gemma-4-31b-it while live schema calls ended empty.
+        self.assertEqual(
+            client.bodies[0]["response_format"]["type"], "json_schema")
+        self.assertEqual(client.bodies[0]["max_tokens"], 1024)
         self.assertEqual(effort, "minimal")
 
     def test_blocked_group_fails(self):
