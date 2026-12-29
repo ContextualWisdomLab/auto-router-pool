@@ -49,6 +49,7 @@ from .apply import (
     auto_fallback_edges,
     backup,
     classifier_drift,
+    classifier_reasoning_effort,
     clear_auto_fallback,
     context_drift,
     effort_supports,
@@ -83,6 +84,7 @@ from .client import (
     deployment_health_detail,
     models,
     probe,
+    probe_classifier_rubric,
     probe_decision_choice,
     probe_with_usage,
     verify_deployment,
@@ -355,6 +357,42 @@ def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
     ]
     return filtered(names, prefix, suffixes)
 
+
+def probed_classifier(litellm, rows, candidates, floor, *, unavailable, status, **kwargs):
+    """Select an LLM classifier that a live rubric probe proves can classify.
+
+    The quality solve ranks groups by measured index and price; it cannot see
+    that the winning group is blocked, rate limited, or too slow, and the
+    router then falls back on every request while the plan looks applied.
+    Each selected group is therefore asked a real rubric question at its
+    published effort. A group that fails is banned for this run and the
+    solve runs again, so classification degrades to the next cheapest
+    sufficient group instead of to no classification at all.
+    """
+    banned = set(unavailable or ())
+    attempts = []
+    note = {}
+    for _ in range(8):
+        model, note = select_classifier(
+            rows, candidates, floor, unavailable=banned, **kwargs
+        )
+        if not model:
+            return None, {**note, "probe_attempts": attempts}
+        ok, reason = probe_classifier_rubric(
+            litellm, model, classifier_reasoning_effort(rows, model)
+        )
+        attempts.append({"model": model, "ok": ok, "reason": reason})
+        if ok:
+            return model, {**note, "probe_attempts": attempts}
+        status[model] = f"classifier_{reason}"
+        banned.add(model)
+    return None, {
+        **note,
+        "capacity_status": "infeasible",
+        "capacity_relaxed": False,
+        "infeasible_constraint": "classifier_probe",
+        "probe_attempts": attempts,
+    }
 
 def unavailable_chat(litellm, names, in_use: AbstractSet[str] | None = frozenset()):
     """Chat solvers that failed a probe for a reason a re-plan can fix.
@@ -3613,8 +3651,9 @@ def _run_locked(args, settings: Settings) -> int:
         # Classification runs on every request. The cheapest model above the
         # same floor beats the runner-up: an Opus judge on each turn costs more
         # than the tiering it saves.
-        classifier_model, classifier_note = select_classifier(
-            rows, candidates, budget_index_floor, unavailable=unavailable,
+        classifier_model, classifier_note = probed_classifier(
+            litellm, rows, candidates, budget_index_floor,
+            unavailable=unavailable, status=status,
             quality_floors=quality_floors,
             instruction_floor=instruction_floor,
             min_rpm=min_classifier_rpm,
@@ -4052,9 +4091,9 @@ def _run_locked(args, settings: Settings) -> int:
                 and any("rpm" in (item.get("fields") or {}) for item in written_limits)
             ):
                 effective_rows = rows_with_written_limits(rows, written_limits)
-                classifier_model, classifier_note = select_classifier(
-                    effective_rows, candidates, budget_index_floor,
-                    unavailable=unavailable,
+                classifier_model, classifier_note = probed_classifier(
+                    litellm, effective_rows, candidates, budget_index_floor,
+                    unavailable=unavailable, status=status,
                     quality_floors=quality_floors,
                     instruction_floor=instruction_floor,
                     min_rpm=min_classifier_rpm,

@@ -996,6 +996,11 @@ sequence tiebreak the receipt contract does not carry.
   2026-12-29. A model measured as free is the exception in classifier
   and default selection, on the same terms as tier membership; a free
   model enters a role only with a measured zero price.
+- The LLM classifier is probed with a real rubric question at its
+  published effort before selection is final (ADR 0028). A group that
+  fails is banned for that run and the solve runs again; publishing an
+  unprobed classifier disabled tiering on 2026-12-29 while the plan
+  looked applied.
 - Effort adaptation is the reason `auto` exists (ADR 0027). A tier is a
   task kind at an effort band (`tiers.TIER_EFFORT_CAPS`); a model with a
   measured rung inside the band never publishes above it, a partial fill
