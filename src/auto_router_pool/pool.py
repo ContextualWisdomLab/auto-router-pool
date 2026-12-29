@@ -1249,6 +1249,19 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
     """
     records = []
     unavailable_names = set(unavailable or ())
+    # A group whose every deployment is blocked answers 403, whatever its
+    # ladder says. On 2026-12-29 such a group was selected as classifier
+    # and default, so every request fell back. Registry evidence bans it
+    # here, in the program, not by hoping the caller listed it.
+    deployments: dict[str, list[dict]] = {}
+    for row in rows or ():
+        if isinstance(row, dict) and row.get("model_name"):
+            deployments.setdefault(row["model_name"], []).append(row)
+    all_blocked = {
+        name for name, group in deployments.items()
+        if group and all(
+            (row.get("model_info") or {}).get("blocked") for row in group)
+    }
     requested = dict(quality_floors or {})
     if floor is not None:
         current = requested.get("index")
@@ -1288,7 +1301,7 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
     costs = [split_cost(item[1]) for item in records]
     free = set(free_models or ())
     banned = [
-        item[5] or item[0] in unavailable_names
+        item[5] or item[0] in unavailable_names or item[0] in all_blocked
         or (item[0] not in free and not _priced_rung(item[1]))
         for item in records
     ]

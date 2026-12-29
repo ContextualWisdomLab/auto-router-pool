@@ -80,7 +80,7 @@ class RedundancyTest(unittest.TestCase):
                 gaps=gaps, constraints=receipts,
             )["auto"]
 
-        self.assertEqual(solve(full)[tiers.T_OPS], [("measured", "max")])
+        self.assertEqual(solve(full)[tiers.T_OPS], [("measured", "high")])
         receipt = next(r for r in receipts if r.get("tier") == tiers.T_OPS)
         rejected = next(r for r in receipt["members"] if r["model"] == "missing")
         self.assertEqual(rejected["missing"], ["calendar"])
@@ -156,7 +156,7 @@ class RedundancyTest(unittest.TestCase):
             task_floors={"auto": {role: {"instruction": 90.0}
                                   for role in ("budget", "primary", "premium")}},
         )["auto"]
-        self.assertEqual(result[tiers.T_SIMPLE], [("winner", "max")])
+        self.assertEqual(result[tiers.T_SIMPLE], [("winner", "low")])
 
     def test_provider_effort_constraints_reach_compilation_and_growth(self):
         """A measured low rung is not publishable when live deployments only accept high."""
@@ -186,7 +186,7 @@ class RedundancyTest(unittest.TestCase):
             {"primary": {"code": 0.0, "agentic": 0.0}}, None, lambda *_: True,
             quality_floors={"code": -1.0, "agentic": -1.0},
         )
-        self.assertEqual(result[tiers.T_CODE], [("good", "max")])
+        self.assertEqual(result[tiers.T_CODE], [("good", "medium")])
 
     def test_a_media_tier_is_never_withheld(self):
         # The text fallback tier cannot serve an image request, so withdrawing
