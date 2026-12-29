@@ -985,4 +985,14 @@ sequence tiebreak the receipt contract does not carry.
   tiers, and `tiers.fill_missing_tiers` fills the rest from the solved
   roles with a `partial_tier_fill` gap record per tier. Refuse the tick
   only when no router can publish. The summary `partial_plan` field names
-  missing roles, partial fills and refused routers.
+  missing roles, partial fills and refused routers. The fill runs for
+  every router in the plan, not only a router below the minimum tier
+  count: gating it on publishability left `auto` without its code and
+  complex-coding tiers and `auto-classify` without COMPLEX on
+  2026-12-29, while routers below the gate filled every tier.
+- A rung with no measured price is banned, not free, in the role
+  program and in classifier and default selection. Pricing it at zero
+  made an unpriced model the cheapest classifier and default on
+  2026-12-29. A model measured as free is the exception in classifier
+  and default selection, on the same terms as tier membership; a free
+  model enters a role only with a measured zero price.

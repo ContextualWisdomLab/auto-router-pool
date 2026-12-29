@@ -1289,8 +1289,15 @@ def roles(ladders: dict, previous: dict | None = None,
         # and a pool with no measurement at all cannot price a run -- that is a
         # refusal, not a profile constant.
         mix = _role_mix(capacities, role, held)
+        # A rung with no measured price is banned, not free: at zero cost
+        # an unpriced model wins every role its vector can reach, which is
+        # how an unpriced classifier was chosen on 2026-12-29. Tier
+        # membership already bars the same rung unless the model was
+        # measured free; the role program has no free set, so a free model
+        # enters a role only with a measured zero price.
         base_banned = [
             name in excluded or name in unproven or name in unavailable
+            or not rung.get("price_measured", True)
             or ((levels := (effort_support or {}).get(name)) is not None
                 and rung["effort"] not in levels)
             for name, rung in candidates
@@ -1518,7 +1525,8 @@ def roles(ladders: dict, previous: dict | None = None,
                 continue
             safe_banned = [
                 name in excluded or name in unavailable
-                for name, _ in goals[role][0]
+                or not rung.get("price_measured", True)
+                for name, rung in goals[role][0]
             ]
             if programs[role].banned == safe_banned:
                 continue
