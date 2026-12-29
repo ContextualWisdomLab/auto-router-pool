@@ -1922,6 +1922,20 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "server rejected auto: opensource_classifier_config invalid"):
             apply.validate(RejectingClient(), [{"model_name": "auto", "config": {}}])
 
+    def test_validate_retries_gateway_overload(self):
+        class FlakyClient:
+            def __init__(self):
+                self.calls = 0
+            def post(self, path, body):
+                self.calls += 1
+                if self.calls < 3:
+                    return {"error_status": 502, "error_body": None}
+                return {"valid": True}
+        client = FlakyClient()
+        with mock.patch.object(apply.time, "sleep", return_value=None):
+            apply.validate(client, [{"model_name": "auto", "config": {}}])
+        self.assertEqual(client.calls, 3)
+
 
 class RoutingClient:
     def __init__(self, rows, answers, settings=None):
