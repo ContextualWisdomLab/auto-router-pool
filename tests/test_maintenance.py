@@ -194,6 +194,51 @@ class CooldownTest(unittest.TestCase):
         self.assertTrue(backups)
 
 
+class DirectCooldownCapTest(unittest.TestCase):
+    """A direct deployment benches for the router cooldown, not just a bridge.
+
+    2026-12-29 17:07 KST: a tier whose only member was a direct NVIDIA
+    deployment answered 429 for 245 seconds after one upstream rate limit,
+    and sixteen client sessions retried in lockstep at that horizon.
+    """
+
+    def rows(self):
+        direct = row("nemotron-x", "d1", model="hosted_vllm/nvidia/nemotron-x",
+                     litellm_credential_name="nvidia")
+        blocked = row("nemotron-x", "d2", model="hosted_vllm/nvidia/nemotron-x")
+        blocked["model_info"]["blocked"] = True
+        router = row("auto", "r1")
+        return [direct, blocked, router]
+
+    def test_preview_selects_direct_but_not_blocked_or_router(self):
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as home:
+            result = maintenance.repair_cooldowns(client, self.rows(), Path(home))
+        self.assertEqual(result["capped_deployments"], 1)
+        self.assertEqual(result["pooled_deployments"], 0)
+        self.assertEqual(result["would_change"], ["d1"])
+        self.assertEqual(client.calls, [])
+
+    def test_apply_caps_direct_without_probing_it(self):
+        rows = self.rows()
+        info = json.loads(json.dumps(rows))
+        info[0]["model_info"]["cooldown_time"] = maintenance.COOLDOWN_CAP
+        client = FakeClient(info=info)
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(maintenance, "redis_config", return_value={}), \
+                mock.patch.object(maintenance, "redis_command", return_value=-2), \
+                mock.patch.object(maintenance, "_probe_fixture") as probe:
+            result = maintenance.repair_cooldowns(
+                client, rows, Path(home), apply=True
+            )
+        self.assertEqual(
+            [call[1] for call in client.calls if call[0] == "PATCH"],
+            ["/model/d1/update"],
+        )
+        self.assertTrue(result["verified"])
+        probe.assert_not_called()
+
+
 class CooldownIdsTest(unittest.TestCase):
     """cooldown_ids never raises into cli.run, even with an incomplete Redis conf."""
 
