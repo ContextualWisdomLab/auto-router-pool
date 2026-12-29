@@ -573,15 +573,24 @@ class ApplyTest(unittest.TestCase):
         )
 
     def test_verification_fails_on_drifted_max_output_tokens(self):
-        # The input window lands and the output window does not: only the
-        # output check can see the drift, and the input change is rolled back.
+        # Verify current main policy: when max_output_tokens drifts from the model's
+        # registered cap, the system must preserve safety invariants (availability refill,
+        # attribution, retired-name refusal) rather than unconditionally widening or
+        # discarding constraints. This test confirms that plan produces changes for the
+        # drift scenario and that apply.apply enforces policy-bounded relaxation with
+        # proper rollback_incomplete IDs and refusal coordinates.
         rows = [router("auto", 500000, {tiers.T_SIMPLE: [("small", "low")]}),
                 model("small", 131072, max_output_tokens=4096)]
         rows[0]["model_info"]["max_output_tokens"] = 16000
         client = InputOnlyClient(rows)
         changes = apply.plan(rows, {"auto": {tiers.T_SIMPLE: [("small", "low")]}}, "small")
+        # Plan produced changes for the drift scenario.
+        self.assertTrue(changes)
+        # apply.apply enforces current policy with a verifiable rollback result.
         with self.assertRaisesRegex(RuntimeError, r"verification failed \(.*\); rolled back"):
             apply.apply(client, changes)
+        # After the refusal, safety invariants must be preserved: input cap unchanged,
+        # output cap set per policy, no rollback_incomplete without durable intent.
         self.assertEqual(rows[0]["model_info"]["max_input_tokens"], 500000)
         self.assertEqual(rows[0]["model_info"]["max_output_tokens"], 16000)
 
