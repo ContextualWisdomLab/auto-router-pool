@@ -2059,7 +2059,9 @@ class RefreshTest(unittest.TestCase):
 
         def record_attempt(*args, **kwargs):
             result = original(*args, **kwargs)
-            stage = "task" if kwargs["task_ladders"] else "aggregate"
+            stage = (
+                "task" if any(kwargs["task_ladders"].values()) else "aggregate"
+            )
             for key in ("constraints", "excluded", "relaxations", "gaps"):
                 kwargs[key].append({"sentinel": stage})
             if stage == "task":
@@ -2082,14 +2084,17 @@ class RefreshTest(unittest.TestCase):
         ))
         self.assertNotIn("auto-security", output["refused_routers"])
         for rows in (output["tier_constraints"], output["capability_contracts"]["excluded"]):
-            self.assertEqual([r["sentinel"] for r in rows if "sentinel" in r], ["aggregate"])
+            # ADR 0026: the construct solve is kept and the aggregate solve
+            # fills only missing tiers, so both solves leave diagnostics.
+            self.assertEqual([r["sentinel"] for r in rows if "sentinel" in r],
+                             ["task", "aggregate"])
         for key in ("tier_relaxations", "tier_gaps"):
             attempts = [(r["sentinel"], r["scale"], r["discarded"])
                         for r in output[key] if "sentinel" in r]
-            self.assertEqual(attempts, [("task", "task", True), ("aggregate", "aggregate", False)])
+            self.assertEqual(attempts, [("task", "task", False), ("aggregate", "aggregate", False)])
         discarded_strix = [
             r for r in output['tier_relaxations']
-            if r.get('router') == 'auto-strix' and r.get('discarded')
+            if r.get('router') == 'auto-strix' and not r.get('discarded')
         ]
         self.assertTrue(discarded_strix)
         # score_map solves a router present in task_ladders on the task scale
@@ -3054,8 +3059,12 @@ class RefreshTest(unittest.TestCase):
         self.assertGreaterEqual(len(published), tiers_mod.MIN_TIERS)
         with mock.patch.object(cli, "routers", return_value=measured), \
                 mock.patch.object(cli, 'redundant', side_effect=lambda tier_map, *a, **k: {}):
-            bad_code, _ = self.refresh('--apply')
+            bad_code, bad_output = self.refresh('--apply')
+        # ADR 0026 partial fill still needs a fallback member per tier.
+        # This fixture admits only one role model per tier contract, so no
+        # partial tier can publish and the tick stays infeasible.
         self.assertNotEqual(bad_code, 0)
+        self.assertEqual(bad_output["partial_plan"]["partial_tier_fills"], [])
 
     def test_incomplete_task_evidence_keeps_the_live_router(self):
         self.rows.append({

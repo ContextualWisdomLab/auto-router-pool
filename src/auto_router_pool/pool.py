@@ -1147,15 +1147,26 @@ def serving_rung(rows: list[dict], name: str, variants: dict) -> tuple:
     """
     effort = declared_effort(rows, name)
     entry = variants.get(effort) if effort else None
-    if entry and entry.get("index") is not None:
+    if entry and (entry.get("index") is not None or entry.get("dims")):
         return entry, effort, "declared"
     rungs = [
         (key, value) for key, value in (variants or {}).items()
-        if value.get("index") is not None
+        if value.get("index") is not None or value.get("dims")
     ]
     if not rungs:
         return None, None, "unmeasured"
-    _, entry = min(rungs, key=lambda item: item[1]["index"])
+
+    def weakest(item):
+        # The serving promise is the weakest measured rung. An aggregate
+        # index and a construct vector are different scales, so each rung is
+        # keyed by its own weakest coordinate and the scales are never added.
+        value = item[1]
+        if value.get("index") is not None:
+            return (0, float(value["index"]))
+        dims = value.get("dims") or {}
+        return (1, min(dims.values()) if dims else float("inf"))
+
+    _, entry = min(rungs, key=weakest)
     return entry, None, "floor"
 
 
@@ -1293,7 +1304,7 @@ def _solve_serving_quality(rows, candidates, unavailable, quality_floors,
 
 def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
                  floor: float | None = None, unavailable=(), quality_floors=None,
-                 quota=None) -> tuple:
+                 quota=None, instruction_floor: float | None = None) -> tuple:
     """Cheapest model that still meets the roster's quality floor.
 
     The programme is the same one ``roles`` solves::
@@ -1316,11 +1327,24 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
     # strict solve and the relaxed solve; freeze it once so the relaxed
     # solve cannot admit a group the strict solve barred.
     unavailable = frozenset(unavailable or ())
+    hard_quality_floors = dict(quality_floors or {})
+    if instruction_floor is not None:
+        # The instruction coordinate is the floor. Keeping the aggregate
+        # floor beside it would bar every construct-measured model for
+        # lacking an index, which is the discard ADR 0026 removed.
+        floor = None
+        quality_floors = {
+            **hard_quality_floors,
+            "instruction": max(
+                float(instruction_floor),
+                float(hard_quality_floors.get("instruction") or float("-inf")),
+            ),
+        }
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor,
         preferred=preferred, quota=quota,
     )
-    if solved is None and floor is not None:
+    if solved is None and (floor is not None or instruction_floor is not None):
         # Same unreachable-floor case as the classifier: retaining an
         # incumbent default whose deployments are all blocked refuses every
         # router, so relax deliberately to the cheapest model whose best
@@ -1328,17 +1352,23 @@ def pick_default(rows: list[dict], candidates: dict[str, dict], preferred,
         solved = _cheapest_sufficient(
             rows, candidates, unavailable, floor, quality_floors,
             preferred=preferred, quota=quota,
+            hard_quality_floors=hard_quality_floors,
         )
         if solved is not None:
             name, (rung, effort, _basis) = solved
             return name, {"basis": "relaxed_quality_floor", "effort": effort,
-                          "index": round(rung.get("index"), 1),
-                          "quality_floor": round(float(floor), 2)}
+                          "index": (round(rung["index"], 1)
+                                    if rung.get("index") is not None else None),
+                          "quality_floor": (
+                              round(float(floor), 2) if floor is not None else None
+                          ),
+                          "instruction_floor": instruction_floor}
     if solved is None:
         return "", {"basis": "infeasible", "effort": None, "index": None}
     name, (rung, effort, basis) = solved
     return name, {"basis": basis, "effort": effort,
-                  "index": round(rung.get("index"), 1)}
+                  "index": (round(rung["index"], 1)
+                            if rung.get("index") is not None else None)}
 
 
 def group_rpm_capacity(rows: list[dict], name: str, cooled_ids=()) -> float | None:
@@ -1406,8 +1436,17 @@ def _classifier_blocker(rows, candidates, unavailable, vision) -> str:
 def select_classifier(rows: list[dict], candidates: dict[str, dict],
                       floor: float | None = None, unavailable=(), quality_floors=None,
                       min_rpm: float | None = None,
-                      cooled_ids=(), quota=None) -> tuple[str | None, dict]:
+                      cooled_ids=(), quota=None,
+                      instruction_floor: float | None = None) -> tuple[str | None, dict]:
     """Select the cheapest viable classifier and report capacity-constraint status.
+
+    The classifier reads a rubric and follows it, so its quality floor is
+    the instruction construct floor of the budget tier when the caller
+    measured one. A model with no instruction measurement cannot prove it
+    can follow the rubric, however strong its aggregate index is, and a
+    construct-measured model with no aggregate index can prove it directly.
+    The aggregate ``floor`` remains for callers whose roster measured only
+    the composite.
 
     Classification runs on every request with ``disable_fallbacks=True``, so a
     model group whose bounded live RPM falls below ``min_rpm`` trips
@@ -1432,6 +1471,19 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     # solves (capacity-barred, relaxed, blocker); freeze it once so none
     # sees it drained and admits a barred group.
     unavailable = frozenset(unavailable or ())
+    hard_quality_floors = dict(quality_floors or {})
+    if instruction_floor is not None:
+        # The instruction coordinate is the floor, for the same reason as
+        # in pick_default: an aggregate floor beside it bars the
+        # construct-measured models this selection exists to admit.
+        floor = None
+        quality_floors = {
+            **hard_quality_floors,
+            "instruction": max(
+                float(instruction_floor),
+                float(hard_quality_floors.get("instruction") or float("-inf")),
+            ),
+        }
     vision = {
         row["model_name"] for row in rows or []
         if (row.get("model_info") or {}).get("supports_vision")
@@ -1458,7 +1510,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
         relaxed = _solve_serving_quality(
             rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota,
         )
-        if relaxed is None and floor is not None:
+        if relaxed is None and (floor is not None or instruction_floor is not None):
             # The budget floor itself is unreachable at serving effort (every
             # cheap group blocked, the survivors' floor rungs below it).
             # Refusing every router leaves the stale live config serving, so
@@ -1468,6 +1520,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
             relaxed = _cheapest_sufficient(
                 rows, candidates, unavailable, floor, quality_floors,
                 vision=vision, quota=quota,
+                hard_quality_floors=hard_quality_floors,
             )
             if relaxed is not None:
                 model = relaxed[0]
@@ -1478,7 +1531,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                     "capacity_status": "relaxed",
                     "capacity_relaxed": True,
                     "relaxed_constraint": "quality_floor",
-                    "quality_floor": round(float(floor), 2),
+                    "quality_floor": (round(float(floor), 2) if floor is not None else None),
                 }
         if relaxed is None:
             return None, {
@@ -1501,10 +1554,11 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
     solved = _solve_serving_quality(
         rows, candidates, unavailable, quality_floors, floor=floor, vision=vision, quota=quota,
     )
-    if solved is None and floor is not None:
+    if solved is None and (floor is not None or instruction_floor is not None):
         solved = _cheapest_sufficient(
             rows, candidates, unavailable, floor, quality_floors,
             vision=vision, quota=quota,
+            hard_quality_floors=hard_quality_floors,
         )
         if solved is not None:
             model = solved[0]
@@ -1518,7 +1572,7 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
                 "capacity_status": "relaxed",
                 "capacity_relaxed": True,
                 "relaxed_constraint": "quality_floor",
-                "quality_floor": round(float(floor), 2),
+                "quality_floor": (round(float(floor), 2) if floor is not None else None),
             }
     model = None if solved is None else solved[0]
     cap = (
@@ -1541,7 +1595,8 @@ def select_classifier(rows: list[dict], candidates: dict[str, dict],
 
 
 def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
-                         quality_floors=None, preferred=(), vision=(), quota=None):
+                         quality_floors=None, preferred=(), vision=(), quota=None,
+                         hard_quality_floors=None):
     """Cheapest available candidate whose best rung proves the floor.
 
     Relaxing an unreachable floor to the highest serving index put the
@@ -1560,8 +1615,8 @@ def _cheapest_sufficient(rows, candidates, unavailable, floor=None,
     if solved is not None:
         return solved
     return _solve_serving_quality(
-        rows, candidates, unavailable, None, preferred=preferred,
-        vision=vision, quota=quota,
+        rows, candidates, unavailable, hard_quality_floors or None,
+        preferred=preferred, vision=vision, quota=quota,
     )
 
 
@@ -1591,9 +1646,18 @@ def pick_micro(candidates: dict[str, dict], taken=(), limit: int = 2, effort: st
         if name in skip:
             continue
         result = score(variants, effort)
-        if not result:
-            continue
-        index, _, entry = result
+        if result:
+            index, _, entry = result
+        else:
+            # A construct-measured model with no aggregate index is measured
+            # evidence for a light tier. Its weakest construct coordinate is
+            # the tie-break level; it is never averaged into a composite.
+            entry = (variants or {}).get(effort) or (variants or {}).get("max")
+            if not entry or not entry.get("dims"):
+                continue
+            if entry.get("in") is None or entry.get("out") is None:
+                continue
+            index = min(entry["dims"].values())
         scarcity = (quota or {}).get(name, 1.0) if quota else 1.0
         if scarcity is None or scarcity == float('inf'):
             continue

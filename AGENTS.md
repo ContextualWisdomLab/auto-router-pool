@@ -967,3 +967,31 @@ sequence tiebreak the receipt contract does not carry.
   Never treat missing quota as unlimited, and never add a model-name or
   price literal to do quota work: the reading is measured per tick and
   reported as `quota_scarcity`.
+
+## Construct measurement counts, and a partial plan publishes (ADR 0026)
+
+- A model with a construct vector and no aggregate index is measured. It
+  enters roles, membership, placement, classifier, default and micro on
+  its construct coordinates. Never discard it as unrated, and never
+  synthesize an aggregate score from constructs. On an aggregate floor it
+  is missing the aggregate coordinate, which is a different report.
+- Anchor ranks belong to the full measured population
+  (`anchor_ladders` in `assign.roles`, built in `cli.py` from the
+  reference population). A thin available roster never clamps a floor to
+  its weakest model. Budget stays the weakest available measured model.
+  A role whose floor cannot be reached stays unfilled and is named.
+- Free quota is governed quota. An unmeasured free model is charged the
+  largest measured scarcity or the measured demand to capacity ratio,
+  whichever is larger, and is ineligible when neither is measured
+  (`quota.compile_scarcity`). The free set is read before the role
+  program runs.
+- The classifier and the default are selected on the budget tier
+  instruction floor (`instruction_floor`). No instruction measurement
+  means no proof of rubric following, whatever the aggregate index says.
+  Operator quality floors stay hard during relaxation.
+- Publish a partial plan instead of retaining the previous live map:
+  construct tiers are kept, the aggregate scale fills only missing
+  tiers, and `tiers.fill_missing_tiers` fills the rest from the solved
+  roles with a `partial_tier_fill` gap record per tier. Refuse the tick
+  only when no router can publish. The summary `partial_plan` field names
+  missing roles, partial fills and refused routers.

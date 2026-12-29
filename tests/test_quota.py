@@ -115,5 +115,12 @@ class AllocationTest(unittest.TestCase):
         self.assertEqual(name, "sol")
 
 
+    def test_relax_members_survives_exhausted_quota(self):
+        ladders = {"astra": ladder(60.0), "sol": ladder(59.0, price=2.0)}
+        report = assign.relax_members(
+            ladders, 55.0, want=2, quota={"astra": float("inf")})
+        self.assertNotIn("astra", [name for name, _ in report["members"]])
+
+
 if __name__ == "__main__":
     unittest.main()

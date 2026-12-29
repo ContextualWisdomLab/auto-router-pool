@@ -594,7 +594,7 @@ def _anchor_rung(rungs: list[dict], peak: dict) -> dict:
         choices,
         key=lambda rung: (
             min(_scores(rung).values()),
-            rung["index"],
+            rung["index"] if rung.get("index") is not None else float("-inf"),
             -_effort_rank(rung["effort"]),
         ),
     )
@@ -902,7 +902,8 @@ def roles(ladders: dict, previous: dict | None = None,
           unavailable=(),
           *, required_constructs: tuple[str, ...] | None = None,
           witnesses: dict | None = None,
-          anchors_out: dict | None = None) -> dict[str, tuple | None]:
+          anchors_out: dict | None = None,
+          anchor_ladders: dict | None = None) -> dict[str, tuple | None]:
     """The pool as one program over all four roles.
 
     ::
@@ -929,6 +930,17 @@ def roles(ladders: dict, previous: dict | None = None,
     minimum-cost assignment, so a tie does not churn traffic and a cheaper pool
     still wins. A group the spend log measured at a zero success rate may not be
     chosen at all: both are constraints, and both are reported.
+
+    A rung measured on constructs but carrying no aggregate index is a
+    measured rung: it enters the same program on its construct vector and is
+    never discarded as unrated for lacking the composite. ``anchor_ladders``
+    is the full measured population the anchor ranks are read from when the
+    available roster is too thin for a rank: the floor then keeps the full
+    population rank instead of clamping to the weakest available model, which
+    is what collapsed every role floor onto one model on 2026-12-28. A role
+    whose floor no available candidate reaches is left unfilled and reported,
+    so the caller can publish a partial plan instead of relaxing every floor
+    until one model holds every role.
 
     If ``required_constructs`` is provided, a rung is eligible only when it has
     a finite measurement for every named construct; the same construct set is
@@ -963,7 +975,7 @@ def roles(ladders: dict, previous: dict | None = None,
     rungs = {
         name: _rungs(
             variants or {},
-            allow_indexless=contract_dimensions is not None,
+            allow_indexless=True,
             dimensions=contract_dimensions,
         )
         for name, variants in (ladders or {}).items()
@@ -1045,6 +1057,41 @@ def roles(ladders: dict, previous: dict | None = None,
     # shared identity (``witnesses``); a name stem alone is not one.
     families = _identity_families(rungs, sources, witnesses=witnesses)
     ranked = _distinct_sources(ranked, sources, families=families)
+    # The full measured population, when the caller supplies it, is the
+    # reference the anchor ranks belong to. Availability decides who may be
+    # chosen; it must not redefine what premium means. Without it the
+    # available roster is its own reference, as before.
+    anchor_rungs = rungs
+    anchor_peaks = peaks
+    anchor_ranked = ranked
+    if anchor_ladders:
+        anchor_rungs = {
+            name: _rungs(
+                variants or {},
+                allow_indexless=True,
+                dimensions=contract_dimensions,
+            )
+            for name, variants in anchor_ladders.items()
+        }
+        anchor_peaks = {
+            name: _peak(choices)
+            for name, choices in anchor_rungs.items() if choices
+        }
+        if anchor_peaks:
+            anchor_order = sorted(
+                anchor_peaks,
+                key=lambda name: (min(anchor_peaks[name].values()), name),
+                reverse=True,
+            )
+            anchor_order = [
+                name for name in anchor_order if name not in excluded
+            ] or anchor_order
+            anchor_families = _identity_families(
+                anchor_rungs, sources, witnesses=witnesses
+            )
+            anchor_ranked = _distinct_sources(
+                anchor_order, sources, families=anchor_families
+            )
     anchors = {
         "premium": 0,
         "primary": 1,
@@ -1069,10 +1116,6 @@ def roles(ladders: dict, previous: dict | None = None,
     goal_specs: dict[str, dict] = {}
     base_bans: dict[str, list[bool]] = {}
     for role, rank in anchors.items():
-        # A roster too thin for a rank still needs every role filled: the role
-        # falls to the weakest measured model and distinctness -- the relaxable
-        # constraint -- decides whether it may share a model with another role.
-        rank = min(rank, len(ranked) - 1)
         # A role that requires tools can only be held by a model the probe
         # verified, so its floor is derived from those models alone. A model
         # barred from the role -- verified incapable, or never measured -- keeps
@@ -1104,11 +1147,45 @@ def roles(ladders: dict, previous: dict | None = None,
         else:
             role_ranked = ranked
         anchor_vector = {}
-        if role_ranked:
+        anchor = None
+        anchor_source = rungs
+        anchor_peak_map = peaks
+        if role == "budget" and role_ranked:
+            # Budget is the weakest available measured model: the light tiers
+            # must be fillable by a model that can actually answer.
+            anchor = role_ranked[-1]
+        elif rank < len(role_ranked):
+            anchor = role_ranked[rank]
+        elif anchor_ladders and rank < len(anchor_ranked):
+            # The available roster is too thin for this rank. Keep the rank
+            # from the full measured population instead of clamping the floor
+            # to the weakest available model: clamping is the self-reference
+            # that made all four floors equal to one weak model. The role may
+            # then be unfilled, which the partial program below reports.
+            anchor = anchor_ranked[rank]
+            anchor_source = anchor_rungs
+            anchor_peak_map = anchor_peaks
+            if gaps is not None:
+                gaps.append({
+                    "program": "roles",
+                    "relaxed": f"anchor_from_full_population:{role}",
+                    "reason": (
+                        "available roster is thinner than the anchor rank; "
+                        "the floor keeps its full measured population rank"
+                    ),
+                    "roles": sorted(anchors),
+                    "anchor": anchor,
+                })
+        elif role_ranked:
+            # No full population was supplied, so the roster is its own
+            # reference and a thin roster still fills every role.
             anchor = role_ranked[min(rank, len(role_ranked) - 1)]
+        if anchor is not None:
             if anchors_out is not None:
                 anchors_out[role] = anchor
-            anchor_vector = _scores(_anchor_rung(rungs[anchor], peaks[anchor]))
+            anchor_vector = _scores(
+                _anchor_rung(anchor_source[anchor], anchor_peak_map[anchor])
+            )
         elif gaps is not None:
             # Keep the capability constraints in the LP for explicit relaxation.
             gaps.append({"program": "roles", "relaxed": f"anchor_unavailable:{role}",
@@ -1363,6 +1440,43 @@ def roles(ladders: dict, previous: dict | None = None,
             "roles": sorted(goals),
         })
 
+    # A partial assignment is a better answer than a relaxed floor. When one
+    # role's floor cannot be reached by any available candidate, dropping
+    # that role and solving the rest keeps every published floor honest.
+    # Dropping floors instead, one role at a time, is how a single weak model
+    # ended up holding every role at the same floor. Only when no role is
+    # individually feasible, or every role is feasible alone but not jointly,
+    # does the relaxation sequence below run.
+    if picked is None:
+        # Only a floor no available candidate can reach drops its role. A
+        # role that is floor-feasible but capability-barred keeps the
+        # relaxation sequence below, which names the capability it gave up.
+        feasible_roles = []
+        for role, (candidates, goal) in goals.items():
+            if any(
+                all(
+                    dimension in _scores(rung)
+                    and _scores(rung)[dimension] >= floor
+                    for dimension, floor in goal.floors.items()
+                )
+                for _, rung in candidates
+            ):
+                feasible_roles.append(role)
+        if feasible_roles and len(feasible_roles) < len(goals):
+            notes: list[str] = []
+            chosen = optimize.choose_pool(
+                {role: programs[role] for role in feasible_roles},
+                volumes, None, detail=True, relaxed=notes,
+                pins={role: pins[role] for role in feasible_roles if role in pins},
+                families=families,
+            )
+            attempted_relaxations.extend(notes)
+            if chosen is not None:
+                dropped = [role for role in goals if role not in feasible_roles]
+                picked = chosen
+                relaxed.extend(notes)
+                relaxed.append("partial_roles:" + "+".join(sorted(dropped)))
+
     def rebuild(role: str, **changes) -> None:
         """Rewrite one role's program with ``changes``, keeping its bans in step."""
         spec = dict(goal_specs[role])
@@ -1522,6 +1636,11 @@ def roles(ladders: dict, previous: dict | None = None,
         )
     for role, (candidates, goal) in goals.items():
         index = picked.get(role)
+        if index is None:
+            # A partial assignment leaves this role unfilled on purpose; the
+            # gap record names it and the caller publishes what was solved.
+            plans[role] = None
+            continue
         if not isinstance(index, int) or not 0 <= index < len(candidates):
             raise RoleAssignmentFailed(f"role_assignment_invalid_solution:{role}")
         name, rung = candidates[index]
@@ -1612,7 +1731,10 @@ def members(ladders: dict, floor, mix=None, allow=None,
     drawn = []
     unavailable = set(unavailable or ())
     free_set = set(free_models or ())
-    indexless_ok = ("intel" not in asked) if allow_indexless is None else bool(allow_indexless)
+    # A construct-measured rung with no aggregate index is measured. It is
+    # admitted on a construct floor and reported as missing the aggregate
+    # coordinate on a scalar floor, never as unrated.
+    indexless_ok = True if allow_indexless is None else bool(allow_indexless)
     for name, variants in (ladders or {}).items():
         if allow and not allow(name):
             continue
@@ -1911,7 +2033,13 @@ def relax_members(ladders: dict, floor, mix=None, allow=None, caps=None,
                     ban = "price_cap"
                 out.append(optimize.Rung(
                     model=name, effort=rung["effort"], scores=_scores(rung),
-                    cost=run_cost(rung, mix) * (quota_multiplier(name, quota) or 1.0),
+                    # A banned quota column keeps a finite coefficient:
+                    # x = 0 makes its price irrelevant, inf breaks the solver.
+                    cost=run_cost(rung, mix) * (
+                        quota_multiplier(name, quota)
+                        if quota_multiplier(name, quota) not in (None, float("inf"))
+                        else 0.0
+                    ),
                     capacity=tuple(capacity.get(name) or (0.0, 0.0)),
                     banned=ban,
                 ))
@@ -2042,7 +2170,10 @@ def place(models, ladders: dict, band=None, mix=None,
         else:
             allowed.append(model)
     models = allowed
-    rungs = {model: _rungs(ladders.get(model) or {}) for model in models}
+    rungs = {
+        model: _rungs(ladders.get(model) or {}, allow_indexless=True)
+        for model in models
+    }
     rated = [model for model in models if rungs[model]]
     unrated = [model for model in models if not rungs[model]]
     # A tier's construct set comes from its definition, not from whatever the
@@ -2097,7 +2228,7 @@ def place(models, ladders: dict, band=None, mix=None,
         {model: ladders[model] for model in rated}, required, mix,
         free_models=free_models,
         effort_support=effort_support,
-        allow_indexless=False,
+        allow_indexless=dimensions != ["intel"],
         risk=risk, risk_cap=risk_cap, quota=quota,
     ))
     chosen = {
