@@ -1147,13 +1147,33 @@ def exempt_router_cooldowns(client, rows: list[dict], home: Path,
 
 
 def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) -> dict:
-    """Cap pooled cooldowns, and clear one only after two real answers."""
+    """Cap every deployment cooldown, and clear a pooled one only after two real answers.
+
+    The cap used to cover only bridge (pooled) deployments, on the theory that
+    a bridge Retry-After measured in days was the artefact to shorten. The
+    same benching happens without a bridge: the router-wide cooldown_time
+    (245s, tuned from p95 latency) plus a zero allowed-fails policy for rate
+    limits means one upstream 429 benches a direct deployment for 245s. When
+    that deployment is a tier's only member, every request in the tier answers
+    429 for four minutes and clients retry in lockstep at the announced
+    horizon (2026-12-29 17:07 KST: sixteen Hermes sessions rate-limited at
+    once, all told to retry in 245 seconds). A rate limit is a per-minute
+    budget, so the deployment only has to wait out the minute; COOLDOWN_CAP
+    keeps the backoff without removing the tier. Blocked deployments stay
+    with quarantine, and routers keep their own exemption. The probe-clear
+    below stays pooled-only: probing every group on this cadence would spend
+    the quota the cap is protecting.
+    """
     selected = {
         (row.get("model_info") or {}).get("id"): row
         for row in rows
-        if pooled(row.get("litellm_params") or {})
-        and not (row.get("model_info") or {}).get("blocked")
+        if not (row.get("model_info") or {}).get("blocked")
         and (row.get("model_info") or {}).get("id")
+        and not is_router(row)
+    }
+    pooled_selected = {
+        identifier: row for identifier, row in selected.items()
+        if pooled(row.get("litellm_params") or {})
     }
     to_patch = [
         row for row in selected.values()
@@ -1191,7 +1211,8 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
     results = []
     if not apply:
         return {
-            "pooled_deployments": len(selected),
+            "pooled_deployments": len(pooled_selected),
+            "capped_deployments": len(selected),
             "changed_this_run": len(to_patch),
             "would_change": [row["model_info"]["id"] for row in to_patch],
             "cleared": 0,
@@ -1201,7 +1222,8 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
         config = redis_config(REDIS_CONF)
     except (OSError, KeyError, IndexError):
         return {
-            "pooled_deployments": len(selected),
+            "pooled_deployments": len(pooled_selected),
+            "capped_deployments": len(selected),
             "changed_this_run": len(changed),
             "verified": verified,
             "cleared": 0,
@@ -1211,8 +1233,8 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
     # The names come from the roster: a pooled deployment this host owns is the
     # only cooldown that is ours to clear, and naming models here would go stale
     # the next time the pool changes.
-    for name in sorted({row["model_name"] for row in selected.values()}):
-        candidates = [row for row in selected.values() if row["model_name"] == name]
+    for name in sorted({row["model_name"] for row in pooled_selected.values()}):
+        candidates = [row for row in pooled_selected.values() if row["model_name"] == name]
         if not candidates:
             continue
         row = min(candidates, key=lambda item: (item.get("litellm_params") or {}).get("order", 1))
@@ -1327,7 +1349,8 @@ def repair_cooldowns(client, rows: list[dict], home: Path, apply: bool = False) 
             "capped_to": COOLDOWN_CAP,
         })
     return {
-        "pooled_deployments": len(selected),
+        "pooled_deployments": len(pooled_selected),
+        "capped_deployments": len(selected),
         "changed_this_run": len(changed),
         "verified": verified,
         "cleared": sum(record["cleared"] for record in results),
