@@ -76,18 +76,18 @@ class ProposeTest(unittest.TestCase):
         self.assertEqual(result["settings"]["routing_strategy"], "simple-shuffle")
 
     def test_a_cap_never_shortens_a_limit_below_measured_latency(self):
-        # 700s calls finished successfully. A 10-minute timeout and a 5-minute
-        # cooldown would fail work that currently works, so neither is proposed.
+        # 700s calls finished successfully. A 10-minute timeout would fail
+        # work that currently works, so it is not proposed. Cooldown is bench
+        # time, not request duration: it is capped at one rate-limit minute
+        # however large p95 is, because waiting out a cooldown inflates p95.
         rows = [entry(ms=700000) for _ in range(40)]
         result = tuning.propose(
             tuning.summarise(rows), {"timeout": 900, "cooldown_time": 300}
         )
         self.assertNotIn("timeout", result["settings"])
-        self.assertNotIn("cooldown_time", result["settings"])
+        self.assertEqual(result["settings"]["cooldown_time"], 60)
         self.assertEqual(result["skipped_keys"]["timeout"], "cap_below_observed_p99")
-        self.assertEqual(
-            result["skipped_keys"]["cooldown_time"], "cap_below_observed_p95"
-        )
+        self.assertNotIn("cooldown_time", result["skipped_keys"])
 
     def test_an_ordinary_latency_floor_is_still_written(self):
         result = tuning.propose(self.summary(latencies=[1000]), {})
