@@ -687,7 +687,19 @@ def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None 
                     + ", ".join(CLASSIFIER_RUBRIC_TIERS) + "."
                 )},
                 {"role": "user", "content": (
-                    "Extract the order number from this text: order 12345"
+                    # The live classifier reads up to 32,000 characters of
+                    # conversation. A one-line probe passed minimal effort
+                    # for nemotron-3.5-lightning on 2026-12-29 while real
+                    # context spent the whole 1024-token budget thinking
+                    # and answered empty; none answered in under a second.
+                    # The probe carries comparable context so the rung it
+                    # proves is the rung that survives production.
+                    "Fix the failing CI in this repository and explain the "
+                    "root cause. " + " ".join(
+                        f"Log line {index}: the build step reported a "
+                        "warning and continued with the next module."
+                        for index in range(120)
+                    )
                 )},
             ],
             "cache": dict(NO_CACHE),
