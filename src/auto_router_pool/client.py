@@ -586,41 +586,57 @@ def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None 
     timeout, or unable to return a tier name silently disables tiering:
     every request falls back instead of being classified. Metadata and the
     quality solve cannot see any of that, so the selected group is asked
-    the same shape of question the router asks, at the effort it will be
-    published with, and only a reply naming a tier proves it can classify.
+    the same shape of question the router asks, and only a reply naming a
+    tier proves it can classify.
+
+    The effort rung is part of the proof. A reasoning group can spend the
+    whole classification budget thinking at minimal and answer empty,
+    while none answers in seconds (measured 2026-12-29); another group
+    rejects none outright. The probe therefore tries the derived rung,
+    then none, then minimal, then no rung, and returns the rung
+    that actually answered so publication uses that rung, not the derived
+    guess.
     """
-    body = {
-        "model": model,
-        "max_tokens": 256,
-        "messages": [
-            {"role": "system", "content": (
-                "Classify the request into exactly one tier. "
-                "Reply with the tier name only. Tiers: "
-                + ", ".join(CLASSIFIER_RUBRIC_TIERS) + "."
-            )},
-            {"role": "user", "content": (
-                "Extract the order number from this text: order 12345"
-            )},
-        ],
-        "cache": dict(NO_CACHE),
-    }
-    if effort:
-        body["reasoning_effort"] = effort
-    result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
-    status = result.get("error_status")
-    if status is not None:
-        return False, f"unavailable_{status}"
-    served = result.get("model")
-    if served and served != model:
-        return False, f"fallback_{served}"
-    choices = result.get("choices") or []
-    content = ""
-    if choices and isinstance(choices[0], dict):
-        content = str((choices[0].get("message") or {}).get("content") or "")
-    named = [tier for tier in CLASSIFIER_RUBRIC_TIERS if tier in content.upper()]
-    if not named:
-        return False, "no_tier_named"
-    return True, "ok"
+    ladder = []
+    for rung in (effort, "none", "minimal", None):
+        if rung not in ladder:
+            ladder.append(rung)
+    last = "no_tier_named"
+    for rung in ladder:
+        body = {
+            "model": model,
+            "max_tokens": 256,
+            "messages": [
+                {"role": "system", "content": (
+                    "Classify the request into exactly one tier. "
+                    "Reply with the tier name only. Tiers: "
+                    + ", ".join(CLASSIFIER_RUBRIC_TIERS) + "."
+                )},
+                {"role": "user", "content": (
+                    "Extract the order number from this text: order 12345"
+                )},
+            ],
+            "cache": dict(NO_CACHE),
+        }
+        if rung:
+            body["reasoning_effort"] = rung
+        result = client.post("/v1/chat/completions", body, timeout=PROBE_TIMEOUT)
+        status = result.get("error_status")
+        if status is not None:
+            last = f"unavailable_{status}"
+            continue
+        served = result.get("model")
+        if served and served != model:
+            return False, f"fallback_{served}", None
+        choices = result.get("choices") or []
+        content = ""
+        if choices and isinstance(choices[0], dict):
+            content = str((choices[0].get("message") or {}).get("content") or "")
+        if any(tier in content.upper() for tier in CLASSIFIER_RUBRIC_TIERS):
+            return True, "ok", rung
+        last = "no_tier_named"
+    return False, last, None
+
 
 def probe_decision(client: ProbeWriter, model: str):
     """Whether a decision endpoint serves this model.

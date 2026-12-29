@@ -255,10 +255,15 @@ def _classifier_spec(classifier) -> dict | None:
     if not classifier:
         return None
     if isinstance(classifier, dict):
-        return {
+        spec = {
             "type": classifier.get("type") or "llm",
             "model": classifier.get("model") or "",
         }
+        if "effort" in classifier:
+            # The rung a live rubric probe proved, which may differ from
+            # the derived guess; publication must use the proven rung.
+            spec["effort"] = classifier.get("effort")
+        return spec
     return {"type": "llm", "model": classifier}
 
 
@@ -425,7 +430,8 @@ def classifier_drift(
             llm_cfg = config.get("classifier_llm_config") or {}
             desired_effort = classifier_reasoning_effort(rows, model)
             effort_stale = (
-                (desired_effort is not None and llm_cfg.get("reasoning_effort") != desired_effort)
+                (desired_effort is not None
+                 and llm_cfg.get("reasoning_effort") not in ("none", "minimal"))
                 or (
                     desired_effort is None
                     and "reasoning_effort" in llm_cfg
@@ -718,7 +724,9 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             )
             if classifier["type"] == "llm" and not classifier_changed:
                 current = config.get("classifier_llm_config") or {}
-                desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                desired_effort = classifier.get(
+                    "effort", classifier_reasoning_effort(rows, classifier["model"])
+                )
                 effort_changed = (
                     (desired_effort is not None and current.get("reasoning_effort") != desired_effort)
                     or (
@@ -786,9 +794,14 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     current["timeout_ms"] = max(
                         int(current.get("timeout_ms") or 0), CLASSIFIER_TIMEOUT_MS
                     )
-                    desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                    desired_effort = classifier.get(
+                        "effort",
+                        classifier_reasoning_effort(rows, classifier["model"]),
+                    )
                     if desired_effort is not None:
                         current["reasoning_effort"] = desired_effort
+                    elif "effort" in classifier:
+                        current.pop("reasoning_effort", None)
                     elif (
                         "reasoning_effort" in current
                         and _forbids_reasoning_effort_value(

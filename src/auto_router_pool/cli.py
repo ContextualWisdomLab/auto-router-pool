@@ -378,12 +378,14 @@ def probed_classifier(litellm, rows, candidates, floor, *, unavailable, status, 
         )
         if not model:
             return None, {**note, "probe_attempts": attempts}
-        ok, reason = probe_classifier_rubric(
+        ok, reason, effort = probe_classifier_rubric(
             litellm, model, classifier_reasoning_effort(rows, model)
         )
-        attempts.append({"model": model, "ok": ok, "reason": reason})
+        attempts.append(
+            {"model": model, "ok": ok, "reason": reason, "effort": effort}
+        )
         if ok:
-            return model, {**note, "probe_attempts": attempts}
+            return model, {**note, "effort": effort, "probe_attempts": attempts}
         status[model] = f"classifier_{reason}"
         banned.add(model)
     return None, {

@@ -22,25 +22,26 @@ def answer(model, content):
 class RubricProbeTest(unittest.TestCase):
     def test_a_tier_name_proves_classification(self):
         client = ScriptedClient({"cheap": answer("cheap", "SIMPLE")})
-        ok, reason = probe_classifier_rubric(client, "cheap", "minimal")
+        ok, reason, effort = probe_classifier_rubric(client, "cheap", "minimal")
         self.assertTrue(ok)
         self.assertEqual(client.bodies[0]["reasoning_effort"], "minimal")
+        self.assertEqual(effort, "minimal")
 
     def test_blocked_group_fails(self):
         client = ScriptedClient({"cheap": {"error_status": 403}})
-        ok, reason = probe_classifier_rubric(client, "cheap")
+        ok, reason, effort = probe_classifier_rubric(client, "cheap")
         self.assertFalse(ok)
         self.assertIn("403", reason)
 
     def test_empty_reply_names_no_tier(self):
         client = ScriptedClient({"cheap": answer("cheap", "")})
-        ok, reason = probe_classifier_rubric(client, "cheap")
+        ok, reason, effort = probe_classifier_rubric(client, "cheap")
         self.assertFalse(ok)
         self.assertEqual(reason, "no_tier_named")
 
     def test_fallback_answer_proves_only_the_fallback(self):
         client = ScriptedClient({"cheap": answer("other", "SIMPLE")})
-        ok, reason = probe_classifier_rubric(client, "cheap")
+        ok, reason, effort = probe_classifier_rubric(client, "cheap")
         self.assertFalse(ok)
         self.assertIn("fallback", reason)
 
@@ -69,6 +70,20 @@ class ProbedSelectionTest(unittest.TestCase):
         self.assertIn("blocked-cheap", banned_seen[1])
         self.assertEqual(status["blocked-cheap"], "classifier_unavailable_403")
         self.assertEqual(len(note["probe_attempts"]), 2)
+
+
+
+class EffortLadderTest(unittest.TestCase):
+    def test_none_answers_when_minimal_thinks_empty(self):
+        class LadderClient:
+            def post(self, path, body, timeout=None):
+                if body.get("reasoning_effort") == "none":
+                    return answer(body["model"], "SIMPLE")
+                return answer(body["model"], "")
+
+        ok, reason, effort = probe_classifier_rubric(LadderClient(), "cheap", "minimal")
+        self.assertTrue(ok)
+        self.assertEqual(effort, "none")
 
 
 if __name__ == "__main__":
