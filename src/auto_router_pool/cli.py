@@ -31,6 +31,7 @@ from . import (
     quality_evidence,
     rate_limit,
     refusal,
+    response_guard,
     retirements,
     tool_sources,
     tool_verify,
@@ -1571,6 +1572,21 @@ def _run_locked(args, settings: Settings) -> int:
         except (OSError, ValueError, RuntimeError) as error:
             print(json.dumps({"result": "rejected", "error": str(error)}))
             return 1
+    response_guard_report = None
+    if args.apply:
+        # A refusal or empty answer returned as HTTP 200 never reaches the
+        # router's error fallback walk.  Keep the deployment guard copied
+        # into the mounted callback module and registered; fail closed if
+        # either half cannot be proven.
+        response_guard_report = response_guard.ensure_response_guard(
+            litellm, settings.home, apply=True
+        )
+        if response_guard_report.get("error"):
+            print(json.dumps({
+                "result": "response_guard_failed",
+                "response_guard": response_guard_report,
+            }))
+            return 1
     clock = _Clock()
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
@@ -1594,7 +1610,7 @@ def _run_locked(args, settings: Settings) -> int:
                 prices = json.loads(Path(catalog_path).read_text())
         except (OSError, ValueError):
             prices = {}
-        output = {}
+        output = {"response_guard": response_guard_report}
         rate_limit_unreadable = False
         if args.sync_catalogs or args.sync_tool_claims:
             # Public directories describe the model, not the deployment, and
@@ -2484,6 +2500,7 @@ def _run_locked(args, settings: Settings) -> int:
                 "result": fast_result,
                 "fingerprint": current_fp[:12],
                 "tier_fallbacks": tier_fallbacks,
+                "response_guard": response_guard_report,
                 "cliproxy_rate_limit": rate_limit.summary(cliproxy_rate_limit),
                 "timings": clock.spans,
             }))
@@ -3965,6 +3982,7 @@ def _run_locked(args, settings: Settings) -> int:
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
+        "response_guard": response_guard_report,
         "limits": limit_plan,
         # The sample gates a capacity reading has to clear before it may be
         # written. They are measurement conditions, not score bands, and they
