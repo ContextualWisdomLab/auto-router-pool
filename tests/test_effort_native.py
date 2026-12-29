@@ -45,6 +45,7 @@ class NativeEffortTest(unittest.TestCase):
                 "model": "openai/gpt-4o-mini", "api_key": "synthetic-not-a-key",
             }},
         ])
+        self.addCleanup(router.retire)
         import litellm
         seen = []
         async def boundary(**kwargs):
