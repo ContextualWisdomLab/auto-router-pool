@@ -627,6 +627,28 @@ def probe_decision_choice(client: ProbeWriter, model: str):
 # of the budget for one rubric question will time out under real load.
 CLASSIFIER_PROBE_TIMEOUT = 15
 CLASSIFIER_RUBRIC_TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
+# The published classifier call carries a json_schema response_format and
+# this output ceiling (apply.CLASSIFIER_MAX_OUTPUT_TOKENS). The probe must
+# mirror both: a group that answers a plain rubric can spend the whole
+# budget reasoning under the schema and emit an empty verdict, which is
+# how gemma-4-31b-it passed the probe on 2026-12-29 while every live
+# classification failed with BadRequestError and fell back.
+CLASSIFIER_MAX_OUTPUT_TOKENS = 1024
+CLASSIFIER_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "tier",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "tier": {"type": "string", "enum": list(CLASSIFIER_RUBRIC_TIERS)}
+            },
+            "required": ["tier"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None = None):
@@ -656,11 +678,12 @@ def probe_classifier_rubric(client: ProbeWriter, model: str, effort: str | None 
     for rung in ladder:
         body = {
             "model": model,
-            "max_tokens": 256,
+            "max_tokens": CLASSIFIER_MAX_OUTPUT_TOKENS,
+            "response_format": CLASSIFIER_RESPONSE_FORMAT,
             "messages": [
                 {"role": "system", "content": (
                     "Classify the request into exactly one tier. "
-                    "Reply with the tier name only. Tiers: "
+                    "Reply with JSON only. Tiers: "
                     + ", ".join(CLASSIFIER_RUBRIC_TIERS) + "."
                 )},
                 {"role": "user", "content": (
