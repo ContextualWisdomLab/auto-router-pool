@@ -632,7 +632,26 @@ def _canonical(dimensions, merged=None) -> tuple:
     return tuple(out)
 
 
-def _compact(tier_map: dict) -> dict:
+def _supported_band(model, effort, effort_support):
+    """The band effort a group accepts, at or below the band, or None.
+
+    Template seeds name a band, not a solved rung: a group accepting only
+    low/high/max seeded at medium (glm-5.3-flash on 2026-12-29) made the
+    writer refuse every router, so no tier or classifier update published.
+    The seed serves at the highest accepted rung not above its band; a
+    group with no accepted rung at or below the band is not seeded there.
+    """
+    supported = (effort_support or {}).get(model)
+    if not effort or supported is None or effort in supported:
+        return effort
+    if effort not in EFFORT_ORDER:
+        return None
+    below = [rung for rung in EFFORT_ORDER[:EFFORT_ORDER.index(effort)]
+             if rung in supported]
+    return below[-1] if below else None
+
+
+def _compact(tier_map: dict, effort_support=None) -> dict:
     """Drop padded, duplicate and empty entries, preserving routing order.
 
     A tier that ends up with no model is removed entirely: publishing an empty
@@ -643,6 +662,9 @@ def _compact(tier_map: dict) -> dict:
         seen, keep = set(), []
         for model, effort in entries:
             if not model or model in seen:
+                continue
+            effort = _supported_band(model, effort, effort_support)
+            if effort is None and (effort_support or {}).get(model) is not None:
                 continue
             seen.add(model)
             keep.append((model, effort))
@@ -1855,7 +1877,8 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
 
 
 def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
-                       evidence=None, gaps=None, withheld=()) -> dict:
+                       evidence=None, gaps=None, withheld=(),
+                       effort_support=None) -> dict:
     """Publish a partial plan for tiers the measurements could not fill.
 
     A tier whose construct floor cannot be certified this tick used to be
@@ -1918,7 +1941,10 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                     # with max effort is the over-reasoning the band exists
                     # to prevent.
                     effort = cap
-                entries.append((model, effort or "medium"))
+                effort = _supported_band(model, effort or "medium", effort_support)
+                if effort is None:
+                    continue
+                entries.append((model, effort))
                 if len(entries) >= 2:
                     break
             if len(entries) < 2:
@@ -1988,10 +2014,10 @@ def auto_tiers(
         # they are listed by modality and carry no effort setting.
         T_IMAGE: [(name, None) for name in specialized.get("image", ())],
         T_VIDEO: [(name, None) for name in specialized.get("video", ())],
-    })
+    }, effort_support)
 
 
-def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
+def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=(), effort_support=None):
     """Build the four shipped classifier-tier seeds from role and light-model assignments."""
     micro = list(micro)[:2] + [""] * (2 - len(list(micro)[:2]))
     return _compact({
@@ -1999,10 +2025,10 @@ def classify_tiers(primary: str, premium: str, budget: str, runner_up: str, micr
         "MEDIUM": [(budget, "high"), (micro[0], "medium"), (micro[1], "medium"), (primary, "medium")],
         "COMPLEX": [(primary, "low"), (runner_up, "low"), (premium, "low")],
         "REASONING": [(primary, "medium"), (runner_up, "medium"), (premium, "medium")],
-    })
+    }, effort_support)
 
 
-def security_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
+def security_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=(), effort_support=None):
     """Security work: no tier may be so cheap that it cannot read code.
 
     A scan that misses a hardcoded secret is worse than no scan, so even the light
@@ -2015,15 +2041,15 @@ def security_tiers(primary: str, premium: str, budget: str, runner_up: str, micr
         "MEDIUM": [(primary, "medium"), (runner_up, "medium"), (budget, "high")],
         "COMPLEX": [(primary, "high"), (premium, "high"), (runner_up, "high")],
         "REASONING": [(premium, "xhigh"), (primary, "high"), (runner_up, "high")],
-    })
+    }, effort_support)
 
 
-def strix_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
+def strix_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=(), effort_support=None):
     """Legacy ``auto-strix`` seed: the security template under its old name."""
-    return security_tiers(primary, premium, budget, runner_up, micro)
+    return security_tiers(primary, premium, budget, runner_up, micro, effort_support)
 
 
-def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=()):
+def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro=(), effort_support=None):
     """Monitoring: cheapest model that answers, escalation only when a case is hard.
 
     Drift checks and regression triage arrive in volume, so the light tiers stay on
@@ -2036,7 +2062,7 @@ def advisor_tiers(primary: str, premium: str, budget: str, runner_up: str, micro
         "MEDIUM": [(budget, "high"), (primary, "medium"), (runner_up, "low")],
         "COMPLEX": [(primary, "medium"), (runner_up, "medium"), (premium, "medium")],
         "REASONING": [(primary, "high"), (premium, "high")],
-    })
+    }, effort_support)
 
 
 def serves_text(router: str, tier: str) -> bool:
@@ -2322,12 +2348,12 @@ def routers(
             capacity, relaxations, (task_floors or {}).get("auto", floors),
             quality_floors, provider_risk, risk_cap, quota,
         ),
-        "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro),
-        "auto-security": security_tiers(primary, premium, budget, runner_up, micro),
-        "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro),
-        "auto-strix-attack": strix_tiers(primary, premium, budget, runner_up, micro),
-        "auto-strix-defense": strix_tiers(primary, premium, budget, runner_up, micro),
-        "auto-advisor": advisor_tiers(primary, premium, budget, runner_up, micro),
+        "auto-classify": classify_tiers(primary, premium, budget, runner_up, micro, effort_support),
+        "auto-security": security_tiers(primary, premium, budget, runner_up, micro, effort_support),
+        "auto-strix": strix_tiers(primary, premium, budget, runner_up, micro, effort_support),
+        "auto-strix-attack": strix_tiers(primary, premium, budget, runner_up, micro, effort_support),
+        "auto-strix-defense": strix_tiers(primary, premium, budget, runner_up, micro, effort_support),
+        "auto-advisor": advisor_tiers(primary, premium, budget, runner_up, micro, effort_support),
     }
     # Compile the operation contract before any price program runs: a tier whose
     # members serve another operation than the router's callers use is fixed at
