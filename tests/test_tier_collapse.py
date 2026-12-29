@@ -301,5 +301,18 @@ class PartialTierFillTest(unittest.TestCase):
         self.assertNotIn("mid", models)
 
 
+class EffortBandSupportTest(unittest.TestCase):
+    def test_seed_band_uses_highest_accepted_rung_below_it(self):
+        # glm-5.3-flash accepts low/high/max; seeding it at medium/xhigh
+        # made the writer refuse every router on 2026-12-29.
+        support = {"glm": {"low", "high", "max"}}
+        seeded = tiers.security_tiers(
+            "glm", "glm", "glm", "glm", effort_support=support)
+        efforts = {effort for entries in seeded.values() for _m, effort in entries}
+        self.assertLessEqual(efforts, {"low", "high", "max"})
+        self.assertIn(("glm", "low"), seeded["SIMPLE"])
+        self.assertIn(("glm", "high"), seeded["REASONING"])
+
+
 if __name__ == "__main__":
     unittest.main()
