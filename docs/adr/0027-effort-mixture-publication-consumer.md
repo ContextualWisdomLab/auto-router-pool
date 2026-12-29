@@ -1,4 +1,4 @@
-# ADR 0026: effort mixture publication and per-request consumer
+# ADR 0027: effort mixture evidence and opt-in request consumer
 
 Date: 2026-12-28
 Status: accepted
@@ -20,9 +20,9 @@ what the installed LiteLLM can actually express:
 
 - `tier_model_configs[tier]` carries a single `reasoning_effort` per
   `(tier, model_name)` entry.
-- Duplicate model names collapse: `_litellm_params_for_model` returns the
-  *first* entry matching `model_name`; a second entry for the same model with
-  a different effort is ignored.
+- Duplicate model names are rejected by the installed reader's
+  `_normalize_tier_entries` before dispatch; `_litellm_params_for_model`
+  nevertheless resolves parameters by the first matching name.
 - `tiers[tier]` is a pool of model names chosen by uniform `random.choice`;
   there is no weight field and no per-model effort distribution.
 
@@ -59,6 +59,20 @@ distribution.
    path, or a LiteLLM release that honors effort weights.
 
 ## Evidence limits
+
+Offline acceptance now loads the actual compatible LiteLLM reader and a
+registered Router in an isolated container with networking disabled. Three
+serialization/readback cycles preserve fixed efforts; duplicate tier names
+are rejected; a routed synthetic provider receives `low` and returns `stop`.
+This proves the existing single-effort path, not native weighted dispatch.
+The optional adapter remains disconnected and disabled: activation requires a
+request-local hook after native model/tier selection and before leaf dispatch,
+including retry/fallback revalidation and explicit tier/caller precedence.
+No running installation was changed.
+
+The introduced receipt regression was a second constraints row without
+`feasible`/`members`; mixture evidence now lives on the existing tier receipt.
+
 
 - The production tier floor is a per-construct vector (`TIER_DIMENSIONS` per
   router/tier), while `effort_mixture` operates on a scalar index floor. The

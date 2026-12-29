@@ -89,8 +89,11 @@ class EffortConsumer:
         if not mixture:
             return None
         supported = self.supported.get(model)
-        if supported is None:
-            # Missing deployment evidence is not evidence of support.
+        if supported is None or any(
+            effort not in supported for effort, weight in mixture if weight > 0
+        ):
+            # Reweighting after a deployment loses a rung invalidates the
+            # expected quality floor; retain the fixed-effort route instead.
             return None
         candidates = [
             (effort, weight)

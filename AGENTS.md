@@ -87,13 +87,13 @@ Applied consistently:
   interpolating an unmeasured rung's index (ADR 0023). The mixture computes
   the intended per-request distribution, but it is advisory evidence only:
   the installed LiteLLM cannot represent effort weights in
-  `tier_model_configs` (no weight field, duplicate model names collapse to the
-  first entry, uniform model choice), so tier publication still ships one
+  `tier_model_configs` (no weight field, duplicate model names are rejected,
+  uniform model choice), so tier publication still ships one
   `reasoning_effort` per model per tier and no weights go upstream. An opt-in
   consumer adapter (`auto_router_pool.effort_consumer`) samples a supported
   discrete effort per request from the recorded mixture; it is not wired into
   any running installation until the request path or LiteLLM supports it
-  (ADR 0026). Previous single-effort behavior is preserved unchanged.
+  (ADR 0027). Previous single-effort behavior is preserved unchanged.
 
 Rules that follow:
 

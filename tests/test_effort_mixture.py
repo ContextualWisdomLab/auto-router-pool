@@ -38,13 +38,12 @@ class EffortMixtureConsumerTest(unittest.TestCase):
                 "model-a": [("low", 0.5), ("high", 0.5)],
             }
         }
-        # Deployment only supports "low" (high unsupported / missing)
+        # Losing a positive-weight rung invalidates the entire certificate.
         supported = {"model-a": {"low"}}
         consumer = EffortConsumer(mixtures=mixtures, supported=supported)
 
         for _ in range(50):
-            effort = consumer.select_effort("COMPLEX", "model-a")
-            self.assertEqual(effort, "low")
+            self.assertIsNone(consumer.select_effort("COMPLEX", "model-a"))
 
     def test_consumer_uses_measured_mixture_efforts_only(self):
         mixtures = {

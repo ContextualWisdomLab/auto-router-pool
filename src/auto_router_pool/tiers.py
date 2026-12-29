@@ -1629,14 +1629,6 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
             mixtures=tier_mixtures,
             risk=tier_risk, risk_cap=risk_cap, quota=quota,
         )
-        if tier_mixtures and constraints is not None:
-            constraints.append({
-                "router": name,
-                "tier": tier,
-                "program": "effort_mixture",
-                "models": tier_mixtures,
-                "evidence_limit": "scalar_index_floor_only",
-            })
         relaxation = None
         if len(picked) < policy.current().tier_min_members:
             scale = (
@@ -1694,6 +1686,7 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
                 ),
                 "kept": [model for model, _ in picked],
                 "members": receipt,
+                "effort_mixtures": tier_mixtures,
             }
             if relaxation is not None and relaxation["relaxations"]:
                 evidence_receipt["relaxed"] = relaxation["relaxations"]
