@@ -81,14 +81,14 @@ def group_kinds(rows: list[dict], catalog: dict | None = None) -> dict[str, str]
     specialised as its most specialised deployment, so a chat guest row of an
     image model cannot pull the group back into the chat graph. ``catalog`` is
     the same reference the tier planner used, so both writers classify alike.
+    Blocked status does not change a deployment's family: counting only
+    unblocked rows would flip a chat+video group between ``chat`` and
+    ``video`` as deployments block and unblock, and a blocked video sibling
+    would stop making the group unresolved exactly while it is blocked.
     """
     families: dict[str, set[str]] = {}
-    blocked_families: dict[str, set[str]] = {}
     for row in rows:
-        target = blocked_families if (row.get("model_info") or {}).get("blocked") else families
-        target.setdefault(row["model_name"], set()).add(row_kind(row, catalog))
-    for name, kinds in blocked_families.items():
-        families.setdefault(name, kinds)
+        families.setdefault(row["model_name"], set()).add(row_kind(row, catalog))
     # Chat and responses deployments both answer a text turn, so a group holding
     # only those two is one text group, not an unresolved family.
     return {

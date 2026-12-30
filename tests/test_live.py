@@ -395,6 +395,17 @@ class CrossFamilyTest(unittest.TestCase):
         ]
         self.assertEqual(live.group_kinds(rows)["vid-only"], "video")
 
+    def test_blocked_sibling_kind_still_classifies_the_group(self):
+        # Blocked status must not flip the family: a chat group with a
+        # blocked video (or image) sibling is unresolved in both blocked
+        # states, not ``chat`` while the media deployment is blocked and
+        # ``mixed``/``video`` once it unblocks.
+        for mode in ("video_generation", "image_generation"):
+            chat_live = [row("g"), row("g", mode=mode, blocked=True)]
+            media_live = [row("g", blocked=True), row("g", mode=mode)]
+            for rows in (chat_live, media_live):
+                self.assertEqual(live.group_kinds(rows)["g"], "mixed", mode)
+
     def test_a_mixed_tier_never_bridges_families(self):
         tiers = {"model_name": "auto", "model_info": {},
                  "litellm_params": {"complexity_router_config":
