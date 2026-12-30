@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from .extra_catalogs import litellm_container
 
 DB_SPEND_SCRIPT = r'''
-import json, os, sys
+import json, os, sys, time
 from urllib.parse import urlsplit, urlunsplit
 import psycopg
 
@@ -35,6 +35,7 @@ if mode == "provider_risk_shadow":
     # plus label/attribution audit counts.  Aggregated in SQL; no error
     # message text leaves PostgreSQL.
     words = json.loads(sys.argv[5]) if len(sys.argv) > 5 else []
+    end_epoch = float(sys.argv[6]) if len(sys.argv) > 6 and float(sys.argv[6]) > 0 else time.time()
     escaped = [
         "%" + str(word).lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         for word in words
@@ -51,8 +52,9 @@ if mode == "provider_risk_shadow":
         "(status = 'failure' AND " + message + " LIKE '%%quota%%' AND NOT "
         + matched + ") AS quota_word_unmatched "
         'FROM "LiteLLM_SpendLogs" '
-        'WHERE "startTime" >= (CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) '
+        'WHERE "startTime" >= (to_timestamp(%s) AT TIME ZONE $$UTC$$) '
         '- make_interval(days => %s) '
+        'AND "startTime" < (to_timestamp(%s) AT TIME ZONE $$UTC$$) '
         ') '
     )
     deployment_sql = base + (
@@ -61,15 +63,15 @@ if mode == "provider_risk_shadow":
         'COUNT(*), '
         'COUNT(*) FILTER (WHERE quota_failure), '
         "COUNT(DISTINCT CASE WHEN quota_failure THEN date_trunc('hour', ts) END), "
-        'COUNT(*) FILTER (WHERE ts < (CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) '
+        'COUNT(*) FILTER (WHERE ts < (to_timestamp(%s) AT TIME ZONE $$UTC$$) '
         '- make_interval(days => 2)), '
         "COUNT(DISTINCT CASE WHEN quota_failure AND ts < "
-        "(CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) - make_interval(days => 2) "
+        "(to_timestamp(%s) AT TIME ZONE $$UTC$$) - make_interval(days => 2) "
         "THEN date_trunc('hour', ts) END), "
-        'COUNT(*) FILTER (WHERE ts >= (CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) '
+        'COUNT(*) FILTER (WHERE ts >= (to_timestamp(%s) AT TIME ZONE $$UTC$$) '
         '- make_interval(days => 2)), '
         "COUNT(DISTINCT CASE WHEN quota_failure AND ts >= "
-        "(CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) - make_interval(days => 2) "
+        "(to_timestamp(%s) AT TIME ZONE $$UTC$$) - make_interval(days => 2) "
         "THEN date_trunc('hour', ts) END), "
         'MAX(ts) FILTER (WHERE quota_failure), '
         "MAX(ts) FILTER (WHERE status IN ('success', 'successful')) "
@@ -95,7 +97,8 @@ if mode == "provider_risk_shadow":
         "COUNT(DISTINCT model_id) FILTER (WHERE model_id IS NOT NULL AND model_id <> '') "
         'FROM base'
     )
-    params = [escaped, escaped, days]
+    base_params = [escaped, escaped, end_epoch, days, end_epoch]
+    deployment_params = base_params + [end_epoch] * 4
     with psycopg.connect(
         urlunsplit((u.scheme, u.netloc, u.path, "", "")),
         connect_timeout=5,
@@ -103,8 +106,10 @@ if mode == "provider_risk_shadow":
         autocommit=True,
         options="-c statement_timeout=60000 -c default_transaction_read_only=on",
     ) as conn:
-        deployment_rows = conn.execute(deployment_sql, params).fetchall()
-        audit_row = conn.execute(audit_sql, params).fetchone()
+        conn.execute('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        deployment_rows = conn.execute(deployment_sql, deployment_params).fetchall()
+        audit_row = conn.execute(audit_sql, base_params).fetchone()
+        conn.execute('COMMIT')
     out = []
     for row in deployment_rows:
         out.append({
@@ -238,7 +243,7 @@ print(json.dumps(out))
 
 
 def fetch(days: int = 7, models=None, limit: int = 20000, mode: str = "all",
-          runner=subprocess.run, words=()) -> list[dict] | None:
+          runner=subprocess.run, words=(), end_epoch: float | None = None) -> list[dict] | None:
     """Return spend-log rows from PostgreSQL, or ``None`` if the read failed.
 
     ``models`` is an optional list of upstream model ids.  The rows use the
@@ -256,7 +261,8 @@ def fetch(days: int = 7, models=None, limit: int = 20000, mode: str = "all",
         completed = runner(
             ["docker", "exec", "-i", litellm_container(), "python", "-",
              str(int(days)), json.dumps(request_models), str(int(limit)), str(mode),
-             json.dumps([str(word) for word in words or ()])],
+             json.dumps([str(word) for word in words or ()]),
+             str(float(end_epoch) if end_epoch else 0)],
             input=DB_SPEND_SCRIPT,
             text=True,
             capture_output=True,
@@ -293,7 +299,7 @@ def recent(entries, cutoff: datetime, now: datetime | None = None) -> list[dict]
 
 
 DB_WORTH_SCRIPT = r'''
-import json, os, sys
+import json, os, sys, time
 from urllib.parse import urlsplit, urlunsplit
 import psycopg
 
@@ -370,7 +376,7 @@ def spend_between(deployment_ids, start: float, end: float,
 
 
 DB_HOURLY_SCRIPT = r'''
-import json, os, sys
+import json, os, sys, time
 from urllib.parse import urlsplit, urlunsplit
 import psycopg
 days = int(sys.argv[1])
@@ -434,7 +440,7 @@ def hourly_tokens(days: int = 35, runner=subprocess.run):
 
 
 DB_FALLBACK_SCRIPT = r'''
-import json, os, sys
+import json, os, sys, time
 from urllib.parse import urlsplit, urlunsplit
 import psycopg
 days = int(sys.argv[1])

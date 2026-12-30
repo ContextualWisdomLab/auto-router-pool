@@ -1090,10 +1090,12 @@ def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
     """
     from . import provider_risk_shadow, spend_logs
 
+    evaluated_at = datetime.now(timezone.utc)
     fetched = spend_logs.fetch(
         days=provider_risk_shadow.WINDOW_DAYS,
         mode="provider_risk_shadow",
         words=tuning.QUOTA_WORDS,
+        end_epoch=evaluated_at.timestamp(),
     )
     if fetched is None:
         return {"recorded": 0, "error": "spend_logs_unreadable"}
@@ -1115,6 +1117,7 @@ def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
     )
     record = provider_risk_shadow.evaluate(
         deployments, rows, binary_risk, aliases=aliases, audit=audit,
+        now=evaluated_at,
     )
     return provider_risk_shadow.append_record(home, record)
 
