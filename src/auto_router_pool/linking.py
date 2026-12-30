@@ -17,8 +17,11 @@ distribution captured when the boards were collected
 whatever the score cache holds this tick. Adding a model to the cache or a
 benchmark to the evidence file therefore cannot move an existing linked
 value: a new benchmark is expressed on the fixed reference, the reference
-is never re-estimated around it. This is the fixed-reference-population
-principle only. It is not fixed-item parameter calibration: the raw data
+is never re-estimated around it. The same pin carries the per-task score
+distributions (``task_distributions``) captured with it, so the linked
+value of an AA model measured on tasks but never given a composite index
+is also derived from the fixed population, not from the live cache.
+This is the fixed-reference-population principle only. It is not fixed-item parameter calibration: the raw data
 are published scores, not item responses, so there are no item parameters
 to fix or estimate, which is why equipercentile linking is the operation.
 No score is rescaled by a fitted line and no construct is averaged with
@@ -63,7 +66,7 @@ CONSTRUCTS = {
     "ifbench": "instruction",
     "lcr": "instruction",
     "mmmuPro": "science",
-    "gdpval": "agentic",
+    "gdpval": "knowledge",
 }
 
 EVIDENCE_FILENAME = "auto-pool-benchmark-evidence.json"
@@ -133,18 +136,32 @@ def _slug(name: str) -> str:
 
 
 def aa_evidence(rows: list[dict], cache: dict,
-                base_models: dict | None = None) -> dict[str, dict]:
+                base_models: dict | None = None,
+                fixed_reference: list[float] | None = None,
+                fixed_distributions: dict[str, list[float]] | None = None,
+                ) -> dict[str, dict]:
     """Direct AA evidence per gateway group: index value and constructs.
 
     A group is measured when its AA entry carries any numeric task score or
     index. The value is the maximum variant index when one exists; a group
-    measured only on tasks carries value=None and its construct set.
+    measured only on tasks links its median construct percentile onto the
+    index scale. That link is derived from the fixed population pinned in
+    the evidence file (``fixed_reference`` and ``fixed_distributions``,
+    from ``load_pinned_population``) so adding a model to the cache cannot
+    move an existing linked value. Without a pin it falls back to the live
+    cache, the same fallback a malformed pin gets in
+    ``load_external_evidence``.
     """
     base_models = base_models or {}
-    # Task-score distributions over the whole cache, for linking a group
-    # that AA measured on tasks but never gave a composite index.
+    # Task-score distributions for linking a group that AA measured on
+    # tasks but never gave a composite index: the pinned fixed population
+    # when one is supplied, the live cache only as the no-pin fallback.
     distributions: dict[str, list[float]] = {}
-    for entry in (cache or {}).values():
+    if fixed_distributions is not None:
+        distributions = {task: sorted(values)
+                         for task, values in fixed_distributions.items()}
+    for entry in (() if fixed_distributions is not None
+                  else (cache or {}).values()):
         if not isinstance(entry, dict):
             continue
         best: dict[str, float] = {}
@@ -158,7 +175,8 @@ def aa_evidence(rows: list[dict], cache: dict,
             distributions.setdefault(task, []).append(score)
     for values in distributions.values():
         values.sort()
-    reference = aa_reference(cache)
+    reference = (sorted(fixed_reference) if fixed_reference is not None
+                 else aa_reference(cache))
     evidence: dict[str, dict] = {}
     for row in rows:
         name = row.get("model_name")
@@ -219,12 +237,63 @@ def pinned_reference(payload: dict) -> list[float] | None:
     """
     pin = payload.get("reference_population") if isinstance(payload, dict) else None
     values = pin.get("values") if isinstance(pin, dict) else None
+    return _clean_distribution(values)
+
+
+def _clean_distribution(values) -> list[float] | None:
+    """A pinned distribution, or None when it is not a usable pin.
+
+    Every entry must be a finite non-bool number and the distribution
+    non-trivial; anything else -- including a JSON integer too large to
+    convert to float -- is not a pin, so the caller falls back to the
+    live reference instead of crashing or silently rescaling.
+    """
     if not isinstance(values, list):
         return None
-    cleaned = sorted(float(item) for item in values
-                     if isinstance(item, (int, float))
-                     and not isinstance(item, bool) and math.isfinite(item))
+    try:
+        cleaned = sorted(float(item) for item in values
+                         if isinstance(item, (int, float))
+                         and not isinstance(item, bool)
+                         and math.isfinite(item))
+    except OverflowError:
+        return None
     return cleaned if len(cleaned) >= 5 and len(cleaned) == len(values) else None
+
+
+def pinned_task_distributions(payload: dict) -> dict[str, list[float]] | None:
+    """Per-task distributions pinned with the fixed reference population.
+
+    Captured alongside ``reference_population.values`` so a composite-less
+    AA model's linked value is derived from the same fixed population.
+    Any malformed distribution invalidates the whole pin, matching
+    ``pinned_reference``: a partial pin must not silently become the scale.
+    """
+    pin = payload.get("reference_population") if isinstance(payload, dict) else None
+    distributions = pin.get("task_distributions") if isinstance(pin, dict) else None
+    if not isinstance(distributions, dict) or not distributions:
+        return None
+    cleaned: dict[str, list[float]] = {}
+    for task, values in distributions.items():
+        distribution = _clean_distribution(values)
+        if not isinstance(task, str) or distribution is None:
+            return None
+        cleaned[task] = distribution
+    return cleaned
+
+
+def load_pinned_population(
+        path: Path) -> tuple[list[float] | None, dict[str, list[float]] | None]:
+    """``(reference, task_distributions)`` pinned in the evidence file.
+
+    Either element is None when the file or that part of the pin is
+    absent or malformed; the caller then falls back to the live cache
+    for that part, as ``load_external_evidence`` does.
+    """
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None, None
+    return pinned_reference(payload), pinned_task_distributions(payload)
 
 
 def load_external_evidence(path: Path, reference: list[float]) -> dict[str, list[dict]]:
@@ -313,13 +382,14 @@ def merge_evidence(direct: dict[str, dict],
 # task ladders carry equated percentiles per dimension; a linked external
 # benchmark enters the same ladder at its board percentile, which is the
 # equipercentile coordinate itself. Coding is the one construct whose
-# dimension name differs.
+# dimension name differs; knowledge is the gdpval dimension.
 CONSTRUCT_DIMENSIONS = {
     "coding": "code",
     "agentic": "agentic",
     "science": "science",
     "reasoning": "reasoning",
     "instruction": "instruction",
+    "knowledge": "knowledge",
 }
 
 # A linked rung's effort. External boards rarely state the effort behind a
@@ -358,7 +428,10 @@ def attach_linked_dimensions(scaled: dict, linked: dict[str, list[dict]],
     such model at LINKED_EFFORT carrying its linked dimension percentiles
     and its gateway price, labelled linked. Direct measurement wins: a
     model already in the ladder is untouched, and a model with no known
-    price stays out -- an unpriced rung is banned, not free. ``prices`` maps
+    price stays out -- an unpriced rung is banned, not free. A known price
+    of (0, 0) is not unknown: the gateway reported both costs as zero, so
+    the model is free and competes at zero. Unknown is an absent or None
+    price, or a non-numeric, negative or non-finite one. ``prices`` maps
     model name to (input, output) USD per million tokens.
     """
     dimensions = linked_dimensions(linked)
@@ -369,14 +442,18 @@ def attach_linked_dimensions(scaled: dict, linked: dict[str, list[dict]],
         if model in result or not dims:
             continue
         price = (prices or {}).get(model)
-        if not price:
+        if price is None:
             continue
-        price_in, price_out = price
+        try:
+            price_in, price_out = price
+        except (TypeError, ValueError):
+            continue
         if not (isinstance(price_in, (int, float))
+                and not isinstance(price_in, bool)
                 and isinstance(price_out, (int, float))
+                and not isinstance(price_out, bool)
                 and math.isfinite(price_in) and math.isfinite(price_out)
-                and price_in >= 0 and price_out >= 0
-                and (price_in > 0 or price_out > 0)):
+                and price_in >= 0 and price_out >= 0):
             continue
         result[model] = {LINKED_EFFORT: {
             "index": None,
