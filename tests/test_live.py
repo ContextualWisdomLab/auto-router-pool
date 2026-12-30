@@ -509,8 +509,6 @@ class CrossFamilyTest(unittest.TestCase):
         self.assertEqual(chosen, "gemini-3.8-flash")
 
     def test_cliproxy_cooling_groups_reads_active_release_state(self):
-        from pathlib import Path
-
         rows = [{
             "model_name": "gpt-5.6-luna",
             "litellm_params": {"model": "openai/gpt-5.6-luna", "litellm_credential_name": "cliproxyapi-shared"},
@@ -531,8 +529,6 @@ class CrossFamilyTest(unittest.TestCase):
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), set())
 
     def test_cliproxy_cooling_groups_falls_back_to_v1_when_v2_is_torn(self):
-        from pathlib import Path
-
         rows = [{
             "model_name": "gpt-6-luna",
             "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
@@ -569,8 +565,6 @@ class CrossFamilyTest(unittest.TestCase):
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=0.0), set())
 
     def test_cliproxy_cooling_groups_reads_per_deployment_v2_episodes(self):
-        from pathlib import Path
-
         rows = [{
             "model_name": "gpt-6-luna",
             "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
@@ -601,8 +595,6 @@ class CrossFamilyTest(unittest.TestCase):
             self.assertEqual(live.cliproxy_cooling_groups(rows, (home,), now=2500.0), {"gpt-6-luna"})
 
     def test_cliproxy_cooling_groups_fails_closed_via_index_when_v2_unreadable_or_nondict(self):
-        from pathlib import Path
-
         rows = [{
             "model_name": "gpt-6-luna",
             "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "cliproxyapi-shared"},
