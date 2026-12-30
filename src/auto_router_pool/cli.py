@@ -1123,51 +1123,129 @@ def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
 
 
 
-CTC_TRAITS = ("code", "agentic", "science", "reasoning", "instruction")
-# Second method per trait: another benchmark task measuring the same trait
-# under a different procedure (task format and scoring), read from the same
-# Artificial Analysis cache, plus the external board score for models the
-# cache does not carry.  A method is a procedure bundle, not necessarily an
-# explicit reporting source (Eid, 2000).
-CTC_OTHER_TASK = {
-    "code": "scicode",
-    "agentic": "terminalBench40",
-    "science": "gpqa",
-    "reasoning": "hle",
-    "instruction": "lcr",
+# Indicator naming rule: ``<task_type>_<benchmark>`` in snake_case, version
+# spelled out.  The name carries both effects the CTC(M-1) model separates:
+# the task-type (trait) factor and the benchmark type whose procedure
+# bundle (task format, scoring, harness, reporter) is the method.  The
+# previous ``<trait>__aa`` / ``<trait>__other`` names hid the benchmark and
+# pooled two different benchmarks into one ``__other`` column (SciCode with
+# SWE-bench Verified, LCR with external IFBench); each benchmark now gets
+# its own indicator, and an external board for a benchmark already in the
+# cache (GPQA, HLE, IFBench) fills that benchmark's indicator instead of a
+# generic other column.
+#
+# trait -> (task_type, reference field, reference benchmark snake name,
+#           other field, other benchmark snake name)
+CTC_TASK_BENCHMARKS = {
+    "code": ("coding", "frontierCode20", "frontier_code_2_0",
+             "scicode", "scicode"),
+    "agentic": ("agentic", "terminalBench41", "terminal_bench_4_1",
+                "terminalBench40", "terminal_bench_4_0"),
+    "science": ("science", "terminalBenchScience", "terminal_bench_science",
+                "gpqa", "gpqa"),
+    "reasoning": ("reasoning", "hleDiamond", "hle_diamond", "hle", "hle"),
+    "instruction": ("instruction", "ifbench", "ifbench", "lcr", "lcr"),
 }
+CTC_TRAITS = tuple(CTC_TASK_BENCHMARKS)
+CTC_TASK_TYPES = tuple(v[0] for v in CTC_TASK_BENCHMARKS.values())
+CTC_OTHER_TASK = {t: v[3] for t, v in CTC_TASK_BENCHMARKS.items()}
+# External board benchmark -> (trait, indicator).  A board whose benchmark
+# already has a cache indicator fills that indicator; a different benchmark
+# (SWE-bench Verified, Terminal-Bench 2.0) gets its own.
 CTC_EXTERNAL_BENCHMARK = {
-    "swe-bench-verified": "code",
-    "terminal-bench-2.0": "agentic",
-    "gpqa": "science",
-    "hle": "reasoning",
-    "ifbench": "instruction",
+    "swe-bench-verified": ("code", "coding_swe_bench_verified"),
+    "terminal-bench-2.0": ("agentic", "agentic_terminal_bench_2_0"),
+    "gpqa": ("science", "science_gpqa"),
+    "hle": ("reasoning", "reasoning_hle"),
+    "ifbench": ("instruction", "instruction_ifbench"),
+}
+
+
+def _ctc_indicator(trait, which):
+    task_type, _, reference, _, other = CTC_TASK_BENCHMARKS[trait]
+    return f"{task_type}_{reference if which == 'reference' else other}"
+
+
+CTC_INDICATORS = tuple(
+    [_ctc_indicator(t, "reference") for t in CTC_TRAITS]
+    + [_ctc_indicator(t, "other") for t in CTC_TRAITS]
+    + ["coding_swe_bench_verified", "agentic_terminal_bench_2_0"]
+)
+CTC_REFERENCE_INDICATORS = frozenset(
+    _ctc_indicator(t, "reference") for t in CTC_TRAITS)
+
+
+def _ctc_naming_record():
+    """Legacy-to-new indicator naming table, recorded with each shadow fit."""
+    rows = []
+    for trait in CTC_TRAITS:
+        task_type, ref_field, ref_bench, other_field, other_bench = (
+            CTC_TASK_BENCHMARKS[trait])
+        rows.append({
+            "indicator": _ctc_indicator(trait, "reference"),
+            "task_type": task_type, "benchmark": ref_bench,
+            "source_field": ref_field, "method": "reference_benchmark",
+            "legacy_name": f"{trait}__aa",
+        })
+        rows.append({
+            "indicator": _ctc_indicator(trait, "other"),
+            "task_type": task_type, "benchmark": other_bench,
+            "source_field": other_field, "method": "other_benchmark",
+            "legacy_name": f"{trait}__other",
+        })
+    for benchmark, (trait, indicator) in CTC_EXTERNAL_BENCHMARK.items():
+        if indicator in CTC_INDICATORS and all(
+                r["indicator"] != indicator for r in rows):
+            rows.append({
+                "indicator": indicator,
+                "task_type": CTC_TASK_BENCHMARKS[trait][0],
+                "benchmark": indicator.split("_", 1)[1],
+                "source_field": benchmark, "method": "other_benchmark",
+                "legacy_name": f"{trait}__other",
+            })
+    return rows
+
+
+# General-model dimension indicators under the same naming rule:
+# dimension -> <task_type>_<benchmark>.
+DIMENSION_INDICATORS = {
+    "code": "coding_frontier_code_2_0",
+    "agentic": "agentic_terminal_bench_4_1",
+    "science": "science_terminal_bench_science",
+    "reasoning": "reasoning_hle_diamond",
+    "knowledge": "knowledge_gdpval",
+    "broad": "broad_knowledge_omniscience",
+    "instruction": "instruction_ifbench",
+    "multimodal": "multimodal_mmmu_pro",
+    "operations": "operations_it_bench_sre",
+    "calendar": "calendar_calendar_bench",
 }
 
 
 def _ctc_shadow_input(population, home, norm):
     """Trait-by-method rows for the CTC(M-1) shadow model.
 
-    Reference method: the Artificial Analysis dimension task per trait.
-    Second method: another benchmark task per trait from the same cache,
-    filled from the external evidence boards for models with no cache row.
-    External scores enter by their percentile inside their board
-    distribution, equipercentile-linked to normal scores like every other
-    indicator.  Returns (rows, labels, diagnostics); rows carry only the
-    CTC indicators, keyed ``<trait>__aa`` and ``<trait>__other``.
+    Reference method: the Artificial Analysis dimension benchmark per task
+    type.  Other benchmarks: another benchmark task per task type from the
+    same cache, plus external evidence boards.  Each benchmark is its own
+    ``<task_type>_<benchmark>`` indicator; an external board fills the
+    indicator of its own benchmark, never a pooled other column.  External
+    scores enter by their percentile inside their board distribution,
+    equipercentile-linked to normal scores like every other indicator.
+    Returns (rows, labels, diagnostics).
     """
     raw_rows, labels = [], []
     for name in sorted(population or {}):
         for effort in sorted(population[name] or {}):
             entry = population[name][effort] or {}
             tasks = entry.get("tasks") or {}
-            row = {}
+            row = {indicator: None for indicator in CTC_INDICATORS}
             for trait in CTC_TRAITS:
-                for method, field in (
-                        ("aa", TASK_DIMENSIONS[trait]),
-                        ("other", CTC_OTHER_TASK[trait])):
+                _, ref_field, _, other_field, _ = CTC_TASK_BENCHMARKS[trait]
+                for which, field in (("reference", ref_field),
+                                     ("other", other_field)):
                     value = tasks.get(field)
-                    row[f"{trait}__{method}"] = (
+                    row[_ctc_indicator(trait, which)] = (
                         float(value)
                         if isinstance(value, (int, float))
                         and not isinstance(value, bool)
@@ -1177,7 +1255,7 @@ def _ctc_shadow_input(population, home, norm):
                 raw_rows.append(row)
                 labels.append(f"{name}|{effort}")
     rows = [dict(row) for row in raw_rows]
-    for key in [f"{t}__{m}" for t in CTC_TRAITS for m in ("aa", "other")]:
+    for key in CTC_INDICATORS:
         observed = sorted(r[key] for r in raw_rows if r[key] is not None)
         if len(observed) < 10:
             for row in rows:
@@ -1200,19 +1278,19 @@ def _ctc_shadow_input(population, home, norm):
             evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
             boards = evidence.get("boards") or {}
             for entry in evidence.get("entries") or []:
-                trait = CTC_EXTERNAL_BENCHMARK.get(entry.get("benchmark"))
+                target = CTC_EXTERNAL_BENCHMARK.get(entry.get("benchmark"))
                 board = sorted(
                     float(v) for v in boards.get(entry.get("board_ref")) or []
                     if isinstance(v, (int, float)))
                 score = entry.get("score")
-                if trait is None or len(board) < 5 or not isinstance(
+                if target is None or len(board) < 5 or not isinstance(
                         score, (int, float)):
                     continue
                 below = sum(1 for other in board if other < score)
                 equal = sum(1 for other in board if other == score)
                 percentile = (below + 0.5 * equal) / len(board)
                 external.setdefault(str(entry.get("model")), {}).setdefault(
-                    f"{trait}__other",
+                    target[1],
                     float(norm.ppf(min(max(percentile, 0.001), 0.999))))
                 diagnostics["external_entries"] += 1
             diagnostics["external_file_present"] = True
@@ -1230,24 +1308,31 @@ def _ctc_shadow_input(population, home, norm):
                         if row.get(key) is None:
                             row[key] = value
             continue
-        row = {f"{t}__{m}": values.get(f"{t}__other") if m == "other" else None
-               for t in CTC_TRAITS for m in ("aa", "other")}
+        row = {indicator: values.get(indicator)
+               for indicator in CTC_INDICATORS}
         if any(v is not None for v in row.values()):
             rows.append(row)
             labels.append(f"{model}|external")
-    diagnostics["overlap"] = {
-        trait: {
+    diagnostics["overlap"] = {}
+    for trait in CTC_TRAITS:
+        task_type = CTC_TASK_BENCHMARKS[trait][0]
+        reference = _ctc_indicator(trait, "reference")
+        others = [n["indicator"] for n in _ctc_naming_record()
+                  if n["task_type"] == task_type
+                  and n["indicator"] != reference]
+        diagnostics["overlap"][task_type] = {
+            "reference_indicator": reference,
+            "other_indicators": others,
             "reference_observed": sum(
-                1 for r in rows if r[f"{trait}__aa"] is not None),
+                1 for r in rows if r[reference] is not None),
             "other_observed": sum(
-                1 for r in rows if r[f"{trait}__other"] is not None),
+                1 for r in rows
+                if any(r[o] is not None for o in others)),
             "both_observed": sum(
                 1 for r in rows
-                if r[f"{trait}__aa"] is not None
-                and r[f"{trait}__other"] is not None),
+                if r[reference] is not None
+                and any(r[o] is not None for o in others)),
         }
-        for trait in CTC_TRAITS
-    }
     return rows, labels, diagnostics
 
 
@@ -1283,7 +1368,7 @@ def record_factor_model_shadow(population, home) -> dict:
             row = {}
             for dimension in dimensions:
                 value = tasks.get(TASK_DIMENSIONS[dimension])
-                row[dimension] = (
+                row[DIMENSION_INDICATORS[dimension]] = (
                     float(value)
                     if isinstance(value, (int, float))
                     and not isinstance(value, bool)
@@ -1297,31 +1382,35 @@ def record_factor_model_shadow(population, home) -> dict:
     # Equipercentile link each dimension to normal scores by midrank.
     rows = [dict(row) for row in raw_rows]
     for dimension in dimensions:
+        indicator = DIMENSION_INDICATORS[dimension]
         observed = sorted(
-            row[dimension] for row in raw_rows if row[dimension] is not None)
+            row[indicator] for row in raw_rows if row[indicator] is not None)
         if len(observed) < 10:
             for row in rows:
-                row[dimension] = None
+                row[indicator] = None
             continue
         for row in rows:
-            value = row[dimension]
+            value = row[indicator]
             if value is None:
                 continue
             below = sum(1 for other in observed if other < value)
             equal = sum(1 for other in observed if other == value)
             percentile = (below + 0.5 * equal) / len(observed)
-            row[dimension] = float(_norm.ppf(min(max(percentile, 0.001), 0.999)))
+            row[indicator] = float(
+                _norm.ppf(min(max(percentile, 0.001), 0.999)))
     usable = [
-        dimension for dimension in dimensions
-        if sum(row[dimension] is not None for row in rows) >= 10
+        DIMENSION_INDICATORS[dimension] for dimension in dimensions
+        if sum(row[DIMENSION_INDICATORS[dimension]] is not None
+               for row in rows) >= 10
     ]
     if len(usable) < 4:
         return {"recorded": 0, "error": "too_few_dimensions", "rows": len(rows)}
     rows = [{dimension: row[dimension] for dimension in usable} for row in rows]
     ctc_rows, ctc_labels, ctc_diagnostics = _ctc_shadow_input(
         population, home, _norm)
+    naming = _ctc_naming_record()
     digest = _hashlib.sha256(
-        _json.dumps([rows, ctc_rows], sort_keys=True).encode()
+        _json.dumps([rows, ctc_rows, naming], sort_keys=True).encode()
     ).hexdigest()
     path = Path(home) / factor_model.SHADOW_FILENAME
     if path.exists():
@@ -1332,32 +1421,39 @@ def record_factor_model_shadow(population, home) -> dict:
         except Exception:  # noqa: BLE001 - a torn last line refits, never blocks
             pass
     models = {"general": {"general": list(usable)}}
-    if "instruction" in usable:
+    if DIMENSION_INDICATORS["instruction"] in usable:
         models["general_plus_instruction"] = {
-            "general": [d for d in usable if d != "instruction"],
-            "instruction": ["instruction"],
+            "general": [d for d in usable
+                        if d != DIMENSION_INDICATORS["instruction"]],
+            "instruction": [DIMENSION_INDICATORS["instruction"]],
         }
     record = factor_model.shadow_record(rows, labels, models)
     record["input_sha256"] = digest
     record["dimensions"] = usable
-    # CTC(M-1): traits crossed with two methods.  The reference method is
-    # the Artificial Analysis dimension task; the second method is another
-    # benchmark task per trait, filled from the external evidence boards
-    # for models with no cache row.  A method is a procedure bundle (task
-    # format, scoring, harness, reporter), not only an explicit source.
+    record["indicator_naming"] = {
+        "rule": "<task_type>_<benchmark> snake_case",
+        "legacy_dimension_names": {
+            DIMENSION_INDICATORS[d]: d for d in dimensions},
+        "ctc_indicators": naming,
+    }
+    # CTC(M-1): task types crossed with benchmark types.  The reference
+    # benchmark per task type defines the task-type factor; every other
+    # benchmark indicator cross-loads on the benchmark-type method factor,
+    # whose loadings are the benchmark-type effect separated from the
+    # task-type effect.  A method is a procedure bundle (task format,
+    # scoring, harness, reporter), not only an explicit source.
     indicators = {
-        f"{trait}__{method}": (
-            trait,
-            "artificial_analysis" if method == "aa" else "other_benchmark")
-        for trait in CTC_TRAITS for method in ("aa", "other")
+        entry["indicator"]: (entry["task_type"], entry["method"])
+        for entry in naming
     }
     spec = factor_model.ctc_m1_spec(
-        indicators, reference_method="artificial_analysis")
+        indicators, reference_method="reference_benchmark")
+    by_task_type = {}
+    for entry in naming:
+        by_task_type.setdefault(entry["task_type"], []).append(
+            entry["indicator"])
     ctc_models = {
-        "trait_only": {
-            trait: [f"{trait}__aa", f"{trait}__other"]
-            for trait in CTC_TRAITS
-        },
+        "trait_only": by_task_type,
         "ctc_m1": {
             "model": spec.model,
             "cross_loadings": spec.cross_loadings,
@@ -1368,11 +1464,15 @@ def record_factor_model_shadow(population, home) -> dict:
     record["ctc_m1"] = {
         "reference_method": spec.reference_method,
         "traits": list(spec.traits),
+        "task_types": list(spec.traits),
         "methods": list(spec.methods),
         "identified": spec.identified,
         "identification_note": spec.identification_note,
         "rows": len(ctc_rows),
         "diagnostics": ctc_diagnostics,
+        "indicator_naming": naming,
+        "effects": factor_model.separate_effects(
+            ctc_record["models"]["ctc_m1"], spec.traits),
         "models": ctc_record["models"],
         "comparisons": ctc_record["comparisons"],
         "apa_tables": ctc_record["apa_tables"],

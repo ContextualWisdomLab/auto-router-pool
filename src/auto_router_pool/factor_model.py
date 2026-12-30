@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import platform
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -48,6 +49,54 @@ from scipy.stats import norm as _norm
 
 ESTIMATOR = "FIML (full-information maximum likelihood, multivariate normal)"
 MISSING_MECHANISMS = ("MCAR", "MAR", "MNAR")
+
+# Indicator naming rule: ``<task_type>_<benchmark>`` in snake_case, with the
+# benchmark version spelled out (``coding_frontier_code_2_0``,
+# ``agentic_terminal_bench_4_1``).  The name carries both effects the model
+# separates: the task-type (trait) factor the indicator loads on, and the
+# benchmark type whose procedure bundle is the method.  A name that hides
+# the benchmark (``code__other``) also hides that two different benchmarks
+# were pooled into one column.
+_SNAKE = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
+
+
+def indicator_name(task_type: str, benchmark: str) -> str:
+    """``<task_type>_<benchmark>`` snake_case indicator name, validated."""
+    name = f"{task_type}_{benchmark}"
+    if not _SNAKE.match(name):
+        raise FactorModelError(f"indicator_name_not_snake_case:{name}")
+    return name
+
+
+def separate_effects(fit, trait_factors: Sequence[str]) -> dict:
+    """Split a CTC(M-1) fit into task-type and benchmark-type effects.
+
+    Task-type effects are the trait loadings: how strongly each benchmark
+    indicator measures its task type.  Benchmark-type effects are the
+    method-factor cross-loadings: the shared deviation of the
+    non-reference benchmarks from the reference benchmark, per indicator.
+    Recording them apart keeps a benchmark-procedure effect from being
+    read as a task-ability effect.
+    """
+    traits = set(trait_factors)
+    task_type: dict[str, dict] = {}
+    benchmark_type: dict[str, dict] = {}
+    coefficients = fit["coefficients"] if isinstance(fit, Mapping) \
+        else fit.coefficients
+    for c in coefficients:
+        get = c.get if isinstance(c, Mapping) else (
+            lambda key, c=c: getattr(c, key))
+        entry = {
+            "loading": get("loading"),
+            "standardized_loading": get("standardized_loading"),
+            "observed": get("observed"),
+        }
+        if get("factor") in traits:
+            task_type.setdefault(get("factor"), {})[get("indicator")] = entry
+        elif get("factor").startswith("method:"):
+            benchmark_type[get("indicator")] = {
+                "method_factor": get("factor"), **entry}
+    return {"task_type": task_type, "benchmark_type": benchmark_type}
 
 
 class FactorModelError(ValueError):
