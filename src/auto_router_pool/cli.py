@@ -1035,8 +1035,13 @@ def _parse_iso_timestamp(value) -> datetime | None:
     return parsed
 
 
-def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None) -> dict[str, float]:
+def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None,
+                             unmapped_out: dict | None = None) -> dict[str, float]:
     """``{public group: 0.0}`` for every group a spend-log quota failure names.
+
+    The caller's ``calibration`` is read, never mutated: deployments that map
+    to no public group are reported through ``unmapped_out`` when the caller
+    supplies one, so recording them in the run report is the caller's choice.
 
     A failure is attributed to the deployment that ran out (``model_id``) and
     mapped to that deployment's public group through the registry, because a
@@ -1069,7 +1074,8 @@ def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None) 
             unmapped[str(identifier)] = count
         for group in groups:
             risk[group] = 0.0
-    calibration["quota_exhausted_unmapped"] = unmapped
+    if unmapped_out is not None:
+        unmapped_out.update(unmapped)
     return risk
 
 
@@ -2100,7 +2106,13 @@ def _run_locked(args, settings: Settings) -> int:
                 if item.get("deployment")
             }
             confirmed_purge_ids.update(deleted_ids)
-            fresh = litellm.get("/model/info")
+            try:
+                fresh = litellm.get("/model/info")
+            except (OSError, ValueError, TypeError):
+                # A malformed-JSON or transport failure on the re-read must
+                # not abort the refresh: the fallback below plans from the
+                # pre-delete snapshot minus the confirmed deletions.
+                fresh = None
             fresh_rows = fresh.get("data") if isinstance(fresh, dict) else None
             if (
                 isinstance(fresh, dict)
@@ -3023,7 +3035,11 @@ def _run_locked(args, settings: Settings) -> int:
     # role program buys only inside a cost tie, and the membership program
     # keeps off the general routers entirely. A group with no such failure has
     # no reading and is never punished for it.
-    provider_risk = provider_risk_from_quota(effort_calibration, rows, aliases=group_aliases)
+    quota_unmapped: dict = {}
+    provider_risk = provider_risk_from_quota(
+        effort_calibration, rows, aliases=group_aliases, unmapped_out=quota_unmapped,
+    )
+    effort_calibration["quota_exhausted_unmapped"] = quota_unmapped
     # Free deployments are governed by their unmeasured free quota. The free
     # set is read before the role program, not after it, so an unmeasured
     # free model cannot win every role at multiplier 1 and only then be

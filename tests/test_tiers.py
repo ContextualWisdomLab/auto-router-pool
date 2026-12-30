@@ -616,6 +616,20 @@ class RoutersTest(unittest.TestCase):
         }
         self.assertIn("kimi", security_members)
 
+    def test_top_gap_names_provider_risk_not_contract_rejection(self):
+        ladders = {"kimi": {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}}
+        gaps = []
+        kept = tiers._top(
+            ("premium",), {"premium": "kimi"}, ladders, None, None,
+            gaps=gaps, provider_risk={"kimi": 0.0}, risk_cap=0.0,
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(len(gaps), 1)
+        self.assertNotIn("contract_rejected", gaps[0])
+        self.assertEqual(gaps[0]["excluded"],
+                         [{"model": "kimi", "reasons": ["provider_risk_cap"]}])
+        self.assertNotIn("contract", gaps[0]["reason"])
+
     def test_micro_reinsertion_respects_the_provider_risk_cap(self):
         # ``--micro`` puts a model back into the light tier after the program
         # ran; the cap that kept it out of the program must keep it out here,

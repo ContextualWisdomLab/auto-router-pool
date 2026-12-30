@@ -227,6 +227,19 @@ class SetServersTest(unittest.TestCase):
             self.assertEqual(two.read_text(), "second")
             self.assertEqual(path.read_text(), "third")
 
+    def test_write_through_a_symlink_keeps_the_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "real-dynamic.yml"
+            target.write_text("first")
+            link = Path(directory) / "dynamic.yml"
+            link.symlink_to(target)
+            backup = headroom.write(link, "second")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), "second")
+            self.assertEqual(link.read_text(), "second")
+            self.assertEqual(backup.read_text(), "first")
+            self.assertEqual(backup.parent, target.parent)
+
     def test_an_added_server_must_answer_first(self):
         plan = headroom.plan_servers(headroom.set_servers(DYNAMIC, "headroom", LOCAL), "headroom",
                                      LOCAL + [REMOTE], fetch=fetcher({REMOTE: DOWN}))
@@ -517,6 +530,18 @@ class FetchHealthTest(unittest.TestCase):
         self.assertEqual(probe["status"], 302)
         self.assertFalse(headroom._healthy(probe))
         self.assertIn(redirecting, plan["refused"])
+
+
+    def test_a_truncated_response_is_reported_not_raised(self):
+        import http.client
+        with mock.patch.object(
+            headroom.urllib.request, "build_opener",
+            side_effect=http.client.IncompleteRead(b"partial"),
+        ):
+            probe = headroom.fetch_health("http://127.0.0.1:9")
+        self.assertIsNone(probe["status"])
+        self.assertEqual(probe["error"], "IncompleteRead")
+        self.assertFalse(headroom._healthy(probe))
 
 
 class DocsTest(unittest.TestCase):

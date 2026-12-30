@@ -89,7 +89,6 @@ PERMANENT_WORDS = (
 QUOTA_WORDS = (
     "5-hour usage limit",
     "quota will reset",
-    "you have reached your 5-hour usage limit",
 )
 
 
@@ -436,14 +435,20 @@ def tune(client, days: int = LOOKBACK_DAYS, max_pages: int = MAX_PAGES,
         # An incomplete failure read can hide a spent provider: say so instead
         # of presenting a short tally as the whole window.
         report["quota_evidence_error"] = quota_error
-    if not apply or not (changes or per_deployment) or proposal["skipped"]:
+    # ``insufficient_samples`` skips the router-wide settings, whose evidence
+    # is the traffic sample. The per-deployment quota patch rests on the
+    # separate failure-only read, so a quiet window must not block it.
+    if not apply or not (changes or per_deployment) or (
+        proposal["skipped"] and not per_deployment
+    ):
         report["applied"] = False
         return report
-    written = client.post("/config/update", {"router_settings": changes})
-    if written.get("error_status") is not None:
-        report.update(applied=False, error="update_failed",
-                      status=written["error_status"])
-        return report
+    if changes:
+        written = client.post("/config/update", {"router_settings": changes})
+        if written.get("error_status") is not None:
+            report.update(applied=False, error="update_failed",
+                          status=written["error_status"])
+            return report
     applied_per_deployment = {}
     for identifier, deployment_changes in per_deployment.items():
         result = client.patch(

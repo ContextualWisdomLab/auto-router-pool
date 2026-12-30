@@ -25,6 +25,7 @@ reported, not worked around.
 from __future__ import annotations
 
 import fcntl
+import http.client
 import ipaddress
 import json
 import os
@@ -232,7 +233,7 @@ def fetch_health(url: str, path: str = "/health", timeout: float = 10.0) -> dict
     except urllib.error.HTTPError as error:
         error.close()
         return {"status": error.code, "body": None, "error": f"http_{error.code}"}
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         return {"status": None, "body": None, "error": type(error).__name__}
     try:
         body = json.loads(raw)
@@ -318,6 +319,12 @@ def write(path: Path, text: str, now: datetime | None = None) -> Path:
     their own pre-change copy, because the older one may be the only record of the
     inventory before the first change.
     """
+    # A symlinked inventory (the Traefik file is often one) must stay a
+    # symlink: replacing the link itself with a plain file silently detaches
+    # the applied list from the file Traefik actually watches. Write through
+    # to the target, with the backup beside the target.
+    if path.is_symlink():
+        path = path.resolve()
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
     base = f"{path.name}.bak-headroom-{stamp}"
     backup = path.with_name(base)
