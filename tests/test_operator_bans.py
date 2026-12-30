@@ -169,18 +169,30 @@ def test_marker_is_set_before_block_so_block_fail_propagates():
     """If block POST fails after marker PATCH, the ValueError propagates."""
     rows = [row("alpha", "a")]
     class MarkerFirst(Client):
-        def post(self, path, body):
-            self.calls.append((path, body))
-            if path == "/model/block":
-                return {"error_status": 500, "message": "block failed"}
-            return super().post(path, body)
+        """Records whether the marker was already persisted when block ran.
+
+        The gateway state, not just call order, is what marker-first buys:
+        if the block POST fails, the deployment is left marked, so recovery
+        will not unblock it. A block attempted before the marker PATCH
+        would observe ``marker_seen_at_block`` as False here.
+        """
+        def __init__(self, rows):
+            super().__init__(rows)
+            self.marker_persisted = False
+            self.marker_seen_at_block = None
 
         def patch(self, path, body):
-            self.calls.append((path, body))
-            if path == "/model/a/update":
-                # Marker PATCH succeeds
-                return super().patch(path, body)
-            return super().patch(path, body)
+            result = super().patch(path, body)
+            if (body.get("model_info") or {}).get(operator_bans.MARKER):
+                self.marker_persisted = True
+            return result
+
+        def post(self, path, body):
+            if path == "/model/block":
+                self.marker_seen_at_block = self.marker_persisted
+                self.calls.append((path, body))
+                return {"error_status": 500, "message": "block failed"}
+            return super().post(path, body)
 
         def get(self, path):
             return {"data": json.loads(json.dumps(self.rows))}
@@ -192,8 +204,9 @@ def test_marker_is_set_before_block_so_block_fail_propagates():
     except ValueError:
         pass
 
-    # Verify marker was set before block: first call is marker PATCH
-    orders = [p for p, _ in client.calls]
-    assert "/model/a/update" in orders
-    assert "/model/block" in orders
-    assert orders.index("/model/a/update") < orders.index("/model/block")
+    # The marker PATCH landed before the block POST was attempted, exactly
+    # once each, and the failed block left the marker persisted.
+    assert [p for p, _ in client.calls] == ["/model/a/update", "/model/block"]
+    assert client.calls[0][1] == {"model_info": {operator_bans.MARKER: True}}
+    assert client.marker_seen_at_block is True
+    assert client.marker_persisted is True

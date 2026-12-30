@@ -234,6 +234,49 @@ class MaintenanceTest(unittest.TestCase):
                     self.assertEqual(client.get.call_count, 2)
 
 
+class AuditModeTest(unittest.TestCase):
+    def _run(self, argv):
+        rows = [{"model_name": "alpha",
+                 "model_info": {"id": "dep-a", "mode": "chat"}}]
+        receipt = {"totals": {"accounted": True}}
+        with TemporaryDirectory() as home:
+            settings = cli.Settings(home=Path(home), key="test")
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=mock.Mock()), \
+                    mock.patch.object(cli, "models", return_value=rows) as models, \
+                    mock.patch.object(cli.retirements, "current_aliases",
+                                      return_value={"alias-name"}), \
+                    mock.patch("auto_router_pool.audit.run",
+                               return_value=receipt) as audit_run, \
+                    mock.patch.object(cli, "prompt_cache_drop_pass") as upkeep, \
+                    redirect_stdout(io.StringIO()) as out:
+                code = cli.run(cli.parse_args(argv))
+        return code, json.loads(out.getvalue()), models, audit_run, upkeep, rows
+
+    def test_audit_alone_reads_rows_and_aliases_and_exits(self):
+        code, result, models, audit_run, upkeep, rows = self._run(["--audit"])
+        self.assertEqual(code, 0)
+        self.assertEqual(result, {"audit": {"totals": {"accounted": True}}})
+        models.assert_called_once()
+        audit_run.assert_called_once()
+        self.assertEqual(audit_run.call_args.args[0], rows)
+        self.assertEqual(audit_run.call_args.kwargs["aliases"], {"alias-name"})
+        upkeep.assert_not_called()
+
+    def test_audit_combined_with_upkeep_is_an_explicit_error(self):
+        # Both flags are terminal modes; the upkeep dispatch must not
+        # silently swallow the audit and exit 0.
+        for flag in ("--maintenance", "--sync-catalogs", "--health-report"):
+            with self.subTest(flag=flag):
+                code, result, models, audit_run, upkeep, _ = self._run(
+                    ["--audit", flag])
+                self.assertEqual(code, 1)
+                self.assertEqual(result["error"], "audit_conflicts_with_upkeep")
+                models.assert_not_called()
+                audit_run.assert_not_called()
+                upkeep.assert_not_called()
+
+
 class RetirementModeTest(unittest.TestCase):
     def test_the_mode_deletes_only_auto_registered_rows_past_their_date(self):
         with TemporaryDirectory() as home:

@@ -307,6 +307,34 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
         )
         self.assertIsNone(extra.choose_cliproxy_upstream(["other"]))
 
+    def test_a_tail_banned_upstream_yields_to_the_advertised_alternative(self):
+        # The planner refuses an upstream banned by its public tail (or the
+        # tail with a routing suffix stripped), not only by exact id. The
+        # chooser must apply the same matcher, or it hands the planner a
+        # banned upstream and the route plans nothing despite an advertised
+        # unbanned alternative.
+        upstreams = ["vendor/public-model", "vendor/other-model"]
+        for banned in ({"vendor/public-model"}, {"public-model"}):
+            with self.subTest(banned=banned):
+                self.assertEqual(
+                    extra.choose_cliproxy_upstream(upstreams, upstreams, banned=banned),
+                    "vendor/other-model",
+                )
+        suffixed = ["vendor/model-openrouter", "vendor/other-model"]
+        self.assertEqual(
+            extra.choose_cliproxy_upstream(suffixed, suffixed, banned={"model"}),
+            "vendor/other-model",
+        )
+        # A neighbour whose tail merely extends the banned name is not banned.
+        neighbour = ["vendor/public-model-extra", "vendor/other-model"]
+        self.assertEqual(
+            extra.choose_cliproxy_upstream(
+                neighbour, neighbour, banned={"public-model"}),
+            "vendor/public-model-extra",
+        )
+        self.assertIsNone(extra.choose_cliproxy_upstream(
+            upstreams, upstreams, banned={"public-model", "other-model"}))
+
     def test_plan_refuses_unconfigured_provider_and_transport(self):
         credentials = [{"credential_name": extra.CLIPROXY_CREDENTIAL}]
         self.assertEqual(

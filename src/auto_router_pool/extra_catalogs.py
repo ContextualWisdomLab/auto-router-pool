@@ -1003,16 +1003,17 @@ def _cliproxy_base_from_owned_route(row: dict) -> tuple[str, str] | None:
 def choose_cliproxy_upstream(found, upstreams=None, banned=None) -> str | None:
     """Choose the first operator-configured upstream that the proxy advertises.
 
-    Skips any upstream that appears in the banned set, so that a banned first
-    upstream does not block the entire route — an unbanned alternative will be
-    selected instead.
+    Skips any upstream the planner would refuse as banned -- the same
+    ``_model_banned`` matcher, so a ban on the public tail or its
+    routing-suffix-stripped form counts, not only an exact upstream id --
+    so that a banned first upstream does not block the entire route: an
+    advertised unbanned alternative will be selected instead.
     """
     if upstreams is None:
         _, upstreams, _, _ = _cliproxy_settings()
     present = set(found)
-    banned_set = set(banned or ())
     for identifier in upstreams:
-        if identifier in present and identifier not in banned_set:
+        if identifier in present and not _model_banned(banned, identifier):
             return identifier
     return None
 
