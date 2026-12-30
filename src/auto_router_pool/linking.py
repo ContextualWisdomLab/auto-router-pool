@@ -148,8 +148,8 @@ def aa_evidence(rows: list[dict], cache: dict,
     index scale. That link is derived from the fixed population pinned in
     the evidence file (``fixed_reference`` and ``fixed_distributions``,
     from ``load_pinned_population``) so adding a model to the cache cannot
-    move an existing linked value. With a pinned reference but a missing
-    or malformed task-distribution pin there is no live fallback either:
+    move an existing linked value. With either pin present but the other
+    missing or malformed there is no live fallback for the missing side:
     a composite-less group keeps a ``None`` value rather than a linked
     value rebuilt from the growing cache. Only with no pin at all does
     it fall back to the live cache, the same fallback a malformed pin
@@ -181,7 +181,10 @@ def aa_evidence(rows: list[dict], cache: dict,
             distributions.setdefault(task, []).append(score)
     for values in distributions.values():
         values.sort()
+    # The reference side mirrors the distribution side: a task pin with
+    # no reference pin must not link against the live reference either.
     reference = (sorted(fixed_reference) if fixed_reference is not None
+                 else [] if fixed_distributions is not None
                  else aa_reference(cache))
     evidence: dict[str, dict] = {}
     for row in rows:
@@ -292,10 +295,10 @@ def load_pinned_population(
     """``(reference, task_distributions)`` pinned in the evidence file.
 
     Either element is None when the file or that part of the pin is
-    absent or malformed. With no reference pin the caller falls back to
-    the live cache, as ``load_external_evidence`` does; with a reference
-    pin but no task-distribution pin, ``aa_evidence`` makes no linked
-    value instead of rebuilding distributions from the live cache.
+    absent or malformed. With neither pin the caller falls back to the
+    live cache, as ``load_external_evidence`` does; with only one pin,
+    ``aa_evidence`` makes no linked value instead of rebuilding the
+    missing side from the live cache.
     """
     try:
         payload = json.loads(path.read_text())

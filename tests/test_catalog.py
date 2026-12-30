@@ -1014,6 +1014,34 @@ class RemovalTest(unittest.TestCase):
             self.assertEqual(catalog.load_removed(home), {})
             self.assertIn("id-gone", catalog.load_pending_removals(home))
 
+    def test_sync_unconfirmed_route_blocks_ledger_for_the_model(self):
+        # One route of the model is confirmed removed and another route's
+        # readback was unavailable: the model must not enter the ledger
+        # on the confirmed route alone, or discovery excludes the group
+        # while the unconfirmed route may still be registered.
+        actions = [
+            {"model": "gone", "action": "removed",
+             "route": "openai/gone-a"},
+            {"model": "gone", "action": "removed",
+             "detail": "remove_readback_unavailable",
+             "route": "openai/gone-b"},
+            {"model": "other", "action": "removed",
+             "route": "openai/other"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=(set(), {})), \
+                    mock.patch.object(catalog, "apply_plan",
+                                      return_value=actions), \
+                    mock.patch.object(catalog, "probe_missing_capabilities",
+                                      return_value=[]):
+                report = catalog.sync(FakeClient(), [], home, apply=True)
+            self.assertEqual(report["removed"], ["other"])
+            ledger = catalog.load_removed(home)
+            self.assertNotIn("gone", ledger)
+            self.assertIn("other", ledger)
+
     def test_a_corrupt_removal_journal_is_not_reported_as_a_catalogue_outage(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

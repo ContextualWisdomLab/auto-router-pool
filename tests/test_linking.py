@@ -262,6 +262,24 @@ class FixedReferencePopulationTest(unittest.TestCase):
         self.assertAlmostEqual(unpinned["value"], 35.0)
         self.assertTrue(unpinned["linked"])
 
+    def test_task_pin_without_reference_pin_does_not_use_live_reference(self):
+        # Symmetric case: task distributions are pinned but the reference
+        # pin is absent or malformed. Linking against the live reference
+        # would move the value as the cache grows, so no value is made.
+        cache = {
+            f"m{i}": {"variants": {"v": {"index": float(i * 10),
+                                         "tasks": {"gpqa": float(i * 10)}}}}
+            for i in range(1, 7)
+        }
+        cache["target"] = {"variants": {"v": {"tasks": {"gpqa": 35.0}}}}
+        rows = [{"model_name": "target"}]
+        pinned = linking.aa_evidence(
+            rows, cache, fixed_reference=None,
+            fixed_distributions={"gpqa": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]},
+        )["target"]
+        self.assertIsNone(pinned["value"])
+        self.assertFalse(pinned["linked"])
+
     def test_pinned_task_distributions_parse_and_reject_malformed(self):
         payload = {"reference_population": {
             "values": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
