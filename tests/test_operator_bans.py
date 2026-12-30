@@ -60,6 +60,30 @@ def test_preview_does_not_write():
     operator_bans.enforce(client, rows, {"alpha"}, apply=False)
     assert client.calls == [] and rows[0]["model_info"]["blocked"] is False
 
+
+def test_preview_plans_the_ban_without_mutating_the_caller():
+    rows = [row("alpha", "a"), row("beta", "b")]
+    client = Registry(rows)
+    planned = operator_bans.enforce(client, rows, {"alpha"}, apply=False)
+    # The planning view excludes the banned deployment...
+    assert planned[0]["model_info"]["blocked"] is True
+    assert planned[0]["model_info"][operator_bans.MARKER] is True
+    assert planned[1]["model_info"]["blocked"] is False
+    # ...while the caller's rows are untouched, so a later apply on them
+    # still sends the real block call instead of skipping it.
+    assert rows[0]["model_info"]["blocked"] is False
+    assert operator_bans.MARKER not in rows[0]["model_info"]
+    operator_bans.enforce(client, rows, {"alpha"}, apply=True)
+    assert [c[1]["model_id"] for c in client.calls if c[0] == "/model/block"] == ["a"]
+
+
+def test_cursor_upstream_identity_matches_a_ban():
+    rows = [{"model_name": "grok-4.6", "model_info": {
+        "id": "a", "cursor_chat_identity": "cursor-grok-4.6|grok-4.6"}}]
+    assert operator_bans.matching(rows, {"cursor-grok-4.6"}) == rows
+    assert operator_bans.matching(rows, {"grok-4.6"}) == rows
+    assert operator_bans.matching(rows, {"cursor-other"}) == []
+
 def test_readback_requires_every_expected_deployment_and_marker():
     rows = [row("alpha", "a"), row("alpha", "b")]
     class Partial(Client):

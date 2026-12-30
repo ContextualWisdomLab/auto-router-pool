@@ -26,6 +26,41 @@ PRICES = {
 }
 
 
+class UpstreamBanTest(unittest.TestCase):
+    def rows(self):
+        banned = row("gpt-6-luna")
+        banned["model_info"]["id"] = "dep-banned"
+        banned["model_info"]["lmstudio_model_id"] = "org/denied"
+        allowed = row("gemini-3.8-flash")
+        allowed["model_info"]["id"] = "dep-allowed"
+        return [banned, allowed]
+
+    def test_an_upstream_banned_group_is_not_the_terminal(self):
+        # gpt-6-luna is the cheapest candidate; only the upstream ban
+        # removes it, since its public name is not banned.
+        result = live.sanitize(
+            self.rows(), {"fallbacks": []}, PRICES,
+            banned=frozenset({"org/denied"}),
+        )
+        self.assertEqual(result["terminal"], "gemini-3.8-flash")
+        self.assertNotIn(
+            "gpt-6-luna",
+            {t for chain in result["fallbacks"] for t in chain.values() for t in t},
+        )
+
+    def test_a_group_with_an_allowed_deployment_stays_selectable(self):
+        rows = self.rows()
+        sibling = row("gpt-6-luna")
+        sibling["model_info"]["id"] = "dep-sibling"
+        rows.append(sibling)
+        result = live.sanitize(
+            rows, {"fallbacks": []}, PRICES, banned=frozenset({"org/denied"}),
+        )
+        self.assertEqual(result["terminal"], "gpt-6-luna")
+        # The caller's rows are not mutated by the planning view.
+        self.assertFalse(rows[0]["model_info"]["blocked"])
+
+
 class FamilyTest(unittest.TestCase):
     def test_prefixes(self):
         self.assertEqual(live.family("gpt-6-luna"), "openai")

@@ -1519,6 +1519,10 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh()
         self.assertEqual((code, output["result"]), (0, "preview"))
         self.assertEqual((writes, self.patch_count), ([], 0))
+        # The preview plan itself excludes the banned model, as apply would.
+        routed = self.routed(output)
+        self.assertNotIn("pool-budget", routed["tiers"])
+        self.assertNotIn("pool-budget", (routed["default"], routed["classifier"]))
 
     def test_a_malformed_ban_list_stops_the_refresh_before_any_write(self):
         for banned in ({"models": "pool-budget"}, [" pool-budget"], {"models": [], "x": 1}):
@@ -1541,7 +1545,7 @@ class RefreshTest(unittest.TestCase):
         # Malformed: neither a list nor a dict with only a "models" key.
         writes = self.ban_gateway({"invalid": True})
         code, output = self.refresh("--sync-catalogs", "--apply", "--prefix", "pool-")
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 1)
         self.assertIn("operator_bans_unreadable", output.get("error", ""))
         self.assertEqual((writes, self.patch_count), ([], 0))
 

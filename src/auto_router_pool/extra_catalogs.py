@@ -2569,7 +2569,8 @@ def plan_credential_models(
         if not credential_model_eligible(uid, mode, retired, all_ids, provider=provider):
             continue
         tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
-        if uid in manual_ids or uid in banned or tail in banned:
+        if (uid in manual_ids or operator_bans.upstream_banned(banned, uid)
+                or tail in banned):
             continue
         seen_ids.add(uid)
         tail_stems.setdefault(tail, set()).add(uid.split(":", 1)[0])

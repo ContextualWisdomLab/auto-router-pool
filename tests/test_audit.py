@@ -232,6 +232,25 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(deployment["tools"], "unknown")
         self.assertIn("/v1/chat/completions", deployment["operations"])
 
+    def test_evidence_preserves_image_input_evidence(self):
+        rows = [row("alpha", "dep-a", supports_vision=True,
+                    supported_parameters=["image"])]
+        receipt = audit.run(rows, declared_only=True)
+        deployment = audit.evidence(receipt)["alpha"]["deployments"][0]
+        self.assertTrue(deployment["vision"])
+        self.assertEqual(deployment["input"], "supported")
+        from auto_router_pool import contracts
+        self.assertEqual(
+            contracts.verdict(
+                contracts.text(vision=True, input=contracts.IMAGE),
+                audit.evidence(receipt)["alpha"]),
+            [])
+        # A row without the explicit token stays unknown through the audit.
+        receipt = audit.run(
+            [row("alpha", "dep-a", supports_vision=True)], declared_only=True)
+        deployment = audit.evidence(receipt)["alpha"]["deployments"][0]
+        self.assertEqual(deployment["input"], "unknown")
+
     def test_verified_cell_is_the_only_source_of_tool_support(self):
         gateway = FakeGateway({
             ("dep-a", "/v1/chat/completions"): {

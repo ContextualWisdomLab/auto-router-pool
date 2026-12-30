@@ -67,13 +67,35 @@ class OutputContractTest(unittest.TestCase):
     def test_vision_contract_rejects_chat_only_deployment(self):
         inventory = contracts.inventory([row("plain", "chat-1")])
         reasons = contracts.verdict(contracts.text(vision=True), inventory["plain"])
-        self.assertEqual(reasons, ["vision_unsupported:chat-1"])
+        self.assertEqual(
+            reasons, ["vision_unsupported:chat-1", "input_unknown:chat-1"])
 
     def test_vision_contract_accepts_vision_deployment(self):
         inventory = contracts.inventory([
-            row("vision", "chat-1", supports_vision=True),
+            row("vision", "chat-1", supports_vision=True,
+                supported_parameters=["image"]),
         ])
         self.assertEqual(contracts.verdict(contracts.text(vision=True), inventory["vision"]), [])
+
+    def test_vision_contract_rejects_supports_vision_without_image_input(self):
+        # The production vision tier is contracts.text(vision=True); the older
+        # flag alone must not qualify a deployment for image-input work.
+        inventory = contracts.inventory([
+            row("vision", "chat-1", supports_vision=True),
+        ])
+        reasons = contracts.verdict(contracts.text(vision=True), inventory["vision"])
+        self.assertEqual(reasons, ["input_unknown:chat-1"])
+
+    def test_missing_input_evidence_is_unknown_not_a_pass(self):
+        evidence = {"deployments": [{
+            "deployment": "chat-1", "blocked": False, "vision": True,
+            "operations": {contracts.CHAT: {"output": "text", "conflict": False}},
+            "tools": "unknown",
+        }]}
+        for contract in (contracts.text(input=contracts.IMAGE),
+                         contracts.text(vision=True)):
+            self.assertEqual(
+                contracts.verdict(contract, evidence), ["input_unknown:chat-1"])
 
     def test_an_ambiguous_chat_output_is_not_a_text_deployment(self):
         inventory = contracts.inventory([

@@ -351,11 +351,14 @@ def verdict(contract: dict | None, evidence: dict | None) -> list[str] | None:
             reasons.append(
                 "reasoning_%s:%s" % (item.get("reasoning") or UNKNOWN, identifier),
             )
-        if contract.get("input") == IMAGE:
+        if contract.get("input") == IMAGE or contract.get("vision") is True:
+            # A vision tier routes image input, so the older ``supports_vision``
+            # flag alone never qualifies a deployment: explicit image-input
+            # evidence is required, and a missing field is unknown, not a pass.
             item_input = item.get("input")
             if item_input == UNSUPPORTED:
                 reasons.append(f"input_unsupported:{identifier}")
-            elif item_input == UNKNOWN:
+            elif item_input != SUPPORTED:
                 reasons.append(f"input_unknown:{identifier}")
         if (
             contract["tools"] == TOOLS_REQUIRED

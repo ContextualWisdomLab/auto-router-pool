@@ -1268,6 +1268,24 @@ class UnusedCredentialsTest(unittest.TestCase):
         self.assertEqual(result[0][0], "create")
         self.assertNotIn(result[0][1]["model_name"], names)
 
+    def test_a_tagged_upstream_ban_blocks_the_credential_plan(self):
+        # Ban ``model:free`` names the tagged tail of ``org/model:free``;
+        # the tag-stripped public name ``model`` is not itself banned, so
+        # only the upstream matcher can refuse the registration.
+        for banned in ({"model:free"}, {"org/model:free"}, {"model"}):
+            planned = extra.plan_credential_models(
+                "cred", "openai", "https://example.test/v1",
+                [{"id": "org/model:free", "mode": "chat"}], [],
+                banned=banned,
+            )
+            self.assertEqual(planned, [], banned)
+        planned = extra.plan_credential_models(
+            "cred", "openai", "https://example.test/v1",
+            [{"id": "org/model:free", "mode": "chat"}], [],
+            banned={"other:free"},
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])
+
     def test_credential_plan_is_not_blocked_by_the_whole_registry_size(self):
         unrelated = [
             {"model_name": f"m{i}", "litellm_params": {}, "model_info": {}}

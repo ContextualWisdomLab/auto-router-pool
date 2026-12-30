@@ -1306,9 +1306,10 @@ def _run_locked(args, settings: Settings) -> int:
     # Enforce before discovery or any registration write; preview only reports.
     try:
         if banned_models:
-            enforced_rows = operator_bans.enforce(litellm, rows, banned_models, apply=args.apply)
-            if args.apply:
-                rows = enforced_rows
+            # Applied rows are the readback; preview rows are the planning
+            # view with banned deployments marked blocked. Either way the
+            # plan below must not select a banned model.
+            rows = operator_bans.enforce(litellm, rows, banned_models, apply=args.apply)
             clock.mark("operator_bans")
     except ValueError as error:
         print(json.dumps({"error": "operator_bans_failed", "detail": str(error)[:200]}))
