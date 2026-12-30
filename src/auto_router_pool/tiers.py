@@ -1866,13 +1866,26 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     if micro and light in out:
         # The provider-risk cap applies to a micro insertion exactly as it does
         # to the program's own members; the security router is exempt.
-        chosen = [
-            model for model in micro
-            if model not in dict(out[light])
-            and not risk_capped(model, tier_risk, risk_cap)
-            and not quota_banned(model, quota)
-        ]
-        out[light] = [(model, "low") for model in chosen] + out[light]
+        # The micro seed names the light band, not a solved rung: a
+        # group that does not accept low (gpt-5.6-luna accepts
+        # none/medium/high/xhigh) serves at the highest accepted rung
+        # at or below the band, or is not seeded. Seeding it at low
+        # verbatim made the writer refuse auto and auto-classify with
+        # unsupported_solved_effort on 2026-12-30, so no tier update
+        # published for either router.
+        chosen = []
+        for model in micro:
+            if (
+                model in dict(out[light])
+                or risk_capped(model, tier_risk, risk_cap)
+                or quota_banned(model, quota)
+            ):
+                continue
+            effort = _supported_band(model, "low", effort_support)
+            if effort is None and (effort_support or {}).get(model) is not None:
+                continue
+            chosen.append((model, effort))
+        out[light] = chosen + out[light]
     return out
 
 

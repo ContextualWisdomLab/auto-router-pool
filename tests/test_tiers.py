@@ -638,6 +638,35 @@ class RoutersTest(unittest.TestCase):
             }
             self.assertNotIn("kimi", published, router)
 
+    def test_micro_reinsertion_respects_supported_efforts(self):
+        # 2026-12-30: the micro seed put gpt-5.6-luna into the light
+        # tier at low, a rung its deployments do not accept
+        # (none/medium/high/xhigh), and the writer refused auto and
+        # auto-classify. The seed serves at the highest accepted rung
+        # at or below the band; a group accepting nothing at or below
+        # low is not seeded.
+        ladders = {"sol": {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}}
+        routers = tiers.routers(
+            "sol", "sol", "sol", "sol", ("luna", "high-only"),
+            ladders=ladders,
+            floors={"budget": 40.0, "primary": 40.0, "premium": 40.0},
+            band=3.0,
+            effort_support={
+                "luna": {"none", "medium", "high", "xhigh"},
+                "high-only": {"high"},
+            },
+        )
+        for router in ("auto", "auto-classify"):
+            entries = [
+                entry
+                for tier_entries in routers[router].values()
+                for entry in tier_entries
+            ]
+            self.assertIn(("luna", "none"), entries, router)
+            self.assertNotIn(("luna", "low"), entries, router)
+            self.assertNotIn(
+                "high-only", [model for model, _ in entries], router)
+
     def test_provider_risk_with_no_weak_model_changes_nothing(self):
         ladders = {
             name: {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}
