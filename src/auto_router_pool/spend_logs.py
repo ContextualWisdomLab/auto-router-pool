@@ -571,7 +571,7 @@ sql = (
     'FROM "LiteLLM_SpendLogs" '
     'WHERE "startTime" AT TIME ZONE $$UTC$$ >= '
     "CURRENT_TIMESTAMP - make_interval(days => %s) "
-    "AND status = 'success' "
+    "AND status IN ('success', 'successful') "
     "AND model_group IS NOT NULL AND model_group <> '' "
     "GROUP BY model_group"
 )

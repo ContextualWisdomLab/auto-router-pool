@@ -742,8 +742,6 @@ class MainEvidenceHomeTest(unittest.TestCase):
             self.assertEqual(report["terminal"], "gemini-3.8-flash")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TerminalEvidenceTest(unittest.TestCase):
@@ -933,3 +931,6 @@ class MainRunawayEvidenceTest(unittest.TestCase):
             self.assertEqual(posts, [])
             self.assertEqual(json.loads(stdout.getvalue())["error"],
                              "spend_logs_unreadable")
+
+if __name__ == "__main__":
+    unittest.main()
