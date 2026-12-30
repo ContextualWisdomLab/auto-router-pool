@@ -8,7 +8,8 @@ There is exactly one quantity the pool minimises, and it has one unit:
                          / success_rate[c]
 
 A dollar is a dollar: the three bills are summed because they are the same unit,
-and dividing by the measured success rate is how a retried request is charged.
+and the retry bill (this rung's own price, or the escalation target's when
+one is measured) is charged through the measured success rate.
 Nothing else enters the objective, so there is no stage order, no weight vector
 and no tie-break sequence in which a quality point is traded for a price by
 being asked a second time.
@@ -75,6 +76,13 @@ class Goal:
     in_usd: list = field(default_factory=list)
     reason_usd: list = field(default_factory=list)
     out_usd: list = field(default_factory=list)
+    # Expected USD of the escalation target for each candidate: the promoted
+    # band the router sends a failed request to. A failed request is not
+    # retried on the same rung -- the decision layer promotes one measured
+    # band above it, so the retry is billed at the target's
+    # price, not this rung's. An empty column keeps the legacy semantics
+    # (the retry is charged on this rung itself).
+    escalation_usd: list = field(default_factory=list)
     success: list = field(default_factory=list)
     dims: dict = field(default_factory=dict)
     floors: dict = field(default_factory=dict)
@@ -134,6 +142,22 @@ class Goal:
             if len(values) < size:
                 values.extend([0.0] * (size - len(values)))
             setattr(self, name, values[:size])
+        if not self.escalation_usd:
+            # An absent column is the caller's explicit choice of legacy
+            # semantics; padding it to zeros would read as "a failed request
+            # escalates for free".
+            self.escalation_usd = []
+        else:
+            values = [float(value) for value in self.escalation_usd]
+            if len(values) < size:
+                # A rung with no strictly stronger sibling is retried on
+                # itself: the target's price is this rung's own bill.
+                values.extend([0.0] * (size - len(values)))
+                values = [
+                    own if not value else value
+                    for value, own in zip(values, self.run_usd())
+                ]
+            self.escalation_usd = values[:size]
         success = [float(value) if value else 1.0 for value in self.success]
         if len(success) < size:
             success.extend([1.0] * (size - len(success)))
@@ -243,9 +267,21 @@ class Goal:
         ]
 
     def expected(self) -> list[float]:
-        """USD per answered request: run bill divided by measured success rate."""
+        """USD per answered request: run bill plus the measured retry bill.
+
+        Without an escalation column the retry is charged on this rung
+        itself (the legacy ``run / success`` form). With one, a failed
+        request is promoted to the band the decision layer actually sends
+        it to, so the expected cost of the rung is its own bill plus the
+        failure share times the escalation target's bill.
+        """
+        run = self.run_usd()
+        if not self.escalation_usd:
+            return [run[index] / self.success[index]
+                    for index in range(len(self.names))]
         return [
-            self.run_usd()[index] / self.success[index]
+            run[index]
+            + (1.0 - self.success[index]) * self.escalation_usd[index]
             for index in range(len(self.names))
         ]
 

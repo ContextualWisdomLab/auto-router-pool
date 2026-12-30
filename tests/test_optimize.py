@@ -1,3 +1,4 @@
+import typing
 import unittest
 from unittest import mock
 
@@ -576,3 +577,82 @@ class SplitCostTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExpectedWithEscalationTest(unittest.TestCase):
+    """A failed request is billed at the band the decision layer promotes it to."""
+
+    def test_without_escalation_column_the_legacy_form_is_kept(self):
+        target = goal(success=[0.5])
+        self.assertEqual(target.expected(), [4.0])
+
+    def test_failure_is_billed_at_the_escalation_target_not_the_failed_rung(self):
+        target = goal(
+            names=["cheap", "strong"],
+            in_usd=[1.0, 4.0],
+            out_usd=[1.0, 4.0],
+            success=[0.5, 1.0],
+            dims={"intel": [40.0, 60.0]},
+            escalation_usd=[8.0, 8.0],
+        )
+        # cheap: 2.0 own bill + 0.5 failure share * 8.0 target bill = 6.0.
+        # The legacy form would read 4.0 -- it prices the retry as a re-run
+        # on the failed rung, which underprices the dearer promotion.
+        self.assertEqual(target.expected(), [6.0, 8.0])
+
+    def test_a_rung_without_a_stronger_sibling_is_its_own_target(self):
+        target = goal(
+            names=["top"],
+            in_usd=[1.0],
+            out_usd=[1.0],
+            success=[0.5],
+            dims={"intel": [90.0]},
+            escalation_usd=[5.0],
+        )
+        self.assertEqual(target.expected(), [2.0 + 0.5 * 5.0])
+
+    def test_a_missing_target_cell_falls_back_to_the_rungs_own_bill(self):
+        target = goal(
+            names=["a", "b"],
+            in_usd=[1.0, 2.0],
+            out_usd=[1.0, 2.0],
+            success=[0.5, 0.5],
+            dims={"intel": [40.0, 60.0]},
+            escalation_usd=[10.0],
+        )
+        # b's cell was padded, so its target is its own bill (4.0).
+        self.assertEqual(target.expected(), [2.0 + 0.5 * 10.0, 4.0 + 0.5 * 4.0])
+
+
+class EscalationTargetSelectionTest(unittest.TestCase):
+    """``assign.escalation_targets`` reads the measured ladder, not an order."""
+
+    MIX: typing.ClassVar[dict] = {"in": 1.0, "out": 1.0}
+
+    def test_the_cheapest_rung_strictly_above_is_the_target(self):
+        candidates = [
+            ("low", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0}),
+            ("high", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
+            ("strong", {"dims": {"intel": 80.0}, "in": 3.0, "out": 3.0}),
+        ]
+        targets = assign.escalation_targets(candidates, ("intel",), {"intel": 1.0}, mix=self.MIX)
+        # low escalates to strong (cheaper than high at the same strength),
+        # high escalates to strong, strong has nothing above it.
+        self.assertEqual(targets, [0.002, 0.006, 0.006])
+
+    def test_a_dominated_or_equal_rung_is_not_a_target(self):
+        candidates = [
+            ("mid", {"dims": {"intel": 50.0}, "in": 1.0, "out": 1.0}),
+            ("same", {"dims": {"intel": 50.0}, "in": 0.5, "out": 0.5}),
+        ]
+        targets = assign.escalation_targets(candidates, ("intel",), {"intel": 1.0}, mix=self.MIX)
+        self.assertEqual(targets, [0.002, 0.001])
+
+    def test_one_resolution_step_is_required_on_at_least_one_construct(self):
+        candidates = [
+            ("a", {"dims": {"code": 50.0, "reason": 50.0}, "in": 1.0, "out": 1.0}),
+            ("b", {"dims": {"code": 50.4, "reason": 50.0}, "in": 2.0, "out": 2.0}),
+        ]
+        # 0.4 is inside the measured resolution, so b does not measure above a.
+        targets = assign.escalation_targets(candidates, ("code", "reason"), {"code": 0.5, "reason": 0.5}, mix=self.MIX)
+        self.assertEqual(targets, [0.002, 0.004])
