@@ -822,7 +822,9 @@ A role is not chosen by a sequence of rankings. There is exactly one quantity
 the pool minimises, and it has one unit:
 
 ```
-minimise   sum over roles of calls[role] * (input + reasoning + output USD) / success
+minimise   sum over roles of calls[role] * expected USD per answered request
+expected USD[c] = run[c] + (1 - success_rate[c]) * escalation_target[c]
+                 (legacy form without an escalation column: run[c] / success_rate[c])
 s.t.       one candidate per role
            a model holds only one role
            every role's quality vector          one row per construct
@@ -831,6 +833,13 @@ s.t.       one candidate per role
            an incumbent keeps its role only at the same minimum cost
            (a pin inside the optimal set, never a pre-filter)
 ```
+
+`run[c]` is the sum of the input, reasoning and visible-output bills.
+`escalation_target[c]` is the bill of the band a failed request on `c` is
+promoted to -- the cheapest rung measuring strictly above `c` by the roster's
+own per-construct resolution, or `c`'s own bill when nothing measures above
+it. A request that fails is priced at the band the decision layer actually
+moves it to, not re-served on the failed rung.
 
 The three bills are summed because they are the same unit, and they are still
 reported separately. Quality never enters the objective, so it can never be
