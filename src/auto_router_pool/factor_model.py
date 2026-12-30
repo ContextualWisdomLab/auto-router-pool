@@ -585,8 +585,27 @@ def fit_factor_model(
             theta0.append(math.log(0.36 * variances[j]))
         else:
             theta0.append(math.atanh(0.5))
-    theta, ll, converged = _fit_spec(
-        spec, data, patterns, np.asarray(theta0, float))
+    # Multi-start over the cross-loading scale: with a method factor the
+    # likelihood has local optima where the method factor absorbs a trait
+    # (a nested CTC(M-1) fit then reports a worse log-likelihood than the
+    # trait-only model it contains, which is arithmetically impossible at
+    # the optimum).  Starting cross-loadings at 0, 0.3, and 0.8 of the
+    # indicator SD and keeping the best log-likelihood removes that
+    # artefact; the trait-only start is the nested model itself.
+    starts = []
+    for cross_scale in (0.0, 0.3, 0.8):
+        start = []
+        for name, value in zip(spec.names, theta0):
+            if name.startswith("cross_loading:"):
+                base = name.partition(":")[2].split("|")[0]
+                start.append(cross_scale * math.sqrt(
+                    variances[spec.indicators.index(base)]))
+            else:
+                start.append(value)
+        starts.append(np.asarray(start, float))
+    theta, ll, converged = max(
+        (_fit_spec(spec, data, patterns, start) for start in starts),
+        key=lambda fitted: fitted[1])
     lam, nu, psi, phi = spec.unpack(theta)
     mu, sigma = spec.implied(theta)
     row_ll = _row_log_likelihoods(data, mu, sigma, patterns)
@@ -606,7 +625,7 @@ def fit_factor_model(
         factor = spec.indicator_factor[name]
         loading = float(lam[j, spec.factors.index(factor)])
         residual = float(psi[j])
-        total_var = loading ** 2 + residual
+        total_var = float(sigma[j, j])
         fixed = None
         if factor in spec.single:
             fixed = (
@@ -772,6 +791,9 @@ def _srmr(data: np.ndarray, sigma: np.ndarray) -> float | None:
         for b in range(a + 1):
             both = ~np.isnan(data[:, a]) & ~np.isnan(data[:, b])
             if both.sum() < 3:
+                continue
+            if np.var(data[both, a], ddof=1) <= 0 or (
+                    a != b and np.var(data[both, b], ddof=1) <= 0):
                 continue
             if a == b:
                 residual = (np.var(data[both, a], ddof=1) - sigma[a, a]) / sigma[a, a]
