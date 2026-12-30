@@ -14,6 +14,13 @@ because the resort must answer whatever request reaches it (ADR 0029). When
 no measured candidate exists the write is refused, fail-closed, rather than
 ending every chain on an unmeasured model. Media families keep their own
 eligibility: AA constructs are text constructs.
+
+Measured evidence is not enough on its own. A group whose recent successful
+traffic shows the reasoning-runaway shape -- output consumed entirely by
+reasoning, or piling up exactly on a completion cap -- is disqualified as
+the chat resort and as a non-member chat hop however strong its constructs
+are (ADR 0039). The caller supplies per-group SpendLogs counts; no counts
+supplied qualifies nobody, the same fail-closed shape as ``measured``.
 """
 from __future__ import annotations
 
@@ -34,6 +41,20 @@ from .operator_bans import MARKER
 from .pool import MIN_INPUT_TOKENS, row_kind
 
 MAX_TERMINAL_PROBES = 12
+
+# Reasoning-runaway disqualification (ADR 0039). The window matches the
+# spend-log reads elsewhere in the package and is short enough that a
+# group which stops looping requalifies within a week. The ceiling is
+# 0.5% of successful rows: on 2026-12-30 the incident group ran
+# 79/3,772 = 2.09% over 7 days while the next real group ran
+# 1/510 = 0.20%, so the ceiling sits in a tenfold gap and means at most
+# one runaway in every 200 calls the resort answers. The minimum sample
+# plus the Wilson lower bound keep a small-sample blip (1/100 = 1.00%
+# raw) from disqualifying anyone: the bound, not the raw rate, must
+# clear the ceiling.
+RUNAWAY_WINDOW_DAYS = 7
+RUNAWAY_RATE_CEILING = 0.005
+RUNAWAY_MIN_SAMPLE = 200
 
 FAMILIES = (("gpt-", "openai"), ("claude-", "anthropic"),
             ("gemini-", "gemini"), ("grok-", "xai"))
@@ -363,6 +384,49 @@ def _evidence_ok(measured, name: str, floor: float | None = None) -> bool:
     return isinstance(value, (int, float)) and value >= floor
 
 
+def _wilson_lower_bound(successes: int, total: int, z: float = 1.96) -> float:
+    """95% Wilson score lower bound for a binomial rate."""
+    if total <= 0:
+        return 0.0
+    rate = successes / total
+    denominator = 1 + z * z / total
+    centre = rate + z * z / (2 * total)
+    margin = z * ((rate * (1 - rate) + z * z / (4 * total)) / total) ** 0.5
+    return max(0.0, (centre - margin) / denominator)
+
+
+def runaway_exclusions(runaway) -> dict[str, dict]:
+    """Groups disqualified by observed runaway rate, with the facts.
+
+    ``runaway`` maps group to ``{"n": successful rows, "runaway": rows
+    matching spend_logs.is_runaway_row}`` over RUNAWAY_WINDOW_DAYS. A
+    group is excluded only when the sample is at least
+    RUNAWAY_MIN_SAMPLE and the Wilson lower bound of its rate clears
+    RUNAWAY_RATE_CEILING, so exclusion is a measured fact about the
+    group, not a small-sample accident. A group with no rows is not
+    excluded: qualification comes from construct evidence, and this
+    gate only removes groups observed failing. ``None`` (no read)
+    excludes nobody here; callers fail closed on ``None`` itself.
+    """
+    excluded = {}
+    for name, counts in (runaway or {}).items():
+        if not isinstance(counts, Mapping):
+            continue
+        total = int(counts.get("n") or 0)
+        hits = int(counts.get("runaway") or 0)
+        if total < RUNAWAY_MIN_SAMPLE or hits <= 0:
+            continue
+        lower = _wilson_lower_bound(hits, total)
+        if lower > RUNAWAY_RATE_CEILING:
+            excluded[str(name)] = {
+                "n": total,
+                "runaway": hits,
+                "rate": hits / total,
+                "lower_bound": lower,
+            }
+    return excluded
+
+
 def choose_terminal(
     rows: list[dict],
     prices: dict,
@@ -374,6 +438,7 @@ def choose_terminal(
     banned: AbstractSet[str] = frozenset(),
     measured=None,
     quality_floor: float | None = None,
+    runaway=None,
 ) -> tuple[str | None, dict]:
     """Pick the last-resort model of one family, with the facts behind it.
 
@@ -384,18 +449,26 @@ def choose_terminal(
     silently reverting to price-only selection. Media kinds are exempt;
     their eligibility is governed by modality benchmarks, not AA text
     constructs.
+
+    runaway carries per-group SpendLogs runaway counts (see
+    runaway_exclusions). For chat it is the same shape of hard
+    qualification: runaway=None (the read failed or was never made)
+    qualifies nobody, and a group observed looping past the ceiling is
+    never chosen however cheap or well measured it is (ADR 0039).
     """
     facts = group_facts(rows)
     kinds = group_kinds(rows, catalog)
     routers = _router_names(rows)
     used = {family(name) for name in solvers}
     deprioritized = set(cooling or ())
+    looping = runaway_exclusions(runaway)
 
     def qualifies(name: str) -> bool:
         """Require a live non-router group of the requested family outside the solver set."""
         return (
             kinds.get(name, "chat") == kind
             and (kind != "chat" or _evidence_ok(measured, name, quality_floor))
+            and (kind != "chat" or (runaway is not None and name not in looping))
             and usable(name, facts, kind)
             and name not in solvers
             and name not in banned
@@ -432,7 +505,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
              catalog: dict | None = None,
              exclude: frozenset = frozenset(),
              cooling: AbstractSet[str] = frozenset(),
-             measured=None) -> dict[str, list[str]]:
+             measured=None, runaway=None) -> dict[str, list[str]]:
     """Chains the pool has to carry, derived from the roster instead of a list.
 
     ``terminals`` maps an API family to its last-resort group. A chain exists
@@ -461,6 +534,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
     sources = (members | set(extra)) - skip
     chains: dict[str, list[str]] = {}
     deprioritized = set(cooling or ())
+    looping = runaway_exclusions(runaway)
     for source in sorted(sources):
         kind = kinds.get(source, "chat")
         if kind == "mixed":
@@ -491,6 +565,7 @@ def required(terminals: dict[str, str], rows: list[dict], prices: dict,
                 name for name, fact in facts.items()
                 if kinds.get(name, "chat") == kind
                 and (kind != "chat" or _evidence_ok(measured, name))
+                and (kind != "chat" or (runaway is not None and name not in looping))
                 and usable(name, facts, kind)
                 and name != terminal
                 and name not in skip
@@ -547,11 +622,14 @@ def sanitize(
     banned: AbstractSet[str] = frozenset(),
     measured=None,
     quality_floor: float | None = None,
+    runaway=None,
 ) -> dict:
     """Return fallbacks with dead or operator-banned targets removed, one family per chain.
 
     Chat chains may end only on a measured terminal and may hop only
-    through measured non-member groups (see choose_terminal). Tier
+    through measured non-member groups (see choose_terminal), and a
+    group observed in a reasoning runaway past the ADR 0039 ceiling is
+    neither. Tier
     handoffs to later members of the source tier are exempt: the planner
     already measured those members for the tier itself.
     """
@@ -597,10 +675,11 @@ def sanitize(
             (name for name, count in counts.items() if count == top), default=None
         )
     deprioritized = set(cooling or ())
+    looping = runaway_exclusions(runaway)
     terminal, fact = choose_terminal(
         rows, prices, tier_members(rows) | aliases, incumbent,
         catalog=prices, cooling=deprioritized, banned=banned,
-        measured=measured, quality_floor=quality_floor,
+        measured=measured, quality_floor=quality_floor, runaway=runaway,
     )
     if not terminal:
         # Fail closed: a chain ending on a dead model is worse than no write.
@@ -626,7 +705,7 @@ def sanitize(
         chosen, _ = choose_terminal(
             rows, prices, handoff_sources | aliases, kind=kind,
             catalog=prices, cooling=deprioritized, banned=banned,
-            measured=measured,
+            measured=measured, runaway=runaway,
         )
         if not chosen:
             chosen, _ = choose_terminal(
@@ -640,7 +719,7 @@ def sanitize(
     wanted_chains = required(
         terminals, rows, prices, frozenset(edges),
         catalog=prices, exclude=frozenset(aliases) | banned, cooling=deprioritized,
-        measured=measured,
+        measured=measured, runaway=runaway,
     )
     # Every deployed chat group must have a way out when its own deployments
     # cool down, even if no router tier names it today. A group that exists in
@@ -687,6 +766,7 @@ def sanitize(
                 name for name, fact in facts.items()
                 if kinds.get(name, "chat") == "chat"
                 and _evidence_ok(measured, name)
+                and runaway is not None and name not in looping
                 and usable(name, facts, "chat")
                 and name != terminal
                 and name not in existing_sources
@@ -752,7 +832,8 @@ def sanitize(
                 and target != source and kinds.get(target, "chat") == kind
                 and target not in aliases
                 and (kind != "chat" or target in members
-                     or _evidence_ok(measured, target)))
+                     or (_evidence_ok(measured, target)
+                         and runaway is not None and target not in looping)))
         ]
         if targets and not healthy:
             new = [fallback] if fallback else []
@@ -777,6 +858,7 @@ def sanitize(
         ],
         "changes": changes,
         "alive": alive,
+        "runaway_excluded": looping,
     }
 
 
@@ -873,6 +955,7 @@ def _probe_live_terminal(
     banned: AbstractSet[str] = frozenset(),
     measured=None,
     quality_floor: float | None = None,
+    runaway=None,
 ) -> tuple[dict, list[str]]:
     """Verify the selected chat terminal answers ``ok``; skip unhealthy candidates.
 
@@ -883,7 +966,8 @@ def _probe_live_terminal(
     """
     unhealthy: list[str] = []
     initial = sanitize(rows, current_values, prices, cooling=cooling, banned=banned,
-                       measured=measured, quality_floor=quality_floor)
+                       measured=measured, quality_floor=quality_floor,
+                       runaway=runaway)
     result = initial
     by_name: dict[str, list[str]] = {}
     for row in _planning_rows(rows, banned):
@@ -906,7 +990,7 @@ def _probe_live_terminal(
         result = sanitize(
             rows, current_values, prices,
             cooling=set(cooling) | set(unhealthy), banned=banned,
-            measured=measured, quality_floor=quality_floor,
+            measured=measured, quality_floor=quality_floor, runaway=runaway,
         )
     return initial, unhealthy
 
@@ -1032,9 +1116,22 @@ def main(argv=None) -> int:
     quality_floor = (
         reference[round(0.25 * (len(reference) - 1))] if reference else None
     )
+    # Observed-failure evidence for terminal eligibility (ADR 0039).
+    # An unreadable SpendLogs is no evidence, and no evidence fails
+    # closed: the existing graph is left untouched and the run reports
+    # the failure, rather than re-electing a resort that may be the
+    # group observed looping. A transient database failure therefore
+    # delays a terminal change; it never silently requalifies anyone.
+    from . import spend_logs
+
+    runaway = spend_logs.terminal_runaway(days=RUNAWAY_WINDOW_DAYS)
+    if runaway is None:
+        print(json.dumps({"error": "spend_logs_unreadable",
+                          "detail": "terminal runaway evidence unavailable"}))
+        return 1
     result, unhealthy_skipped = _probe_live_terminal(
         client, rows, current_values, prices, cooling, banned=frozenset(banned),
-        measured=measured, quality_floor=quality_floor,
+        measured=measured, quality_floor=quality_floor, runaway=runaway,
     )
     report = {
         "terminal": result["terminal"],
@@ -1052,6 +1149,18 @@ def main(argv=None) -> int:
             evidence.get(result["terminal"], {}).get("constructs", [])),
         "terminal_linked": bool(
             evidence.get(result["terminal"], {}).get("linked")),
+        "runaway_window_days": RUNAWAY_WINDOW_DAYS,
+        "runaway_rate_ceiling": RUNAWAY_RATE_CEILING,
+        "runaway_excluded": {
+            name: {
+                "n": facts["n"],
+                "runaway": facts["runaway"],
+                "rate": round(facts["rate"], 6),
+                "lower_bound": round(facts["lower_bound"], 6),
+            }
+            for name, facts in sorted(result["runaway_excluded"].items())
+        },
+        "terminal_runaway": runaway.get(result["terminal"]),
     }
     if not args.apply or not result["changes"]:
         print(json.dumps({"applied": False, "changed": len(result["changes"]), **report}))
