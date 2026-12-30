@@ -72,7 +72,7 @@ IN_USE_WINDOW_MINUTES = 5
 # Same convergence window as apply.VERIFY_DELAYS (one replica reload cycle).
 READBACK_DELAYS = (0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0)
 
-def health_many(health, model_ids, workers: int = 8) -> list:
+def health_many(health, model_ids, workers: int = 16) -> list:
     """Call ``health`` for many deployments at once, preserving order.
 
     These are independent read-only checks about one deployment each. Asking
@@ -409,7 +409,7 @@ STALE_CREDIT_MARKER = "experientiallabs_credit_blocked"
 
 def blocked_recovery_sweep(client, rows: list[dict], health, apply: bool = False, *,
                            operator_bans: AbstractSet[str] = frozenset(),
-                           workers: int = 8, now: datetime | None = None,
+                           workers: int = 16, now: datetime | None = None,
                            retry_hours: int = LIVE_FAILURE_RETRY_HOURS) -> list[dict]:
     """Unblock deployments a direct health probe proves are answering.
 
@@ -568,6 +568,19 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
         if row.get("model_name") in managed:
             grouped.setdefault(row["model_name"], []).append(row)
 
+    # Deployment health answers are independent read-only checks. Asking one
+    # at a time made this sweep a sequential tail of the watch tick; collect
+    # every verdict first (groups in use are still never probed), then apply
+    # the same sequential write logic in the same order.
+    probe_ids = [
+        deployment
+        for name in sorted(grouped)
+        if not (in_use is not None and name in in_use)
+        for row in grouped[name]
+        if (deployment := (row.get("model_info") or {}).get("id"))
+    ]
+    verdicts = dict(zip(probe_ids, health_many(health, probe_ids)))
+
     simulated_blocks: set[str] = set()
     simulated_recoveries: set[str] = set()
     block_owners = (
@@ -585,7 +598,7 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
             deployment = info.get("id")
             if not deployment:
                 continue
-            state, error = health(deployment)
+            state, error = verdicts[deployment]
             if state == "ok":
                 # A manual or quarantine-owned block is not this pass's to
                 # clear. Budget, triage and live-failure blocks coexist with

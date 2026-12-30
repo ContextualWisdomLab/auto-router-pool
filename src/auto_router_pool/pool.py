@@ -8,7 +8,11 @@ import math
 from . import capabilities, optimize, policy
 from .assign import cost, split_cost
 
-ROUTING_POLICY_VERSION = 2
+# Version 3: the allocation objective itself changed (ADR 0034/0035,
+# minimise cost and maximise performance, worst-case reset horizon). The
+# catalogue and policy values did not move, so without this bump the watch
+# fast path would keep serving the old objective plan until unrelated drift.
+ROUTING_POLICY_VERSION = 3
 
 
 def fingerprint(rows: list[dict], names: list[str], aliases=()) -> str:
