@@ -1209,6 +1209,54 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(set(output["status"]), expected_healthy)
         self.assertNotIn("pool-gone", output["status"])
 
+    def test_purge_reread_json_error_keeps_healthy_snapshot_minus_deleted(self):
+        from auto_router_pool import catalog
+
+        self.rows.append({
+            "model_name": "pool-gone",
+            "litellm_params": {"model": "openrouter/vendor/pool-gone"},
+            "model_info": {"id": "dead-gone", "max_input_tokens": 400000,
+                           "mode": "chat"},
+        })
+        catalog.record_removed(
+            self.home, ["pool-gone"], "tool_probe_404",
+            routes={"pool-gone": ["openrouter/vendor/pool-gone"]},
+        )
+        model_info_calls = [0]
+        reread_raised = []
+        orig_get = self.get
+        orig_post = self.post
+
+        def get(path, timeout=None):
+            if path == "/model/info":
+                model_info_calls[0] += 1
+                if model_info_calls[0] == 3:
+                    reread_raised.append(True)
+                    raise ValueError("Expecting value: line 1 column 1")
+            return orig_get(path)
+
+        def post(path, body, timeout=None):
+            if path == "/model/delete":
+                self.rows[:] = [
+                    row for row in self.rows
+                    if (row.get("model_info") or {}).get("id") != body["id"]
+                ]
+                return {}
+            return orig_post(path, body, timeout=timeout)
+
+        self.get = get
+        self.post = post
+        # The refresh must survive the malformed re-read and plan from the
+        # snapshot minus the confirmed deletion. (Exit code is not asserted:
+        # it is decided by the rest of the plan, not by this re-read.)
+        _code, output = self.refresh("--apply")
+        self.assertEqual(reread_raised, [True])
+        self.assertEqual(
+            [item["deployment"] for item in output["purge_removed"]["removed"]],
+            ["dead-gone"],
+        )
+        self.assertNotIn("pool-gone", output["status"])
+
     def test_a_confirmed_purge_stays_excluded_even_when_re_read_listed_it(self):
         # SOUL item 3 / CodeRabbit: a replica can still list a deleted row right
         # after its own readback, so a confirmed deletion must stay out of the

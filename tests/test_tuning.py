@@ -179,6 +179,27 @@ class QuotaTuneTest(unittest.TestCase):
                              if path == "/model/kimi-1/update"))
         self.assertEqual(patch_body.get("model_info"), {"num_retries": 0, "allowed_fails": 1})
 
+    def test_quiet_window_still_patches_the_spent_deployment(self):
+        # Low traffic: the router-wide proposal is insufficient_samples, but
+        # the quota evidence comes from the failure-only read and the spent
+        # deployment's retry patch must still be applied and read back.
+        client = self.Client({"num_retries": 2, "allowed_fails": 5})
+        client.deployments = {"kimi-1": {"num_retries": 2, "allowed_fails": 5}}
+        entries = [failed(429, "quota will reset in 2h", model_id="kimi-1")
+                   for _ in range(3)]
+        with mock.patch.object(tuning, "fetch_logs", return_value=(entries, None)):
+            report = tuning.tune(client, apply=True)
+        self.assertEqual(report["skipped"], "insufficient_samples")
+        self.assertTrue(report["applied"], report)
+        self.assertEqual(report["changes"], {})
+        self.assertEqual(
+            report["per_deployment"],
+            {"kimi-1": {"num_retries": 0, "allowed_fails": 1}},
+        )
+        self.assertEqual(client.deployments["kimi-1"],
+                         {"num_retries": 0, "allowed_fails": 1})
+        self.assertNotIn("/config/update", [path for path, _ in client.posts])
+
     def test_no_quota_signal_leaves_the_retry_budget_measured(self):
         client = self.Client({"num_retries": 0})
         entries = [entry() for _ in range(40)]

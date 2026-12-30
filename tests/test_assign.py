@@ -1796,7 +1796,12 @@ class VectorOnlyRequiredRoleConstructsTest(unittest.TestCase):
         final = [gap for gap in gaps if gap.get("relaxed") == "infeasible"][0]
         self.assertEqual(final["barred"]["premium"]["models"], 3)
         self.assertEqual(final["barred"]["premium"]["rungs"], 3)
-        self.assertEqual(final["barred"]["premium"]["admissible"], 3)
+        # Only "top" clears the premium floors: "partial" lacks the agentic
+        # coordinate and "third" is below the code floor. Counting against
+        # the relaxed (empty) floors reported all three as admissible.
+        self.assertEqual(final["barred"]["premium"]["admissible"], 1)
+        self.assertEqual(final["barred"]["premium"]["missing_floor"], 1)
+        self.assertEqual(final["barred"]["premium"]["below_floor"], 2)
         self.assertEqual(final["barred"]["premium"]["banned"], 0)
         self.assertIn("models", final["barred"]["premium"])
         self.assertIn("rungs", final["barred"]["premium"])

@@ -101,17 +101,29 @@ class GatewayTaskTest(unittest.TestCase):
         # The repository lock guards only the fast git sync. A holder that then
         # runs a long Python task releases the lock first, so a sibling entering
         # its git-sync section is not starved for the full 120 s wait.
-        self.set_stub("sleep 6")
-        holder = self.start_wrapper()
-        # Wait for the holder to pass the git sync, release the lock and enter
-        # its long python phase.
-        time.sleep(2)
+        marker = self.base / "holder-entered"
+        self.set_stub(
+            'if [ "$STUB_MODE" = long ]; then touch "$STUB_MARKER"; sleep 6; fi'
+        )
+        holder = self.start_wrapper(extra_env={
+            "STUB_MODE": "long", "STUB_MARKER": str(marker),
+        })
+        # Wait until the holder has actually entered its long python phase
+        # (the stub creates the marker there), however long the git sync
+        # takes on a loaded machine; a fixed sleep raced both ways.
+        deadline = time.monotonic() + 30
+        while not marker.exists():
+            if holder.poll() is not None:
+                self.fail("holder exited before entering its long task")
+            if time.monotonic() > deadline:
+                self.fail("holder never entered its long task")
+            time.sleep(0.05)
+        self.assertIsNone(holder.poll(), "holder must still be in its long task")
 
         # The sibling's stub returns at once; if it still had to wait 120 s for
         # the lock it would exceed this bound.
-        self.set_stub("exit 0")
         start = time.monotonic()
-        sibling = self.start_wrapper()
+        sibling = self.start_wrapper(extra_env={"STUB_MODE": "short"})
         sib_out, sib_err = sibling.communicate(timeout=10)
         elapsed = time.monotonic() - start
         holder.wait(timeout=30)

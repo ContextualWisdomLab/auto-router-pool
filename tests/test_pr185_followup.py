@@ -63,6 +63,49 @@ class RemovalFollowupTest(TestCase):
         self.assertEqual(report["not_probed_this_run"], 2)
         transport.post.assert_called_once_with("/model/delete", {"id": "dep-a"})
 
+    def test_odd_limit_never_exceeds_the_probe_budget(self):
+        # limit=3: two first probes plus at most one confirmation. The old
+        # reserve-half arithmetic confirmed both and spent four round-trips.
+        transport = mock.Mock()
+        transport.post.return_value = {}
+        transport.get.return_value = {"data": []}
+        probes = mock.Mock(side_effect=confirmed_missing)
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                transport,
+                [row("a", "dep-a"), row("b", "dep-b"), row("c", "dep-c")],
+                Path(home), apply=True, workers=1, limit=3, probe=probes,
+            )
+        self.assertEqual(probes.call_count, 3)
+        self.assertEqual([entry["deployment"] for entry in report["removed"]], ["dep-a"])
+        self.assertIn("dep-b", [entry["deployment"] for entry in report["unresolved"]])
+
+    def test_limit_one_probes_once_and_deletes_nothing_unconfirmed(self):
+        transport = mock.Mock()
+        probes = mock.Mock(side_effect=confirmed_missing)
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                transport, [row("a", "dep-a")], Path(home),
+                apply=True, workers=1, limit=1, probe=probes,
+            )
+        self.assertEqual(probes.call_count, 1)
+        self.assertEqual(report["removed"], [])
+        self.assertEqual(report["would_remove"], [])
+        transport.post.assert_not_called()
+
+    def test_unused_confirmation_budget_probes_the_next_deployment(self):
+        transport = mock.Mock()
+        probes = mock.Mock(return_value={"status": "supported", "reason": "ok"})
+        with TemporaryDirectory() as home:
+            report = tool_verify.verify(
+                transport,
+                [row("a", "dep-a"), row("b", "dep-b"), row("c", "dep-c")],
+                Path(home), apply=True, workers=1, limit=3, probe=probes,
+            )
+        self.assertEqual(probes.call_count, 3)
+        self.assertEqual(report["probed"], 3)
+        self.assertEqual(report["not_probed_this_run"], 0)
+
     def test_delete_exception_preserves_other_accepted_deletions(self):
         transport = mock.Mock()
         transport.post.side_effect = [{}, OSError("private endpoint detail")]

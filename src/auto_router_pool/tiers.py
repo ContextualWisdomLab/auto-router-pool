@@ -771,8 +771,24 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
             ),
         }
         if placed.get("excluded"):
-            gap["contract_rejected"] = list(placed["excluded"])
-            if not kept:
+            # A provider-risk or quota exclusion is not a contract rejection:
+            # naming it one sends the reader to the tool/output evidence for
+            # a model the risk row removed. Keep the two apart.
+            non_contract = {"provider_risk_cap", "quota_unmeasured",
+                            "quota_exhausted", "availability_zero"}
+            contract = [
+                item for item in placed["excluded"]
+                if any(reason not in non_contract for reason in item["reasons"])
+            ]
+            other = [
+                item for item in placed["excluded"]
+                if all(reason in non_contract for reason in item["reasons"])
+            ]
+            if contract:
+                gap["contract_rejected"] = contract
+            if other:
+                gap["excluded"] = other
+            if not kept and contract:
                 gap["reason"] = "no candidate satisfies output/tool contract and floor"
         gaps.append(gap)
     return kept
