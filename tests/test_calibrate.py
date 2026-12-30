@@ -473,6 +473,14 @@ class DbProjectionTest(unittest.TestCase):
         self.assertNotIn("LIMIT", quota)
         self.assertEqual(params, [7, ["%quota will reset%"], ["up-a"]])
 
+    def test_quota_like_pattern_escapes_percent_and_underscore(self):
+        quota, params = self.query("quota", words=["quota_will_reset", "rate_limit%"])
+        self.assertIn("LIKE ANY(%s) ESCAPE E'\\\\'", quota)
+        self.assertEqual(
+            params,
+            [7, ["%quota\\_will\\_reset%", "%rate\\_limit\\%%"], ["up-a"]],
+        )
+
 
 
 
