@@ -1466,6 +1466,12 @@ def _run_configured(args, settings: Settings) -> int:
     """Dispatch a command only after its environment and policy are valid."""
     if args.home:
         settings.home = args.home
+    if args.cooldown_cap_only and not args.repair_cooldowns:
+        # --cooldown-cap-only only modifies --repair-cooldowns (see its
+        # help text). Alone it used to fall through to a full refresh, so
+        # name the mistake instead of silently doing a different job.
+        print(json.dumps({"error": "cooldown_cap_only_requires_repair_cooldowns"}))
+        return 1
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
@@ -1734,11 +1740,19 @@ def _run_locked(args, settings: Settings) -> int:
                 litellm, rows, settings.home, apply=args.apply,
                 cap_only=args.cooldown_cap_only,
             )
-            # A cooled router is not a cooled upstream: it is the name the client
-            # asks for, so its cooldown takes the whole pool out of service.
-            output["router_cooldowns"] = exempt_router_cooldowns(
-                litellm, rows, settings.home, apply=args.apply
-            )
+            if args.cooldown_cap_only:
+                # The five-minute cap-only pass caps cooldown TTLs.
+                # Pinning routers open is a separate model_info patch (with
+                # its own verification); it belongs to the full repair
+                # pass, not this one.
+                output["router_cooldowns"] = {"skipped": "cooldown_cap_only"}
+            else:
+                # A cooled router is not a cooled upstream: it is the name the
+                # client asks for, so its cooldown takes the whole pool out
+                # of service.
+                output["router_cooldowns"] = exempt_router_cooldowns(
+                    litellm, rows, settings.home, apply=args.apply
+                )
         if args.health_report:
             output["health"] = health_report(
                 litellm, rows, settings.home, redact=settings.key
