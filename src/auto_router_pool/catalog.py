@@ -1449,8 +1449,9 @@ def _measure_capabilities(client, name: str, identifier: str,
         # deletion. The named route is stored only when attributed to this row.
         return {"non_chat": route, "reason": reason, "served": served_id}
     if not ok:
+        warn_on_400 = reason == "unavailable_400"
         if reason != "unavailable_404":
-            return {"remove": False, "reason": reason}
+            return {"remove": False, "reason": reason, "warn_on_400": warn_on_400}
         # Pinning the probe to the deployment id only confirms the 404 when
         # that id is not another group's name (the gateway would route the
         # pinned probe to that group). The row's own group name is the name
@@ -1458,12 +1459,12 @@ def _measure_capabilities(client, name: str, identifier: str,
         if not isinstance(identifier, str) or identifier in (
             set(group_names or ()) - {name}
         ):
-            return {"remove": False, "reason": "unconfirmed_404"}
+            return {"remove": False, "reason": "unconfirmed_404", "warn_on_400": False}
         for _ in range(2):
             _, pinned_reason, _, _ = probe_chat_refusal(client, identifier)
             if pinned_reason != "unavailable_404":
-                return {"remove": False, "reason": "unconfirmed_404"}
-        return {"remove": True, "reason": reason}
+                return {"remove": False, "reason": "unconfirmed_404", "warn_on_400": False}
+        return {"remove": True, "reason": reason, "warn_on_400": False}
     effort = effort_probe(client, name)
     measured: dict = {
         "levels": effort["levels"],
