@@ -198,6 +198,12 @@ def _is_reset(previous: dict, reading: dict) -> bool:
     prev_start = _num(previous.get("window_start_epoch"))
     start = reading["window_start"]
     if reset is not None and prev_reset is not None and reset != prev_reset:
+        # The provider clock jitters by a second between probes
+        # (observed 2026-12-30: reset_at moved 01:38:26 -> 01:38:25 UTC
+        # on the same window); a move inside two minutes is the same
+        # window, not a reset.
+        if abs(reset - prev_reset) <= 120:
+            return False
         if start is not None and prev_start is not None:
             return start > prev_start
         return reset > prev_reset
@@ -275,8 +281,12 @@ def record(home, quotas, *, worth_fn=None, now: float | None = None) -> dict:
                 "worth_full_window_usd": event.get("worth_full_window_usd"),
             })
             continue
-        if (_num(prev.get("used_percent")) == reading["used_percent"]
-                and _num(prev.get("reset_at_epoch")) == reading["reset_at"]):
+        prev_reset = _num(prev.get("reset_at_epoch"))
+        same_reset = (
+            prev_reset == reading["reset_at"]
+            or (prev_reset is not None and reading["reset_at"] is not None
+                and abs(prev_reset - reading["reset_at"]) <= 120))
+        if _num(prev.get("used_percent")) == reading["used_percent"] and same_reset:
             continue
         lines.append({**base, "event": "observed"})
     if not lines:
