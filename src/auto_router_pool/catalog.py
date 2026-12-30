@@ -1342,15 +1342,21 @@ def remove_deployment(client, row: dict, reason: str) -> dict:
     return record
 
 
-def _row_name(row: dict) -> str | None:
+def _row_name(row) -> str | None:
     """The model name of a registry row, or ``None`` when the row is unusable."""
-    name = row.get("model_name")
+    name = row.get("model_name") if isinstance(row, dict) else None
     return str(name) if name else None
 
 
 def _capability_rows(client, names, limit: int | None) -> dict:
     """``{name: row}`` for the requested names, in the order they were asked for."""
-    info = client.get("/model/info")
+    try:
+        info = client.get("/model/info")
+    except (OSError, RuntimeError, json.JSONDecodeError):
+        # A malformed registry answer is no evidence about any deployment,
+        # not a reason to abort the run: probe nothing this tick and let
+        # the next one ask again, as the removal readback already does.
+        return {}
     rows = info.get("data") if isinstance(info, dict) else None
     if not isinstance(rows, list):
         return {}
