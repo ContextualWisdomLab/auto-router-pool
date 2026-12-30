@@ -87,6 +87,15 @@ class QuotaHistoryTest(unittest.TestCase):
         # Worth is only measured on window/reset events, not every tick.
         self.assertEqual(len(self.worth_calls), 1)
 
+    def test_provider_clock_jitter_is_not_a_reset_or_a_new_line(self):
+        quota_history.record(self.home, codex(1.0, T0 + WEEK),
+                             worth_fn=self.worth, now=T0 + 3600)
+        report = quota_history.record(
+            self.home, codex(1.0, T0 + WEEK - 1),
+            worth_fn=self.worth, now=T0 + 7200)
+        self.assertEqual(report, {"recorded": 0, "resets": []})
+        self.assertEqual(len(lines(self.home)), 1)
+
     def test_partial_window_worth_extrapolates_full_window(self):
         quota_history.record(self.home, codex(50.0, T0 + WEEK),
                              worth_fn=self.worth, now=T0 + 3600)
