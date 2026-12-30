@@ -949,10 +949,11 @@ sequence tiebreak the receipt contract does not carry.
 
 - Every allocation program (roles, tier membership and fallback order,
   classifier, default, micro) charges a quota-governed model
-  `expected USD * scarcity`, where `scarcity = max(1, (time to reset /
-  window) / remaining)` from the live OAuth probe (`quota.py`,
-  `cli.quota_scarcity`). Pace above 1 conserves starting now; measured
-  zero is `x = 0`; a surplus never discounts below list price.
+  `expected USD * scarcity`, where `scarcity = max(1, pace *
+  window_days, burn)` from the live OAuth probe (`quota.py`,
+  `cli.quota_scarcity`; see the quota bullet below). Pace above 1
+  conserves starting now; measured zero and use past the daily
+  allowance are `x = 0`; a surplus never discounts below list price.
 - A governed model with no measurement is charged the pool maximum
   scarcity, or barred when nothing is measured (`quota_unmeasured`).
   Never treat missing quota as unlimited, and never add a model-name or
@@ -1010,7 +1011,17 @@ sequence tiebreak the receipt contract does not carry.
   (`tests/test_effort_adaptive.py`). Excess effort is cost, priced by
   the measured reasoning multiplier, never a benefit.
 - Quota scarcity charges the measured burn rate, not only the calendar
-  pace: `scarcity = max(1, pace, burn)` with
-  `burn = (used / elapsed) / (remaining / time to reset)` (`quota.py`).
-  On 2026-12-29 the Pro window reached 68% in 87 minutes; pace priced
-  about 3x, the measured burn more than 200x.
+  pace, and the daily allowance is a bound, not a price (`quota.py`,
+  ADR 0025 amendment 2026-12-30): `scarcity = max(1, pace * window_days,
+  burn)` with `burn = (used / elapsed) / (remaining / time to reset)`,
+  and cumulative use past `(days elapsed + 1) / window_days` (1/7 on
+  day one of a weekly window) is `x = 0` until the next day opens. At
+  the reset the old formula returned 1, so astra took every tier at
+  list price and the Pro window reached 68% in 87 minutes on
+  2026-12-29 (pace about 3x, burn more than 200x, both finite, and
+  membership admitted it everywhere anyway). A model charged above
+  list price is reserved out of any tier two sustainable models
+  already fill (`assign._reserve_scarce`, reason
+  `quota_pace_reserved`): usage-based routing shares traffic among a
+  tier's deployments, so membership is allocation and fallback order
+  conserves nothing.

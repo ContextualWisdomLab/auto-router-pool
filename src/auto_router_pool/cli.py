@@ -4027,7 +4027,10 @@ def _run_locked(args, settings: Settings) -> int:
         # every separation or capacity floor it asked for.
         "role_gaps": role_gaps,
         # Remaining-quota scarcity charged to each governed group this tick:
-        # 1.0 spends at a sustainable pace, larger conserves, null is
+        # 1.0 is list price (a surplus near reset, or a sub-day window),
+        # larger conserves -- a full weekly window charges 7, its daily
+        # budgets -- "exhausted" is the x = 0 bound (measured zero
+        # remaining, or the daily allowance already spent), and null is
         # unmeasured and was charged the pool maximum (or barred).
         "quota_scarcity": {
             name: (None if value is None else round(value, 4)
