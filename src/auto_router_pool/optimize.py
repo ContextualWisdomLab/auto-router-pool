@@ -782,6 +782,47 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         if trial is not None:
             result = trial
 
+    # Performance stage: cost, risk, incumbency and effort are fixed at
+    # their optima above; inside that set the pool buys the strongest
+    # measured vector, one construct at a time so no coordinate is
+    # traded against another. Without this stage performance entered
+    # only as a floor and the solver returned an arbitrary member of
+    # the minimum-cost set, which is not maximising performance
+    # (ADR 0034). Effort stays ahead of performance: a stronger rung
+    # bought with more reasoning at the same measured price is the
+    # over-reasoning ADR 0027 bans, not a performance win.
+    dimensions = sorted({
+        name for goal in goals.values() for name in (goal.dims or {})
+    })
+    perf_rows = [list(row) for row in final_rows]
+    perf_lows = list(final_lows); perf_highs = list(final_highs)
+    if not pins:
+        perf_rows.append([float(value) for value in cost])
+        perf_lows.append(float("-inf")); perf_highs.append(cost_optimum + 1e-9)
+    if np.any(risk > 0):
+        perf_rows.append([float(value) for value in risk])
+        perf_lows.append(float("-inf"))
+        perf_highs.append(float(risk @ result.x) + 1e-9)
+    if effort_cost.any():
+        perf_rows.append([float(value) for value in effort_cost])
+        perf_lows.append(float("-inf"))
+        perf_highs.append(float(effort_cost @ result.x) + 1e-9)
+    for dimension in dimensions:
+        column = np.asarray([
+            -float(goals[role].dims.get(dimension, [0.0] * len(goals[role]))[index])
+            if dimension in (goals[role].dims or {}) else 0.0
+            for role, index in pairs
+        ], dtype=float)
+        if not np.any(column):
+            continue
+        trial = solve(perf_rows, perf_lows, perf_highs, objective=column)
+        if trial is None:
+            break
+        result = trial
+        optimum = float(column @ result.x)
+        perf_rows.append([float(value) for value in column])
+        perf_lows.append(float("-inf")); perf_highs.append(optimum + 1e-9)
+
     picked = {}
     for position, (role, index) in enumerate(pairs):
         if result.x[position] > 0.5:
@@ -831,19 +872,46 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
                                                      never moves it to a
                                                      cheaper, weaker rung
 
-    and a lexicographic objective, each stage fixed before the next:
+    and a lexicographic objective, each stage fixed before the next. The
+    pool exists to minimise cost and maximise performance (ADR 0034): the
+    floor and its ``limit`` are the performance constraint -- a member may
+    relax towards the tier beneath, never below it -- and inside that
+    constraint money decides first, performance second. Minimising slack
+    first bought the strongest members at any price: on 2026-12-30 a
+    scarcity multiplier of 116.78 still published a $1.20/run model beside
+    a $0.30/run model in the code tiers, because slack was minimised
+    before money was ever compared and the multiplier was a common factor
+    across every model on the same subscription window.
 
-        1. minimise sum_d s[d] / scale[d]    the floor is the most important
-                                             relaxable row: minimised first,
-                                             so it is the last to give way
-        2. minimise sum_d t[d] / scale[d]    the cell ceiling only narrows a
-                                             tier, so it widens before the
-                                             floor drops
-        3. maximise sum_r y[r] * (1 + capacity share)   admit every candidate
-                                             inside the relaxed cell, larger
-                                             proven RPM/TPM first
-        4. minimise sum_r cost[r] * y[r]     cheapest rung of each model
-        5. minimise sum_r position[r] * y[r] a unique, deterministic optimum
+        1. minimise money + sum_d lambda[d] * s[d]
+                                             cost and performance in one
+                                             unit: lambda[d] is the dearest
+                                             admissible rung average price
+                                             per score point on d (divided
+                                             by the number of coordinates,
+                                             which one run buys jointly),
+                                             so a slack point is charged
+                                             what the roster itself pays
+                                             for a point, scarcity included
+        2. minimise sum_r cost[r] * y[r]     then cheapest sufficient
+        3. minimise sum_d s[d] / scale[d]    then strongest members
+        4. minimise sum_d t[d] / scale[d]    then the narrowest cell
+        5. maximise sum_r y[r] * (1 + capacity share)   proven RPM/TPM
+                                             breaks the remaining tie
+        6. minimise sum_r position[r] * y[r] a unique, deterministic optimum
+
+    Pure money first would collapse a complex tier onto the weakest
+    members its relaxation limit admits; pure slack first bought the
+    strongest at any price. The scalarised first stage is the
+    bi-objective program: a dearer member must buy slack reduction
+    worth more, at the roster own price per point, than its extra
+    scarcity-adjusted run cost.
+
+    The report carries the objective values and a Pareto improvement
+    optimum (``pareto_improvement``): a second program that searches for
+    a membership no dearer and no weaker in every coordinate and better
+    in one. Improvement zero is the optimality proof; a positive
+    improvement names the dominating membership the solver missed.
 
     ``scale`` is the measured resolution per coordinate, so a slack is counted
     in resolvable steps rather than raw points; a coordinate with no
@@ -1000,6 +1068,21 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
         for rung in ordered
     ] + [0.0] * (width - size)
     money = [float(rung.cost) for rung in ordered] + [0.0] * (width - size)
+    # lambda[d]: dearest admissible average price per score point.
+    # Cost already carries quota scarcity, so a draining window raises
+    # both sides of the tradeoff and the relative list cost decides.
+    point_price = {}
+    for dimension in floor_dims:
+        ratios = [
+            float(rung.cost) / float(rung.scores[dimension])
+            for position, rung in enumerate(ordered)
+            if upper[position] and float(rung.scores.get(dimension) or 0.0) > 0
+        ]
+        point_price[dimension] = (
+            max(ratios) / max(1, len(floor_dims)) if ratios else 0.0)
+    scalarised = list(money)
+    for slot, dimension in enumerate(floor_dims):
+        scalarised[offset_s + slot] = point_price[dimension]
     position = [float(index) for index in range(size)] + [0.0] * (width - size)
     integrality = np.asarray([1] * size + [0] * (width - size), dtype=int)
     pinned = {(model, effort) for model, effort in fixed or ()}
@@ -1012,7 +1095,22 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
         np.asarray(upper + [np.inf] * (width - size), dtype=float),
     )
     solution = None
-    for objective in (floor_cost, ceil_cost, capacity, money, position):
+    # A dimension with no relaxation limit states no bound the caller
+    # accepts, so its slack is minimised before any cost tradeoff:
+    # trading unbounded slack for money would publish a member far
+    # below the floor the tier exists to buy. Live callers always pass
+    # a limit (the tier beneath); inside it the scalarised program
+    # decides.
+    unlimited = [d for d in floor_dims if d not in limit]
+    objectives = []
+    if unlimited:
+        guard = [0.0] * width
+        for slot, dimension in enumerate(floor_dims):
+            if dimension in unlimited:
+                guard[offset_s + slot] = weight(dimension)
+        objectives.append(guard)
+    objectives += [scalarised, money, floor_cost, ceil_cost, capacity, position]
+    for objective in objectives:
         result = milp(
             c=np.asarray(objective, dtype=float),
             constraints=LinearConstraint(
@@ -1059,8 +1157,207 @@ def relax_membership(rungs: list[Rung], floor: dict, slack: dict | None = None,
                 "constraint": f"ceiling:{dimension}", "amount": round(amount, 6),
                 "reason": f"fewer than {target} models fit inside the score cell",
             })
+    report["objective"] = {
+        "scalarised": round(
+            sum(float(rung.cost) for rung in chosen) + sum(
+                point_price[d] * max(
+                    [float(floor[d]) - float(slack.get(d, 0.0))
+                     - float(rung.scores[d]) for rung in chosen] + [0.0])
+                for d in floor_dims), 10),
+        "point_price": {d: round(point_price[d], 10) for d in floor_dims},
+        "unlimited_slack_steps": round(sum(
+            max([float(floor[d]) - float(slack.get(d, 0.0))
+                 - float(rung.scores[d]) for rung in chosen] + [0.0])
+            * weight(d) for d in floor_dims if d not in limit), 10),
+        "money": round(sum(float(rung.cost) for rung in chosen), 10),
+        "floor_slack_steps": round(sum(
+            max([float(floor[d]) - float(slack.get(d, 0.0))
+                 - float(rung.scores[d]) for rung in chosen] + [0.0])
+            * weight(d) for d in floor_dims), 10),
+        "ceiling_slack_steps": round(sum(
+            max([float(rung.scores[d]) - float(ceiling[d])
+                 for rung in chosen if d in rung.scores] + [0.0])
+            * weight(d) for d in ceil_dims), 10),
+        "members": len(chosen),
+    }
+    report["pareto"] = pareto_improvement(
+        rungs, report["members"], floor, slack=slack, ceiling=ceiling,
+        want=want, scale=scale, fixed=fixed, limit=limit,
+    )
     report["status"] = membership_status(report)
     return report
+
+
+def pareto_improvement(rungs: list[Rung], chosen, floor: dict,
+                       slack: dict | None = None, ceiling: dict | None = None,
+                       want: int = 1, scale: dict | None = None,
+                       fixed=(), limit: dict | None = None) -> dict:
+    """Largest Pareto improvement over ``chosen``, as one MILP.
+
+    Dominance is not checked by comparing pairs after the fact; it is the
+    optimum of an improvement program over the same model-by-effort
+    binaries ``y[r]`` and the same safety rows as ``relax_membership``::
+
+        maximise   (money0 - money) / max(money0, eps)
+                   + (floor_slack0 - sum_d s[d] / scale[d])
+                   + (ceiling_slack0 - sum_d t[d] / scale[d])
+        s.t.       money <= money0
+                   sum_d s[d] / scale[d] <= floor_slack0
+                   sum_d t[d] / scale[d] <= ceiling_slack0
+                   one rung per model, sum y = |chosen|, fixed pinned
+                   s[d] >= (floor[d] - slack[d] - score[r, d]) * y[r]
+                   t[d] >= (score[r, d] - ceiling[d]) * y[r]
+                   y[r] = 0 for banned / unmeasured / floor-limit columns
+
+    ``money0`` and the slacks are the chosen memberships objective
+    values. An optimum of zero proves no admissible membership is no
+    dearer and no weaker in every coordinate and better in one: the
+    chosen combination is Pareto-optimal for (cost, performance). A
+    positive optimum is a dominating membership, returned by name, and
+    the chosen solution is wrong by exactly that improvement.
+    """
+    slack = slack or {}
+    ceiling = ceiling or {}
+    scale = scale or {}
+    limit = limit or {}
+    by_key = {(rung.model, rung.effort): rung for rung in rungs}
+    picked = [by_key[key] for key in chosen if key in by_key]
+    if not picked or len(picked) != len(list(chosen)):
+        return {"improvement": None, "dominating": None, "members": []}
+
+    def weight(dimension):
+        step = float(scale.get(dimension) or 0.0)
+        return 1.0 / step if step > 0 else 1.0
+
+    def values(members):
+        money = sum(float(rung.cost) for rung in members)
+        floor_steps = sum(
+            max([float(floor[d]) - float(slack.get(d, 0.0))
+                 - float(rung.scores[d]) for rung in members] + [0.0])
+            * weight(d) for d in floor)
+        ceil_steps = sum(
+            max([float(rung.scores[d]) - float(ceiling[d])
+                 for rung in members if d in rung.scores] + [0.0])
+            * weight(d) for d in ceiling)
+        return money, floor_steps, ceil_steps
+
+    money0, floor0, ceil0 = values(picked)
+    solver = _solver()
+    if solver is None:
+        return {"improvement": None, "dominating": None, "members": []}
+    milp, Bounds, LinearConstraint = solver
+    import numpy as np
+
+    ordered = sorted(rungs, key=lambda rung: (rung.model, rung.effort))
+    upper = []
+    for rung in ordered:
+        reason = rung.banned
+        if reason is None and any(d not in rung.scores for d in floor):
+            reason = "missing_measure"
+        if reason is None:
+            for dimension in sorted(limit):
+                if dimension not in floor:
+                    continue
+                bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+                if bound - float(rung.scores[dimension]) > float(limit[dimension]) + 1e-12:
+                    reason = "floor_limit"
+                    break
+        upper.append(0.0 if reason else 1.0)
+    floor_dims = sorted(floor)
+    ceil_dims = sorted(ceiling)
+    size = len(ordered)
+    offset_s = size
+    offset_t = size + len(floor_dims)
+    width = offset_t + len(ceil_dims)
+    rows, lows, highs = [], [], []
+
+    def constrain(values_row, low=-np.inf, high=np.inf):
+        rows.append(list(values_row)); lows.append(low); highs.append(high)
+
+    for model in sorted({rung.model for rung in ordered}):
+        row = [0.0] * width
+        for position, rung in enumerate(ordered):
+            if rung.model == model:
+                row[position] = 1.0
+        constrain(row, high=1.0)
+    for slot, dimension in enumerate(floor_dims):
+        bound = float(floor[dimension]) - float(slack.get(dimension, 0.0))
+        for position, rung in enumerate(ordered):
+            if not upper[position]:
+                continue
+            gap = bound - float(rung.scores.get(dimension, 0.0))
+            if gap <= 0:
+                continue
+            row = [0.0] * width
+            row[offset_s + slot] = 1.0
+            row[position] = -gap
+            constrain(row, low=0.0)
+    for slot, dimension in enumerate(ceil_dims):
+        for position, rung in enumerate(ordered):
+            if not upper[position] or dimension not in rung.scores:
+                continue
+            excess = float(rung.scores[dimension]) - float(ceiling[dimension])
+            if excess <= 0:
+                continue
+            row = [0.0] * width
+            row[offset_t + slot] = 1.0
+            row[position] = -excess
+            constrain(row, low=0.0)
+    count = [1.0] * size + [0.0] * (width - size)
+    constrain(count, low=float(len(picked)), high=float(len(picked)))
+    money_row = [float(rung.cost) for rung in ordered] + [0.0] * (width - size)
+    constrain(money_row, high=money0 + 1e-9)
+    floor_row = [0.0] * width
+    for slot, dimension in enumerate(floor_dims):
+        floor_row[offset_s + slot] = weight(dimension)
+    constrain(floor_row, high=floor0 + 1e-9)
+    ceil_row = [0.0] * width
+    for slot, dimension in enumerate(ceil_dims):
+        ceil_row[offset_t + slot] = weight(dimension)
+    constrain(ceil_row, high=ceil0 + 1e-9)
+    pinned = {(model, effort) for model, effort in fixed or ()}
+    lower = [
+        1.0 if bound and (rung.model, rung.effort) in pinned else 0.0
+        for rung, bound in zip(ordered, upper)
+    ]
+    money_scale = money0 if money0 > 0 else 1.0
+    objective = [float(rung.cost) / money_scale for rung in ordered]
+    objective += [weight(d) for d in floor_dims]
+    objective += [weight(d) for d in ceil_dims]
+    result = milp(
+        c=np.asarray(objective, dtype=float),
+        constraints=LinearConstraint(
+            np.asarray(rows, dtype=float),
+            cast(Any, np.asarray(lows, dtype=float)),
+            cast(Any, np.asarray(highs, dtype=float)),
+        ),
+        integrality=np.asarray([1] * size + [0] * (width - size), dtype=int),
+        bounds=Bounds(
+            np.asarray(lower + [0.0] * (width - size), dtype=float),
+            np.asarray(upper + [np.inf] * (width - size), dtype=float),
+        ),
+    )
+    if not result.success or result.x is None:
+        return {"improvement": None, "dominating": None, "members": []}
+    members = [
+        (rung.model, rung.effort)
+        for index, rung in enumerate(ordered) if result.x[index] > 0.5
+    ]
+    money, floor_steps, ceil_steps = values([by_key[key] for key in members])
+    improvement = (
+        (money0 - money) / money_scale
+        + (floor0 - floor_steps) + (ceil0 - ceil_steps)
+    )
+    if improvement < 0 and improvement > -1e-7:
+        improvement = 0.0
+    return {
+        "improvement": round(float(improvement), 10),
+        "dominating": bool(improvement > 1e-6),
+        "members": members if improvement > 1e-6 else [],
+        "money": round(money, 10),
+        "floor_slack_steps": round(floor_steps, 10),
+        "ceiling_slack_steps": round(ceil_steps, 10),
+    }
 
 
 def membership_status(report: dict) -> str:

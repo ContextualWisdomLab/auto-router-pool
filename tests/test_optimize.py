@@ -432,7 +432,8 @@ class PoolTest(unittest.TestCase):
             winner = picked["primary"] if picked else None
             self.assertIsNotNone(winner)
             self.assertIn(winner, {"new", "sol"})
-            self.assertEqual(len(objectives), 2)
+            # Cost, risk, then the ADR 0034 performance stage.
+            self.assertEqual(len(objectives), 3)
             self.assertEqual(
                 dict(zip(names, objectives[1])),
                 {"new": 0.0, "sol": 0.0, "weak": 1.0},

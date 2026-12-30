@@ -84,13 +84,19 @@ class ResetOutlookTest(unittest.TestCase):
         self.assertLess(scarcity(scheduled, now=self.NOW),
                         scarcity(plain, now=self.NOW))
 
-    def test_probable_reset_shortens_expected_horizon(self):
+    def test_probable_reset_buys_no_allocation(self):
+        # ADR 0035: E[min(T, 7d)] at p24=0.11, p48=0.209 is 5.74d,
+        # but the reset does not arrive within 48h with probability
+        # 79.1% on those numbers. The distribution period stays the
+        # account horizon; expectation must not expand allocation.
         reading = QuotaReading(
             remaining=0.84, reset_at=self.NOW + WEEK, window=WEEK,
-            reset_probability_24h=0.11, reset_probability_48h=0.21)
-        horizon = effective_horizon(reading, self.NOW)
-        self.assertLess(horizon, WEEK)
-        self.assertGreater(horizon, 3 * 86400)
+            reset_probability_24h=0.11, reset_probability_48h=0.209)
+        self.assertEqual(effective_horizon(reading, self.NOW), WEEK)
+        plain = QuotaReading(remaining=0.84, reset_at=self.NOW + WEEK,
+                             window=WEEK)
+        self.assertEqual(scarcity(reading, now=self.NOW),
+                         scarcity(plain, now=self.NOW))
 
     def test_past_scheduled_reset_does_not_imply_completion(self):
         reading = QuotaReading(
