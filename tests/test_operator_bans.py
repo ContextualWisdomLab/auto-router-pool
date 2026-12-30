@@ -187,6 +187,12 @@ def test_only_the_credential_sync_matches_a_tagged_upstream_by_its_base():
     rows[0]["model_info"]["credential_auto_sync_model_id"] = "org/model:free"
     rows[1]["model_info"]["lmstudio_model_id"] = "org/model:free"
     assert operator_bans.matching(rows, {"model"}) == rows[:1]
+    # The provider-qualified ban names the whole id, so the tag comes off
+    # the whole id before matching, not only off its tail.
+    assert operator_bans.matching(rows, {"org/model"}) == rows[:1]
+    neighbour = row("three", "c")
+    neighbour["model_info"]["credential_auto_sync_model_id"] = "org/model-extra:free"
+    assert operator_bans.matching([neighbour], {"org/model"}) == []
 
 
 def test_marker_is_set_before_block_so_block_fail_propagates():

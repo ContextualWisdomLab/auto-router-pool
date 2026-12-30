@@ -68,6 +68,23 @@ class OutputContractTest(unittest.TestCase):
         self.assertEqual(
             reasons, ["vision_unsupported:chat-1", "input_unknown:chat-1"])
 
+    def test_vision_contract_accepts_image_only_input_modalities(self):
+        # input_modalities naming only image is the direct evidence
+        # supports_vision reads; the verdict must not then reject the
+        # deployment as input_unknown for lacking a parameter token.
+        for modalities in (["image"], ["text", "image"]):
+            with self.subTest(modalities=modalities):
+                inventory = contracts.inventory([
+                    row("vision", "chat-1", input_modalities=modalities),
+                ])
+                self.assertTrue(
+                    inventory["vision"]["deployments"][0]["vision"])
+                self.assertEqual(
+                    contracts.verdict(
+                        contracts.text(vision=True), inventory["vision"]),
+                    [],
+                )
+
     def test_vision_contract_accepts_explicit_image_parameter(self):
         for key in ("supported_parameters", "supported_openai_params"):
             with self.subTest(key=key):

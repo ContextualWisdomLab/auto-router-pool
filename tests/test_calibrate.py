@@ -475,7 +475,11 @@ class DbProjectionTest(unittest.TestCase):
 
     def test_quota_like_pattern_escapes_percent_and_underscore(self):
         quota, params = self.query("quota", words=["quota_will_reset", "rate_limit%"])
-        self.assertIn("LIKE ANY(%s) ESCAPE E'\\\\'", quota)
+        # PostgreSQL gives LIKE ANY(array) no ESCAPE clause; the patterns
+        # are unnested so each is a plain LIKE carrying its escape.
+        self.assertIn("unnest(%s::text[])", quota)
+        self.assertIn("LIKE pattern.p ESCAPE E'\\\\'", quota)
+        self.assertNotIn("LIKE ANY", quota)
         self.assertEqual(
             params,
             [7, ["%quota\\_will\\_reset%", "%rate\\_limit\\%%"], ["up-a"]],

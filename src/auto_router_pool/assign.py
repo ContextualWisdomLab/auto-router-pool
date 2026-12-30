@@ -2058,7 +2058,14 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 ) and not _within_caps(rung, caps):
                     continue
                 mixture_eligible.append(rung)
-            mixture = _mixture_over(mixture_eligible, float(floor), mix)
+            # Admission cleared floor minus slack, so the mixture is
+            # measured against that same effective floor; a model admitted
+            # inside the slack band otherwise records no mixture at all.
+            mixture = _mixture_over(
+                mixture_eligible,
+                float(floor) - room.get("intel", 0.0),
+                mix,
+            )
             if mixtures is not None and mixture is not None:
                 mixtures[name] = mixture
         if report is not None:

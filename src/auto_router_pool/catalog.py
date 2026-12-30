@@ -1386,7 +1386,11 @@ def _chat_identifier(row: dict) -> str | None:
     model_info = row.get("model_info") or {}
     if model_info.get("mode") != "chat" or not capabilities.chat_admitted(model_info):
         return None
-    return model_info.get("id")
+    identifier = model_info.get("id")
+    # A truthy non-string id (a list or dict from a malformed registry row)
+    # is not a deployment that can be probed or patched; skipping the row
+    # keeps one bad row from aborting the probe for every later row.
+    return identifier if isinstance(identifier, str) and identifier else None
 
 
 def _attributed(record: dict, identifier: str) -> bool:
@@ -1441,7 +1445,13 @@ def _measure_capabilities(client, name: str, identifier: str,
     if not ok:
         if reason != "unavailable_404":
             return {"remove": False, "reason": reason}
-        if identifier in set(group_names or ()):
+        # Pinning the probe to the deployment id only confirms the 404 when
+        # that id is not another group's name (the gateway would route the
+        # pinned probe to that group). The row's own group name is the name
+        # already probed, so an id equal to it is confirmed by re-probing.
+        if not isinstance(identifier, str) or identifier in (
+            set(group_names or ()) - {name}
+        ):
             return {"remove": False, "reason": "unconfirmed_404"}
         for _ in range(2):
             _, pinned_reason, _, _ = probe_chat_refusal(client, identifier)
@@ -1923,11 +1933,27 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         # The exclusion is per model, not per route: a model with one
         # confirmed and one unconfirmed route is not ledgered on the
         # confirmed route alone while the other may still be registered.
-        unconfirmed = {
-            item["model"] for item in actions
-            if item.get("action") == "removed" and item.get("model")
-            and item.get("detail") == "remove_readback_unavailable"
+        # Every unsettled removal form counts, not only a removed action
+        # whose readback was unavailable: a failed delete, an unconfirmed
+        # intent, and the error receipts that name their affected groups
+        # all leave a route that may still be registered.
+        unsettled = _REMOVAL_FAILURES | {
+            "removal_readback_unavailable", "removal_ledger_unconfirmed",
+            "removal_ledger_unreadable",
         }
+        unconfirmed: set[str] = set()
+        for item in actions:
+            if not (
+                item.get("action") == "remove_failed"
+                or item.get("detail") in unsettled
+                or item.get("error") in unsettled
+            ):
+                continue
+            if item.get("model"):
+                unconfirmed.add(item["model"])
+            for affected in item.get("affected") or []:
+                if isinstance(affected, dict) and affected.get("group"):
+                    unconfirmed.add(affected["group"])
         gone_items = [
             item for item in actions
             if item.get("action") == "removed" and item.get("model")

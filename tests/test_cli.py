@@ -315,6 +315,38 @@ class AuditModeTest(unittest.TestCase):
                 models.assert_not_called()
                 audit_run.assert_not_called()
                 upkeep.assert_not_called()
+
+    def test_audit_conflict_with_apply_writes_nothing(self):
+        # --audit --maintenance --apply is rejected, so the rejection must
+        # come before the recovery replay and the response-guard
+        # registration an --apply run performs first: a refused run
+        # changes no state.
+        with TemporaryDirectory() as home:
+            home = Path(home)
+            receipt = home / "auto-pool-apply-recovery.json"
+            receipt.write_text("{}")
+            settings = cli.Settings(home=home, key="test")
+            with mock.patch.object(cli.Settings, "from_env",
+                                   return_value=settings), \
+                    mock.patch.object(cli, "Client",
+                                      return_value=mock.Mock()), \
+                    mock.patch.object(cli, "apply_changes") as replay, \
+                    mock.patch.object(
+                        cli.response_guard, "ensure_response_guard") as guard, \
+                    mock.patch.object(cli, "models") as models, \
+                    redirect_stdout(io.StringIO()) as out:
+                code = cli.run(cli.parse_args(
+                    ["--audit", "--maintenance", "--apply"]))
+            result = json.loads(out.getvalue())
+            self.assertEqual(code, 1)
+            self.assertEqual(result["error"], "audit_conflicts_with_upkeep")
+            replay.assert_not_called()
+            guard.assert_not_called()
+            models.assert_not_called()
+            self.assertEqual(receipt.read_text(), "{}")
+            self.assertFalse((home / "auto-pool-fallback-pending").exists())
+
+
 class CooldownCapOnlyCliTest(unittest.TestCase):
     def run_cli(self, argv):
         with TemporaryDirectory() as home:
@@ -2586,10 +2618,22 @@ class RefreshTest(unittest.TestCase):
         code, output = self.refresh()
         self.assertEqual((code, output["result"]), (0, "preview"))
         self.assertEqual((writes, self.patch_count), ([], 0))
-        # The preview plan itself excludes the banned model, as apply would.
-        routed = self.routed(output)
-        self.assertNotIn("pool-budget", routed["tiers"])
-        self.assertNotIn("pool-budget", (routed["default"], routed["classifier"]))
+        # The preview plan itself excludes the banned model, as apply
+        # would. The plan is the output's tier map; the live router still
+        # carries its pre-preview tiers, so reading those would assert
+        # nothing about the preview.
+        planned = {
+            entry["model"]
+            for tier_map in output["tiers"].values()
+            for entries in tier_map.values()
+            for entry in entries
+        }
+        self.assertNotIn("pool-budget", planned)
+        self.assertNotIn(
+            "pool-budget",
+            (output["default_model"]["model"],
+             output["classifier"].get("model")),
+        )
 
     def test_a_malformed_ban_list_stops_the_refresh_before_any_write(self):
         for banned in ({"models": "pool-budget"}, [" pool-budget"], {"models": [], "x": 1}):

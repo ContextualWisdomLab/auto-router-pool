@@ -647,6 +647,91 @@ class RemovalTest(unittest.TestCase):
             self.assertIn("gone", catalog.load_removed(home))
         self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
 
+    def test_a_non_string_deployment_id_does_not_abort_the_probe(self):
+        # A truthy list/dict id is a malformed registry row, not a
+        # deployment: it is skipped, and the next row is still probed
+        # (and, answering 404, removed) instead of the whole probe
+        # dying on an unhashable id.
+        class Gone(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.live = True
+
+            def get(self, path, timeout=None):
+                rows = [
+                    {"model_name": "anchor",
+                     "model_info": {"id": "id-anchor", "mode": "chat"}},
+                    {"model_name": "broken",
+                     "model_info": {"id": ["not", "an", "id"], "mode": "chat"}},
+                    {"model_name": "broken-dict",
+                     "model_info": {"id": {"id": "x"}, "mode": "chat"}},
+                ]
+                if self.live:
+                    rows.append({"model_name": "gone",
+                                 "model_info": {"id": "id-gone", "mode": "chat"}})
+                    return {"data": rows}
+                # The readback registry is well-formed, so the confirmed
+                # removal can settle into the ledger.
+                return {"data": rows[:1]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 404}
+                if path == "/model/delete":
+                    self.live = False
+                return {}
+
+        client = Gone()
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            results = catalog.probe_new_deployments(
+                client, ["broken", "broken-dict", "gone"], home=home)
+            self.assertEqual(
+                [(item["model"], item["action"]) for item in results],
+                [("gone", "removed")],
+            )
+            self.assertIn("gone", catalog.load_removed(home))
+        self.assertIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
+
+    def test_a_404_for_an_id_equal_to_its_own_group_deletes_it(self):
+        # The deployment id is its own group name: re-probing that name
+        # is the pinned confirmation, not a probe of another group, so
+        # the 404 is confirmed and the deployment is removed and
+        # ledgered instead of staying unconfirmed forever.
+        class Gone(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.live = True
+
+            def get(self, path, timeout=None):
+                rows = [{"model_name": "anchor",
+                         "model_info": {"id": "id-anchor", "mode": "chat"}}]
+                if self.live:
+                    rows.append({"model_name": "gone",
+                                 "model_info": {"id": "gone", "mode": "chat"}})
+                return {"data": rows}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 404}
+                if path == "/model/delete":
+                    self.live = False
+                return {}
+
+        client = Gone()
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            results = catalog.probe_new_deployments(client, ["gone"], home=home)
+            self.assertEqual(results[0]["action"], "removed")
+            self.assertIn("gone", catalog.load_removed(home))
+        chat_calls = [call for call in client.calls
+                      if call[1] == "/v1/chat/completions"]
+        self.assertEqual([call[2]["model"] for call in chat_calls],
+                         ["gone", "gone", "gone"])
+        self.assertIn(("POST", "/model/delete", {"id": "gone"}), client.calls)
+
     def test_a_delete_still_listed_clears_only_its_pending_intent(self):
         class StillPresent(FakeClient):
             def get(self, path, timeout=None):
@@ -1070,6 +1155,45 @@ class RemovalTest(unittest.TestCase):
             ledger = catalog.load_removed(home)
             self.assertNotIn("gone", ledger)
             self.assertIn("other", ledger)
+
+    def test_sync_unsettled_removal_forms_block_ledger_for_the_model(self):
+        # The per-model exclusion covers every unsettled removal form,
+        # not only a removed action with an unavailable readback: a
+        # failed delete and an error receipt naming the affected group
+        # both leave a route that may still be registered, so a sibling
+        # route's confirmed removal must not ledger the model.
+        unsettled_forms = [
+            {"model": "gone", "action": "remove_failed",
+             "detail": "removal_intent_unconfirmed",
+             "affected": [{"group": "gone", "deployment": "id-gone-b"}]},
+            {"error": "removal_readback_unavailable",
+             "affected": [{"group": "gone", "deployment": "id-gone-b"}]},
+            {"error": "removal_ledger_unconfirmed",
+             "affected": [{"group": "gone", "deployment": "id-gone-b"}]},
+        ]
+        for unsettled in unsettled_forms:
+            with self.subTest(unsettled=unsettled), \
+                    tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                actions = [
+                    {"model": "gone", "action": "removed",
+                     "route": "openai/gone-a"},
+                    unsettled,
+                    {"model": "other", "action": "removed",
+                     "route": "openai/other"},
+                ]
+                with mock.patch.object(catalog, "_catalog_snapshot",
+                                       return_value=(set(), {})), \
+                        mock.patch.object(catalog, "apply_plan",
+                                          return_value=actions), \
+                        mock.patch.object(
+                            catalog, "probe_missing_capabilities",
+                            return_value=[]):
+                    report = catalog.sync(FakeClient(), [], home, apply=True)
+                self.assertEqual(report["removed"], ["other"])
+                ledger = catalog.load_removed(home)
+                self.assertNotIn("gone", ledger)
+                self.assertIn("other", ledger)
 
     def test_a_corrupt_removal_journal_is_not_reported_as_a_catalogue_outage(self):
         with tempfile.TemporaryDirectory() as directory:
