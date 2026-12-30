@@ -1089,3 +1089,17 @@ sequence tiebreak the receipt contract does not carry.
   attempts is unmeasured, never strong. Prior strength comes from a nested
   time split inside the window, never from rows after the evaluation
   instant.
+
+## Credential discovery isolates one bad route (ADR 0038)
+
+A `model_group_alias` repeats its target's deployment under the alias name,
+so `/model/info` lists one deployment id under several names. Credential
+auto-discovery (`plan_credential_models`) collapses alias rows to one
+representative before judging owned routes; counting them as duplicates
+raised `ambiguous auto-synced route` and discarded a whole credential's
+plan, so five credentials registered no new models on 2026-12-30. One bad
+route or one credential's discovery error skips only that model or
+credential, with the reason reported (`skipped_models`, `error_kind`
+retryable/permanent); every other addable model still registers. Exact
+owned duplicates converge by deletion, unproven duplicates are kept and
+reported, and manual routes are never touched by discovery.
