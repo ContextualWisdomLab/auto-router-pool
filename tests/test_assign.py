@@ -2807,9 +2807,6 @@ class EffortMixtureTest(unittest.TestCase):
 
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class MembersMixtureTest(unittest.TestCase):
     VARIANTS = {
         'm': {
@@ -2893,3 +2890,7 @@ class EffortFloorTest(unittest.TestCase):
         ladders = self.ladders()
         self.assertEqual(assign.anchor_scores(ladders, "weak"), {"intel": 42})
         self.assertIsNone(assign.anchor_scores(ladders, "absent"))
+
+
+if __name__ == "__main__":
+    unittest.main()
