@@ -32,14 +32,20 @@ if mode == "quota":
     # Quota evidence is a count per deployment, aggregated in the database: no
     # row limit can truncate it and no metadata payload leaves PostgreSQL.
     words = json.loads(sys.argv[5]) if len(sys.argv) > 5 else []
+    # Escape LIKE metacharacters and the escape character itself so a phrase
+    # matches literally rather than broadening into a wildcard search.
+    escaped = [
+        "%" + str(word).lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        for word in words
+    ]
     sql = (
         'SELECT model_group, model_id, COUNT(*) '
         'FROM "LiteLLM_SpendLogs" '
         'WHERE "startTime" AT TIME ZONE $$UTC$$ >= CURRENT_TIMESTAMP - make_interval(days => %s) '
         "AND status = 'failure' "
-        "AND LOWER(COALESCE(metadata->'error_information'->>'error_message', '')) LIKE ANY(%s) "
+        "AND LOWER(COALESCE(metadata->'error_information'->>'error_message', '')) LIKE ANY(%s) ESCAPE E'\\\\' "
     )
-    params = [days, ["%" + str(word).lower() + "%" for word in words]]
+    params = [days, escaped]
     if models:
         sql += 'AND model = ANY(%s) '
         params.append(models)
