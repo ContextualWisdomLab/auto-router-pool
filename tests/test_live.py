@@ -1,7 +1,11 @@
+import contextlib
+import io
 import json
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from auto_router_pool import live
 
@@ -634,6 +638,66 @@ class SeedUnblockTest(unittest.TestCase):
             live.seed_unblock(Client(), [deployment], {"alpha": "a"}, banned={"foo"}, apply=True),
             [],
         )
+
+
+class MainEvidenceHomeTest(unittest.TestCase):
+    def test_evidence_resolved_from_env_home_without_aa_cache(self):
+        # No AA cache in any state home: the pinned/external evidence file
+        # beside the env file must still be found, instead of reading it
+        # from the stale default settings.home the cache lookup fell back to.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stale = root / "stale"
+            env_home = root / "env"
+            price_home = root / "prices"
+            for home in (stale, env_home, price_home):
+                home.mkdir()
+            board = [float(i) for i in range(0, 101, 10)]
+            (env_home / "auto-pool-benchmark-evidence.json").write_text(
+                json.dumps({
+                    "reference_population": {
+                        "values": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]},
+                    "entries": [
+                        {"model": "gemini-3.8-flash", "benchmark": benchmark,
+                         "score": 50, "reporter": "third_party",
+                         "board": board}
+                        for benchmark in ("hle", "ifbench")
+                    ],
+                }))
+            (env_home / "gateway.env").write_text("")
+            prices = price_home / "prices.json"
+            prices.write_text(json.dumps(PRICES))
+            rows = [router(["gpt-6.2-sol"]), row("gpt-6.2-sol"),
+                    row("gemini-3.8-flash"), row("gemini-3.8-flash")]
+            for index, item in enumerate(rows):
+                item["model_info"]["id"] = f"id-{index}"
+
+            class Client:
+                def __init__(self, base, key):
+                    pass
+
+                def get(self, path, timeout=None):
+                    if path.startswith("/health"):
+                        return {"healthy_endpoints": [{}]}
+                    return {"current_values": {"fallbacks": []}}
+
+            settings = types.SimpleNamespace(
+                home=stale, key="test-key", litellm_base="http://x")
+            stdout = io.StringIO()
+            with mock.patch.object(live.Settings, "from_env",
+                                   return_value=settings), \
+                    mock.patch.object(live, "Client", Client), \
+                    mock.patch.object(live, "models", return_value=rows), \
+                    contextlib.redirect_stdout(stdout):
+                code = live.main([
+                    "--home", str(stale),
+                    "--env-file", str(env_home / "gateway.env"),
+                    "--prices", str(prices),
+                ])
+            self.assertEqual(code, 0)
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["evidence_groups"], 1)
+            self.assertEqual(report["terminal"], "gemini-3.8-flash")
 
 
 if __name__ == "__main__":

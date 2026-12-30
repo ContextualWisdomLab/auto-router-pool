@@ -976,6 +976,72 @@ class RemovalTest(unittest.TestCase):
                 self.assertIn("id-gone", catalog.load_pending_removals(home))
                 self.assertEqual(catalog.load_removed(home), {})
 
+    def test_sync_does_not_ledger_a_removal_without_readback(self):
+        # The delete readback is unavailable (malformed JSON from an
+        # exception-propagating client), so the action stays "removed"
+        # with remove_readback_unavailable. That unconfirmed deletion
+        # must not enter the removal ledger; the pending intent stays
+        # for reconciliation instead.
+        class Gone(FakeClient):
+            reads = 0
+
+            def get(self, path, timeout=None):
+                Gone.reads += 1
+                if Gone.reads == 1:
+                    return {"data": [
+                        {"model_name": "gone", "model_info": {
+                            "id": "id-gone", "mode": "chat"}},
+                        {"model_name": "anchor", "model_info": {
+                            "id": "id-anchor", "mode": "chat"}},
+                    ]}
+                raise json.JSONDecodeError("bad", "x", 0)
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                return {"error_status": 404} if path == "/v1/chat/completions" else {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=({"gone"}, {"gone": entry("gone")})):
+                report = catalog.sync(Gone(), [], home, apply=True)
+            receipt = [item for item in report["actions"]
+                       if item.get("model") == "gone"
+                       and item.get("action") == "removed"]
+            self.assertEqual(len(receipt), 1)
+            self.assertEqual(receipt[0]["detail"], "remove_readback_unavailable")
+            self.assertEqual(report["removed"], [])
+            self.assertEqual(catalog.load_removed(home), {})
+            self.assertIn("id-gone", catalog.load_pending_removals(home))
+
+    def test_sync_unconfirmed_route_blocks_ledger_for_the_model(self):
+        # One route of the model is confirmed removed and another route's
+        # readback was unavailable: the model must not enter the ledger
+        # on the confirmed route alone, or discovery excludes the group
+        # while the unconfirmed route may still be registered.
+        actions = [
+            {"model": "gone", "action": "removed",
+             "route": "openai/gone-a"},
+            {"model": "gone", "action": "removed",
+             "detail": "remove_readback_unavailable",
+             "route": "openai/gone-b"},
+            {"model": "other", "action": "removed",
+             "route": "openai/other"},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with mock.patch.object(catalog, "_catalog_snapshot",
+                                   return_value=(set(), {})), \
+                    mock.patch.object(catalog, "apply_plan",
+                                      return_value=actions), \
+                    mock.patch.object(catalog, "probe_missing_capabilities",
+                                      return_value=[]):
+                report = catalog.sync(FakeClient(), [], home, apply=True)
+            self.assertEqual(report["removed"], ["other"])
+            ledger = catalog.load_removed(home)
+            self.assertNotIn("gone", ledger)
+            self.assertIn("other", ledger)
+
     def test_a_corrupt_removal_journal_is_not_reported_as_a_catalogue_outage(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

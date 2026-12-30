@@ -1907,10 +1907,22 @@ def sync(client, rows: list[dict], home: Path, *, prices: dict | None = None,
         # Only a deletion after the upstream answered 404 is a withdrawal. An
         # update 404 (``removed`` key) means the gateway lost the row, not that
         # the upstream stopped serving it, so it stays out of the ledger: the
-        # next tick re-creates the row and its probe judges the upstream.
+        # next tick re-creates the row and its probe judges the upstream. A
+        # removal whose readback was unavailable is likewise unconfirmed:
+        # its pending intent stays for reconciliation, and neither the
+        # model nor its route enters the ledger on an unread registry.
+        # The exclusion is per model, not per route: a model with one
+        # confirmed and one unconfirmed route is not ledgered on the
+        # confirmed route alone while the other may still be registered.
+        unconfirmed = {
+            item["model"] for item in actions
+            if item.get("action") == "removed" and item.get("model")
+            and item.get("detail") == "remove_readback_unavailable"
+        }
         gone_items = [
             item for item in actions
             if item.get("action") == "removed" and item.get("model")
+            and item["model"] not in unconfirmed
         ]
         gone = sorted({item["model"] for item in gone_items})
         if gone:

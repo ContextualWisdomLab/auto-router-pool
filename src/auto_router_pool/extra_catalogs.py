@@ -2728,12 +2728,22 @@ def plan_credential_models(
         if (row.get("model_info") or {}).get("credential_auto_sync")
         != CREDENTIAL_OWNER
     }
-    # Name equality alone does not make this credential an operator-group
-    # server: an auto-synced row whose public name happens to match another
-    # credential's hand-registered group is still auto-synced. This
-    # credential serves the operator group only through its own hand row,
-    # or through an auto-synced sibling expansion of that exact group
-    # (owned model id equal to the group name, as sibling expansion writes).
+    # This credential serves an operator group through its own hand row,
+    # or through an auto-synced sibling expansion of that exact group.
+    # A sibling row stores the full upstream id, which may be slashed
+    # (org/k-exaone_v2.5:free) while its public name is the derived
+    # tail/stem/qualified form discovery writes, so match the group name
+    # against those derived public names, not the raw owned id alone.
+    def derived_public_names(uid) -> set[str]:
+        if not isinstance(uid, str) or not uid:
+            return set()
+        stem_id = uid.split(":", 1)[0]
+        return {
+            catalog.strip_routing_suffix(stem_id.rsplit("/", 1)[-1]),
+            catalog.strip_routing_suffix(stem_id.replace("/", "-")),
+            stem_id.replace("/", "__"),
+        }
+
     credential_operator_groups = {
         row["model_name"]
         for row in existing
@@ -2743,9 +2753,9 @@ def plan_credential_models(
         and (
             (row.get("model_info") or {}).get("credential_auto_sync")
             != CREDENTIAL_OWNER
-            or (row.get("model_info") or {}).get(
-                "credential_auto_sync_model_id"
-            ) == row.get("model_name")
+            or row.get("model_name") in derived_public_names(
+                (row.get("model_info") or {}).get(
+                    "credential_auto_sync_model_id"))
         )
     }
 
@@ -2756,14 +2766,19 @@ def plan_credential_models(
         is the same upstream model under a second name, not a new model.
         Only a version suffix (``_v2.5``, ``-v2``, ``_2.5``) is a rename:
         a word suffix names a different model, so a hand-registered qwen
-        must not block discovery of qwen-max.
+        must not block discovery of qwen-max, and a hyphenated dotted
+        generation (``llama-3.1`` against ``llama``) is a numbered
+        successor, not a rename, so the bare dotted form counts only
+        after an underscore separator.
         """
         for group in credential_operator_groups:
             for shorter, longer in ((public, group), (group, public)):
                 if not longer.startswith(shorter):
                     continue
                 suffix = longer[len(shorter):]
-                if suffix[:1] in ("_", "-", ".") and re.fullmatch(
+                if suffix[:1] in ("_", "-", ".") and (
+                    suffix[1:2] == "v" or suffix[:1] == "_"
+                ) and re.fullmatch(
                     r"v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*", suffix[1:],
                 ):
                     return True

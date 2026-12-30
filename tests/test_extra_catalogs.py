@@ -2480,11 +2480,12 @@ class OperatorGroupCredentialSyncTest(unittest.TestCase):
         )
         self.assertEqual([action for action, _ in planned], ["create"])
 
-    def test_auto_row_sharing_another_credentials_operator_name_is_not_operator(self):
-        # This credential's auto-synced row is named acme_v2 only because its
+    def test_auto_row_sharing_operator_name_plans_shared_name_refuses_rename(self):
+        # This credential's auto-synced row is named acme_v2 because its
         # upstream id is vendor/acme_v2; another credential hand-registered
-        # acme_v2. Name equality alone must not turn the auto row into an
-        # operator group and block discovery on this credential.
+        # acme_v2. The derived public name makes this credential a server
+        # of the operator group, so the shared name itself still plans as
+        # a sibling expansion while the renamed acme is refused below.
         existing = [
             {
                 "model_name": "acme_v2",
@@ -2510,12 +2511,62 @@ class OperatorGroupCredentialSyncTest(unittest.TestCase):
         ]
         planned = extra.plan_credential_models(
             "mine", "OpenAI", "https://example.test/v1",
-            [{"id": "acme", "mode": "chat"}], existing,
+            [{"id": "acme_v2", "mode": "chat"}], existing,
         )
         self.assertEqual(
             [(action, body["model_name"]) for action, body in planned],
-            [("create", "acme")],
+            [("create", "acme_v2")],
         )
+        renamed = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "acme", "mode": "chat"}], existing,
+        )
+        self.assertEqual(renamed, [])
+
+    def test_slashed_owned_id_sibling_still_guards_operator_group(self):
+        # The sibling row's owned model id is the slashed upstream id
+        # org/k-exaone_v2.5:free; its derived public name is the operator
+        # group, so renamed-family discovery on that credential is refused.
+        existing = self._existing()
+        existing[1]["litellm_params"]["model"] = "openai/org/k-exaone_v2.5:free"
+        existing[1]["model_info"]["credential_auto_sync_model_id"] = (
+            "org/k-exaone_v2.5:free")
+        planned = extra.plan_credential_models(
+            "exaone1", "OpenAI", "https://api.exaone.ai/v1",
+            [{"id": "k-exaone", "mode": "chat"}], existing,
+        )
+        self.assertEqual(planned, [])
+
+    def test_dotted_generation_suffix_is_not_a_rename(self):
+        # llama-3.1 is a numbered successor of a hand-registered llama,
+        # not the same model under a version-renamed name. The rename
+        # shapes that stay refused: _v2.5 (above), -v2 and _2.5.
+        def existing_for(group):
+            return [{
+                "model_name": group,
+                "litellm_params": {
+                    "model": f"openai/{group}",
+                    "litellm_credential_name": "mine",
+                },
+                "model_info": {"id": "dep-hand", "mode": "chat",
+                               "is_free": True},
+            }]
+
+        planned = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "llama-3.1", "mode": "chat"}], existing_for("llama"),
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "llama-3.1")],
+        )
+        for group in ("model-v2", "model_2.5"):
+            with self.subTest(group=group):
+                refused = extra.plan_credential_models(
+                    "mine", "OpenAI", "https://example.test/v1",
+                    [{"id": "model", "mode": "chat"}], existing_for(group),
+                )
+                self.assertEqual(refused, [])
 
     def test_word_suffix_is_a_different_model_not_a_rename(self):
         # A hand-registered qwen must not block qwen-max: only a version
