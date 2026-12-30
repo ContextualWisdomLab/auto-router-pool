@@ -100,20 +100,23 @@ def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[
         if not deployment:
             raise ValueError(f"banned deployment missing id: {row.get('model_name')}")
         expected_deployments.add(str(deployment))
-        if apply and not info.get("blocked"):
-            result = client.post("/model/block", {"model_id": deployment})
-            if result.get("error_status") is not None:
-                raise ValueError(f"failed to block banned deployment {row.get('model_name')}")
         if apply:
+            # Set the marker first so that if the block fails, the deployment
+            # is left marked-but-not-blocked (which recovery will not unblock,
+            # since it checks blocked=True before deciding to unblock).
             result = client.patch(
                 f"/model/{deployment}/update", {"model_info": {MARKER: True}}
             )
             if result.get("error_status") is not None:
                 raise ValueError(f"failed to mark banned deployment {row.get('model_name')}")
-        # Keep the in-memory plan truthful in preview too; only remote writes
-        # are gated by apply.
-        info["blocked"] = True
-        info[MARKER] = True
+        if apply and not info.get("blocked"):
+            result = client.post("/model/block", {"model_id": deployment})
+            if result.get("error_status") is not None:
+                raise ValueError(f"failed to block banned deployment {row.get('model_name')}")
+        # Keep the in-memory plan truthful only when we actually applied.
+        if apply:
+            info["blocked"] = True
+            info[MARKER] = True
         actions.append({"model": row.get("model_name"), "deployment": deployment,
                         "action": "blocked" if apply else "would_block"})
 

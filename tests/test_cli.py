@@ -1491,7 +1491,7 @@ class RefreshTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(output["error"], "operator_bans_failed")
         self.assertIn("readback", output["detail"])
-        self.assertEqual(writes[0], ("block", "pool-budget"))
+        self.assertEqual(writes[0], ("update", "/model/pool-budget/update"))
         self.assertEqual(self.patch_count, 0)
 
     def test_sync_catalogs_malformed_readback_stops_router_writes(self):

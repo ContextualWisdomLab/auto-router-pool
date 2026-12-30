@@ -1255,6 +1255,15 @@ def _run_locked(args, settings: Settings) -> int:
             return 1
         return 0
 
+    if args.audit:
+        # The audit is a receipt over every row, not a candidate shortlist. It
+        # exits before any planning so an inspection run never writes a tier.
+        from .audit import run as audit_run
+
+        receipt = audit_run(rows, litellm, aliases=set(group_aliases or ()))
+        print(json.dumps({"audit": receipt}, ensure_ascii=False))
+        return 0 if receipt["totals"]["accounted"] else 1
+
     # The pool is the solution of a program. Without the solver there is no
     # assignment, and the previous one stays live: refusing here -- before the
     # gateway is read -- is what keeps a rule-based answer from being published
@@ -1297,15 +1306,6 @@ def _run_locked(args, settings: Settings) -> int:
         group_aliases = retirements.derived_aliases(rows)
         aliases_source = "registry"
     clock.mark("aliases")
-
-    if args.audit:
-        # The audit is a receipt over every row, not a candidate shortlist. It
-        # exits before any planning so an inspection run never writes a tier.
-        from .audit import run as audit_run
-
-        receipt = audit_run(rows, litellm, aliases=set(group_aliases or ()))
-        print(json.dumps({"audit": receipt}, ensure_ascii=False))
-        return 0 if receipt["totals"]["accounted"] else 1
 
     audit_applied = 0
     if args.audit_receipt:

@@ -1000,13 +1000,19 @@ def _cliproxy_base_from_owned_route(row: dict) -> tuple[str, str] | None:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, "", "", "")), provider
 
 
-def choose_cliproxy_upstream(found, upstreams=None) -> str | None:
-    """Choose the first operator-configured upstream that the proxy advertises."""
+def choose_cliproxy_upstream(found, upstreams=None, banned=None) -> str | None:
+    """Choose the first operator-configured upstream that the proxy advertises.
+
+    Skips any upstream that appears in the banned set, so that a banned first
+    upstream does not block the entire route — an unbanned alternative will be
+    selected instead.
+    """
     if upstreams is None:
         _, upstreams, _, _ = _cliproxy_settings()
     present = set(found)
+    banned_set = set(banned or ())
     for identifier in upstreams:
-        if identifier in present:
+        if identifier in present and identifier not in banned_set:
             return identifier
     return None
 
@@ -1207,7 +1213,7 @@ def sync_cliproxy_route(client, home: Path, rows: list[dict], apply: bool = Fals
         found = proxy_models(base, container=container)
     except (RuntimeError, ValueError) as error:
         return {"skipped": str(error)}
-    upstream = choose_cliproxy_upstream(found, upstreams)
+    upstream = choose_cliproxy_upstream(found, upstreams, banned=banned)
     action, body = plan_cliproxy_route(
         rows, upstream, api_base=base, credentials=credentials,
         public_model=public_model, provider_override=provider, banned=banned,

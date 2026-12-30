@@ -58,7 +58,7 @@ def test_preview_does_not_write():
     rows = [row("alpha", "a")]
     client = Client(rows)
     operator_bans.enforce(client, rows, {"alpha"}, apply=False)
-    assert client.calls == [] and rows[0]["model_info"]["blocked"] is True
+    assert client.calls == [] and rows[0]["model_info"]["blocked"] is False
 
 def test_readback_requires_every_expected_deployment_and_marker():
     rows = [row("alpha", "a"), row("alpha", "b")]
@@ -108,7 +108,7 @@ def registered_late(blocked):
 
 
 def test_a_sibling_registered_after_the_snapshot_is_banned_too():
-    for blocked, writes in ((False, ["/model/block", "/model/b/update"]),
+    for blocked, writes in ((False, ["/model/b/update", "/model/block"]),
                             (True, ["/model/b/update"])):
         initial, persisted = registered_late(blocked)
         client = Registry(persisted)
@@ -155,7 +155,7 @@ def test_an_upstream_ban_blocks_the_registered_synced_route():
             assert target["model_info"]["blocked"]
             assert target["model_info"][operator_bans.MARKER]
             assert neighbour["model_info"]["blocked"] is False
-            assert [path for path, _ in client.calls] == ["/model/block", "/model/a/update"]
+            assert [path for path, _ in client.calls] == ["/model/a/update", "/model/block"]
 
 
 def test_only_the_credential_sync_matches_a_tagged_upstream_by_its_base():
@@ -163,3 +163,37 @@ def test_only_the_credential_sync_matches_a_tagged_upstream_by_its_base():
     rows[0]["model_info"]["credential_auto_sync_model_id"] = "org/model:free"
     rows[1]["model_info"]["lmstudio_model_id"] = "org/model:free"
     assert operator_bans.matching(rows, {"model"}) == rows[:1]
+
+
+def test_marker_is_set_before_block_so_block_fail_propagates():
+    """If block POST fails after marker PATCH, the ValueError propagates."""
+    rows = [row("alpha", "a")]
+    class MarkerFirst(Client):
+        def post(self, path, body):
+            self.calls.append((path, body))
+            if path == "/model/block":
+                return {"error_status": 500, "message": "block failed"}
+            return super().post(path, body)
+
+        def patch(self, path, body):
+            self.calls.append((path, body))
+            if path == "/model/a/update":
+                # Marker PATCH succeeds
+                return super().patch(path, body)
+            return super().patch(path, body)
+
+        def get(self, path):
+            return {"data": json.loads(json.dumps(self.rows))}
+
+    client = MarkerFirst(rows)
+    try:
+        operator_bans.enforce(client, rows, {"alpha"}, apply=True)
+        raise AssertionError("block failure should propagate")
+    except ValueError:
+        pass
+
+    # Verify marker was set before block: first call is marker PATCH
+    orders = [p for p, _ in client.calls]
+    assert "/model/a/update" in orders
+    assert "/model/block" in orders
+    assert orders.index("/model/a/update") < orders.index("/model/block")
