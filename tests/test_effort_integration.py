@@ -51,6 +51,23 @@ class DispatchTest(unittest.TestCase):
         )
         self.assertIn(result["reasoning_effort"], {"low", "high"})
 
+    def test_valid_override_without_published_mixture_dispatches(self):
+        # Graphify: the override never dispatches the mixture, so a
+        # tier/model with no published mixture must not reject an effort
+        # that is supported and inside the hard-floor proof.
+        empty = EffortConsumer({}, {"a": {"low", "high"}})
+        result = dispatch_params(empty, "SIMPLE", "a",
+                                 {"reasoning_effort": "high"},
+                                 override=True, hard_allowed={"high"})
+        self.assertEqual(result["reasoning_effort"], "high")
+
+    def test_invalid_override_without_published_mixture_is_rejected(self):
+        empty = EffortConsumer({}, {"a": {"low", "high"}})
+        with self.assertRaises(UnsupportedEffort):
+            dispatch_params(empty, "SIMPLE", "a",
+                            {"reasoning_effort": "low"},
+                            override=True, hard_allowed={"high"})
+
     def test_missing_mixture_fails_closed(self):
         empty = EffortConsumer({}, {"a": {"low", "high"}})
         with self.assertRaises(UnsupportedEffort):

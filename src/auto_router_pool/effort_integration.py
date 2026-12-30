@@ -22,13 +22,16 @@ def dispatch_params(consumer, tier, model, params, *, override=False, hard_allow
     result = dict(params)
     weights = consumer.mixtures.get(tier, {}).get(model)
     supported = consumer.supported.get(model, set())
-    if not weights:
-        raise UnsupportedEffort(f"uncertified effort dispatch: {tier}/{model}")
     if override:
+        # The override never dispatches the mixture, so a tier/model with
+        # no published mixture must not reject an effort that is supported
+        # and inside the caller's hard-floor proof.
         effort = result.get("reasoning_effort")
         if effort not in supported or effort not in hard_allowed:
             raise UnsupportedEffort(f"caller effort violates hard floor: {tier}/{model}")
         return result
+    if not weights:
+        raise UnsupportedEffort(f"uncertified effort dispatch: {tier}/{model}")
     if any(e not in supported or e not in hard_allowed for e, w in weights if w > 0):
         raise UnsupportedEffort(f"uncertified effort dispatch: {tier}/{model}")
     effort = consumer.select_effort(tier, model)

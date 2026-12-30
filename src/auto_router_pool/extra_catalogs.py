@@ -2713,6 +2713,62 @@ def plan_credential_models(
                 owned_by_id.setdefault(uid, []).append(row)
                 owned_stems.setdefault(name, set()).add(uid.split(":", 1)[0])
 
+    # A group the operator registered by hand (a row with no credential
+    # auto-sync ownership) is the operator's target list. When this credential
+    # already serves such a group, discovery must not invent a second public
+    # name on the same credential: the upstream catalogue naming the model
+    # differently (k-exaone) from the operator's registration
+    # (k-exaone_v2.5) created shadow deployments that split routing and were
+    # then paused and unpaused independently of the operator's group.
+    # Sibling expansion of an operator group and updates of owned rows stay
+    # allowed; a credential serving no operator group keeps full discovery.
+    operator_groups = {
+        row["model_name"]
+        for row in existing
+        if (row.get("model_info") or {}).get("credential_auto_sync")
+        != CREDENTIAL_OWNER
+    }
+    # Name equality alone does not make this credential an operator-group
+    # server: an auto-synced row whose public name happens to match another
+    # credential's hand-registered group is still auto-synced. This
+    # credential serves the operator group only through its own hand row,
+    # or through an auto-synced sibling expansion of that exact group
+    # (owned model id equal to the group name, as sibling expansion writes).
+    credential_operator_groups = {
+        row["model_name"]
+        for row in existing
+        if (row.get("litellm_params") or {}).get("litellm_credential_name")
+        == credential
+        and row.get("model_name") in operator_groups
+        and (
+            (row.get("model_info") or {}).get("credential_auto_sync")
+            != CREDENTIAL_OWNER
+            or (row.get("model_info") or {}).get(
+                "credential_auto_sync_model_id"
+            ) == row.get("model_name")
+        )
+    }
+
+    def renamed_operator_family(public: str) -> bool:
+        """Catalogue name is a stem variant of an operator group here.
+
+        k-exaone against the operator's k-exaone_v2.5 on the same credential
+        is the same upstream model under a second name, not a new model.
+        Only a version suffix (``_v2.5``, ``-v2``, ``_2.5``) is a rename:
+        a word suffix names a different model, so a hand-registered qwen
+        must not block discovery of qwen-max.
+        """
+        for group in credential_operator_groups:
+            for shorter, longer in ((public, group), (group, public)):
+                if not longer.startswith(shorter):
+                    continue
+                suffix = longer[len(shorter):]
+                if suffix[:1] in ("_", "-", ".") and re.fullmatch(
+                    r"v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*", suffix[1:],
+                ):
+                    return True
+        return False
+
     planned: list[tuple[str, dict]] = []
     planned_orders: dict[str, int] = {}
     allocated: dict[str, str] = {}
@@ -2767,6 +2823,15 @@ def plan_credential_models(
         if public in banned:
             slots += 1
             continue
+        if (
+            not previous
+            and public not in operator_groups
+            and renamed_operator_family(public)
+        ):
+            # Unregistered public name on a credential that already serves an
+            # operator-registered group: never create it.
+            slots += 1
+            continue
         if not previous:
             allocated[public] = stem_id
         same = by_name.get(public, [])
@@ -2814,6 +2879,17 @@ def plan_credential_models(
         if isinstance(caps, list) and "tool_use" in caps:
             info["supports_function_calling"] = True
 
+        if info.get("is_free") is True and not costs:
+            # Declared free is a price, not the absence of one. Writing the
+            # explicit zero keeps the deployment out of the price-less rung
+            # ban and out of the paid billing bucket that a missing price
+            # otherwise implies.
+            costs = {
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            }
+            info.setdefault("input_cost_per_token", 0.0)
+            info.setdefault("output_cost_per_token", 0.0)
         params_raw = {
             "model": f"{prefix}/{uid}",
             "custom_llm_provider": custom_provider,

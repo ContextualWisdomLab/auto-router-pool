@@ -58,3 +58,14 @@ and priced out of high-volume roles, the classifier, the default and the
 head of fallback lists, in proportion to how fast it is draining relative
 to its reset. When the window refills, the measured pace returns to 1 and
 the model competes at list price again with no operator action.
+
+## Amendment 2026-12-29 — measured burn rate
+
+Pace alone priced a window draining right now at the calendar share.
+The Pro window reset and reached 68% used in 87 minutes of a
+seven-day window: pace about 3x, measured burn more than 200x the
+rate the remaining 32% allows over 6.9 days. Scarcity is now
+`max(1, pace, burn)` with
+`burn = (used / elapsed) / (remaining / time to reset)`, the elapsed
+share floored at one percent of the window so a reading in the first
+minutes after a reset does not ban a model on rounding. See ADR 0027.

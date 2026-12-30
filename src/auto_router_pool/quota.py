@@ -11,7 +11,8 @@ receives, per quota-governed model, a measured reading
 and compiles it into a scarcity multiplier on the model's run cost:
 
     pace        = (time to reset / window) / remaining
-    scarcity    = max(1, pace)
+    burn        = (used / elapsed) / (remaining / time to reset)
+    scarcity    = max(1, pace, burn)
 
 ``time to reset / window`` is the share of the window that would still be
 unused if consumption had been spread evenly; dividing by what actually
@@ -19,10 +20,20 @@ remains compares the sustainable burn rate (``remaining / time to reset``)
 with the window's average rate (``1 / window``). ``pace > 1`` means the
 quota is being spent faster than the remaining period allows, so every run
 is charged ``pace`` times its list price and the programs conserve the model
-starting now, not when it hits zero. As ``remaining -> 0`` the multiplier
-grows without bound, which is the allocation cap: a nearly spent model wins
-only where nothing else clears the floor. A surplus (``pace < 1``) never
-discounts below list price, so cheapest-sufficient is preserved.
+starting now, not when it hits zero.
+
+Pace alone understates a window that is being drained right now: on
+2026-12-29 the ChatGPT Pro window reset and reached 68% used in 87 minutes
+of a seven-day window, which pace priced at only about 3x while the measured
+burn rate was more than two hundred times the rate the remaining 32% allows
+over the 6.9 days left. ``burn`` is that measured rate ratio -- what the
+window actually spent per elapsed second over what it may spend per
+remaining second -- so a quota draining at its current speed is charged in
+proportion to the overshoot, not to the calendar share. As
+``remaining -> 0`` the multiplier grows without bound, which is the
+allocation cap: a nearly spent model wins only where nothing else clears
+the floor. A surplus never discounts below list price, so
+cheapest-sufficient is preserved.
 
 A governed model with no measurement is never assumed unlimited. It is
 charged the largest measured scarcity in the pool; when nothing in the pool
@@ -80,7 +91,18 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
         horizon = float(reading.reset_at) - moment
         if horizon <= 0:
             return None
-        pace = (horizon / float(reading.window)) / remaining
+        window = float(reading.window)
+        pace = (horizon / window) / remaining
+        elapsed = window - horizon
+        used = 1.0 - remaining
+        if elapsed > 0 and used > 0:
+            # Measured burn over allowed burn. The elapsed share is floored
+            # at one percent of the window: a reading taken in the first
+            # minutes after a reset divides by a near-zero elapsed time and
+            # would ban the model on rounding, while a real drain (68% in
+            # 87 minutes of a week) still prices in the hundreds.
+            burn = (used / max(elapsed, window / 100.0)) / (remaining / horizon)
+            pace = max(pace, burn)
     else:
         # No clock: the remaining share alone bounds the pace from below.
         pace = 1.0 / remaining

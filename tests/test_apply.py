@@ -523,7 +523,14 @@ class ClassifierTest(unittest.TestCase):
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": model_name,
             "timeout_ms": timeout,
+            "max_output_tokens": apply.CLASSIFIER_MAX_OUTPUT_TOKENS,
         }
+        row["litellm_params"]["complexity_router_config"][
+            "classifier_context_window_size"
+        ] = apply.CLASSIFIER_CONTEXT_WINDOW_SIZE
+        row["litellm_params"]["complexity_router_config"][
+            "classifier_context_budget_chars"
+        ] = apply.CLASSIFIER_CONTEXT_BUDGET_CHARS
         return row
 
     def test_plan_pins_classifier_to_budget(self):
@@ -533,6 +540,8 @@ class ClassifierTest(unittest.TestCase):
         classifier = changes[0]["config"]["classifier_llm_config"]
         self.assertEqual(classifier["model"], "budget")
         self.assertEqual(classifier["timeout_ms"], apply.CLASSIFIER_TIMEOUT_MS)
+        self.assertEqual(
+            classifier["max_output_tokens"], apply.CLASSIFIER_MAX_OUTPUT_TOKENS)
 
     def test_pinned_classifier_is_unchanged(self):
         rows = [self.row_with_classifier("budget", apply.CLASSIFIER_TIMEOUT_MS),
@@ -1788,7 +1797,12 @@ class DecisionClassifierPlanTest(unittest.TestCase):
         row = router("auto", 400000, {tiers.T_SIMPLE: [("small", "low")]})
         row["litellm_params"]["complexity_router_config"]["classifier_llm_config"] = {
             "model": "small", "timeout_ms": apply.CLASSIFIER_TIMEOUT_MS,
+            "max_output_tokens": apply.CLASSIFIER_MAX_OUTPUT_TOKENS,
         }
+        row["litellm_params"]["complexity_router_config"].update({
+            "classifier_context_window_size": apply.CLASSIFIER_CONTEXT_WINDOW_SIZE,
+            "classifier_context_budget_chars": apply.CLASSIFIER_CONTEXT_BUDGET_CHARS,
+        })
         return row
 
     def decision(self, blocked=False):
@@ -1907,6 +1921,20 @@ class DecisionClassifierPlanTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "server rejected auto: opensource_classifier_config invalid"):
             apply.validate(RejectingClient(), [{"model_name": "auto", "config": {}}])
+
+    def test_validate_retries_gateway_overload(self):
+        class FlakyClient:
+            def __init__(self):
+                self.calls = 0
+            def post(self, path, body):
+                self.calls += 1
+                if self.calls < 3:
+                    return {"error_status": 502, "error_body": None}
+                return {"valid": True}
+        client = FlakyClient()
+        with mock.patch.object(apply.time, "sleep", return_value=None):
+            apply.validate(client, [{"model_name": "auto", "config": {}}])
+        self.assertEqual(client.calls, 3)
 
 
 class RoutingClient:

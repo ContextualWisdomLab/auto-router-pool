@@ -25,11 +25,13 @@ from . import (
     contracts,
     coverage,
     jsonstore,
+    linking,
     operator_bans,
     parameter_sources,
     quality_evidence,
     rate_limit,
     refusal,
+    response_guard,
     retirements,
     tool_sources,
     tool_verify,
@@ -49,6 +51,7 @@ from .apply import (
     auto_fallback_edges,
     backup,
     classifier_drift,
+    classifier_reasoning_effort,
     clear_auto_fallback,
     context_drift,
     effort_supports,
@@ -83,6 +86,7 @@ from .client import (
     deployment_health_detail,
     models,
     probe,
+    probe_classifier_rubric,
     probe_decision_choice,
     probe_with_usage,
     verify_deployment,
@@ -162,8 +166,8 @@ from .quarantine import (
 from .quarantine import sweep as quarantine_sweep
 from .registry import ensure_guests, load_guests, registered
 from .tiers import (
-    FRONTIER, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
-    T_CODE, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
+    FRONTIER, FRONTIER_LOW, ROUTERS, TASK_DIMENSIONS, TIER_CONTRACTS,
+    T_CODE, T_CODE_LOW, T_OPS, TIER_DIMENSIONS, TIER_FLOORS, dimension_map,
     enforced_contract, fill_missing_tiers, member_name, policies, publishable,
     redundant, routers,
     survivor,
@@ -355,6 +359,44 @@ def catalogue(rows: list[dict], prefix: str = "", suffixes=(),
     ]
     return filtered(names, prefix, suffixes)
 
+
+def probed_classifier(litellm, rows, candidates, floor, *, unavailable, status, **kwargs):
+    """Select an LLM classifier that a live rubric probe proves can classify.
+
+    The quality solve ranks groups by measured index and price; it cannot see
+    that the winning group is blocked, rate limited, or too slow, and the
+    router then falls back on every request while the plan looks applied.
+    Each selected group is therefore asked a real rubric question at its
+    published effort. A group that fails is banned for this run and the
+    solve runs again, so classification degrades to the next cheapest
+    sufficient group instead of to no classification at all.
+    """
+    banned = set(unavailable or ())
+    attempts = []
+    note = {}
+    for _ in range(8):
+        model, note = select_classifier(
+            rows, candidates, floor, unavailable=banned, **kwargs
+        )
+        if not model:
+            return None, {**note, "probe_attempts": attempts}
+        ok, reason, effort = probe_classifier_rubric(
+            litellm, model, classifier_reasoning_effort(rows, model)
+        )
+        attempts.append(
+            {"model": model, "ok": ok, "reason": reason, "effort": effort}
+        )
+        if ok:
+            return model, {**note, "effort": effort, "probe_attempts": attempts}
+        status[model] = f"classifier_{reason}"
+        banned.add(model)
+    return None, {
+        **note,
+        "capacity_status": "infeasible",
+        "capacity_relaxed": False,
+        "infeasible_constraint": "classifier_probe",
+        "probe_attempts": attempts,
+    }
 
 def unavailable_chat(litellm, names, in_use: AbstractSet[str] | None = frozenset()):
     """Chat solvers that failed a probe for a reason a re-plan can fix.
@@ -1266,6 +1308,10 @@ def parse_args(argv=None):
         help="cap pooled cooldowns, clear only proven recoveries, and exit",
     )
     parser.add_argument(
+        "--cooldown-cap-only", action="store_true",
+        help="with --repair-cooldowns, only cap cooldown TTLs; skip recovery probes",
+    )
+    parser.add_argument(
         "--health-report", action="store_true",
         help="write a bounded health report for every deployment and exit",
     )
@@ -1420,6 +1466,12 @@ def _run_configured(args, settings: Settings) -> int:
     """Dispatch a command only after its environment and policy are valid."""
     if args.home:
         settings.home = args.home
+    if args.cooldown_cap_only and not args.repair_cooldowns:
+        # --cooldown-cap-only only modifies --repair-cooldowns (see its
+        # help text). Alone it used to fall through to a full refresh, so
+        # name the mistake instead of silently doing a different job.
+        print(json.dumps({"error": "cooldown_cap_only_requires_repair_cooldowns"}))
+        return 1
     if args.micro is not None:
         settings.micro = csv(args.micro)
 
@@ -1493,7 +1545,16 @@ def _run_configured(args, settings: Settings) -> int:
         return 1
 
     settings.home.mkdir(parents=True, exist_ok=True)
-    lock_path = settings.home / "auto-pool-refresh.lock"
+    # The cap-only cooldown pass only shortens Redis TTLs; it must not
+    # queue behind a 27-minute watch tick on the refresh lock, or the
+    # five-minute cadence never runs (every run skipped locked on
+    # 2026-12-29). It takes its own lock; the compare-and-set in the cap
+    # makes a concurrent watch tick safe.
+    lock_path = settings.home / (
+        "auto-pool-cooldown-cap.lock"
+        if args.repair_cooldowns and args.cooldown_cap_only
+        else "auto-pool-refresh.lock"
+    )
     lock_path.touch()
     with lock_path.open("r") as handle:
         try:
@@ -1516,6 +1577,21 @@ def _run_locked(args, settings: Settings) -> int:
             apply_changes(litellm, [], recovery_receipt=recovery_receipt)
         except (OSError, ValueError, RuntimeError) as error:
             print(json.dumps({"result": "rejected", "error": str(error)}))
+            return 1
+    response_guard_report = None
+    if args.apply:
+        # A refusal or empty answer returned as HTTP 200 never reaches the
+        # router's error fallback walk.  Keep the deployment guard copied
+        # into the mounted callback module and registered; fail closed if
+        # either half cannot be proven.
+        response_guard_report = response_guard.ensure_response_guard(
+            litellm, settings.home, apply=True
+        )
+        if response_guard_report.get("error"):
+            print(json.dumps({
+                "result": "response_guard_failed",
+                "response_guard": response_guard_report,
+            }))
             return 1
     clock = _Clock()
 
@@ -1540,7 +1616,7 @@ def _run_locked(args, settings: Settings) -> int:
                 prices = json.loads(Path(catalog_path).read_text())
         except (OSError, ValueError):
             prices = {}
-        output = {}
+        output = {"response_guard": response_guard_report}
         rate_limit_unreadable = False
         if args.sync_catalogs or args.sync_tool_claims:
             # Public directories describe the model, not the deployment, and
@@ -1661,13 +1737,22 @@ def _run_locked(args, settings: Settings) -> int:
                 (settings.home / "auto-pool-replan-pending").touch()
         if args.repair_cooldowns:
             output["cooldowns"] = repair_cooldowns(
-                litellm, rows, settings.home, apply=args.apply
+                litellm, rows, settings.home, apply=args.apply,
+                cap_only=args.cooldown_cap_only,
             )
-            # A cooled router is not a cooled upstream: it is the name the client
-            # asks for, so its cooldown takes the whole pool out of service.
-            output["router_cooldowns"] = exempt_router_cooldowns(
-                litellm, rows, settings.home, apply=args.apply
-            )
+            if args.cooldown_cap_only:
+                # The five-minute cap-only pass caps cooldown TTLs.
+                # Pinning routers open is a separate model_info patch (with
+                # its own verification); it belongs to the full repair
+                # pass, not this one.
+                output["router_cooldowns"] = {"skipped": "cooldown_cap_only"}
+            else:
+                # A cooled router is not a cooled upstream: it is the name the
+                # client asks for, so its cooldown takes the whole pool out
+                # of service.
+                output["router_cooldowns"] = exempt_router_cooldowns(
+                    litellm, rows, settings.home, apply=args.apply
+                )
         if args.health_report:
             output["health"] = health_report(
                 litellm, rows, settings.home, redact=settings.key
@@ -2429,6 +2514,7 @@ def _run_locked(args, settings: Settings) -> int:
                 "result": fast_result,
                 "fingerprint": current_fp[:12],
                 "tier_fallbacks": tier_fallbacks,
+                "response_guard": response_guard_report,
                 "cliproxy_rate_limit": rate_limit.summary(cliproxy_rate_limit),
                 "timings": clock.spans,
             }))
@@ -2738,6 +2824,34 @@ def _run_locked(args, settings: Settings) -> int:
         settings.home / "auto-pool-score-base-form.json", population,
         dict(TASK_DIMENSIONS), complete=False,
     )
+    # External benchmark evidence, equipercentile-linked (linking.py, ADR
+    # 0029): a probe-healthy group AA never measured still competes in the
+    # task tiers on its linked dimension percentiles. Direct AA measurement
+    # wins -- attach_linked_dimensions never touches a model already in the
+    # ladder -- and an unpriced group stays out.
+    linked_evidence = linking.load_external_evidence(
+        settings.home / linking.EVIDENCE_FILENAME,
+        linking.aa_reference(cache),
+    )
+    linked_evidence = {
+        name: entries for name, entries in linked_evidence.items()
+        if name in scored and name not in candidates
+    }
+    linked_prices: dict[str, tuple] = {}
+    if linked_evidence:
+        for row in rows:
+            name = row.get("model_name")
+            if name not in linked_evidence:
+                continue
+            info = row.get("model_info") or {}
+            pin, pout = (info.get("input_cost_per_token"),
+                         info.get("output_cost_per_token"))
+            if not (isinstance(pin, (int, float))
+                    and isinstance(pout, (int, float))):
+                continue
+            price = (float(pin) * 1e6, float(pout) * 1e6)
+            if name not in linked_prices or sum(price) < sum(linked_prices[name]):
+                linked_prices[name] = price
     merged_survivors = merge_survivors(merged_constructs)
     role_dimensions = {name: field for name, field in TASK_DIMENSIONS.items()
                        if name in distinct_dimensions}
@@ -3000,6 +3114,9 @@ def _run_locked(args, settings: Settings) -> int:
         scaled = link(candidates, usable, base_form, population) if usable else {}
         if scaled and frozen_quality is not None:
             scaled, _ = quality_evidence.attach(scaled, rows, frozen_quality)
+        if scaled and linked_evidence:
+            scaled = linking.attach_linked_dimensions(
+                scaled, linked_evidence, linked_prices)
         score_link[router_name] = {
             "dimensions": sorted(dimensions),
             "comparable": sorted(usable),
@@ -3021,28 +3138,49 @@ def _run_locked(args, settings: Settings) -> int:
         }
         if not scaled:
             continue
-        # A tier's floor is its role anchor's measured vector: budget is
-        # the weakest measured model, primary the next, so their tiers buy
-        # the cheapest rung near that level. Only premium keeps the
-        # full-population optimum -- the top level is never relaxed. Giving
-        # every role the peak vector (the previous code) made the budget
-        # tier a frontier tier: one member, at ``max``, on every router.
+        # A tier's floor is its role anchor's measured vector at the
+        # tier's effort band: budget is the weakest measured model,
+        # primary the next, so their tiers buy the cheapest rung near
+        # that level. Premium anchors at its high rung, not at the
+        # population peak: the peak vector is assembled from different
+        # models' best coordinates and only a max-effort rung could
+        # clear it, which made every premium tier an over-reasoning
+        # tier. The frontier tier itself is placed at the best measured
+        # coordinate by ``place`` and is never relaxed.
         anchors = {}
         anchor_models = {}
         for role in ("budget", "primary", "premium"):
-            if role == "premium":
-                anchors[role] = {
-                    name: measured_task_anchors[name]["score"]
-                    for name in dimensions if name in measured_task_anchors
-                }
-                continue
-            model = role_anchors.get(role)
-            vector = anchor_scores(scaled, model) if model else None
+            model = role_anchors.get(role) or (
+                premium[0] if role == "premium" else None)
+            vector = anchor_scores(
+                scaled, model,
+                effort_cap="high" if role == "premium" else "medium",
+            ) if model else None
             if vector:
                 anchors[role] = {
                     name: vector[name] for name in dimensions if name in vector
                 }
                 anchor_models[role] = model
+            elif role == "premium":
+                anchors[role] = {
+                    name: measured_task_anchors[name]["score"]
+                    for name in dimensions if name in measured_task_anchors
+                }
+        # Subdivided low-effort tiers anchor on the same role model
+        # measured at low effort, so an advanced model at ``low`` sets a
+        # floor its own low rung clears.
+        if router_name == "auto":
+            for tier, role in ((T_CODE_LOW, "primary"),
+                               (FRONTIER_LOW, "premium")):
+                model = anchor_models.get(role)
+                vector = anchor_scores(
+                    scaled, model, effort_cap="low") if model else None
+                if vector:
+                    anchors[tier] = {
+                        name: vector[name] for name in dimensions
+                        if name in vector
+                    }
+                    anchor_models[tier] = model
         caps = {}
         missing_anchors = missing_task_anchor_dimensions(
             router_name, anchors, merged_survivors
@@ -3355,6 +3493,7 @@ def _run_locked(args, settings: Settings) -> int:
         router_map, assigned, unavailable=unavailable,
         evidence=capability_evidence, gaps=tier_gaps,
         withheld=redundancy_withheld,
+        effort_support=effort_supports(rows),
     )
     # Every configured router must retain a live text tier, even if its task
     # taxonomy also carries media tiers. A media-only map would send chat
@@ -3592,8 +3731,9 @@ def _run_locked(args, settings: Settings) -> int:
         # Classification runs on every request. The cheapest model above the
         # same floor beats the runner-up: an Opus judge on each turn costs more
         # than the tiering it saves.
-        classifier_model, classifier_note = select_classifier(
-            rows, candidates, budget_index_floor, unavailable=unavailable,
+        classifier_model, classifier_note = probed_classifier(
+            litellm, rows, candidates, budget_index_floor,
+            unavailable=unavailable, status=status,
             quality_floors=quality_floors,
             instruction_floor=instruction_floor,
             min_rpm=min_classifier_rpm,
@@ -3856,6 +3996,7 @@ def _run_locked(args, settings: Settings) -> int:
         "score_updates": updates,
         "quarantined": sorted(set(quarantined)),
         "tier_fallbacks": tier_fallbacks,
+        "response_guard": response_guard_report,
         "limits": limit_plan,
         # The sample gates a capacity reading has to clear before it may be
         # written. They are measurement conditions, not score bands, and they
@@ -4031,9 +4172,9 @@ def _run_locked(args, settings: Settings) -> int:
                 and any("rpm" in (item.get("fields") or {}) for item in written_limits)
             ):
                 effective_rows = rows_with_written_limits(rows, written_limits)
-                classifier_model, classifier_note = select_classifier(
-                    effective_rows, candidates, budget_index_floor,
-                    unavailable=unavailable,
+                classifier_model, classifier_note = probed_classifier(
+                    litellm, effective_rows, candidates, budget_index_floor,
+                    unavailable=unavailable, status=status,
                     quality_floors=quality_floors,
                     instruction_floor=instruction_floor,
                     min_rpm=min_classifier_rpm,

@@ -97,6 +97,12 @@ def _billing_class(row: dict) -> str:
     let paid exhaustion block zero-cost routes.
     """
     info = row.get("model_info") or {}
+    if info.get("is_free") is True:
+        # An explicit free declaration is a zero price, not a missing one.
+        # Treating it as paid put free deployments in the credential's paid
+        # bucket, so one canary verdict paused every deployment sharing the
+        # credential regardless of its own health.
+        return "free"
     pin = info.get("input_cost_per_token")
     pout = info.get("output_cost_per_token")
     if (
@@ -564,7 +570,6 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
 
     simulated_blocks: set[str] = set()
     simulated_recoveries: set[str] = set()
-    retry_delays = iter(READBACK_DELAYS)
     block_owners = (
         MARKER, TRIAGE_MARKER, BUDGET_MARKER, LIVE_FAILURE_MARKER,
         CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
@@ -661,10 +666,11 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                         )
                         if verified or attempt >= len(delays):
                             break
-                        delay = next(retry_delays, None)
-                        if delay is None:
-                            break
-                        time.sleep(delay)
+                        # Each recovery gets the full schedule: sharing
+                        # one iterator let an earlier recovery exhaust the
+                        # delays and re-block a later healthy deployment
+                        # on a single stale readback.
+                        time.sleep(delays[attempt])
                     if not verified:
                         rollback = client.post("/model/block", {"model_id": deployment})
                         rollback_error = rollback.get("error_status")
@@ -993,6 +999,7 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             key: receipt for key, receipt in pending.items() if key != deployment
         })
 
+    receipt_models = {receipt["model"] for receipt in pending.values()}
     for deployment, receipt in list(pending.items()):
         name = receipt["model"]
         matches = [
@@ -1036,7 +1043,19 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
             "action": action, "detail": resolution,
         })
 
-    for name in sorted(set(names)):
+    # A quarantined group that left the managed set still needs its recovery
+    # probe, or the pause outlives the outage forever. Recovery-only groups
+    # are never newly blocked: automation does not pause a group the router
+    # no longer manages, it only lifts its own earlier pause when healthy.
+    managed_names = set(names)
+    recoverable = {
+        row["model_name"]
+        for row in rows
+        if isinstance(row.get("model_name"), str)
+        and row["model_name"] not in receipt_models
+        and (row.get("model_info") or {}).get(MARKER)
+    }
+    for name in sorted(managed_names | recoverable):
         group = [row for row in rows if row["model_name"] == name]
         if not apply:
             group = [{**row, "model_info": dict(row.get("model_info") or {})} for row in group]
@@ -1180,6 +1199,11 @@ def sweep(client, rows: list[dict], names, probe, apply: bool = False, *, health
         if any((row.get("model_info") or {}).get("id") in pending for row in group):
             continue
 
+        if name not in managed_names:
+            actions.append(
+                {"model": name, "action": "kept", "reason": f"{detail};recovery_only"}
+            )
+            continue
         if len(live) < 2:
             actions.append(
                 {

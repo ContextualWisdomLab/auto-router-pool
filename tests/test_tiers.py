@@ -80,7 +80,7 @@ class RedundancyTest(unittest.TestCase):
                 gaps=gaps, constraints=receipts,
             )["auto"]
 
-        self.assertEqual(solve(full)[tiers.T_OPS], [("measured", "max")])
+        self.assertEqual(solve(full)[tiers.T_OPS], [("measured", "high")])
         receipt = next(r for r in receipts if r.get("tier") == tiers.T_OPS)
         rejected = next(r for r in receipt["members"] if r["model"] == "missing")
         self.assertEqual(rejected["missing"], ["calendar"])
@@ -156,7 +156,7 @@ class RedundancyTest(unittest.TestCase):
             task_floors={"auto": {role: {"instruction": 90.0}
                                   for role in ("budget", "primary", "premium")}},
         )["auto"]
-        self.assertEqual(result[tiers.T_SIMPLE], [("winner", "max")])
+        self.assertEqual(result[tiers.T_SIMPLE], [("winner", "low")])
 
     def test_provider_effort_constraints_reach_compilation_and_growth(self):
         """A measured low rung is not publishable when live deployments only accept high."""
@@ -186,7 +186,7 @@ class RedundancyTest(unittest.TestCase):
             {"primary": {"code": 0.0, "agentic": 0.0}}, None, lambda *_: True,
             quality_floors={"code": -1.0, "agentic": -1.0},
         )
-        self.assertEqual(result[tiers.T_CODE], [("good", "max")])
+        self.assertEqual(result[tiers.T_CODE], [("good", "medium")])
 
     def test_a_media_tier_is_never_withheld(self):
         # The text fallback tier cannot serve an image request, so withdrawing
@@ -273,7 +273,7 @@ class RoutersTest(unittest.TestCase):
     def test_expected_tier_counts(self):
         # Media tiers are absent until a deployment of that modality exists,
         # and the frontier tier is withheld without a measurement to place.
-        self.assertEqual(len(self.routers["auto"]), 5)
+        self.assertEqual(len(self.routers["auto"]), 7)
         self.assertEqual(len(self.routers["auto-classify"]), 4)
         self.assertEqual(len(self.routers["auto-security"]), 4)
         self.assertEqual(len(self.routers["auto-advisor"]), 4)
@@ -458,12 +458,12 @@ class RoutersTest(unittest.TestCase):
         # so the tier admits it; "far" is a full step and a half below, which the
         # roster does resolve, so it stays out. Nothing here is a constant.
         ladders = {
-            "p": ladder(low=54.7, high=54.9),
-            "m": ladder(low=59.8, high=60.0),
-            "b": ladder(low=30.0, high=30.2),
-            "r": ladder(low=48.0, high=48.2),
-            "near": ladder(low=54.6, high=54.8),
-            "far": ladder(low=54.4, high=54.6),
+            "p": ladder(low=54.7, medium=54.9),
+            "m": ladder(low=59.8, medium=60.0),
+            "b": ladder(low=30.0, medium=30.2),
+            "r": ladder(low=48.0, medium=48.2),
+            "near": ladder(low=54.6, medium=54.8),
+            "far": ladder(low=54.4, medium=54.6),
         }
         routers = tiers.routers(
             "p", "m", "b", "r", (), ladders=ladders, band=0.2,

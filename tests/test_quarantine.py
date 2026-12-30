@@ -2962,6 +2962,47 @@ class VerifyDeploymentsTest(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         self.assertNotIn(("POST", "/model/block", {"model_id": "dep-1"}), client.calls)
 
+    def test_each_recovery_gets_its_own_readback_retry_schedule(self):
+        """An earlier recovery exhausting its delays must not re-block the next.
+
+        The first deployment never converges and consumes the whole retry
+        schedule; the second is healthy behind one stale readback and must
+        still get its own retries instead of a single stale read.
+        """
+        rows = [
+            self._structure_row("a-model", "dep-a", blocked=True,
+                                markers={quarantine.STRUCTURE_MARKER: True}),
+            self._structure_row("b-model", "dep-b", blocked=True,
+                                markers={quarantine.STRUCTURE_MARKER: True}),
+        ]
+        client = FakeClient()
+        client.base = "http://gateway"
+        reads = {"count": 0}
+
+        def get(path, timeout=None):
+            reads["count"] += 1
+            # dep-a: initial read plus one per delay, all stale.
+            # dep-b: one stale read, then the converged row.
+            if reads["count"] <= len(quarantine.READBACK_DELAYS) + 2:
+                dep = "dep-a" if reads["count"] <= len(quarantine.READBACK_DELAYS) + 1 else "dep-b"
+                return {"data": [{"model_name": "x", "model_info": {
+                    "id": dep, "blocked": True,
+                    quarantine.STRUCTURE_MARKER: True}}]}
+            return {"data": [{"model_name": "b-model", "model_info": {
+                "id": "dep-b", "blocked": False,
+                quarantine.STRUCTURE_MARKER: False}}]}
+
+        client.get = get
+        with mock.patch.object(quarantine.time, "sleep"):
+            actions = quarantine.verify_deployments(
+                client, rows, ["a-model", "b-model"],
+                lambda mid: ("ok", None), apply=True, operator_bans=set())
+        by_model = {a["model"]: a for a in actions}
+        self.assertEqual(by_model["a-model"]["action"], "failed")
+        self.assertEqual(by_model["b-model"]["action"], "cleared")
+        self.assertNotIn(
+            ("POST", "/model/block", {"model_id": "dep-b"}), client.calls)
+
     def test_healthy_deployment_without_manual_markers_is_unblocked(self):
         """Healthy deployment with structure marker and no manual block is unblocked."""
         rows = [
@@ -4103,6 +4144,96 @@ class ObserveQuarantineOwnershipMarkersTest(unittest.TestCase):
         self.assertEqual(actions[0]["deployment"], "d2")
         self.assertFalse(rows[1]["model_info"].get("blocked"))
         self.assertNotIn(quarantine.MARKER, rows[1]["model_info"])
+
+
+
+
+class OperatorGroupGuardTest(unittest.TestCase):
+    """A pause automation wrote must be liftable after the group leaves
+    the managed set, and recovery-only groups are never newly paused."""
+
+    def _rows(self):
+        def row(name, dep, credential, **info):
+            return {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "litellm_credential_name": credential,
+                },
+                "model_info": {
+                    "id": dep, "mode": "chat", "is_free": True,
+                    "max_input_tokens": 524288, **info,
+                },
+            }
+        return [
+            row("k-exaone_v2.5", "dep-manual", "exaone2"),
+            row(
+                "k-exaone_v2.5", "dep-sibling", "exaone1", blocked=True,
+                auto_pool_quarantined=True,
+                credential_auto_sync="credential-auto-sync-v1",
+            ),
+            row(
+                "k-exaone", "dep-shadow-1", "exaone1",
+                credential_auto_sync="credential-auto-sync-v1",
+            ),
+            row(
+                "k-exaone", "dep-shadow-2", "exaone2",
+                credential_auto_sync="credential-auto-sync-v1",
+            ),
+        ]
+
+    def test_quarantined_unmanaged_group_recovers(self):
+        rows = self._rows()
+        client = GatewayClient(rows)
+        actions = quarantine.sweep(
+            client, rows, {"k-exaone"},
+            lambda name: (name == "k-exaone_v2.5", "probe"),
+            apply=True, health=lambda dep: "unhealthy",
+        )
+        blocked = {a["deployment"] for a in actions if a["action"] == "blocked"}
+        self.assertNotIn("dep-manual", blocked)
+        self.assertNotIn("dep-sibling", blocked)
+        unblocked = {a["deployment"] for a in actions if a["action"] == "unblocked"}
+        self.assertIn("dep-sibling", unblocked)
+        stored = {r["model_info"]["id"]: r["model_info"] for r in client.rows}
+        self.assertFalse(stored["dep-sibling"].get("blocked"))
+        self.assertFalse(stored["dep-manual"].get("blocked"))
+
+    def test_recovery_only_group_probe_failure_blocks_nothing(self):
+        rows = self._rows()
+        client = GatewayClient(rows)
+        actions = quarantine.sweep(
+            client, rows, set(),
+            lambda name: (False, "probe_failed"),
+            apply=True, health=lambda dep: "unhealthy",
+        )
+        self.assertEqual(
+            [a for a in actions if a["action"] == "blocked"], []
+        )
+        self.assertFalse(any(
+            call[1] == "/model/block" for call in client.calls
+        ))
+
+    def test_same_credential_deployments_are_judged_separately(self):
+        # exaone1 serves the operator group and the shadow group. Declared
+        # free rows are probed per deployment: one deployment's budget
+        # verdict must not pause its credential sibling, and both can be on.
+        rows = self._rows()
+        for row in rows:
+            row["model_info"].pop("blocked", None)
+            row["model_info"].pop("auto_pool_quarantined", None)
+        client = GatewayClient(rows)
+        actions = quarantine.budget_sweep(
+            client, rows,
+            lambda dep: "ok" if dep in ("dep-manual", "dep-sibling")
+            else "budget_exceeded",
+            apply=True,
+        )
+        blocked = {a["deployment"] for a in actions if a["action"] == "blocked"}
+        self.assertNotIn("dep-manual", blocked)
+        self.assertNotIn("dep-sibling", blocked)
+        self.assertEqual(quarantine._billing_class(rows[0]), "free")
+
 
 if __name__ == "__main__":
     unittest.main()

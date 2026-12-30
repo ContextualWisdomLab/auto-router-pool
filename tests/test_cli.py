@@ -273,6 +273,54 @@ class MaintenanceTest(unittest.TestCase):
                     self.assertEqual(client.get.call_count, 2)
 
 
+class CooldownCapOnlyCliTest(unittest.TestCase):
+    def run_cli(self, argv):
+        with TemporaryDirectory() as home:
+            client = mock.Mock()
+            client.get.side_effect = (
+                lambda path: {"data": []} if path == "/model/info" else {}
+            )
+            settings = cli.Settings(home=Path(home), key="test")
+            with mock.patch.object(cli.Settings, "from_env", return_value=settings), \
+                    mock.patch.object(cli, "Client", return_value=client), \
+                    mock.patch.object(cli, "repair_cooldowns", return_value={}) as repair, \
+                    mock.patch.object(cli, "exempt_router_cooldowns", return_value={}) as exempt, \
+                    redirect_stdout(io.StringIO()) as out:
+                code = cli.run(cli.parse_args(argv))
+            return code, json.loads(out.getvalue()), repair, exempt
+
+    def test_cap_only_without_repair_is_an_explicit_error(self):
+        # --cooldown-cap-only only modifies --repair-cooldowns. Alone it
+        # must not fall through to a full refresh or exit 0 doing nothing.
+        code, result, repair, exempt = self.run_cli(["--cooldown-cap-only"])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            result["error"], "cooldown_cap_only_requires_repair_cooldowns"
+        )
+        repair.assert_not_called()
+        exempt.assert_not_called()
+
+    def test_cap_only_repair_skips_router_exemption(self):
+        # The five-minute cap-only pass caps TTLs; pinning routers open
+        # patches model_info and belongs to the full repair pass.
+        code, result, repair, exempt = self.run_cli(
+            ["--repair-cooldowns", "--cooldown-cap-only"]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(repair.call_args.kwargs["cap_only"], True)
+        exempt.assert_not_called()
+        self.assertEqual(
+            result["router_cooldowns"], {"skipped": "cooldown_cap_only"}
+        )
+
+    def test_full_repair_still_exempts_routers(self):
+        code, result, repair, exempt = self.run_cli(["--repair-cooldowns"])
+        self.assertEqual(code, 0)
+        self.assertEqual(repair.call_args.kwargs["cap_only"], False)
+        exempt.assert_called_once()
+        self.assertEqual(result["router_cooldowns"], {})
+
+
 class RetirementModeTest(unittest.TestCase):
     def test_the_mode_deletes_only_auto_registered_rows_past_their_date(self):
         with TemporaryDirectory() as home:

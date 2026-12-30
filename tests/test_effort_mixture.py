@@ -133,10 +133,9 @@ class EffortMixtureConsumerTest(unittest.TestCase):
         )
         self.assertTrue(any(item["admitted"] for item in report))
         self.assertIn("model-e", mixtures)
-        mixture = mixtures["model-e"]
-        self.assertEqual(len(mixture), 1)
-        self.assertEqual(mixture[0][0], "high")
-        self.assertEqual(mixture[0][1], 1.0)
+        # The below-floor low rung mixes with high: expected index 50 at
+        # half weight each, cheaper than high alone.
+        self.assertEqual(mixtures["model-e"], [("low", 0.5), ("high", 0.5)])
 
 
 if __name__ == "__main__":

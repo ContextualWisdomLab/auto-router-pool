@@ -21,10 +21,24 @@ from .tiers import (
 )
 
 CLASSIFIER_TIMEOUT_MS = 30_000
+# Output ceiling published with the LLM classifier. Reasoning classifiers
+# spend this budget thinking before the verdict; unset, the deployment
+# default applies and a schema-shaped call can end empty. The rubric probe
+# mirrors this ceiling (client.CLASSIFIER_MAX_OUTPUT_TOKENS).
+CLASSIFIER_MAX_OUTPUT_TOKENS = 1024
 DECISION_CLASSIFIER = "oss_classifier"
 # A decision model answers in one forward pass, but it may be cold or hosted far
 # away; the LLM judge's 30s floor is the right order of magnitude for both.
 DECISION_CLASSIFIER_TIMEOUT_MS = 30_000
+# How much of the conversation the classifier may read before it picks a
+# tier. Three messages and 8,000 characters truncate the task definition
+# out of tool-result continuations, so a short "continue" after a long
+# investigation classifies on its own length. Twelve messages and 32,000
+# characters keep the defining instruction and the latest evidence in
+# view; the classifier is the cheapest sufficient model, so the input
+# cost of reading them is bounded by its price, not the tier model's.
+CLASSIFIER_CONTEXT_WINDOW_SIZE = 12
+CLASSIFIER_CONTEXT_BUDGET_CHARS = 32_000
 
 
 def _refuse(refused, router: str, reason: str, **fields) -> None:
@@ -246,10 +260,15 @@ def _classifier_spec(classifier) -> dict | None:
     if not classifier:
         return None
     if isinstance(classifier, dict):
-        return {
+        spec = {
             "type": classifier.get("type") or "llm",
             "model": classifier.get("model") or "",
         }
+        if "effort" in classifier:
+            # The rung a live rubric probe proved, which may differ from
+            # the derived guess; publication must use the proven rung.
+            spec["effort"] = classifier.get("effort")
+        return spec
     return {"type": "llm", "model": classifier}
 
 
@@ -416,7 +435,8 @@ def classifier_drift(
             llm_cfg = config.get("classifier_llm_config") or {}
             desired_effort = classifier_reasoning_effort(rows, model)
             effort_stale = (
-                (desired_effort is not None and llm_cfg.get("reasoning_effort") != desired_effort)
+                (desired_effort is not None
+                 and llm_cfg.get("reasoning_effort") not in ("none", "minimal"))
                 or (
                     desired_effort is None
                     and "reasoning_effort" in llm_cfg
@@ -430,6 +450,12 @@ def classifier_drift(
                 or _blocked(rows, model)
                 or model not in models
                 or (llm_cfg.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                or (llm_cfg.get("max_output_tokens") or 0)
+                < CLASSIFIER_MAX_OUTPUT_TOKENS
+                or (config.get("classifier_context_window_size") or 0)
+                < CLASSIFIER_CONTEXT_WINDOW_SIZE
+                or (config.get("classifier_context_budget_chars") or 0)
+                < CLASSIFIER_CONTEXT_BUDGET_CHARS
                 or effort_stale
                 # A usable decision model is the cheaper, more direct classifier,
                 # so staying on the chat judge is drift too.
@@ -666,6 +692,21 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             # when the same config has no tier_definitions. A router label is not
             # a built-in router; the structure of its config decides the fallback.
             config.pop("fallback_tier", None)
+        context_changed = classifier is not None and (
+            (config.get("classifier_context_window_size") or 0)
+            < CLASSIFIER_CONTEXT_WINDOW_SIZE
+            or (config.get("classifier_context_budget_chars") or 0)
+            < CLASSIFIER_CONTEXT_BUDGET_CHARS
+        )
+        if context_changed:
+            config["classifier_context_window_size"] = max(
+                int(config.get("classifier_context_window_size") or 0),
+                CLASSIFIER_CONTEXT_WINDOW_SIZE,
+            )
+            config["classifier_context_budget_chars"] = max(
+                int(config.get("classifier_context_budget_chars") or 0),
+                CLASSIFIER_CONTEXT_BUDGET_CHARS,
+            )
         contract_changed = any(config.get(key) != value for key, value in contract.items())
         previous_config = row["litellm_params"]["complexity_router_config"]
         previous_compaction = previous_config.get("context_compaction")
@@ -673,6 +714,7 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             config.get("tiers") != tiers
             or config.get("tier_model_configs") != configs
             or contract_changed
+            or context_changed
             or config.get("context_compaction") != previous_compaction
             # A retired or removed default is not an incumbent: the admissible
             # default replaces it even when nothing else about the router moved.
@@ -689,7 +731,9 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
             )
             if classifier["type"] == "llm" and not classifier_changed:
                 current = config.get("classifier_llm_config") or {}
-                desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                desired_effort = classifier.get(
+                    "effort", classifier_reasoning_effort(rows, classifier["model"])
+                )
                 effort_changed = (
                     (desired_effort is not None and current.get("reasoning_effort") != desired_effort)
                     or (
@@ -702,6 +746,8 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                 )
                 classifier_changed = (
                     (current.get("timeout_ms") or 0) < CLASSIFIER_TIMEOUT_MS
+                    or (current.get("max_output_tokens") or 0)
+                    < CLASSIFIER_MAX_OUTPUT_TOKENS
                     or effort_changed
                 )
         cap = context_cap(rows, tiers)
@@ -757,9 +803,18 @@ def plan(rows: list[dict], routers: dict, default: str | None, classifier=None,
                     current["timeout_ms"] = max(
                         int(current.get("timeout_ms") or 0), CLASSIFIER_TIMEOUT_MS
                     )
-                    desired_effort = classifier_reasoning_effort(rows, classifier["model"])
+                    current["max_output_tokens"] = max(
+                        int(current.get("max_output_tokens") or 0),
+                        CLASSIFIER_MAX_OUTPUT_TOKENS,
+                    )
+                    desired_effort = classifier.get(
+                        "effort",
+                        classifier_reasoning_effort(rows, classifier["model"]),
+                    )
                     if desired_effort is not None:
                         current["reasoning_effort"] = desired_effort
+                    elif "effort" in classifier:
+                        current.pop("reasoning_effort", None)
                     elif (
                         "reasoning_effort" in current
                         and _forbids_reasoning_effort_value(
@@ -804,10 +859,20 @@ def validate(client, changes: list[dict]):
     for change in changes:
         if "config" not in change:
             continue
-        result = client.post(
-            "/auto_router/validate_complexity_router_config",
-            {"complexity_router_config": change["config"]},
-        )
+        result = {}
+        for attempt in range(4):
+            result = client.post(
+                "/auto_router/validate_complexity_router_config",
+                {"complexity_router_config": change["config"]},
+            )
+            status = result.get("error_status")
+            # A 5xx from the validation endpoint is gateway overload, not
+            # a verdict on the config: on 2026-12-29 a 502 discarded a
+            # whole tick's plan after twenty minutes of probing.
+            if not (isinstance(status, int) and status >= 500):
+                break
+            if attempt < 3:
+                time.sleep(5 * (attempt + 1))
         if result.get("valid") is not True:
             detail = (
                 result.get("error") or result.get("detail")
@@ -911,6 +976,10 @@ def _verify_drift(after: dict[str, dict], changes: list[dict]) -> list[str]:
                         or expected_llm.get("reasoning_effort") != actual_llm.get("reasoning_effort")
                     ):
                         drift.append(f"{name}:classifier_reasoning_effort")
+                    if (actual_llm.get("max_output_tokens") or 0) < (
+                        expected_llm.get("max_output_tokens") or 0
+                    ):
+                        drift.append(f"{name}:classifier_max_output_tokens")
         if "model_info" in change:
             actual = got.get("model_info") or {}
             for field, value in change["model_info"].items():

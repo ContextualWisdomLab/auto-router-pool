@@ -1005,3 +1005,21 @@ sequence tiebreak the receipt contract does not carry.
   2026-12-29. A model measured as free is the exception in classifier
   and default selection, on the same terms as tier membership; a free
   model enters a role only with a measured zero price.
+- The LLM classifier is probed with a real rubric question at its
+  published effort before selection is final (ADR 0028). A group that
+  fails is banned for that run and the solve runs again; publishing an
+  unprobed classifier disabled tiering on 2026-12-29 while the plan
+  looked applied.
+- Effort adaptation is the reason `auto` exists (ADR 0027). A tier is a
+  task kind at an effort band (`tiers.TIER_EFFORT_CAPS`); a model with a
+  measured rung inside the band never publishes above it, a partial fill
+  answers at the band, and tier floors are the anchor measured at the
+  band, never the population peak. An easy request answered by an
+  advanced model at high effort is a principle violation
+  (`tests/test_effort_adaptive.py`). Excess effort is cost, priced by
+  the measured reasoning multiplier, never a benefit.
+- Quota scarcity charges the measured burn rate, not only the calendar
+  pace: `scarcity = max(1, pace, burn)` with
+  `burn = (used / elapsed) / (remaining / time to reset)` (`quota.py`).
+  On 2026-12-29 the Pro window reached 68% in 87 minutes; pace priced
+  about 3x, the measured burn more than 200x.

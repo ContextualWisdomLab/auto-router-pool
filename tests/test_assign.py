@@ -2842,6 +2842,126 @@ class MembersMixtureTest(unittest.TestCase):
         self.assertEqual(kept, [('m', 'high')])
         self.assertEqual(mixtures['m'], [('high', 1.0)])
 
+    def test_non_adjacent_rungs_can_form_the_cheapest_mixture(self):
+        # Graphify/CodeRabbit: index 40/50/60 at run cost 10/100/12 and
+        # floor 50 -- low+high at 0.5 each costs 11, cheaper than the
+        # single high rung (12) or either adjacent pair. Prices ride the
+        # input side only so run cost is proportional to "in".
+        assign.set_reasoning_multipliers({})
+        self.addCleanup(assign.set_reasoning_multipliers, {})
+        variants = {'m': {
+            'low': {'index': 40.0, 'in': 10.0, 'out': 0.0},
+            'medium': {'index': 50.0, 'in': 100.0, 'out': 0.0},
+            'high': {'index': 60.0, 'in': 12.0, 'out': 0.0},
+        }}
+        mixtures: dict = {}
+        kept = assign.members(variants, 50.0, mixtures=mixtures)
+        self.assertEqual(kept, [('m', 'high')])
+        self.assertEqual(mixtures['m'], [('low', 0.5), ('high', 0.5)])
+
+    def test_free_model_keeps_price_cap_exemption_in_mixture(self):
+        # Graphify/CodeRabbit: a free model admitted past the price cap
+        # must still get its mixture certificate.
+        variants = {'free': {'high': {'index': 60.0, 'in': 10.0, 'out': 10.0}}}
+        mixtures: dict = {}
+        kept = assign.members(variants, 50.0, free_models={'free'},
+                              caps=(0.01, 0.01), mixtures=mixtures)
+        self.assertEqual(kept, [('free', 'high')])
+        self.assertEqual(mixtures['free'], [('high', 1.0)])
+
+    def test_mixture_never_uses_rung_above_effort_cap(self):
+        # The effort band bans the high rung from membership; the mixture
+        # evidence must not dispatch it either.
+        assign.set_reasoning_multipliers({})
+        self.addCleanup(assign.set_reasoning_multipliers, {})
+        variants = {'m': {
+            'low': {'index': 40.0, 'in': 0.1, 'out': 0.0},
+            'medium': {'index': 55.0, 'in': 10.0, 'out': 0.0},
+            'high': {'index': 70.0, 'in': 1.0, 'out': 0.0},
+        }}
+        mixtures: dict = {}
+        kept = assign.members(variants, 50.0, effort_cap='medium',
+                              mixtures=mixtures)
+        self.assertEqual(kept, [('m', 'medium')])
+        self.assertEqual([effort for effort, _ in mixtures['m']],
+                         ['low', 'medium'])
+
+
+class RelaxMixtureTest(unittest.TestCase):
+    """Relaxed members get mixtures under the conditions actually applied."""
+
+    def setUp(self):
+        assign.set_reasoning_multipliers({})
+        self.addCleanup(assign.set_reasoning_multipliers, {})
+
+    def relaxed_mixture(self, variants, floor, **kwargs):
+        mixtures: dict = {}
+        report = assign.relax_members(variants, floor, want=1,
+                                      mixtures=mixtures, **kwargs)
+        self.assertEqual(len(report['members']), 1, report)
+        return report, mixtures
+
+    def test_ceiling_relaxation_records_mixture(self):
+        variants = {'m': {'high': {'index': 70.0, 'in': 1.0, 'out': 1.0}}}
+        report, mixtures = self.relaxed_mixture(variants, 50.0, ceiling=60.0)
+        self.assertEqual(report['relaxations'][0]['constraint'],
+                         'ceiling:intel')
+        self.assertEqual(mixtures['m'], [('high', 1.0)])
+
+    def test_price_cap_relaxation_records_mixture(self):
+        variants = {'m': {'high': {'index': 60.0, 'in': 100.0, 'out': 100.0}}}
+        report, mixtures = self.relaxed_mixture(variants, 50.0,
+                                                caps=(0.01, 0.01))
+        self.assertEqual(report['relaxations'][0]['constraint'], 'price_cap')
+        self.assertEqual(mixtures['m'], [('high', 1.0)])
+
+    def test_floor_relaxation_records_mixture_at_effective_floor(self):
+        variants = {'m': {
+            'low': {'index': 30.0, 'in': 1.0, 'out': 1.0},
+            'high': {'index': 40.0, 'in': 2.0, 'out': 2.0},
+        }}
+        report, mixtures = self.relaxed_mixture(variants, 50.0)
+        self.assertEqual(report['relaxations'][0]['constraint'], 'floor:intel')
+        self.assertEqual(mixtures['m'], [('high', 1.0)])
+
+    def test_hard_quality_floor_bans_rung_from_mixture(self):
+        # CodeRabbit: low is banned by the operator hard floor even though
+        # mixing it with high would reach the tier floor more cheaply.
+        variants = {'m': {
+            'low': {'index': 30.0, 'in': 0.1, 'out': 0.0},
+            'high': {'index': 70.0, 'in': 10.0, 'out': 0.0},
+        }}
+        _, mixtures = self.relaxed_mixture(variants, 50.0,
+                                           hard={'intel': 60.0})
+        self.assertEqual(mixtures['m'], [('high', 1.0)])
+
+    def test_floor_slack_limit_bans_rung_from_mixture(self):
+        variants = {'m': {
+            'low': {'index': 30.0, 'in': 0.1, 'out': 0.0},
+            'high': {'index': 70.0, 'in': 10.0, 'out': 0.0},
+        }}
+        _, mixtures = self.relaxed_mixture(variants, 50.0,
+                                           limit={'intel': 5.0})
+        self.assertEqual(mixtures['m'], [('high', 1.0)])
+
+    def test_free_model_keeps_price_cap_exemption_in_relaxed_mixture(self):
+        variants = {'free': {'high': {'index': 60.0, 'in': 100.0,
+                                      'out': 100.0}}}
+        _, mixtures = self.relaxed_mixture(variants, 50.0, caps=(0.01, 0.01),
+                                           free_models={'free'})
+        self.assertEqual(mixtures['free'], [('high', 1.0)])
+
+    def test_relaxed_mixture_never_uses_rung_above_effort_cap(self):
+        variants = {'m': {
+            'low': {'index': 40.0, 'in': 0.1, 'out': 0.0},
+            'medium': {'index': 55.0, 'in': 10.0, 'out': 0.0},
+            'high': {'index': 70.0, 'in': 1.0, 'out': 0.0},
+        }}
+        _, mixtures = self.relaxed_mixture(variants, 50.0,
+                                           effort_cap='medium')
+        self.assertEqual([effort for effort, _ in mixtures['m']],
+                         ['low', 'medium'])
+
 
 
 

@@ -6,8 +6,10 @@ The knobs (``allowed_fails``, ``cooldown_time``, ``num_retries``, ``timeout``,
     minimise  expected attempts per successful request
     s.t.      P(success after the retry budget) >= RETRY_TARGET
               timeout >= observed p99 (or the setting would manufacture failures)
-              cooldown >= observed p95 (or a healthy deployment stays in
-              cooldown after one transient error)
+              cooldown <= one rate-limit minute (a longer bench removes a
+              tier's only member and clients retry in lockstep at the
+              announced horizon; latency p95 does not bound it, because
+              requests waiting out a cooldown inflate that very p95)
 
 Expected attempts for a deployment with failure probability ``p`` and ``k``
 retries is ``(1 - p**(k+1)) / (1 - p)``; the smallest ``k`` that reaches
@@ -267,11 +269,15 @@ def propose(summary: dict, current: dict) -> dict:
                 timeout = int(current_timeout)
             settings["timeout"] = timeout
     if p95 is not None:
-        cooldown = _clamp(p95 * 2 / 1000, 15, 300)
-        if cooldown * 1000 < p95:
-            skipped_keys["cooldown_time"] = "cap_below_observed_p95"
-        else:
-            settings["cooldown_time"] = cooldown
+        # Cooldown is bench time after a failure, not request duration. The
+        # old rule (twice p95 latency, up to 300s) was circular: requests
+        # that wait out a 245s cooldown record 245s durations, which raise
+        # p95, which keeps the cooldown at 245s. One upstream 429 then
+        # benches a tier's only member for four minutes and every client
+        # retries in lockstep at the announced horizon (2026-12-29 17:07
+        # KST, sixteen sessions at once). A rate limit is a per-minute
+        # budget, so the bench never needs to exceed that minute.
+        settings["cooldown_time"] = _clamp(p95 * 2 / 1000, 15, 60)
     if p50 is not None:
         retry_after = _clamp(p50 / 1000, 1, 30)
         # Compare the reading to the cap itself, not to the rounded seconds:

@@ -2418,5 +2418,125 @@ class BannedProviderRegistrationTest(unittest.TestCase):
         self.assertEqual(replan, [])
 
 
+
+
+class OperatorGroupCredentialSyncTest(unittest.TestCase):
+    """Discovery must not invent a second name on an operator credential."""
+
+    def _existing(self):
+        manual = {
+            "model_name": "k-exaone_v2.5",
+            "litellm_params": {
+                "model": "openai/k-exaone_v2.5",
+                "litellm_credential_name": "exaone2",
+            },
+            "model_info": {"id": "dep-manual", "mode": "chat", "is_free": True},
+        }
+        sibling = {
+            "model_name": "k-exaone_v2.5",
+            "litellm_params": {
+                "model": "openai/k-exaone_v2.5",
+                "litellm_credential_name": "exaone1",
+                "order": 2,
+            },
+            "model_info": {
+                "id": "dep-sibling", "mode": "chat", "is_free": True,
+                "credential_auto_sync": "credential-auto-sync-v1",
+                "credential_auto_sync_source": "exaone1",
+                "credential_auto_sync_model_id": "k-exaone_v2.5",
+            },
+        }
+        return [manual, sibling]
+
+    def test_unregistered_name_is_not_created_on_operator_credential(self):
+        # The upstream catalogue lists only k-exaone; the operator registered
+        # k-exaone_v2.5. Creating the catalogue name is refused on both the
+        # manual credential and the auto-synced sibling credential.
+        for credential in ("exaone1", "exaone2"):
+            planned = extra.plan_credential_models(
+                credential, "OpenAI", "https://api.exaone.ai/v1",
+                [{"id": "k-exaone", "mode": "chat"}], self._existing(),
+            )
+            self.assertEqual(planned, [], credential)
+
+    def test_operator_group_sibling_expansion_still_creates(self):
+        planned = extra.plan_credential_models(
+            "exaone3", "OpenAI", "https://api.exaone.ai/v1",
+            [{"id": "k-exaone_v2.5", "mode": "chat"}], self._existing(),
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])
+        body = planned[0][1]
+        self.assertEqual(body["model_name"], "k-exaone_v2.5")
+        # Declared free is an explicit zero price, not a missing price.
+        self.assertEqual(body["litellm_params"]["input_cost_per_token"], 0.0)
+        self.assertEqual(body["litellm_params"]["output_cost_per_token"], 0.0)
+        self.assertEqual(body["model_info"]["input_cost_per_token"], 0.0)
+        self.assertEqual(body["model_info"]["output_cost_per_token"], 0.0)
+
+    def test_unused_credential_discovery_still_creates(self):
+        planned = extra.plan_credential_models(
+            "fresh", "OpenAI", "https://example.test/v1",
+            [{"id": "some-model", "mode": "chat"}], self._existing(),
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])
+
+    def test_auto_row_sharing_another_credentials_operator_name_is_not_operator(self):
+        # This credential's auto-synced row is named acme_v2 only because its
+        # upstream id is vendor/acme_v2; another credential hand-registered
+        # acme_v2. Name equality alone must not turn the auto row into an
+        # operator group and block discovery on this credential.
+        existing = [
+            {
+                "model_name": "acme_v2",
+                "litellm_params": {
+                    "model": "openai/acme_v2",
+                    "litellm_credential_name": "other",
+                },
+                "model_info": {"id": "dep-hand", "mode": "chat", "is_free": True},
+            },
+            {
+                "model_name": "acme_v2",
+                "litellm_params": {
+                    "model": "openai/vendor/acme_v2",
+                    "litellm_credential_name": "mine",
+                },
+                "model_info": {
+                    "id": "dep-auto", "mode": "chat", "is_free": True,
+                    "credential_auto_sync": "credential-auto-sync-v1",
+                    "credential_auto_sync_source": "mine",
+                    "credential_auto_sync_model_id": "vendor/acme_v2",
+                },
+            },
+        ]
+        planned = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "acme", "mode": "chat"}], existing,
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "acme")],
+        )
+
+    def test_word_suffix_is_a_different_model_not_a_rename(self):
+        # A hand-registered qwen must not block qwen-max: only a version
+        # suffix (k-exaone against k-exaone_v2.5 above) is a renamed shadow.
+        existing = [{
+            "model_name": "qwen",
+            "litellm_params": {
+                "model": "openai/qwen",
+                "litellm_credential_name": "mine",
+            },
+            "model_info": {"id": "dep-hand", "mode": "chat", "is_free": True},
+        }]
+        planned = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "qwen-max", "mode": "chat"}], existing,
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "qwen-max")],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

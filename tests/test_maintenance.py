@@ -194,6 +194,51 @@ class CooldownTest(unittest.TestCase):
         self.assertTrue(backups)
 
 
+class DirectCooldownCapTest(unittest.TestCase):
+    """A direct deployment benches for the router cooldown, not just a bridge.
+
+    2026-12-29 17:07 KST: a tier whose only member was a direct NVIDIA
+    deployment answered 429 for 245 seconds after one upstream rate limit,
+    and sixteen client sessions retried in lockstep at that horizon.
+    """
+
+    def rows(self):
+        direct = row("nemotron-x", "d1", model="hosted_vllm/nvidia/nemotron-x",
+                     litellm_credential_name="nvidia")
+        blocked = row("nemotron-x", "d2", model="hosted_vllm/nvidia/nemotron-x")
+        blocked["model_info"]["blocked"] = True
+        router = row("auto", "r1")
+        return [direct, blocked, router]
+
+    def test_preview_selects_direct_but_not_blocked_or_router(self):
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as home:
+            result = maintenance.repair_cooldowns(client, self.rows(), Path(home))
+        self.assertEqual(result["capped_deployments"], 1)
+        self.assertEqual(result["pooled_deployments"], 0)
+        self.assertEqual(result["would_change"], ["d1"])
+        self.assertEqual(client.calls, [])
+
+    def test_apply_caps_direct_without_probing_it(self):
+        rows = self.rows()
+        info = json.loads(json.dumps(rows))
+        info[0]["model_info"]["cooldown_time"] = maintenance.COOLDOWN_CAP
+        client = FakeClient(info=info)
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(maintenance, "redis_config", return_value={}), \
+                mock.patch.object(maintenance, "redis_command", return_value=-2), \
+                mock.patch.object(maintenance, "_probe_fixture") as probe:
+            result = maintenance.repair_cooldowns(
+                client, rows, Path(home), apply=True
+            )
+        self.assertEqual(
+            [call[1] for call in client.calls if call[0] == "PATCH"],
+            ["/model/d1/update"],
+        )
+        self.assertTrue(result["verified"])
+        probe.assert_not_called()
+
+
 class CooldownIdsTest(unittest.TestCase):
     """cooldown_ids never raises into cli.run, even with an incomplete Redis conf."""
 
@@ -528,7 +573,7 @@ class CooldownCapTest(unittest.TestCase):
         "model_info": {"id": "dep-a", "cooldown_time": maintenance.COOLDOWN_CAP},
     }
 
-    def run_cap(self, current_value):
+    def run_cap(self, current_value, cap_only=False):
         seen = []
 
         def fake_redis(*args, config=None, **kwargs):
@@ -544,9 +589,11 @@ class CooldownCapTest(unittest.TestCase):
         with mock.patch.object(maintenance, "redis_config", return_value={}), \
                 mock.patch.object(maintenance, "redis_command", side_effect=fake_redis), \
                 mock.patch.object(maintenance, "_probe_fixture",
-                                  return_value={"passed": True}):
+                                  return_value={"passed": True}) as probe:
+            self.probe = probe
             report = maintenance.repair_cooldowns(
-                FakeClient(), [self.ROW], Path(tempfile.mkdtemp()), apply=True
+                FakeClient(), [self.ROW], Path(tempfile.mkdtemp()), apply=True,
+                cap_only=cap_only,
             )
         return report, seen
 
@@ -565,6 +612,32 @@ class CooldownCapTest(unittest.TestCase):
             report["capped"][0].get("skipped"), "cooldown_changed_during_cap"
         )
         self.assertNotIn("capped_to", report["capped"][0])
+
+    def test_cap_only_caps_without_probing(self):
+        # The five-minute cadence must not spend quota on recovery probes;
+        # it only shortens TTLs an upstream Retry-After rewrote.
+        report, _ = self.run_cap(
+            current_value='{"cooldown_time": 86400}', cap_only=True)
+        self.probe.assert_not_called()
+        self.assertEqual(report["capped"][0]["capped_to"], maintenance.COOLDOWN_CAP)
+
+    def test_cap_only_still_needs_redis_for_the_ttl_cap(self):
+        # Cap-only skips the probes, not Redis: shortening the TTL is Redis
+        # work, so an unreadable Redis config must stay an explicit error
+        # instead of a silent success that leaves the TTL at minutes.
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(
+                    maintenance, "REDIS_CONF", Path(home) / "missing.conf"
+                ), \
+                mock.patch.object(maintenance, "_probe_fixture") as probe:
+            report = maintenance.repair_cooldowns(
+                FakeClient(), [dict(self.ROW)], Path(home), apply=True,
+                cap_only=True,
+            )
+        probe.assert_not_called()
+        self.assertEqual(report["error"], "redis_config_unavailable")
+        self.assertEqual(report["cleared"], 0)
+
 
 class SupportedParametersTest(unittest.TestCase):
     def test_exact_match_precedes_normalized_suffix_and_provider_values(self):
