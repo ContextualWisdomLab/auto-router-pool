@@ -4,12 +4,18 @@ There is exactly one quantity the pool minimises, and it has one unit:
 
     minimise   sum over roles of calls[role] * expected USD per answered request
 
-    expected USD[r, c] = (input USD[r, c] + reasoning USD[r, c] + visible output USD[r, c])
-                         / success_rate[c]
+    run[r, c] = input USD[r, c] + reasoning USD[r, c] + visible output USD[r, c]
+    expected USD[r, c] = run[r, c]
+                         + (1 - success_rate[c]) * escalation_target[r, c]
+
+    escalation_target[r, c] is the bill of the band a failed request on
+    (r, c) is promoted to, or the rung's own bill when nothing measures
+    above it. Without an escalation column the legacy form applies:
+    expected USD[r, c] = run[r, c] / success_rate[c].
 
 A dollar is a dollar: the three bills are summed because they are the same unit,
-and the retry bill (this rung's own price, or the escalation target's when
-one is measured) is charged through the measured success rate.
+and the retry bill is charged at the band the decision layer actually
+promotes a failed request to, weighted by the measured failure share.
 Nothing else enters the objective, so there is no stage order, no weight vector
 and no tie-break sequence in which a quality point is traded for a price by
 being asked a second time.
