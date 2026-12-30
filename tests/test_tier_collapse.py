@@ -288,6 +288,72 @@ class PartialTierFillTest(unittest.TestCase):
         self.assertNotIn("COMPLEX", filled["auto-classify"])
         self.assertIn("REASONING", filled["auto-classify"])
 
+    def live_candidates(self):
+        # Live-shaped roster at scarcity 100000: run cost times scarcity,
+        # aggregate index per effort (2026-12-30).
+        return {
+            "astra": {"low": (120020.0, 38.63), "medium": (120020.0, 53.68),
+                      "high": (120020.0, 57.64)},
+            "sol": {"low": (30010.0, 35.91), "medium": (30010.0, 47.89),
+                    "high": (30010.0, 51.06)},
+            "terra": {"low": (15000.0, 25.02), "medium": (15000.0, 33.70),
+                      "high": (15000.0, 37.93)},
+            "luna": {"low": (1500.0, 8.92), "medium": (1500.0, 16.28),
+                     "high": (1500.0, 18.77)},
+        }
+
+    def live_assigned(self):
+        # Budget went to a free model with no measured ladder; the role
+        # pair fill published astra on six of seven auto tiers.
+        return {
+            "premium": ("astra", "high", None, {"effort": "high"}),
+            "primary": ("astra", "high", None, {"effort": "high"}),
+            "runner_up": ("sol", "high", None, {"effort": "high"}),
+            "budget": ("gemma", "low", None, {"effort": "low"}),
+        }
+
+    def test_partial_fill_takes_cheapest_pair_above_half_anchor(self):
+        gaps = []
+        filled = tiers.fill_missing_tiers(
+            {"auto": {}}, self.live_assigned(),
+            candidates=self.live_candidates(), gaps=gaps,
+        )
+        auto = filled["auto"]
+        # Code tiers: terra plus sol, not astra pairs. Luna is below half
+        # the astra anchor index and stays out despite being cheapest.
+        self.assertEqual(
+            [model for model, _ in auto[tiers.T_CODE]],
+            ["terra", "sol"],
+        )
+        self.assertEqual(
+            [model for model, _ in auto[tiers.T_CODE_LOW]],
+            ["terra", "sol"],
+        )
+        # Conversation tier: reference is the weakest measured role model
+        # (sol) because the budget anchor is unmeasured.
+        self.assertEqual(
+            [model for model, _ in auto[tiers.T_CHAT]],
+            ["terra", "sol"],
+        )
+        astra_tiers = [
+            tier for tier, entries in auto.items()
+            if any(model == "astra" for model, _ in entries)
+        ]
+        # Only the frontier keeps astra; frontier-low fills cheapest too.
+        self.assertEqual(astra_tiers, [tiers.FRONTIER])
+        self.assertTrue(all(
+            item["relaxed"] == "partial_tier_fill" for item in gaps
+        ))
+
+    def test_partial_fill_falls_back_to_role_pair_without_candidates(self):
+        filled = tiers.fill_missing_tiers(
+            {"auto": {}}, self.live_assigned(), candidates={},
+        )
+        self.assertEqual(
+            [model for model, _ in filled["auto"][tiers.T_CODE]],
+            ["astra", "sol"],
+        )
+
     def test_unavailable_role_model_is_not_used(self):
         filled = tiers.fill_missing_tiers(
             {"auto": {}}, self.assigned(), unavailable={"strong", "mid"},

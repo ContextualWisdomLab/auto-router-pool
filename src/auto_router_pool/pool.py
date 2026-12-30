@@ -9,10 +9,11 @@ from . import capabilities, optimize, policy
 from .assign import cost, split_cost
 
 # Version 3: the allocation objective itself changed (ADR 0034/0035,
-# minimise cost and maximise performance, worst-case reset horizon). The
+# minimise cost and maximise performance, worst-case reset horizon).
+# Version 4: the partial tier fill became cost-aware (ADR 0036). The
 # catalogue and policy values did not move, so without this bump the watch
 # fast path would keep serving the old objective plan until unrelated drift.
-ROUTING_POLICY_VERSION = 3
+ROUTING_POLICY_VERSION = 4
 
 
 def fingerprint(rows: list[dict], names: list[str], aliases=()) -> str:

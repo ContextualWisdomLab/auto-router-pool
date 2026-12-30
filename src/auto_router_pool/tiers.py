@@ -1893,9 +1893,79 @@ def derived_tiers(name: str, tier_map: dict, ladders: dict, floors: dict,
     return out
 
 
+
+# A partial fill has no certified floor to scalarise against, so its
+# performance guard is relative: a candidate must measure at least half the
+# tier role anchor index at the tier effort band. Below that, cheapness is
+# a collapse, not an allocation; above it, the cheapest admissible pair
+# wins and an expensive role model cannot enter merely by holding a role.
+PARTIAL_FILL_INDEX_FLOOR = 0.5
+
+
+def _cheapest_partial_fill(candidates, assigned, role, cap, admit,
+                           unavailable, effort_support):
+    """Cheapest admissible measured pair for a partial fill, or ``[]``.
+
+    Costs already carry quota scarcity, so the pair minimises quota
+    consumption per run among candidates measuring at least
+    ``PARTIAL_FILL_INDEX_FLOOR`` of the reference index: the tier role
+    model index at the band, or the weakest measured role model index
+    when the role model itself is unmeasured (the free budget anchor of
+    2026-12-30). The effort is the tier band, or the highest measured
+    rung at or below it.
+    """
+    band = cap or "medium"
+    if band not in EFFORT_ORDER:
+        band = "medium"
+
+    def rung(model):
+        rungs = (candidates or {}).get(model) or {}
+        for effort in reversed(EFFORT_ORDER[:EFFORT_ORDER.index(band) + 1]):
+            if effort in rungs:
+                cost, index = rungs[effort]
+                if cost is not None and index is not None:
+                    return effort, float(cost), float(index)
+        return None
+
+    reference = None
+    role_value = (assigned or {}).get(role)
+    if role_value:
+        found = rung(role_value[0])
+        if found is not None:
+            reference = found[2]
+    if reference is None:
+        measured_roles = [
+            rung(value[0])[2]
+            for value in (assigned or {}).values()
+            if value and rung(value[0]) is not None
+        ]
+        reference = min(measured_roles) if measured_roles else None
+    guard = (
+        PARTIAL_FILL_INDEX_FLOOR * reference if reference is not None else None
+    )
+    pool = []
+    for model in candidates or {}:
+        if model in unavailable:
+            continue
+        if admit is not None and admit(model):
+            continue
+        found = rung(model)
+        if found is None:
+            continue
+        effort, cost, index = found
+        if guard is not None and index < guard:
+            continue
+        effort = _supported_band(model, effort, effort_support)
+        if effort is None:
+            continue
+        pool.append((cost, -index, model, effort))
+    pool.sort()
+    return [(model, effort) for _cost, _neg, model, effort in pool[:2]]
+
+
 def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
                        evidence=None, gaps=None, withheld=(),
-                       effort_support=None) -> dict:
+                       effort_support=None, candidates=None) -> dict:
     """Publish a partial plan for tiers the measurements could not fill.
 
     A tier whose construct floor cannot be certified this tick used to be
@@ -1906,7 +1976,20 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
     its role model at the rung the program chose, with the next role as its
     fallback, provided both are available and satisfy the tier contract.
     Every filled tier is reported in ``gaps`` as a partial fill, so the
-    published map never claims a construct floor it did not measure. Media
+    published map never claims a construct floor it did not measure.
+
+    ``candidates`` is the measured aggregate roster as
+    ``{model: {effort: (scarcity-adjusted run cost, index)}}``. When it is
+    supplied, a missing tier (the frontier excepted: it is the maximum
+    performance tier by definition) is filled with the cheapest admissible
+    pair that clears ``PARTIAL_FILL_INDEX_FLOOR`` of the role anchor index
+    at the tier band, instead of the role pair. On 2026-12-30 scarcity hit
+    its cap, the budget role went to a free model with no measured ladder,
+    every construct tier was withheld, and the role-pair fill published
+    astra pairs on six of seven auto tiers while quota burned at about
+    90 points an hour: the fill, not the membership program, was the
+    allocation. A fill that cannot name two admissible candidates falls
+    back to the role pair below. Media
     tiers are not filled from chat roles. A tier with no admissible role
     model stays missing. A tier in ``withheld`` stays missing too: a scale
     did fill it and the redundancy rule withheld it as a single point of
@@ -1930,6 +2013,29 @@ def fill_missing_tiers(router_map: dict, assigned: dict, *, unavailable=(),
             if is_media(router, tier):
                 continue
             admit = _admits(router, tier, evidence, None, unavailable)
+            if candidates and tier != FRONTIER:
+                entries = _cheapest_partial_fill(
+                    candidates, assigned, role, effort_cap(router, tier),
+                    admit, unavailable, effort_support,
+                )
+                if len(entries) >= 2:
+                    tier_map[tier] = entries
+                    if gaps is not None:
+                        gaps.append({
+                            "router": router,
+                            "tier": tier,
+                            "role": role,
+                            "kept": [model for model, _ in entries],
+                            "relaxed": "partial_tier_fill",
+                            "reason": (
+                                "the construct floor could not be certified "
+                                "this tick; the tier is filled with the "
+                                "cheapest admissible measured pair above "
+                                "half the role anchor index and reported as "
+                                "a partial plan"
+                            ),
+                        })
+                    continue
             start = role_order.index(role) if role in role_order else 0
             # The tier role first, then stronger roles as fallbacks. A weaker
             # role is used only when no stronger role was filled, which is
