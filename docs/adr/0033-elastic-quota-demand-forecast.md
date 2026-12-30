@@ -88,3 +88,12 @@ with no scheduled reset or watch from codex-resets.com, shortening
 the expected horizon from 7.0 to about 5.6 days. External API reads
 are three small GETs per 30-minute tick, inside both sources' polling
 terms, with attribution recorded here and in `codex_resets.py`.
+
+Fallback capacity is reserved in the curve, not only priced in
+tiers: each governed group's measured fallback token share over
+7 days (attempted fallbacks or a fallback routing cause in
+SpendLogs; gpt-6.3-astra about 17% on 2026-12-30, gpt-6.1-terra
+about 93%) sets aside the expected fallback draw for the rest of
+the day inside `allowance_curve`, because classifier/health
+fallback and fallback chains drain quota even when the group is
+reserved out of every tier.

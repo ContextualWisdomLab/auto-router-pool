@@ -856,6 +856,11 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
                 model = demand_model
             _elastic["model"] = model
             _elastic["outlook"] = {}
+            try:
+                from .spend_logs import fallback_shares
+                _elastic["fallback"] = fallback_shares(days=7) or {}
+            except Exception:
+                _elastic["fallback"] = {}
         if owner not in _elastic["outlook"]:
             outlook = None
             if reset_outlook == "auto":
@@ -930,6 +935,8 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
                             "probability_24h"),
                         reset_probability_48h=outlook.get(
                             "probability_48h"),
+                        fallback_share=(_elastic.get("fallback") or {}).get(
+                            upstream, 0.0),
                     ) if isinstance(used, (int, float)) else None
                 else:
                     used = window.get("used_percent")
@@ -945,6 +952,8 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
                             "probability_24h"),
                         reset_probability_48h=outlook.get(
                             "probability_48h"),
+                        fallback_share=(_elastic.get("fallback") or {}).get(
+                            upstream, 0.0),
                     ) if isinstance(used, (int, float)) else None
                 value = scarcity(reading, now=now)
                 if value is not None:
