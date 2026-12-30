@@ -799,6 +799,31 @@ class RemovalTest(unittest.TestCase):
             self.assertEqual(receipt["detail"], "removal_intent_unconfirmed")
             self.assertEqual(receipt["affected"], [{"group": "gone", "deployment": "id-gone"}])
 
+    def test_a_400_deferral_keeps_the_deployment_and_names_the_warning(self):
+        # A 400 is not the withdrawal a 404 states: the deployment stays and
+        # the probe defers, but the record carries warn_on_400 so a provider
+        # that phrases a withdrawal as 400 is surfaced rather than silent.
+        class Bad(FakeClient):
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model_name": "bad",
+                    "model_info": {"id": "id-bad", "mode": "chat"},
+                }]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    return {"error_status": 400}
+                return {}
+
+        client = Bad()
+        records = catalog.probe_new_deployments(client, ["bad"])
+        self.assertEqual(records[0]["detail"], "deferred_unavailable_400")
+        self.assertTrue(records[0]["warn_on_400"])
+        self.assertEqual(
+            [call for call in client.calls if call[1] == "/model/delete"], []
+        )
+
     def test_a_rate_limit_defers_the_probe_instead_of_removing(self):
         class Busy(FakeClient):
             def get(self, path, timeout=None):

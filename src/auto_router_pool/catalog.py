@@ -1656,9 +1656,14 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
             results.append(_store_non_chat(client, name, identifier, measured["non_chat"]))
             continue
         if "levels" not in measured:
-            # A rate limit or an outage: the next run asks again.
-            results.append({"model": name, "action": "capabilities",
-                            "detail": f"deferred_{measured['reason']}"})
+            # A rate limit or an outage: the next run asks again. A 400 can be
+            # a provider's phrasing of a withdrawal, so the record carries the
+            # warning flag instead of dropping it with the measured result.
+            record = {"model": name, "action": "capabilities",
+                      "detail": f"deferred_{measured['reason']}"}
+            if measured.get("warn_on_400"):
+                record["warn_on_400"] = True
+            results.append(record)
             continue
         results.append(_store_capabilities(client, name, identifier, measured))
     return results
