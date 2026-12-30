@@ -521,7 +521,7 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
     targets: list[float] = []
     for index, (_, rung) in enumerate(candidates):
         own = _rung_vector(rung, dimensions)
-        best = costs[index]
+        best = None
         for other_index, (_, other) in enumerate(candidates):
             if other_index == index:
                 continue
@@ -533,7 +533,10 @@ def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mi
                 for d in dimensions
             ):
                 continue
-            best = min(best, costs[other_index])
+            if best is None or costs[other_index] < best:
+                best = costs[other_index]
+        if best is None:
+            best = costs[index]  # top of the pool: retry stays on the rung
         targets.append(best)
     return targets
 
@@ -969,7 +972,8 @@ def roles(ladders: dict, previous: dict | None = None,
 
     ::
 
-        minimise   sum over roles of calls[role] * expected USD[rung] / success
+        minimise   sum over roles of calls[role] * expected USD per answered request
+                   (run cost + (1 - measured success) x escalation target)
         s.t.       one rung per role
                    every role's quality vector           one row per construct
                    every role's proven capacity          TPM, RPM

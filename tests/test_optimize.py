@@ -575,10 +575,6 @@ class SplitCostTest(unittest.TestCase):
         self.assertGreater(output_usd, 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ExpectedWithEscalationTest(unittest.TestCase):
     """A failed request is billed at the band the decision layer promotes it to."""
 
@@ -623,6 +619,22 @@ class ExpectedWithEscalationTest(unittest.TestCase):
         # b's cell was padded, so its target is its own bill (4.0).
         self.assertEqual(target.expected(), [2.0 + 0.5 * 10.0, 4.0 + 0.5 * 4.0])
 
+    def test_a_measured_free_target_is_not_read_as_a_missing_cell(self):
+        # A promoted band measured at zero cost (a free model) is a
+        # measurement, not missing data: only the padded cell falls back
+        # to the rung's own bill.
+        target = goal(
+            names=["cheap", "free-strong"],
+            in_usd=[1.0, 0.0],
+            out_usd=[1.0, 0.0],
+            success=[0.5, 1.0],
+            dims={"intel": [40.0, 60.0]},
+            escalation_usd=[0.0, 0.0],
+        )
+        # cheap: 2.0 own bill + 0.5 failure share * 0.0 target = 2.0. A
+        # conflated padding would have charged 2.0 + 0.5 * 2.0 = 3.0.
+        self.assertEqual(target.expected(), [2.0, 0.0])
+
 
 class EscalationTargetSelectionTest(unittest.TestCase):
     """``assign.escalation_targets`` reads the measured ladder, not an order."""
@@ -637,8 +649,10 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         ]
         targets = assign.escalation_targets(candidates, ("intel",), {"intel": 1.0}, mix=self.MIX)
         # low escalates to strong (cheaper than high at the same strength),
-        # high escalates to strong, strong has nothing above it.
-        self.assertEqual(targets, [0.002, 0.006, 0.006])
+        # high escalates to strong, strong has nothing above it. A dearer
+        # promotion band is the penalty, never collapsed onto the cheap
+        # failed rung's own bill.
+        self.assertEqual(targets, [0.006, 0.006, 0.006])
 
     def test_a_dominated_or_equal_rung_is_not_a_target(self):
         candidates = [
@@ -656,3 +670,18 @@ class EscalationTargetSelectionTest(unittest.TestCase):
         # 0.4 is inside the measured resolution, so b does not measure above a.
         targets = assign.escalation_targets(candidates, ("code", "reason"), {"code": 0.5, "reason": 0.5}, mix=self.MIX)
         self.assertEqual(targets, [0.002, 0.004])
+
+    def test_a_dearer_promotion_band_is_never_collapsed_to_the_own_bill(self):
+        # The failed rung's own price must not absorb the penalty: when the
+        # only band above it is dearer, the retry is billed there.
+        candidates = [
+            ("low", {"dims": {"intel": 40.0}, "in": 1.0, "out": 1.0}),
+            ("top", {"dims": {"intel": 60.0}, "in": 5.0, "out": 5.0}),
+        ]
+        targets = assign.escalation_targets(candidates, ("intel",), {"intel": 1.0}, mix=self.MIX)
+        # low's target is top's bill 0.010, not low's own 0.002.
+        self.assertEqual(targets, [0.010, 0.010])
+
+
+if __name__ == "__main__":
+    unittest.main()

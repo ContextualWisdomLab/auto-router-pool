@@ -497,12 +497,17 @@ def escalation_path(published, failed: str) -> list[str]:
     this tick is not a promotable band, so the path names only what is live.
     The top of the order is the retry cap: once the request fails there, the
     decision layer keeps it there instead of inventing a stronger band.
+
+    A failed tier outside the order (a media tier or an unknown name) gets an
+    empty path: media kinds are separate task kinds, not strengths, and an
+    unknown name escalates nowhere.
     """
+    if failed not in ESCALATION_ORDER:
+        return []
+    cut = ESCALATION_ORDER.index(failed)
     return [
         tier for tier in ESCALATION_ORDER
-        if tier in set(published) and ESCALATION_ORDER.index(tier) > (
-            ESCALATION_ORDER.index(failed) if failed in ESCALATION_ORDER else -1
-        )
+        if ESCALATION_ORDER.index(tier) > cut and tier in set(published)
     ]
 
 _PROMPT_HEAD = (

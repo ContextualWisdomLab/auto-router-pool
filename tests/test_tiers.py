@@ -1776,12 +1776,6 @@ class CatchAllSentenceTest(unittest.TestCase):
         self.assertNotIn("chat로 분류합니다", prompt)
 
 
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class EscalationPathTest(unittest.TestCase):
     """A failed request promotes one published band up, never sideways or down."""
 
@@ -1810,6 +1804,28 @@ class EscalationPathTest(unittest.TestCase):
         )
         self.assertEqual(path, [tiers.FRONTIER])
 
+    def test_a_media_failure_does_not_escalate_into_text_tiers(self):
+        # Media kinds have no strength order: an image that failed is not
+        # "harder text", so its path is empty and the request is retried
+        # inside its own kind (or nowhere).
+        self.assertEqual(
+            tiers.escalation_path(
+                {tiers.T_SIMPLE, tiers.T_CHAT, tiers.FRONTIER, tiers.T_IMAGE},
+                tiers.T_IMAGE,
+            ),
+            [],
+        )
+
+    def test_an_unknown_failed_tier_escalates_nowhere(self):
+        # A tier name the order does not know (typo, retired label) must fail
+        # closed: no path, never "every text tier".
+        self.assertEqual(
+            tiers.escalation_path(
+                {tiers.T_SIMPLE, tiers.T_CHAT, tiers.FRONTIER}, "없는 tier"
+            ),
+            [],
+        )
+
 
 class EscalationPromptTest(unittest.TestCase):
     """The decision layer's instructions carry the hit, failure and promotion rules."""
@@ -1826,3 +1842,7 @@ class EscalationPromptTest(unittest.TestCase):
 
     def test_the_prompt_states_the_retry_cap(self):
         self.assertIn("재시도 상한 2회", self.PROMPT)
+
+
+if __name__ == "__main__":
+    unittest.main()

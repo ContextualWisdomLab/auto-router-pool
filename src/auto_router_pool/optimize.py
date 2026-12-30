@@ -152,10 +152,13 @@ class Goal:
             if len(values) < size:
                 # A rung with no strictly stronger sibling is retried on
                 # itself: the target's price is this rung's own bill.
-                values.extend([0.0] * (size - len(values)))
+                # Use None as a padding marker so a measured 0.0 target
+                # (free promoted band) is not conflated with missing data.
+                padded = values + [None] * (size - len(values))
+                run = self.run_usd()
                 values = [
-                    own if not value else value
-                    for value, own in zip(values, self.run_usd())
+                    float(run[i]) if cell is None else cell
+                    for i, cell in enumerate(padded)
                 ]
             self.escalation_usd = values[:size]
         success = [float(value) if value else 1.0 for value in self.success]
