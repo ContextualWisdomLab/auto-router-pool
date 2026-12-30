@@ -589,6 +589,35 @@ class ApplyTest(unittest.TestCase):
 
 
 class RemovalTest(unittest.TestCase):
+    def test_group_404_is_confirmed_against_the_deployment_id(self):
+        class Gone(FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.statuses = [404, 200]
+
+            def get(self, path, timeout=None):
+                return {"data": [{
+                    "model_name": "gone-group",
+                    "model_info": {"id": "id-gone", "mode": "chat"},
+                }]}
+
+            def post(self, path, body, timeout=None):
+                self.calls.append(("POST", path, body))
+                if path == "/v1/chat/completions":
+                    status = self.statuses.pop(0)
+                    return {"error_status": status} if status == 404 else {"choices": [{"message": {"content": "ok"}}]}
+                return {}
+
+        client = Gone()
+        with tempfile.TemporaryDirectory() as home:
+            results = catalog.probe_new_deployments(client, ["gone-group"], home=Path(home))
+        self.assertEqual(results[0]["action"], "capabilities")
+        self.assertEqual(results[0]["detail"], "deferred_unconfirmed_404")
+        chat_calls = [call for call in client.calls if call[1] == "/v1/chat/completions"]
+        self.assertEqual(len(chat_calls), 2)
+        self.assertEqual([call[2]["model"] for call in chat_calls], ["gone-group", "id-gone"])
+        self.assertNotIn(("POST", "/model/delete", {"id": "id-gone"}), client.calls)
+
     def test_a_404_from_the_deployment_deletes_it(self):
         class Gone(FakeClient):
             def __init__(self):
@@ -1329,6 +1358,18 @@ class ToolAttributionTest(unittest.TestCase):
     def test_an_unattributable_answer_is_not_evidence(self):
         # No served header means the client cannot prove who answered.
         self.assertFalse(catalog._attributed({}, "new-id"))
+
+    def test_falsy_final_ids_match_after_string_conversion(self):
+        for final, identifier in ((0, "0"), (False, "False")):
+            with self.subTest(final=final):
+                self.assertTrue(catalog._attributed(
+                    {"served": identifier, "final_served": final, "roundtrip": True},
+                    identifier,
+                ))
+                self.assertFalse(catalog._attributed(
+                    {"served": "other", "final_served": final, "roundtrip": True},
+                    "other",
+                ))
 
     def test_both_requests_served_by_the_target_are_attributed(self):
         self.assertTrue(catalog._attributed(
