@@ -2986,7 +2986,19 @@ def sync_unused_credentials(
     targets = unused_credential_names(credentials, rows)
 
     state_path = home / "unused-credentials-sync-state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    except ValueError:
+        # Undecodable bytes (a legacy non-UTF-8 state file; UnicodeDecodeError
+        # is a ValueError) and malformed JSON are corrupt content, the same
+        # as a corrupt cursor-cloud snapshot: start from empty state so the
+        # sync recovers and an apply run rewrites a valid file, instead of
+        # failing every run until the file is deleted by hand. An unreadable
+        # file (OSError) still propagates: that is not proof the state is
+        # empty.
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
     failed_models: dict[str, dict] = dict(state.get("failed_models") or {})
     failed_creds: dict[str, dict] = dict(state.get("failed_credentials") or {})
 

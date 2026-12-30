@@ -189,8 +189,6 @@ class ChatProbeRegressionTest(unittest.TestCase):
                 self.assertFalse(capabilities.chat_admitted(declared))
 
     def test_responses_endpoint_survives_alongside_audio_transcriptions(self):
-        from auto_router_pool import capabilities
-
         endpoints = capabilities._endpoints({
             "supported_endpoints": ["/v1/responses", TRANSCRIPTION],
         })

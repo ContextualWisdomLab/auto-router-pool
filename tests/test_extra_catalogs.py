@@ -1890,6 +1890,27 @@ class UnusedCredentialsTest(unittest.TestCase):
             saved = json.loads((home / "unused-credentials-sync-state.json").read_text())
             self.assertEqual(saved["failed_models"]["new::a"]["reason"], "unhealthy")
 
+    def test_non_utf8_sync_state_is_empty_state_and_recovers(self):
+        # A legacy non-UTF-8 state file is corrupt content, like malformed
+        # JSON: the sync starts from empty state instead of raising
+        # UnicodeDecodeError on every run, and an apply run rewrites a
+        # valid UTF-8 state file.
+        with tempfile.TemporaryDirectory() as home_str:
+            home = Path(home_str)
+            state_path = home / "unused-credentials-sync-state.json"
+            state_path.write_bytes(b"\xff\xfe\x00garbage")
+            client = FakeClient()
+            client.get = mock.Mock(return_value={"credentials": []})
+            report = extra.sync_unused_credentials(
+                client, home, [], apply=True, discover=lambda _: [],
+            )
+            self.assertEqual(report["created"], 0)
+            self.assertEqual(report["pending_cleanup"], {})
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["failed_models"], {})
+            self.assertEqual(saved["failed_credentials"], {})
+            self.assertEqual(saved["pending_cleanup"], {})
+
     def test_unused_credential_selection_derives_targets_from_the_registry(self):
         creds = [
             {"credential_name": "Nvidia Nim SUB", "credential_values": {"custom_llm_provider": "NVIDIA_NIM"}},
