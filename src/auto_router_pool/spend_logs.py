@@ -43,7 +43,11 @@ if mode == "quota":
         'FROM "LiteLLM_SpendLogs" '
         'WHERE "startTime" AT TIME ZONE $$UTC$$ >= CURRENT_TIMESTAMP - make_interval(days => %s) '
         "AND status = 'failure' "
-        "AND LOWER(COALESCE(metadata->'error_information'->>'error_message', '')) LIKE ANY(%s) ESCAPE E'\\\\' "
+        # LIKE ANY(array) takes no ESCAPE clause in PostgreSQL; unnest the
+        # patterns so each one is a plain LIKE with its escape character.
+        "AND EXISTS (SELECT 1 FROM unnest(%s::text[]) AS pattern(p) "
+        "WHERE LOWER(COALESCE(metadata->'error_information'->>'error_message', '')) "
+        "LIKE pattern.p ESCAPE E'\\\\') "
     )
     params = [days, escaped]
     if models:

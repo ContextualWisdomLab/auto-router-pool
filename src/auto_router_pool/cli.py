@@ -1035,8 +1035,13 @@ def _parse_iso_timestamp(value) -> datetime | None:
     return parsed
 
 
-def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None) -> dict[str, float]:
+def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None,
+                             unmapped_out: dict | None = None) -> dict[str, float]:
     """``{public group: 0.0}`` for every group a spend-log quota failure names.
+
+    The caller's ``calibration`` is read, never mutated: deployments that map
+    to no public group are reported through ``unmapped_out`` when the caller
+    supplies one, so recording them in the run report is the caller's choice.
 
     A failure is attributed to the deployment that ran out (``model_id``) and
     mapped to that deployment's public group through the registry, because a
@@ -1069,7 +1074,8 @@ def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None) 
             unmapped[str(identifier)] = count
         for group in groups:
             risk[group] = 0.0
-    calibration["quota_exhausted_unmapped"] = unmapped
+    if unmapped_out is not None:
+        unmapped_out.update(unmapped)
     return risk
 
 
@@ -1679,6 +1685,28 @@ def _run_configured(args, settings: Settings) -> int:
 def _run_locked(args, settings: Settings) -> int:
     """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
+    # The provider-specific syncs and upkeep jobs keep their own cadence but no
+    # longer need a script of their own: one cron entry now calls this program.
+    upkeep_dispatch = (
+        args.sync_catalogs or args.sync_cliproxy or args.sync_batch or args.maintenance
+        or args.supported_parameters or args.repair_cooldowns or args.health_report
+        or args.retirements or args.tune or args.sync_tool_claims or args.tool_calling
+        or args.verify_tool_calling or args.dedupe
+    )
+    if args.audit and upkeep_dispatch:
+        # Both are terminal modes ("... and exit"): running the upkeep pass
+        # first would silently drop the audit and still exit 0, and probing
+        # every endpoint as a side effect of a maintenance tick is not what
+        # either flag asked for. Refuse the combination before any write --
+        # in particular before the recovery replay and the response-guard
+        # registration below, which an --apply run would otherwise perform
+        # on its way to being rejected.
+        print(json.dumps({
+            "error": "audit_conflicts_with_upkeep",
+            "detail": "--audit cannot be combined with a sync/maintenance flag; "
+                      "run them separately",
+        }))
+        return 1
     pending_path = settings.home / "auto-pool-fallback-pending"
     recovery_receipt = settings.home / "auto-pool-apply-recovery.json"
     if args.apply and recovery_receipt.exists():
@@ -1706,25 +1734,6 @@ def _run_locked(args, settings: Settings) -> int:
             return 1
     clock = _Clock()
 
-    # The provider-specific syncs and upkeep jobs keep their own cadence but no
-    # longer need a script of their own: one cron entry now calls this program.
-    upkeep_dispatch = (
-        args.sync_catalogs or args.sync_cliproxy or args.sync_batch or args.maintenance
-        or args.supported_parameters or args.repair_cooldowns or args.health_report
-        or args.retirements or args.tune or args.sync_tool_claims or args.tool_calling
-        or args.verify_tool_calling or args.dedupe
-    )
-    if args.audit and upkeep_dispatch:
-        # Both are terminal modes ("... and exit"): running the upkeep pass
-        # first would silently drop the audit and still exit 0, and probing
-        # every endpoint as a side effect of a maintenance tick is not what
-        # either flag asked for. Refuse the combination before any write.
-        print(json.dumps({
-            "error": "audit_conflicts_with_upkeep",
-            "detail": "--audit cannot be combined with a sync/maintenance flag; "
-                      "run them separately",
-        }))
-        return 1
     if upkeep_dispatch:
         rows = models(litellm)
         try:
@@ -2100,7 +2109,13 @@ def _run_locked(args, settings: Settings) -> int:
                 if item.get("deployment")
             }
             confirmed_purge_ids.update(deleted_ids)
-            fresh = litellm.get("/model/info")
+            try:
+                fresh = litellm.get("/model/info")
+            except (OSError, ValueError, TypeError):
+                # A malformed-JSON or transport failure on the re-read must
+                # not abort the refresh: the fallback below plans from the
+                # pre-delete snapshot minus the confirmed deletions.
+                fresh = None
             fresh_rows = fresh.get("data") if isinstance(fresh, dict) else None
             if (
                 isinstance(fresh, dict)
@@ -3023,7 +3038,11 @@ def _run_locked(args, settings: Settings) -> int:
     # role program buys only inside a cost tie, and the membership program
     # keeps off the general routers entirely. A group with no such failure has
     # no reading and is never punished for it.
-    provider_risk = provider_risk_from_quota(effort_calibration, rows, aliases=group_aliases)
+    quota_unmapped: dict = {}
+    provider_risk = provider_risk_from_quota(
+        effort_calibration, rows, aliases=group_aliases, unmapped_out=quota_unmapped,
+    )
+    effort_calibration["quota_exhausted_unmapped"] = quota_unmapped
     # Free deployments are governed by their unmeasured free quota. The free
     # set is read before the role program, not after it, so an unmeasured
     # free model cannot win every role at multiplier 1 and only then be

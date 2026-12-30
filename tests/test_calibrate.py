@@ -405,11 +405,16 @@ class RouterQuotaAttributionTest(unittest.TestCase):
             "quota_exhausted_deployments": {"dep-1": 1, "retired": 2},
             "quota_exhausted_upstream_models": {"vendor/model": 1},
         }
+        unmapped = {}
         self.assertEqual(
-            cli.provider_risk_from_quota(calibration, rows, aliases={"old-kimi": "kimi"}),
+            cli.provider_risk_from_quota(
+                calibration, rows, aliases={"old-kimi": "kimi"},
+                unmapped_out=unmapped,
+            ),
             {"kimi": 0.0},
         )
-        self.assertEqual(calibration["quota_exhausted_unmapped"], {"retired": 2})
+        self.assertEqual(unmapped, {"retired": 2})
+        self.assertNotIn("quota_exhausted_unmapped", calibration)
 
     def test_router_row_without_deployment_reports_unmapped_count(self):
         class Fake:
@@ -475,7 +480,11 @@ class DbProjectionTest(unittest.TestCase):
 
     def test_quota_like_pattern_escapes_percent_and_underscore(self):
         quota, params = self.query("quota", words=["quota_will_reset", "rate_limit%"])
-        self.assertIn("LIKE ANY(%s) ESCAPE E'\\\\'", quota)
+        # PostgreSQL gives LIKE ANY(array) no ESCAPE clause; the patterns
+        # are unnested so each is a plain LIKE carrying its escape.
+        self.assertIn("unnest(%s::text[])", quota)
+        self.assertIn("LIKE pattern.p ESCAPE E'\\\\'", quota)
+        self.assertNotIn("LIKE ANY", quota)
         self.assertEqual(
             params,
             [7, ["%quota\\_will\\_reset%", "%rate\\_limit\\%%"], ["up-a"]],

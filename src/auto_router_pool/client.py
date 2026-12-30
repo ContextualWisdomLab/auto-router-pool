@@ -6,6 +6,7 @@ blocked or rate-limited model is a data point rather than a crash.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import socket
@@ -140,7 +141,8 @@ class Client:
                 body = None
             seen = {name.lower(): value for name, value in (error.headers or {}).items()}
             return {"error_status": error.code, "error_body": body}, seen
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException) as error:
             # A hung deployment must be a data point, not a crashed run.
             # Keep the historical error_status for callers that branch on it,
             # but record what actually happened: a refused connection fails

@@ -329,74 +329,78 @@ def verify(client, rows: list[dict], home: Path, aliases=(), *, apply: bool = Fa
         if item["verified"] == contracts.UNKNOWN and item["declared"]
     )
     stale = sum(1 for item in items if item["stale"])
-    todo = missing
-    if isinstance(limit, int) and limit >= 0:
-        # A confirmed withdrawal needs two round-trips, so applied removal
-        # reserves up to half the caller's budget for the confirmation pass.
-        initial_limit = (
-            (limit + 1) // 2 if apply and remove_missing else limit
-        )
-        todo = todo[:initial_limit]
-
+    # ``limit`` bounds every round-trip this run makes, confirmations
+    # included. Probe in batches that reserve budget for confirming a
+    # withdrawal in the batch, confirm before probing more, and spend any
+    # budget a batch did not need on the next deployments. A withdrawal the
+    # remaining budget cannot confirm stays unresolved for the next run; it
+    # is never deleted on one probe, and the budget is never exceeded.
+    budget = limit if isinstance(limit, int) and limit >= 0 else None
+    pending = list(missing)
+    todo: list[dict] = []
     answers: list[dict] = []
-    if todo:
-        if workers > 1 and len(todo) > 1:
+    first_pass_missing: list[dict] = []
+    confirmed: list[dict] = []
+    spent = 0
+    while pending and (budget is None or spent < budget):
+        remaining = None if budget is None else budget - spent
+        if remaining is None or not (apply and remove_missing):
+            batch_size = len(pending) if remaining is None else min(len(pending), remaining)
+        else:
+            batch_size = min(len(pending), max(1, (remaining + 1) // 2))
+        batch, pending = pending[:batch_size], pending[batch_size:]
+        todo.extend(batch)
+        if workers > 1 and len(batch) > 1:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=max(1, int(workers))
             ) as pool:
                 results = list(pool.map(
-                    lambda entry: _answer(probe, client, entry["item"]), todo
+                    lambda entry: _answer(probe, client, entry["item"]), batch
                 ))
         else:
-            results = [_answer(probe, client, item["item"]) for item in todo]
-        for entry, result in zip(todo, results):
-            answers.append({
+            results = [_answer(probe, client, item["item"]) for item in batch]
+        spent += len(batch)
+        batch_answers = []
+        for entry, result in zip(batch, results):
+            answer = {
                 "group": entry["group"],
                 "deployment": entry["deployment"],
                 "advertised": entry["advertised"],
                 **result,
-            })
-
-    # A 404 is a withdrawal: the deployment id this probe pinned no longer
-    # resolves upstream. Confirm once before deleting, and never remove on a
-    # 429/5xx, an unreachable transport or a behavioural miss.
-    by_binding = {item["deployment"]: item for item in todo}
-    first_pass_missing = [
-        {
-            "group": answer["group"],
-            "deployment": answer["deployment"],
-            "reason": answer["reason"],
-        }
-        for answer in answers if remove_missing and _missing(answer)
-    ]
-    removed: list[dict] = []
-    remove_errors: list[dict] = [dict(error) for error in pending_removal_errors]
-    confirmed: list[dict] = []
-    if apply and first_pass_missing:
-        # The second probe is the authoritative answer: a deployment that
-        # recovers is neither deleted nor reported as would-remove. Only
-        # second-probe-confirmed withdrawals enter the report.
-        for entry in first_pass_missing:
-            item = by_binding.get(entry["deployment"])
-            if item is None:
+            }
+            answers.append(answer)
+            batch_answers.append((entry, answer))
+        # A 404 is a withdrawal: the deployment id this probe pinned no
+        # longer resolves upstream. Confirm once before deleting, and never
+        # remove on a 429/5xx, an unreachable transport or a behavioural miss.
+        for entry, answer in batch_answers:
+            if not (remove_missing and _missing(answer)):
                 continue
-            again = _answer(probe, client, item["item"])
-            match = next(
-                answer for answer in answers
-                if answer["deployment"] == entry["deployment"]
-            )
-            match["first_reason"] = match["reason"]
+            record = {
+                "group": answer["group"],
+                "deployment": answer["deployment"],
+                "reason": answer["reason"],
+            }
+            first_pass_missing.append(record)
+            if not apply or (budget is not None and spent >= budget):
+                continue
+            # The second probe is the authoritative answer: a deployment
+            # that recovers is neither deleted nor reported as would-remove.
+            again = _answer(probe, client, entry["item"])
+            spent += 1
+            answer["first_reason"] = answer["reason"]
             if _missing(again):
-                confirmed.append(entry)
+                confirmed.append(record)
             else:
                 # The second answer is the current one: a transient path can
                 # recover, and the row must not be deleted on the first 404.
-                match.update(again)
-        would_remove = confirmed
-    else:
-        # Without apply there is no confirmation pass, so report the
-        # first-pass candidates exactly as measured.
-        would_remove = first_pass_missing
+                answer.update(again)
+    removed: list[dict] = []
+    remove_errors: list[dict] = [dict(error) for error in pending_removal_errors]
+    # Without apply there is no confirmation pass, so report the first-pass
+    # candidates exactly as measured. With apply only confirmed withdrawals
+    # are would-remove; an unconfirmed one stays in ``unresolved``.
+    would_remove = confirmed if apply else first_pass_missing
     if apply and confirmed:
         # Durable intent before any delete: a crash or a failed ledger write
         # afterwards cannot lose a confirmed withdrawal, and the intent

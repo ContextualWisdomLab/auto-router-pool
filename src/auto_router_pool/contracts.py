@@ -170,16 +170,23 @@ def _input_status(info: dict) -> str:
     """Image-input support: explicit parameter evidence plus a chat endpoint.
 
     ``supports_vision`` alone is not sufficient proof; an explicit ``image``
-    token in ``supported_parameters`` or ``supported_openai_params`` is
-    required, and only alongside a chat endpoint. Endpoint mismatch is
-    unsupported; a chat endpoint without the explicit token is unknown.
+    token in ``input_modalities``, ``supported_parameters`` or
+    ``supported_openai_params`` is required, and only alongside a chat
+    endpoint. Endpoint mismatch is unsupported; a chat endpoint without
+    the explicit token is unknown. ``input_modalities`` naming only
+    ``image`` is still direct image-input evidence, the same evidence
+    ``supports_vision`` reads, so it must not leave the deployment
+    ``input_unknown`` in the vision verdict.
     """
     if CHAT not in _endpoints(info):
         return UNSUPPORTED
     parameters: set[str] = set()
-    for key in ("supported_parameters", "supported_openai_params"):
+    for key in ("input_modalities", "supported_parameters",
+                "supported_openai_params"):
         stated = info.get(key)
-        if isinstance(stated, (list, tuple, set)):
+        if isinstance(stated, str):
+            parameters.add(stated.strip().lower())
+        elif isinstance(stated, (list, tuple, set)):
             parameters.update(
                 str(item).strip().lower() for item in stated if item
             )

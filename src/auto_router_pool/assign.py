@@ -1419,6 +1419,11 @@ def roles(ladders: dict, previous: dict | None = None,
         volumes[role] = float(samples) if samples else 1.0
 
     relaxed: list[str] = []
+    # Diagnostics name why the original program was infeasible. The
+    # relaxation sequence below drops floors one role at a time, so counting
+    # against the final (possibly empty) floors would report every model as
+    # admissible and hide the missing/below-floor coordinates that caused it.
+    diagnostic_floors = {role: dict(goal.floors) for role, (_, goal) in goals.items()}
     programs = {role: goal for role, (_, goal) in goals.items()}
     budget_names = {name for name, _ in goals.get("budget", ([], None))[0]}
     reserve = ("budget", unmeasured & budget_names) if unmeasured & budget_names else None
@@ -1579,8 +1584,8 @@ def roles(ladders: dict, previous: dict | None = None,
                 "relaxed": note,
                 "roles": sorted(goals),
             })
-    def _role_constraint_counts(goal, candidates) -> dict[str, int]:
-        """Count unique models against the final role rows, not an earlier snapshot."""
+    def _role_constraint_counts(goal, candidates, floors) -> dict[str, int]:
+        """Count unique models; floors are the pre-relaxation role floors."""
         by_name: dict[str, list[int]] = {}
         for index, (name, _) in enumerate(candidates):
             by_name.setdefault(name, []).append(index)
@@ -1603,13 +1608,13 @@ def roles(ladders: dict, previous: dict | None = None,
                 counts["unproven_capacity"] += 1
             if any(any(
                 dimension not in _scores(candidates[i][1])
-                for dimension in goal.floors
+                for dimension in floors
             ) for i in indices):
                 counts["missing_floor"] += 1
             if any(any(
                 dimension in _scores(candidates[i][1])
                 and _scores(candidates[i][1])[dimension] < floor
-                for dimension, floor in goal.floors.items()
+                for dimension, floor in floors.items()
             ) for i in indices):
                 counts["below_floor"] += 1
             if any(
@@ -1625,7 +1630,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 and all(
                     dimension in _scores(candidates[i][1])
                     and _scores(candidates[i][1])[dimension] >= floor
-                    for dimension, floor in goal.floors.items()
+                    for dimension, floor in floors.items()
                 )
                 and (not goal.require_tools or goal.tools[i] >= 1)
                 and (not goal.require_reasoning or goal.reasoning[i] >= 1)
@@ -1648,7 +1653,7 @@ def roles(ladders: dict, previous: dict | None = None,
                 # a failed solve used to drop them with the notes.
                 "attempted": [*attempted_relaxations, *pending_relaxations],
                 "barred": {role: _role_constraint_counts(
-                    goal, goals[role][0]
+                    goal, goals[role][0], diagnostic_floors.get(role, {})
                 ) for role, goal in programs.items()},
                 "quality_diagnostics": {
                     role: optimize.quality_conflict(goal)
@@ -2058,7 +2063,14 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 ) and not _within_caps(rung, caps):
                     continue
                 mixture_eligible.append(rung)
-            mixture = _mixture_over(mixture_eligible, float(floor), mix)
+            # Admission cleared floor minus slack, so the mixture is
+            # measured against that same effective floor; a model admitted
+            # inside the slack band otherwise records no mixture at all.
+            mixture = _mixture_over(
+                mixture_eligible,
+                float(floor) - room.get("intel", 0.0),
+                mix,
+            )
             if mixtures is not None and mixture is not None:
                 mixtures[name] = mixture
         if report is not None:

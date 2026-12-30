@@ -616,6 +616,20 @@ class RoutersTest(unittest.TestCase):
         }
         self.assertIn("kimi", security_members)
 
+    def test_top_gap_names_provider_risk_not_contract_rejection(self):
+        ladders = {"kimi": {"high": {"index": 60.0, "in": 1.0, "out": 1.0}}}
+        gaps = []
+        kept = tiers._top(
+            ("premium",), {"premium": "kimi"}, ladders, None, None,
+            gaps=gaps, provider_risk={"kimi": 0.0}, risk_cap=0.0,
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(len(gaps), 1)
+        self.assertNotIn("contract_rejected", gaps[0])
+        self.assertEqual(gaps[0]["excluded"],
+                         [{"model": "kimi", "reasons": ["provider_risk_cap"]}])
+        self.assertNotIn("contract", gaps[0]["reason"])
+
     def test_micro_reinsertion_respects_the_provider_risk_cap(self):
         # ``--micro`` puts a model back into the light tier after the program
         # ran; the cap that kept it out of the program must keep it out here,
@@ -1164,6 +1178,26 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
                 allowed = all((registered, available, supported, above, priced))
                 self.assertEqual(plan[tiers.T_CODE], [("new", "medium")] if allowed else [])
                 self.assertEqual(receipts[0]["action"], "replaced" if allowed else "dropped")
+
+    def test_replacement_key_alone_restores_previous_entry_for_replacement(self):
+        # The expired report (replacements) and the retired-now set are
+        # read separately, so a replacement key need not appear in
+        # retired_models. Its previous tier entry must still be restored
+        # into the current map, or the successor is never attempted and
+        # no gap names the loss.
+        gaps = []
+        plan = tiers.routers(
+            "p", "m", "b", "r", replacements={"old": "new"},
+            previous_tiers={"auto": {tiers.T_CHAT: [("old", "medium")]}},
+            mix={"in": 1, "out": 1}, gaps=gaps,
+        )
+        self.assertNotIn(
+            "old", [name for name, _ in plan["auto"].get(tiers.T_CHAT, [])])
+        self.assertTrue(any(
+            gap.get("reason") == "retirement_replacement"
+            and gap.get("retired") == "old"
+            for gap in gaps
+        ), gaps)
 
     def test_previous_unreachable_media_tier_stays_withheld(self):
         plan = tiers.routers(

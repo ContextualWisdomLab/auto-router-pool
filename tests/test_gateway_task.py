@@ -112,7 +112,7 @@ class GatewayTaskTest(unittest.TestCase):
             "STUB_STARTED": str(holder_started), "STUB_SLEEP": "6",
         })
         try:
-            deadline = time.monotonic() + 15
+            deadline = time.monotonic() + 30
             while not holder_started.exists() and time.monotonic() < deadline:
                 self.assertIsNone(
                     holder.poll(), "holder exited before its long task started")

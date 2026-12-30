@@ -1796,7 +1796,12 @@ class VectorOnlyRequiredRoleConstructsTest(unittest.TestCase):
         final = [gap for gap in gaps if gap.get("relaxed") == "infeasible"][0]
         self.assertEqual(final["barred"]["premium"]["models"], 3)
         self.assertEqual(final["barred"]["premium"]["rungs"], 3)
-        self.assertEqual(final["barred"]["premium"]["admissible"], 3)
+        # Only "top" clears the premium floors: "partial" lacks the agentic
+        # coordinate and "third" is below the code floor. Counting against
+        # the relaxed (empty) floors reported all three as admissible.
+        self.assertEqual(final["barred"]["premium"]["admissible"], 1)
+        self.assertEqual(final["barred"]["premium"]["missing_floor"], 1)
+        self.assertEqual(final["barred"]["premium"]["below_floor"], 2)
         self.assertEqual(final["barred"]["premium"]["banned"], 0)
         self.assertIn("models", final["barred"]["premium"])
         self.assertIn("rungs", final["barred"]["premium"])
@@ -2835,6 +2840,21 @@ class MembersMixtureTest(unittest.TestCase):
         weights = dict(mixture)
         self.assertAlmostEqual(weights['low'], 0.5)
         self.assertAlmostEqual(weights['high'], 0.5)
+
+    def test_model_admitted_inside_the_slack_band_records_a_mixture(self):
+        # Admission clears floor minus slack (48 >= 50 - 5); the mixture
+        # is measured against that effective floor, so the admitted
+        # model is not left without one for clearing only the slack band.
+        variants = {'m': {
+            'low': {'index': 40.0, 'in': 1.0, 'out': 1.0},
+            'high': {'index': 48.0, 'in': 1.0, 'out': 9.0},
+        }}
+        mixtures: dict = {}
+        kept = assign.members(variants, 50.0, slack=5.0, mixtures=mixtures)
+        self.assertEqual(kept, [('m', 'high')])
+        weights = dict(mixtures['m'])
+        self.assertAlmostEqual(weights['low'], 0.375)
+        self.assertAlmostEqual(weights['high'], 0.625)
 
     def test_below_floor_rung_single_at_weight_one_when_floor_on_rung(self):
         mixtures: dict = {}

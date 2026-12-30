@@ -771,8 +771,24 @@ def _top(roles, models_by_role, ladders, band, mix, free_models=(),
             ),
         }
         if placed.get("excluded"):
-            gap["contract_rejected"] = list(placed["excluded"])
-            if not kept:
+            # A provider-risk or quota exclusion is not a contract rejection:
+            # naming it one sends the reader to the tool/output evidence for
+            # a model the risk row removed. Keep the two apart.
+            non_contract = {"provider_risk_cap", "quota_unmeasured",
+                            "quota_exhausted", "availability_zero"}
+            contract = [
+                item for item in placed["excluded"]
+                if any(reason not in non_contract for reason in item["reasons"])
+            ]
+            other = [
+                item for item in placed["excluded"]
+                if all(reason in non_contract for reason in item["reasons"])
+            ]
+            if contract:
+                gap["contract_rejected"] = contract
+            if other:
+                gap["excluded"] = other
+            if not kept and contract:
                 gap["reason"] = "no candidate satisfies output/tool contract and floor"
         gaps.append(gap)
     return kept
@@ -1294,17 +1310,10 @@ def replace_retired_in_tiers(
                 floor = (floors.get(router) or {}).get(role)
         task_dimensions = measured_dimensions(ladders or {}) & set(TASK_DIMENSIONS)
         if media_tier:
-            floor, dimensions = None, []
-        elif isinstance(floor, dict):
-            dimensions = list(floor)
-        elif floor is not None and task_dimensions:
+            floor = None
+        elif floor is not None and not isinstance(floor, dict) and task_dimensions:
             # An aggregate scalar cannot stand in for the task coordinates.
             floor = None
-            dimensions = []
-        elif floor is not None:
-            dimensions = ["intel"]
-        else:
-            dimensions = []
         if quality_floors:
             floor = dict(floor) if isinstance(floor, dict) else ({"intel": float(floor)} if floor is not None else None)
             if floor is not None:
@@ -2517,7 +2526,12 @@ def routers(
     if retired_models or replacements:
         retained_maps = {}
         previous = previous_tiers or {}
-        retired_set = set(retired_models or ())
+        # A replacement key is a retired entry to replace even when the
+        # caller did not also list it in retired_models (the expired
+        # report and the retired-now set are read separately): restoring
+        # only retired_models left such an entry out of the current map,
+        # so its successor was never attempted and no gap was reported.
+        retired_set = set(retired_models or ()) | set(replacements or {})
         for router_name, tier_map in maps.items():
             for tier, entries in _reachable_tiers(
                 router_name, previous.get(router_name) or {}, excluded

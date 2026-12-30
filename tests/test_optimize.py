@@ -295,6 +295,28 @@ class PoolTest(unittest.TestCase):
         # primary's floor first and then still need the runner-up's, leaving two.
         self.assertEqual(relaxed, ["capacity:runner_up:rpm"])
 
+    def test_a_met_capacity_floor_is_not_reported_relaxed(self):
+        # The primary's floor is met but backed by thinner evidence than
+        # the runner-up's unmet floor, so the drop order reaches it first.
+        # Dropping it does not make the program feasible; only the unmet
+        # floor has to go, and only it may be reported relaxed.
+        met = goal(
+            names=["fast"], dims={"intel": [58.0]},
+            need={"tpm": 500.0}, tpm=[900.0],
+            evidence={"tpm": 3.0},
+        )
+        unmet = goal(
+            names=["slow"], dims={"intel": [58.0]},
+            need={"rpm": 50.0}, rpm=[5.0],
+            evidence={"rpm": 4000.0},
+        )
+        relaxed = []
+        picked = optimize.choose_pool(
+            {"primary": met, "runner_up": unmet}, relaxed=relaxed
+        )
+        self.assertEqual(picked, {"primary": "fast", "runner_up": "slow"})
+        self.assertEqual(relaxed, ["capacity:runner_up:rpm"])
+
     def test_an_incumbent_keeps_its_role_at_the_same_cost(self):
         # Incumbency is honoured inside the optimal set: the incumbent is not
         # measurably worse, so a tie must not churn traffic onto a newer model.

@@ -686,6 +686,24 @@ def choose_pool(goals: dict, volumes: dict | None = None,
         attempted.append(f"distinctness:{ROLES.get(rank, rank)}")
     if result is None:
         return None
+    # The capacity order gives up the least-supported floor first, but a
+    # floor dropped on the way to feasibility may not have been in the
+    # way: when the met floor is thinner than the unmet one, both were
+    # dropped and both reported, though only the unmet one had to go.
+    # Re-admit every dropped capacity row that the final feasible set
+    # can still honour, best-supported first, so the report names only
+    # the guarantees actually given up.
+    for row_index, role, name, _ in sorted(
+        capacity_rows, key=lambda item: (item[3], item[1], item[2]),
+        reverse=True,
+    ):
+        if row_index not in dropped:
+            continue
+        trial = solve(*without(dropped - {row_index}))
+        if trial is not None:
+            dropped.discard(row_index)
+            attempted.remove(f"capacity:{role}:{name}")
+            result = trial
     if relaxed is not None:
         relaxed.extend(attempted)
 
