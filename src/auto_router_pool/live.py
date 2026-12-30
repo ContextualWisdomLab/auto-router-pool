@@ -28,6 +28,7 @@ from .apply import VERIFY_DELAYS
 from .cli import Settings
 from .client import Client, deployment_health, models
 from .limits import is_router
+from .operator_bans import matching as banned_deployments
 from . import operator_bans
 from .operator_bans import MARKER
 from .pool import MIN_INPUT_TOKENS, row_kind
@@ -515,6 +516,27 @@ def alias_names(settings: dict) -> set[str]:
     return {str(name) for name in aliases} if isinstance(aliases, dict) else set()
 
 
+def _planning_rows(rows: list[dict], banned: AbstractSet[str]) -> list[dict]:
+    """Copy rows with banned deployments marked blocked, for selection only.
+
+    A ban can name an upstream id, not only the public group name, so the
+    group-name checks below cannot see it. Marking the deployment (not the
+    whole group) keeps a group with an allowed deployment selectable while
+    a group whose deployments are all banned stops being usable. The
+    caller's rows and the remote state are untouched.
+    """
+    if not banned:
+        return rows
+    hit = {id(row) for row in banned_deployments(rows, set(banned))}
+    if not hit:
+        return rows
+    return [
+        {**row, "model_info": {**(row.get("model_info") or {}), "blocked": True}}
+        if id(row) in hit else row
+        for row in rows
+    ]
+
+
 def sanitize(
     rows: list[dict],
     settings: dict,
@@ -534,6 +556,7 @@ def sanitize(
     already measured those members for the tier itself.
     """
     banned = frozenset(banned or ())
+    rows = _planning_rows(rows, banned)
     facts = group_facts(rows)
     kinds = group_kinds(rows, prices)
     aliases = alias_names(settings)
@@ -863,7 +886,7 @@ def _probe_live_terminal(
                        measured=measured, quality_floor=quality_floor)
     result = initial
     by_name: dict[str, list[str]] = {}
-    for row in rows:
+    for row in _planning_rows(rows, banned):
         name = row.get("model_name")
         info = row.get("model_info") or {}
         identifier = info.get("id")

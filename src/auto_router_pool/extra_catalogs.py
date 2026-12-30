@@ -1038,13 +1038,21 @@ def _cliproxy_base_from_owned_route(row: dict) -> tuple[str, str] | None:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, "", "", "")), provider
 
 
-def choose_cliproxy_upstream(found, upstreams=None) -> str | None:
-    """Choose the first operator-configured upstream that the proxy advertises."""
+def choose_cliproxy_upstream(found, upstreams=None, banned=None) -> str | None:
+    """Choose the first operator-configured upstream that the proxy advertises.
+
+    Skips any upstream the planner would refuse as banned -- the same
+    ``_model_banned`` matcher, so a ban on the public tail counts, not only
+    an exact upstream id -- so that a banned first upstream does not block
+    the entire route: an advertised unbanned alternative is selected instead.
+    A routing suffix is not an identity: banning ``model`` does not ban
+    ``vendor/model-openrouter``.
+    """
     if upstreams is None:
         _, upstreams, _, _ = _cliproxy_settings()
     present = set(found)
     for identifier in upstreams:
-        if identifier in present:
+        if identifier in present and not _model_banned(banned, identifier):
             return identifier
     return None
 
@@ -1245,7 +1253,7 @@ def sync_cliproxy_route(client, home: Path, rows: list[dict], apply: bool = Fals
         found = proxy_models(base, container=container)
     except (RuntimeError, ValueError) as error:
         return {"skipped": str(error)}
-    upstream = choose_cliproxy_upstream(found, upstreams)
+    upstream = choose_cliproxy_upstream(found, upstreams, banned=banned)
     action, body = plan_cliproxy_route(
         rows, upstream, api_base=base, credentials=credentials,
         public_model=public_model, provider_override=provider, banned=banned,
@@ -2657,7 +2665,8 @@ def plan_credential_models(
         if not credential_model_eligible(uid, mode, retired, all_ids, provider=provider):
             continue
         tail = catalog.strip_routing_suffix(uid.rsplit("/", 1)[-1].split(":", 1)[0])
-        if uid in manual_ids or uid in banned or tail in banned:
+        if (uid in manual_ids or operator_bans.upstream_banned(banned, uid)
+                or tail in banned):
             continue
         seen_ids.add(uid)
         tail_stems.setdefault(tail, set()).add(uid.split(":", 1)[0])

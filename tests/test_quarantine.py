@@ -3055,8 +3055,6 @@ class VerifyDeploymentsTest(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertTrue(rows[0]["model_info"]["blocked"])
         self.assertEqual(client.calls, [])
-
-
 class RecentTrafficTest(unittest.TestCase):
     class SpendClient:
         def __init__(self, *pages):

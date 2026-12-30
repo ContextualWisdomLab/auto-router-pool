@@ -65,7 +65,8 @@ class OutputContractTest(unittest.TestCase):
     def test_vision_contract_rejects_chat_only_deployment(self):
         inventory = contracts.inventory([row("plain", "chat-1")])
         reasons = contracts.verdict(contracts.text(vision=True), inventory["plain"])
-        self.assertEqual(reasons, ["vision_unsupported:chat-1"])
+        self.assertEqual(
+            reasons, ["vision_unsupported:chat-1", "input_unknown:chat-1"])
 
     def test_vision_contract_accepts_explicit_image_parameter(self):
         for key in ("supported_parameters", "supported_openai_params"):
@@ -175,14 +176,35 @@ class OutputContractTest(unittest.TestCase):
         ])
         self.assertEqual(
             contracts.verdict(contracts.text(vision=True), inventory["plain"]),
-            ["vision_unsupported:chat-1"],
+            ["vision_unsupported:chat-1", "input_unknown:chat-1"],
         )
 
     def test_vision_contract_accepts_vision_deployment(self):
         inventory = contracts.inventory([
-            row("vision", "chat-1", supports_vision=True),
+            row("vision", "chat-1", supports_vision=True,
+                supported_parameters=["image"]),
         ])
         self.assertEqual(contracts.verdict(contracts.text(vision=True), inventory["vision"]), [])
+
+    def test_vision_contract_rejects_supports_vision_without_image_input(self):
+        # The production vision tier is contracts.text(vision=True); the older
+        # flag alone must not qualify a deployment for image-input work.
+        inventory = contracts.inventory([
+            row("vision", "chat-1", supports_vision=True),
+        ])
+        reasons = contracts.verdict(contracts.text(vision=True), inventory["vision"])
+        self.assertEqual(reasons, ["input_unknown:chat-1"])
+
+    def test_missing_input_evidence_is_unknown_not_a_pass(self):
+        evidence = {"deployments": [{
+            "deployment": "chat-1", "blocked": False, "vision": True,
+            "operations": {contracts.CHAT: {"output": "text", "conflict": False}},
+            "tools": "unknown",
+        }]}
+        for contract in (contracts.text(input=contracts.IMAGE),
+                         contracts.text(vision=True)):
+            self.assertEqual(
+                contracts.verdict(contract, evidence), ["input_unknown:chat-1"])
 
     def test_an_ambiguous_chat_output_is_not_a_text_deployment(self):
         inventory = contracts.inventory([
@@ -995,6 +1017,49 @@ class TextContractPositionalArgsTest(unittest.TestCase):
         contract = contracts.text(True, contracts.CHAT, contracts.CONTRACT_VERSION, True)
         self.assertTrue(contract["reasoning"])
         self.assertFalse(contract["vision"])
+
+
+class ImageInputContractTest(unittest.TestCase):
+    """Regression tests for the ``input=IMAGE`` deployment contract.
+
+    These tests confirm that image-input support requires explicit evidence
+    (``image`` token in ``supported_parameters`` or
+    ``supported_openai_params``) together with a chat endpoint, and that
+    ``supports_vision`` alone is insufficient.
+    """
+
+    def test_image_input_accepted_with_explicit_parameter_evidence(self):
+        """Explicit ``image`` token in ``supported_parameters`` + chat endpoint → supported."""
+        row_data = {
+            "model_name": "test-image-supported",
+            "model_info": {"id": "test-image-supported", "mode": "chat", "supported_parameters": ["image"]},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertEqual(reasons, [], f"Expected no reasons, got {reasons}")
+
+    def test_supports_vision_alone_is_not_image_input(self):
+        """``supports_vision`` without an explicit token → ``input_unknown``."""
+        row_data = {
+            "model_name": "test-vision-only",
+            "model_info": {"id": "test-vision-only", "mode": "chat", "supports_vision": True},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertIn("input_unknown:test-vision-only", reasons)
+
+    def test_image_input_unsupported_on_endpoint_mismatch(self):
+        """No chat endpoint (image generation only) → ``input_unsupported``."""
+        row_data = {
+            "model_name": "test-img-gen",
+            "model_info": {"id": "test-img-gen", "mode": "image_generation", "supported_parameters": ["image"]},
+        }
+        inventory = contracts.inventory([row_data])
+        rid = list(inventory.keys())[0]
+        reasons = contracts.verdict(contracts.text(input="image"), inventory[rid])
+        self.assertIn("input_unsupported:test-img-gen", reasons)
 
 
 if __name__ == "__main__":

@@ -159,6 +159,11 @@ def record(row: dict, aliases=()) -> dict:
         "eligible": skip is None,
         "skip": skip,
         "declared": _declared(info),
+        # Image-input evidence is declared metadata the contract verdict
+        # needs; dropping it here made every audited deployment read as
+        # missing evidence (or, before that check, as a free pass).
+        "vision": bool(evidence.get("vision")),
+        "input": evidence.get("input") or UNKNOWN,
         "operations": evidence.get("operations") or {},
         "cells": [] if skip else _cells(operations),
     }
@@ -440,7 +445,8 @@ def evidence(receipt: dict) -> dict:
         ].append({
             "deployment": item.get("deployment"),
             "blocked": bool(item.get("blocked")),
-            "vision": bool(declared.get("vision")),
+            "vision": bool(item.get("vision") or declared.get("vision")),
+            "input": item.get("input") or UNKNOWN,
             "operations": operations,
             "tools": resolved,
             "advertised_tools": advertised,

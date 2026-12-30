@@ -59,8 +59,16 @@ def matching(rows: list[dict], banned: set[str]) -> list[dict]:
             return True
         # Only the credential planner folds a tag (``:free``) into its tail.
         uid = info.get("credential_auto_sync_model_id")
-        return isinstance(uid, str) and upstream_banned(
+        if isinstance(uid, str) and upstream_banned(
             banned, uid.rsplit("/", 1)[-1].split(":", 1)[0]
+        ):
+            return True
+        # A Cursor route stores ``upstream|public``; the public half is the
+        # model name already checked above, the upstream half is an identity
+        # a ban can name (``cursor-grok-4.6`` for public ``grok-4.6``).
+        identity = info.get("cursor_chat_identity")
+        return isinstance(identity, str) and upstream_banned(
+            banned, identity.split("|", 1)[0]
         )
 
     return [row for row in rows if banned_row(row)]
@@ -93,37 +101,55 @@ def enforce(client, rows: list[dict], banned: set[str], *, apply: bool) -> list[
     A banned route registered after the snapshot gets the same block and mark
     in one more pass. If a matching row is still not held after that pass, the
     readback fails, and the run stops before any router write.
+
+    A preview writes nothing and leaves the caller's rows untouched, but the
+    rows it returns are the planning view: matching deployments read as
+    blocked and marked there, so a preview plan excludes a banned model
+    exactly as the applied run would, and a later apply on the caller's
+    original rows still sends the real block call.
     """
     actions = []
     expected_deployments: set[str] = set()
 
     def ban(row: dict) -> None:
-        info = row.setdefault("model_info", {})
+        info = row.get("model_info") or {}
+        if apply:
+            row["model_info"] = info
         deployment = info.get("id")
         if not deployment:
             raise ValueError(f"banned deployment missing id: {row.get('model_name')}")
         expected_deployments.add(str(deployment))
-        if apply and not info.get("blocked"):
-            result = client.post("/model/block", {"model_id": deployment})
-            if result.get("error_status") is not None:
-                raise ValueError(f"failed to block banned deployment {row.get('model_name')}")
         if apply:
+            # Set the marker first so that if the block fails, the deployment
+            # is left marked-but-not-blocked (which recovery will not unblock,
+            # since it checks blocked=True before deciding to unblock).
             result = client.patch(
                 f"/model/{deployment}/update", {"model_info": {MARKER: True}}
             )
             if result.get("error_status") is not None:
                 raise ValueError(f"failed to mark banned deployment {row.get('model_name')}")
-        # Keep the in-memory plan truthful in preview too; only remote writes
-        # are gated by apply.
-        info["blocked"] = True
-        info[MARKER] = True
+        if apply and not info.get("blocked"):
+            result = client.post("/model/block", {"model_id": deployment})
+            if result.get("error_status") is not None:
+                raise ValueError(f"failed to block banned deployment {row.get('model_name')}")
+        # Keep the in-memory plan truthful only when we actually applied.
+        if apply:
+            info["blocked"] = True
+            info[MARKER] = True
         actions.append({"model": row.get("model_name"), "deployment": deployment,
                         "action": "blocked" if apply else "would_block"})
 
-    for row in matching(rows, banned):
+    matched = matching(rows, banned)
+    for row in matched:
         ban(row)
     if not apply:
-        return rows
+        hit = {id(row) for row in matched}
+        return [
+            {**row, "model_info": {
+                **(row.get("model_info") or {}), "blocked": True, MARKER: True,
+            }} if id(row) in hit else row
+            for row in rows
+        ]
     read_rows, late = _readback(client, banned, expected_deployments)
     if late:
         # Registered after the snapshot: ban it now rather than leave it serving.

@@ -58,7 +58,31 @@ def test_preview_does_not_write():
     rows = [row("alpha", "a")]
     client = Client(rows)
     operator_bans.enforce(client, rows, {"alpha"}, apply=False)
-    assert client.calls == [] and rows[0]["model_info"]["blocked"] is True
+    assert client.calls == [] and rows[0]["model_info"]["blocked"] is False
+
+
+def test_preview_plans_the_ban_without_mutating_the_caller():
+    rows = [row("alpha", "a"), row("beta", "b")]
+    client = Registry(rows)
+    planned = operator_bans.enforce(client, rows, {"alpha"}, apply=False)
+    # The planning view excludes the banned deployment...
+    assert planned[0]["model_info"]["blocked"] is True
+    assert planned[0]["model_info"][operator_bans.MARKER] is True
+    assert planned[1]["model_info"]["blocked"] is False
+    # ...while the caller's rows are untouched, so a later apply on them
+    # still sends the real block call instead of skipping it.
+    assert rows[0]["model_info"]["blocked"] is False
+    assert operator_bans.MARKER not in rows[0]["model_info"]
+    operator_bans.enforce(client, rows, {"alpha"}, apply=True)
+    assert [c[1]["model_id"] for c in client.calls if c[0] == "/model/block"] == ["a"]
+
+
+def test_cursor_upstream_identity_matches_a_ban():
+    rows = [{"model_name": "grok-4.6", "model_info": {
+        "id": "a", "cursor_chat_identity": "cursor-grok-4.6|grok-4.6"}}]
+    assert operator_bans.matching(rows, {"cursor-grok-4.6"}) == rows
+    assert operator_bans.matching(rows, {"grok-4.6"}) == rows
+    assert operator_bans.matching(rows, {"cursor-other"}) == []
 
 def test_readback_requires_every_expected_deployment_and_marker():
     rows = [row("alpha", "a"), row("alpha", "b")]
@@ -108,7 +132,7 @@ def registered_late(blocked):
 
 
 def test_a_sibling_registered_after_the_snapshot_is_banned_too():
-    for blocked, writes in ((False, ["/model/block", "/model/b/update"]),
+    for blocked, writes in ((False, ["/model/b/update", "/model/block"]),
                             (True, ["/model/b/update"])):
         initial, persisted = registered_late(blocked)
         client = Registry(persisted)
@@ -155,7 +179,7 @@ def test_an_upstream_ban_blocks_the_registered_synced_route():
             assert target["model_info"]["blocked"]
             assert target["model_info"][operator_bans.MARKER]
             assert neighbour["model_info"]["blocked"] is False
-            assert [path for path, _ in client.calls] == ["/model/block", "/model/a/update"]
+            assert [path for path, _ in client.calls] == ["/model/a/update", "/model/block"]
 
 
 def test_only_the_credential_sync_matches_a_tagged_upstream_by_its_base():
@@ -165,6 +189,51 @@ def test_only_the_credential_sync_matches_a_tagged_upstream_by_its_base():
     assert operator_bans.matching(rows, {"model"}) == rows[:1]
 
 
+def test_marker_is_set_before_block_so_block_fail_propagates():
+    """If block POST fails after marker PATCH, the ValueError propagates."""
+    rows = [row("alpha", "a")]
+    class MarkerFirst(Client):
+        """Records whether the marker was already persisted when block ran.
+
+        The gateway state, not just call order, is what marker-first buys:
+        if the block POST fails, the deployment is left marked, so recovery
+        will not unblock it. A block attempted before the marker PATCH
+        would observe ``marker_seen_at_block`` as False here.
+        """
+        def __init__(self, rows):
+            super().__init__(rows)
+            self.marker_persisted = False
+            self.marker_seen_at_block = None
+
+        def patch(self, path, body):
+            result = super().patch(path, body)
+            if (body.get("model_info") or {}).get(operator_bans.MARKER):
+                self.marker_persisted = True
+            return result
+
+        def post(self, path, body):
+            if path == "/model/block":
+                self.marker_seen_at_block = self.marker_persisted
+                self.calls.append((path, body))
+                return {"error_status": 500, "message": "block failed"}
+            return super().post(path, body)
+
+        def get(self, path):
+            return {"data": json.loads(json.dumps(self.rows))}
+
+    client = MarkerFirst(rows)
+    try:
+        operator_bans.enforce(client, rows, {"alpha"}, apply=True)
+        raise AssertionError("block failure should propagate")
+    except ValueError:
+        pass
+
+    # The marker PATCH landed before the block POST was attempted, exactly
+    # once each, and the failed block left the marker persisted.
+    assert [p for p, _ in client.calls] == ["/model/a/update", "/model/block"]
+    assert client.calls[0][1] == {"model_info": {operator_bans.MARKER: True}}
+    assert client.marker_seen_at_block is True
+    assert client.marker_persisted is True
 
 
 def test_a_ban_never_matches_a_distinct_upstream_id_by_a_name_suffix():

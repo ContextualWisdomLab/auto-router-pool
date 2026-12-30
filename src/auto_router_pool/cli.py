@@ -1706,10 +1706,24 @@ def _run_locked(args, settings: Settings) -> int:
 
     # The provider-specific syncs and upkeep jobs keep their own cadence but no
     # longer need a script of their own: one cron entry now calls this program.
-    if (args.sync_catalogs or args.sync_cliproxy or args.sync_batch or args.maintenance or args.supported_parameters
-            or args.repair_cooldowns or args.health_report or args.retirements
-            or args.tune or args.sync_tool_claims or args.tool_calling
-            or args.verify_tool_calling or args.dedupe):
+    upkeep_dispatch = (
+        args.sync_catalogs or args.sync_cliproxy or args.sync_batch or args.maintenance
+        or args.supported_parameters or args.repair_cooldowns or args.health_report
+        or args.retirements or args.tune or args.sync_tool_claims or args.tool_calling
+        or args.verify_tool_calling or args.dedupe
+    )
+    if args.audit and upkeep_dispatch:
+        # Both are terminal modes ("... and exit"): running the upkeep pass
+        # first would silently drop the audit and still exit 0, and probing
+        # every endpoint as a side effect of a maintenance tick is not what
+        # either flag asked for. Refuse the combination before any write.
+        print(json.dumps({
+            "error": "audit_conflicts_with_upkeep",
+            "detail": "--audit cannot be combined with a sync/maintenance flag; "
+                      "run them separately",
+        }))
+        return 1
+    if upkeep_dispatch:
         rows = models(litellm)
         try:
             banned_models = operator_bans.load(
@@ -1933,6 +1947,22 @@ def _run_locked(args, settings: Settings) -> int:
             return 1
         return 0
 
+    if args.audit:
+        # The audit is a receipt over every row, not a candidate shortlist. It
+        # exits before any planning so an inspection run never writes a tier.
+        # It reads its own rows and aliases here: the refresh path below only
+        # assigns them after the solver check, which an inspection run must
+        # not depend on.
+        from .audit import run as audit_run
+
+        rows = models(litellm)
+        group_aliases = retirements.current_aliases(litellm)
+        if group_aliases is None:
+            group_aliases = retirements.derived_aliases(rows)
+        receipt = audit_run(rows, litellm, aliases=set(group_aliases or ()))
+        print(json.dumps({"audit": receipt}, ensure_ascii=False))
+        return 0 if receipt["totals"]["accounted"] else 1
+
     # The pool is the solution of a program. Without the solver there is no
     # assignment, and the previous one stays live: refusing here -- before the
     # gateway is read -- is what keeps a rule-based answer from being published
@@ -1954,9 +1984,10 @@ def _run_locked(args, settings: Settings) -> int:
     # Enforce before discovery or any registration write; preview only reports.
     try:
         if banned_models:
-            enforced_rows = operator_bans.enforce(litellm, rows, banned_models, apply=args.apply)
-            if args.apply:
-                rows = enforced_rows
+            # Applied rows are the readback; preview rows are the planning
+            # view with banned deployments marked blocked. Either way the
+            # plan below must not select a banned model.
+            rows = operator_bans.enforce(litellm, rows, banned_models, apply=args.apply)
             clock.mark("operator_bans")
     except ValueError as error:
         print(json.dumps({"error": "operator_bans_failed", "detail": str(error)[:200]}))
@@ -1983,15 +2014,6 @@ def _run_locked(args, settings: Settings) -> int:
         print(json.dumps({"result": "removal_reconciliation_failed",
                           "removal_errors": pending_removal_errors}, ensure_ascii=False))
         return 1
-
-    if args.audit:
-        # The audit is a receipt over every row, not a candidate shortlist. It
-        # exits before any planning so an inspection run never writes a tier.
-        from .audit import run as audit_run
-
-        receipt = audit_run(rows, litellm, aliases=set(group_aliases or ()))
-        print(json.dumps({"audit": receipt}, ensure_ascii=False))
-        return 0 if receipt["totals"]["accounted"] else 1
 
     audit_applied = 0
     audit_tool_records: dict[str, dict] = {}

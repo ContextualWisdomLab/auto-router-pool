@@ -313,6 +313,40 @@ class CLIProxyConfiguredRouteTest(unittest.TestCase):
         )
         self.assertIsNone(extra.choose_cliproxy_upstream(["other"]))
 
+    def test_a_tail_banned_upstream_yields_to_the_advertised_alternative(self):
+        # The planner refuses an upstream banned by its public tail, not
+        # only by exact id. The chooser must apply the same matcher, or it
+        # hands the planner a banned upstream and the route plans nothing
+        # despite an advertised unbanned alternative.
+        upstreams = ["vendor/public-model", "vendor/other-model"]
+        for banned in ({"vendor/public-model"}, {"public-model"}):
+            with self.subTest(banned=banned):
+                self.assertEqual(
+                    extra.choose_cliproxy_upstream(upstreams, upstreams, banned=banned),
+                    "vendor/other-model",
+                )
+        # A routing suffix is not an identity: banning the stripped form
+        # does not ban the suffixed upstream, banning its tail does.
+        suffixed = ["vendor/model-openrouter", "vendor/other-model"]
+        self.assertEqual(
+            extra.choose_cliproxy_upstream(suffixed, suffixed, banned={"model"}),
+            "vendor/model-openrouter",
+        )
+        self.assertEqual(
+            extra.choose_cliproxy_upstream(
+                suffixed, suffixed, banned={"model-openrouter"}),
+            "vendor/other-model",
+        )
+        # A neighbour whose tail merely extends the banned name is not banned.
+        neighbour = ["vendor/public-model-extra", "vendor/other-model"]
+        self.assertEqual(
+            extra.choose_cliproxy_upstream(
+                neighbour, neighbour, banned={"public-model"}),
+            "vendor/public-model-extra",
+        )
+        self.assertIsNone(extra.choose_cliproxy_upstream(
+            upstreams, upstreams, banned={"public-model", "other-model"}))
+
     def test_plan_refuses_unconfigured_provider_and_transport(self):
         credentials = [{"credential_name": extra.CLIPROXY_CREDENTIAL}]
         self.assertEqual(
@@ -1606,6 +1640,24 @@ class UnusedCredentialsTest(unittest.TestCase):
         result = plan("cred", "openai", "", [{"id": "new/a-x"}], existing)
         self.assertEqual(result[0][0], "create")
         self.assertNotIn(result[0][1]["model_name"], names)
+
+    def test_a_tagged_upstream_ban_blocks_the_credential_plan(self):
+        # Ban ``model:free`` names the tagged tail of ``org/model:free``;
+        # the tag-stripped public name ``model`` is not itself banned, so
+        # only the upstream matcher can refuse the registration.
+        for banned in ({"model:free"}, {"org/model:free"}, {"model"}):
+            planned = extra.plan_credential_models(
+                "cred", "openai", "https://example.test/v1",
+                [{"id": "org/model:free", "mode": "chat"}], [],
+                banned=banned,
+            )
+            self.assertEqual(planned, [], banned)
+        planned = extra.plan_credential_models(
+            "cred", "openai", "https://example.test/v1",
+            [{"id": "org/model:free", "mode": "chat"}], [],
+            banned={"other:free"},
+        )
+        self.assertEqual([action for action, _ in planned], ["create"])
 
     def test_credential_plan_is_not_blocked_by_the_whole_registry_size(self):
         unrelated = [
