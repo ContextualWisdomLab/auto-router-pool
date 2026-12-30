@@ -1756,3 +1756,49 @@ class CatchAllSentenceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EscalationPathTest(unittest.TestCase):
+    """A failed request promotes one published band up, never sideways or down."""
+
+    def test_the_path_names_only_published_tiers_above_the_failure(self):
+        path = tiers.escalation_path(
+            {tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE, tiers.T_OPS},
+            tiers.T_CHAT,
+        )
+        self.assertEqual(path, [tiers.T_CODE, tiers.T_OPS])
+
+    def test_a_withheld_tier_is_not_a_promotable_band(self):
+        # T_OPS withheld this tick: the escalation skips it instead of
+        # publishing a route nothing serves.
+        path = tiers.escalation_path(
+            {tiers.T_CODE, tiers.FRONTIER}, tiers.T_CODE
+        )
+        self.assertEqual(path, [tiers.FRONTIER])
+
+    def test_the_top_band_is_the_retry_cap(self):
+        self.assertEqual(tiers.escalation_path({tiers.FRONTIER}, tiers.FRONTIER), [])
+
+    def test_media_tiers_never_appear_in_an_escalation_path(self):
+        path = tiers.escalation_path(
+            {tiers.T_SIMPLE, tiers.T_IMAGE, tiers.T_VIDEO, tiers.FRONTIER},
+            tiers.T_SIMPLE,
+        )
+        self.assertEqual(path, [tiers.FRONTIER])
+
+
+class EscalationPromptTest(unittest.TestCase):
+    """The decision layer's instructions carry the hit, failure and promotion rules."""
+
+    PROMPT = tiers.classifier_prompt({tiers.T_SIMPLE, tiers.T_CHAT, tiers.T_CODE}, tiers.T_CHAT)
+
+    def test_the_prompt_states_the_hit_criterion(self):
+        self.assertIn("hit", self.PROMPT)
+
+    def test_the_prompt_states_the_failure_criterion_and_the_promotion_rule(self):
+        self.assertIn("실패로 판정", self.PROMPT)
+        self.assertIn("실패한 모델·노력 조합을 다시 고르지", self.PROMPT)
+        self.assertIn("한 단계 위 tier", self.PROMPT)
+
+    def test_the_prompt_states_the_retry_cap(self):
+        self.assertIn("재시도 상한 2회", self.PROMPT)

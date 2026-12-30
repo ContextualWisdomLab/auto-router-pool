@@ -499,6 +499,51 @@ def run_cost(rung: dict, mix=None) -> float:
     return sum(split_cost(rung, mix))
 
 
+def escalation_targets(candidates: list, dimensions: tuple, resolutions=None, mix=None) -> list[float]:
+    """Measured bill of the band a failed request on each candidate escalates to.
+
+    The decision layer promotes a failed (model, effort) combination one
+    measured band above it and never re-serves it on the same rung, so a
+    candidate's expected cost must include the retry's bill at its *target*,
+    not at itself. The target is the cheapest candidate rung that measures
+    strictly above the failed one: every construct coordinate at least as
+    strong, and at least one coordinate stronger by that coordinate's own
+    measured resolution. When no candidate measures above the rung -- it
+    already holds the pool's top band -- the retry stays on the rung and the
+    target's bill is the rung's own.
+
+    ``resolutions`` maps a construct to its measured step; a missing map or a
+    missing coordinate falls back to zero, which makes "strictly above" read
+    on the raw coordinates alone.
+    """
+    resolutions = resolutions or {}
+    costs = [run_cost(rung, mix) for _, rung in candidates]
+    targets: list[float] = []
+    for index, (_, rung) in enumerate(candidates):
+        own = _rung_vector(rung, dimensions)
+        best = costs[index]
+        for other_index, (_, other) in enumerate(candidates):
+            if other_index == index:
+                continue
+            vector = _rung_vector(other, dimensions)
+            if any(vector[d] < own[d] for d in dimensions):
+                continue
+            if not any(
+                vector[d] >= own[d] + float(resolutions.get(d, 0.0))
+                for d in dimensions
+            ):
+                continue
+            best = min(best, costs[other_index])
+        targets.append(best)
+    return targets
+
+
+def _rung_vector(rung: dict, dimensions: tuple) -> dict:
+    """The rung's finite coordinates on the given constructs, missing as 0.0."""
+    dims = rung.get("dims") or {}
+    return {d: float(dims.get(d) or 0.0) for d in dimensions}
+
+
 def _mixture_over(rungs: list[dict], floor: float, mix=None) -> list[tuple] | None:
     """Cheapest effort mixture whose expected index reaches ``floor``.
 
@@ -1358,6 +1403,18 @@ def roles(ladders: dict, previous: dict | None = None,
                 for dimension in floors
             },
             "floors": floors,
+            # A failed request is promoted one measured band above the rung
+            # that failed it, so the retry's bill is charged at the target's
+            # price, not this rung's. Without the column the program would
+            # price the retry as a re-run on the failed rung itself, which
+            # underprices an unreliable cheap model sitting below a dear
+            # escalation band.
+            "escalation_usd": escalation_targets(
+                candidates,
+                tuple(floors),
+                dimensional_resolution(ladders, tuple(floors)),
+                mix=mix,
+            ),
             "banned": [
                 base or any(dimension not in _scores(rung) for dimension in floors)
                 for base, (_, rung) in zip(base_banned, candidates)
