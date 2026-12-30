@@ -309,3 +309,70 @@ def hourly_tokens(days: int = 35, runner=subprocess.run):
         except (TypeError, ValueError, IndexError):
             continue
     return out or None
+
+
+DB_FALLBACK_SCRIPT = r'''
+import json, os, sys
+from urllib.parse import urlsplit, urlunsplit
+import psycopg
+days = int(sys.argv[1])
+u = urlsplit(os.environ["DATABASE_URL"])
+fallback = (
+    "(COALESCE((metadata->>'attempted_fallbacks')::int, 0) > 0 "
+    "OR COALESCE(metadata->'routing_decision'->>'cause', '') "
+    "LIKE '%%fallback%%')"
+)
+sql = (
+    "SELECT model, COALESCE(SUM(total_tokens), 0), "
+    "COALESCE(SUM(total_tokens) FILTER (WHERE " + fallback + "), 0) "
+    'FROM "LiteLLM_SpendLogs" '
+    'WHERE "startTime" AT TIME ZONE $$UTC$$ >= '
+    "CURRENT_TIMESTAMP - make_interval(days => %s) "
+    "AND status = 'success' GROUP BY model"
+)
+with psycopg.connect(
+    urlunsplit((u.scheme, u.netloc, u.path, "", "")),
+    connect_timeout=5,
+    prepare_threshold=None,
+    autocommit=True,
+    options="-c statement_timeout=60000 -c default_transaction_read_only=on",
+) as conn:
+    rows = conn.execute(sql, [days]).fetchall()
+print(json.dumps([[r[0], float(r[1] or 0), float(r[2] or 0)] for r in rows]))
+'''
+
+
+def fallback_shares(days: int = 7, runner=subprocess.run):
+    """``{upstream model: fallback token share}`` over ``days``, or None.
+
+    A call counts as fallback-drawn when LiteLLM attempted fallbacks
+    before it succeeded or the routing decision cause names a
+    fallback (classifier/health/default). Aggregated in PostgreSQL.
+    ``None`` means unmeasured: no reserve is invented.
+    """
+    try:
+        completed = runner(
+            ["docker", "exec", "-i", litellm_container(), "python", "-",
+             str(int(days))],
+            input=DB_FALLBACK_SCRIPT, text=True, capture_output=True,
+            timeout=90)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        rows = json.loads(completed.stdout)
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    out = {}
+    for row in rows:
+        try:
+            model, total, fallback = str(row[0]), float(row[1]), float(row[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if total > 0:
+            out[model] = min(1.0, max(0.0, fallback / total))
+            out[model.rsplit("/", 1)[-1]] = out[model]
+    return out or None

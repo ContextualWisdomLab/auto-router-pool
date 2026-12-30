@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 
 from auto_router_pool import claude_resets, codex_resets
 from auto_router_pool.demand import fit_demand
-from auto_router_pool.quota import QuotaReading, effective_horizon, scarcity
+from auto_router_pool.quota import (
+    QuotaReading, allowance_curve, effective_horizon, scarcity)
 
 KST = timezone(timedelta(hours=9))
 WEEK = 7 * 86400
@@ -190,6 +191,27 @@ class ClaudeResetOutlookTest(unittest.TestCase):
         payload["data"]["announced_reset"] = None
         outlook = claude_resets.parse_status(payload, self.NOW)
         self.assertIsNone(outlook["scheduled_for"])
+
+
+class FallbackReserveTest(unittest.TestCase):
+    def test_fallback_capacity_is_reserved_in_the_curve(self):
+        # A group whose consumption arrives 50% via fallback paths
+        # gets a tighter allowance bound: capacity for the expected
+        # fallback draw over the rest of the day is set aside before
+        # tier allocation spends, because reserving the group out of
+        # tiers does not stop fallback drain.
+        plain = QuotaReading(remaining=0.95, reset_at=1_000_000_000 + WEEK,
+                             window=WEEK)
+        fallback = QuotaReading(
+            remaining=0.95, reset_at=1_000_000_000 + WEEK, window=WEEK,
+            fallback_share=0.5)
+        now = 1_000_000_000 + 3600
+        plain_curve = allowance_curve(plain, now=now)
+        fallback_curve = allowance_curve(fallback, now=now)
+        self.assertLess(fallback_curve["bound"], plain_curve["bound"])
+        self.assertGreater(fallback_curve["fallback_reserve"], 0)
+        self.assertGreater(scarcity(fallback, now=now),
+                           scarcity(plain, now=now))
 
 
 if __name__ == "__main__":

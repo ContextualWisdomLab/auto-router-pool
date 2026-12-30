@@ -145,6 +145,12 @@ class QuotaReading:
     scheduled_reset_at: float | None = None
     reset_probability_24h: float | None = None
     reset_probability_48h: float | None = None
+    # Share of this group's measured consumption that arrived via a
+    # fallback path (attempted fallbacks, classifier/health fallback)
+    # rather than tier membership. That draw continues even when the
+    # group is reserved out of every tier, so the allowance curve
+    # reserves capacity for it (see allowance_curve).
+    fallback_share: float = 0.0
 
 
 def effective_horizon(reading: QuotaReading, now: float) -> float | None:
@@ -290,12 +296,26 @@ def allowance_curve(reading: QuotaReading | None,
         # so 0 is the new day's share and is correct.
         opened = min(1.0, share + INTRADAY_HEADROOM)
         interval = None
+    # Fallback capacity reserve: the share of consumption that
+    # arrives via fallback paths is not controlled by tier
+    # membership, so the curve sets aside the expected fallback draw
+    # for the rest of the day before tier allocation may spend.
+    # Without this, reserving a group out of every tier still lets
+    # classifier/health fallback and fallback chains drain the quota
+    # the cap was protecting (2026-12-30: gpt-6.3-astra fallback
+    # share about 17% of tokens over 7 days).
+    fallback_share = min(0.9, max(0.0, float(reading.fallback_share or 0.0)))
+    reserve = fallback_share * daily_budget * (1.0 - share)
+    bound = min(1.0, (day_index + opened) * daily_budget)
+    bound = max(day_index * daily_budget, bound - reserve)
     return {
         "day_index": day_index,
         "daily_budget": daily_budget,
         "forecast_share": share,
         "forecast_interval": interval,
-        "bound": min(1.0, (day_index + opened) * daily_budget),
+        "fallback_share": fallback_share,
+        "fallback_reserve": reserve,
+        "bound": bound,
         "daily_cap": min(1.0, (day_index + 1) * daily_budget),
     }
 
