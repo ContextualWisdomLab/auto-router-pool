@@ -1039,6 +1039,21 @@ sequence tiebreak the receipt contract does not carry.
   peak arrives. Re-measure the profile before trusting it past a
   season; never replace it with a uniform profile, which is the
   morning-drain failure this closes.
+- Quota control is elastic, not cliff-edge (ADR 0033): the intraday
+  allowance curve follows a per-tick fitted demand model
+  (`demand.py`, harmonic regression on SpendLogs hourly tokens with
+  weekday, holiday and EWMA residual level; 80% prediction interval
+  replaces fixed headroom; fixed profile is fallback only), past the
+  curve scarcity grows exponentially in daily budgets overspent
+  instead of blocking until tomorrow, and the composite public reset
+  outlook (`codex_resets.py`: codex-resets.com scheduled/watch, codex-reset.com
+  24h/48h forecast and status-history incident compensation,
+  averaged where they speak)
+  shortens the distribution period through
+  `quota.effective_horizon`. A nearer reset is a shorter horizon,
+  never a relaxation rule; it never lengthens the period, and both
+  APIs failing leaves the account horizon unchanged. Credit both
+  sources where their data is displayed.
 - Quota resets and worth are append-only history, not state
   (`quota_history.py`, ADR 0025 amendment 2026-12-30): every applied
   tick appends its OAuth quota observations to

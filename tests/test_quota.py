@@ -34,23 +34,26 @@ class ScarcityTest(unittest.TestCase):
         reading = QuotaReading(remaining=1.0, reset_at=NOW + WEEK, window=WEEK)
         self.assertEqual(scarcity(reading, now=NOW), 7.0)
 
-    def test_daily_allowance_is_a_hard_cap(self):
-        # Day one of a seven-day window may spend 1/7. At 15% used one
-        # hour in, the group is out until the next day's allowance, not
-        # merely priced higher: a price the solver can still pay when
-        # nothing else clears the floor is how a week dies in a day.
+    def test_daily_allowance_overshoot_is_priced_softly_not_blocked(self):
+        # Elastic control: past the allowance curve the price rises
+        # exponentially with daily budgets overspent instead of a hard
+        # block until tomorrow. 15% one hour in is priced orders of
+        # magnitude above the on-pace 7x, so allocation shrinks to
+        # tiers nothing else fills, but it is finite: the remainder
+        # spreads over the remaining period.
         over = QuotaReading(
             remaining=0.85, reset_at=NOW + WEEK - 3600, window=WEEK)
-        self.assertEqual(scarcity(over, now=NOW), float("inf"))
-        # 14% one hour in is also past the intraday curve bound (the
-        # forecast share plus headroom opens only about 6% of the
-        # window by then), so it waits for the curve, not the day.
+        self.assertGreater(scarcity(over, now=NOW), 100.0)
+        self.assertLess(scarcity(over, now=NOW), float("inf"))
         under = QuotaReading(
             remaining=0.86, reset_at=NOW + WEEK - 3600, window=WEEK)
-        self.assertEqual(scarcity(under, now=NOW), float("inf"))
+        self.assertGreater(scarcity(under, now=NOW), 100.0)
+        self.assertLess(scarcity(under, now=NOW),
+                        scarcity(over, now=NOW))
         inside = QuotaReading(
             remaining=0.95, reset_at=NOW + WEEK - 3600, window=WEEK)
-        self.assertLess(scarcity(inside, now=NOW), float("inf"))
+        self.assertLess(scarcity(inside, now=NOW),
+                        scarcity(under, now=NOW))
 
     def test_daily_allowance_renews_on_the_next_day(self):
         # 19% used 1.1 days in is inside the two-day allowance (2/7)
@@ -61,7 +64,8 @@ class ScarcityTest(unittest.TestCase):
         self.assertLess(scarcity(inside, now=NOW), float("inf"))
         past = QuotaReading(
             remaining=0.70, reset_at=NOW + WEEK - 1.1 * 86400, window=WEEK)
-        self.assertEqual(scarcity(past, now=NOW), float("inf"))
+        self.assertGreater(scarcity(past, now=NOW), 100.0)
+        self.assertLess(scarcity(past, now=NOW), float("inf"))
 
     def test_burning_faster_than_the_period_conserves_now(self):
         # 4% left with 6.6 of 7 days to reset: 96% was spent in 0.37 days,
@@ -69,7 +73,8 @@ class ScarcityTest(unittest.TestCase):
         # until the allowance catches up. A finite multiplier, however
         # large, still loses to a floor nothing else clears.
         reading = QuotaReading(remaining=0.04, reset_at=NOW + 6.63 * 86400, window=WEEK)
-        self.assertEqual(scarcity(reading, now=NOW), float("inf"))
+        self.assertGreater(scarcity(reading, now=NOW), 1000.0)
+        self.assertLess(scarcity(reading, now=NOW), float("inf"))
 
     def test_fresh_window_drain_prices_the_measured_burn(self):
         # 2026-12-29: 68% used 87 minutes into a seven-day window. Pace
@@ -77,7 +82,8 @@ class ScarcityTest(unittest.TestCase):
         # but 68% is 4.8 daily budgets: the cap, not the price, applies.
         reading = QuotaReading(
             remaining=0.32, reset_at=NOW + WEEK - 87 * 60, window=WEEK)
-        self.assertEqual(scarcity(reading, now=NOW), float("inf"))
+        self.assertGreater(scarcity(reading, now=NOW), 10000.0)
+        self.assertLess(scarcity(reading, now=NOW), float("inf"))
 
     def test_burn_inside_the_daily_allowance_prices_the_overshoot(self):
         # 5% used one hour in is inside the intraday curve bound, so
@@ -116,11 +122,11 @@ class ScarcityTest(unittest.TestCase):
             "blind": None,
         }
         compiled = scarcity_map(readings, now=NOW)
-        # The draining group is past its daily allowance (inf); an
-        # unmeasured group inherits no finite price from it and stays
-        # ineligible (None), never unlimited.
-        self.assertEqual(compiled["draining"], float("inf"))
-        self.assertIsNone(compiled["blind"])
+        # The draining group is priced hugely but finitely (soft
+        # overshoot); an unmeasured group inherits that price, never
+        # unlimited.
+        self.assertGreater(compiled["draining"], 1000.0)
+        self.assertEqual(compiled["blind"], compiled["draining"])
 
     def test_nothing_measured_is_ineligible_not_unlimited(self):
         self.assertEqual(scarcity_map({"blind": None}, now=NOW), {"blind": None})
@@ -295,12 +301,13 @@ class IntradayDemandCurveTest(unittest.TestCase):
 
     def test_same_use_binds_in_morning_and_opens_at_peak(self):
         # 8% of the window is 56% of the daily budget: past the
-        # morning curve bound, inside it by the 22:00 peak.
+        # morning curve bound it is priced steeply, inside it by the
+        # 22:00 peak the price relaxes.
         reading = self.reading(0.08)
-        self.assertEqual(scarcity(reading, now=self.start + 3 * 3600),
-                         float("inf"))
-        self.assertLess(scarcity(reading, now=self.start + 12 * 3600),
-                        float("inf"))
+        morning = scarcity(reading, now=self.start + 3 * 3600)
+        peak = scarcity(reading, now=self.start + 12 * 3600)
+        self.assertGreater(morning, peak * 3)
+        self.assertLess(peak, float("inf"))
 
     def test_ahead_of_forecast_is_priced_and_relaxes(self):
         reading = self.reading(0.03)
@@ -315,8 +322,8 @@ class IntradayDemandCurveTest(unittest.TestCase):
         # forecast was, cumulative use past 1/7 is out: the curve
         # bound is capped by the daily allowance it distributes.
         reading = self.reading(0.15)
-        self.assertEqual(scarcity(reading, now=self.start + 23 * 3600),
-                         float("inf"))
+        self.assertGreater(scarcity(reading, now=self.start + 23 * 3600),
+                           7.0)
         curve = allowance_curve(reading, now=self.start + 23 * 3600)
         self.assertLessEqual(curve["bound"], curve["daily_cap"] + 1e-12)
 

@@ -245,3 +245,67 @@ def spend_between(deployment_ids, start: float, end: float,
         key = "success_usd" if row.get("status") == "success" else "failure_usd"
         out[key] += float(row.get("spend") or 0.0)
     return out
+
+
+DB_HOURLY_SCRIPT = r'''
+import json, os, sys
+from urllib.parse import urlsplit, urlunsplit
+import psycopg
+days = int(sys.argv[1])
+u = urlsplit(os.environ["DATABASE_URL"])
+sql = (
+    "SELECT date_trunc('hour', \"startTime\" AT TIME ZONE $$UTC$$ "
+    "AT TIME ZONE $$Asia/Seoul$$) AS h, "
+    "COALESCE(SUM(total_tokens), 0) "
+    'FROM "LiteLLM_SpendLogs" '
+    'WHERE "startTime" AT TIME ZONE $$UTC$$ >= '
+    "CURRENT_TIMESTAMP - make_interval(days => %s) "
+    "AND status = 'success' GROUP BY h ORDER BY h"
+)
+with psycopg.connect(
+    urlunsplit((u.scheme, u.netloc, u.path, "", "")),
+    connect_timeout=5,
+    prepare_threshold=None,
+    autocommit=True,
+    options="-c statement_timeout=60000 -c default_transaction_read_only=on",
+) as conn:
+    rows = conn.execute(sql, [days]).fetchall()
+print(json.dumps([[r[0].isoformat(), float(r[1] or 0)] for r in rows]))
+'''
+
+
+def hourly_tokens(days: int = 35, runner=subprocess.run):
+    """``[(epoch_seconds, tokens)]`` hourly success demand, or None.
+
+    Aggregated in PostgreSQL by KST hour: at most ``days * 24`` rows,
+    no row limit truncates it. Feeds ``demand.fit_demand``; ``None``
+    means unmeasured and the fixed profile fallback applies.
+    """
+    try:
+        completed = runner(
+            ["docker", "exec", "-i", litellm_container(), "python", "-",
+             str(int(days))],
+            input=DB_HOURLY_SCRIPT, text=True, capture_output=True,
+            timeout=90)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        rows = json.loads(completed.stdout)
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    from datetime import timedelta, timezone
+    kst = timezone(timedelta(hours=9))
+    out = []
+    for row in rows:
+        try:
+            stamp = datetime.fromisoformat(str(row[0]))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=kst)
+            out.append((stamp.timestamp(), float(row[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return out or None
