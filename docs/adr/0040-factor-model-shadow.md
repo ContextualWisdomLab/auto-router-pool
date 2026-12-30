@@ -59,3 +59,22 @@ collected for models without an Artificial Analysis score, so the external
 block overlaps the cache in only a few models; identification of the
 method factor rests mainly on the other-benchmark tasks observed inside
 the cache, and the overlap counts in the record show that basis each tick.
+
+## Naming correction (2026-12-31 KST)
+
+Indicator names follow `<task_type>_<benchmark>` in snake_case with the
+benchmark version spelled out: `coding_frontier_code_2_0`,
+`coding_scicode`, `agentic_terminal_bench_4_1`,
+`agentic_terminal_bench_4_0`, `science_terminal_bench_science`,
+`science_gpqa`, `reasoning_hle_diamond`, `reasoning_hle`,
+`instruction_ifbench`, `instruction_lcr`. The previous
+`<trait>__aa` / `<trait>__other` names hid the benchmark and pooled two
+different benchmarks into one `__other` column (SciCode with SWE-bench
+Verified, LCR with external IFBench). Each benchmark now has its own
+indicator (`coding_swe_bench_verified`, `agentic_terminal_bench_2_0`
+added), and an external board for a benchmark already in the cache
+(GPQA, HLE, IFBench) fills that benchmark's indicator. The name carries
+both effects the model separates, and the shadow record now records them
+apart: task-type effects are the trait loadings, benchmark-type effects
+are the method-factor cross-loadings of the non-reference benchmarks.
+The legacy-to-new naming table is recorded with each shadow fit.

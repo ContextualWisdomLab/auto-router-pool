@@ -278,9 +278,61 @@ class CtcShadowInputTest(unittest.TestCase):
         self.assertEqual(diagnostics["external_entries"], 2)
         self.assertEqual(diagnostics["overlap_models"], 1)
         self.assertTrue(any(label.endswith("|external") for label in labels))
-        for trait in cli.CTC_TRAITS:
+        for task_type in cli.CTC_TASK_TYPES:
             self.assertGreater(
-                diagnostics["overlap"][trait]["both_observed"], 0, trait)
+                diagnostics["overlap"][task_type]["both_observed"], 0,
+                task_type)
+        # Naming rule: <task_type>_<benchmark> snake_case, one indicator
+        # per benchmark; external boards fill their own benchmark.
+        for row in rows:
+            for key in row:
+                self.assertRegex(key, r"^[a-z][a-z0-9]*(_[a-z0-9]+)+$")
+        self.assertIn("coding_frontier_code_2_0", rows[0])
+        self.assertIn("coding_scicode", rows[0])
+        self.assertIn("agentic_terminal_bench_4_1", rows[0])
+        self.assertIn("agentic_terminal_bench_4_0", rows[0])
+        self.assertIn("science_terminal_bench_science", rows[0])
+        self.assertIn("science_gpqa", rows[0])
+        self.assertIn("reasoning_hle_diamond", rows[0])
+        self.assertIn("reasoning_hle", rows[0])
+        self.assertIn("instruction_ifbench", rows[0])
+        self.assertIn("instruction_lcr", rows[0])
+        self.assertIn("coding_swe_bench_verified", rows[0])
+        self.assertIn("agentic_terminal_bench_2_0", rows[0])
+        naming = {n["indicator"]: n for n in cli._ctc_naming_record()}
+        self.assertEqual(
+            naming["coding_frontier_code_2_0"]["legacy_name"], "code__aa")
+        self.assertEqual(
+            naming["instruction_lcr"]["legacy_name"], "instruction__other")
+        self.assertEqual(
+            naming["coding_swe_bench_verified"]["task_type"], "coding")
+
+
+class IndicatorNamingTest(unittest.TestCase):
+    def test_indicator_name_rule(self):
+        self.assertEqual(
+            fm.indicator_name("coding", "frontier_code_2_0"),
+            "coding_frontier_code_2_0")
+        with self.assertRaises(fm.FactorModelError):
+            fm.indicator_name("coding", "frontierCode20")
+
+    def test_separate_effects_splits_task_and_benchmark_type(self):
+        fit = {"coefficients": [
+            {"indicator": "coding_frontier_code_2_0", "factor": "coding",
+             "loading": 1.0, "standardized_loading": 0.93, "observed": 10},
+            {"indicator": "coding_scicode", "factor": "coding",
+             "loading": 1.1, "standardized_loading": 0.91, "observed": 10},
+            {"indicator": "coding_scicode",
+             "factor": "method:other_benchmark",
+             "loading": 0.3, "standardized_loading": 0.25, "observed": 10},
+        ]}
+        effects = fm.separate_effects(fit, ("coding",))
+        self.assertEqual(
+            effects["task_type"]["coding"]["coding_scicode"]
+            ["standardized_loading"], 0.91)
+        self.assertEqual(
+            effects["benchmark_type"]["coding_scicode"]
+            ["standardized_loading"], 0.25)
 
 
 class CtcReferenceFixtureTest(unittest.TestCase):
