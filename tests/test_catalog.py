@@ -1574,6 +1574,16 @@ class ToolFollowUpTest(unittest.TestCase):
                 mock.patch.object(client, "supported_endpoints", return_value=[]):
             return catalog._measure_capabilities(gateway, "m", "dep-1")
 
+    def test_measure_capabilities_non_string_identifier(self):
+        # Non-string identifier should not be rejected by the guard;
+        # the function normalises it to str internally.
+        with mock.patch.object(client, "probe_chat_refusal", return_value=(True, "ok", None, "dep-1")), \
+                mock.patch.object(client, "effort_probe", return_value={"levels": [], "complete": True}), \
+                mock.patch.object(client, "supported_endpoints", return_value=[]), \
+                mock.patch.object(client, "probe_tool_roundtrip", return_value={"verified": False}):
+            result = catalog._measure_capabilities(client, "m", 123)
+            self.assertIn("levels", result)
+
     def measure(self, follow_up):
         return self.measure_gateway(Deployment(follow_up))
 

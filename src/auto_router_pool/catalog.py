@@ -1443,6 +1443,10 @@ def _measure_capabilities(client, name: str, identifier: str,
         supported_endpoints,
     )
 
+    # Normalise identifier to string so downstream code (e.g. probe_chat_refusal)
+    # always receives a string, regardless of the original deployment id type.
+    identifier = str(identifier)
+
     ok, reason, route, served_id = probe_chat_refusal(client, name)
     if not ok and reason == "not_chat":
         # A transcription or media route refused chat: not a failure, and not a
@@ -1455,9 +1459,7 @@ def _measure_capabilities(client, name: str, identifier: str,
         # that id is not another group's name (the gateway would route the
         # pinned probe to that group). The row's own group name is the name
         # already probed, so an id equal to it is confirmed by re-probing.
-        if not isinstance(identifier, str) or identifier in (
-            set(group_names or ()) - {name}
-        ):
+        if identifier in (set(group_names or ()) - {name}):
             return {"remove": False, "reason": "unconfirmed_404"}
         for _ in range(2):
             _, pinned_reason, _, _ = probe_chat_refusal(client, identifier)
