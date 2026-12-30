@@ -1123,6 +1123,134 @@ def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
 
 
 
+CTC_TRAITS = ("code", "agentic", "science", "reasoning", "instruction")
+# Second method per trait: another benchmark task measuring the same trait
+# under a different procedure (task format and scoring), read from the same
+# Artificial Analysis cache, plus the external board score for models the
+# cache does not carry.  A method is a procedure bundle, not necessarily an
+# explicit reporting source (Eid, 2000).
+CTC_OTHER_TASK = {
+    "code": "scicode",
+    "agentic": "terminalBench40",
+    "science": "gpqa",
+    "reasoning": "hle",
+    "instruction": "lcr",
+}
+CTC_EXTERNAL_BENCHMARK = {
+    "swe-bench-verified": "code",
+    "terminal-bench-2.0": "agentic",
+    "gpqa": "science",
+    "hle": "reasoning",
+    "ifbench": "instruction",
+}
+
+
+def _ctc_shadow_input(population, home, norm):
+    """Trait-by-method rows for the CTC(M-1) shadow model.
+
+    Reference method: the Artificial Analysis dimension task per trait.
+    Second method: another benchmark task per trait from the same cache,
+    filled from the external evidence boards for models with no cache row.
+    External scores enter by their percentile inside their board
+    distribution, equipercentile-linked to normal scores like every other
+    indicator.  Returns (rows, labels, diagnostics); rows carry only the
+    CTC indicators, keyed ``<trait>__aa`` and ``<trait>__other``.
+    """
+    raw_rows, labels = [], []
+    for name in sorted(population or {}):
+        for effort in sorted(population[name] or {}):
+            entry = population[name][effort] or {}
+            tasks = entry.get("tasks") or {}
+            row = {}
+            for trait in CTC_TRAITS:
+                for method, field in (
+                        ("aa", TASK_DIMENSIONS[trait]),
+                        ("other", CTC_OTHER_TASK[trait])):
+                    value = tasks.get(field)
+                    row[f"{trait}__{method}"] = (
+                        float(value)
+                        if isinstance(value, (int, float))
+                        and not isinstance(value, bool)
+                        else None
+                    )
+            if sum(v is not None for v in row.values()) >= 2:
+                raw_rows.append(row)
+                labels.append(f"{name}|{effort}")
+    rows = [dict(row) for row in raw_rows]
+    for key in [f"{t}__{m}" for t in CTC_TRAITS for m in ("aa", "other")]:
+        observed = sorted(r[key] for r in raw_rows if r[key] is not None)
+        if len(observed) < 10:
+            for row in rows:
+                row[key] = None
+            continue
+        for row in rows:
+            value = row[key]
+            if value is None:
+                continue
+            below = sum(1 for other in observed if other < value)
+            equal = sum(1 for other in observed if other == value)
+            percentile = (below + 0.5 * equal) / len(observed)
+            row[key] = float(norm.ppf(min(max(percentile, 0.001), 0.999)))
+    diagnostics = {"external_entries": 0, "external_models": 0,
+                   "overlap_models": 0, "external_file_present": False}
+    evidence_path = Path(home) / linking.EVIDENCE_FILENAME
+    external = {}
+    if evidence_path.exists():
+        try:
+            evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+            boards = evidence.get("boards") or {}
+            for entry in evidence.get("entries") or []:
+                trait = CTC_EXTERNAL_BENCHMARK.get(entry.get("benchmark"))
+                board = sorted(
+                    float(v) for v in boards.get(entry.get("board_ref")) or []
+                    if isinstance(v, (int, float)))
+                score = entry.get("score")
+                if trait is None or len(board) < 5 or not isinstance(
+                        score, (int, float)):
+                    continue
+                below = sum(1 for other in board if other < score)
+                equal = sum(1 for other in board if other == score)
+                percentile = (below + 0.5 * equal) / len(board)
+                external.setdefault(str(entry.get("model")), {}).setdefault(
+                    f"{trait}__other",
+                    float(norm.ppf(min(max(percentile, 0.001), 0.999))))
+                diagnostics["external_entries"] += 1
+            diagnostics["external_file_present"] = True
+        except Exception:  # noqa: BLE001 - shadow evidence, never blocks
+            external = {}
+    diagnostics["external_models"] = len(external)
+    population_models = {label.split("|")[0] for label in labels}
+    for model, values in sorted(external.items()):
+        slug = model.replace(".", "-").lower()
+        if slug in population_models:
+            diagnostics["overlap_models"] += 1
+            for label, row in zip(labels, rows):
+                if label.split("|")[0] == slug:
+                    for key, value in values.items():
+                        if row.get(key) is None:
+                            row[key] = value
+            continue
+        row = {f"{t}__{m}": values.get(f"{t}__other") if m == "other" else None
+               for t in CTC_TRAITS for m in ("aa", "other")}
+        if any(v is not None for v in row.values()):
+            rows.append(row)
+            labels.append(f"{model}|external")
+    diagnostics["overlap"] = {
+        trait: {
+            "reference_observed": sum(
+                1 for r in rows if r[f"{trait}__aa"] is not None),
+            "other_observed": sum(
+                1 for r in rows if r[f"{trait}__other"] is not None),
+            "both_observed": sum(
+                1 for r in rows
+                if r[f"{trait}__aa"] is not None
+                and r[f"{trait}__other"] is not None),
+        }
+        for trait in CTC_TRAITS
+    }
+    return rows, labels, diagnostics
+
+
 def record_factor_model_shadow(population, home) -> dict:
     """Append one factor-model shadow record; never an allocation input.
 
@@ -1190,8 +1318,11 @@ def record_factor_model_shadow(population, home) -> dict:
     if len(usable) < 4:
         return {"recorded": 0, "error": "too_few_dimensions", "rows": len(rows)}
     rows = [{dimension: row[dimension] for dimension in usable} for row in rows]
+    ctc_rows, ctc_labels, ctc_diagnostics = _ctc_shadow_input(
+        population, home, _norm)
     digest = _hashlib.sha256(
-        _json.dumps(rows, sort_keys=True).encode()).hexdigest()
+        _json.dumps([rows, ctc_rows], sort_keys=True).encode()
+    ).hexdigest()
     path = Path(home) / factor_model.SHADOW_FILENAME
     if path.exists():
         try:
@@ -1209,10 +1340,43 @@ def record_factor_model_shadow(population, home) -> dict:
     record = factor_model.shadow_record(rows, labels, models)
     record["input_sha256"] = digest
     record["dimensions"] = usable
-    record["ctc_m1"] = factor_model.ctc_m1_spec(
-        {d: (d, "artificial_analysis") for d in usable},
-        reference_method="artificial_analysis",
-    ).identification_note
+    # CTC(M-1): traits crossed with two methods.  The reference method is
+    # the Artificial Analysis dimension task; the second method is another
+    # benchmark task per trait, filled from the external evidence boards
+    # for models with no cache row.  A method is a procedure bundle (task
+    # format, scoring, harness, reporter), not only an explicit source.
+    indicators = {
+        f"{trait}__{method}": (
+            trait,
+            "artificial_analysis" if method == "aa" else "other_benchmark")
+        for trait in CTC_TRAITS for method in ("aa", "other")
+    }
+    spec = factor_model.ctc_m1_spec(
+        indicators, reference_method="artificial_analysis")
+    ctc_models = {
+        "trait_only": {
+            trait: [f"{trait}__aa", f"{trait}__other"]
+            for trait in CTC_TRAITS
+        },
+        "ctc_m1": {
+            "model": spec.model,
+            "cross_loadings": spec.cross_loadings,
+            "fixed_correlations": spec.fixed_correlations,
+        },
+    }
+    ctc_record = factor_model.shadow_record(ctc_rows, ctc_labels, ctc_models)
+    record["ctc_m1"] = {
+        "reference_method": spec.reference_method,
+        "traits": list(spec.traits),
+        "methods": list(spec.methods),
+        "identified": spec.identified,
+        "identification_note": spec.identification_note,
+        "rows": len(ctc_rows),
+        "diagnostics": ctc_diagnostics,
+        "models": ctc_record["models"],
+        "comparisons": ctc_record["comparisons"],
+        "apa_tables": ctc_record["apa_tables"],
+    }
     result = factor_model.append_shadow_record(Path(home), record)
     result["comparisons"] = {
         name: comparison["verdict"]

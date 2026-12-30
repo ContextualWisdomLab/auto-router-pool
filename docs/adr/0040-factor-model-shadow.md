@@ -38,3 +38,24 @@ Python arithmetic is asserted against reference values generated once with R
 lavaan and nonnest2, stored under `tests/fixtures/factor_model/` with R and
 package versions, the input hash, and the generating command. Operating code
 and CI do not depend on R.
+
+## Correction (2026-12-31 KST)
+
+The CTC(M-1) paragraph above was wrong. A method is a measurement
+procedure, not necessarily an explicit reporting source: task format,
+scoring rule, harness, and reporter can each define the procedure bundle
+(Eid, 2000; Saris & Gallhofer, 2014). Other benchmarks already existed
+beside the reference indicators, both as other Artificial Analysis tasks
+and as the external evidence boards (230 entries, 100 models). The shadow
+record now fits a CTC(M-1) model over five traits (code, agentic, science,
+reasoning, instruction) crossed with two methods: the Artificial Analysis
+dimension task as reference, and another benchmark task per trait
+(scicode, terminalBench40, gpqa, hle, lcr), filled from the external
+evidence boards (SWE-bench Verified, Terminal-Bench 2.0, GPQA, HLE,
+IFBench) for models with no cache row. The record carries the
+identification verdict, per-trait reference/other/both-observed counts, and
+a Vuong comparison against the trait-only model. External entries were
+collected for models without an Artificial Analysis score, so the external
+block overlaps the cache in only a few models; identification of the
+method factor rests mainly on the other-benchmark tasks observed inside
+the cache, and the overlap counts in the record show that basis each tick.
