@@ -14,7 +14,7 @@ one hard bound:
     pace        = (time to reset / window) / remaining
     burn        = (used / elapsed) / (remaining / time to reset)
     scarcity    = max(1, pace * window_days, burn)
-    used > daily allowance   =>   scarcity = inf   (the bound x = 0)
+    used > allowance curve   =>   scarcity *= exp(2.5 * overshoot)  (soft)
 
 ``time to reset / window`` is the share of the window that would still be
 unused if consumption had been spread evenly; dividing by what actually
@@ -45,6 +45,22 @@ over the 6.9 days left. ``burn`` is that measured rate ratio -- what the
 window actually spent per elapsed second over what it may spend per
 remaining second -- so a quota draining at its current speed is charged in
 proportion to the overshoot, not to the calendar share.
+
+Amendment 2026-12-30 (elastic control): the allowance curve is a
+target trajectory, not a cliff. Past it the multiplier grows
+exponentially in daily budgets overspent (capped), so allocation
+shrinks smoothly and the remainder is spread over the remaining
+period; the hard block until tomorrow stranded tiers on stale
+configurations while the quota sat unusable. Only measured zero
+remaining is ``x = 0``. The forecast behind the curve is a fitted
+time series model (``demand.py``: harmonic regression with weekday,
+holiday and an EWMA residual level, refit per tick on SpendLogs
+hourly tokens, 80% prediction interval) with the fixed profile below
+as fallback when a week of hours is unavailable. A scheduled or
+probable earlier public reset (``codex_resets.py``, composite of
+codex-resets.com and codex-reset.com forecast/status-history) shortens the distribution
+period itself through ``effective_horizon``; it is not a relaxation
+rule and never lengthens the period.
 
 A price, however large, is not a cap: a model charged 200x still wins
 every floor nothing else clears, and between 30-minute ticks it can
@@ -112,11 +128,65 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class QuotaReading:
-    """One measured quota window: remaining fraction, reset, window length."""
+    """One measured quota window: remaining fraction, reset, window length.
+
+    ``demand`` is a fitted ``demand.DemandModel`` (or None for the
+    fixed profile fallback). ``scheduled_reset_at`` /
+    ``reset_probability_24h`` / ``reset_probability_48h`` are the
+    composite public reset outlook (``codex_resets``): they shorten
+    the period the remaining quota must be distributed over, they do
+    not relax any cap.
+    """
 
     remaining: float
     reset_at: float | None = None
     window: float | None = None
+    demand: object | None = None
+    scheduled_reset_at: float | None = None
+    reset_probability_24h: float | None = None
+    reset_probability_48h: float | None = None
+
+
+def effective_horizon(reading: QuotaReading, now: float) -> float | None:
+    """Seconds the remaining quota must be distributed over.
+
+    The account's own reset is the outer bound. An explicit scheduled
+    reset sooner than that replaces it. Otherwise the composite
+    24h/48h reset probabilities give the expected time to reset,
+    E[min(T, horizon)], integrating the survival curve through
+    (0, 1), (24h, 1-p24), (48h, 1-p48), then flat to the horizon: the account
+    reset is certain, an earlier public reset is probable. A nearer
+    expected reset raises the sustainable burn rate through the same
+    pace arithmetic; there is no separate relaxation rule.
+    """
+    if reading.reset_at is None:
+        return None
+    horizon = float(reading.reset_at) - now
+    if horizon <= 0:
+        return None
+    scheduled = reading.scheduled_reset_at
+    if scheduled is not None and now < float(scheduled) < float(reading.reset_at):
+        return float(scheduled) - now
+    p24, p48 = reading.reset_probability_24h, reading.reset_probability_48h
+    if p24 is None and p48 is None:
+        return horizon
+    day = 86400.0
+    points = [(0.0, 1.0)]
+    if p24 is not None:
+        points.append((min(day, horizon),
+                       1.0 - min(1.0, max(0.0, float(p24)))))
+    if p48 is not None and horizon > day:
+        points.append((min(2 * day, horizon),
+                       1.0 - min(1.0, max(0.0, float(p48)))))
+    # Past the forecast window the only remaining reset is the
+    # account's own at the horizon: survival stays at its 48h level
+    # until then, it does not decay linearly to zero.
+    points.append((horizon, points[-1][1]))
+    expected = 0.0
+    for (t0, s0), (t1, s1) in zip(points, points[1:]):
+        if t1 > t0:
+            expected += (t1 - t0) * (s0 + s1) / 2.0
+    return min(horizon, max(3600.0, expected))
 
 
 # Measured hour-of-day demand profile (KST), s1 SpendLogs, 28 days
@@ -140,6 +210,16 @@ INTRADAY_FACTOR_CAP = 8.0
 # profile is an average, and pricing every wobble above it would
 # charge an even burn for the shape of the day it already follows.
 INTRADAY_FORECAST_TOLERANCE = 1.25
+# Floor under the prediction-interval opening, as a share of one
+# daily budget, so a confident model still tolerates a small spike.
+INTRADAY_INTERVAL_FLOOR = 0.10
+# Soft overshoot pricing: past the allowance curve the multiplier
+# grows exponentially in daily budgets overspent, capped here. The
+# group is priced out of every tier sustainable models fill and kept
+# only where nothing else clears the floor, spreading what remains
+# over the remaining period instead of a hard block until tomorrow.
+OVERSHOOT_RATE = 2.5
+OVERSHOOT_FACTOR_CAP = 5000.0
 
 
 def demand_cdf(clock_seconds: float) -> float:
@@ -169,29 +249,52 @@ def allowance_curve(reading: QuotaReading | None,
     if reading is None or reading.reset_at is None or not reading.window:
         return None
     moment = time.time() if now is None else float(now)
-    window = float(reading.window)
-    horizon = float(reading.reset_at) - moment
-    if window <= 0 or horizon <= 0:
+    horizon = effective_horizon(reading, moment)
+    if horizon is None or horizon <= 0:
+        return None
+    # Effective distribution period: elapsed is unchanged, the
+    # remaining period follows the nearer scheduled/probable reset.
+    elapsed = float(reading.window) - (float(reading.reset_at) - moment)
+    window = elapsed + horizon
+    if window <= 0:
         return None
     day = 86400.0
-    elapsed = window - horizon
     if window < day:
         return {"day_index": 0, "daily_budget": 1.0,
                 "forecast_share": min(1.0, max(0.0, elapsed / window)),
                 "bound": 1.0, "daily_cap": 1.0}
     day_index = int(math.floor(max(elapsed, 0.0) / day))
     daily_budget = day / window
-    day_start = float(reading.reset_at) - window + day_index * day
-    share = (demand_cdf(moment + _KST_OFFSET)
-             - demand_cdf(day_start + _KST_OFFSET)) % 1.0
-    # At the exact day boundary the modulo reads 0 while a full day of
-    # profile has elapsed; the day index already advanced, so 0 is the
-    # new day's share and is correct.
-    opened = min(1.0, share + INTRADAY_HEADROOM)
+    day_start = (float(reading.reset_at) - float(reading.window)
+                 + day_index * day)
+    forecast = None
+    if reading.demand is not None:
+        try:
+            forecast = reading.demand.forecast_share(day_start, moment)
+        except Exception:
+            forecast = None
+    if forecast is not None:
+        # Elastic forecast: weekday, holiday, trend and the recent
+        # residual level are in the share, and the bound opens along
+        # the upper end of the 80% prediction interval plus a small
+        # floor, replacing the fixed headroom constant. A day the
+        # model reads poorly opens softer than a day it reads well.
+        share = forecast["share"]
+        opened = min(1.0, forecast["upper"] + INTRADAY_INTERVAL_FLOOR)
+        interval = (forecast["lower"], forecast["upper"])
+    else:
+        share = (demand_cdf(moment + _KST_OFFSET)
+                 - demand_cdf(day_start + _KST_OFFSET)) % 1.0
+        # At the exact day boundary the modulo reads 0 while a full
+        # day of profile has elapsed; the day index already advanced,
+        # so 0 is the new day's share and is correct.
+        opened = min(1.0, share + INTRADAY_HEADROOM)
+        interval = None
     return {
         "day_index": day_index,
         "daily_budget": daily_budget,
         "forecast_share": share,
+        "forecast_interval": interval,
         "bound": min(1.0, (day_index + opened) * daily_budget),
         "daily_cap": min(1.0, (day_index + 1) * daily_budget),
     }
@@ -215,10 +318,14 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
         return math.inf
     moment = time.time() if now is None else float(now)
     if reading.reset_at is not None and reading.window:
-        horizon = float(reading.reset_at) - moment
-        if horizon <= 0:
+        horizon = effective_horizon(reading, moment)
+        if horizon is None or horizon <= 0:
             return None
-        window = float(reading.window)
+        # The distribution period is elapsed plus the effective
+        # horizon: a scheduled or probable earlier reset shortens
+        # both, so daily budgets and pace follow the nearer reset.
+        window = float(reading.window) - (
+            float(reading.reset_at) - moment - horizon)
         if window <= 0:
             return None
         elapsed = window - horizon
@@ -235,8 +342,17 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
         curve = allowance_curve(reading, now=moment)
         allowance = curve["bound"] if curve else min(
             1.0, (math.floor(max(elapsed, 0.0) / day) + 1) * day / window)
-        if used > allowance + 1e-9:
-            return math.inf
+        overshoot_factor = 1.0
+        if used > allowance + 1e-9 and window >= day:
+            # Elastic control past the curve: no hard block. The price
+            # rises exponentially with daily budgets overspent, so
+            # allocation shrinks smoothly and what remains is spread
+            # over the remaining period; only a measured zero
+            # remaining is x = 0.
+            overshoot = (used - allowance) / (day / window)
+            overshoot_factor = min(
+                math.exp(OVERSHOOT_RATE * overshoot),
+                OVERSHOOT_FACTOR_CAP)
         pace = (horizon / window) / remaining * max(1.0, window / day)
         if curve and window >= day:
             # Ahead of forecast is priced, not only capped: today's
@@ -258,6 +374,7 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
             # 87 minutes of a week) still prices in the hundreds.
             burn = (used / max(elapsed, window / 100.0)) / (remaining / horizon)
             pace = max(pace, burn)
+        pace = min(pace * overshoot_factor, 100000.0)
     else:
         # No clock: the remaining share alone bounds the pace from below.
         pace = 1.0 / remaining

@@ -813,7 +813,8 @@ def cliproxy_oauth_exhausted_ids(
 
 
 def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
-                   free=(), demand_rpm=None) -> dict:
+                   free=(), demand_rpm=None, demand_model="auto",
+                   reset_outlook="auto") -> dict:
     """``{group: scarcity | None}`` for quota-governed CLIProxy groups.
 
     The reading is the live OAuth probe's remaining share and reset clock
@@ -832,6 +833,46 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
     from .limits import is_router
     from .quota import QuotaReading, compile_scarcity, scarcity
     from .quarantine import _claude_window_applies
+
+    # Elastic demand forecast and the composite public reset outlook
+    # are fetched once per tick, only when a Codex group is governed.
+    # Either failing leaves the fixed profile / account horizon in
+    # place; neither failure is treated as plentiful quota.
+    _elastic = {}
+
+    def elastic(owner):
+        if owner not in ("openai", "anthropic"):
+            return None, None
+        if "model" not in _elastic:
+            model = None
+            if demand_model == "auto":
+                try:
+                    from .demand import fit_demand
+                    from .spend_logs import hourly_tokens
+                    model = fit_demand(hourly_tokens(days=35))
+                except Exception:
+                    model = None
+            else:
+                model = demand_model
+            _elastic["model"] = model
+            _elastic["outlook"] = {}
+        if owner not in _elastic["outlook"]:
+            outlook = None
+            if reset_outlook == "auto":
+                try:
+                    import time as _time
+                    moment = now if now is not None else _time.time()
+                    if owner == "openai":
+                        from .codex_resets import fetch_outlook
+                    else:
+                        from .claude_resets import fetch_outlook
+                    outlook = fetch_outlook(moment)
+                except Exception:
+                    outlook = None
+            elif isinstance(reset_outlook, dict):
+                outlook = reset_outlook.get(owner, reset_outlook)
+            _elastic["outlook"][owner] = outlook
+        return _elastic["model"], _elastic["outlook"][owner]
 
     if not isinstance(quotas, dict) or not isinstance(owners, dict):
         quotas = quotas if isinstance(quotas, dict) else {}
@@ -877,17 +918,33 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
                     used = window.get("utilization")
                     reset = _parse_iso_timestamp(window.get("resets_at"))
                     length = 5 * 3600 if "five_hour" in key else 7 * 86400
+                    model, outlook = elastic(owner)
+                    outlook = outlook or {}
                     reading = QuotaReading(
                         remaining=1.0 - float(used) / 100.0,
                         reset_at=reset.timestamp() if reset else None,
                         window=float(length),
+                        demand=model,
+                        scheduled_reset_at=outlook.get("scheduled_for"),
+                        reset_probability_24h=outlook.get(
+                            "probability_24h"),
+                        reset_probability_48h=outlook.get(
+                            "probability_48h"),
                     ) if isinstance(used, (int, float)) else None
                 else:
                     used = window.get("used_percent")
+                    model, outlook = elastic(owner)
+                    outlook = outlook or {}
                     reading = QuotaReading(
                         remaining=1.0 - float(used) / 100.0,
                         reset_at=window.get("reset_at"),
                         window=window.get("limit_window_seconds"),
+                        demand=model,
+                        scheduled_reset_at=outlook.get("scheduled_for"),
+                        reset_probability_24h=outlook.get(
+                            "probability_24h"),
+                        reset_probability_48h=outlook.get(
+                            "probability_48h"),
                     ) if isinstance(used, (int, float)) else None
                 value = scarcity(reading, now=now)
                 if value is not None:
