@@ -173,6 +173,21 @@ class LinkedDimensionsTest(unittest.TestCase):
 
 
 class FixedReferencePopulationTest(unittest.TestCase):
+    @staticmethod
+    def _aa_cache():
+        """A fresh AA cache: six indexed models and one task-only target.
+
+        Each caller gets its own copy, so a test that grows the cache
+        cannot leak the new model into the next test's population.
+        """
+        cache = {
+            f"m{i}": {"variants": {"v": {"index": float(i * 10),
+                                         "tasks": {"gpqa": float(i * 10)}}}}
+            for i in range(1, 7)
+        }
+        cache["target"] = {"variants": {"v": {"tasks": {"gpqa": 35.0}}}}
+        return cache
+
     def test_pinned_reference_wins_over_live_cache(self):
         board = [float(i) for i in range(0, 101, 10)]
         pinned = [float(i) for i in range(0, 61, 6)]
@@ -220,12 +235,7 @@ class FixedReferencePopulationTest(unittest.TestCase):
         # not move it.
         fixed_reference = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
         fixed_distributions = {"gpqa": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]}
-        cache = {
-            f"m{i}": {"variants": {"v": {"index": float(i * 10),
-                                         "tasks": {"gpqa": float(i * 10)}}}}
-            for i in range(1, 7)
-        }
-        cache["target"] = {"variants": {"v": {"tasks": {"gpqa": 35.0}}}}
+        cache = self._aa_cache()
         rows = [{"model_name": "target"}]
         before = linking.aa_evidence(
             rows, cache, fixed_reference=fixed_reference,
@@ -245,12 +255,7 @@ class FixedReferencePopulationTest(unittest.TestCase):
         # distributions from the live cache would let cache growth move a
         # composite-less model's linked value, so no linked value is made.
         fixed_reference = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
-        cache = {
-            f"m{i}": {"variants": {"v": {"index": float(i * 10),
-                                         "tasks": {"gpqa": float(i * 10)}}}}
-            for i in range(1, 7)
-        }
-        cache["target"] = {"variants": {"v": {"tasks": {"gpqa": 35.0}}}}
+        cache = self._aa_cache()
         rows = [{"model_name": "target"}]
         pinned = linking.aa_evidence(
             rows, cache, fixed_reference=fixed_reference,
@@ -266,12 +271,7 @@ class FixedReferencePopulationTest(unittest.TestCase):
         # Symmetric case: task distributions are pinned but the reference
         # pin is absent or malformed. Linking against the live reference
         # would move the value as the cache grows, so no value is made.
-        cache = {
-            f"m{i}": {"variants": {"v": {"index": float(i * 10),
-                                         "tasks": {"gpqa": float(i * 10)}}}}
-            for i in range(1, 7)
-        }
-        cache["target"] = {"variants": {"v": {"tasks": {"gpqa": 35.0}}}}
+        cache = self._aa_cache()
         rows = [{"model_name": "target"}]
         pinned = linking.aa_evidence(
             rows, cache, fixed_reference=None,

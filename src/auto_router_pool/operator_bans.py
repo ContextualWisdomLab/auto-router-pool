@@ -57,10 +57,13 @@ def matching(rows: list[dict], banned: set[str]) -> list[dict]:
             upstream_banned(banned, info.get(field)) for field in UPSTREAM_FIELDS
         ):
             return True
-        # Only the credential planner folds a tag (``:free``) into its tail.
+        # Only the credential planner folds a tag (``:free``) into its id.
+        # Strip the tag from the whole id before matching, so a ban on
+        # ``vendor/model`` catches ``vendor/model:free``; matching only the
+        # stripped tail would miss the provider-qualified ban.
         uid = info.get("credential_auto_sync_model_id")
         if isinstance(uid, str) and upstream_banned(
-            banned, uid.rsplit("/", 1)[-1].split(":", 1)[0]
+            banned, uid.split(":", 1)[0]
         ):
             return True
         # A Cursor route stores ``upstream|public``; the public half is the

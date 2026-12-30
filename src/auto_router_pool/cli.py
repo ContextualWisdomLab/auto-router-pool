@@ -1685,6 +1685,28 @@ def _run_configured(args, settings: Settings) -> int:
 def _run_locked(args, settings: Settings) -> int:
     """Execute one refresh or maintenance command while holding the lock."""
     litellm = Client(settings.litellm_base, settings.key)
+    # The provider-specific syncs and upkeep jobs keep their own cadence but no
+    # longer need a script of their own: one cron entry now calls this program.
+    upkeep_dispatch = (
+        args.sync_catalogs or args.sync_cliproxy or args.sync_batch or args.maintenance
+        or args.supported_parameters or args.repair_cooldowns or args.health_report
+        or args.retirements or args.tune or args.sync_tool_claims or args.tool_calling
+        or args.verify_tool_calling or args.dedupe
+    )
+    if args.audit and upkeep_dispatch:
+        # Both are terminal modes ("... and exit"): running the upkeep pass
+        # first would silently drop the audit and still exit 0, and probing
+        # every endpoint as a side effect of a maintenance tick is not what
+        # either flag asked for. Refuse the combination before any write --
+        # in particular before the recovery replay and the response-guard
+        # registration below, which an --apply run would otherwise perform
+        # on its way to being rejected.
+        print(json.dumps({
+            "error": "audit_conflicts_with_upkeep",
+            "detail": "--audit cannot be combined with a sync/maintenance flag; "
+                      "run them separately",
+        }))
+        return 1
     pending_path = settings.home / "auto-pool-fallback-pending"
     recovery_receipt = settings.home / "auto-pool-apply-recovery.json"
     if args.apply and recovery_receipt.exists():
@@ -1712,25 +1734,6 @@ def _run_locked(args, settings: Settings) -> int:
             return 1
     clock = _Clock()
 
-    # The provider-specific syncs and upkeep jobs keep their own cadence but no
-    # longer need a script of their own: one cron entry now calls this program.
-    upkeep_dispatch = (
-        args.sync_catalogs or args.sync_cliproxy or args.sync_batch or args.maintenance
-        or args.supported_parameters or args.repair_cooldowns or args.health_report
-        or args.retirements or args.tune or args.sync_tool_claims or args.tool_calling
-        or args.verify_tool_calling or args.dedupe
-    )
-    if args.audit and upkeep_dispatch:
-        # Both are terminal modes ("... and exit"): running the upkeep pass
-        # first would silently drop the audit and still exit 0, and probing
-        # every endpoint as a side effect of a maintenance tick is not what
-        # either flag asked for. Refuse the combination before any write.
-        print(json.dumps({
-            "error": "audit_conflicts_with_upkeep",
-            "detail": "--audit cannot be combined with a sync/maintenance flag; "
-                      "run them separately",
-        }))
-        return 1
     if upkeep_dispatch:
         rows = models(litellm)
         try:

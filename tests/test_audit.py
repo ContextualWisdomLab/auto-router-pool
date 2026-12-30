@@ -387,8 +387,10 @@ class AuditVisionEvidenceTest(unittest.TestCase):
 
         rows = [
             chat_row("text-only", "dep-t"),
-            chat_row("image-input", "dep-i", input_modalities=["text", "image"],
-                     supported_parameters=["image"]),
+            # No supported_parameters token: the modalities alone must
+            # carry the vision evidence, or this fixture would pass on
+            # the parameter path and never test the modalities path.
+            chat_row("image-input", "dep-i", input_modalities=["text", "image"]),
         ]
         evidence = audit.evidence(audit.run(rows))
         contract = contracts.text(tools=True, vision=True)
