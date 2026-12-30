@@ -908,6 +908,49 @@ def quota_scarcity(rows: list[dict], quotas, owners, aliases=None, now=None,
     )
 
 
+
+def subscription_deployment_ids(rows: list[dict], owners) -> dict[str, list[str]]:
+    """Native subscription deployment ids per quota provider.
+
+    The same governed set ``quota_scarcity`` prices: live CLIProxy
+    deployments whose upstream owner is a subscription provider and whose
+    upstream is native (no ``/`` -- a ``devin/...`` upstream is another
+    subscription's route, not this provider's OAuth quota). Spend-log
+    worth is attributed over exactly these ids.
+    """
+    credential = os.environ.get("CLIPROXY_CREDENTIAL", CLIPROXY_CREDENTIAL).strip()
+    out: dict[str, list[str]] = {"codex": [], "claude": []}
+    if not isinstance(owners, dict):
+        return out
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        params = row.get("litellm_params") or {}
+        if params.get("litellm_credential_name") != credential:
+            continue
+        upstream = str(params.get("model") or "").split("/", 1)[-1]
+        if not upstream or "/" in upstream:
+            continue
+        owner = owners.get(upstream)
+        dep_id = str((row.get("model_info") or {}).get("id") or "")
+        if dep_id and owner in ("openai", "anthropic"):
+            out["codex" if owner == "openai" else "claude"].append(dep_id)
+    return {name: sorted(set(ids)) for name, ids in out.items()}
+
+
+def record_quota_history(rows: list[dict], quotas, owners, home) -> dict:
+    """Append quota observations/resets with closing-window worth (USD)."""
+    from . import quota_history
+    from .spend_logs import spend_between
+
+    ids = subscription_deployment_ids(rows, owners)
+    return quota_history.record(
+        home, quotas,
+        worth_fn=lambda provider, start, end: spend_between(
+            ids.get(provider) or (), start, end),
+    )
+
+
 OAUTH_QUOTA_STATE_FILE = "oauth-quota-state.json"
 
 
@@ -2363,8 +2406,17 @@ def _run_locked(args, settings: Settings) -> int:
     )
     oauth_exhausted_deployments = sorted(oauth_exhausted_ids)
     oauth_quota_saved = True
+    quota_history_report: dict = {"recorded": 0, "resets": []}
     if args.apply and oauth_probe_status.get("observed"):
         oauth_quota_saved = _save_oauth_quota_ids(settings.home, oauth_exhausted_deployments)
+        # Append-only quota history: the exhausted-id file above is
+        # overwritten each tick, so a window that reset early left no
+        # record of when, or of the USD worth it delivered. Recorded
+        # here, before any fingerprint skip, so every applied tick
+        # observes the windows it priced.
+        quota_history_report = record_quota_history(
+            rows, oauth_probe_status.get("quotas"),
+            oauth_probe_status.get("owners"), settings.home)
     oauth_exhausted_groups = sorted(
         unavailable_groups(rows, oauth_exhausted_ids) - unavailable_groups(rows, ())
     )
@@ -4037,6 +4089,9 @@ def _run_locked(args, settings: Settings) -> int:
                    if value != float("inf") else "exhausted")
             for name, value in sorted(quota.items())
         },
+        # Quota windows observed/reset this tick, appended to
+        # oauth-quota-history.jsonl with closing-window worth in USD.
+        "quota_history": quota_history_report,
         # Deterministic receipts: the plan diff against the previous compiled
         # tick, per-role slack and feasibility, each tier's admission reasons,
         # and the authority behind every price in the plan.

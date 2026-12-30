@@ -935,6 +935,10 @@ class RefreshTest(unittest.TestCase):
                 self.get("/spend/logs/v2").get("data", [])
             ),
         ))
+        # Quota-history worth reads the same database aggregated by
+        # deployment; stubbed unmeasured so no test shells out for it.
+        contexts.enter_context(mock.patch.object(
+            spend_logs, "spend_between", return_value=None))
 
     def variants(self, name, *args, **kwargs):
         entry = {"index": 60, "in": 1, "out": 3} if name == "pool-primary" else {

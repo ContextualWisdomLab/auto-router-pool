@@ -168,3 +168,80 @@ def recent(entries, cutoff: datetime, now: datetime | None = None) -> list[dict]
         if stamp >= cutoff:
             kept.append(entry)
     return kept
+
+
+DB_WORTH_SCRIPT = r'''
+import json, os, sys
+from urllib.parse import urlsplit, urlunsplit
+import psycopg
+
+ids = json.loads(sys.argv[1])
+start = float(sys.argv[2])
+end = float(sys.argv[3])
+u = urlsplit(os.environ["DATABASE_URL"])
+# "startTime" is a naive timestamp holding UTC, as DB_SPEND_SCRIPT's
+# AT TIME ZONE $$UTC$$ comparison states; bounds arrive as epoch seconds.
+sql = (
+    'SELECT status, COUNT(*), COALESCE(SUM(spend), 0) '
+    'FROM "LiteLLM_SpendLogs" '
+    'WHERE model_id = ANY(%s) '
+    'AND "startTime" >= (to_timestamp(%s) AT TIME ZONE $$UTC$$) '
+    'AND "startTime" < (to_timestamp(%s) AT TIME ZONE $$UTC$$) '
+    'GROUP BY status'
+)
+with psycopg.connect(
+    urlunsplit((u.scheme, u.netloc, u.path, "", "")),
+    connect_timeout=5,
+    prepare_threshold=None,
+    autocommit=True,
+    options="-c statement_timeout=60000 -c default_transaction_read_only=on",
+) as conn:
+    rows = conn.execute(sql, [ids, start, end]).fetchall()
+print(json.dumps([
+    {"status": status, "calls": int(count or 0), "spend": float(spend or 0)}
+    for status, count, spend in rows
+]))
+'''
+
+
+def spend_between(deployment_ids, start: float, end: float,
+                  runner=subprocess.run) -> dict | None:
+    """LiteLLM spend-log USD for ``deployment_ids`` in ``[start, end)``.
+
+    Aggregated in PostgreSQL by status, so no row limit truncates a busy
+    window. ``success_usd`` is the worth a subscription window delivered
+    at list prices; ``failure_usd`` is reported beside it, never folded
+    in. ``None`` means the read failed or there is nothing to attribute
+    spend to -- unmeasured, not zero.
+    """
+    ids = sorted({str(dep) for dep in deployment_ids or () if dep})
+    if not ids or end <= start:
+        return None
+    try:
+        completed = runner(
+            ["docker", "exec", "-i", litellm_container(), "python", "-",
+             json.dumps(ids), repr(float(start)), repr(float(end))],
+            input=DB_WORTH_SCRIPT,
+            text=True,
+            capture_output=True,
+            timeout=90,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        rows = json.loads(completed.stdout)
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    out = {"success_usd": 0.0, "failure_usd": 0.0, "calls": 0,
+           "deployments": len(ids)}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        out["calls"] += int(row.get("calls") or 0)
+        key = "success_usd" if row.get("status") == "success" else "failure_usd"
+        out[key] += float(row.get("spend") or 0.0)
+    return out

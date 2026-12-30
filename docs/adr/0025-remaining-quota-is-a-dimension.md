@@ -100,3 +100,46 @@ because reservation must not empty a tier or strip its fallback. The
 subscription model therefore serves the tiers only it can fill, at a
 daily rate the allowance bounds, instead of every tier at list price
 until the window is gone.
+
+## Amendment 2026-12-30 — resets and worth are recorded append-only
+
+The scarcity dimension prices a window while it runs, but nothing kept
+the window afterwards. The persisted quota state was the
+exhausted-deployment id list (`oauth-quota-state.json`), overwritten
+every tick, and the rate-limit episode file's latest announced reset
+per deployment, deleted when a probe answers. The ChatGPT Pro window
+reset early on 2026-12-29 (announced 2027-01-04, then 2027-01-05) and
+again on 2026-12-30 10:38 KST, and neither reset instant nor what the
+closing window delivered could be read back from state. A resource
+constraint over the subscription needs both: when the window actually
+reset, and its worth in USD.
+
+Every applied tick now appends its OAuth quota observations to
+`oauth-quota-history.jsonl` in the state directory (`quota_history.py`,
+recorded in `cli.record_quota_history` before any fingerprint skip).
+A reset is detected against the last line for the same account window
+-- the announced reset moved and the new window starts after the old
+one, or the used share fell where no reset clock exists. The reset
+line records the actual reset instant (the new window's start,
+`next_reset_at - window_seconds`, stated by the provider's clock to
+the second), whether it was early, the closing window's used share,
+and its worth: `worth_usd`, the LiteLLM spend-log success sum over the
+closing window for the provider's native subscription deployments
+(`spend_logs.spend_between`, aggregated in PostgreSQL so no row limit
+truncates it), `worth_failure_usd` beside it, and
+`worth_full_window_usd = worth_usd / used_fraction`. The first
+observation of a window is recorded the same way from its inferred
+start, so a window already running when the history starts still gets
+its reset instant and delivered worth on record.
+
+Worth is measured at LiteLLM list prices for the model mix that
+actually ran -- the 2026-12-29 Pro window delivered $1,374.47 of
+success spend reaching 100%, and the Claude seven-day window ending
+2026-12-31 22:00 KST had delivered $1,845.79 at 100% when first
+recorded -- not a constant of the subscription. A provider with no
+native deployment at measurement time, or a free account sharing the
+paid account's deployments, records `worth_usd: null` with the reason,
+never a zero that reads as measured. Attribution is over the native
+deployments registered when the reset is detected
+(`worth_deployments` states how many), so a deployment deleted
+mid-window drops out of its own window's sum.
