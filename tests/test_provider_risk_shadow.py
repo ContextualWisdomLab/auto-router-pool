@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from auto_router_pool import assign, cli, provider_risk_shadow as shadow
+from auto_router_pool import assign, cli, provider_risk_shadow as shadow, spend_logs
 
 
 NOW = datetime(2026, 12, 30, 9, 0, tzinfo=timezone.utc)
@@ -183,3 +183,33 @@ class AllocationInvarianceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowBoundTest(unittest.TestCase):
+    def test_shadow_query_is_half_open_and_one_snapshot(self):
+        script = spend_logs.DB_SPEND_SCRIPT
+        self.assertIn(
+            "\'AND \"startTime\" < (to_timestamp(%s) AT TIME ZONE $$UTC$$) \'", 
+            script,
+        )
+        self.assertIn("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", script)
+
+    def test_record_passes_one_evaluation_instant_to_query_and_receipt(self):
+        captured = {}
+
+        def fake_fetch(**kwargs):
+            captured.update(kwargs)
+            return [{"kind": "audit", "attempts": 0}]
+
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch(
+                    "auto_router_pool.spend_logs.fetch", side_effect=fake_fetch):
+                report = cli.record_provider_risk_shadow(
+                    ROWS, {}, None, Path(home))
+            record = json.loads(
+                (Path(home) / shadow.HISTORY_FILE).read_text().splitlines()[0])
+        self.assertEqual(report["recorded"], 1)
+        self.assertGreater(captured["end_epoch"], 0)
+        window_end = datetime.fromisoformat(record["window_end_utc"])
+        self.assertAlmostEqual(
+            window_end.timestamp(), captured["end_epoch"], places=6)
