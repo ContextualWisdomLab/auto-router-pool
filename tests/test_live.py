@@ -862,8 +862,12 @@ class TerminalRunawayTest(unittest.TestCase):
         # Reasoning consumed the whole output: nothing was answered.
         self.assertTrue(is_runaway_row(16384, 16384))
         self.assertTrue(is_runaway_row(19768, 19768))
-        # Exact power-of-two cap pile-up is truncation even unlabelled.
-        self.assertTrue(is_runaway_row(16384, None))
+        # Exact power-of-two cap with no answer content is truncation.
+        self.assertTrue(is_runaway_row(16384, None, content_chars=0))
+        # A long answer that fills a client cap is not a reasoning loop:
+        # the cap alone must not condemn answered generation.
+        self.assertFalse(is_runaway_row(16384, 100, content_chars=5000))
+        self.assertFalse(is_runaway_row(8192, 7949, content_chars=786))
         # Short all-reasoning replies are not the failure shape.
         self.assertFalse(is_runaway_row(500, 500))
 

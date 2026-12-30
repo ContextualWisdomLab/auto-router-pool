@@ -510,7 +510,7 @@ RUNAWAY_MIN_COMPLETION = 8192
 RUNAWAY_CAP_VALUES = (8192, 16384, 32768, 65536, 131072)
 
 
-def is_runaway_row(completion_tokens, reasoning_tokens) -> bool:
+def is_runaway_row(completion_tokens, reasoning_tokens, content_chars=None) -> bool:
     """Whether one successful row shows the reasoning-runaway shape.
 
     SpendLogs carries no ``finish_reason`` and no requested ``max_tokens``
@@ -521,11 +521,13 @@ def is_runaway_row(completion_tokens, reasoning_tokens) -> bool:
     - all-reasoning output: at least ``RUNAWAY_MIN_COMPLETION`` completion
       tokens and reasoning tokens covering all of them, so the model
       thought until it stopped and answered nothing; and
-    - exact power-of-two cap pile-up: completion tokens landing exactly
-      on a common client/provider cap. 16384 is not the incident model's
-      own output limit (its catalogue ``max_output_tokens`` is 65536);
-      it is the cap the request path imposed, and landing on it exactly,
-      repeatedly, is truncation whoever set it.
+    - exact power-of-two cap pile-up with no answer content: completion
+      tokens landing exactly on a common client/provider cap while the
+      response carries no content. A long answer that fills a client
+      cap is answered generation, not a loop, so the cap alone never
+      condemns a row with content (adversarial review 2026-12-30: of
+      14 non-router cap-only rows in the incident window, the single
+      row with content was exactly that shape).
 
     A normal long answer is neither: 57,874 completion tokens with 1,000
     reasoning tokens is long generation, not a loop, and a fixed
@@ -539,7 +541,7 @@ def is_runaway_row(completion_tokens, reasoning_tokens) -> bool:
         return False
     if completion < RUNAWAY_MIN_COMPLETION:
         return False
-    if completion in RUNAWAY_CAP_VALUES:
+    if completion in RUNAWAY_CAP_VALUES and not content_chars:
         return True
     try:
         reasoning = int(reasoning_tokens or 0)
@@ -560,8 +562,12 @@ reasoning = (
     "THEN (metadata->'usage_object'->'completion_tokens_details'"
     "->>'reasoning_tokens')::bigint ELSE 0 END"
 )
+content_len = (
+    "COALESCE(length(response->'choices'->0->'message'->>'content'), 0)"
+)
 runaway = (
-    "(COALESCE(completion_tokens, 0) IN (8192, 16384, 32768, 65536, 131072) "
+    "((COALESCE(completion_tokens, 0) IN (8192, 16384, 32768, 65536, 131072) "
+    "AND " + content_len + " = 0) "
     "OR (COALESCE(completion_tokens, 0) >= 8192 AND " + reasoning +
     " >= completion_tokens))"
 )
