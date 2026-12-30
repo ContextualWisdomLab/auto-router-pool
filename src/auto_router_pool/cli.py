@@ -65,6 +65,7 @@ from .apply import (
 )
 from .assign import (
     anchor_scores,
+    cost as rung_cost,
     efficiency,
     place,
     require_role_optimizer,
@@ -72,6 +73,7 @@ from .assign import (
     roles,
     schedule,
     set_reasoning_multipliers,
+    quota_multiplier,
     set_token_mix,
     traffic_mix,
     unreliable,
@@ -3629,11 +3631,33 @@ def _run_locked(args, settings: Settings) -> int:
     # role models, and a tier a scale did fill but the redundancy rule
     # withheld as a single point of failure stays withheld. The fill is
     # reported per tier in tier_gaps.
+    # The partial fill is an allocation too: it takes the cheapest
+    # admissible measured pair at scarcity-adjusted run cost, so a tick
+    # whose construct floors cannot be certified cannot publish the
+    # premium role pair on every tier (2026-12-30, ADR 0036). Exhausted
+    # or unmeasured-quota models are not candidates at any price.
+    fill_candidates = {}
+    for name, variants in aggregate_ladders.items():
+        if name in unavailable:
+            continue
+        multiplier = quota_multiplier(name, quota)
+        if not isinstance(multiplier, (int, float)) or multiplier != multiplier \
+                or multiplier in (float("inf"), float("-inf")):
+            continue
+        rungs = {
+            effort: (rung_cost(entry, token_mix) * multiplier,
+                     float(entry["index"]))
+            for effort, entry in variants.items()
+            if entry.get("index") is not None
+        }
+        if rungs:
+            fill_candidates[name] = rungs
     router_map = fill_missing_tiers(
         router_map, assigned, unavailable=unavailable,
         evidence=capability_evidence, gaps=tier_gaps,
         withheld=redundancy_withheld,
         effort_support=effort_supports(rows),
+        candidates=fill_candidates,
     )
     # Every configured router must retain a live text tier, even if its task
     # taxonomy also carries media tiers. A media-only map would send chat
