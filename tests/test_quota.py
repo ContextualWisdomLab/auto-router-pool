@@ -16,35 +16,79 @@ def ladder(index, price=1.0):
 
 
 class ScarcityTest(unittest.TestCase):
-    def test_sustainable_pace_charges_list_price(self):
-        # Half the window left, half the time left: on pace.
+    def test_sustainable_pace_charges_the_daily_budget(self):
+        # Half the window left, half the time left: on pace for the week,
+        # but one run still spends against today's 1/7 share, so the
+        # multiplier is the seven daily budgets in the window, not 1.
         reading = QuotaReading(remaining=0.5, reset_at=NOW + WEEK / 2, window=WEEK)
-        self.assertEqual(scarcity(reading, now=NOW), 1.0)
+        self.assertEqual(scarcity(reading, now=NOW), 7.0)
+
+    def test_fresh_window_charges_the_daily_budget_not_list_price(self):
+        # 2026-12-29: at the reset the old formula returned 1 (used = 0,
+        # pace = 1), so astra competed at list price in every tier and
+        # the week was spent in a day. A full window is seven daily
+        # budgets; the first run already spends against the first one.
+        reading = QuotaReading(remaining=1.0, reset_at=NOW + WEEK, window=WEEK)
+        self.assertEqual(scarcity(reading, now=NOW), 7.0)
+
+    def test_daily_allowance_is_a_hard_cap(self):
+        # Day one of a seven-day window may spend 1/7. At 15% used one
+        # hour in, the group is out until the next day's allowance, not
+        # merely priced higher: a price the solver can still pay when
+        # nothing else clears the floor is how a week dies in a day.
+        over = QuotaReading(
+            remaining=0.85, reset_at=NOW + WEEK - 3600, window=WEEK)
+        self.assertEqual(scarcity(over, now=NOW), float("inf"))
+        under = QuotaReading(
+            remaining=0.86, reset_at=NOW + WEEK - 3600, window=WEEK)
+        self.assertLess(scarcity(under, now=NOW), float("inf"))
+
+    def test_daily_allowance_renews_on_the_next_day(self):
+        # 20% used 1.1 days in is inside the two-day allowance (2/7);
+        # 30% is past it and waits for day three.
+        inside = QuotaReading(
+            remaining=0.80, reset_at=NOW + WEEK - 1.1 * 86400, window=WEEK)
+        self.assertLess(scarcity(inside, now=NOW), float("inf"))
+        past = QuotaReading(
+            remaining=0.70, reset_at=NOW + WEEK - 1.1 * 86400, window=WEEK)
+        self.assertEqual(scarcity(past, now=NOW), float("inf"))
 
     def test_burning_faster_than_the_period_conserves_now(self):
         # 4% left with 6.6 of 7 days to reset: 96% was spent in 0.37 days,
-        # a measured burn more than 400x the rate the remaining share
-        # allows, so the model is charged at that overshoot, not at the
-        # calendar pace of ~23.7x.
+        # far past the first day's 1/7 allowance, so the group is out
+        # until the allowance catches up. A finite multiplier, however
+        # large, still loses to a floor nothing else clears.
         reading = QuotaReading(remaining=0.04, reset_at=NOW + 6.63 * 86400, window=WEEK)
-        self.assertGreater(scarcity(reading, now=NOW), 400.0)
+        self.assertEqual(scarcity(reading, now=NOW), float("inf"))
 
     def test_fresh_window_drain_prices_the_measured_burn(self):
         # 2026-12-29: 68% used 87 minutes into a seven-day window. Pace
-        # alone is ~3.1x; the measured burn is >200x the allowed rate.
+        # alone is ~3.1x and the measured burn >200x the allowed rate,
+        # but 68% is 4.8 daily budgets: the cap, not the price, applies.
         reading = QuotaReading(
             remaining=0.32, reset_at=NOW + WEEK - 87 * 60, window=WEEK)
-        self.assertGreater(scarcity(reading, now=NOW), 200.0)
+        self.assertEqual(scarcity(reading, now=NOW), float("inf"))
 
-    def test_even_burn_is_not_penalised(self):
-        # Half used at the halfway point: measured burn equals allowed.
+    def test_burn_inside_the_daily_allowance_prices_the_overshoot(self):
+        # 10% used one hour in is inside the 1/7 allowance, so the group
+        # stays eligible, charged at the measured burn: (0.10 / 1.68h
+        # floored elapsed) over (0.90 / 167h remaining) is about 11x.
+        reading = QuotaReading(
+            remaining=0.90, reset_at=NOW + WEEK - 3600, window=WEEK)
+        self.assertGreater(scarcity(reading, now=NOW), 10.0)
+        self.assertLess(scarcity(reading, now=NOW), float("inf"))
+
+    def test_even_burn_is_not_penalised_past_the_daily_budget(self):
+        # Half used at the halfway point: measured burn equals allowed,
+        # so the charge is exactly the daily-budget multiplier.
         reading = QuotaReading(remaining=0.5, reset_at=NOW + WEEK / 2, window=WEEK)
-        self.assertEqual(scarcity(reading, now=NOW), 1.0)
+        self.assertEqual(scarcity(reading, now=NOW), 7.0)
 
     def test_same_remaining_near_reset_is_cheap(self):
-        # The same 4% one hour before reset is surplus, not scarcity.
+        # The same 4% one hour before reset is surplus, not scarcity:
+        # pace 0.149 charged in daily budgets is about 1.04, near list.
         reading = QuotaReading(remaining=0.04, reset_at=NOW + 3600, window=WEEK)
-        self.assertEqual(scarcity(reading, now=NOW), 1.0)
+        self.assertAlmostEqual(scarcity(reading, now=NOW), 1.0417, places=3)
 
     def test_zero_remaining_is_infinite_and_stale_is_unmeasured(self):
         self.assertEqual(
@@ -62,8 +106,11 @@ class ScarcityTest(unittest.TestCase):
             "blind": None,
         }
         compiled = scarcity_map(readings, now=NOW)
-        self.assertEqual(compiled["blind"], compiled["draining"])
-        self.assertGreater(compiled["blind"], 1.0)
+        # The draining group is past its daily allowance (inf); an
+        # unmeasured group inherits no finite price from it and stays
+        # ineligible (None), never unlimited.
+        self.assertEqual(compiled["draining"], float("inf"))
+        self.assertIsNone(compiled["blind"])
 
     def test_nothing_measured_is_ineligible_not_unlimited(self):
         self.assertEqual(scarcity_map({"blind": None}, now=NOW), {"blind": None})
@@ -128,6 +175,70 @@ class AllocationTest(unittest.TestCase):
                                          quota={"astra": 23.7})
         self.assertEqual(name, "sol")
 
+
+    def test_fresh_astra_does_not_take_every_tier(self):
+        # Reset morning, remaining 100%: scarcity is the daily-budget
+        # multiplier (7), and a tier two sustainable models already
+        # fill does not also admit the quota-governed model. Usage-based
+        # routing shares traffic among a tier's deployments, so mere
+        # membership is allocation; ordering last does not conserve.
+        fresh = scarcity(
+            QuotaReading(remaining=1.0, reset_at=NOW + WEEK, window=WEEK),
+            now=NOW)
+        ladders = {
+            "astra": ladder(62.0),
+            "plenty-a": ladder(60.0, price=2.0),
+            "plenty-b": ladder(59.0, price=3.0),
+        }
+        for floor in (40.0, 50.0, 55.0):
+            picked = assign.members(ladders, floor, quota={"astra": fresh})
+            self.assertNotIn("astra", [name for name, _ in picked])
+            self.assertEqual(
+                sorted(name for name, _ in picked), ["plenty-a", "plenty-b"])
+        # The tier only astra and one other model clear keeps astra:
+        # reservation yields to redundancy, it does not empty a tier.
+        picked = assign.members(ladders, 59.5, quota={"astra": fresh})
+        self.assertIn("astra", [name for name, _ in picked])
+
+    def test_grow_does_not_readmit_the_reserved_model(self):
+        # Growth re-solves membership over the rest of the roster; a
+        # reserved model seeded in the tier leaves once growth finds
+        # two sustainable members for the same cell.
+        ladders = {
+            "astra": ladder(60.0),
+            "plenty-a": ladder(60.0, price=2.0),
+            "plenty-b": ladder(60.0, price=3.0),
+        }
+        grown = assign.grow(
+            {"MEDIUM": [("astra", "medium")]}, ladders,
+            quota={"astra": 7.0})
+        self.assertNotIn("astra", [name for name, _ in grown["MEDIUM"]])
+        self.assertEqual(
+            sorted(name for name, _ in grown["MEDIUM"]),
+            ["plenty-a", "plenty-b"])
+
+    def test_burn_over_the_daily_rate_cuts_the_allocation(self):
+        # 10% in the first hour is a burn about 11x the allowed rate:
+        # the group loses the role, the classifier, the default and
+        # tier membership where sustainable models fill the tier.
+        hot = scarcity(
+            QuotaReading(
+                remaining=0.90, reset_at=NOW + WEEK - 3600, window=WEEK),
+            now=NOW)
+        self.assertGreater(hot, 10.0)
+        ladders = {
+            "astra": ladder(60.0),
+            "plenty-a": ladder(60.0, price=2.0),
+            "plenty-b": ladder(60.0, price=3.0),
+        }
+        picked = assign.members(ladders, 55.0, quota={"astra": hot})
+        self.assertNotIn("astra", [name for name, _ in picked])
+        name, _ = pool.pick_default(
+            [], ladders, [], floor=55.0, quota={"astra": hot})
+        self.assertNotEqual(name, "astra")
+        name, _ = pool.select_classifier(
+            [], ladders, floor=55.0, quota={"astra": hot})
+        self.assertNotEqual(name, "astra")
 
     def test_relax_members_survives_exhausted_quota(self):
         ladders = {"astra": ladder(60.0), "sol": ladder(59.0, price=2.0)}

@@ -69,3 +69,34 @@ rate the remaining 32% allows over 6.9 days. Scarcity is now
 `burn = (used / elapsed) / (remaining / time to reset)`, the elapsed
 share floored at one percent of the window so a reading in the first
 minutes after a reset does not ban a model on rounding. See ADR 0027.
+
+## Amendment 2026-12-30 — the daily allowance is a bound, and membership is allocation
+
+The burn amendment priced a draining window correctly and still lost
+the week in a day, for three measured reasons. First, at the reset the
+formula returned exactly 1 (used 0, pace 1), so the frontier
+subscription model competed at list price in every tier on the morning
+it had the most to lose. Second, a finite multiplier is a price the
+solver may still pay: charged 200x, a model still wins every floor
+nothing else clears, and between 30-minute ticks it spends several
+daily budgets before the next reading prices it. Third, tier
+membership admitted every model clearing the floor whatever its
+scarcity; scarcity only ordered the fallback list, while LiteLLM's
+usage-based routing shares a tier's traffic among its deployments, so
+membership itself was the allocation and ordering conserved nothing.
+
+Pace is now charged in daily budgets: `scarcity = max(1, pace *
+window_days, burn)`, `window_days` floored at 1. A run spending a
+share `x` of a seven-day window spends `7x` of today's 1/7 budget, so
+a full window and an on-pace window both charge 7, and only a surplus
+near reset returns to list price. Cumulative use past the daily
+allowance -- `(days elapsed + 1) / window_days`, 1/7 on day one, 2/7
+by day two -- is infinite scarcity, the bound `x = 0`, until the next
+day's allowance opens. And a model charged above list price is
+reserved out of any tier two sustainable models already fill
+(`assign._reserve_scarce`, reported as `quota_pace_reserved`, applied
+in `members` and again in `grow`); below that count it is kept,
+because reservation must not empty a tier or strip its fallback. The
+subscription model therefore serves the tiers only it can fill, at a
+daily rate the allowance bounds, instead of every tier at list price
+until the window is gone.

@@ -1673,6 +1673,42 @@ def quota_banned(name, quota) -> bool:
     return value is None or value == float("inf")
 
 
+def quota_reserved(name, quota) -> bool:
+    """Whether quota charges ``name`` above list price this tick.
+
+    A governed model at scarcity 1 spends at a sustainable pace; above
+    1 every run spends against a daily budget (``quota.scarcity``), so
+    the model is reserved for tiers sustainable models cannot fill.
+    """
+    value = quota_multiplier(name, quota)
+    return value is not None and value > 1.0
+
+
+def _reserve_scarce(entries, quota):
+    """Drop quota-reserved entries a tier does not need for redundancy.
+
+    Membership is allocation: LiteLLM's usage-based routing shares a
+    tier's traffic among its deployments, so a reserved model admitted
+    to every tier it clears spends its daily budget in every tier,
+    however last the fallback order puts it. The row is therefore
+    conditional: when at least ``tier_min_members`` sustainable models
+    (multiplier 1) already fill the tier, reserved models take
+    ``x = 0`` here and stay available to tiers only they can fill;
+    below that count they are kept, because reservation must not empty
+    a tier or strip its fallback. ``entries`` are ``(name, ...)``
+    tuples; the kept entries keep their order.
+    """
+    from . import policy
+
+    sustainable = sum(
+        1 for entry in entries if not quota_reserved(entry[0], quota))
+    if sustainable < policy.current().tier_min_members:
+        return list(entries), []
+    kept = [entry for entry in entries if not quota_reserved(entry[0], quota)]
+    dropped = [entry for entry in entries if quota_reserved(entry[0], quota)]
+    return kept, dropped
+
+
 def members(ladders: dict, floor, mix=None, allow=None,
             free_models=(), caps=None, slack: float | dict = 0.0, ceiling=None,
             admit=None, excluded=None, report=None, unavailable=(),
@@ -1947,6 +1983,15 @@ def members(ladders: dict, floor, mix=None, allow=None,
                 "price_usd": round(run_cost(chosen, mix), 10),
             })
         drawn.append((name, chosen))
+    drawn, reserved = _reserve_scarce(drawn, quota)
+    for name, _chosen in reserved:
+        if excluded is not None:
+            excluded.append({"model": name, "reasons": ["quota_pace_reserved"]})
+        if report is not None:
+            for receipt in report:
+                if receipt.get("model") == name and receipt.get("admitted"):
+                    receipt["admitted"] = False
+                    receipt["reason"] = "quota_pace_reserved"
     drawn.sort(
         key=lambda item: (
             # A quota-governed model draining faster than its reset period
@@ -2450,7 +2495,11 @@ def grow(
             ),
         )
         room = len(extra) if limit is None else min(limit - len(kept), len(extra))
-        grown[tier] = _free_first(kept + extra[:room], free_models)
+        # Growth can make a reserved seed redundant: once the grown
+        # cell holds two sustainable members, the reserved model the
+        # strict pass kept for redundancy leaves this tier.
+        assembled, _reserved = _reserve_scarce(kept + extra[:room], quota)
+        grown[tier] = _free_first(assembled, free_models)
         if constraints is not None:
             # A grown member is a published member, so the receipt is closed
             # over the final order instead of describing only the first pass.

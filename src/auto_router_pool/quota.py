@@ -8,19 +8,34 @@ receives, per quota-governed model, a measured reading
     reset_at    epoch seconds when the window refills
     window      length of the window in seconds
 
-and compiles it into a scarcity multiplier on the model's run cost:
+and compiles it into a scarcity multiplier on the model's run cost, plus
+one hard bound:
 
     pace        = (time to reset / window) / remaining
     burn        = (used / elapsed) / (remaining / time to reset)
-    scarcity    = max(1, pace, burn)
+    scarcity    = max(1, pace * window_days, burn)
+    used > daily allowance   =>   scarcity = inf   (the bound x = 0)
 
 ``time to reset / window`` is the share of the window that would still be
 unused if consumption had been spread evenly; dividing by what actually
 remains compares the sustainable burn rate (``remaining / time to reset``)
 with the window's average rate (``1 / window``). ``pace > 1`` means the
-quota is being spent faster than the remaining period allows, so every run
-is charged ``pace`` times its list price and the programs conserve the model
-starting now, not when it hits zero.
+quota is being spent faster than the remaining period allows.
+
+Pace is charged in daily budgets, not in window shares. A seven-day
+window holds seven daily budgets of 1/7 each, and a run that spends a
+share ``x`` of the window spends ``7x`` of today's budget, so the
+multiplier is ``pace * window_days`` (``window_days`` floored at 1: a
+sub-day window has no daily budget to spread). At the reset itself the
+old formula returned exactly 1 -- used 0, pace 1 -- so the frontier
+subscription model competed at list price in every tier on the one
+morning it had the most to lose, and the week was spent in a day
+(2026-12-29). A full window now charges 7, an on-pace window charges 7,
+and only a surplus near reset (pace well under 1/7) returns to list
+price. The multiplier alone still does not conserve a tier: membership
+is allocation under usage-based routing, so ``assign.members`` reserves
+a model charged above list price out of any tier two sustainable models
+already fill.
 
 Pace alone understates a window that is being drained right now: on
 2026-12-29 the ChatGPT Pro window reset and reached 68% used in 87 minutes
@@ -29,11 +44,20 @@ burn rate was more than two hundred times the rate the remaining 32% allows
 over the 6.9 days left. ``burn`` is that measured rate ratio -- what the
 window actually spent per elapsed second over what it may spend per
 remaining second -- so a quota draining at its current speed is charged in
-proportion to the overshoot, not to the calendar share. As
-``remaining -> 0`` the multiplier grows without bound, which is the
-allocation cap: a nearly spent model wins only where nothing else clears
-the floor. A surplus never discounts below list price, so
-cheapest-sufficient is preserved.
+proportion to the overshoot, not to the calendar share.
+
+A price, however large, is not a cap: a model charged 200x still wins
+every floor nothing else clears, and between 30-minute ticks it can
+spend several daily budgets before the next reading prices it. The
+daily allowance is therefore a bound, not a price. On day ``k`` of the
+window (counting from the reset) cumulative use may not exceed
+``(k + 1) / window_days`` -- 1/7 on the first day of a weekly window,
+2/7 by the second -- and past it scarcity is infinite, the same
+``x = 0`` bound as a measured zero remaining, until the next day's
+allowance opens. That is the statement "a week's quota is not spent in
+a day" as a constraint of the program. As ``remaining -> 0`` the
+multiplier also grows without bound. A surplus never discounts below
+list price, so cheapest-sufficient is preserved.
 
 A governed model with no measurement is never assumed unlimited. It is
 charged the largest measured scarcity in the pool; when nothing in the pool
@@ -92,9 +116,20 @@ def scarcity(reading: QuotaReading | None, now: float | None = None) -> float | 
         if horizon <= 0:
             return None
         window = float(reading.window)
-        pace = (horizon / window) / remaining
+        if window <= 0:
+            return None
         elapsed = window - horizon
         used = 1.0 - remaining
+        # The daily allowance is a bound, not a price: cumulative use
+        # past (days elapsed + 1) daily budgets is out until the next
+        # day opens, however the floors are set. A sub-day window's
+        # allowance is the whole window, so only zero remaining binds.
+        day = 86400.0
+        allowance = min(
+            1.0, (math.floor(max(elapsed, 0.0) / day) + 1) * day / window)
+        if used > allowance + 1e-9:
+            return math.inf
+        pace = (horizon / window) / remaining * max(1.0, window / day)
         if elapsed > 0 and used > 0:
             # Measured burn over allowed burn. The elapsed share is floored
             # at one percent of the window: a reading taken in the first
