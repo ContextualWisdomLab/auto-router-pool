@@ -1079,6 +1079,46 @@ def provider_risk_from_quota(calibration: dict, rows: list[dict], aliases=None,
     return risk
 
 
+def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
+    """Append one graded provider-risk shadow record; never an allocation input.
+
+    The binary ``provider_risk`` reading remains the only provider-risk value
+    the role and tier programs see.  This reads the deployment aggregate,
+    evaluates the candidate score beside the binary rule, and appends the
+    record to ``provider-risk-shadow.jsonl`` in the state directory.  A failed
+    read is reported as unrecorded, never as a zero score.
+    """
+    from . import provider_risk_shadow, spend_logs
+
+    fetched = spend_logs.fetch(
+        days=provider_risk_shadow.WINDOW_DAYS,
+        mode="provider_risk_shadow",
+        words=tuning.QUOTA_WORDS,
+    )
+    if fetched is None:
+        return {"recorded": 0, "error": "spend_logs_unreadable"}
+    deployments = [row for row in fetched if row.get("kind") == "deployment"]
+    if binary_risk is None:
+        # Manual shadow run: derive the live binary reading from the same
+        # aggregate (any quota failure in the window names the group), the
+        # same rule provider_risk_from_quota applies to calibration counts.
+        groups_by_id = provider_risk_shadow.groups_by_deployment(rows, aliases)
+        binary_risk = {}
+        for deployment in deployments:
+            if int(deployment.get("k_raw") or 0) > 0:
+                for group in groups_by_id.get(str(deployment.get("model_id") or ""), []):
+                    binary_risk[group] = 0.0
+    audit = next(
+        ({key: value for key, value in row.items() if key != "kind"}
+         for row in fetched if row.get("kind") == "audit"),
+        {},
+    )
+    record = provider_risk_shadow.evaluate(
+        deployments, rows, binary_risk, aliases=aliases, audit=audit,
+    )
+    return provider_risk_shadow.append_record(home, record)
+
+
 def _load_oauth_quota_ids(home: Path, state: dict | None = None) -> list[str]:
     """Read the freshest persisted OAuth exhaustion observation across quota file and state.json."""
     obs = load_json(Path(home) / OAUTH_QUOTA_STATE_FILE)
@@ -1429,6 +1469,11 @@ def parse_args(argv=None):
         help="with --repair-cooldowns, only cap cooldown TTLs; skip recovery probes",
     )
     parser.add_argument(
+        "--provider-risk-shadow", action="store_true",
+        help="append one graded provider-risk shadow record and exit; "
+             "records evidence only and changes no allocation",
+    )
+    parser.add_argument(
         "--health-report", action="store_true",
         help="write a bounded health report for every deployment and exit",
     )
@@ -1707,6 +1752,23 @@ def _run_locked(args, settings: Settings) -> int:
                       "run them separately",
         }))
         return 1
+    if args.provider_risk_shadow:
+        # Evidence only: no recovery replay, no response-guard write, no
+        # allocation.  The record lands beside the binary rule it shadows.
+        rows = models(litellm)
+        try:
+            report = record_provider_risk_shadow(rows, None, None, settings.home)
+        except Exception as error:  # noqa: BLE001 - report, do not allocate
+            print(json.dumps({
+                "result": "provider_risk_shadow_failed",
+                "error": type(error).__name__,
+            }))
+            return 1
+        print(json.dumps(
+            {"result": "provider_risk_shadow", "provider_risk_shadow": report},
+            ensure_ascii=False,
+        ))
+        return 0 if report.get("recorded") else 1
     pending_path = settings.home / "auto-pool-fallback-pending"
     recovery_receipt = settings.home / "auto-pool-apply-recovery.json"
     if args.apply and recovery_receipt.exists():
@@ -3043,6 +3105,18 @@ def _run_locked(args, settings: Settings) -> int:
         effort_calibration, rows, aliases=group_aliases, unmapped_out=quota_unmapped,
     )
     effort_calibration["quota_exhausted_unmapped"] = quota_unmapped
+    # Shadow evaluation of a graded provider-risk score (ADR 0037): measured
+    # and recorded beside the binary rule, never passed to the role, tier, or
+    # fallback programs.  A recording failure is reported, not fatal, because
+    # evidence gathering must not break the allocation it observes.
+    try:
+        provider_risk_shadow_report = record_provider_risk_shadow(
+            rows, provider_risk, group_aliases, settings.home,
+        )
+    except Exception as error:  # noqa: BLE001 - shadow evidence, not allocation
+        provider_risk_shadow_report = {
+            "recorded": 0, "error": type(error).__name__,
+        }
     # Free deployments are governed by their unmeasured free quota. The free
     # set is read before the role program, not after it, so an unmeasured
     # free model cannot win every role at multiplier 1 and only then be
@@ -4223,6 +4297,9 @@ def _run_locked(args, settings: Settings) -> int:
         # Quota windows observed/reset this tick, appended to
         # oauth-quota-history.jsonl with closing-window worth in USD.
         "quota_history": quota_history_report,
+        # Graded provider-risk shadow record appended this tick; the binary
+        # reading above remains the only allocation input (ADR 0037).
+        "provider_risk_shadow": provider_risk_shadow_report,
         # Deterministic receipts: the plan diff against the previous compiled
         # tick, per-role slack and feasibility, each tier's admission reasons,
         # and the authority behind every price in the plan.

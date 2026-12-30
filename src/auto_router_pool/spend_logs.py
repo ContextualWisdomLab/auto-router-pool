@@ -28,6 +28,116 @@ models = json.loads(sys.argv[2])
 limit = int(sys.argv[3])
 mode = sys.argv[4] if len(sys.argv) > 4 else "all"
 u = urlsplit(os.environ["DATABASE_URL"])
+if mode == "provider_risk_shadow":
+    # Shadow provider-risk aggregate: per-deployment attempts and quota
+    # failures over the window, hourly-capped failure counts, train/valid
+    # splits for prior-strength selection, last quota failure and success,
+    # plus label/attribution audit counts.  Aggregated in SQL; no error
+    # message text leaves PostgreSQL.
+    words = json.loads(sys.argv[5]) if len(sys.argv) > 5 else []
+    escaped = [
+        "%" + str(word).lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        for word in words
+    ]
+    message = "LOWER(COALESCE(metadata->'error_information'->>'error_message', ''))"
+    matched = (
+        "EXISTS (SELECT 1 FROM unnest(%s::text[]) AS pattern(p) "
+        "WHERE " + message + " LIKE pattern.p ESCAPE E'\\\\')"
+    )
+    base = (
+        'WITH base AS ('
+        'SELECT model_id, model_group, status, "startTime" AS ts, '
+        "(status = 'failure' AND " + matched + ") AS quota_failure, "
+        "(status = 'failure' AND " + message + " LIKE '%%quota%%' AND NOT "
+        + matched + ") AS quota_word_unmatched "
+        'FROM "LiteLLM_SpendLogs" '
+        'WHERE "startTime" >= (CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) '
+        '- make_interval(days => %s) '
+        ') '
+    )
+    deployment_sql = base + (
+        'SELECT model_id, '
+        '(array_agg(model_group ORDER BY ts DESC))[1], '
+        'COUNT(*), '
+        'COUNT(*) FILTER (WHERE quota_failure), '
+        "COUNT(DISTINCT CASE WHEN quota_failure THEN date_trunc('hour', ts) END), "
+        'COUNT(*) FILTER (WHERE ts < (CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) '
+        '- make_interval(days => 2)), '
+        "COUNT(DISTINCT CASE WHEN quota_failure AND ts < "
+        "(CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) - make_interval(days => 2) "
+        "THEN date_trunc('hour', ts) END), "
+        'COUNT(*) FILTER (WHERE ts >= (CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) '
+        '- make_interval(days => 2)), '
+        "COUNT(DISTINCT CASE WHEN quota_failure AND ts >= "
+        "(CURRENT_TIMESTAMP AT TIME ZONE $$UTC$$) - make_interval(days => 2) "
+        "THEN date_trunc('hour', ts) END), "
+        'MAX(ts) FILTER (WHERE quota_failure), '
+        "MAX(ts) FILTER (WHERE status IN ('success', 'successful')) "
+        'FROM base '
+        "WHERE model_id IS NOT NULL AND model_id <> '' "
+        'GROUP BY model_id'
+    )
+    audit_sql = base + (
+        'SELECT COUNT(*), '
+        "COUNT(*) FILTER (WHERE model_id IS NULL OR model_id = ''), "
+        "COUNT(*) FILTER (WHERE (model_id IS NULL OR model_id = '') "
+        "AND status = 'failure'), "
+        "COUNT(*) FILTER (WHERE (model_id IS NULL OR model_id = '') "
+        'AND quota_failure), '
+        "COUNT(*) FILTER (WHERE (model_id IS NULL OR model_id = '') "
+        "AND model_group = 'auto' AND quota_failure), "
+        'COUNT(*) FILTER (WHERE quota_word_unmatched), '
+        "COUNT(*) FILTER (WHERE quota_word_unmatched "
+        "AND model_id IS NOT NULL AND model_id <> ''), "
+        "COUNT(*) FILTER (WHERE quota_word_unmatched "
+        "AND (model_id IS NULL OR model_id = '')), "
+        'COUNT(*) FILTER (WHERE quota_failure), '
+        "COUNT(DISTINCT model_id) FILTER (WHERE model_id IS NOT NULL AND model_id <> '') "
+        'FROM base'
+    )
+    params = [escaped, escaped, days]
+    with psycopg.connect(
+        urlunsplit((u.scheme, u.netloc, u.path, "", "")),
+        connect_timeout=5,
+        prepare_threshold=None,
+        autocommit=True,
+        options="-c statement_timeout=60000 -c default_transaction_read_only=on",
+    ) as conn:
+        deployment_rows = conn.execute(deployment_sql, params).fetchall()
+        audit_row = conn.execute(audit_sql, params).fetchone()
+    out = []
+    for row in deployment_rows:
+        out.append({
+            "kind": "deployment",
+            "model_id": row[0],
+            "model_group": row[1],
+            "n": int(row[2] or 0),
+            "k_raw": int(row[3] or 0),
+            "k_capped": int(row[4] or 0),
+            "n_train": int(row[5] or 0),
+            "k_capped_train": int(row[6] or 0),
+            "n_valid": int(row[7] or 0),
+            "k_capped_valid": int(row[8] or 0),
+            "last_quota_failure_at": (
+                row[9].isoformat() + "+00:00" if row[9] else None),
+            "last_success_at": (
+                row[10].isoformat() + "+00:00" if row[10] else None),
+        })
+    audit_keys = [
+        "attempts", "attempts_missing_model_id", "failures_missing_model_id",
+        "quota_failures_missing_model_id",
+        "quota_failures_missing_model_id_auto_group",
+        "quota_word_unmatched_failures",
+        "quota_word_unmatched_with_model_id",
+        "quota_word_unmatched_missing_model_id",
+        "quota_failures_matched", "deployments_with_model_id",
+    ]
+    out.append({
+        "kind": "audit",
+        **{key: int(value or 0) for key, value in zip(audit_keys, audit_row)},
+    })
+    print(json.dumps(out))
+    sys.exit(0)
 if mode == "quota":
     # Quota evidence is a count per deployment, aggregated in the database: no
     # row limit can truncate it and no metadata payload leaves PostgreSQL.
@@ -138,6 +248,8 @@ def fetch(days: int = 7, models=None, limit: int = 20000, mode: str = "all",
     readings. ``quota`` returns ``{model_group, model_id, quota_count}`` per
     deployment, counted in SQL over every failure whose message contains one of
     ``words``, so the count is never truncated by ``limit``.
+    ``provider_risk_shadow`` returns per-deployment attempt and quota-failure
+    aggregates plus one audit row, for shadow evaluation only.
     """
     request_models = sorted({str(model) for model in models or () if model})
     try:
