@@ -1420,10 +1420,11 @@ def _attributed(record: dict, identifier: str) -> bool:
         return False
     if "roundtrip" not in record:
         return True
-    return record["roundtrip"] is False or bool(final)
+    return record["roundtrip"] is False or (final is not None and str(final) != "")
 
 
-def _measure_capabilities(client, name: str, identifier: str) -> dict:
+def _measure_capabilities(client, name: str, identifier: str,
+                          group_names=()) -> dict:
     """``{"action": ...}`` for one deployment: measured, deferred, or gone."""
     from .client import (
         effort_probe,
@@ -1438,9 +1439,15 @@ def _measure_capabilities(client, name: str, identifier: str) -> dict:
         # deletion. The named route is stored only when attributed to this row.
         return {"non_chat": route, "reason": reason, "served": served_id}
     if not ok:
-        # A 404 is a withdrawal (the provider stopped serving it); anything else
-        # is a rate limit or an outage, which says nothing about capabilities.
-        return {"remove": reason == "unavailable_404", "reason": reason}
+        if reason != "unavailable_404":
+            return {"remove": False, "reason": reason}
+        if identifier in set(group_names or ()):
+            return {"remove": False, "reason": "unconfirmed_404"}
+        for _ in range(2):
+            _, pinned_reason, _, _ = probe_chat_refusal(client, identifier)
+            if pinned_reason != "unavailable_404":
+                return {"remove": False, "reason": "unconfirmed_404"}
+        return {"remove": True, "reason": reason}
     effort = effort_probe(client, name)
     measured: dict = {
         "levels": effort["levels"],
@@ -1555,7 +1562,9 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
     does not register it again only to delete it again.
     """
     results = []
-    for name, row in _capability_rows(client, names, limit).items():
+    rows = _capability_rows(client, names, limit)
+    group_names = set(rows)
+    for name, row in rows.items():
         if not _well_formed(row) or _never_probe(row):
             # A complexity router marker (auto_router/...) is not a callable
             # deployment, so probing it POSTs /v1/embeddings to a name
@@ -1564,7 +1573,7 @@ def probe_new_deployments(client, names, limit: int | None = None, *,
         identifier = _chat_identifier(row)
         if not identifier:
             continue
-        measured = _measure_capabilities(client, name, identifier)
+        measured = _measure_capabilities(client, name, identifier, group_names)
         if measured.get("remove"):
             entry = {"group": name, "deployment": str(identifier),
                      "reason": "discovery_404"}
