@@ -1722,12 +1722,34 @@ def _run_configured(args, settings: Settings) -> int:
     )
     lock_path.touch()
     with lock_path.open("r") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        # The five-minute watch tick skips when locked; the next tick is
+        # minutes away. The hourly catalogue sync is the only credential
+        # discovery pass, and a watch tick now runs longer than its
+        # cadence, so a single non-blocking attempt usually lands inside a
+        # tick and discovery silently skips the hour. It queues behind the
+        # tick instead, bounded so a wedged holder cannot pile up waiters.
+        wait = SYNC_CATALOGS_LOCK_WAIT_SECONDS if args.sync_catalogs else 0
+        if not acquire_refresh_lock(handle, wait):
             print(json.dumps({"skipped": "locked"}))
             return 0
         return _run_locked(args, settings)
+
+
+SYNC_CATALOGS_LOCK_WAIT_SECONDS = 1800
+
+
+def acquire_refresh_lock(handle, wait_seconds: float) -> bool:
+    """Take the refresh lock, polling until the wait budget runs out."""
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.5, remaining))
 
 
 def _run_locked(args, settings: Settings) -> int:
