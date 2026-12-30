@@ -1078,3 +1078,14 @@ sequence tiebreak the receipt contract does not carry.
   measured for the model mix that ran, not a subscription constant; a
   provider with no native deployment or a free account sharing the
   paid deployments records `worth_usd: null` with a reason, never 0.
+- Graded provider risk is shadow evidence, not an allocation input
+  (`provider_risk_shadow.py`, ADR 0037): every tick appends a candidate
+  Beta-smoothed quota-failure score per deployment to
+  `provider-risk-shadow.jsonl` beside the live binary rule, and nothing in
+  the role, tier, or fallback programs may read it until a later decision
+  on shadow evidence promotes it. Current exhaustion is a separate state,
+  never a probability of 0 or 1. Candidate exclusion is judged on the
+  failure-probability 95% upper bound, not the mean. A deployment with no
+  attempts is unmeasured, never strong. Prior strength comes from a nested
+  time split inside the window, never from rows after the evaluation
+  instant.
