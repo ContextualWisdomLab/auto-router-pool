@@ -78,3 +78,21 @@ both effects the model separates, and the shadow record now records them
 apart: task-type effects are the trait loadings, benchmark-type effects
 are the method-factor cross-loadings of the non-reference benchmarks.
 The legacy-to-new naming table is recorded with each shadow fit.
+
+## ESEM target rotation with residual correlations (2026-12-31 KST)
+
+The shadow record also fits an exploratory structural equation model
+(Marsh et al., 2010, 2014) on the same trait-by-benchmark rows as
+CTC(M-1).  Every indicator loads on every task-type factor; oblique
+target rotation drives non-target loadings toward zero without fixing
+them, and factor correlations are free.  Estimation identification is
+orthogonal factors with triangular anchor constraints, then target
+rotation with factor variances fixed to 1; the parameter count is the
+EFA count, not the rotated display count.  Declared indicator pairs
+carry residual correlations (correlated uniquenesses) for shared
+benchmark procedure beyond the factors: adjacent Terminal-Bench
+versions, HLE-Diamond with HLE (subset items), and the two instruction
+indicators.  Pairs are disjoint so each residual block stays positive
+definite.  ESEM and CTC(M-1) are compared by Vuong test on identical
+rows.  This remains shadow evidence: allocation and dimension floors
+do not read it.
