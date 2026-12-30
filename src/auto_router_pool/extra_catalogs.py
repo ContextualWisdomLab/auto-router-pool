@@ -2728,12 +2728,25 @@ def plan_credential_models(
         if (row.get("model_info") or {}).get("credential_auto_sync")
         != CREDENTIAL_OWNER
     }
+    # Name equality alone does not make this credential an operator-group
+    # server: an auto-synced row whose public name happens to match another
+    # credential's hand-registered group is still auto-synced. This
+    # credential serves the operator group only through its own hand row,
+    # or through an auto-synced sibling expansion of that exact group
+    # (owned model id equal to the group name, as sibling expansion writes).
     credential_operator_groups = {
         row["model_name"]
         for row in existing
         if (row.get("litellm_params") or {}).get("litellm_credential_name")
         == credential
         and row.get("model_name") in operator_groups
+        and (
+            (row.get("model_info") or {}).get("credential_auto_sync")
+            != CREDENTIAL_OWNER
+            or (row.get("model_info") or {}).get(
+                "credential_auto_sync_model_id"
+            ) == row.get("model_name")
+        )
     }
 
     def renamed_operator_family(public: str) -> bool:
@@ -2741,11 +2754,17 @@ def plan_credential_models(
 
         k-exaone against the operator's k-exaone_v2.5 on the same credential
         is the same upstream model under a second name, not a new model.
+        Only a version suffix (``_v2.5``, ``-v2``, ``_2.5``) is a rename:
+        a word suffix names a different model, so a hand-registered qwen
+        must not block discovery of qwen-max.
         """
         for group in credential_operator_groups:
             for shorter, longer in ((public, group), (group, public)):
-                if longer.startswith(shorter) and longer[len(shorter):][:1] in (
-                    "_", "-", ".",
+                if not longer.startswith(shorter):
+                    continue
+                suffix = longer[len(shorter):]
+                if suffix[:1] in ("_", "-", ".") and re.fullmatch(
+                    r"v\d+(?:\.\d+)*|\d+\.\d+(?:\.\d+)*", suffix[1:],
                 ):
                     return True
         return False

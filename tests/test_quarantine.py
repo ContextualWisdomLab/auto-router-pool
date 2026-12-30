@@ -2962,6 +2962,47 @@ class VerifyDeploymentsTest(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         self.assertNotIn(("POST", "/model/block", {"model_id": "dep-1"}), client.calls)
 
+    def test_each_recovery_gets_its_own_readback_retry_schedule(self):
+        """An earlier recovery exhausting its delays must not re-block the next.
+
+        The first deployment never converges and consumes the whole retry
+        schedule; the second is healthy behind one stale readback and must
+        still get its own retries instead of a single stale read.
+        """
+        rows = [
+            self._structure_row("a-model", "dep-a", blocked=True,
+                                markers={quarantine.STRUCTURE_MARKER: True}),
+            self._structure_row("b-model", "dep-b", blocked=True,
+                                markers={quarantine.STRUCTURE_MARKER: True}),
+        ]
+        client = FakeClient()
+        client.base = "http://gateway"
+        reads = {"count": 0}
+
+        def get(path, timeout=None):
+            reads["count"] += 1
+            # dep-a: initial read plus one per delay, all stale.
+            # dep-b: one stale read, then the converged row.
+            if reads["count"] <= len(quarantine.READBACK_DELAYS) + 2:
+                dep = "dep-a" if reads["count"] <= len(quarantine.READBACK_DELAYS) + 1 else "dep-b"
+                return {"data": [{"model_name": "x", "model_info": {
+                    "id": dep, "blocked": True,
+                    quarantine.STRUCTURE_MARKER: True}}]}
+            return {"data": [{"model_name": "b-model", "model_info": {
+                "id": "dep-b", "blocked": False,
+                quarantine.STRUCTURE_MARKER: False}}]}
+
+        client.get = get
+        with mock.patch.object(quarantine.time, "sleep"):
+            actions = quarantine.verify_deployments(
+                client, rows, ["a-model", "b-model"],
+                lambda mid: ("ok", None), apply=True, operator_bans=set())
+        by_model = {a["model"]: a for a in actions}
+        self.assertEqual(by_model["a-model"]["action"], "failed")
+        self.assertEqual(by_model["b-model"]["action"], "cleared")
+        self.assertNotIn(
+            ("POST", "/model/block", {"model_id": "dep-b"}), client.calls)
+
     def test_healthy_deployment_without_manual_markers_is_unblocked(self):
         """Healthy deployment with structure marker and no manual block is unblocked."""
         rows = [
@@ -4104,8 +4145,6 @@ class ObserveQuarantineOwnershipMarkersTest(unittest.TestCase):
         self.assertFalse(rows[1]["model_info"].get("blocked"))
         self.assertNotIn(quarantine.MARKER, rows[1]["model_info"])
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 
@@ -4194,3 +4233,7 @@ class OperatorGroupGuardTest(unittest.TestCase):
         self.assertNotIn("dep-manual", blocked)
         self.assertNotIn("dep-sibling", blocked)
         self.assertEqual(quarantine._billing_class(rows[0]), "free")
+
+
+if __name__ == "__main__":
+    unittest.main()

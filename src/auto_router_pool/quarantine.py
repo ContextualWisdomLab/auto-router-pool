@@ -570,7 +570,6 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
 
     simulated_blocks: set[str] = set()
     simulated_recoveries: set[str] = set()
-    retry_delays = iter(READBACK_DELAYS)
     block_owners = (
         MARKER, TRIAGE_MARKER, BUDGET_MARKER, LIVE_FAILURE_MARKER,
         CLIPROXY_MANUAL_BLOCK, "auto_pool_manual_block",
@@ -667,10 +666,11 @@ def verify_deployments(client, rows: list[dict], names, health, apply: bool = Fa
                         )
                         if verified or attempt >= len(delays):
                             break
-                        delay = next(retry_delays, None)
-                        if delay is None:
-                            break
-                        time.sleep(delay)
+                        # Each recovery gets the full schedule: sharing
+                        # one iterator let an earlier recovery exhaust the
+                        # delays and re-block a later healthy deployment
+                        # on a single stale readback.
+                        time.sleep(delays[attempt])
                     if not verified:
                         rollback = client.post("/model/block", {"model_id": deployment})
                         rollback_error = rollback.get("error_status")

@@ -2418,8 +2418,6 @@ class BannedProviderRegistrationTest(unittest.TestCase):
         self.assertEqual(replan, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class OperatorGroupCredentialSyncTest(unittest.TestCase):
@@ -2481,3 +2479,64 @@ class OperatorGroupCredentialSyncTest(unittest.TestCase):
             [{"id": "some-model", "mode": "chat"}], self._existing(),
         )
         self.assertEqual([action for action, _ in planned], ["create"])
+
+    def test_auto_row_sharing_another_credentials_operator_name_is_not_operator(self):
+        # This credential's auto-synced row is named acme_v2 only because its
+        # upstream id is vendor/acme_v2; another credential hand-registered
+        # acme_v2. Name equality alone must not turn the auto row into an
+        # operator group and block discovery on this credential.
+        existing = [
+            {
+                "model_name": "acme_v2",
+                "litellm_params": {
+                    "model": "openai/acme_v2",
+                    "litellm_credential_name": "other",
+                },
+                "model_info": {"id": "dep-hand", "mode": "chat", "is_free": True},
+            },
+            {
+                "model_name": "acme_v2",
+                "litellm_params": {
+                    "model": "openai/vendor/acme_v2",
+                    "litellm_credential_name": "mine",
+                },
+                "model_info": {
+                    "id": "dep-auto", "mode": "chat", "is_free": True,
+                    "credential_auto_sync": "credential-auto-sync-v1",
+                    "credential_auto_sync_source": "mine",
+                    "credential_auto_sync_model_id": "vendor/acme_v2",
+                },
+            },
+        ]
+        planned = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "acme", "mode": "chat"}], existing,
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "acme")],
+        )
+
+    def test_word_suffix_is_a_different_model_not_a_rename(self):
+        # A hand-registered qwen must not block qwen-max: only a version
+        # suffix (k-exaone against k-exaone_v2.5 above) is a renamed shadow.
+        existing = [{
+            "model_name": "qwen",
+            "litellm_params": {
+                "model": "openai/qwen",
+                "litellm_credential_name": "mine",
+            },
+            "model_info": {"id": "dep-hand", "mode": "chat", "is_free": True},
+        }]
+        planned = extra.plan_credential_models(
+            "mine", "OpenAI", "https://example.test/v1",
+            [{"id": "qwen-max", "mode": "chat"}], existing,
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "qwen-max")],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
