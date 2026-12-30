@@ -980,8 +980,16 @@ def main(argv=None) -> int:
     loaded, _ = _read_state("auto-pool-base-models.json")
     base_models = {str(k): str(v) for k, v in loaded.items()}
     reference = linking.aa_reference(aa_cache)
+    # Fixed reference population: a composite-less AA model's linked value
+    # is derived from the population pinned in the evidence file, so cache
+    # growth cannot move it (linking.py). No pin falls back to the live
+    # cache, as a malformed pin does for external evidence.
+    pinned_reference, pinned_distributions = linking.load_pinned_population(
+        evidence_home / linking.EVIDENCE_FILENAME)
     evidence = linking.merge_evidence(
-        linking.aa_evidence(rows, aa_cache, base_models),
+        linking.aa_evidence(rows, aa_cache, base_models,
+                            fixed_reference=pinned_reference,
+                            fixed_distributions=pinned_distributions),
         linking.load_external_evidence(
             evidence_home / linking.EVIDENCE_FILENAME, reference),
     )
