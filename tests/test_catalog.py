@@ -1928,6 +1928,23 @@ class RouterMarkerProbeTest(unittest.TestCase):
         self.assertEqual([record["model"] for record in records], ["real"])
         self.assertEqual(set(self.posted_models(gateway)), {"real"})
 
+    def test_a_malformed_registry_answer_does_not_crash_the_probe(self):
+        # An exception-propagating client surfaces malformed registry JSON
+        # as JSONDecodeError, and a registry row need not be an object.
+        # Either is no evidence about any deployment: probe nothing (or
+        # only the well-formed rows), never abort the run.
+        class BadJson(FakeClient):
+            def get(self, path, timeout=None):
+                raise json.JSONDecodeError("bad", "x", 0)
+
+        self.assertEqual(
+            catalog.probe_new_deployments(BadJson(), ["new"]), [])
+
+        real = self.row("real", "id-real", model="openai/real")
+        gateway = self.gateway(["oops", 42, None, real])
+        records = catalog.probe_new_deployments(gateway, ["real"])
+        self.assertEqual([record["model"] for record in records], ["real"])
+
 
 
 if __name__ == "__main__":

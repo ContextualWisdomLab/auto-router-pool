@@ -1179,6 +1179,26 @@ class ReplaceRetiredInTiersTest(unittest.TestCase):
                 self.assertEqual(plan[tiers.T_CODE], [("new", "medium")] if allowed else [])
                 self.assertEqual(receipts[0]["action"], "replaced" if allowed else "dropped")
 
+    def test_replacement_key_alone_restores_previous_entry_for_replacement(self):
+        # The expired report (replacements) and the retired-now set are
+        # read separately, so a replacement key need not appear in
+        # retired_models. Its previous tier entry must still be restored
+        # into the current map, or the successor is never attempted and
+        # no gap names the loss.
+        gaps = []
+        plan = tiers.routers(
+            "p", "m", "b", "r", replacements={"old": "new"},
+            previous_tiers={"auto": {tiers.T_CHAT: [("old", "medium")]}},
+            mix={"in": 1, "out": 1}, gaps=gaps,
+        )
+        self.assertNotIn(
+            "old", [name for name, _ in plan["auto"].get(tiers.T_CHAT, [])])
+        self.assertTrue(any(
+            gap.get("reason") == "retirement_replacement"
+            and gap.get("retired") == "old"
+            for gap in gaps
+        ), gaps)
+
     def test_previous_unreachable_media_tier_stays_withheld(self):
         plan = tiers.routers(
             "p", "m", "b", "r", retired_models={"old"},
