@@ -4,8 +4,9 @@ Shadow evidence only.  Nothing in this module decides routing, tier floors, or
 allocation; it records what a measurement model says about equated dimension
 indices so the operating rules can be judged against it later.
 
-Model: y = nu + Lambda eta + epsilon, eta ~ N(0, Phi), epsilon ~ N(0, Psi)
-with Psi diagonal.  Identification is std.lv (factor variances fixed to 1,
+Model: y = nu + Lambda eta + epsilon, eta ~ N(0, Phi), epsilon ~ N(0, Psi).
+Psi is diagonal unless selected indicator residual correlations are
+declared.  Identification is std.lv (factor variances fixed to 1,
 factor means fixed to 0, all loadings free) except a single-indicator factor,
 whose loading is fixed to 1 and whose residual variance is fixed to the
 caller-supplied value (0 by default): with one indicator the loading and the
@@ -157,6 +158,14 @@ class FactorFit:
     # Posterior factor scores per row: factor -> (mean, sd).
     factor_scores: tuple[dict[str, tuple[float, float]], ...] = field(repr=False)
     residual_correlations: dict[str, float] = field(default_factory=dict)
+    # Estimated Psi off-diagonal correlations for declared indicator pairs.
+    # ``residual_correlations`` above is the observed-minus-implied
+    # correlation discrepancy; keeping the two apart prevents a diagnostic
+    # from being read as a model parameter.
+    estimated_residual_correlations: dict[str, float] = field(default_factory=dict)
+    estimated_residual_correlation_ses: dict[str, float | None] = field(
+        default_factory=dict)
+    rotation: dict = field(default_factory=dict)
     # Per-observation scores and expected information, for Vuong's variance
     # test (Merkle, You, & Preacher, 2016).
     observation_scores: tuple[tuple[float, ...], ...] = field(default=(), repr=False)
@@ -209,6 +218,11 @@ class FactorFit:
             "software": self.software,
             "converged": self.converged,
             "residual_correlations": self.residual_correlations,
+            "estimated_residual_correlations": (
+                self.estimated_residual_correlations),
+            "estimated_residual_correlation_ses": (
+                self.estimated_residual_correlation_ses),
+            "rotation": self.rotation,
         }
 
 
@@ -254,12 +268,37 @@ def _row_log_likelihoods(data, mu, sigma, patterns) -> np.ndarray:
     return out
 
 
+def _validate_residual_pairs(pairs, indicators):
+    """Declared residual-correlation pairs, disjoint by construction.
+
+    Disjoint pairs keep each 2x2 Psi block positive definite for any
+    correlation in (-1, 1).  Overlapping pairs would need a joint
+    positive-definiteness constraint the atanh parameterisation alone does
+    not supply, so they are refused instead of fitted into a Psi that is
+    not a covariance matrix.
+    """
+    out = []
+    seen = set()
+    for pair in pairs:
+        if len(pair) != 2:
+            raise FactorModelError(f"residual_pair_not_a_pair:{pair}")
+        a, b = pair
+        if a == b or a not in indicators or b not in indicators:
+            raise FactorModelError(f"residual_pair_unknown_indicator:{a}|{b}")
+        if a in seen or b in seen:
+            raise FactorModelError(f"residual_pair_overlaps:{a}|{b}")
+        seen.update((a, b))
+        out.append((a, b))
+    return tuple(out)
+
+
 class _Spec:
     """Parameter packing for one confirmatory model."""
 
     def __init__(self, model: Mapping[str, Sequence[str]], single_residual: float,
                  cross_loadings: Mapping[str, Sequence[str]] | None = None,
-                 fixed_correlations: Mapping[tuple[str, str], float] | None = None):
+                 fixed_correlations: Mapping[tuple[str, str], float] | None = None,
+                 residual_correlations: Sequence[tuple[str, str]] | None = None):
         self.factors = tuple(model)
         self.indicator_factor: dict[str, str] = {}
         for factor, indicators in model.items():
@@ -284,6 +323,8 @@ class _Spec:
                 if factor == self.indicator_factor[name]:
                     raise FactorModelError(f"cross_loading_on_own_factor:{name}")
             self.cross[name] = tuple(extra)
+        self.residual_pairs = _validate_residual_pairs(
+            residual_correlations or (), self.indicator_factor)
         self.fixed_correlations = {
             tuple(sorted(pair)): float(value)
             for pair, value in (fixed_correlations or {}).items()
@@ -314,6 +355,8 @@ class _Spec:
                 if tuple(sorted((self.factors[a], self.factors[b]))) in self.fixed_correlations:
                     continue
                 self.names.append(f"factor_correlation:{self.factors[a]}|{self.factors[b]}")
+        for a, b in self.residual_pairs:
+            self.names.append(f"residual_correlation:{a}|{b}")
 
     def unpack(self, theta: np.ndarray):
         p, q = len(self.indicators), len(self.factors)
@@ -348,9 +391,20 @@ class _Spec:
                 phi[a, b] = phi[b, a] = rho
         return lam, nu, psi, phi
 
+    def psi_matrix(self, theta: np.ndarray, psi: np.ndarray) -> np.ndarray:
+        out = np.diag(psi)
+        pos = {name: i for i, name in enumerate(self.names)}
+        for a, b in self.residual_pairs:
+            rho = math.tanh(theta[pos[f"residual_correlation:{a}|{b}"]])
+            cov = rho * math.sqrt(psi[self.indicators.index(a)]
+                                  * psi[self.indicators.index(b)])
+            out[self.indicators.index(a), self.indicators.index(b)] = cov
+            out[self.indicators.index(b), self.indicators.index(a)] = cov
+        return out
+
     def implied(self, theta: np.ndarray):
         lam, nu, psi, phi = self.unpack(theta)
-        return nu, lam @ phi @ lam.T + np.diag(psi)
+        return nu, lam @ phi @ lam.T + self.psi_matrix(theta, psi)
 
 
 def _jacobian(spec: "_Spec", theta: np.ndarray):
@@ -370,8 +424,84 @@ def _jacobian(spec: "_Spec", theta: np.ndarray):
     return mu0, sigma0, dmu, dsigma
 
 
+def _analytic_score(spec, theta, data, patterns, mu, sigma):
+    """Score by parameter kind; avoids a numeric Jacobian per iteration."""
+    lam, nu, psi, phi = spec.unpack(theta)
+    psi_mat = spec.psi_matrix(theta, psi)
+    meta = getattr(spec, "_score_meta", None)
+    if meta is None:
+        pos = {name: i for i, name in enumerate(spec.names)}
+        ind = {name: i for i, name in enumerate(spec.indicators)}
+        fac = {name: i for i, name in enumerate(spec.factors)}
+        loading = []
+        for name, i in pos.items():
+            kind, _, rest = name.partition(":")
+            if kind in ("loading", "cross_loading"):
+                if "|" in rest:
+                    indicator, factor = rest.split("|")
+                else:
+                    indicator, factor = rest, spec.indicator_factor[rest]
+                loading.append((i, ind[indicator], fac[factor]))
+        meta = {
+            "loading_pos": np.array([x[0] for x in loading], int),
+            "loading_j": np.array([x[1] for x in loading], int),
+            "loading_k": np.array([x[2] for x in loading], int),
+            "intercept_pos": np.array(
+                [pos[f"intercept:{n}"] for n in spec.indicators], int),
+            "log_residual_pos": np.array(
+                [pos.get(f"log_residual:{n}", -1) for n in spec.indicators],
+                int),
+            "residual_pairs": [
+                (pos[f"residual_correlation:{a}|{b}"], ind[a], ind[b])
+                for a, b in spec.residual_pairs],
+            "factor_pairs": [
+                (i, fac[name.partition(":")[2].split("|")[0]],
+                 fac[name.partition(":")[2].split("|")[1]])
+                for name, i in pos.items()
+                if name.startswith("factor_correlation:")],
+        }
+        spec._score_meta = meta
+    score = np.zeros(len(theta))
+    lam_phi = lam @ phi
+    for rows_idx, cols in patterns:
+        block = data[np.ix_(rows_idx, cols)] - mu[cols]
+        sub = sigma[np.ix_(cols, cols)]
+        inv = np.linalg.inv(sub)
+        g_mu = np.zeros(len(spec.indicators))
+        g_mu[cols] = inv @ block.sum(axis=0)
+        grad_sigma = 0.5 * inv @ (
+            block.T @ block - len(rows_idx) * sub) @ inv
+        g_sigma = np.zeros((len(spec.indicators), len(spec.indicators)))
+        g_sigma[np.ix_(cols, cols)] = grad_sigma
+        loading_grad = 2.0 * (g_sigma @ lam_phi)
+        score[meta["loading_pos"]] += loading_grad[
+            meta["loading_j"], meta["loading_k"]]
+        score[meta["intercept_pos"]] += g_mu
+        log_grad = np.diag(g_sigma) * psi
+        for _, ja, jb in meta["residual_pairs"]:
+            log_grad[ja] += g_sigma[ja, jb] * psi_mat[ja, jb]
+            log_grad[jb] += g_sigma[jb, ja] * psi_mat[jb, ja]
+        valid = meta["log_residual_pos"] >= 0
+        score[meta["log_residual_pos"][valid]] += log_grad[valid]
+        for i, ja, jb in meta["residual_pairs"]:
+            rho = math.tanh(theta[i])
+            score[i] += (2.0 * g_sigma[ja, jb] * (1 - rho ** 2)
+                         * math.sqrt(psi[ja] * psi[jb]))
+        if meta["factor_pairs"]:
+            factor_grad = 2.0 * (lam.T @ g_sigma @ lam)
+            for i, a, b in meta["factor_pairs"]:
+                rho = math.tanh(theta[i])
+                score[i] += (1 - rho ** 2) * factor_grad[a, b]
+    return score
+
 def _score_and_information(spec, theta, data, patterns, *, information_needed=True):
     """Log-likelihood, score, and expected Fisher information at theta."""
+    if not information_needed:
+        mu, sigma = spec.implied(theta)
+        ll = float(_row_log_likelihoods(data, mu, sigma, patterns).sum())
+        if not math.isfinite(ll):
+            return ll, np.zeros(len(theta)), np.zeros((len(theta),) * 2)
+        return ll, _analytic_score(spec, theta, data, patterns, mu, sigma), None
     mu, sigma, dmu, dsigma = _jacobian(spec, theta)
     k = len(theta)
     ll = float(_row_log_likelihoods(data, mu, sigma, patterns).sum())
@@ -406,7 +536,7 @@ def _fit_spec(spec, data, patterns, theta0):
         return -ll, -score
 
     result = minimize(objective, theta0, jac=True, method="BFGS",
-                      options={"maxiter": 500, "gtol": 1e-7})
+                      options={"maxiter": 300, "gtol": 1e-7})
     return result.x, -float(result.fun), bool(result.success)
 
 
@@ -556,13 +686,20 @@ def fit_factor_model(
     single_indicator_residual: float = 0.0,
     cross_loadings: Mapping[str, Sequence[str]] | None = None,
     fixed_correlations: Mapping[tuple[str, str], float] | None = None,
+    residual_correlations: Sequence[tuple[str, str]] | None = None,
 ) -> FactorFit:
     """Fit a confirmatory factor model by FIML and return coefficients + fit."""
+    spec = _Spec(model, single_indicator_residual, cross_loadings,
+                 fixed_correlations, residual_correlations)
+    return _fit_with_spec(rows, spec, missing_mechanism=missing_mechanism)
+
+
+def _fit_with_spec(rows, spec, *, missing_mechanism="MAR",
+                   identification=None, rotate=None) -> FactorFit:
     if missing_mechanism not in MISSING_MECHANISMS:
         raise FactorModelError(f"unknown_missing_mechanism:{missing_mechanism}")
     if not rows:
         raise FactorModelError("no_rows")
-    spec = _Spec(model, single_indicator_residual, cross_loadings, fixed_correlations)
     data = _matrix(rows, spec.indicators)
     if np.isnan(data).all(axis=0).any():
         empty = spec.indicators[int(np.argmax(np.isnan(data).all(axis=0)))]
@@ -583,6 +720,8 @@ def fit_factor_model(
             theta0.append(float(means[j]))
         elif kind == "log_residual":
             theta0.append(math.log(0.36 * variances[j]))
+        elif kind == "residual_correlation":
+            theta0.append(0.0)
         else:
             theta0.append(math.atanh(0.5))
     # Multi-start over the cross-loading scale: with a method factor the
@@ -593,10 +732,57 @@ def fit_factor_model(
     # indicator SD and keeping the best log-likelihood removes that
     # artefact; the trait-only start is the nested model itself.
     starts = []
-    for cross_scale in (0.0, 0.3, 0.8):
+    esem = getattr(spec, "target_factor", None)
+    if esem:
+        # Start from a target-structured loading matrix with correlated
+        # factors, transformed into the orthogonal triangular-anchor
+        # parameterisation.  Starting cross-loadings at zero in the
+        # unrotated parameterisation is not a target-structured start:
+        # the anchor constraints make those zeros substantive-looking and
+        # the optimiser falls into boundary local optima.
+        sd = np.sqrt(variances)
+        for cross_scale, factor_corr in ((0.0, 0.5), (0.1, 0.5),
+                                         (0.0, 0.9), (0.2, 0.3)):
+            lam0 = np.full((len(spec.indicators), len(spec.factors)),
+                           cross_scale)
+            for j, name in enumerate(spec.indicators):
+                lam0[j, spec.factors.index(esem[name])] = 0.8
+            lam0 = lam0 * sd[:, None]
+            phi0 = np.full((len(spec.factors), len(spec.factors)),
+                           factor_corr)
+            np.fill_diagonal(phi0, 1.0)
+            lam_unrot = lam0 @ np.linalg.cholesky(phi0).T
+            anchor_rows = [spec.indicators.index(spec.anchors[f])
+                           for f in spec.factors]
+            # Orthogonal Q making the anchor submatrix upper triangular
+            # (RQ decomposition via QR of the reversed transpose).
+            flip = np.eye(len(spec.factors))[::-1]
+            q_mat, _ = np.linalg.qr(
+                flip @ lam_unrot[anchor_rows].T @ flip)
+            q_mat = flip @ q_mat.T @ flip
+            lam_start = lam_unrot @ q_mat
+            start = []
+            for name, value in zip(spec.names, theta0):
+                if name.startswith("loading:"):
+                    indicator, _, factor = name.partition(":")[2].partition("|")
+                    start.append(float(lam_start[
+                        spec.indicators.index(indicator),
+                        spec.factors.index(factor)]))
+                elif name.startswith("residual_correlation:"):
+                    start.append(math.atanh(0.3) if cross_scale == 0.0
+                                 else 0.0)
+                else:
+                    start.append(value)
+            starts.append(np.asarray(start, float))
+    cross_scales = () if esem else (0.0, 0.3, 0.8)
+    for cross_scale in cross_scales:
         start = []
         for name, value in zip(spec.names, theta0):
-            if name.startswith("cross_loading:"):
+            is_cross = name.startswith("cross_loading:")
+            if esem and name.startswith("loading:"):
+                indicator, _, factor = name.partition(":")[2].partition("|")
+                is_cross = factor != esem[indicator]
+            if is_cross:
                 base = name.partition(":")[2].split("|")[0]
                 start.append(cross_scale * math.sqrt(
                     variances[spec.indicators.index(base)]))
@@ -607,6 +793,9 @@ def fit_factor_model(
         (_fit_spec(spec, data, patterns, start) for start in starts),
         key=lambda fitted: fitted[1])
     lam, nu, psi, phi = spec.unpack(theta)
+    rotation = {}
+    if rotate is not None:
+        lam, phi, rotation = rotate(lam)
     mu, sigma = spec.implied(theta)
     row_ll = _row_log_likelihoods(data, mu, sigma, patterns)
 
@@ -627,6 +816,9 @@ def fit_factor_model(
         residual = float(psi[j])
         total_var = float(sigma[j, j])
         fixed = None
+        if rotation:
+            fixed = ("target loading (target rotation; loading SE not "
+                     "estimated)")
         if factor in spec.single:
             fixed = (
                 f"single indicator: loading fixed to 1, residual variance "
@@ -636,7 +828,8 @@ def fit_factor_model(
             indicator=name,
             factor=factor,
             loading=loading,
-            loading_se=se_by_name.get(f"loading:{name}"),
+            loading_se=(None if rotation else
+                        se_by_name.get(f"loading:{name}")),
             standardized_loading=loading / math.sqrt(total_var) if total_var > 0 else 0.0,
             intercept=float(nu[j]),
             intercept_se=se_by_name.get(f"intercept:{name}"),
@@ -658,7 +851,8 @@ def fit_factor_model(
                 indicator=name,
                 factor=extra,
                 loading=cross_loading,
-                loading_se=se_by_name.get(f"cross_loading:{name}|{extra}"),
+                loading_se=(None if rotation else
+                            se_by_name.get(f"cross_loading:{name}|{extra}")),
                 standardized_loading=(
                     cross_loading / math.sqrt(sigma[j, j])
                     if sigma[j, j] > 0 else 0.0),
@@ -668,8 +862,12 @@ def fit_factor_model(
                 residual_variance_se=None,
                 observed=int(np.sum(~np.isnan(data[:, j]))),
                 missing=int(np.sum(np.isnan(data[:, j]))),
-                fixed="cross-loading (method factor)" if extra not in spec.single
-                else "single cross-loading: fixed to 1 (assumption, not estimated)",
+                fixed=("cross-loading (target rotation; loading SE not "
+                       "estimated)" if rotation else
+                       "cross-loading (method factor)"
+                       if extra not in spec.single else
+                       "single cross-loading: fixed to 1 "
+                       "(assumption, not estimated)"),
             ))
 
     # Fit indices against the saturated and independence models, both FIML.
@@ -761,7 +959,7 @@ def fit_factor_model(
         n=n,
         missing_mechanism=missing_mechanism,
         missing_mechanism_basis=basis,
-        identification=(
+        identification=identification or (
             "std.lv: factor variances fixed to 1, factor means fixed to 0, "
             "all loadings free"
             + ("; single-indicator factors have loading fixed to 1 and "
@@ -774,6 +972,20 @@ def fit_factor_model(
         observation_log_likelihoods=tuple(float(v) for v in row_ll),
         factor_scores=tuple(scores),
         residual_correlations=_residual_correlations(data, sigma, spec.indicators),
+        estimated_residual_correlations={
+            f"{a}|{b}": float(math.tanh(theta[spec.names.index(
+                f"residual_correlation:{a}|{b}")]))
+            for a, b in spec.residual_pairs
+        },
+        estimated_residual_correlation_ses={
+            f"{a}|{b}": (
+                (1 - math.tanh(theta[spec.names.index(
+                    f"residual_correlation:{a}|{b}")]) ** 2)
+                * se_by_name[f"residual_correlation:{a}|{b}"]
+                if f"residual_correlation:{a}|{b}" in se_by_name else None)
+            for a, b in spec.residual_pairs
+        },
+        rotation=rotation,
         observation_scores=tuple(
             tuple(float(v) for v in row)
             for row in _observation_scores(spec, theta, data, patterns)),
@@ -782,6 +994,223 @@ def fit_factor_model(
             for row in _score_and_information(spec, theta, data, patterns)[2]),
     )
 
+
+
+class _EsemSpec:
+    """Unrotated ESEM identification: orthogonal factors, triangular anchors.
+
+    Every indicator loads on every factor.  In the estimation
+    parameterisation the factors are orthogonal and, for one anchor
+    indicator per factor, loadings on later factors are fixed to zero.
+    Those q(q-1)/2 constraints are the rotational identification; they are
+    not substantive zero cross-loadings.  The fitted loadings are then
+    target-rotated (oblique), which leaves the likelihood, fit indices,
+    and residual correlations unchanged while making the factor
+    correlations and cross-loadings interpretable against the target
+    structure (Marsh et al., 2010, 2014).
+    """
+
+    def __init__(self, target, factors, residual_correlations):
+        self.target_factor = dict(target)
+        self.factors = tuple(factors)
+        self.indicators = tuple(self.target_factor)
+        self.indicator_factor = dict(self.target_factor)
+        self.cross = {
+            name: tuple(f for f in self.factors if f != factor)
+            for name, factor in self.target_factor.items()
+        }
+        self.single = set()
+        self.single_residual = 0.0
+        self.residual_pairs = _validate_residual_pairs(
+            residual_correlations or (), self.indicator_factor)
+        self.anchors = {}
+        for factor in self.factors:
+            self.anchors[factor] = next(
+                name for name, target_factor in self.target_factor.items()
+                if target_factor == factor)
+        self.fixed_zero = set()
+        for i, factor in enumerate(self.factors):
+            anchor = self.anchors[factor]
+            for later in self.factors[i + 1:]:
+                self.fixed_zero.add((anchor, later))
+        self.names = []
+        for name in self.indicators:
+            for factor in self.factors:
+                if (name, factor) not in self.fixed_zero:
+                    self.names.append(f"loading:{name}|{factor}")
+        for name in self.indicators:
+            self.names.append(f"intercept:{name}")
+        for name in self.indicators:
+            self.names.append(f"log_residual:{name}")
+        for a, b in self.residual_pairs:
+            self.names.append(f"residual_correlation:{a}|{b}")
+
+    def unpack(self, theta):
+        p, q = len(self.indicators), len(self.factors)
+        lam = np.zeros((p, q)); nu = np.zeros(p); psi = np.zeros(p)
+        pos = {name: i for i, name in enumerate(self.names)}
+        for j, name in enumerate(self.indicators):
+            for k, factor in enumerate(self.factors):
+                key = f"loading:{name}|{factor}"
+                if key in pos:
+                    lam[j, k] = theta[pos[key]]
+            nu[j] = theta[pos[f"intercept:{name}"]]
+            psi[j] = math.exp(theta[pos[f"log_residual:{name}"]])
+        return lam, nu, psi, np.eye(q)
+
+    def psi_matrix(self, theta, psi):
+        out = np.diag(psi)
+        pos = {name: i for i, name in enumerate(self.names)}
+        for a, b in self.residual_pairs:
+            rho = math.tanh(theta[pos[f"residual_correlation:{a}|{b}"]])
+            cov = rho * math.sqrt(psi[self.indicators.index(a)]
+                                  * psi[self.indicators.index(b)])
+            out[self.indicators.index(a), self.indicators.index(b)] = cov
+            out[self.indicators.index(b), self.indicators.index(a)] = cov
+        return out
+
+    def implied(self, theta):
+        lam, nu, psi, _ = self.unpack(theta)
+        return nu, lam @ lam.T + self.psi_matrix(theta, psi)
+
+
+def _target_rotate(lam, target_index, indicator_sd=None):
+    """Oblique target rotation: cross-loadings toward zero, factor var 1.
+
+    With B row-normalised, rotated loadings are Lambda B^-1 and factor
+    covariance is B B', whose diagonal is exactly 1.  The implied
+    covariance is unchanged: Lambda B^-1 (B B') B^-T Lambda' =
+    Lambda Lambda'.  The criterion is the sum of squared non-target
+    loadings (partially specified target; target loadings are free),
+    standardised by indicator SD so a high-variance indicator does not
+    dominate the rotation.  Parameterising B rather than penalising the
+    constraint keeps the
+    factor variances at 1 by construction, not approximately.
+    """
+    p, q = lam.shape
+    cross_mask = np.ones((p, q), bool)
+    for j, k in enumerate(target_index):
+        cross_mask[j, k] = False
+
+    def rotated_from(flat):
+        b = flat.reshape(q, q)
+        norms = np.linalg.norm(b, axis=1, keepdims=True)
+        if np.any(norms == 0):
+            return None, None
+        b = b / norms
+        try:
+            rotated = lam @ np.linalg.inv(b)
+        except np.linalg.LinAlgError:
+            return None, None
+        return rotated, b
+
+    def criterion(flat):
+        rotated, _ = rotated_from(flat)
+        if rotated is None or not np.all(np.isfinite(rotated)):
+            return 1e100
+        scale = (np.ones(p) if indicator_sd is None
+                 else np.maximum(indicator_sd, 1e-12))
+        return float(np.sum((rotated / scale[:, None])[cross_mask] ** 2))
+
+    target_matrix = np.zeros((p, q))
+    for j, k in enumerate(target_index):
+        target_matrix[j, k] = 0.8
+    starts = [np.eye(q)]
+    try:
+        a = np.linalg.lstsq(lam, target_matrix, rcond=None)[0]
+        starts.append(np.linalg.inv(a))
+    except np.linalg.LinAlgError:
+        pass
+    rng = np.random.default_rng(20261231)
+    for _ in range(8):
+        starts.append(np.eye(q) + 0.5 * rng.normal(size=(q, q)))
+    best = None
+    for start in starts:
+        result = minimize(criterion, start.ravel(), method="BFGS",
+                          options={"maxiter": 1000, "gtol": 1e-10})
+        if best is None or result.fun < best.fun:
+            best = result
+    rotated, b = rotated_from(best.x)
+    if rotated is None:
+        raise FactorModelError("target_rotation_failed")
+    phi = b @ b.T
+    # Reflect each factor so its target loadings sum positive.
+    for k in range(q):
+        own = [rotated[j, k] for j in range(p) if target_index[j] == k]
+        if own and sum(own) < 0:
+            rotated[:, k] *= -1
+            phi[k, :] *= -1
+            phi[:, k] *= -1
+    info = {
+        "method": "oblique target rotation (partially specified target)",
+        "criterion": "sum of squared standardised non-target loadings",
+        "criterion_value": float(np.sum(
+            (rotated / (np.ones(p) if indicator_sd is None else
+                        np.maximum(indicator_sd, 1e-12))[:, None]
+             )[cross_mask] ** 2)),
+        "factor_variance_constraint_max_error": float(
+            np.max(np.abs(np.diag(phi) - 1.0))),
+    }
+    return rotated, phi, info
+
+def fit_esem_model(
+    rows: Sequence[Mapping[str, object]],
+    target: Mapping[str, str],
+    *,
+    factors: Sequence[str] | None = None,
+    residual_correlations: Sequence[tuple[str, str]] | None = None,
+    missing_mechanism: str = "MAR",
+) -> FactorFit:
+    """Fit an ESEM measurement model by FIML with target rotation.
+
+    ``target`` maps each indicator to its target factor.  All indicators
+    load on all factors; target rotation drives non-target loadings toward
+    zero without fixing them, and factor correlations are free (Marsh et
+    al., 2010, 2014).  Declared residual-correlation pairs estimate
+    correlated uniquenesses for indicators sharing a procedure bundle
+    beyond the factors.  Identification is by orthogonal estimation with
+    triangular anchor constraints, then oblique target rotation; the
+    parameter count is the EFA count, not the rotated display count.
+    """
+    factor_order = tuple(factors or dict.fromkeys(target.values()))
+    if set(factor_order) != set(target.values()):
+        raise FactorModelError("esem_factor_order_mismatch")
+    counts = {f: sum(1 for v in target.values() if v == f)
+              for f in factor_order}
+    if any(count < 2 for count in counts.values()):
+        raise FactorModelError(
+            "esem_factor_needs_two_target_indicators:"
+            + ",".join(f for f, c in counts.items() if c < 2))
+    spec = _EsemSpec(target, factor_order, residual_correlations)
+    p = len(spec.indicators)
+    saturated = p + p * (p + 1) // 2
+    if saturated - len(spec.names) < 0:
+        raise FactorModelError(
+            f"esem_negative_degrees_of_freedom:{saturated - len(spec.names)}")
+    target_index = [factor_order.index(target[name])
+                    for name in spec.indicators]
+
+    def rotate(lam):
+        rotated, phi, info = _target_rotate(
+            lam, target_index,
+            indicator_sd=np.sqrt(np.sum(lam ** 2, axis=1)))
+        info = {**info,
+                "target": dict(target),
+                "anchors": dict(spec.anchors),
+                "estimation_identification": (
+                    "orthogonal factors with triangular anchor loadings "
+                    "fixed to zero; rotated solution is oblique")}
+        return rotated, phi, info
+
+    return _fit_with_spec(
+        rows, spec, missing_mechanism=missing_mechanism,
+        identification=(
+            "ESEM: all indicators load on all factors; orthogonal "
+            "estimation with triangular anchor constraints, then oblique "
+            "target rotation with factor variances fixed to 1 and factor "
+            "means fixed to 0; non-target loadings free, rotated toward "
+            "zero"),
+        rotate=rotate)
 
 def _srmr(data: np.ndarray, sigma: np.ndarray) -> float | None:
     p = data.shape[1]
@@ -817,6 +1246,8 @@ def _residual_correlations(data, sigma, indicators) -> dict[str, float]:
         for b in range(a + 1, p):
             both = ~np.isnan(data[:, a]) & ~np.isnan(data[:, b])
             if both.sum() < 3:
+                continue
+            if np.var(data[both, a]) <= 0 or np.var(data[both, b]) <= 0:
                 continue
             observed_corr = np.corrcoef(data[both, a], data[both, b])[0, 1]
             implied_corr = sigma[a, b] / (implied_sd[a] * implied_sd[b])
@@ -1017,6 +1448,22 @@ def apa_table(fit: FactorFit, *, table_number: int = 1, title: str | None = None
             f"SRMR = {_apa_number(f.srmr, 3, leading_zero=False)}, "
             f"AIC = {_apa_number(f.aic, 1)}, BIC = {_apa_number(f.bic, 1)}."
         )
+    if fit.factor_correlations:
+        corr_text = ", ".join(
+            f"{pair.replace('|', '–')} *r* = "
+            f"{_apa_number(value, 3, leading_zero=False)}"
+            for pair, value in fit.factor_correlations.items())
+        fit_text += f" Factor correlations: {corr_text}."
+    if fit.estimated_residual_correlations:
+        resid_text = ", ".join(
+            f"{pair.replace('|', '–')} *r* = "
+            f"{_apa_number(value, 3, leading_zero=False)}"
+            for pair, value in fit.estimated_residual_correlations.items())
+        fit_text += f" Residual correlations: {resid_text}."
+    if fit.rotation:
+        fit_text += (f" Rotation: {fit.rotation.get('method')}; "
+                     f"criterion {fit.rotation.get('criterion')} = "
+                     f"{_apa_number(fit.rotation.get('criterion_value'), 3)}.")
     lines += [
         "",
         f"*Note.* {fit_text} Estimator: {fit.estimator}. "
@@ -1071,19 +1518,28 @@ def shadow_record(
     """Fit each candidate model, compare them, and build a shadow record.
 
     A model value is either a plain factor -> indicators mapping or a dict
-    with ``model`` plus optional ``cross_loadings`` and
-    ``fixed_correlations`` (the CTC(M-1) method factor enters that way).
+    with ``model`` plus optional ``cross_loadings``,
+    ``fixed_correlations``, and ``residual_correlations`` (the CTC(M-1)
+    method factor enters that way), or a dict with ``esem_target``
+    (indicator -> target factor) plus optional ``residual_correlations``.
 
     Evidence only: the record is appended beside the operating rules and is
     never passed to allocation or tier floors.
     """
     fits = {}
     for name, spec in models.items():
-        if isinstance(spec, Mapping) and "model" in spec:
+        if isinstance(spec, Mapping) and "esem_target" in spec:
+            fits[name] = fit_esem_model(
+                rows, spec["esem_target"],
+                factors=spec.get("factors"),
+                residual_correlations=spec.get("residual_correlations"),
+                missing_mechanism=missing_mechanism)
+        elif isinstance(spec, Mapping) and "model" in spec:
             fits[name] = fit_factor_model(
                 rows, spec["model"], missing_mechanism=missing_mechanism,
                 cross_loadings=spec.get("cross_loadings"),
-                fixed_correlations=spec.get("fixed_correlations"))
+                fixed_correlations=spec.get("fixed_correlations"),
+                residual_correlations=spec.get("residual_correlations"))
         else:
             fits[name] = fit_factor_model(
                 rows, spec, missing_mechanism=missing_mechanism)

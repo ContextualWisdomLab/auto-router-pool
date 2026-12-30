@@ -1206,7 +1206,7 @@ def _ctc_naming_record():
     return rows
 
 
-FACTOR_SHADOW_RECORD_VERSION = 2
+FACTOR_SHADOW_RECORD_VERSION = 3
 
 # General-model dimension indicators under the same naming rule:
 # dimension -> <task_type>_<benchmark>.
@@ -1221,6 +1221,32 @@ DIMENSION_INDICATORS = {
     "multimodal": "multimodal_mmmu_pro",
     "operations": "operations_it_bench_sre",
     "calendar": "calendar_calendar_bench",
+}
+
+# ESEM residual-correlation pairs: correlated uniquenesses for indicators
+# sharing a benchmark procedure bundle beyond the task-type factors.
+# Pairs are disjoint so each Psi block stays positive definite.  The
+# Terminal-Bench science indicator is not paired with the agentic
+# Terminal-Bench indicators: that would overlap pairs and confound the
+# science/agentic cross-loadings the ESEM rotation is estimating, so the
+# shared Terminal-Bench procedure across task types is left to the
+# cross-loadings and factor correlations instead.
+ESEM_RESIDUAL_PAIRS = (
+    ("agentic_terminal_bench_4_1", "agentic_terminal_bench_4_0"),
+    ("reasoning_hle_diamond", "reasoning_hle"),
+    ("instruction_ifbench", "instruction_lcr"),
+)
+ESEM_RESIDUAL_RATIONALE = {
+    "agentic_terminal_bench_4_1|agentic_terminal_bench_4_0": (
+        "adjacent versions of the same Terminal-Bench task family, "
+        "harness, and scoring procedure"),
+    "reasoning_hle_diamond|reasoning_hle": (
+        "HLE-Diamond is a subset of the HLE item pool, so the two "
+        "indicators share items beyond the reasoning factor"),
+    "instruction_ifbench|instruction_lcr": (
+        "the two instruction task-type indicators are both "
+        "constraint-following evaluations whose procedure bundle is "
+        "shared beyond the instruction factor"),
 }
 
 
@@ -1459,12 +1485,24 @@ def record_factor_model_shadow(population, home) -> dict:
     for entry in naming:
         by_task_type.setdefault(entry["task_type"], []).append(
             entry["indicator"])
+    esem_target = {
+        entry["indicator"]: entry["task_type"] for entry in naming}
     ctc_models = {
         "trait_only": by_task_type,
         "ctc_m1": {
             "model": spec.model,
             "cross_loadings": spec.cross_loadings,
             "fixed_correlations": spec.fixed_correlations,
+        },
+        # ESEM: every indicator loads on every task-type factor, target
+        # rotation drives non-target loadings toward zero, factor
+        # correlations are free, and declared indicator pairs carry
+        # residual correlations (correlated uniquenesses).  Same rows as
+        # CTC(M-1), so the Vuong comparison is on identical observations.
+        "esem_target_residual": {
+            "esem_target": esem_target,
+            "factors": list(spec.traits),
+            "residual_correlations": list(ESEM_RESIDUAL_PAIRS),
         },
     }
     ctc_record = factor_model.shadow_record(ctc_rows, ctc_labels, ctc_models)
@@ -1483,6 +1521,48 @@ def record_factor_model_shadow(population, home) -> dict:
         "models": ctc_record["models"],
         "comparisons": ctc_record["comparisons"],
         "apa_tables": ctc_record["apa_tables"],
+    }
+    esem_fit = ctc_record["models"]["esem_target_residual"]
+    record["esem"] = {
+        "target": esem_target,
+        "factors": list(spec.traits),
+        "residual_pairs": [list(pair) for pair in ESEM_RESIDUAL_PAIRS],
+        "residual_rationale": ESEM_RESIDUAL_RATIONALE,
+        "rows": len(ctc_rows),
+        "rotation": esem_fit["rotation"],
+        "factor_correlations": esem_fit["factor_correlations"],
+        "estimated_residual_correlations": (
+            esem_fit["estimated_residual_correlations"]),
+        "estimated_residual_correlation_ses": (
+            esem_fit["estimated_residual_correlation_ses"]),
+        "cross_loadings": {
+            coef["indicator"]: {
+                c["factor"]: c["standardized_loading"]
+                for c in esem_fit["coefficients"]
+                if c["indicator"] == coef["indicator"]
+            }
+            for coef in esem_fit["coefficients"]
+        },
+        "fit": esem_fit["fit"],
+        "comparison_vs_ctc_m1": ctc_record["comparisons"].get(
+            "ctc_m1 vs esem_target_residual"),
+        "apa_table": ctc_record["apa_tables"]["esem_target_residual"],
+        "converged": esem_fit["converged"],
+        "boundary": {
+            "residual_variance_below_1e_6": sorted({
+                coef["indicator"] for coef in esem_fit["coefficients"]
+                if coef["residual_variance"] < 1e-6}),
+            "residual_correlation_abs_above_0_99": sorted(
+                pair for pair, value in
+                esem_fit["estimated_residual_correlations"].items()
+                if abs(value) > 0.99),
+            "note": (
+                "boundary estimates mean the ESEM cross-loadings and "
+                "residual correlations are empirically weakly identified "
+                "on these rows; coefficients are shadow evidence, not "
+                "an allocation input"),
+        },
+        "shadow_only": True,
     }
     result = factor_model.append_shadow_record(Path(home), record)
     result["comparisons"] = {

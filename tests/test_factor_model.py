@@ -1,4 +1,4 @@
-"""Factor model module: FIML coefficients, fit, Vuong comparison, CTC(M-1).
+"""Factor model module: FIML, Vuong comparison, CTC(M-1), ESEM target rotation.
 
 Reference values in tests/fixtures/factor_model/reference_values.json were
 generated once with R lavaan and nonnest2 (versions, input hash, and command
@@ -397,6 +397,136 @@ class CtcReferenceFixtureTest(unittest.TestCase):
             comparison.aic_difference_ci95[0], lo, delta=12.0)
         self.assertAlmostEqual(
             comparison.aic_difference_ci95[1], hi, delta=12.0)
+
+
+class EsemTest(unittest.TestCase):
+    def _rows(self, n=700, seed=4):
+        rng = np.random.default_rng(seed)
+        phi = np.array([[1, .45, .30], [.45, 1, .40], [.30, .40, 1]])
+        eta = rng.multivariate_normal(np.zeros(3), phi, n)
+        lam = np.zeros((12, 3))
+        for j in range(12):
+            lam[j, j // 4] = .75
+            lam[j, (j // 4 + 1) % 3] = .10
+        psi = np.diag([.45] * 12)
+        for a, b, r in [(0, 1, .35), (4, 5, .25), (8, 9, -.20)]:
+            psi[a, b] = psi[b, a] = r * .45
+        y = eta @ lam.T + rng.multivariate_normal(np.zeros(12), psi, n)
+        names = [f"x{j + 1}" for j in range(12)]
+        target = {names[j]: f"f{j // 4 + 1}" for j in range(12)}
+        return [dict(zip(names, row)) for row in y], target
+
+    def test_esem_target_rotation_and_residual_correlations(self):
+        rows, target = self._rows()
+        fit = fm.fit_esem_model(
+            rows, target,
+            residual_correlations=[("x1", "x2"), ("x5", "x6"),
+                                   ("x9", "x10")])
+        # EFA parameter count: 36 loadings - 3 rotation constraints
+        # + 12 intercepts + 12 residual variances + 3 residual correlations.
+        self.assertEqual(fit.fit.free_parameters, 60)
+        self.assertEqual(fit.fit.df, 30)
+        self.assertEqual(len(fit.coefficients), 36)
+        own = [abs(c.standardized_loading) for c in fit.coefficients
+               if target[c.indicator] == c.factor]
+        cross = [abs(c.standardized_loading) for c in fit.coefficients
+                 if target[c.indicator] != c.factor]
+        self.assertGreater(np.mean(own), 3 * np.mean(cross))
+        self.assertTrue(all(.15 < v < .75
+                            for v in fit.factor_correlations.values()))
+        self.assertAlmostEqual(
+            fit.estimated_residual_correlations["x1|x2"], .35, delta=.18)
+        self.assertIn("target rotation", fit.identification)
+        self.assertIn("Residual correlations", fm.apa_table(fit))
+
+    def test_esem_negative_df_and_overlapping_pairs_refused(self):
+        rows, target = self._rows(n=80)
+        small_target = {f"x{j + 1}": f"f{j // 2 + 1}" for j in range(6)}
+        with self.assertRaises(fm.FactorModelError):
+            fm.fit_esem_model(
+                [{k: row[k] for k in small_target} for row in rows],
+                small_target,
+                residual_correlations=[("x1", "x2"), ("x3", "x4"),
+                                       ("x5", "x6")])
+        with self.assertRaises(fm.FactorModelError):
+            fm.fit_esem_model(
+                rows, target,
+                residual_correlations=[("x1", "x2"), ("x2", "x3")])
+
+    def test_shadow_record_accepts_esem(self):
+        rows, target = self._rows(n=300, seed=9)
+        record = fm.shadow_record(
+            rows, [str(i) for i in range(len(rows))],
+            {"trait_only": {f"f{k + 1}": [f"x{4 * k + j + 1}"
+                                          for j in range(4)]
+                            for k in range(3)},
+             "esem": {"esem_target": target,
+                      "residual_correlations": [("x1", "x2")]}})
+        self.assertIn("esem", record["models"])
+        self.assertIn("trait_only vs esem", record["comparisons"])
+        self.assertEqual(
+            record["models"]["esem"]["rotation"]["target"], target)
+
+
+class EsemReferenceFixtureTest(unittest.TestCase):
+    """ESEM arithmetic asserted against R lavaan target-rotation values.
+
+    nonnest2 is not asserted here: its calcLambda fails on the singular
+    rotated ESEM information matrix.  Python Vuong arithmetic is asserted
+    against nonnest2 in the CTC fixture above.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = json.loads(
+            (FIXTURES / "esem_reference_values.json").read_text())
+        with (FIXTURES / "esem_reference_data.csv").open(newline="") as handle:
+            cls.rows = [{k: float(v) for k, v in row.items()}
+                        for row in csv.DictReader(handle)]
+        target = {f"x{j + 1}": f"f{j // 4 + 1}" for j in range(12)}
+        cls.fit = fm.fit_esem_model(
+            cls.rows, target,
+            residual_correlations=[("x1", "x2"), ("x5", "x6"),
+                                   ("x9", "x10")])
+
+    def test_fixture_input_hash_matches(self):
+        digest = hashlib.sha256(
+            (FIXTURES / "esem_reference_data.csv").read_bytes()).hexdigest()
+        self.assertEqual(digest, self.fixture["provenance"]["input_sha256"])
+
+    def test_esem_fit_matches_lavaan(self):
+        ref = self.fixture["esem"]["fit"]
+        self.assertAlmostEqual(self.fit.fit.chi_square, ref["chisq"], delta=.05)
+        self.assertEqual(self.fit.fit.df, int(ref["df"]))
+        self.assertAlmostEqual(self.fit.fit.cfi, ref["cfi"], delta=2e-3)
+        self.assertAlmostEqual(self.fit.fit.tli, ref["tli"], delta=2e-3)
+        self.assertAlmostEqual(self.fit.fit.rmsea, ref["rmsea"], delta=2e-3)
+        self.assertAlmostEqual(self.fit.fit.srmr, ref["srmr"], delta=2e-3)
+        self.assertAlmostEqual(self.fit.fit.aic, ref["aic"], delta=.1)
+        self.assertAlmostEqual(self.fit.fit.bic, ref["bic"], delta=.1)
+        self.assertAlmostEqual(
+            self.fit.fit.log_likelihood, ref["logl"], delta=.05)
+
+    def test_esem_loadings_and_residuals_match_lavaan(self):
+        by_pair = {(c.indicator, c.factor): c
+                   for c in self.fit.coefficients}
+        for ref in self.fixture["esem"]["coefficients"]:
+            if ref["op"] == "=~":
+                coef = by_pair[(ref["rhs"], ref["lhs"])]
+                self.assertAlmostEqual(coef.loading, ref["est"], delta=5e-3)
+                self.assertAlmostEqual(
+                    coef.standardized_loading, ref["std_all"], delta=5e-3)
+            elif ref["op"] == "~~" and ref["lhs"] in ("f1", "f2", "f3") \
+                    and ref["lhs"] != ref["rhs"]:
+                self.assertAlmostEqual(
+                    self.fit.factor_correlations[
+                        f"{ref['lhs']}|{ref['rhs']}"],
+                    ref["est"], delta=5e-3)
+            elif ref["op"] == "~~" and ref["lhs"] != ref["rhs"]:
+                self.assertAlmostEqual(
+                    self.fit.estimated_residual_correlations[
+                        f"{ref['lhs']}|{ref['rhs']}"],
+                    ref["std_all"], delta=5e-3)
 
 
 if __name__ == "__main__":
