@@ -1123,45 +1123,73 @@ def record_provider_risk_shadow(rows, binary_risk, aliases, home) -> dict:
 
 
 
-def record_factor_model_shadow(candidates, home) -> dict:
+def record_factor_model_shadow(population, home) -> dict:
     """Append one factor-model shadow record; never an allocation input.
 
-    Equated dimension percentiles per model/effort rung are rank-normalised
-    and fit with a one-factor model and a general-plus-instruction model
-    (factor_model.py, ADR 0040).  Eta, its posterior standard deviation,
-    coefficients, fit indices, and the Vuong comparison are recorded beside
-    the operating dimension floors, which remain the only admission rule.
-    An unchanged input hash skips the refit so a five-minute tick does not
-    re-estimate an identical measurement model.
+    The reference population's raw benchmark scores are equated to normal
+    scores by their within-dimension percentile (equipercentile linking to
+    the normal form), then fit with a one-factor model and a
+    general-plus-instruction model (factor_model.py, ADR 0040).  Eta, its
+    posterior standard deviation, coefficients, fit indices, and the Vuong
+    comparison are recorded beside the operating dimension floors, which
+    remain the only admission rule.  An unchanged input hash skips the refit
+    so a five-minute tick does not re-estimate an identical model.
+
+    The tick's linked candidate dims cannot serve here: equating against the
+    fixed base form currently certifies only a subset of dimensions, so most
+    indicators would be never-observed and the model would not fit at all.
     """
     import hashlib as _hashlib
     import json as _json
-    import math as _math
 
     from scipy.stats import norm as _norm
 
     from . import factor_model
 
     dimensions = tuple(TASK_DIMENSIONS)
-    rows, labels = [], []
-    for name in sorted(candidates or {}):
-        for effort in sorted(candidates[name] or {}):
-            dims = (candidates[name][effort] or {}).get("dims") or {}
-            if not dims:
-                continue
+    raw_rows, labels = [], []
+    for name in sorted(population or {}):
+        for effort in sorted(population[name] or {}):
+            entry = population[name][effort] or {}
+            tasks = entry.get("tasks") or {}
             row = {}
             for dimension in dimensions:
-                value = dims.get(dimension)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    percentile = min(max(float(value) / 100.0, 0.001), 0.999)
-                    row[dimension] = float(_norm.ppf(percentile))
-                else:
-                    row[dimension] = None
+                value = tasks.get(TASK_DIMENSIONS[dimension])
+                row[dimension] = (
+                    float(value)
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    else None
+                )
             if sum(v is not None for v in row.values()) >= 2:
-                rows.append(row)
+                raw_rows.append(row)
                 labels.append(f"{name}|{effort}")
-    if len(rows) < 30:
-        return {"recorded": 0, "error": "too_few_rungs", "rows": len(rows)}
+    if len(raw_rows) < 30:
+        return {"recorded": 0, "error": "too_few_rungs", "rows": len(raw_rows)}
+    # Equipercentile link each dimension to normal scores by midrank.
+    rows = [dict(row) for row in raw_rows]
+    for dimension in dimensions:
+        observed = sorted(
+            row[dimension] for row in raw_rows if row[dimension] is not None)
+        if len(observed) < 10:
+            for row in rows:
+                row[dimension] = None
+            continue
+        for row in rows:
+            value = row[dimension]
+            if value is None:
+                continue
+            below = sum(1 for other in observed if other < value)
+            equal = sum(1 for other in observed if other == value)
+            percentile = (below + 0.5 * equal) / len(observed)
+            row[dimension] = float(_norm.ppf(min(max(percentile, 0.001), 0.999)))
+    usable = [
+        dimension for dimension in dimensions
+        if sum(row[dimension] is not None for row in rows) >= 10
+    ]
+    if len(usable) < 4:
+        return {"recorded": 0, "error": "too_few_dimensions", "rows": len(rows)}
+    rows = [{dimension: row[dimension] for dimension in usable} for row in rows]
     digest = _hashlib.sha256(
         _json.dumps(rows, sort_keys=True).encode()).hexdigest()
     path = Path(home) / factor_model.SHADOW_FILENAME
@@ -1172,17 +1200,17 @@ def record_factor_model_shadow(candidates, home) -> dict:
                 return {"recorded": 0, "skipped": "input_unchanged", "rows": len(rows)}
         except Exception:  # noqa: BLE001 - a torn last line refits, never blocks
             pass
-    models = {
-        "general": {"general": list(dimensions)},
-        "general_plus_instruction": {
-            "general": [d for d in dimensions if d != "instruction"],
+    models = {"general": {"general": list(usable)}}
+    if "instruction" in usable:
+        models["general_plus_instruction"] = {
+            "general": [d for d in usable if d != "instruction"],
             "instruction": ["instruction"],
-        },
-    }
+        }
     record = factor_model.shadow_record(rows, labels, models)
     record["input_sha256"] = digest
+    record["dimensions"] = usable
     record["ctc_m1"] = factor_model.ctc_m1_spec(
-        {d: (d, "artificial_analysis") for d in dimensions},
+        {d: (d, "artificial_analysis") for d in usable},
         reference_method="artificial_analysis",
     ).identification_note
     result = factor_model.append_shadow_record(Path(home), record)
@@ -3217,7 +3245,7 @@ def _run_locked(args, settings: Settings) -> int:
     # recorded beside the dimension floors, never passed to allocation.
     try:
         factor_model_shadow_report = record_factor_model_shadow(
-            candidates, settings.home,
+            population, settings.home,
         )
     except Exception as error:  # noqa: BLE001 - shadow evidence, not allocation
         factor_model_shadow_report = {
