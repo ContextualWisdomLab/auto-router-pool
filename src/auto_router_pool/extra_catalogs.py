@@ -2619,10 +2619,56 @@ def plan_credential_models(
     skip_ids: set[str] | None = None,
     banned: set[str] | None = None,
     max_per_credential: int = CREDENTIAL_PER_CAP,
+    skipped: list[dict] | None = None,
 ) -> list[tuple[str, dict]]:
-    """Plan LiteLLM deployments for eligible models discovered on a credential."""
+    """Plan LiteLLM deployments for eligible models discovered on a credential.
+
+    A model that cannot be planned (ambiguous owned routes, a malformed
+    sibling order, a static credential in the route) is appended to
+    ``skipped`` with its reason and never stops the rest of the catalogue:
+    discovery exists to register every addable model, so one bad route
+    must not hide the others.
+    """
     if not isinstance(existing, list):
         raise ValueError("invalid registry or registry exceeds its ceiling")
+    skipped = skipped if skipped is not None else []
+    # A model_group_alias repeats its target's deployment under the alias
+    # name, so /model/info lists one deployment id under several names.
+    # Those rows are one route, not duplicates: collapse them to the row
+    # carrying the name discovery itself derived, or the owned-route check
+    # below reads every aliased deployment as ambiguous and the whole
+    # credential stops registering new models.
+    def _alias_rank(row: dict) -> int:
+        info = row.get("model_info") or {}
+        uid = info.get("credential_auto_sync_model_id")
+        name = row.get("model_name")
+        if isinstance(uid, str) and uid:
+            stem = uid.split(":", 1)[0]
+            derived = {
+                catalog.strip_routing_suffix(stem.rsplit("/", 1)[-1]),
+                catalog.strip_routing_suffix(stem.replace("/", "-")),
+                stem.replace("/", "__"),
+            }
+            if name in derived:
+                return 2
+        return 1 if info.get("credential_auto_sync") == CREDENTIAL_OWNER else 0
+
+    collapsed: list[dict] = []
+    slot_of: dict[str, int] = {}
+    for row in existing:
+        if not isinstance(row, dict) or not row.get("model_name"):
+            continue
+        dep_id = (row.get("model_info") or {}).get("id")
+        if not isinstance(dep_id, str) or not dep_id:
+            collapsed.append(row)
+            continue
+        slot = slot_of.get(dep_id)
+        if slot is None:
+            slot_of[dep_id] = len(collapsed)
+            collapsed.append(row)
+        elif _alias_rank(row) > _alias_rank(collapsed[slot]):
+            collapsed[slot] = row
+    existing = collapsed
     prices = prices or {}
     retired = retired or set()
     skip_ids = skip_ids or set()
@@ -2709,7 +2755,7 @@ def plan_credential_models(
     for row in existing:
         name = row.get("model_name")
         if not isinstance(name, str) or not name:
-            raise ValueError("registry row has no model name")
+            continue
         by_name.setdefault(name, []).append(row)
         params = row.get("litellm_params") or {}
         info = row.get("model_info") or {}
@@ -2812,7 +2858,51 @@ def plan_credential_models(
 
         owned = owned_by_id.get(uid, [])
         if len(owned) > 1:
-            raise ValueError(f"ambiguous auto-synced route for {credential}/{uid}")
+            # Distinct deployments, not alias rows (those collapsed above).
+            # Exact duplicates -- same public name, route, base, credential
+            # and order, every row auto-owned -- are one route written
+            # twice and converge by deleting the extras. Anything else is
+            # unproven identity: keep every row, skip only this model, and
+            # let the rest of the catalogue register.
+            routes = {
+                (
+                    row.get("model_name"),
+                    (row.get("litellm_params") or {}).get("model"),
+                    (row.get("litellm_params") or {}).get("api_base"),
+                    (row.get("litellm_params") or {}).get("order"),
+                )
+                for row in owned
+            }
+            if len(routes) == 1:
+                keeper = min(
+                    owned,
+                    key=lambda row: bool(
+                        (row.get("model_info") or {}).get("blocked")
+                    ),
+                )
+                for extra_row in owned:
+                    if extra_row is not keeper:
+                        planned.append(("delete", {
+                            "model_name": extra_row["model_name"],
+                            "litellm_params": dict(
+                                extra_row.get("litellm_params") or {}
+                            ),
+                            "model_info": dict(
+                                extra_row.get("model_info") or {}
+                            ),
+                        }))
+                owned = [keeper]
+            else:
+                skipped.append({
+                    "id": uid,
+                    "reason": "ambiguous_auto_synced_route",
+                    "deployments": [
+                        (row.get("model_info") or {}).get("id")
+                        for row in owned
+                    ],
+                })
+                slots += 1
+                continue
         previous = owned[0] if owned else None
         if previous:
             if previous["model_name"] in banned:
@@ -2867,8 +2957,13 @@ def plan_credential_models(
             raw_order = row.get("litellm_params", {}).get("order")
             order = 1 if raw_order is None else raw_order
             if isinstance(order, bool) or not isinstance(order, int):
-                raise ValueError("invalid routing order for " + public)
+                orders = None
+                break
             orders.append(order)
+        if orders is None:
+            skipped.append({"id": uid, "reason": "invalid_routing_order"})
+            slots += 1
+            continue
         prev_order = previous["litellm_params"].get("order") if previous else None
         order = prev_order if isinstance(prev_order, int) and not isinstance(prev_order, bool) else (
             max(orders + [planned_orders.get(public, 0)]) + 1
@@ -2926,7 +3021,9 @@ def plan_credential_models(
             params_raw["api_base"] = effective_base
         params = catalog.reasoning_effort_allowed(catalog.prompt_cache_drop(params_raw), info)
         if any(params.get(field) for field in ("api_key", "headers", "extra_headers")):
-            raise ValueError("credential route contains a static credential for " + uid)
+            skipped.append({"id": uid, "reason": "static_credential_route"})
+            slots += 1
+            continue
 
         body = {"model_name": public, "litellm_params": params, "model_info": info}
         if previous:
@@ -2962,6 +3059,28 @@ def _probe_new_deployment(client, model_id: str, probe_fn=None) -> str:
         time.sleep(1.5)
         status = fn(client, model_id)
     return status
+
+
+def credential_error_kind(error: str) -> str:
+    """Classify a discovery error as retryable or permanent.
+
+    A provider 5xx, a connection failure or a timeout may heal by the next
+    run; a 4xx (other than 408/429) or a missing api_base is configuration
+    or credential state that retrying unchanged cannot fix. Either way the
+    error stays on that credential's record and never blocks the others.
+    """
+    text = str(error or "")
+    if text.startswith("http_"):
+        try:
+            status = int(text[5:].split(":", 1)[0])
+        except ValueError:
+            return "retryable"
+        if status in (408, 429) or status >= 500:
+            return "retryable"
+        return "permanent"
+    if text in ("missing_api_base",):
+        return "permanent"
+    return "retryable"
 
 
 def sync_unused_credentials(
@@ -3041,7 +3160,7 @@ def sync_unused_credentials(
         save_sync_state()
         return True
 
-    total_created = total_updated = total_reverted = 0
+    total_created = total_updated = total_reverted = total_deleted = 0
     if apply:
         for deployment in list(pending_cleanup):
             if finish_cleanup(deployment):
@@ -3068,7 +3187,11 @@ def sync_unused_credentials(
         provider = str(item.get("provider") or "")
         api_base = str(item.get("api_base") or "")
         if item.get("error"):
-            per_credential[cred_name] = {"provider": provider, "error": item["error"]}
+            per_credential[cred_name] = {
+                "provider": provider,
+                "error": item["error"],
+                "error_kind": credential_error_kind(item["error"]),
+            }
             continue
         models = item.get("models") or []
         cooldown_models = {
@@ -3076,13 +3199,19 @@ def sync_unused_credentials(
             for k in failed_models
             if k.startswith(cred_name + "::")
         }
+        plan_skipped: list[dict] = []
         try:
             planned = plan_credential_models(
                 cred_name, provider, api_base, models, working_rows,
                 prices=prices, retired=retired, skip_ids=set(), banned=banned,
+                skipped=plan_skipped,
             )
         except ValueError as exc:
-            per_credential[cred_name] = {"provider": provider, "error": str(exc)}
+            per_credential[cred_name] = {
+                "provider": provider,
+                "error": str(exc),
+                "error_kind": credential_error_kind(str(exc)),
+            }
             continue
 
         all_preview.extend(
@@ -3096,18 +3225,21 @@ def sync_unused_credentials(
             "cooldown_models": len(cooldown_models),
             "planned": {
                 action: sum(a == action for a, _ in planned)
-                for action in ("create", "update", "unchanged")
+                for action in ("create", "update", "unchanged", "delete")
             },
             "models": [body["model_name"] for _, body in planned],
+            "skipped_models": plan_skipped,
         }
 
         if apply:
-            created = updated = reverted = 0
+            created = updated = reverted = deleted = 0
             kept_models: list[str] = []
             reverted_models: list[dict] = []
             unhealthy_models: list[dict] = []
             create_failures: list[dict] = []
             update_failures: list[dict] = []
+            delete_failures: list[dict] = []
+            deleted_models: list[dict] = []
             for action, body in planned:
                 uid = body["model_info"]["credential_auto_sync_model_id"]
                 mode = body["model_info"].get("mode", "chat")
@@ -3165,19 +3297,45 @@ def sync_unused_credentials(
                         })
                         continue
                     updated += 1
+                elif action == "delete":
+                    # Exact owned duplicate planned by plan_credential_models:
+                    # same name, route, base, credential and order as the
+                    # keeper. A failed delete is reported, never raised.
+                    identifier = body["model_info"].get("id")
+                    res = client.post("/model/delete", {"id": identifier})
+                    if res.get("error_status") is not None:
+                        delete_failures.append({
+                            "model": body["model_name"], "id": uid,
+                            "deployment": identifier,
+                            "reason": f"delete_{res['error_status']}",
+                        })
+                        continue
+                    working_rows[:] = [
+                        row for row in working_rows
+                        if (row.get("model_info") or {}).get("id") != identifier
+                    ]
+                    deleted += 1
+                    deleted_models.append({
+                        "model": body["model_name"], "id": uid,
+                        "deployment": identifier,
+                    })
             summary.update({
                 "created": created,
                 "updated": updated,
                 "reverted": reverted,
+                "deleted": deleted,
                 "kept_models": kept_models,
                 "reverted_models": reverted_models,
                 "unhealthy_models": unhealthy_models,
                 "create_failures": create_failures,
                 "update_failures": update_failures,
+                "delete_failures": delete_failures,
+                "deleted_models": deleted_models,
             })
             total_created += created
             total_updated += updated
             total_reverted += reverted
+            total_deleted += deleted
 
         per_credential[cred_name] = summary
 
@@ -3193,6 +3351,7 @@ def sync_unused_credentials(
         report["created"] = total_created
         report["updated"] = total_updated
         report["reverted"] = total_reverted
+        report["deleted"] = total_deleted
         save_sync_state()
     report["pending_cleanup"] = pending_cleanup
     atomic(home / "unused-credentials-sync-preview.json", all_preview)

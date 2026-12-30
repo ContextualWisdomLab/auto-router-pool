@@ -2662,5 +2662,170 @@ class OperatorGroupCredentialSyncTest(unittest.TestCase):
         )
 
 
+
+class CredentialDiscoveryIsolationTest(unittest.TestCase):
+    """One bad route or credential must not stop model auto-discovery."""
+
+    def owned_row(self, name, uid, dep_id, credential="cred", **params):
+        return {
+            "model_name": name,
+            "litellm_params": {
+                "model": f"openai/{uid}",
+                "litellm_credential_name": credential,
+                **params,
+            },
+            "model_info": {
+                "id": dep_id,
+                "mode": "chat",
+                "credential_auto_sync": extra.CREDENTIAL_OWNER,
+                "credential_auto_sync_source": credential,
+                "credential_auto_sync_model_id": uid,
+            },
+        }
+
+    def test_group_alias_rows_are_one_deployment_not_ambiguous(self):
+        # LiteLLM repeats one deployment under every model_group_alias name.
+        # The alias row is the same deployment id, not a second route, so
+        # discovery must plan the owned model once and still add new models.
+        existing = [
+            self.owned_row("gpt-6.2-astra", "gpt-6.2-astra", "dep-1"),
+            self.owned_row("gpt-5.1", "gpt-6.2-astra", "dep-1"),
+            self.owned_row("gpt-5.4-nano", "gpt-6.2-astra", "dep-1"),
+        ]
+        skipped = []
+        planned = extra.plan_credential_models(
+            "cred", "OpenAI", "https://api.openai.com/v1",
+            [{"id": "gpt-6.2-astra", "mode": "chat"},
+             {"id": "brand-new-model", "mode": "chat"}],
+            existing, skipped=skipped,
+        )
+        by_name = {body["model_name"]: action for action, body in planned}
+        self.assertEqual(by_name["brand-new-model"], "create")
+        self.assertIn(by_name["gpt-6.2-astra"], ("update", "unchanged"))
+        self.assertEqual(skipped, [])
+        # Replanning the same registry is idempotent: no second create.
+        again = extra.plan_credential_models(
+            "cred", "OpenAI", "https://api.openai.com/v1",
+            [{"id": "gpt-6.2-astra", "mode": "chat"}],
+            existing, skipped=[],
+        )
+        self.assertEqual(len(again), 1)
+        self.assertNotEqual(again[0][0], "create")
+
+    def test_ambiguous_owned_route_skips_only_that_model(self):
+        # Two distinct owned deployments claim one upstream id under
+        # different public names: identity is not proven, so neither is
+        # deleted, but the rest of the catalogue still registers.
+        existing = [
+            self.owned_row("dup-model", "dup-model", "dep-a"),
+            self.owned_row("dup-model-copy", "dup-model", "dep-b"),
+        ]
+        skipped = []
+        planned = extra.plan_credential_models(
+            "cred", "OpenAI", "https://example.test/v1",
+            [{"id": "dup-model", "mode": "chat"},
+             {"id": "fresh-model", "mode": "chat"}],
+            existing, skipped=skipped,
+        )
+        self.assertEqual(
+            [(action, body["model_name"]) for action, body in planned],
+            [("create", "fresh-model")],
+        )
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["id"], "dup-model")
+        self.assertEqual(skipped[0]["reason"], "ambiguous_auto_synced_route")
+        self.assertEqual(sorted(skipped[0]["deployments"]), ["dep-a", "dep-b"])
+
+    def test_exact_owned_duplicate_converges_and_manual_route_survives(self):
+        # Same name, route, credential and upstream id, both auto-owned:
+        # one route written twice. The extra owned row is deleted; a manual
+        # row for another model on the same credential is never touched.
+        existing = [
+            self.owned_row("dup-model", "dup-model", "dep-a", order=1),
+            self.owned_row("dup-model", "dup-model", "dep-b", order=1),
+            {
+                "model_name": "hand-model",
+                "litellm_params": {
+                    "model": "openai/hand-model",
+                    "litellm_credential_name": "cred",
+                },
+                "model_info": {"id": "dep-hand", "mode": "chat"},
+            },
+        ]
+        skipped = []
+        planned = extra.plan_credential_models(
+            "cred", "OpenAI", "https://example.test/v1",
+            [{"id": "dup-model", "mode": "chat"},
+             {"id": "hand-model", "mode": "chat"},
+             {"id": "fresh-model", "mode": "chat"}],
+            existing, skipped=skipped,
+        )
+        deletes = [body for action, body in planned if action == "delete"]
+        self.assertEqual(len(deletes), 1)
+        self.assertIn(deletes[0]["model_info"]["id"], ("dep-a", "dep-b"))
+        self.assertNotEqual(deletes[0]["model_info"]["id"], "dep-hand")
+        self.assertIn(
+            ("create", "fresh-model"),
+            [(action, body["model_name"]) for action, body in planned],
+        )
+        self.assertEqual(skipped, [])
+
+    def test_external_credential_errors_are_isolated_and_classified(self):
+        client = FakeClient()
+        client.get = mock.Mock(return_value={"credentials": [
+            {"credential_name": "bytez-like"},
+            {"credential_name": "down-like"},
+            {"credential_name": "good"},
+        ]})
+        created = []
+
+        def post(path, body, timeout=None):
+            created.append((path, body["model_name"]))
+            return {"model_id": f"dep-{body['model_name']}"}
+
+        client.post = post
+
+        def discover(_targets):
+            return [
+                {"credential": "bytez-like", "provider": "BYTEZ",
+                 "error": "http_500: BYTEZ"},
+                {"credential": "down-like", "provider": "OpenAI",
+                 "error": "URLError"},
+                {"credential": "good", "provider": "OpenAI",
+                 "api_base": "https://example.test/v1",
+                 "models": [{"id": "fresh-model", "mode": "chat"}]},
+            ]
+
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_unused_credentials(
+                client, Path(home), [], apply=True, discover=discover,
+                probe=lambda *_: "ok",
+            )
+        creds = report["credentials"]
+        self.assertEqual(creds["bytez-like"]["error"], "http_500: BYTEZ")
+        self.assertEqual(creds["bytez-like"]["error_kind"], "retryable")
+        self.assertEqual(creds["down-like"]["error"], "URLError")
+        self.assertEqual(creds["down-like"]["error_kind"], "retryable")
+        self.assertEqual(creds["good"]["created"], 1)
+        self.assertEqual(created, [("/model/new", "fresh-model")])
+        self.assertEqual(report["created"], 1)
+
+    def test_permanent_credential_error_is_classified(self):
+        client = FakeClient()
+        client.get = mock.Mock(return_value={"credentials": [
+            {"credential_name": "bad-key"},
+        ]})
+        with tempfile.TemporaryDirectory() as home:
+            report = extra.sync_unused_credentials(
+                client, Path(home), [], apply=True,
+                discover=lambda _: [
+                    {"credential": "bad-key", "provider": "OpenAI",
+                     "error": "http_401: OpenAI"},
+                ],
+            )
+        entry = report["credentials"]["bad-key"]
+        self.assertEqual(entry["error_kind"], "permanent")
+
+
 if __name__ == "__main__":
     unittest.main()
